@@ -402,11 +402,14 @@ fn partitioned_holder_stops_before_takeover_and_late_segments_unreferenced() {
 /// Stage 2 (docs/do-failover.md): a pod that returns (readmitted after
 /// an operator exclusion, or simply re-acquiring after a takeover by
 /// another pod) with a local class dir stamped by an OLDER lease epoch
-/// must discard that dir and restore the committed baseline - never
-/// re-serve its stale local data. This is the supervisor's
-/// `allow_replace = local_dir_epoch < snapshot.epoch` guard.
+/// must not silently serve that data. When the bytes diverge from the
+/// committed baseline but are healthy, the marker alone cannot prove
+/// whether they are stale or newer than the baseline (the marker write
+/// itself may have failed). The restore therefore fails closed and
+/// leaves every byte untouched; only a byte-identical baseline-shaped
+/// dir takes the replace/replay path.
 #[test]
-fn returning_pod_with_older_epoch_dir_is_replaced_from_store() {
+fn returning_pod_with_older_epoch_dir_fails_closed_without_touching_data() {
     use of_host::do_snapshot::{local_dir_epoch, mark_local_dir_epoch};
     let tmp = tmpdir("stale-dir");
     let (now, clk) = clock();
@@ -427,7 +430,7 @@ fn returning_pod_with_older_epoch_dir_is_replaced_from_store() {
     put(&conn, "k", "stale-from-a");
     put(&conn, "only-a", "x");
     conn.close().ok();
-    mark_local_dir_epoch(&sc_a, lease_a.epoch.0);
+    mark_local_dir_epoch(&sc_a, lease_a.epoch.0).unwrap();
     assert_eq!(local_dir_epoch(&sc_a), Some(1));
 
     // A is excluded/dead; B takes over at epoch 2 and commits a newer
@@ -467,9 +470,37 @@ fn returning_pod_with_older_epoch_dir_is_replaced_from_store() {
     assert!(allow_replace, "older-epoch dir must be flagged stale");
 
     assert_eq!(get_val(&dir_a, "k").as_deref(), Some("stale-from-a"));
+    let err = restore_snapshot(&store, &snap, &sc_a, allow_replace, None).unwrap_err();
+    assert!(
+        matches!(err, of_host::do_snapshot::DoSnapOp::AmbiguousLocal(_)),
+        "healthy divergent data with a stale marker is ambiguous: {err}"
+    );
+    assert_eq!(
+        get_val(&dir_a, "k").as_deref(),
+        Some("stale-from-a"),
+        "ambiguous local data is never replaced"
+    );
+    assert_eq!(get_val(&dir_a, "only-a").as_deref(), Some("x"));
+
+    // If the returning dir is byte-identical to the committed baseline,
+    // replacing it destroys nothing and preserves the restore-product
+    // contract the WAL replay depends on. Seed it from the snapshot
+    // payload object itself: SQLite's checkpointed source file is not
+    // required to be byte-identical to the online-backup image.
+    std::fs::remove_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_a).unwrap();
+    let object_key = of_host::do_placement_store::snap_file_key(
+        &sc_a.class_key,
+        snap.epoch,
+        snap.seq,
+        "obj1.sqlite",
+    );
+    let object = of_objstore::block_on_store(store.get(&object_key))
+        .unwrap()
+        .expect("snapshot payload");
+    std::fs::write(dir_a.join("obj1.sqlite"), object.body).unwrap();
     assert!(restore_snapshot(&store, &snap, &sc_a, allow_replace, None).unwrap());
     assert_eq!(get_val(&dir_a, "k").as_deref(), Some("fresh-from-b"));
-    assert_eq!(get_val(&dir_a, "only-a"), None, "stale-only row discarded");
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

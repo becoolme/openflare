@@ -1517,6 +1517,10 @@ impl SupervisorConfig {
             drain_timeout: Duration::from_millis(self.drain_timeout_ms),
             wait_until_grace: Duration::from_millis(self.wait_until_grace_ms),
             do_switch_wait_until_grace: Duration::from_millis(self.do_switch_wait_until_grace_ms),
+            // #410: default mirrors the default `ingress.switchHoldMs`;
+            // `bin/of-host.rs` overwrites it from the actual ingress
+            // config (and clears it when holding is disabled).
+            switch_hold_budget: Some(Duration::from_secs(10)),
             monitor_interval: Duration::from_millis(self.monitor_interval_ms),
             max_switch_failures: self.max_switch_failures,
             preflight_timeout: Duration::from_millis(self.preflight_timeout_ms),

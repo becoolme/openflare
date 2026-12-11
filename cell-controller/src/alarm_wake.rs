@@ -16,17 +16,34 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
+use thiserror::Error;
 
 /// Default retry/cooldown after a wake attempt (successful or not).
 pub const DEFAULT_WAKE_COOLDOWN: Duration = Duration::from_secs(30);
 /// Default maximum entries processed in one tick.
 pub const DEFAULT_MAX_PER_TICK: usize = 64;
 
+/// Wake failure. `UnknownClass` is terminal: the serving generation does not
+/// declare the class, so retaining the index entry would retry forever.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum AlarmWakeError {
+    #[error("durable object class is unknown to the serving pod")]
+    UnknownClass,
+    #[error("{0}")]
+    Other(String),
+}
+
+impl AlarmWakeError {
+    fn other(message: impl Into<String>) -> Self {
+        Self::Other(message.into())
+    }
+}
+
 /// Transport to one pod's `/v1/do-alarm/wake`.
 #[async_trait]
 pub trait AlarmWakeTransport: Send + Sync {
-    async fn wake(&self, pod: &str, entry: &AlarmEntry) -> Result<(), String>;
+    async fn wake(&self, pod: &str, entry: &AlarmEntry) -> Result<(), AlarmWakeError>;
 }
 
 /// Observable result of one tick.
@@ -42,7 +59,7 @@ pub struct WakeSummary {
     pub sent: usize,
     /// Wake requests that returned success.
     pub ok: usize,
-    /// Wake requests that failed (retried after backoff).
+    /// Wake requests that failed. Non-terminal failures are retried after backoff.
     pub failed: usize,
 }
 
@@ -78,13 +95,24 @@ impl HttpAlarmWake {
     }
 }
 
+fn response_error_code(bytes: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let error = value.get("error")?;
+    error.as_str().map(str::to_string).or_else(|| {
+        error
+            .get("code")
+            .and_then(|code| code.as_str())
+            .map(str::to_string)
+    })
+}
+
 #[async_trait]
 impl AlarmWakeTransport for HttpAlarmWake {
-    async fn wake(&self, pod: &str, entry: &AlarmEntry) -> Result<(), String> {
+    async fn wake(&self, pod: &str, entry: &AlarmEntry) -> Result<(), AlarmWakeError> {
         let base = self
             .pods
             .get(pod)
-            .ok_or_else(|| format!("unknown pod {pod}"))?;
+            .ok_or_else(|| AlarmWakeError::other(format!("unknown pod {pod}")))?;
         let url = format!("{base}/v1/do-alarm/wake");
         let body = serde_json::json!({
             "tenantId": entry.tenant_id,
@@ -102,10 +130,25 @@ impl AlarmWakeTransport for HttpAlarmWake {
                 .send(),
         )
         .await
-        .map_err(|_| "alarm wake timeout".to_string())?
-        .map_err(|e| format!("alarm wake transport: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("alarm wake status {}", resp.status()));
+        .map_err(|_| AlarmWakeError::other("alarm wake timeout"))?
+        .map_err(|e| AlarmWakeError::other(format!("alarm wake transport: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() {
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| AlarmWakeError::other(format!("alarm wake body: {e}")))?;
+            let code = response_error_code(&bytes);
+            if status == StatusCode::NOT_FOUND
+                && code.as_deref() == Some("OF_DO_ALARM_UNKNOWN_CLASS")
+            {
+                return Err(AlarmWakeError::UnknownClass);
+            }
+            let message = match code {
+                Some(code) => format!("alarm wake status {status}: {code}"),
+                None => format!("alarm wake status {status}"),
+            };
+            return Err(AlarmWakeError::other(message));
         }
         Ok(())
     }
@@ -207,6 +250,31 @@ impl AlarmWaker {
                         },
                     );
                 }
+                Err(AlarmWakeError::UnknownClass) => {
+                    summary.failed += 1;
+                    match self.index.remove_entry_if_current(&entry) {
+                        Ok(true) => tracing::info!(
+                            tenant = %entry.tenant_id,
+                            class = %entry.class_key,
+                            object = %entry.object_id,
+                            "do alarm class unknown; dropped terminal index entry"
+                        ),
+                        Ok(false) => tracing::debug!(
+                            tenant = %entry.tenant_id,
+                            class = %entry.class_key,
+                            object = %entry.object_id,
+                            "do alarm unknown-class response arrived after a newer scan"
+                        ),
+                        Err(e) => tracing::warn!(
+                            tenant = %entry.tenant_id,
+                            class = %entry.class_key,
+                            object = %entry.object_id,
+                            error = %e,
+                            "do alarm terminal entry persist failed"
+                        ),
+                    }
+                    retry.remove(&key);
+                }
                 Err(e) => {
                     summary.failed += 1;
                     tracing::warn!(
@@ -282,10 +350,10 @@ mod tests {
 
     #[async_trait]
     impl AlarmWakeTransport for Mock {
-        async fn wake(&self, _pod: &str, _entry: &AlarmEntry) -> Result<(), String> {
+        async fn wake(&self, _pod: &str, _entry: &AlarmEntry) -> Result<(), AlarmWakeError> {
             self.calls.fetch_add(1, Ordering::SeqCst);
             if self.fail {
-                Err("boom".into())
+                Err(AlarmWakeError::other("boom"))
             } else {
                 Ok(())
             }
@@ -379,5 +447,79 @@ mod tests {
             .await;
         assert_eq!(s.unassigned, 1);
         assert_eq!(t.calls.load(Ordering::SeqCst), 2);
+    }
+
+    async fn stub_wake_status(
+        status: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = format!(
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+        (format!("http://127.0.0.1:{port}"), h)
+    }
+
+    #[tokio::test]
+    async fn unknown_class_404_drops_the_entry_instead_of_retrying_forever() {
+        let index = Arc::new(AlarmIndex::open(None));
+        seed(&index, Some(100));
+        let (base, server) = stub_wake_status(
+            "404 Not Found",
+            r#"{"delivered":false,"error":{"code":"OF_DO_ALARM_UNKNOWN_CLASS","message":"class is not declared"}}"#,
+        )
+        .await;
+        let transport =
+            HttpAlarmWake::new(&[("pod-0".into(), base)], Duration::from_secs(3)).unwrap();
+        let waker = AlarmWaker::new(index.clone()).with_cooldown(Duration::from_secs(1));
+
+        let now = Instant::now();
+        let s = waker.tick(&assignments(), &transport, now, 100).await;
+        assert_eq!((s.sent, s.failed), (1, 1));
+        assert!(index.due(100).is_empty());
+        assert_eq!(index.snapshot().len(), 0);
+
+        let s = waker
+            .tick(
+                &assignments(),
+                &transport,
+                now + Duration::from_secs(60),
+                100,
+            )
+            .await;
+        assert_eq!((s.due, s.sent), (0, 0));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn other_404_errors_do_not_drop_entries() {
+        let index = Arc::new(AlarmIndex::open(None));
+        seed(&index, Some(100));
+        let (base, server) = stub_wake_status(
+            "404 Not Found",
+            r#"{"delivered":false,"error":{"code":"OF_DO_ALARM_UNKNOWN_TENANT","message":"tenant is not running"}}"#,
+        )
+        .await;
+        let transport =
+            HttpAlarmWake::new(&[("pod-0".into(), base)], Duration::from_secs(3)).unwrap();
+        let waker = AlarmWaker::new(index.clone()).with_cooldown(Duration::from_secs(1));
+
+        let s = waker
+            .tick(&assignments(), &transport, Instant::now(), 100)
+            .await;
+        assert_eq!((s.sent, s.failed), (1, 1));
+        assert_eq!(index.due(100).len(), 1);
+        assert_eq!(index.snapshot().len(), 1);
+        server.await.unwrap();
     }
 }

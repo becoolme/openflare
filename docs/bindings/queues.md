@@ -53,6 +53,11 @@ are rejected at config load.
   as its dispatch lease, posts to `of-host` `/v1/queue/dispatch`, which
   reaches `facade-qconsumer` over `sock-qconsumer-<workerId>` and calls
   the worker's `queue(batch)` handler via `Fetcher.queue()`.
+  An idle queue is polled with a read-only backlog hint instead of a
+  claim, so it does not write a lease renewal or a WAL segment per tick;
+  while work is outstanding the lease is renewed only near its expiry.
+  Each queue has its own dispatcher lock, so one slow `of-sql` call does
+  not delay the other queues or their settlement.
 - Settlement mirrors Cloudflare's per-message precedence: an explicit
   `ack()` remains acknowledged when a later message fails or the handler
   returns an error. `ackAll()` has the same precedence at batch scope --

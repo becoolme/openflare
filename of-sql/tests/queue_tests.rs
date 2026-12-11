@@ -11,6 +11,7 @@ use of_sql::queue::{
     IncomingMsg, QueueBackend, QueueError, QueueId, SqliteQueueBackend, BATCH_MAX_BYTES,
     BATCH_MAX_MSGS, CLAIM_MAX, DELAY_MAX_SECS, MESSAGE_RETENTION_MS, MSG_MAX_BYTES,
 };
+use of_sql::service::{ServiceAuth, AUTH_HEADER};
 use of_sql::wire::{self, AppState};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -611,6 +612,34 @@ async fn oneshot(
     )
 }
 
+async fn oneshot_signed(
+    app: axum::Router,
+    auth: &ServiceAuth,
+    method: &str,
+    uri: &str,
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    use tower::ServiceExt;
+    let raw = body.to_string();
+    let token = auth.sign(method, uri, raw.as_bytes(), None, None);
+    let req = axum::http::Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .header(AUTH_HEADER, token)
+        .body(axum::body::Body::from(raw))
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    let status = res.status().as_u16();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 22)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(serde_json::json!({})),
+    )
+}
+
 #[tokio::test]
 async fn wire_send_claim_ack_metrics_roundtrip() {
     let tmp = TempDir::new().unwrap();
@@ -700,6 +729,53 @@ async fn wire_send_claim_ack_metrics_roundtrip() {
         (200, Some(0)),
         "{body}"
     );
+}
+
+/// The dispatcher's idle probe must be reachable through the real router and
+/// must not commit: a 404 or a write here turns every idle tick into a lease
+/// renewal (the regression this route exists to prevent).
+#[tokio::test]
+async fn wire_backlog_is_a_non_committing_dispatch_hint() {
+    let tmp = TempDir::new().unwrap();
+    let auth = ServiceAuth::new(b"queue-test-secret".to_vec());
+    let state = AppState::new(tmp.path().join("dbs"), [7u8; 32]).with_auth(auth.clone());
+    let registry = state.registry.clone();
+    let app = wire::app(state);
+    let q = "b".repeat(26);
+
+    let (code, body) = oneshot_signed(
+        app.clone(),
+        &auth,
+        "POST",
+        &format!("/queues/{q}/send"),
+        serde_json::json!({"messages":[
+            {"id":"b1","body":hex::encode(b"hi"),"contentType":"text","delaySecs":0}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+
+    let engine = registry.get(Queue, &q).unwrap();
+    let before = engine.commit_lsn();
+    let (code, body) = oneshot_signed(
+        app,
+        &auth,
+        "POST",
+        &format!("/queues/{q}/backlog"),
+        serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+    assert_eq!(body["visibleCount"].as_u64(), Some(1), "{body}");
+    assert_eq!(engine.commit_lsn(), before, "backlog must not commit");
 }
 
 // ---------- T37r: ResourceKind namespace separation ----------

@@ -203,6 +203,39 @@ async fn run() -> ExitCode {
         });
     }
 
+    // Issue #394: checkpoints queue superseded segments/snapshots for a bounded
+    // background GC sweep. Draining here (off the writer lock) keeps object-store
+    // usage proportional to database size instead of process uptime.
+    {
+        let reg = state.registry.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(of_sql::engine::ORPHAN_GC_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let r = reg.clone();
+                let report = tokio::task::spawn_blocking(move || r.gc_orphans_round()).await;
+                match report {
+                    Ok(rep) if rep.failed > 0 => tracing::warn!(
+                        databases = rep.databases,
+                        deleted = rep.deleted,
+                        failed = rep.failed,
+                        requeued = rep.requeued,
+                        "orphan gc round finished with isolated failures"
+                    ),
+                    Ok(rep) if rep.deleted > 0 => tracing::info!(
+                        databases = rep.databases,
+                        deleted = rep.deleted,
+                        requeued = rep.requeued,
+                        "orphan gc round reclaimed superseded objects"
+                    ),
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(%e, "orphan gc round panicked/join failed"),
+                }
+            }
+        });
+    }
+
     // metrics internal listener.
     if let Some(addr) = &config.metrics_listen {
         let addr: std::net::SocketAddr = addr.parse().expect("validated");
