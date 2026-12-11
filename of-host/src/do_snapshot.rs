@@ -182,7 +182,11 @@ fn upload_staged(
 /// pruned above a 2 GiB total-backup safety cap).
 /// `allow_replace` is only a stale-provenance HINT (used by the
 /// supervisor when the dir's recorded lease-epoch is older than the
-/// snapshot's epoch). It never bypasses classification: Corrupt and
+/// snapshot's epoch, or older than the placement record's last
+/// writer epoch — lineage X->Y->X, where the snapshot epoch alone
+/// equals the returning dir's stamp while a later writer Y, who
+/// never committed a snapshot, owns the newest commits; see the
+/// switch pipeline). It never bypasses classification: Corrupt and
 /// byte-identical Intact dirs may be replaced, but Live/Newer data is
 /// ambiguous — the marker may itself be stale because an earlier
 /// marker write failed — so restore returns [`DoSnapOp::AmbiguousLocal`]
