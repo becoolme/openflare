@@ -142,7 +142,7 @@ USAGE:
   of containers build-env set <name> KEY --secret [--profile <name>]   (secret value on stdin)
   of containers build-env delete <name> KEY [--profile <name>]
   of containers create <name> --image <ref> --port <name:port[:http|tcp]>...
-           [--env K=V]... [--var K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>]
+           [--env K=V]... [--var K=V]... [--secret-file <path|->] [--instance <preset>] [--replicas <n>]
            [--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>]
            [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>] [--profile <name>]
            (or: of containers create <name> --file <json|-> [--profile <name>])   (control plane)
@@ -5446,7 +5446,7 @@ const CONTAINERS_USAGE: &str = concat!(
     "build-env list <name>|build-env set <name> KEY=VALUE|build-env set <name> KEY --secret|",
     "build-env delete <name> KEY|",
     "create <name> --image <ref> --port <name:port[:http|tcp]>... [--env K=V]... ",
-    "[--secret K=V]... [--instance <preset>] [--replicas <n>] ",
+    "[--secret-file <path|->] [--instance <preset>] [--replicas <n>] ",
     "[--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>] ",
     "[--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]|",
     "create <name> --file <json|->|delete <name> [--purge-volumes]|restart <name>|",
@@ -5497,7 +5497,8 @@ fn parse_container_port(spec: &str) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// repeatable `--env`/`--secret` KEY=VALUE.
+/// repeatable `--env`/`--var` KEY=VALUE. Secret values use
+/// `--secret-file` instead so they never appear in argv.
 fn parse_container_env(spec: &str, flag: &str) -> Result<serde_json::Value, String> {
     let Some((name, value)) = spec.split_once('=') else {
         return Err(format!("{flag} '{spec}' must be KEY=VALUE"));
@@ -5506,6 +5507,74 @@ fn parse_container_env(spec: &str, flag: &str) -> Result<serde_json::Value, Stri
         return Err(format!("{flag} '{spec}' has an empty key"));
     }
     Ok(serde_json::json!({ "name": name, "value": value }))
+}
+
+const CONTAINER_SECRET_MAX_ENTRIES: usize = 256;
+const CONTAINER_SECRET_VALUE_MAX_BYTES: usize = 32 * 1024;
+
+fn parse_container_secret_entries(text: &str) -> Result<Vec<serde_json::Value>, String> {
+    let entries = of_local::devvars::parse(text)
+        .map_err(|e| format!("container secret file is invalid: {e}"))?;
+    if entries.is_empty() {
+        return Err("container secret file must contain at least one KEY=VALUE entry".into());
+    }
+    if entries.len() > CONTAINER_SECRET_MAX_ENTRIES {
+        return Err(format!(
+            "container secret file accepts at most {CONTAINER_SECRET_MAX_ENTRIES} entries"
+        ));
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for (name, value) in entries {
+        if name.len() > 128 {
+            return Err("container secret names must be at most 128 bytes".into());
+        }
+        if value.is_empty() {
+            return Err(format!("container secret '{name}' has an empty value"));
+        }
+        if value.len() > CONTAINER_SECRET_VALUE_MAX_BYTES || value.contains('\0') {
+            return Err(format!(
+                "container secret '{name}' value must be at most {CONTAINER_SECRET_VALUE_MAX_BYTES} bytes without NUL"
+            ));
+        }
+        out.push(serde_json::json!({ "name": name, "value": value }));
+    }
+    Ok(out)
+}
+
+fn read_container_secret_file(path: &str) -> Result<Vec<serde_json::Value>, String> {
+    let text = if path == "-" {
+        read_bounded_stdin_utf8(
+            PLANE_JSON_BODY_MAX_BYTES,
+            "container secret file from stdin",
+        )?
+    } else {
+        read_bounded_file_utf8(
+            Path::new(path),
+            PLANE_JSON_BODY_MAX_BYTES,
+            "container secret file",
+        )?
+    };
+    parse_container_secret_entries(&text)
+}
+
+fn reject_container_create_argv_secret(args: &[String]) -> Result<(), String> {
+    if resource_option_args(args)
+        .iter()
+        .any(|token| token.as_str() == "--secret" || token.starts_with("--secret="))
+    {
+        return Err(
+            "container secret values must not be passed in argv; use --secret-file <path|->".into(),
+        );
+    }
+    Ok(())
+}
+
+fn redact_container_create_error(error: String, secret_values: &[String]) -> String {
+    let mut redacted = error;
+    for value in secret_values.iter().filter(|value| !value.is_empty()) {
+        redacted = redacted.replace(value, "<redacted>");
+    }
+    redacted
 }
 
 fn parse_container_build_arg(spec: &str) -> Result<(String, String), String> {
@@ -6352,6 +6421,9 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
     if !arity_ok {
         return Err(CONTAINERS_USAGE.into());
     }
+    if action == "create" {
+        reject_container_create_argv_secret(args)?;
+    }
     // Strict option syntax per action; everything else fails closed.
     let (value_options, bare_options): (&[&str], &[&str]) = match action {
         "create" => (
@@ -6362,7 +6434,7 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                 "--port",
                 "--env",
                 "--var",
-                "--secret",
+                "--secret-file",
                 "--instance",
                 "--replicas",
                 "--volume",
@@ -6400,14 +6472,7 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         value_options,
         bare_options,
         "of containers",
-        &[
-            "--port",
-            "--env",
-            "--var",
-            "--secret",
-            "--volume",
-            "--build-arg",
-        ],
+        &["--port", "--env", "--var", "--volume", "--build-arg"],
     )?;
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/teams/{team}/containers");
@@ -6483,7 +6548,7 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                     "--port",
                     "--env",
                     "--var",
-                    "--secret",
+                    "--secret-file",
                     "--instance",
                     "--replicas",
                     "--volume",
@@ -6538,10 +6603,10 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                     .chain(repeated_flags(args, "--var"))
                     .map(|spec| parse_container_env(spec, "--env"))
                     .collect::<Result<_, _>>()?;
-                let secrets: Vec<serde_json::Value> = repeated_flags(args, "--secret")
-                    .into_iter()
-                    .map(|spec| parse_container_env(spec, "--secret"))
-                    .collect::<Result<_, _>>()?;
+                let secrets = match arg(args, "--secret-file") {
+                    Some(path) => read_container_secret_file(path)?,
+                    None => Vec::new(),
+                };
                 let volumes: Vec<serde_json::Value> = repeated_flags(args, "--volume")
                     .into_iter()
                     .map(parse_container_volume)
@@ -6591,7 +6656,23 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                 }
                 body
             };
-            print_json(&client.post(&base, body).await?)
+            let secret_values: Vec<String> = body
+                .get("secrets")
+                .and_then(|entries| entries.as_array())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| entry.get("value").and_then(|value| value.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            print_json(
+                &client
+                    .post(&base, body)
+                    .await
+                    .map_err(|e| redact_container_create_error(e, &secret_values))?,
+            )
         }
         "source" => {
             let subaction = pos.get(1).expect("arity checked").as_str();
@@ -9938,13 +10019,69 @@ mod tests {
 
     #[test]
     fn container_build_env_secret_is_an_action_local_bare_flag() {
-        let create = argv(&["create", "web", "--secret", "TOKEN=value"]);
+        let create = argv(&["create", "web", "--secret-file", "-"]);
         assert_eq!(positional(&create), vec!["create", "web"]);
         let build_env = argv(&["build-env", "set", "web", "NPM_TOKEN", "--secret"]);
         assert_eq!(
             positional_with_bare(&build_env, &["--secret"]),
             vec!["build-env", "set", "web", "NPM_TOKEN"]
         );
+    }
+
+    #[test]
+    fn container_create_secret_file_entries_are_bounded_without_value_leaks() {
+        let entries =
+            parse_container_secret_entries("TOKEN=shh\nexport SECOND='two words'\n").unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                serde_json::json!({"name": "SECOND", "value": "two words"}),
+                serde_json::json!({"name": "TOKEN", "value": "shh"}),
+            ]
+        );
+        assert!(parse_container_secret_entries("# no entries\n")
+            .unwrap_err()
+            .contains("at least one"));
+        let malformed = parse_container_secret_entries("TOKEN=shh\nBROKEN\n").unwrap_err();
+        assert!(malformed.contains("line 2"), "{malformed}");
+        assert!(!malformed.contains("shh"), "{malformed}");
+        assert!(parse_container_secret_entries("TOKEN=\n")
+            .unwrap_err()
+            .contains("empty value"));
+        assert!(parse_container_secret_entries("TOKEN=a\0b\n")
+            .unwrap_err()
+            .contains("without NUL"));
+        let oversized = format!(
+            "TOKEN={}\n",
+            "x".repeat(CONTAINER_SECRET_VALUE_MAX_BYTES + 1)
+        );
+        assert!(parse_container_secret_entries(&oversized)
+            .unwrap_err()
+            .contains("at most"));
+        let redacted = redact_container_create_error(
+            "plane echoed shh back".to_string(),
+            &["shh".to_string()],
+        );
+        assert_eq!(redacted, "plane echoed <redacted> back");
+    }
+
+    #[test]
+    fn container_create_rejects_legacy_secret_argv_without_echoing_it() {
+        for args in [
+            argv(&["create", "web", "--secret", "TOKEN=needless-secret"]),
+            argv(&["create", "web", "--secret=TOKEN=needless-secret"]),
+        ] {
+            let err = reject_container_create_argv_secret(&args).unwrap_err();
+            assert!(err.contains("must not be passed in argv"), "{err}");
+            assert!(!err.contains("needless-secret"), "{err}");
+        }
+        assert!(reject_container_create_argv_secret(&argv(&[
+            "create",
+            "web",
+            "--secret-file",
+            "-",
+        ]))
+        .is_ok());
     }
 
     #[test]

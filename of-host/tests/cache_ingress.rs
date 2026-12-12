@@ -215,6 +215,34 @@ async fn deception_armor_refuses_unknown_or_missing_extension() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multiple_vary_field_lines_isolate_cookie_variants() {
+    let h = CacheHarness::new("v1", false).await;
+    let emit = "cache-control=max-age=60,vary=accept-encoding,vary=cookie";
+    let req = |cookie: &'static str| {
+        [
+            ("accept-encoding", "gzip"),
+            ("cookie", cookie),
+            ("x-stub-emit-header", emit),
+        ]
+    };
+
+    let (status, headers, _) = http_get(h.addr(), "app.example.com", "/", &req("user=a")).await;
+    assert_eq!(status, 200);
+    assert_eq!(status_of(&headers), "MISS", "{headers:?}");
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/", &req("user=a")).await;
+    assert_eq!(status_of(&headers), "HIT", "{headers:?}");
+
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/", &req("user=b")).await;
+    assert_eq!(
+        status_of(&headers),
+        "MISS",
+        "the second Vary field line must keep cookie variants isolated: {headers:?}"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_cookie_bypasses_and_never_stores() {
     let h = CacheHarness::new("v1", false).await;
     let emit = "cache-control=max-age=60,set-cookie=a=b";
