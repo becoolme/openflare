@@ -90,14 +90,11 @@ pub fn entry_matches(entry: &Entry, req: &HeaderMap) -> bool {
 pub fn classify_entry(entry: Entry, now: SystemTime) -> Lookup {
     let age = now.duration_since(entry.stored_at).unwrap_or_default();
     let has_swr = entry.swr_for > std::time::Duration::ZERO;
-    if entry.no_cache && !has_swr {
+    if entry.no_cache {
         return Lookup::Expired;
     }
     if age >= entry.fresh_for && has_swr && age < entry.fresh_for + entry.swr_for {
         return Lookup::Updating(entry);
-    }
-    if entry.no_cache {
-        return Lookup::Expired;
     }
     if age >= entry.fresh_for {
         if age < entry.fresh_for + entry.stale_for {
@@ -1075,6 +1072,20 @@ mod tests {
             Lookup::Expired
         ));
     }
+
+    #[test]
+    fn no_cache_with_swr_classifies_expired() {
+        let mut e = entry();
+        e.stored_at = SystemTime::now() - Duration::from_secs(5);
+        e.fresh_for = Duration::ZERO;
+        e.swr_for = Duration::from_secs(10);
+        e.no_cache = true;
+        assert!(matches!(
+            classify_entry(e, SystemTime::now()),
+            Lookup::Expired
+        ));
+    }
+
     #[test]
     fn shared_record_roundtrip() {
         let mut e = entry();
