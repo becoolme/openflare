@@ -7,6 +7,7 @@ use crate::egress_guard::PublicOnlyResolver;
 use serde::Deserialize;
 use std::{
     collections::HashMap,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -34,6 +35,7 @@ struct Mount {
 pub struct MountedR2 {
     default: Arc<dyn R2Provider>,
     url: Option<String>,
+    token_path: PathBuf,
     http: reqwest::Client,
     clients: Mutex<ClientCache<Arc<S3R2Provider>>>,
     /// SSE-C keys of unfinished multipart uploads, shared by every
@@ -182,6 +184,9 @@ impl MountedR2 {
         Self {
             default,
             url: std::env::var("OF_R2_MOUNTS_URL").ok(),
+            token_path: std::env::var_os("OF_R2_MOUNTS_TOKEN_FILE")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| "/run/of/secrets/cell-token".into()),
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
@@ -199,6 +204,15 @@ impl MountedR2 {
         self.max_object_bytes = max_object_bytes;
         self
     }
+
+    /// Point mount lookups at a fixed service and token file (tests).
+    #[cfg(test)]
+    fn with_mounts_service(mut self, url: String, token_path: PathBuf) -> Self {
+        self.url = Some(url);
+        self.token_path = token_path;
+        self
+    }
+
     async fn resolve(&self, ctx: &BindingContext) -> Result<Arc<dyn R2Provider>, ProviderError> {
         let BindingResource::R2Bucket { name } = ctx.resource() else {
             return Err(ProviderError::Internal);
@@ -208,8 +222,6 @@ impl MountedR2 {
         }
         let unavailable = || ProviderError::R2ProviderUnavailable(None);
         let url = self.url.as_ref().ok_or_else(unavailable)?;
-        let path = std::env::var("OF_R2_MOUNTS_TOKEN_FILE")
-            .unwrap_or_else(|_| "/run/of/secrets/cell-token".into());
         let base = reqwest::Url::parse(url).map_err(|_| unavailable())?;
         if base.scheme() != "https"
             && !(base.scheme() == "http"
@@ -218,7 +230,7 @@ impl MountedR2 {
             return Err(unavailable());
         }
         let token = of_securefs::load_service_secret(
-            std::path::Path::new(&path),
+            &self.token_path,
             of_securefs::SecretPurpose::Credential,
         )
         .map_err(|_| unavailable())?;
@@ -241,23 +253,35 @@ impl MountedR2 {
         if let Some(provider) = cache.get(owner, name, &m.version) {
             return Ok(provider);
         }
-        let custom_endpoint = if m.kind == "s3" {
+        let operator_endpoint = if m.kind == "s3" {
             std::env::var("OF_R2_MOUNT_S3_ENDPOINT").ok()
         } else {
             None
         };
-        let scan_uploads_locally = custom_endpoint.is_some();
+        let scan_uploads_locally = operator_endpoint.is_some();
         // The operator override is trusted as configured (it may be an
-        // in-cluster store); a tenant-supplied endpoint is held to the
-        // public-only policy on every connection.
-        let guard = if custom_endpoint.is_some() {
+        // in-cluster store). A tenant-supplied endpoint must satisfy the
+        // shared object-store endpoint policy — https with no credentials,
+        // query, fragment or path — so the signed request and object body
+        // are never sent over cleartext HTTP.
+        let endpoint = match operator_endpoint {
+            Some(endpoint) => endpoint,
+            None => {
+                of_objstore::endpoint::validate_object_store_endpoint(&m.endpoint, false)
+                    .map_err(|_| unavailable())?;
+                m.endpoint
+            }
+        };
+        // A tenant-supplied endpoint is held to the public-only policy on
+        // every connection.
+        let guard = if scan_uploads_locally {
             None
         } else {
             Some(self.resolver.clone())
         };
         let provider = S3R2Provider::mounted(
             S3Config {
-                endpoint: custom_endpoint.unwrap_or(m.endpoint),
+                endpoint,
                 region: m.region,
                 bucket: m.bucket,
                 access_key: m.access_key_id,
@@ -441,5 +465,120 @@ mod tests {
         assert!(m.max_object_bytes < 5 * 1024 * 1024 * 1024);
         let m = MountedR2::new(backend).with_max_object_bytes(8 * 1024 * 1024);
         assert_eq!(m.max_object_bytes, 8 * 1024 * 1024);
+    }
+
+    fn mount_ctx(name: &str) -> BindingContext {
+        BindingContext::grant(
+            "tenant-fixture".to_string(),
+            "w-fixture".to_string(),
+            "v-fixture".to_string(),
+            "w-fixture~BUCKET".to_string(),
+            "BUCKET".to_string(),
+            BindingResource::R2Bucket {
+                name: name.to_string(),
+            },
+            crate::context::Permissions {
+                read: true,
+                write: true,
+            },
+            1,
+            1,
+            tokio::time::Instant::now() + Duration::from_secs(5),
+        )
+    }
+
+    /// Local mount service returning one record for every lookup. The
+    /// returned counter is the number of mount-record lookups.
+    fn mount_service(endpoint: &str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let record = serde_json::json!({
+            "type": "s3",
+            "endpoint": endpoint,
+            "region": "auto",
+            "bucket": "physical",
+            "prefix": "pfx/",
+            "accessKeyId": "ak",
+            "secretAccessKey": "sk",
+            "version": "v1",
+        })
+        .to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let counter = lookups.clone();
+        std::thread::spawn(move || {
+            for conn in listener.incoming() {
+                let Ok(mut stream) = conn else { continue };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut request = [0u8; 4096];
+                let _ = stream.read(&mut request);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    record.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(record.as_bytes());
+            }
+        });
+        (format!("http://{addr}"), lookups)
+    }
+
+    fn mount_token() -> tempfile::NamedTempFile {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut token = tempfile::NamedTempFile::new().unwrap();
+        token
+            .write_all(b"0123456789abcdef0123456789abcdef")
+            .unwrap();
+        token.flush().unwrap();
+        std::fs::set_permissions(token.path(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        token
+    }
+
+    #[tokio::test]
+    async fn tenant_mount_endpoint_must_be_https_before_a_client_is_built() {
+        use std::sync::atomic::Ordering;
+
+        let token = mount_token();
+        let token_path = token.path().to_path_buf();
+        let backend: Arc<dyn R2Provider> = Arc::new(super::super::memory::MemoryR2Provider::new());
+
+        // https passes the shared endpoint policy and is cached without
+        // any request to the object store.
+        let (url, lookups) = mount_service("https://s3.example.com");
+        let mounted = MountedR2::new(backend.clone()).with_mounts_service(url, token_path.clone());
+        let ctx = mount_ctx("ofp-00000000000000000000000001");
+        mounted
+            .resolve(&ctx)
+            .await
+            .expect("https endpoint accepted");
+        assert_eq!(mounted.clients.lock().unwrap().len(), 1);
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+
+        // A tenant-supplied cleartext endpoint is refused before a client
+        // exists: no object request is issued and nothing is cached.
+        let (url, lookups) = mount_service("http://s3.example.com:9000");
+        let mounted = MountedR2::new(backend).with_mounts_service(url, token_path);
+        let ctx = mount_ctx("ofp-00000000000000000000000002");
+        assert!(matches!(
+            mounted.head(&ctx, "k").await,
+            Err(ProviderError::R2ProviderUnavailable(_))
+        ));
+        assert!(matches!(
+            mounted
+                .put(&ctx, "k", b"payload", &R2PutOptions::default())
+                .await,
+            Err(ProviderError::R2ProviderUnavailable(_))
+        ));
+        assert!(matches!(
+            mounted.delete(&ctx, &["k".to_string()]).await,
+            Err(ProviderError::R2ProviderUnavailable(_))
+        ));
+        assert_eq!(mounted.clients.lock().unwrap().len(), 0);
+        assert_eq!(lookups.load(Ordering::SeqCst), 3);
     }
 }
