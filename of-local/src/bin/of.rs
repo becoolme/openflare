@@ -5628,15 +5628,21 @@ fn valid_github_repository(value: &str) -> bool {
     valid_owner && valid_name && !name.contains('/')
 }
 
+/// Strict subset of the `git check-ref-format --branch` grammar, without
+/// shelling out to Git. The leading-dash rejection stops an option-like value
+/// from reaching a downstream Git command that forgot a `--` separator; the
+/// rest mirrors Git's ref grammar so the CLI never forwards a name Git rejects.
 fn valid_container_git_branch(value: &str) -> bool {
     if value.is_empty()
         || value.encode_utf16().count() > 255
+        || value.starts_with('-')
         || value.chars().any(|c| c.is_whitespace() || c.is_control())
         || value
             .chars()
             .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | ']' | '\\'))
         || value.starts_with('/')
         || value.ends_with('/')
+        || value.ends_with('.')
         || value.contains("//")
         || value.contains("..")
         || value.contains("@{")
@@ -9090,6 +9096,56 @@ mod tests {
             duplicate.contains("duplicate --build-arg key"),
             "{duplicate}"
         );
+    }
+
+    #[test]
+    fn container_source_connect_rejects_option_like_and_malformed_branches() {
+        let connect = |branch: &str| {
+            container_source_connect_body(&argv(&[
+                "source",
+                "connect",
+                "web",
+                "--installation",
+                "1",
+                "--repo",
+                "owner/repo",
+                "--branch",
+                branch,
+            ]))
+        };
+
+        // A branch beginning with '-' is read as a Git option by any
+        // downstream command that does not put the value after '--'. The
+        // body builder must fail before the request is sent, so no binding
+        // is created, replaced or looked up for these values.
+        for branch in [
+            "-main",
+            "--upload-pack=evil",
+            "-",
+            "release/topic.",
+            "feature/.hidden",
+            "feature/topic.lock",
+            "feature/topic.lock/sub",
+            "feature/topic@{1}",
+        ] {
+            let err = connect(branch).expect_err(branch);
+            assert!(err.contains("--branch"), "{branch}: {err}");
+        }
+
+        for branch in [
+            "main",
+            "release/2026-12",
+            "feature/login",
+            "refs/heads/main",
+            "v1.0",
+            "a-",
+        ] {
+            let body = connect(branch).unwrap_or_else(|err| panic!("{branch}: {err}"));
+            assert_eq!(
+                body.get("branch").and_then(serde_json::Value::as_str),
+                Some(branch)
+            );
+        }
     }
 
     #[test]
