@@ -14,6 +14,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::time::Instant;
 
 use crate::purge::PurgeOutcome;
 
@@ -40,6 +41,12 @@ const MAX_OPEN_CONNS: usize = 64;
 const MAX_VEC0_K: usize = 4096;
 const VEC0_KNN_SQL: &str = "SELECT rowid, distance FROM vecs \
      WHERE embedding MATCH ?1 AND k = ?2 ORDER BY distance";
+/// How often a long loop in the blocking store checks the request
+/// deadline. A clock read per row would sit on the hot scan path;
+/// every 64 rows bounds the overshoot after expiry to a handful of
+/// rows while still releasing the index lock -- and, via the
+/// dispatch timeout, the shared permits -- promptly.
+const DEADLINE_CHECK_INTERVAL: usize = 64;
 
 // `sqlite3_auto_extension` — declared directly rather than via
 // `rusqlite::ffi`: with `loadable_extension` enabled rusqlite's
@@ -265,6 +272,25 @@ fn vec_err(code: u32, error: impl Into<String>) -> (u16, Value) {
     (400, json!({ "code": code, "error": error.into() }))
 }
 
+/// Deadline exceeded inside the blocking store. The status mirrors
+/// the facade's own backend-timeout shape (504 + code 3059) so a
+/// cooperative store abort and a dispatch-level timeout surface
+/// identically to callers.
+fn deadline_err() -> (u16, Value) {
+    (
+        504,
+        json!({ "code": 3059, "error": "vectorize operation timed out; retry" }),
+    )
+}
+
+fn check_deadline(deadline: Instant) -> Result<(), (u16, Value)> {
+    if Instant::now() >= deadline {
+        Err(deadline_err())
+    } else {
+        Ok(())
+    }
+}
+
 impl VectorizeStore {
     /// `root` must be `0700` — created if absent (service-owned dir),
     /// matching the `[vectorize] dir` config contract. An existing
@@ -425,7 +451,14 @@ impl VectorizeStore {
         Ok(ix)
     }
 
-    /// One op, blocking — callers wrap in `spawn_blocking`.
+    /// One op, blocking — callers wrap in `spawn_blocking` and bound
+    /// the await by the request budget. `deadline` is the same budget
+    /// as an absolute instant: it is checked before any index work,
+    /// again after the index lock wait, and periodically inside the
+    /// long loops (exact scan, batch mutations, id lookups/deletes)
+    /// so an expired request stops consuming the blocking thread —
+    /// and the index lock — instead of scanning to completion.
+    #[allow(clippy::too_many_arguments)]
     pub fn op(
         &self,
         tenant: &str,
@@ -434,7 +467,11 @@ impl VectorizeStore {
         metric: &str,
         op: &str,
         body: &[u8],
+        deadline: Instant,
     ) -> (u16, Value) {
+        if let Err(e) = check_deadline(deadline) {
+            return e;
+        }
         let Some(metric) = Metric::parse(metric) else {
             return vec_err(3102, "unknown index metric");
         };
@@ -443,13 +480,16 @@ impl VectorizeStore {
             Err(e) => return e,
         };
         let mut ix = lock_recoverable(&ix.inner);
+        if let Err(e) = check_deadline(deadline) {
+            return e;
+        }
         let r = match op {
             "info" => ix.info(),
-            "query" => ix.query(body),
-            "insert" => ix.mutate(body, false),
-            "upsert" => ix.mutate(body, true),
-            "getByIds" => ix.get_by_ids(body),
-            "deleteByIds" => ix.delete(body),
+            "query" => ix.query(body, deadline),
+            "insert" => ix.mutate(body, false, deadline),
+            "upsert" => ix.mutate(body, true, deadline),
+            "getByIds" => ix.get_by_ids(body, deadline),
+            "deleteByIds" => ix.delete(body, deadline),
             _ => return vec_err(3000, "unsupported vectorize op"),
         };
         r.unwrap_or_else(|e| e)
@@ -677,7 +717,12 @@ impl Index {
     }
 
     /// `{vectors:[…]}` insert (replace=false) / upsert (replace=true).
-    fn mutate(&mut self, body: &[u8], replace: bool) -> Result<(u16, Value), (u16, Value)> {
+    fn mutate(
+        &mut self,
+        body: &[u8],
+        replace: bool,
+        deadline: Instant,
+    ) -> Result<(u16, Value), (u16, Value)> {
         let parsed: Value =
             serde_json::from_slice(body).map_err(|_| vec_err(3000, "malformed request body"))?;
         let vectors = parsed
@@ -692,6 +737,9 @@ impl Index {
             .transaction()
             .map_err(|_| vec_err(3100, "index write failed"))?;
         for v in vectors {
+            // Returning here drops `tx` uncommitted, rolling the
+            // partial batch back: an expired request mutates nothing.
+            check_deadline(deadline)?;
             let id = v
                 .get("id")
                 .and_then(|x| x.as_str())
@@ -777,7 +825,12 @@ impl Index {
         Ok((200, json!({ "mutationId": mutation_id })))
     }
 
-    fn vec0_candidates(&self, qvec: &[f32], top_k: usize) -> Result<Vec<ScoredRow>, (u16, Value)> {
+    fn vec0_candidates(
+        &self,
+        qvec: &[f32],
+        top_k: usize,
+        deadline: Instant,
+    ) -> Result<Vec<ScoredRow>, (u16, Value)> {
         let query_json = serde_json::to_string(qvec).unwrap();
         let mut stmt = self
             .conn
@@ -793,7 +846,10 @@ impl Index {
         drop(stmt);
 
         let mut scored = Vec::with_capacity(hits.len());
-        for (rowid, _) in hits {
+        for (i, (rowid, _)) in hits.into_iter().enumerate() {
+            if i.is_multiple_of(DEADLINE_CHECK_INTERVAL) {
+                check_deadline(deadline)?;
+            }
             let (vid, meta, vals): (String, String, Vec<u8>) = self
                 .conn
                 .query_row(
@@ -814,6 +870,7 @@ impl Index {
         Ok(scored)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn exact_candidates(
         &self,
         qvec: &[f32],
@@ -822,6 +879,7 @@ impl Index {
         top_k: usize,
         return_values: bool,
         return_metadata: bool,
+        deadline: Instant,
     ) -> Result<Vec<ScoredRow>, (u16, Value)> {
         // Candidates = namespace filter (if any), else the full index.
         // Rows are streamed one at a time; the heap below is the only
@@ -841,10 +899,16 @@ impl Index {
         .map_err(|_| vec_err(3100, "index read failed"))?;
 
         let mut heap = BinaryHeap::new();
+        check_deadline(deadline)?;
+        let mut scanned = 0usize;
         while let Some(row) = rows
             .next()
             .map_err(|_| vec_err(3100, "index read failed"))?
         {
+            scanned += 1;
+            if scanned.is_multiple_of(DEADLINE_CHECK_INTERVAL) {
+                check_deadline(deadline)?;
+            }
             let rowid: i64 = row.get(0).map_err(|_| vec_err(3100, "index read failed"))?;
             let vid: String = row.get(1).map_err(|_| vec_err(3100, "index read failed"))?;
             let meta: String = row.get(2).map_err(|_| vec_err(3100, "index read failed"))?;
@@ -876,7 +940,7 @@ impl Index {
             .collect())
     }
 
-    fn query(&self, body: &[u8]) -> Result<(u16, Value), (u16, Value)> {
+    fn query(&self, body: &[u8], deadline: Instant) -> Result<(u16, Value), (u16, Value)> {
         let parsed: Value =
             serde_json::from_slice(body).map_err(|_| vec_err(3000, "malformed request body"))?;
         let top_k = parsed
@@ -921,7 +985,7 @@ impl Index {
         };
 
         let mut scored = if use_vec0 {
-            self.vec0_candidates(&qvec, top_k)?
+            self.vec0_candidates(&qvec, top_k, deadline)?
         } else {
             self.exact_candidates(
                 &qvec,
@@ -930,6 +994,7 @@ impl Index {
                 top_k,
                 return_values,
                 return_metadata != "none",
+                deadline,
             )?
         };
         // Score = CF semantics: cosine → similarity in [-1,1];
@@ -956,7 +1021,7 @@ impl Index {
         Ok((200, json!({ "count": count, "matches": matches })))
     }
 
-    fn get_by_ids(&self, body: &[u8]) -> Result<(u16, Value), (u16, Value)> {
+    fn get_by_ids(&self, body: &[u8], deadline: Instant) -> Result<(u16, Value), (u16, Value)> {
         let parsed: Value =
             serde_json::from_slice(body).map_err(|_| vec_err(3000, "malformed request body"))?;
         let ids = parsed
@@ -968,6 +1033,7 @@ impl Index {
         }
         let mut out = Vec::with_capacity(ids.len());
         for id in ids {
+            check_deadline(deadline)?;
             let id = id
                 .as_str()
                 .ok_or_else(|| vec_err(3000, "ids must be strings"))?;
@@ -991,7 +1057,7 @@ impl Index {
         Ok((200, json!(out)))
     }
 
-    fn delete(&mut self, body: &[u8]) -> Result<(u16, Value), (u16, Value)> {
+    fn delete(&mut self, body: &[u8], deadline: Instant) -> Result<(u16, Value), (u16, Value)> {
         let parsed: Value =
             serde_json::from_slice(body).map_err(|_| vec_err(3000, "malformed request body"))?;
         let ids = parsed
@@ -1006,6 +1072,9 @@ impl Index {
             .transaction()
             .map_err(|_| vec_err(3100, "index write failed"))?;
         for id in ids {
+            // As in `mutate`: bailing drops `tx` uncommitted, so an
+            // expired request deletes nothing.
+            check_deadline(deadline)?;
             let id = id
                 .as_str()
                 .ok_or_else(|| vec_err(3000, "ids must be strings"))?;
@@ -1108,6 +1177,17 @@ mod tests {
         serde_json::to_vec(&v).unwrap()
     }
 
+    /// Generous deadline for tests that are not exercising expiry.
+    fn far_deadline() -> Instant {
+        Instant::now() + std::time::Duration::from_secs(30)
+    }
+
+    /// Already-expired deadline: a request whose operation budget was
+    /// spent before the store was reached.
+    fn expired_deadline() -> Instant {
+        Instant::now() - std::time::Duration::from_secs(1)
+    }
+
     fn mode(path: &Path) -> u32 {
         use std::os::unix::fs::PermissionsExt;
         std::fs::metadata(path).unwrap().permissions().mode() & 0o777
@@ -1126,6 +1206,7 @@ mod tests {
             "cosine",
             "insert",
             &body(json!({ "vectors": vectors })),
+            far_deadline(),
         )
     }
 
@@ -1149,6 +1230,7 @@ mod tests {
             "query",
             &body(json!({"vector":[1.0,0.0,0.0],"topK":2,"returnValues":true,
                          "returnMetadata":"all"})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out["count"], 2);
@@ -1179,6 +1261,7 @@ mod tests {
             "cosine",
             "upsert",
             &body(json!({"vectors":[{"id":"a","values":[0.0,1.0,0.0]}]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         let (s, out) = store.op(
@@ -1188,6 +1271,7 @@ mod tests {
             "cosine",
             "getByIds",
             &body(json!({"ids":["a"]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out[0]["values"], json!([0.0, 1.0, 0.0]));
@@ -1203,6 +1287,7 @@ mod tests {
             "cosine",
             "insert",
             &body(json!({"vectors":[{"id":"a","values":[1.0,2.0]}]})),
+            far_deadline(),
         );
         assert_eq!(s, 400);
         assert_eq!(e["code"], 3010);
@@ -1213,6 +1298,7 @@ mod tests {
             "bogus",
             "insert",
             b"{}",
+            far_deadline(),
         );
         assert_eq!(s, 400);
     }
@@ -1235,6 +1321,7 @@ mod tests {
             "cosine",
             "query",
             &body(json!({"vector":[1.0,0.0,0.0],"topK":5,"namespace":"n1"})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out["count"], 2);
@@ -1246,6 +1333,7 @@ mod tests {
             "query",
             &body(json!({"vector":[1.0,0.0,0.0],"topK":5,
                          "filter":{"tier":{"$eq":"gold"}}})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out["count"], 1);
@@ -1265,6 +1353,7 @@ mod tests {
               {"id":"near","values":[1.0,0.0,0.0]},
               {"id":"far","values":[2.0,0.0,0.0]}
             ]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         let (s, out) = store.op(
@@ -1274,6 +1363,7 @@ mod tests {
             "euclidean",
             "query",
             &body(json!({"vector":[0.0,0.0,0.0],"topK":2})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out["matches"][0]["id"], "near");
@@ -1295,6 +1385,7 @@ mod tests {
               {"id":"big","values":[10.0,0.0,0.0]},
               {"id":"small","values":[1.0,0.0,0.0]}
             ]})),
+            far_deadline(),
         );
         let (s, out) = store.op(
             "t1",
@@ -1303,6 +1394,7 @@ mod tests {
             "dot-product",
             "query",
             &body(json!({"vector":[1.0,0.0,0.0],"topK":2})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         // CF: score = negative dot product; most negative first.
@@ -1325,6 +1417,7 @@ mod tests {
             "cosine",
             "query",
             &body(json!({"vectorId":"a","topK":2})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out["matches"][0]["id"], "a");
@@ -1335,6 +1428,7 @@ mod tests {
             "cosine",
             "deleteByIds",
             &body(json!({"ids":["a"]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert!(out.get("mutationId").is_some());
@@ -1345,6 +1439,7 @@ mod tests {
             "cosine",
             "getByIds",
             &body(json!({"ids":["a","b"]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out.as_array().unwrap().len(), 1);
@@ -1355,7 +1450,15 @@ mod tests {
     fn info_reports_count_and_dims() {
         let (_dir, store) = store();
         insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}]));
-        let (s, out) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
         assert_eq!(s, 200);
         assert_eq!(out["vectorCount"], 1);
         assert_eq!(out["dimensions"], 3);
@@ -1430,6 +1533,7 @@ mod tests {
             "euclidean",
             "info",
             b"",
+            far_deadline(),
         );
         assert_eq!(s, 400);
         assert_eq!(e["code"], 3101);
@@ -1451,7 +1555,15 @@ mod tests {
         drop(store);
 
         let reopened = VectorizeStore::new(root).unwrap();
-        let (s, _) = reopened.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        let (s, _) = reopened.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
         assert_eq!(s, 200);
     }
 
@@ -1476,6 +1588,7 @@ mod tests {
             "cosine",
             "insert",
             &body(json!({"vectors":[{"id":"a","values":[1.0,0.0,0.0]}]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         let (s, _) = store.op(
@@ -1485,9 +1598,18 @@ mod tests {
             "cosine",
             "insert",
             &body(json!({"vectors":[{"id":"a","values":[1.0,0.0,0.0]}]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
-        let (s, _) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        let (s, _) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
         assert_eq!(s, 200);
     }
 
@@ -1538,6 +1660,7 @@ mod tests {
             "cosine",
             "query",
             &body(json!({"vector":[1.0,0.0,0.0],"topK":10})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out["count"], 10);
@@ -1589,6 +1712,7 @@ mod tests {
                 "filter":{"group":{"$eq":"g"}},
                 "returnValues":true,
             })),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         let ids: Vec<&str> = out["matches"]
@@ -1615,6 +1739,7 @@ mod tests {
                 {"id":"near","values":[1.0,0.0,0.0]},
                 {"id":"mid","values":[2.0,0.0,0.0]}
             ]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         let (s, out) = store.op(
@@ -1624,6 +1749,7 @@ mod tests {
             "euclidean",
             "query",
             &body(json!({"vector":[0.0,0.0,0.0],"topK":2,"filter":{}})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out["matches"][0]["id"], "near");
@@ -1640,6 +1766,7 @@ mod tests {
                 {"id":"big","values":[10.0,0.0,0.0]},
                 {"id":"mid","values":[5.0,0.0,0.0]}
             ]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         let (s, out) = store.op(
@@ -1649,6 +1776,7 @@ mod tests {
             "dot-product",
             "query",
             &body(json!({"vector":[1.0,0.0,0.0],"topK":2})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(out["matches"][0]["id"], "big");
@@ -1672,7 +1800,15 @@ mod tests {
         );
         assert_eq!(s, 400);
         assert_eq!(e["code"], 3014);
-        let (s, out) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
         assert_eq!(s, 200);
         assert_eq!(out["vectorCount"], 0);
 
@@ -1698,9 +1834,18 @@ mod tests {
             "cosine",
             "upsert",
             &body(json!({"vectors":[{"id":"a","values":[0.5,0.0,0.0]}]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
-        let (s, out) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
         assert_eq!(s, 200);
         assert_eq!(out["vectorCount"], 2);
 
@@ -1711,6 +1856,7 @@ mod tests {
             "cosine",
             "deleteByIds",
             &body(json!({"ids":["b"]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         assert_eq!(
@@ -1738,13 +1884,22 @@ mod tests {
             "cosine",
             "upsert",
             &body(json!({"vectors":[{"id":"a","values":[0.5,0.0,0.0]}]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
 
         let (s, e) = insert(&store, json!([{"id":"b","values":[0.0,1.0,0.0]}]));
         assert_eq!(s, 400);
         assert_eq!(e["code"], 3014);
-        let (s, out) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
         assert_eq!(s, 200);
         assert_eq!(out["vectorCount"], 1);
     }
@@ -1795,6 +1950,7 @@ mod tests {
                     "topK":1,
                     "filter":{"g":{"$eq":"x"}},
                 })),
+                far_deadline(),
             );
             assert_eq!(s, 200, "{out}");
             assert_eq!(out["matches"][0]["id"], "a");
@@ -1810,6 +1966,7 @@ mod tests {
                 "cosine",
                 "upsert",
                 &body(json!({"vectors":[{"id":"a","values":[0.5,0.0,0.0]}]})),
+                far_deadline(),
             );
             assert_eq!(s, 400);
             assert_eq!(e["code"], 3014);
@@ -1826,6 +1983,7 @@ mod tests {
             "cosine",
             "deleteByIds",
             &body(json!({"ids":["b"]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
         let (s, _) = store.op(
@@ -1835,6 +1993,7 @@ mod tests {
             "cosine",
             "upsert",
             &body(json!({"vectors":[{"id":"a","values":[0.5,0.0,0.0]}]})),
+            far_deadline(),
         );
         assert_eq!(s, 200);
     }
@@ -1877,7 +2036,15 @@ mod tests {
         insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}]));
         // Same index id, different dims — signed desired says 3, caller
         // claims 4 → refuse rather than corrupt the index.
-        let (s, e) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 4, "cosine", "info", b"");
+        let (s, e) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            4,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
         assert_eq!(s, 400);
         assert_eq!(e["code"], 3101);
     }
@@ -1962,7 +2129,15 @@ mod tests {
         set_mode(&db, 0o644);
 
         let reopened = VectorizeStore::new(root.clone()).unwrap();
-        let (s, _) = reopened.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        let (s, _) = reopened.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
         assert_eq!(s, 200);
         assert_eq!(mode(&db), 0o600, "legacy loose db file must be tightened");
     }
@@ -1989,5 +2164,132 @@ mod tests {
             0o644,
             "victim must not be chmodded through the link"
         );
+    }
+
+    #[test]
+    fn expired_deadline_refuses_ops_without_lookup_or_mutation() {
+        let (_dir, store) = store();
+        assert_eq!(
+            insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}])).0,
+            200
+        );
+
+        // Every op family refuses an already-spent budget with the
+        // shared timeout shape instead of doing the work.
+        for (op, op_body) in [
+            (
+                "query",
+                body(json!({"vector":[1.0,0.0,0.0],"filter":{"g":{"$eq":"x"}}})),
+            ),
+            (
+                "insert",
+                body(json!({"vectors":[{"id":"b","values":[0.0,1.0,0.0]}]})),
+            ),
+            ("getByIds", body(json!({"ids":["a"]}))),
+            ("deleteByIds", body(json!({"ids":["a"]}))),
+            ("info", Vec::new()),
+        ] {
+            let (s, e) = store.op(
+                "t1",
+                "abcdefghijklmnopqrstuvwxyz",
+                3,
+                "cosine",
+                op,
+                &op_body,
+                expired_deadline(),
+            );
+            assert_eq!(s, 504, "{op}: {e}");
+            assert_eq!(e["code"], 3059, "{op}: {e}");
+        }
+
+        // Nothing was inserted, deleted, or otherwise mutated: the
+        // seeded vector is still there and alone.
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
+        assert_eq!(s, 200);
+        assert_eq!(out["vectorCount"], 1);
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "getByIds",
+            &body(json!({"ids":["a", "b"]})),
+            far_deadline(),
+        );
+        assert_eq!(s, 200);
+        assert_eq!(out.as_array().unwrap().len(), 1);
+        assert_eq!(out[0]["id"], "a");
+    }
+
+    #[test]
+    fn exact_scan_aborts_at_deadline_instead_of_completing() {
+        let (_dir, store) = store();
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        {
+            let ix = lock_recoverable(&ix.inner);
+            ix.conn
+                .execute_batch(
+                    "WITH RECURSIVE seq(x) AS (
+                       SELECT 1
+                       UNION ALL SELECT x+1 FROM seq WHERE x < 100000
+                     )
+                     INSERT INTO ids(vid, vals)
+                     SELECT 'v' || x, x'0000803f0000000000000000' FROM seq;",
+                )
+                .unwrap();
+        }
+
+        // A filtered query takes the exact-scan path over the whole
+        // index. With a 1ms budget the scan must abort with the
+        // timeout shape rather than run to completion.
+        let deadline = Instant::now() + std::time::Duration::from_millis(1);
+        let started = Instant::now();
+        let (s, e) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "query",
+            &body(json!({
+                "vector":[1.0,0.0,0.0],
+                "topK":5,
+                "filter":{"g":{"$eq":"x"}},
+            })),
+            deadline,
+        );
+        assert_eq!(s, 504, "{e}");
+        assert_eq!(e["code"], 3059, "{e}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "exact scan was not bounded by the deadline"
+        );
+
+        // The abort released the index lock: the same query with a
+        // live budget answers normally.
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "query",
+            &body(json!({
+                "vector":[1.0,0.0,0.0],
+                "topK":5,
+                "filter":{"g":{"$eq":"x"}},
+            })),
+            far_deadline(),
+        );
+        assert_eq!(s, 200, "{out}");
+        assert_eq!(out["count"], 0);
     }
 }

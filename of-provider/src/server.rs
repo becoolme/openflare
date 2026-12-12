@@ -3098,29 +3098,55 @@ async fn vectorize_dispatch(svc: Arc<TenantService>, request: Request) -> Respon
             }
         }
     };
+    // The blocking store runs unbounded exact scans (dot-product and
+    // filtered queries) sized by the whole index, while this request
+    // holds both dispatch permits. Bound it by the operation budget
+    // the authorizer granted: refuse before spawning when the budget
+    // is already spent, pass the same deadline into the store so the
+    // scan itself aborts cooperatively, and time out the await so a
+    // non-cooperative phase (sqlite-internal work) cannot pin the
+    // permits past the budget either.
+    let remaining = ctx.remaining();
+    if remaining.is_zero() {
+        return vectorize_wire_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            3059,
+            "vectorize operation timed out; retry",
+        );
+    }
+    let deadline = std::time::Instant::now() + remaining;
     let tenant = svc.tenant_id.clone();
     let op_owned = op.clone();
-    let result = tokio::task::spawn_blocking(move || {
-        store.op(
-            &tenant,
-            &index_id,
-            dimensions,
-            &metric_owned,
-            &op_owned,
-            &body,
-        )
-    })
+    let result = tokio::time::timeout(
+        remaining,
+        tokio::task::spawn_blocking(move || {
+            store.op(
+                &tenant,
+                &index_id,
+                dimensions,
+                &metric_owned,
+                &op_owned,
+                &body,
+                deadline,
+            )
+        }),
+    )
     .await;
     match result {
-        Ok((status, value)) => Response::builder()
+        Ok(Ok((status, value))) => Response::builder()
             .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(value.to_string()))
             .unwrap(),
-        Err(_) => vectorize_wire_error(
+        Ok(Err(_)) => vectorize_wire_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             3058,
             "vectorize backend panic",
+        ),
+        Err(_) => vectorize_wire_error(
+            StatusCode::GATEWAY_TIMEOUT,
+            3059,
+            "vectorize operation timed out; retry",
         ),
     }
 }
