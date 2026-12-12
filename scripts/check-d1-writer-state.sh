@@ -10,8 +10,22 @@ set -euo pipefail
 EXPECT_EPOCH="${EXPECT_EPOCH:-}"
 EXPECT_ADDR="${EXPECT_ADDR:-}"
 
+# The token is sent on a header line read from stdin (see below), so a CR
+# or LF in it would let it smuggle in extra header lines. Reject those
+# before the request is made.
+case "${ADMIN_TOKEN}" in
+  *$'\r'*|*$'\n'*)
+    echo "ADMIN_TOKEN must not contain CR or LF characters" >&2
+    exit 2
+    ;;
+esac
+
 base="${CONTROL_PLANE_URL%/}"
-resp="$(curl -fsS -H "authorization: Bearer ${ADMIN_TOKEN}" \
+# Pass the Authorization header through stdin (`-H @-`) instead of as a
+# header argument, so the token never appears in curl's argv where other
+# local users could read it from /proc/<pid>/cmdline or `ps` while the
+# request runs.
+resp="$(printf 'authorization: Bearer %s\n' "${ADMIN_TOKEN}" | curl -fsS -H @- \
   "${base}/api/v1/cells/${CELL_ID}/d1/databases/${DATABASE_ID}")"
 
 if command -v jq >/dev/null 2>&1; then
