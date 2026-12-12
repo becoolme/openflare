@@ -790,9 +790,10 @@ fn t21_assets_never_publish_git_or_of_state() {
             ),
         )
         .unwrap();
+        let err = local.deploy(&w, &DeployOverrides::default());
         assert!(
-            local.deploy(&w, &DeployOverrides::default()).is_err(),
-            "assets dir {hidden} must be refused"
+            matches!(err, Err(LocalError::Worker("assets dir hidden"))),
+            "assets dir {hidden} must be refused as hidden: {err:?}"
         );
     }
 }

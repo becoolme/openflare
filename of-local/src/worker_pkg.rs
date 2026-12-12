@@ -1049,10 +1049,13 @@ fn scan_assets_dir(
             let name = entry.file_name();
             let hidden = name.to_string_lossy().starts_with('.');
             if ft.is_dir() {
-                // Dot-directories (`.git`, `.of`, `.well-known`, ...)
-                // are never published; recurse only into visible ones
-                // exactly as the module scan does.
-                if !hidden {
+                // Dot-directories (`.git`, `.of`, `.cache`, ...) are
+                // never published; recurse only into visible ones,
+                // exactly as the module scan does. `.well-known`
+                // (RFC 8615) is the one exception: it exists to be
+                // served publicly (ACME challenges, security.txt,
+                // apple-app-site-association, assetlinks.json).
+                if !hidden || name == PUBLIC_DOT_ASSET_DIR {
                     stack.push(entry.path());
                 }
                 continue;
@@ -2642,6 +2645,10 @@ use crate::glob::glob_match;
 /// Dot-directories never scanned, even under a [`dot_roots`] subtree.
 const NEVER_SCANNED_DOT_DIRS: &[&str] = &[".git", ".of", ".of"];
 
+/// The only dot-directory [`scan_assets_dir`] descends into below the
+/// assets root: RFC 8615 well-known URIs are public by definition.
+const PUBLIC_DOT_ASSET_DIR: &str = ".well-known";
+
 /// `.`-prefixed directory subtrees the module scan must enter because
 /// `main` explicitly lives inside one — framework build outputs
 /// (Nitro `cloudflare_module` → `.output/server/index.mjs`, OpenNext →
@@ -3462,12 +3469,11 @@ mod assets_handling_tests {
         let pending = scan_assets_dir(root, &assets(None), &[]).unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(&pending.manifest_bytes).unwrap();
         let files = manifest["files"].as_array().unwrap();
-        assert_eq!(files.len(), 2, "{manifest}");
+        assert_eq!(files.len(), 3, "{manifest}");
         let text = manifest.to_string();
         for leaked in [
             ".git",
             ".of",
-            ".well-known",
             ".env",
             "signing.seed",
             "ED25519-SEED",
@@ -3477,6 +3483,8 @@ mod assets_handling_tests {
         }
         assert!(text.contains("/index.html"), "{text}");
         assert!(text.contains("/assets/app.js"), "{text}");
+        // RFC 8615 well-known URIs stay published.
+        assert!(text.contains("/.well-known/acme-challenge/t"), "{text}");
     }
 
     /// The configured root itself cannot be a hidden directory unless
@@ -3502,16 +3510,27 @@ mod assets_handling_tests {
         std::fs::write(root.join("public/.git/config"), b"secret").unwrap();
         std::fs::write(root.join("public/pages/index.html"), b"ok").unwrap();
 
+        let hidden_err = |r: Result<PendingAssets, LocalError>| {
+            matches!(r, Err(LocalError::Worker("assets dir hidden")))
+        };
         for bad in [".git", ".of", "public/.git"] {
             assert!(
-                scan_assets_dir(root, &assets_in(bad), &[]).is_err(),
-                "{bad} must be refused"
+                hidden_err(scan_assets_dir(root, &assets_in(bad), &[])),
+                "{bad} must be refused as hidden"
             );
         }
         // A hidden framework build root is allowed only when `main`
         // already lives under it; an unrelated hidden root is not.
-        assert!(scan_assets_dir(root, &assets_in(".output/public"), &[]).is_err());
-        assert!(scan_assets_dir(root, &assets_in(".output/public"), &[".other".into()]).is_err());
+        assert!(hidden_err(scan_assets_dir(
+            root,
+            &assets_in(".output/public"),
+            &[]
+        )));
+        assert!(hidden_err(scan_assets_dir(
+            root,
+            &assets_in(".output/public"),
+            &[".other".into()]
+        )));
         let pending =
             scan_assets_dir(root, &assets_in(".output/public"), &[".output".into()]).unwrap();
         let manifest: serde_json::Value = serde_json::from_slice(&pending.manifest_bytes).unwrap();
@@ -3522,14 +3541,14 @@ mod assets_handling_tests {
         {
             std::os::unix::fs::symlink(root.join(".git"), root.join("linked")).unwrap();
             assert!(
-                scan_assets_dir(root, &assets_in("linked"), &[]).is_err(),
+                hidden_err(scan_assets_dir(root, &assets_in("linked"), &[])),
                 "a symlink resolving to .git must be refused"
             );
         }
     }
 
-    /// A visible root containing `..`/dot components is normalized by
-    /// the caller; the resolved relative path must stay clean.
+    /// The caller passes a canonicalized path, so `.`/`..` never reach
+    /// this helper in practice; it still refuses them as defense in depth.
     #[test]
     fn assets_root_allowed_only_opens_main_dot_roots() {
         let roots = vec![".output".to_string(), "app/.gen".to_string()];
