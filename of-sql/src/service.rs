@@ -63,6 +63,12 @@ pub struct ServiceConfig {
     /// Request body cap (bytes) -- checked before reading the body.
     #[serde(default = "default_body_max")]
     pub body_max_bytes: usize,
+    /// Wall-clock deadline for reading one request body (ms). A peer that
+    /// sends headers and then stalls or drips the body is cut off; the
+    /// deadline also bounds pre-auth requests before any writer permit or
+    /// database work is taken.
+    #[serde(default = "default_body_read_timeout_ms")]
+    pub body_read_timeout_ms: u64,
     /// D1 transfer (EXPORT/IMPORT) job deadline (ms). Deliberately generous:
     /// an import executes the whole script in ONE transaction and the SQL
     /// length limit is per-STATEMENT not per-script, so a 200 MiB script of
@@ -451,6 +457,9 @@ fn default_body_max() -> usize {
     // separately bounded by SQLITE_LIMIT_SQL_LENGTH, queue by QUEUE_BODY_MAX).
     12 * 1024 * 1024
 }
+fn default_body_read_timeout_ms() -> u64 {
+    crate::wire::DEFAULT_BODY_READ_TIMEOUT.as_millis() as u64
+}
 
 impl ServiceConfig {
     /// fail-closed validation.
@@ -464,6 +473,9 @@ impl ServiceConfig {
         }
         if self.body_max_bytes == 0 || self.body_max_bytes > 64 * 1024 * 1024 {
             return Err("bodyMaxBytes");
+        }
+        if self.body_read_timeout_ms < 100 || self.body_read_timeout_ms > 300_000 {
+            return Err("bodyReadTimeoutMs");
         }
         if !(10_000..=3_600_000).contains(&self.transfer_deadline_ms) {
             return Err("transferDeadlineMs");

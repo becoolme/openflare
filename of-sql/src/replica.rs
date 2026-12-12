@@ -59,6 +59,9 @@ pub struct ReplicaState {
     pub permits: Arc<Semaphore>,
     pub inflight: Arc<Semaphore>,
     pub body_max: usize,
+    /// Wall-clock deadline for collecting a request body (see
+    /// `wire::read_body`).
+    pub body_read_timeout: Duration,
     pub txn_budget: Duration,
 }
 
@@ -71,6 +74,7 @@ impl ReplicaState {
             permits: Arc::new(Semaphore::new(64)),
             inflight: Arc::new(Semaphore::new(Semaphore::MAX_PERMITS)),
             body_max: 1024 * 1024,
+            body_read_timeout: wire::DEFAULT_BODY_READ_TIMEOUT,
             txn_budget: Duration::from_secs(30),
         }
     }
@@ -92,6 +96,11 @@ impl ReplicaState {
 
     pub fn with_body_max(mut self, n: usize) -> Self {
         self.body_max = n;
+        self
+    }
+
+    pub fn with_body_read_timeout(mut self, d: Duration) -> Self {
+        self.body_read_timeout = d;
         self
     }
 
@@ -253,16 +262,9 @@ async fn query_handler(
     request: axum::extract::Request,
 ) -> Response {
     let started = Instant::now();
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return routing_error(
-                StatusCode::TOO_MANY_REQUESTS,
-                CODE_NOT_READY,
-                "replica overloaded",
-            )
-        }
-    };
+    // The replica read permit is taken only after the peer-controlled body
+    // read and service auth (as on the writer): a stalled pre-auth body must
+    // not occupy one of the bounded replica slots.
     let _inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -310,20 +312,37 @@ async fn query_handler(
         .unwrap_or_else(|| path.clone());
     let method = request.method().clone();
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), state.body_max).await {
-        Ok(b) => b,
-        Err(_) => {
-            return json_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({"error": "request body too large"}),
-            )
-        }
-    };
+    let body =
+        match wire::read_body(request.into_body(), state.body_max, state.body_read_timeout).await {
+            Ok(b) => b,
+            Err(wire::BodyReadError::TooLarge) => {
+                return json_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error": "request body too large"}),
+                )
+            }
+            Err(wire::BodyReadError::TimedOut) => {
+                return json_response(
+                    StatusCode::REQUEST_TIMEOUT,
+                    json!({"error": "request body read timed out"}),
+                )
+            }
+        };
     if let Some(auth) = &state.auth {
         if !auth.verify(&headers, &method, &path_query, &body) {
             return json_response(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
         }
     }
+    let _permit = match state.permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return routing_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                CODE_NOT_READY,
+                "replica overloaded",
+            )
+        }
+    };
     let Some(applied) = state.follower.state().ok().flatten() else {
         return NotServable::NotReady.response();
     };
