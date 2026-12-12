@@ -86,10 +86,16 @@ pub struct ProviderConfig {
     /// RV-R67: per-tenant sustained requests/second (burst 2 s).
     #[serde(default = "default_tenant_qps")]
     pub tenant_qps: u32,
-    /// RV-R67: per-tenant sustained declared request bytes/second
-    /// (burst 2 s).
+    /// RV-R67: per-tenant sustained request bytes/second (burst 2 s).
+    /// Content-Length bytes are charged at admission; streamed bytes are
+    /// charged as they are read.
     #[serde(default = "default_tenant_bytes_per_sec")]
     pub tenant_bytes_per_sec: u64,
+    /// Aggregate logical request-body bytes one tenant may have buffered
+    /// in this provider process at once. Bytes are counted as request
+    /// streams are read and held until the backend operation returns.
+    #[serde(default = "default_tenant_inflight_body_bytes")]
+    pub tenant_inflight_body_bytes: u64,
     /// T13/H3: request-body drain deadline.
     #[serde(default = "default_body_read_timeout_ms")]
     pub body_read_timeout_ms: u64,
@@ -252,6 +258,9 @@ fn default_tenant_qps() -> u32 {
 }
 fn default_tenant_bytes_per_sec() -> u64 {
     crate::quota::DEFAULT_TENANT_BYTES_PER_SEC
+}
+fn default_tenant_inflight_body_bytes() -> u64 {
+    crate::quota::DEFAULT_TENANT_INFLIGHT_BODY_BYTES
 }
 fn default_global_concurrency() -> usize {
     512
@@ -768,6 +777,13 @@ impl ProviderConfig {
         ensure_range!(
             self.tenant_bytes_per_sec,
             "tenantBytesPerSec",
+            1,
+            1_099_511_627_776,
+            err
+        );
+        ensure_range!(
+            self.tenant_inflight_body_bytes,
+            "tenantInflightBodyBytes",
             1,
             1_099_511_627_776,
             err
