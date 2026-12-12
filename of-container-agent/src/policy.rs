@@ -352,7 +352,10 @@ pub fn enforce_create_policy(
     let sidecar_shape = is_workerd_sidecar_shape(host_config, name);
     enforce_dangerous_host_config(host_config, name, config, &image_digest)?;
     enforce_resources(host_config, config, &image_digest)?;
-    if sidecar_shape {
+    let platform_sidecar_image = config
+        .platform_sidecar_image_digests
+        .contains(&image_digest);
+    if sidecar_shape && platform_sidecar_image {
         remove_ci(host_config, "PublishAllPorts");
         let mut binding = Map::new();
         binding.insert("HostIp".to_string(), Value::String("127.0.0.1".to_string()));
@@ -366,10 +369,12 @@ pub fn enforce_create_policy(
         if let Some(network) = &config.tenant_network {
             set_ci(host_config, "NetworkMode", Value::String(network.clone()));
         }
+    } else {
+        // Defense in depth: enforce_dangerous_host_config already rejects
+        // PublishAllPorts=true outside the exact sidecar shape. Strip any
+        // remaining value (false or non-boolean) so it is never forwarded.
+        remove_ci(host_config, "PublishAllPorts");
     }
-    let platform_sidecar_image = config
-        .platform_sidecar_image_digests
-        .contains(&image_digest);
     let runtime = if sidecar_shape && platform_sidecar_image {
         PLATFORM_SIDECAR_RUNTIME
     } else {
@@ -511,6 +516,17 @@ fn enforce_dangerous_host_config(
             "tenant-controlled CapAdd is forbidden",
         ))
     })?;
+    // PublishAllPorts would publish every exposed port on random host
+    // ports, bypassing the PortBindings prohibition above. Only the exact
+    // platform sidecar may request it, and even there it is stripped and
+    // replaced with the loopback-only 39001/tcp binding in
+    // enforce_create_policy. Checked after CapAdd so a NET_ADMIN spoof
+    // still reports the capability violation.
+    if bool_field(host_config, "PublishAllPorts") && !(sidecar_shape && platform_sidecar_image) {
+        return Err(PolicyError::rejected(
+            "tenant-controlled PublishAllPorts is forbidden",
+        ));
+    }
     // Drop all default Linux capabilities; Docker evaluates CapDrop before
     // CapAdd so the platform sidecar still retains its single NET_ADMIN cap.
     set_ci(host_config, "CapDrop", serde_json::json!(["ALL"]));
@@ -963,14 +979,84 @@ mod tests {
         assert_eq!(json["HostConfig"]["Runtime"], "runsc");
 
         // A tenant image can mimic the outer sidecar shape, but without the
-        // exact platform digest it must not receive the host-runtime exception.
+        // exact platform digest it must not receive the host-runtime
+        // exception; its PublishAllPorts=true is rejected outright rather
+        // than forwarded or rewritten into a sidecar binding.
         let spoof = create(
             &digest('a'),
             "{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":true}",
         );
-        let rewritten = enforce_create_policy(&spoof, Some("app-proxy"), &policy()).unwrap();
+        let error = enforce_create_policy(&spoof, Some("app-proxy"), &policy()).unwrap_err();
+        assert!(error.reason.contains("PublishAllPorts"));
+    }
+
+    #[test]
+    fn publish_all_ports_is_rejected_for_tenant_containers() {
+        // The reported path: a tenant application container combining
+        // top-level ExposedPorts with HostConfig.PublishAllPorts=true would
+        // publish every exposed port on random host ports, bypassing the
+        // host port-binding prohibition enforced for PortBindings.
+        let attack = format!(
+            "{{\"Image\":\"registry.example/image@{}\",\"ExposedPorts\":{{\"80/tcp\":{{}}}},\"HostConfig\":{{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":true}}}}",
+            digest('a')
+        )
+        .into_bytes();
+        let error = enforce_create_policy(&attack, Some("app"), &policy()).unwrap_err();
+        assert!(error.reason.contains("PublishAllPorts"));
+
+        // Case-insensitive field names and unnamed creates are not bypasses:
+        // Docker's JSON decoder accepts them.
+        for (host_config, name) in [
+            (r#"{"publishallports":true}"#, Some("app")),
+            (r#"{"PublishAllPorts":true}"#, None),
+        ] {
+            let body = create(&digest('a'), host_config);
+            let error = enforce_create_policy(&body, name, &policy()).unwrap_err();
+            assert!(
+                error.reason.contains("PublishAllPorts"),
+                "expected PublishAllPorts rejection for {host_config}"
+            );
+        }
+
+        // The platform image outside the exact sidecar shape (an unnamed
+        // helper) may not publish ports either.
+        let helper = create(
+            &digest('f'),
+            r#"{"NetworkMode":"bridge","PublishAllPorts":true}"#,
+        );
+        let error = enforce_create_policy(&helper, None, &policy()).unwrap_err();
+        assert!(error.reason.contains("PublishAllPorts"));
+
+        // PublishAllPorts=false is inert, but is stripped so it is never
+        // forwarded; ExposedPorts alone does not publish to the host.
+        let inert = format!(
+            "{{\"Image\":\"registry.example/image@{}\",\"ExposedPorts\":{{\"80/tcp\":{{}}}},\"HostConfig\":{{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":false}}}}",
+            digest('a')
+        )
+        .into_bytes();
+        let rewritten = enforce_create_policy(&inert, Some("app"), &policy()).unwrap();
         let json: Value = serde_json::from_slice(&rewritten).unwrap();
-        assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+        assert!(
+            json["HostConfig"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| !key.eq_ignore_ascii_case("PublishAllPorts"))
+        );
+        assert!(json["ExposedPorts"].get("80/tcp").is_some());
+
+        // A non-boolean PublishAllPorts value is likewise stripped by the
+        // rewrite instead of reaching Docker.
+        let inert_typed = create(&digest('a'), r#"{"PublishAllPorts":"true"}"#);
+        let rewritten = enforce_create_policy(&inert_typed, Some("app"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert!(
+            json["HostConfig"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| !key.eq_ignore_ascii_case("PublishAllPorts"))
+        );
     }
 
     #[test]
