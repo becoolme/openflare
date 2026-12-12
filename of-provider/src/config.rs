@@ -86,10 +86,16 @@ pub struct ProviderConfig {
     /// RV-R67: per-tenant sustained requests/second (burst 2 s).
     #[serde(default = "default_tenant_qps")]
     pub tenant_qps: u32,
-    /// RV-R67: per-tenant sustained declared request bytes/second
-    /// (burst 2 s).
+    /// RV-R67: per-tenant sustained request bytes/second (burst 2 s).
+    /// Content-Length bytes are charged at admission; streamed bytes are
+    /// charged as they are read.
     #[serde(default = "default_tenant_bytes_per_sec")]
     pub tenant_bytes_per_sec: u64,
+    /// Aggregate logical request-body bytes one tenant may have buffered
+    /// in this provider process at once. Bytes are counted as request
+    /// streams are read and held until the backend operation returns.
+    #[serde(default = "default_tenant_inflight_body_bytes")]
+    pub tenant_inflight_body_bytes: u64,
     /// T13/H3: request-body drain deadline.
     #[serde(default = "default_body_read_timeout_ms")]
     pub body_read_timeout_ms: u64,
@@ -252,6 +258,9 @@ fn default_tenant_qps() -> u32 {
 }
 fn default_tenant_bytes_per_sec() -> u64 {
     crate::quota::DEFAULT_TENANT_BYTES_PER_SEC
+}
+fn default_tenant_inflight_body_bytes() -> u64 {
+    crate::quota::DEFAULT_TENANT_INFLIGHT_BODY_BYTES
 }
 fn default_global_concurrency() -> usize {
     512
@@ -475,6 +484,16 @@ pub struct KvrocksConfig {
     /// Disable the single bounded read retry.
     #[serde(default)]
     pub disable_read_retry: bool,
+    /// Background expired-index sweep interval. `0` disables the
+    /// sweeper (expired index members are then only reclaimed when a
+    /// `list` happens to walk over them). Default 60 s.
+    #[serde(default = "default_kv_sweep_interval_ms")]
+    pub sweep_interval_ms: u64,
+    /// Expired index members reclaimed per namespace index per sweep
+    /// pass. Larger values drain a namespace with many expired keys
+    /// faster at the cost of a longer pass. Default 1024.
+    #[serde(default = "default_kv_sweep_batch")]
+    pub sweep_batch: usize,
 }
 
 fn default_kv_timeout_ms() -> u64 {
@@ -762,6 +781,13 @@ impl ProviderConfig {
             1_099_511_627_776,
             err
         );
+        ensure_range!(
+            self.tenant_inflight_body_bytes,
+            "tenantInflightBodyBytes",
+            1,
+            1_099_511_627_776,
+            err
+        );
         if self.tenant_concurrency > self.global_concurrency {
             return Err(ConfigError::Invalid(
                 "tenantConcurrency must be <= globalConcurrency",
@@ -811,6 +837,9 @@ impl ProviderConfig {
         if let Some(k) = &self.kvrocks {
             ensure_timeout_ms!(k.timeout_ms, "kvrocks.timeoutMs", err);
             ensure_timeout_ms!(k.connect_timeout_ms, "kvrocks.connectTimeoutMs", err);
+            // A zero batch would make the background sweep a no-op that
+            // still costs a pass per index per interval.
+            ensure_range!(k.sweep_batch, "kvrocks.sweepBatch", 1, 100_000, err);
         }
         if let Some(r2) = &self.r2 {
             ensure_range!(

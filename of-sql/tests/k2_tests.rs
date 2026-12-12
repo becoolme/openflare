@@ -3,7 +3,7 @@
 //! lease-expiry recovery — mirroring queue_tests.rs coverage.
 
 use of_sql::engine::EngineRegistry;
-use of_sql::k2::{K2Error, SqliteK2Backend, StreamId, LEASE_MS};
+use of_sql::k2::{K2Error, SqliteK2Backend, StreamId, BATCH_MAX_RECORDS, LEASE_MS};
 use of_sql::wire::{self, AppState};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -282,6 +282,28 @@ async fn wire_id_and_body_validation() {
     )
     .await;
     assert!(c == 400 || c == 404);
+}
+
+#[tokio::test]
+async fn wire_produce_rejects_record_count_before_record_validation() {
+    let tmp = TempDir::new().unwrap();
+    let app = wire::app(AppState::new(tmp.path().join("dbs"), [7u8; 32]));
+    let s = "ac".repeat(16);
+
+    // Every element is invalid on its own (no content field). The count
+    // check must win, proving the batch is refused before the parser
+    // sizes the record vector or decodes any element.
+    let records = vec![serde_json::json!({}); BATCH_MAX_RECORDS + 1];
+    let (code, body) = oneshot(
+        app,
+        "POST",
+        &format!("/streams/{s}/produce"),
+        serde_json::json!({"records": records}),
+    )
+    .await;
+    assert_eq!(code, 413, "{body}");
+    assert_eq!(body["success"].as_bool(), Some(false), "{body}");
+    assert_eq!(body["code"].as_str(), Some("OF_K2_TOO_LARGE"), "{body}");
 }
 
 #[tokio::test]

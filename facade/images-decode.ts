@@ -3,7 +3,7 @@
 // and BMP (uncompressed 24/32bpp). Both produce the engine's
 // ImageDataLike frame; anything outside the covered subset throws
 // EngineError so the wire layer maps it to `err=<code>`.
-import { EngineError, type ImageDataLike } from "./images-engine.js";
+import { EngineError, IMAGES_MAX_PIXELS, type ImageDataLike } from "./images-wire.js";
 
 function u16(b: Uint8Array, o: number): number {
   return b[o] | (b[o + 1] << 8);
@@ -131,7 +131,7 @@ export function decodeGif(bytes: Uint8Array): ImageDataLike {
   }
   const width = u16(bytes, 6);
   const height = u16(bytes, 8);
-  if (!width || !height || width > 16384 || height > 16384) {
+  if (!width || !height || width > 16384 || height > 16384 || width * height > IMAGES_MAX_PIXELS) {
     throw new EngineError(9420, "images: gif bad dimensions");
   }
   const packed = bytes[10];
@@ -250,7 +250,7 @@ export function decodeBmp(bytes: Uint8Array): ImageDataLike {
   if (planes !== 1 || (bpp !== 24 && bpp !== 32) || compression !== 0) {
     throw new EngineError(9401, `images: bmp ${bpp}bpp/compression=${compression} unsupported`);
   }
-  if (!w || !h || w > 16384 || h > 16384 || w * h > 70_000_000) {
+  if (!w || !h || w > 16384 || h > 16384 || w * h > IMAGES_MAX_PIXELS) {
     throw new EngineError(9420, "images: bmp bad dimensions");
   }
   const stride = Math.ceil((w * bpp) / 32) * 4;

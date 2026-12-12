@@ -12,7 +12,8 @@ mod common;
 use common::*;
 use of_config::*;
 use snapshot_protocol::compute_desired::{
-    secrets_store_secret_ref, BindingDesired, SecretsStoreBinding, TenantDesired,
+    secrets_store_secret_ref, BindingDesired, PreviewDesired, SecretBinding, SecretsStoreBinding,
+    TenantDesired,
 };
 
 fn bs() -> Vec<VersionBundle> {
@@ -169,6 +170,68 @@ fn secrets_store_missing_secret_skips_worker() {
         r.skipped_workers
     );
     assert!(!r.text.contains("secrets-store"), "{}", r.text);
+}
+
+/// A preview instance of `w-alpha-2` carrying one binding.
+fn tenant_with_preview_worker(binding: BindingDesired) -> TenantDesired {
+    let mut t = tenant();
+    let mut pv = t.workers[1].clone();
+    pv.worker_id = "w-alpha-2-pv1".into();
+    pv.name = "auth-preview".into();
+    pv.routes = Vec::new();
+    pv.bindings = vec![binding];
+    pv.preview = Some(PreviewDesired {
+        worker_id: "w-alpha-2".into(),
+        version_id: pv.active_version.version_id.clone(),
+    });
+    t.workers.push(pv);
+    t
+}
+
+fn preview_secret_bindings() -> Vec<BindingDesired> {
+    vec![
+        BindingDesired::Secret(SecretBinding {
+            name: "API_TOKEN".into(),
+            secret_ref: "sec:w-alpha-1:tok".into(),
+        }),
+        BindingDesired::SecretsStore(SecretsStoreBinding {
+            name: "SECRET".into(),
+            store_id: "default".into(),
+            secret_name: "api-key".into(),
+            secret_ref: secrets_store_secret_ref("default", "api-key"),
+        }),
+    ]
+}
+
+#[test]
+fn preview_worker_secret_bindings_fail_closed_at_render() {
+    // The compute.desired validator rejects a preview carrying either
+    // secret-delivering binding, but the renderer is the last trusted
+    // boundary: a tenant fed straight into the render must fail closed
+    // too instead of resolving the tenant secret into the preview
+    // worker's environment.
+    for binding in preview_secret_bindings() {
+        let t = tenant_with_preview_worker(binding);
+        let params = params_with_secret("default", "api-key", "hunter42");
+        let err = render_tenant_config(&input(&t, &bs(), &params))
+            .err()
+            .expect("preview secret binding must fail the render");
+        assert_eq!(err, ConfigError::Identifier("previewSecretBinding"));
+    }
+}
+
+#[test]
+fn preview_worker_secret_bindings_fail_closed_in_resolve_tenant_env() {
+    // The stub path resolves env through `resolve_tenant_env` without
+    // rendering capnp — it must refuse the same bindings.
+    for binding in preview_secret_bindings() {
+        let t = tenant_with_preview_worker(binding);
+        let params = params_with_secret("default", "api-key", "hunter42");
+        let err = resolve_tenant_env(&t, &params.vars, &params.secrets)
+            .err()
+            .expect("preview secret binding must fail env resolution");
+        assert_eq!(err, ConfigError::Identifier("previewSecretBinding"));
+    }
 }
 
 #[test]

@@ -780,14 +780,7 @@ impl OfLocal {
         // must never receive them. Both `secret` and `secretsStore`
         // bindings resolve the same tenant secret map, so neither may
         // appear in a preview version.
-        if preview
-            && pkg.bindings.iter().any(|b| {
-                matches!(
-                    b,
-                    BindingDesired::Secret(_) | BindingDesired::SecretsStore(_)
-                )
-            })
-        {
+        if preview && pkg.bindings.iter().any(|b| b.delivers_tenant_secret()) {
             return Err(LocalError::Preview("secretBindings"));
         }
         let mut st = state::read(&self.root)?;

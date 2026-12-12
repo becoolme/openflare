@@ -78,6 +78,19 @@ fn concurrency_must_be_positive_and_tenant_not_above_global() {
 }
 
 #[test]
+fn inflight_body_bytes_default_and_validate() {
+    let cfg = parse("", "");
+    assert_eq!(cfg.tenant_inflight_body_bytes, 512 * 1024 * 1024);
+    assert!(err("tenantInflightBodyBytes = 0", "").contains("tenantInflightBodyBytes"));
+    assert!(
+        err("tenantInflightBodyBytes = 1099511627777", "").contains("tenantInflightBodyBytes")
+    );
+    parse("tenantInflightBodyBytes = 1099511627776", "")
+        .validate()
+        .unwrap();
+}
+
+#[test]
 fn vectorize_index_limits_default_and_validate() {
     let cfg = parse("", "[vectorize]\ndir = \"/tmp/vx\"");
     cfg.validate().unwrap();
@@ -126,6 +139,20 @@ fn fs_kv_sweep_batch_must_be_positive_and_bounded() {
     // Older configs without the sweep keys still parse: both have
     // documented defaults.
     parse("", "[kv]\ndir = \"/tmp/kv\"").validate().unwrap();
+}
+
+#[test]
+fn kvrocks_sweep_batch_must_be_positive_and_bounded() {
+    let kv = |batch: usize| format!("[kvrocks]\nurlEnv = \"U\"\nsweepBatch = {batch}");
+    assert!(err("", &kv(0)).contains("kvrocks.sweepBatch"));
+    assert!(err("", &kv(100_001)).contains("kvrocks.sweepBatch"));
+    parse("", &kv(1_024)).validate().unwrap();
+    // Older configs without the sweep keys still parse: both have
+    // documented defaults, and 0 disables the sweep interval.
+    parse("", "[kvrocks]\nurlEnv = \"U\"").validate().unwrap();
+    parse("", "[kvrocks]\nurlEnv = \"U\"\nsweepIntervalMs = 0")
+        .validate()
+        .unwrap();
 }
 
 #[test]

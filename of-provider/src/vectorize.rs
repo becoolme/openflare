@@ -179,6 +179,77 @@ pub fn purge_index_files(
     Ok(PurgeOutcome { deleted, complete })
 }
 
+/// Create the main sqlite file with `0600` from birth (or tighten an
+/// existing regular file to `0600`). A symlink or non-regular file at
+/// the db path is refused instead of followed: the tenant dir is
+/// `0700` and owner-only, so only a same-uid principal could plant
+/// one, but following it would silently write tenant data through
+/// the link to a path outside the store.
+fn create_private_sqlite_file(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "vectorize index path is not a regular file",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(path)?;
+    // Tighten a pre-existing file (an older release created it with
+    // sqlite's default mode) through the opened handle.
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    if file.metadata()?.permissions().mode() & 0o777 != 0o600 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "vectorize index file has wrong mode",
+        ));
+    }
+    Ok(())
+}
+
+/// Tighten the db plus its `-wal`/`-shm` sidecars to `0600` after
+/// sqlite has created/opened them during index init. Missing
+/// sidecars are fine (sqlite creates them lazily); a symlink or
+/// non-regular file refuses instead of being chmodded through.
+fn tighten_sqlite_files(db_path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for suffix in ["", "-wal", "-shm"] {
+        let mut name = db_path.as_os_str().to_owned();
+        name.push(suffix);
+        let path = PathBuf::from(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "vectorize index path is not a regular file",
+                ));
+            }
+            Ok(_) => {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+                if std::fs::metadata(&path)?.permissions().mode() & 0o777 != 0o600 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "vectorize index file has wrong mode",
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// Per-tenant store: lazily-opened sqlite files keyed `tenant/indexId`.
 pub struct VectorizeStore {
     root: PathBuf,
@@ -195,9 +266,17 @@ fn vec_err(code: u32, error: impl Into<String>) -> (u16, Value) {
 }
 
 impl VectorizeStore {
+    /// `root` must be `0700` — created if absent (service-owned dir),
+    /// matching the `[vectorize] dir` config contract. An existing
+    /// root left looser by an older release (`create_dir_all`, so
+    /// typically `0755`) is narrowed to `0700` when this process owns
+    /// it; a root owned by another uid, a symlink, or one whose mode
+    /// cannot be tightened fails startup rather than serving tenant
+    /// index files from a directory other local principals can
+    /// traverse and read.
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
         ensure_extension();
-        std::fs::create_dir_all(&root)?;
+        of_securefs::ensure_private_dir(&root)?;
         Ok(Self {
             root,
             conns: Mutex::new(HashMap::new()),
@@ -237,8 +316,18 @@ impl VectorizeStore {
             }
         }
         let dir = self.root.join(tenant);
-        std::fs::create_dir_all(&dir).map_err(|_| vec_err(3100, "index store unavailable"))?;
+        // Tenant dirs written by an older release are narrowed to
+        // `0700` (owned by us, never followed through a symlink) so an
+        // upgrade does not make existing indexes unavailable.
+        of_securefs::ensure_private_dir(&dir)
+            .map_err(|_| vec_err(3100, "index store unavailable"))?;
         let path = dir.join(format!("{id}.vec.db"));
+        // `0600` from birth for the main file; sqlite would otherwise
+        // create it `0666 & ~umask`. The `0700` tenant dir already
+        // blocks traversal in the window before the sidecars below
+        // are tightened, and the file mode keeps the data private
+        // even if a directory mode is later loosened.
+        create_private_sqlite_file(&path).map_err(|_| vec_err(3100, "index store unavailable"))?;
         let conn = Connection::open(&path).map_err(|_| vec_err(3100, "index store unavailable"))?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|_| vec_err(3100, "index store unavailable"))?;
@@ -295,6 +384,12 @@ impl VectorizeStore {
             ))
             .map_err(|_| vec_err(3100, "vector index init failed"))?;
         }
+        // Init writes have created the WAL/SHM sidecars (with
+        // sqlite's default mode); tighten db + sidecars to `0600`
+        // before the connection is cached or serves any request.
+        // A pre-existing loose sidecar from an older release is
+        // narrowed the same way.
+        tighten_sqlite_files(&path).map_err(|_| vec_err(3100, "index store unavailable"))?;
         let mut conns = lock_recoverable(&self.conns);
         if let Some(ix) = cached_index(&conns, &key, dims, metric) {
             return ix;
@@ -1011,6 +1106,16 @@ mod tests {
 
     fn body(v: Value) -> Vec<u8> {
         serde_json::to_vec(&v).unwrap()
+    }
+
+    fn mode(path: &Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    }
+
+    fn set_mode(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
     fn insert(store: &VectorizeStore, vectors: Value) -> (u16, Value) {
@@ -1775,5 +1880,114 @@ mod tests {
         let (s, e) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 4, "cosine", "info", b"");
         assert_eq!(s, 400);
         assert_eq!(e["code"], 3101);
+    }
+
+    #[test]
+    fn root_tenant_and_sqlite_files_are_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vx");
+        let store = VectorizeStore::new(root.clone()).unwrap();
+        assert_eq!(mode(&root), 0o700, "data root must be 0700");
+
+        assert_eq!(
+            insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}])).0,
+            200
+        );
+        let tenant = root.join("t1");
+        assert_eq!(mode(&tenant), 0o700, "tenant dir must be 0700");
+        let db = tenant.join("abcdefghijklmnopqrstuvwxyz.vec.db");
+        assert_eq!(mode(&db), 0o600, "index db must be 0600");
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = PathBuf::from(format!("{}{}", db.display(), suffix));
+            if sidecar.exists() {
+                assert_eq!(mode(&sidecar), 0o600, "index {suffix} must be 0600");
+            }
+        }
+    }
+
+    #[test]
+    fn loose_existing_root_is_narrowed_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vx");
+        std::fs::create_dir_all(&root).unwrap();
+        set_mode(&root, 0o755);
+        // An older release created the root with `create_dir_all`; an
+        // upgrade narrows it instead of failing startup.
+        VectorizeStore::new(root.clone()).unwrap();
+        assert_eq!(mode(&root), 0o700, "loose root must be narrowed");
+    }
+
+    #[test]
+    fn symlinked_root_fails_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        set_mode(&target, 0o755);
+        let root = dir.path().join("vx");
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        assert!(VectorizeStore::new(root).is_err());
+        assert_eq!(mode(&target), 0o755, "symlink target is not chmodded");
+    }
+
+    #[test]
+    fn loose_existing_tenant_dir_is_narrowed_before_creating_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vx");
+        let store = VectorizeStore::new(root.clone()).unwrap();
+        let tenant = root.join("t1");
+        std::fs::create_dir_all(&tenant).unwrap();
+        set_mode(&tenant, 0o755);
+
+        let (s, e) = insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}]));
+        assert_eq!(s, 200, "{e}");
+        assert_eq!(mode(&tenant), 0o700, "loose tenant dir must be narrowed");
+        assert_eq!(
+            mode(&tenant.join("abcdefghijklmnopqrstuvwxyz.vec.db")),
+            0o600
+        );
+    }
+
+    #[test]
+    fn loose_existing_db_file_is_tightened_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vx");
+        {
+            let store = VectorizeStore::new(root.clone()).unwrap();
+            assert_eq!(
+                insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}])).0,
+                200
+            );
+        }
+        let db = root.join("t1").join("abcdefghijklmnopqrstuvwxyz.vec.db");
+        set_mode(&db, 0o644);
+
+        let reopened = VectorizeStore::new(root.clone()).unwrap();
+        let (s, _) = reopened.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        assert_eq!(s, 200);
+        assert_eq!(mode(&db), 0o600, "legacy loose db file must be tightened");
+    }
+
+    #[test]
+    fn symlinked_db_path_is_refused_without_following_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vx");
+        let store = VectorizeStore::new(root.clone()).unwrap();
+        let tenant = root.join("t1");
+        of_securefs::ensure_secure_dir(&tenant).unwrap();
+        let victim = dir.path().join("victim.txt");
+        std::fs::write(&victim, b"keep").unwrap();
+        set_mode(&victim, 0o644);
+        std::os::unix::fs::symlink(&victim, tenant.join("abcdefghijklmnopqrstuvwxyz.vec.db"))
+            .unwrap();
+
+        let (s, e) = insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}]));
+        assert_eq!(s, 400);
+        assert_eq!(e["code"], 3100);
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+        assert_eq!(
+            mode(&victim),
+            0o644,
+            "victim must not be chmodded through the link"
+        );
     }
 }
