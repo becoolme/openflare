@@ -45,6 +45,12 @@ pub fn clamp_budget(own: Duration, header: Option<&str>) -> Duration {
 
 const DEFAULT_TXN_BUDGET_MS: u64 = 30_000;
 
+/// Wall-clock cap on reading one request body. A peer can send request
+/// headers (with a valid `Content-Length`) and then stall or drip the body;
+/// without this deadline the request task waits forever, which used to keep a
+/// writer concurrency permit occupied during the wait.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Trusted call context (S4): can only be constructed by a caller that has passed internal authentication.
 /// T34: populated after the of-provider side service-to-service auth (mTLS/HMAC) passes;
 /// user Worker traffic never reaches this step.
@@ -92,6 +98,8 @@ pub struct AppState {
     pub permits: Arc<tokio::sync::Semaphore>,
     /// Request body cap -- Content-Length is validated before reading the body.
     pub body_max: usize,
+    /// Wall-clock deadline for reading a complete request body.
+    pub body_read_timeout: Duration,
     /// Bounded databaseId -> label.
     pub db_labels: Arc<crate::service::DbLabels>,
     /// Drain counter (graceful shutdown).
@@ -149,6 +157,7 @@ impl AppState {
             auth: None,
             permits: Arc::new(tokio::sync::Semaphore::new(64)),
             body_max: 1024 * 1024,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             db_labels: Arc::new(crate::service::DbLabels::default()),
             inflight: Arc::new(tokio::sync::Semaphore::new(Semaphore::MAX_PERMITS)),
             tt_status: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -180,6 +189,13 @@ impl AppState {
 
     pub fn with_body_max(mut self, n: usize) -> Self {
         self.body_max = n;
+        self
+    }
+
+    /// Override the request body read deadline (tests, or configs that carry
+    /// very large transfer bodies).
+    pub fn with_body_read_timeout(mut self, d: Duration) -> Self {
+        self.body_read_timeout = d;
         self
     }
 
@@ -614,6 +630,39 @@ fn endpoint_label(path: &str) -> &'static str {
     }
 }
 
+/// A body read that did not produce a complete body.
+pub(crate) enum BodyReadError {
+    /// More bytes than the route's cap (or a transport error mid-body).
+    TooLarge,
+    /// The peer did not finish sending the body before the deadline.
+    TimedOut,
+}
+
+/// Read the complete request body under a wall-clock deadline.
+///
+/// `axum::body::to_bytes` bounds the number of bytes but not the time: a peer
+/// can send headers, then stall or drip the body for as long as it likes. The
+/// timeout future owns the body stream, so its cancellation also closes the
+/// stalled connection.
+pub(crate) async fn read_body(
+    body: Body,
+    limit: usize,
+    timeout: Duration,
+) -> Result<axum::body::Bytes, BodyReadError> {
+    match tokio::time::timeout(timeout, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err(BodyReadError::TooLarge),
+        Err(_) => Err(BodyReadError::TimedOut),
+    }
+}
+
+/// The writer concurrency permit is deliberately acquired *after* the
+/// peer-controlled body read and service auth. A slow or stalled pre-auth body
+/// must never occupy one of the bounded writer slots.
+fn acquire_query_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, ()> {
+    state.permits.clone().try_acquire_owned().map_err(|_| ())
+}
+
 /// T34 wiring order: concurrency permit -> Content-Length precheck -> body collection
 /// (DefaultBodyLimit as backstop) -> service-to-service signature verification -> only then parse
 /// `x-of-epoch`/`x-of-seq` to build TrustedCallCtx. Authentication failures are always
@@ -629,17 +678,8 @@ async fn query_handler(State(state): State<AppState>, request: axum::extract::Re
             .body(Body::from(body.to_string()))
             .unwrap()
     };
-    // Bounded concurrency (try_acquire, never queue).
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return fail(
-                "rate_limited",
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"success": false, "error": "of-sql overloaded"}),
-            )
-        }
-    };
+    // Bounded concurrency (try_acquire, never queue). The permit is taken
+    // after the pre-auth body read; see `acquire_query_permit`.
     let _inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -690,13 +730,20 @@ async fn query_handler(State(state): State<AppState>, request: axum::extract::Re
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), state.body_max).await {
+    let body = match read_body(request.into_body(), state.body_max, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return fail(
                 "protocol_error",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return fail(
+                "timeout",
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
             )
         }
     };
@@ -710,6 +757,17 @@ async fn query_handler(State(state): State<AppState>, request: axum::extract::Re
             );
         }
     }
+    // Bounded writer concurrency. Never held across a peer-controlled wait.
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "of-sql overloaded"}),
+            )
+        }
+    };
     // x-of-* may be trusted only after authentication passes.
     let budget = clamp_budget(
         state.txn_budget,
@@ -770,11 +828,11 @@ async fn query_handler(State(state): State<AppState>, request: axum::extract::Re
 }
 
 /// `POST /dbs/{id}/dump`: `D1Database.dump()`. Same trust chain as
-/// `query_handler` (permit -> Content-Length -> signature -> trusted ctx);
-/// the success body is the SQLite-compatible SQL script as
-/// `application/octet-stream` -- exactly what workerd's d1-api returns to
-/// the tenant as an ArrayBuffer. Errors are non-200 JSON: d1-api only
-/// parses an error body when the status is not 200, and would otherwise
+/// `query_handler` (Content-Length -> bounded body read -> signature ->
+/// writer permit -> trusted ctx); the success body is the SQLite-compatible
+/// SQL script as `application/octet-stream` -- exactly what workerd's d1-api
+/// returns to the tenant as an ArrayBuffer. Errors are non-200 JSON: d1-api
+/// only parses an error body when the status is not 200, and would otherwise
 /// hand the tenant the JSON error text as if it were a dump.
 async fn dump_handler(State(state): State<AppState>, request: axum::extract::Request) -> Response {
     let started = Instant::now();
@@ -786,16 +844,6 @@ async fn dump_handler(State(state): State<AppState>, request: axum::extract::Req
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(body.to_string()))
             .unwrap()
-    };
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return fail(
-                "rate_limited",
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"success": false, "error": "of-sql overloaded"}),
-            )
-        }
     };
     let _inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
@@ -835,13 +883,20 @@ async fn dump_handler(State(state): State<AppState>, request: axum::extract::Req
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), state.body_max).await {
+    let body = match read_body(request.into_body(), state.body_max, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return fail(
                 "protocol_error",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return fail(
+                "timeout",
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
             )
         }
     };
@@ -854,6 +909,17 @@ async fn dump_handler(State(state): State<AppState>, request: axum::extract::Req
             );
         }
     }
+    // Bounded writer concurrency: acquired only after the body read and auth.
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "of-sql overloaded"}),
+            )
+        }
+    };
     let budget = clamp_budget(
         state.txn_budget,
         headers
@@ -1021,16 +1087,6 @@ async fn drop_impl(
             .body(Body::from(body.to_string()))
             .unwrap()
     };
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return fail(
-                "rate_limited",
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"success": false, "error": "of-sql overloaded"}),
-            )
-        }
-    };
     if let Some(cl) = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -1059,13 +1115,20 @@ async fn drop_impl(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), state.body_max).await {
+    let body = match read_body(request.into_body(), state.body_max, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return fail(
                 "protocol_error",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return fail(
+                "timeout",
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
             )
         }
     };
@@ -1078,6 +1141,16 @@ async fn drop_impl(
             );
         }
     }
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "of-sql overloaded"}),
+            )
+        }
+    };
     let registry = state.registry.clone();
     let outcome = tokio::time::timeout(DROP_TOTAL_TIMEOUT, async move {
         tokio::task::spawn_blocking(move || registry.drop_db(kind, &db_id)).await
@@ -1149,16 +1222,6 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
             .body(Body::from(body.to_string()))
             .unwrap()
     };
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return fail(
-                "rate_limited",
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"success": false, "error": "of-sql overloaded"}),
-            )
-        }
-    };
     if let Some(cl) = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -1180,13 +1243,20 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), state.body_max).await {
+    let body = match read_body(request.into_body(), state.body_max, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return fail(
                 "protocol_error",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"success": false, "error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return fail(
+                "timeout",
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"success": false, "error": "request body read timed out"}),
             )
         }
     };
@@ -1216,6 +1286,16 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
             json!({"success": false, "error": "too many ids"}),
         );
     }
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "of-sql overloaded"}),
+            )
+        }
+    };
     let mut databases = Vec::with_capacity(req.d1.len());
     // Expiry is independent of whether this particular collection names any
     // databases at all: even a database that was unbound entirely must not
@@ -1425,18 +1505,6 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
         _ => "bad_op",
     };
     let label: &'static str = op;
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return k2_bad(
-                label,
-                "rate_limited",
-                started,
-                StatusCode::TOO_MANY_REQUESTS,
-                "of-sql overloaded",
-            )
-        }
-    };
     let _inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -1478,19 +1546,33 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body =
-        match axum::body::to_bytes(request.into_body(), K2_BODY_MAX.min(state.body_max)).await {
-            Ok(b) => b,
-            Err(_) => {
-                return k2_bad(
-                    label,
-                    "protocol_error",
-                    started,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body too large",
-                )
-            }
-        };
+    let body = match read_body(
+        request.into_body(),
+        K2_BODY_MAX.min(state.body_max),
+        state.body_read_timeout,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            return k2_bad(
+                label,
+                "protocol_error",
+                started,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return k2_bad(
+                label,
+                "timeout",
+                started,
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            )
+        }
+    };
     if let Some(auth) = &state.auth {
         if !auth.verify(&headers, &method, &path_query, &body) {
             return k2_bad(
@@ -1502,6 +1584,19 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
             );
         }
     }
+    // Bounded writer concurrency: acquired only after the body read and auth.
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return k2_bad(
+                label,
+                "rate_limited",
+                started,
+                StatusCode::TOO_MANY_REQUESTS,
+                "of-sql overloaded",
+            )
+        }
+    };
     let stream = match crate::k2::StreamId::parse(&id_raw) {
         Ok(s) => s,
         Err(e) => return k2_fail(label, "invalid_id", started, &e),
@@ -1731,12 +1826,18 @@ async fn time_travel_handler(
             );
         }
     }
-    let body = match axum::body::to_bytes(request.into_body(), TT_BODY_MAX).await {
+    let body = match read_body(request.into_body(), TT_BODY_MAX, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return tt_json(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return tt_json(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
             )
         }
     };
@@ -2110,10 +2211,25 @@ async fn transfer_export_handler(
             return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request body too large"}));
         }
     }
-    let body = match axum::body::to_bytes(request.into_body(), TRANSFER_EXPORT_BODY_MAX).await {
+    let body = match read_body(
+        request.into_body(),
+        TRANSFER_EXPORT_BODY_MAX,
+        state.body_read_timeout,
+    )
+    .await
+    {
         Ok(b) => b,
-        Err(_) => {
-            return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request body too large"}))
+        Err(BodyReadError::TooLarge) => {
+            return tt_json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return tt_json(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
+            )
         }
     };
     if let Some(auth) = &state.auth {
@@ -2329,12 +2445,23 @@ async fn transfer_import_handler(
             })
         })
         .unwrap_or_default();
-    let body = match axum::body::to_bytes(request.into_body(), cap).await {
+    // An import body may legitimately be up to `transfer_max_bytes` (256 MiB
+    // by default, 1 GiB at most), far more than the general body deadline
+    // allows on a slow link. It gets the transfer deadline instead; the read
+    // still holds no writer permit, and the deadline still bounds a stall.
+    let read_deadline = state.transfer_deadline.max(state.body_read_timeout);
+    let body = match read_body(request.into_body(), cap, read_deadline).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return tt_json(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "import script exceeds the transfer byte cap"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return tt_json(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
             )
         }
     };
@@ -2735,18 +2862,6 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
         _ => "bad_op",
     };
     let label: &'static str = op;
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return queue_bad(
-                label,
-                "rate_limited",
-                started,
-                StatusCode::TOO_MANY_REQUESTS,
-                "of-sql overloaded",
-            )
-        }
-    };
     let _inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -2788,19 +2903,33 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body =
-        match axum::body::to_bytes(request.into_body(), QUEUE_BODY_MAX.min(state.body_max)).await {
-            Ok(b) => b,
-            Err(_) => {
-                return queue_bad(
-                    label,
-                    "protocol_error",
-                    started,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body too large",
-                )
-            }
-        };
+    let body = match read_body(
+        request.into_body(),
+        QUEUE_BODY_MAX.min(state.body_max),
+        state.body_read_timeout,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            return queue_bad(
+                label,
+                "protocol_error",
+                started,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return queue_bad(
+                label,
+                "timeout",
+                started,
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            )
+        }
+    };
     if let Some(auth) = &state.auth {
         if !auth.verify(&headers, &method, &path_query, &body) {
             return queue_bad(
@@ -2812,6 +2941,19 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
             );
         }
     }
+    // Bounded writer concurrency: acquired only after the body read and auth.
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return queue_bad(
+                label,
+                "rate_limited",
+                started,
+                StatusCode::TOO_MANY_REQUESTS,
+                "of-sql overloaded",
+            )
+        }
+    };
     let queue = match crate::queue::QueueId::parse(&id_raw) {
         Ok(q) => q,
         Err(e) => return queue_fail(label, "invalid_id", started, &e),
@@ -2832,6 +2974,7 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                     serde_json::from_slice(&body).map_err(|e| {
                         crate::queue::QueueError::InvalidInput(format!("body json: {e}"))
                     })?;
+                let owner = req.owner_tenant.clone();
                 let mut msgs = Vec::with_capacity(req.messages.len());
                 for m in req.messages {
                     let body_bytes = hex::decode(&m.body).map_err(|_| {
@@ -2845,7 +2988,9 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                         timestamp_ms: m.timestamp_ms,
                     });
                 }
-                let r = backend.send(&queue, &msgs, now).await?;
+                let r = backend
+                    .send_for_tenant(&queue, &msgs, owner.as_deref(), now)
+                    .await?;
                 Ok(json!({
                     "success": true,
                     "enqueued": r.inserted,
@@ -2859,13 +3004,14 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                         crate::queue::QueueError::InvalidInput(format!("body json: {e}"))
                     })?;
                 let batch = backend
-                    .claim(
+                    .claim_for_tenant(
                         &queue,
                         &req.holder_id,
                         req.holder_ttl_ms,
                         req.max,
                         req.max_bytes,
                         req.lease_ttl_ms,
+                        req.owner_tenant.as_deref(),
                         now,
                     )
                     .await?;

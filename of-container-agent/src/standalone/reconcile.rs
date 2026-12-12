@@ -65,12 +65,61 @@ pub const HOST_ROLLOUT_TIMEOUT_CAP: Duration = Duration::from_secs(300);
 const HOST_SETTINGS_FILE: &str = "host-settings.json";
 const HOST_ROLLOUT_FILE: &str = "host-rollout.json";
 const HOST_MIGRATIONS_FILE: &str = "host-migrations.json";
+const IMAGE_AUTHORITY_FILE: &str = "image-authority.json";
+const IMAGE_AUTHORITY_VERSION: u8 = 1;
 
 pub fn backoff(step: u32) -> Duration {
     Duration::from_secs(1u64 << step.min(9)).min(BACKOFF_CAP)
 }
 
 type Key = (String, String);
+type ImageUse<'a> = (&'a str, Option<&'a str>);
+
+/// Canonical key for an immutable image reference: the Docker-normalized
+/// repository identity plus the exact digest. Docker resolves alias spellings
+/// (`nginx@…`, `docker.io/library/nginx@…`) to the same local image, so
+/// authority must be keyed the same way or an alias would bypass it.
+fn image_authority_key(reference: &str) -> Option<String> {
+    let (identity, digest) = of_config::normalized_image_identity(reference)?;
+    Some(format!("{identity}@{digest}"))
+}
+
+/// Within one tenant, the same image must be declared under one credential
+/// authority. This mirrors the supervisor's per-tenant rule; an ambiguous
+/// declaration fails closed for that tenant's affected containers. Across
+/// tenants there is no shared rule here: every tenant must independently prove
+/// registry access before it may use a locally present copy (see
+/// [`Runner::prepare_image`]), so one tenant's declaration can never stop or
+/// retire another tenant's containers.
+fn image_credential_conflicts(assignment: &Assignment) -> BTreeMap<Key, String> {
+    let mut conflicts = BTreeMap::new();
+    for tenant in &assignment.tenants {
+        let mut uses: BTreeMap<String, Vec<ImageUse<'_>>> = BTreeMap::new();
+        for spec in &tenant.standalone_containers {
+            if spec.stopped {
+                continue;
+            }
+            let key = image_authority_key(&spec.image).unwrap_or_else(|| spec.image.clone());
+            uses.entry(key).or_default().push((
+                spec.container_id.as_str(),
+                spec.image_credential_ref.as_deref(),
+            ));
+        }
+        for (reference, users) in uses {
+            let authorities: BTreeSet<Option<&str>> =
+                users.iter().map(|(_, credential)| *credential).collect();
+            if authorities.len() > 1 {
+                for (container, _) in users {
+                    conflicts.insert(
+                        (tenant.tenant_id.clone(), container.to_string()),
+                        format!("conflicting registry credential authority for {reference}"),
+                    );
+                }
+            }
+        }
+    }
+    conflicts
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -90,6 +139,19 @@ impl HostSettings {
     fn hash(&self) -> String {
         host_settings_hash(&self.runtime, self.enforce_disk_quota)
     }
+}
+
+/// Runner-owned record of which credential authorities have proven registry
+/// access to each locally present immutable image (`null` = an anonymous pull
+/// succeeded). Docker cannot report which credential pulled a local image, so
+/// the runner records every authority whose own registry pull succeeded. A
+/// container may reuse a local copy only under an authority recorded here;
+/// any other authority must pull with its own credentials first.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ImageAuthorityFile {
+    version: u8,
+    prepared: BTreeMap<String, BTreeSet<Option<String>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -320,6 +382,17 @@ pub struct Runner<D, F, P> {
     /// Failed migration to service first when the operator reverses the host
     /// setting that caused the halt.
     host_rollout_priority: Option<Key>,
+    /// Canonical image key -> credential authorities that proved registry
+    /// access. Runner-owned state across restarts; see [`ImageAuthorityFile`].
+    image_authority: BTreeMap<String, BTreeSet<Option<String>>>,
+    image_authority_loaded: bool,
+    /// An in-memory attribution is not on disk yet. A failed write keeps this
+    /// set so the next preparation retries before any container starts.
+    image_authority_dirty: bool,
+    /// Set when the authority state cannot be read or is invalid. Image
+    /// preparation then fails closed: no container starts from an
+    /// unattributable local image.
+    image_authority_error: Option<String>,
 }
 
 struct ExecJob {
@@ -390,6 +463,10 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             host_files_loaded: false,
             host_halt: None,
             host_rollout_priority: None,
+            image_authority: BTreeMap::new(),
+            image_authority_loaded: false,
+            image_authority_dirty: false,
+            image_authority_error: None,
         }
     }
 
@@ -460,6 +537,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             return;
         };
         self.load_host_files();
+        self.load_image_authority();
         let current_host = host_settings_hash(&self.config.runtime, self.config.enforce_disk_quota);
         if let Some(halt) = self
             .host_halt
@@ -489,6 +567,15 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             for spec in &tenant.standalone_containers {
                 desired.insert((tenant.tenant_id.clone(), spec.container_id.clone()), spec);
             }
+        }
+        let conflicts = image_credential_conflicts(&assignment);
+        for ((tenant, container), reason) in &conflicts {
+            tracing::warn!(
+                tenant = %tenant,
+                container = %container,
+                reason = %reason,
+                "standalone image registry credential authority conflict"
+            );
         }
 
         // 1. Containers no longer desired: sockets first, then instances.
@@ -545,7 +632,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 .get(&spec.network_id)
                 .copied()
                 .unwrap_or(Egress::None);
-            self.roll(key, spec, net_egress, &egress, now).await;
+            self.roll(key, spec, net_egress, &egress, conflicts.get(key), now)
+                .await;
         }
 
         // 5. Sockets → ready replicas.
@@ -579,6 +667,122 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
 
     fn host_migrations_path(&self) -> std::path::PathBuf {
         self.config.standalone_dir.join(HOST_MIGRATIONS_FILE)
+    }
+
+    fn image_authority_path(&self) -> std::path::PathBuf {
+        self.config.standalone_dir.join(IMAGE_AUTHORITY_FILE)
+    }
+
+    /// Load the image authority record once per process. A missing file means
+    /// a runner generation before this state existed: nothing is recorded, so
+    /// every container proves registry access with a fresh pull before its
+    /// first start (existing anonymous deployments keep working whenever the
+    /// image is still publicly pullable). Keys are canonicalized on load. An
+    /// unreadable or invalid file disables image preparation entirely (fail
+    /// closed) rather than silently forgetting recorded authority.
+    fn load_image_authority(&mut self) {
+        if self.image_authority_loaded {
+            return;
+        }
+        self.image_authority_loaded = true;
+        let bytes = match std::fs::read(self.image_authority_path()) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                self.image_authority_error =
+                    Some(format!("image authority state unreadable: {error}"));
+                return;
+            }
+        };
+        let file: ImageAuthorityFile = match serde_json::from_slice(&bytes) {
+            Ok(file) => file,
+            Err(error) => {
+                self.image_authority_error =
+                    Some(format!("image authority state unreadable: {error}"));
+                return;
+            }
+        };
+        if file.version != IMAGE_AUTHORITY_VERSION {
+            self.image_authority_error = Some("unsupported image authority state version".into());
+            return;
+        }
+        let mut prepared: BTreeMap<String, BTreeSet<Option<String>>> = BTreeMap::new();
+        for (reference, credentials) in file.prepared {
+            let key = image_authority_key(&reference);
+            let invalid_credential = credentials.iter().any(|credential| {
+                credential
+                    .as_deref()
+                    .is_some_and(|value| !super::model::valid_identifier(value))
+            });
+            let Some(key) = key.filter(|_| !invalid_credential) else {
+                self.image_authority_error =
+                    Some("image authority state contains invalid entries".into());
+                return;
+            };
+            prepared.entry(key).or_default().extend(credentials);
+        }
+        self.image_authority = prepared;
+    }
+
+    fn persist_image_authority(&mut self) -> Result<(), String> {
+        if let Some(error) = &self.image_authority_error {
+            return Err(error.clone());
+        }
+        let file = ImageAuthorityFile {
+            version: IMAGE_AUTHORITY_VERSION,
+            prepared: self.image_authority.clone(),
+        };
+        let bytes = serde_json::to_vec_pretty(&file)
+            .map_err(|_| "image authority state encoding failed".to_string())?;
+        of_securefs::atomic_write(&self.image_authority_path(), &bytes, 0o600)
+            .map_err(|_| "image authority state write failed".to_string())?;
+        self.image_authority_dirty = false;
+        Ok(())
+    }
+
+    /// Prepare `spec.image` under the requesting container's credential
+    /// authority. A locally present copy is reused only when this authority
+    /// has already proven registry access to the image. Otherwise the runner
+    /// forces a registry pull with exactly the requested authority (anonymous
+    /// or the container's own credential), so local presence prepared by
+    /// another tenant never substitutes for access. Only after that pull
+    /// succeeds is the authority recorded.
+    async fn prepare_image(&mut self, spec: &StandaloneContainerDesired) -> Result<(), String> {
+        if let Some(error) = &self.image_authority_error {
+            return Err(error.clone());
+        }
+        if self.image_authority_dirty {
+            self.persist_image_authority()?;
+        }
+        let reference = spec.image.as_str();
+        let key = image_authority_key(reference)
+            .ok_or_else(|| "image must be a digest-pinned reference".to_string())?;
+        let requested = spec.image_credential_ref.clone();
+        let auth = match requested.as_deref() {
+            Some(credential_ref) => Some(self.inputs.registry_auth(credential_ref, reference)?),
+            None => None,
+        };
+        let proven = self
+            .image_authority
+            .get(&key)
+            .is_some_and(|authorities| authorities.contains(&requested));
+        if proven {
+            return self
+                .docker
+                .ensure_image(reference, auth.as_deref())
+                .await
+                .map_err(|error| format!("image pull failed: {error}"));
+        }
+        self.docker
+            .pull_image(reference, auth.as_deref())
+            .await
+            .map_err(|error| format!("image pull failed: {error}"))?;
+        self.image_authority
+            .entry(key)
+            .or_default()
+            .insert(requested);
+        self.image_authority_dirty = true;
+        self.persist_image_authority()
     }
 
     /// Load runner-owned host rollout state once per process. The assignment
@@ -1278,6 +1482,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         spec: &StandaloneContainerDesired,
         net_egress: Egress,
         egress: &BTreeMap<String, Egress>,
+        conflict: Option<&String>,
         now: Instant,
     ) {
         let _ = net_egress;
@@ -1296,6 +1501,21 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             }
             state.host_migration = None;
             state.error = None;
+            self.containers.insert(key.clone(), state);
+            return;
+        }
+        if let Some(error) = conflict {
+            // This tenant declared the same image under different registry
+            // authorities. Stop this tenant's affected containers and refuse to
+            // start them until the declaration is unambiguous; conflicts are
+            // computed per tenant, so no other tenant is affected.
+            self.proxy
+                .retain_container(&key.0, &key.1, &BTreeSet::new());
+            for instance in std::mem::take(&mut state.instances) {
+                self.retire(&instance).await;
+            }
+            state.host_migration = None;
+            state.error = Some(error.clone());
             self.containers.insert(key.clone(), state);
             return;
         }
@@ -1575,14 +1795,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         now: Instant,
     ) -> Result<Instance, String> {
         let name = naming::instance_name(&key.0, &key.1, &spec.deployment_id, replica, generation);
-        let auth = match &spec.image_credential_ref {
-            Some(reference) => Some(self.inputs.registry_auth(reference, &spec.image)?),
-            None => None,
-        };
-        self.docker
-            .ensure_image(&spec.image, auth.as_deref())
-            .await
-            .map_err(|error| format!("image pull failed: {error}"))?;
+        self.prepare_image(spec).await?;
         let ip = self.ipam.allocate(&name, &spec.network_id)?;
         let dns = self.container_dns(&spec.network_id);
         let built = create::build(
@@ -2607,9 +2820,10 @@ pub fn secret_owner(user: &str) -> (u32, u32, u32) {
 mod tests {
     use super::*;
     use crate::standalone::docker::mock::{MockDocker, StopProbe};
-    use crate::standalone::model::tests::{assignment, container};
+    use crate::standalone::model::tests::{assignment, container, digest_image};
     use crate::standalone::model::{
-        ContainerDeletion, EnvDesired, HealthCheckKind, VolumeMountDesired,
+        ContainerDeletion, EnvDesired, HealthCheckKind, NetworkDesired, TenantAssignment,
+        VolumeMountDesired,
     };
     use std::sync::{Arc, Mutex};
 
@@ -2820,6 +3034,42 @@ mod tests {
             .unwrap_or_else(|| panic!("no call {prefix} in {calls:?}"))
     }
 
+    fn multi_tenant_assignment(
+        revision: u64,
+        tenants: Vec<(&str, &str, StandaloneContainerDesired)>,
+    ) -> Assignment {
+        Assignment {
+            revision,
+            envelope_digest: "b".repeat(64),
+            tenants: tenants
+                .into_iter()
+                .map(|(tenant_id, network_id, spec)| TenantAssignment {
+                    tenant_id: tenant_id.into(),
+                    networks: vec![NetworkDesired {
+                        network_id: network_id.into(),
+                        egress: Egress::Internet,
+                    }],
+                    standalone_containers: vec![spec],
+                })
+                .collect(),
+            container_deletions: vec![],
+        }
+    }
+
+    fn container_status(h: &Harness, container_id: &str) -> serde_json::Value {
+        status_json(h)["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["containerId"] == container_id)
+            .unwrap_or_else(|| panic!("no status for {container_id}"))
+            .clone()
+    }
+
+    fn registry_inputs() -> Inputs {
+        Inputs::default().with_registry_credential("reg1", "ghcr.io", "acme/")
+    }
+
     #[tokio::test]
     async fn firewall_applied_before_first_start() {
         let mut h = Harness::new();
@@ -2844,6 +3094,278 @@ mod tests {
             port_name: "http".into(),
         });
         assert!(socket.exists());
+    }
+
+    fn container_error(h: &Harness, container_id: &str) -> String {
+        container_status(h, container_id)["error"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    fn image_key(reference: &str) -> String {
+        image_authority_key(reference).unwrap()
+    }
+
+    fn recorded_authority(h: &Harness) -> ImageAuthorityFile {
+        serde_json::from_slice(
+            &std::fs::read(h.runner.config.standalone_dir.join(IMAGE_AUTHORITY_FILE)).unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn second_tenant_container(credential: Option<&str>) -> StandaloneContainerDesired {
+        let mut spec = container("c2", "d1");
+        spec.name = "api2".into();
+        spec.network_id = "env_2".into();
+        spec.image_credential_ref = credential.map(str::to_string);
+        spec
+    }
+
+    #[tokio::test]
+    async fn same_tenant_mixed_image_credential_authority_fails_closed() {
+        let mut h = Harness::new();
+        let mut credentialed = container("c1", "d1");
+        credentialed.image_credential_ref = Some("reg1".into());
+        let mut anonymous = container("c2", "d1");
+        anonymous.name = "api2".into();
+        h.runner
+            .set_assignment(assignment(vec![credentialed, anonymous]), registry_inputs());
+
+        let calls = h.tick(Duration::ZERO).await;
+        assert_eq!(count_calls(&calls, "create "), 0, "{calls:?}");
+        for container_id in ["c1", "c2"] {
+            let error = container_error(&h, container_id);
+            assert!(
+                error.contains("conflicting registry credential authority"),
+                "{container_id}: {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn another_tenants_declaration_never_stops_a_running_container() {
+        let mut h = Harness::new();
+        h.docker
+            .state()
+            .private_images
+            .insert(image_key(&digest_image()));
+        let mut credentialed = container("c1", "d1");
+        credentialed.image_credential_ref = Some("reg1".into());
+        h.runner.set_assignment(
+            multi_tenant_assignment(1, vec![("t1", "env_1", credentialed.clone())]),
+            registry_inputs(),
+        );
+        let calls = h.tick(Duration::ZERO).await;
+        assert_eq!(count_calls(&calls, "create "), 1, "{calls:?}");
+
+        // A second tenant declares the same image without a credential.
+        h.runner.set_assignment(
+            multi_tenant_assignment(
+                2,
+                vec![
+                    ("t1", "env_1", credentialed),
+                    ("t2", "env_2", second_tenant_container(None)),
+                ],
+            ),
+            registry_inputs(),
+        );
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert_eq!(count_calls(&calls, "stop "), 0, "{calls:?}");
+        assert_eq!(count_calls(&calls, "remove "), 0, "{calls:?}");
+        assert_eq!(count_calls(&calls, "create "), 0, "{calls:?}");
+        assert_eq!(container_error(&h, "c1"), "");
+        assert!(
+            container_error(&h, "c2").contains("image pull failed"),
+            "{}",
+            container_error(&h, "c2")
+        );
+    }
+
+    #[tokio::test]
+    async fn anonymous_tenant_cannot_reuse_a_credentialed_local_image() {
+        let mut h = Harness::new();
+        let image = digest_image();
+        h.docker.state().private_images.insert(image_key(&image));
+        let mut credentialed = container("c1", "d1");
+        credentialed.image_credential_ref = Some("reg1".into());
+        h.runner.set_assignment(
+            multi_tenant_assignment(1, vec![("t1", "env_1", credentialed)]),
+            registry_inputs(),
+        );
+        let calls = h.tick(Duration::ZERO).await;
+        assert_eq!(count_calls(&calls, "create "), 1, "{calls:?}");
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == &format!("force-pull {image} auth=true")),
+            "{calls:?}"
+        );
+        assert_eq!(
+            recorded_authority(&h).prepared.get(&image_key(&image)),
+            Some(&BTreeSet::from([Some("reg1".to_string())]))
+        );
+
+        // A restart must not forget which authority proved access.
+        h.restart(|_| {});
+        h.runner.set_assignment(
+            multi_tenant_assignment(2, vec![("t2", "env_2", second_tenant_container(None))]),
+            Inputs::default(),
+        );
+        let calls = h.tick(Duration::ZERO).await;
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == &format!("force-pull {image} auth=false")),
+            "{calls:?}"
+        );
+        assert_eq!(count_calls(&calls, "create "), 0, "{calls:?}");
+        assert!(
+            container_error(&h, "c2").contains("image pull failed"),
+            "{}",
+            container_error(&h, "c2")
+        );
+    }
+
+    #[tokio::test]
+    async fn image_authority_is_keyed_by_normalized_identity() {
+        let mut h = Harness::new();
+        let digest = "a".repeat(64);
+        let canonical = format!("docker.io/acme/api@sha256:{digest}");
+        let shorthand = format!("acme/api@sha256:{digest}");
+        let legacy_host = format!("index.docker.io/acme/api@sha256:{digest}");
+        h.docker
+            .state()
+            .private_images
+            .insert(image_key(&canonical));
+        let inputs = || Inputs::default().with_registry_credential("reg1", "docker.io", "acme/");
+        let mut credentialed = container("c1", "d1");
+        credentialed.image = canonical.clone();
+        credentialed.image_credential_ref = Some("reg1".into());
+        h.runner.set_assignment(
+            multi_tenant_assignment(1, vec![("t1", "env_1", credentialed.clone())]),
+            inputs(),
+        );
+        let calls = h.tick(Duration::ZERO).await;
+        assert_eq!(count_calls(&calls, "create "), 1, "{calls:?}");
+
+        // An alias spelling without the credential is not a recorded authority.
+        let mut alias = second_tenant_container(None);
+        alias.image = shorthand.clone();
+        h.runner.set_assignment(
+            multi_tenant_assignment(
+                2,
+                vec![
+                    ("t1", "env_1", credentialed.clone()),
+                    ("t2", "env_2", alias),
+                ],
+            ),
+            inputs(),
+        );
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == &format!("force-pull {shorthand} auth=false")),
+            "{calls:?}"
+        );
+        assert_eq!(count_calls(&calls, "create "), 0, "{calls:?}");
+
+        // The same authority under another spelling reuses the recorded proof.
+        let mut alias = second_tenant_container(Some("reg1"));
+        alias.image = legacy_host.clone();
+        h.runner.set_assignment(
+            multi_tenant_assignment(
+                3,
+                vec![("t1", "env_1", credentialed), ("t2", "env_2", alias)],
+            ),
+            inputs(),
+        );
+        let calls = h.tick(Duration::from_secs(60)).await;
+        assert_eq!(count_calls(&calls, "force-pull "), 0, "{calls:?}");
+        assert_eq!(count_calls(&calls, "create "), 1, "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn unrecorded_local_image_is_reverified_by_a_fresh_pull() {
+        // Upgrade path: a public image already present locally from an older
+        // runner keeps working, after a pull proves anonymous access.
+        let mut h = Harness::new();
+        let image = digest_image();
+        h.docker.state().images.insert(image_key(&image));
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+
+        let calls = h.tick(Duration::ZERO).await;
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == &format!("force-pull {image} auth=false")),
+            "{calls:?}"
+        );
+        assert_eq!(count_calls(&calls, "create "), 1, "{calls:?}");
+        assert_eq!(
+            recorded_authority(&h).prepared.get(&image_key(&image)),
+            Some(&BTreeSet::from([None]))
+        );
+    }
+
+    #[tokio::test]
+    async fn unrecorded_private_local_image_fails_closed_for_anonymous_use() {
+        let mut h = Harness::new();
+        let image = digest_image();
+        h.docker.state().images.insert(image_key(&image));
+        h.docker.state().private_images.insert(image_key(&image));
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+
+        let calls = h.tick(Duration::ZERO).await;
+        assert_eq!(count_calls(&calls, "create "), 0, "{calls:?}");
+        assert!(
+            container_error(&h, "c1").contains("image pull failed"),
+            "{}",
+            container_error(&h, "c1")
+        );
+    }
+
+    #[tokio::test]
+    async fn unreadable_image_authority_state_blocks_preparation() {
+        let mut h = Harness::new();
+        std::fs::write(
+            h.runner.config.standalone_dir.join(IMAGE_AUTHORITY_FILE),
+            b"not json",
+        )
+        .unwrap();
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+
+        let calls = h.tick(Duration::ZERO).await;
+        assert_eq!(count_calls(&calls, "create "), 0, "{calls:?}");
+        assert!(
+            container_error(&h, "c1").contains("image authority state unreadable"),
+            "{}",
+            container_error(&h, "c1")
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_credential_authority_across_tenants_is_allowed() {
+        let mut h = Harness::new();
+        let mut first = container("c1", "d1");
+        first.image_credential_ref = Some("reg1".into());
+        h.runner.set_assignment(
+            multi_tenant_assignment(
+                1,
+                vec![
+                    ("t1", "env_1", first),
+                    ("t2", "env_2", second_tenant_container(Some("reg1"))),
+                ],
+            ),
+            registry_inputs(),
+        );
+
+        let calls = h.tick(Duration::ZERO).await;
+        assert_eq!(count_calls(&calls, "create "), 2, "{calls:?}");
     }
 
     #[tokio::test]
