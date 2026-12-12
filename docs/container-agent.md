@@ -1002,21 +1002,27 @@ different credentialRef uses fail closed because the shared image store and
 singleflight cannot distinguish them. cell-controller materializes the
 control plane's host-only `containerRegistry` render-inputs projection into
 `container-registry-credentials.json` (0600, atomic, separate from the
-isolate-facing render-inputs file), preserving `repositoryPrefix` and
-`credentialRevision` as distribution metadata. of-host re-reads that artifact
-on every reconcile, requires the artifact registry plus `/`-terminated
-repository prefix to cover each signed reference, writes only the narrow
-runtime schema into the supervisor's dedicated credential directory, emits
-descriptor `imageCredentials` solely from signed provenance, and prunes stale
+isolate-facing render-inputs file), preserving `tenantId`, `repositoryPrefix`
+and `credentialRevision` as distribution metadata. `tenantId` is the owning
+tenant, not a hint: of-host authorizes a signed credential reference only for
+that tenant, and the standalone runner keys its lookup by tenant plus
+credentialRef. cell-controller does not redistribute an entry without ownership
+evidence, and consumers treat such an entry in a pre-existing artifact as
+unusable rather than cell-global. of-host re-reads that artifact on every
+reconcile, requires the artifact registry plus `/`-terminated repository
+prefix to cover each signed reference, writes only the narrow runtime schema
+into the supervisor's dedicated credential directory, emits descriptor
+`imageCredentials` solely from signed provenance, and prunes stale
 credentialRef files only after descriptor reconciliation succeeds. Missing,
-malformed, out-of-scope, or unsigned credential use rejects provisioning for
-that tenant only: its existing descriptor, secret, and runtime credential files
-are retained, so the container agent keeps the previously provisioned image,
-while every other tenant still adopts the new snapshot. The refused tenant's
-workers still converge to the new snapshot; if they depend on a container
-change from that snapshot, that tenant's containers stay on the old descriptor
-(fail-closed, scoped to that tenant) until a valid declaration is published. Host-local failures such as an unwritable
-descriptor directory still block the whole reconcile.
+malformed, wrongly owned, out-of-scope, or unsigned credential use rejects
+provisioning for that tenant only: its existing descriptor, secret, and runtime
+credential files are retained, so the container agent keeps the previously
+provisioned image, while every other tenant still adopts the new snapshot. The
+refused tenant's workers still converge to the new snapshot; if they depend on
+a container change from that snapshot, that tenant's containers stay on the old
+descriptor (fail-closed, scoped to that tenant) until a valid declaration is
+published. Host-local failures such as an unwritable descriptor directory still
+block the whole reconcile.
 
 `deploy/standalone/e2e-private-registry-pull.sh` is the live preparation
 acceptance for this contract. It uses a digest-pinned local registry with
@@ -1180,7 +1186,10 @@ Docker does not report which credential pulled a local image, so the runner
 keeps `<standalone.dir>/image-authority.json` (owner-only `0600`, atomic). It
 maps each image, keyed by its Docker-normalized `registry/repository@digest`
 identity so alias spellings share one entry, to the set of credential
-authorities whose own registry pull succeeded (`null` = an anonymous pull).
+authorities whose own registry pull succeeded (`null` = an anonymous pull;
+a credentialed pull is recorded as `tenantId/credentialRef`, because a
+credentialRef is owned by one tenant and the same name in another tenant is a
+different authority).
 A container reuses a local copy only when its declared authority (its
 `imageCredentialRef`, or anonymous) is already in that set. Otherwise the
 runner forces a registry pull with exactly that authority before the first
@@ -1199,6 +1208,14 @@ invalid state file disables image preparation entirely rather than forgetting
 recorded authority.
 
 ## Changelog
+- 2026-12-13: scope host-only registry credentials to their owning tenant.
+  The distribution artifact carries `tenantId` as ownership evidence, of-host
+  authorizes signed image credential use only for that tenant, and the
+  standalone runner resolves credentials through the tenant plus credentialRef
+  key. Entries without ownership evidence are not redistributed and fail closed
+  instead of becoming cell-global capabilities. The runner's image authority
+  record is tenant-qualified too, so a same-named credentialRef in another
+  tenant must prove registry access itself.
 - 2026-12-13: stop a removed tenant's session containers. Descriptor removal
   previously stopped only the tenant agent, leaving its running containers
   executing with no inactivity or lease reaper behind. The supervisor now

@@ -190,7 +190,9 @@ impl ContainerProvisioner {
                         ));
                         break;
                     };
-                    if let Err(error) = credentials.authorize_reference(credential_ref, reference) {
+                    if let Err(error) =
+                        credentials.authorize_reference(tenant, credential_ref, reference)
+                    {
                         failures.push((tenant.clone(), error));
                         break;
                     }
@@ -969,10 +971,19 @@ mod tests {
     }
 
     fn write_registry_artifact(path: &std::path::Path, repository_prefix: &str) {
+        write_registry_artifact_for_tenant(path, repository_prefix, "tenant:alpha");
+    }
+
+    fn write_registry_artifact_for_tenant(
+        path: &std::path::Path,
+        repository_prefix: &str,
+        tenant: &str,
+    ) {
         let body = json!({
             "credentials": {
                 "platform-runtime-images": {
                     "schema": crate::container_registry::CONTAINER_REGISTRY_CREDENTIAL_SCHEMA,
+                    "tenantId": tenant,
                     "registry": "ghcr.io",
                     "username": "builder",
                     "password": "registry-secret",
@@ -1040,7 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn credentialed_provisioning_fails_closed_on_missing_or_out_of_scope_artifact() {
+    fn credentialed_provisioning_fails_closed_on_missing_scope_or_wrong_owner() {
         let root = of_securefs::ShortRoot::new("of-cprov-regbad").unwrap();
         let artifact = root.path().join("container-registry-credentials.json");
         let reference = format!("ghcr.io/vibeploy/of-containers/worker/app@{}", digest('a'));
@@ -1056,19 +1067,28 @@ mod tests {
         write_registry_artifact(&artifact, "other-prefix/");
         let out_of_scope =
             ContainerProvisioner::new(root.path().join("d2"), root.path().join("s2"))
-                .with_registry_credential_distribution(artifact, root.path().join("r2"))
+                .with_registry_credential_distribution(artifact.clone(), root.path().join("r2"))
                 .with_deprovision_grace(Duration::ZERO);
         let report = out_of_scope.reconcile(&input).unwrap();
         assert!(report.provisioned.is_empty());
         assert!(report.rejected.contains_key("tenant:alpha"));
         assert!(root.path().join("d2").read_dir().unwrap().next().is_none());
+
+        write_registry_artifact_for_tenant(&artifact, "vibeploy/of-containers/", "tenant:beta");
+        let wrong_owner = ContainerProvisioner::new(root.path().join("d3"), root.path().join("s3"))
+            .with_registry_credential_distribution(artifact, root.path().join("r3"))
+            .with_deprovision_grace(Duration::ZERO);
+        let report = wrong_owner.reconcile(&input).unwrap();
+        assert!(report.provisioned.is_empty());
+        assert!(report.rejected.contains_key("tenant:alpha"));
+        assert!(root.path().join("d3").read_dir().unwrap().next().is_none());
     }
 
     #[test]
     fn unresolvable_credential_rejects_only_the_offending_tenant() {
         let root = of_securefs::ShortRoot::new("of-cprov-tenant-isolation").unwrap();
         let artifact = root.path().join("container-registry-credentials.json");
-        write_registry_artifact(&artifact, "vibeploy/of-containers/");
+        write_registry_artifact_for_tenant(&artifact, "vibeploy/of-containers/", "tenant:beta");
         let runtime_dir = root.path().join("registry-runtime");
         let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
             .with_registry_credential_distribution(artifact, runtime_dir.clone())

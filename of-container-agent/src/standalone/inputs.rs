@@ -7,10 +7,12 @@
 //!   {secretRef: value}} }`. Container secrets use refs
 //!   `ctrsec:<containerId>:<NAME>` (validated in [`super::model`]).
 //! - `container-registry-credentials.json` → `{ "credentials": {ref: {schema,
-//!   registry, username, password, repositoryPrefix, credentialRevision}} }`,
-//!   the same artifact of-host authorizes worker-container pulls with. The
-//!   runner applies the same registry + repository-prefix scope check before
-//!   handing a credential to Docker.
+//!   tenantId, registry, username, password, repositoryPrefix,
+//!   credentialRevision}} }`, the same artifact of-host authorizes
+//!   worker-container pulls with. The runner applies the tenant, registry and
+//!   repository-prefix scope checks before handing a credential to Docker.
+//!   A legacy entry without `tenantId` is never usable: absence of ownership
+//!   evidence fails closed instead of falling back to a cell-global credential.
 //!
 //! Both files must be regular files with no group/other permission bits.
 //! Values are never formatted into logs (no `Debug` on value-carrying types).
@@ -32,7 +34,9 @@ const MAX_REGISTRY_BYTES: u64 = 256 * 1024;
 pub struct Inputs {
     /// tenant → secretRef → value. `None` tenant entry = tenant unavailable.
     secrets: BTreeMap<String, BTreeMap<String, String>>,
-    registry: BTreeMap<String, RegistryCredential>,
+    /// tenant → credentialRef → credential. Ownership is part of the key:
+    /// a ref is opaque, never proof that the requesting tenant may use it.
+    registry: BTreeMap<String, BTreeMap<String, RegistryCredential>>,
 }
 
 #[derive(Clone)]
@@ -59,6 +63,8 @@ struct RegistryArtifactWire {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct RegistryCredentialWire {
     schema: String,
+    #[serde(default)]
+    tenant_id: Option<String>,
     registry: String,
     username: String,
     password: String,
@@ -109,6 +115,13 @@ impl Inputs {
                 if credential.schema != REGISTRY_CREDENTIAL_SCHEMA {
                     return Err("registry credential schema mismatch".into());
                 }
+                if credential
+                    .tenant_id
+                    .as_deref()
+                    .is_some_and(|tenant| !super::model::valid_identifier(tenant))
+                {
+                    return Err("registry credential tenant invalid".into());
+                }
                 for (value, max) in [
                     (&credential.registry, 253usize),
                     (&credential.username, 256),
@@ -126,15 +139,17 @@ impl Inputs {
                 {
                     return Err("registry credential registry/prefix invalid".into());
                 }
-                inputs.registry.insert(
-                    credential_ref,
-                    RegistryCredential {
-                        registry: credential.registry,
-                        username: credential.username,
-                        password: credential.password,
-                        repository_prefix: credential.repository_prefix,
-                    },
-                );
+                if let Some(tenant_id) = credential.tenant_id {
+                    inputs.registry.entry(tenant_id).or_default().insert(
+                        credential_ref,
+                        RegistryCredential {
+                            registry: credential.registry,
+                            username: credential.username,
+                            password: credential.password,
+                            repository_prefix: credential.repository_prefix,
+                        },
+                    );
+                }
             }
         }
         Ok(inputs)
@@ -152,11 +167,12 @@ impl Inputs {
     #[cfg(test)]
     pub fn with_registry_credential(
         mut self,
+        tenant: &str,
         credential_ref: &str,
         registry: &str,
         repository_prefix: &str,
     ) -> Self {
-        self.registry.insert(
+        self.registry.entry(tenant.to_string()).or_default().insert(
             credential_ref.to_string(),
             RegistryCredential {
                 registry: registry.to_string(),
@@ -184,12 +200,18 @@ impl Inputs {
     }
 
     /// Docker `X-Registry-Auth` for `reference`, after checking the
-    /// credential's registry and repository-prefix scope (a tenant must not
-    /// borrow a credential to pull another namespace's private image).
-    pub fn registry_auth(&self, credential_ref: &str, reference: &str) -> Result<String, String> {
+    /// credential's tenant, registry and repository-prefix scope (a tenant
+    /// must not borrow a credential to pull another namespace's private image).
+    pub fn registry_auth(
+        &self,
+        tenant_id: &str,
+        credential_ref: &str,
+        reference: &str,
+    ) -> Result<String, String> {
         let credential = self
             .registry
-            .get(credential_ref)
+            .get(tenant_id)
+            .and_then(|credentials| credentials.get(credential_ref))
             .ok_or_else(|| format!("registry credential {credential_ref} unavailable"))?;
         let (identity, _) = of_config::normalized_image_identity(reference)
             .ok_or_else(|| "credential-scoped image reference invalid".to_string())?;
@@ -236,6 +258,9 @@ mod tests {
             dir.path(),
             REGISTRY_CREDENTIALS_FILE,
             r#"{"credentials":{"reg1":{"schema":"of-container-registry-credential/v1",
+            "tenantId":"t1","registry":"ghcr.io","username":"u","password":"p",
+            "repositoryPrefix":"acme/","credentialRevision":1},
+            "legacy":{"schema":"of-container-registry-credential/v1",
             "registry":"ghcr.io","username":"u","password":"p","repositoryPrefix":"acme/",
             "credentialRevision":1}}}"#,
             0o600,
@@ -245,13 +270,19 @@ mod tests {
         assert_eq!(inputs.secret("t2", "ctrsec:c1:DB"), None);
         let digest = "a".repeat(64);
         assert!(inputs
-            .registry_auth("reg1", &format!("ghcr.io/acme/api@sha256:{digest}"))
+            .registry_auth("t1", "reg1", &format!("ghcr.io/acme/api@sha256:{digest}"))
             .is_ok());
         assert!(inputs
-            .registry_auth("reg1", &format!("ghcr.io/other/api@sha256:{digest}"))
+            .registry_auth("t1", "reg1", &format!("ghcr.io/other/api@sha256:{digest}"))
             .is_err());
         assert!(inputs
-            .registry_auth("reg1", &format!("docker.io/acme/api@sha256:{digest}"))
+            .registry_auth("t1", "reg1", &format!("docker.io/acme/api@sha256:{digest}"))
+            .is_err());
+        assert!(inputs
+            .registry_auth("t2", "reg1", &format!("ghcr.io/acme/api@sha256:{digest}"))
+            .is_err());
+        assert!(inputs
+            .registry_auth("t1", "legacy", &format!("ghcr.io/acme/api@sha256:{digest}"))
             .is_err());
     }
 
