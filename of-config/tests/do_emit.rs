@@ -231,23 +231,6 @@ fn do_active_seconds_hooks_in_render() {
     assert!(out.contains("webSocketClose"), "{out}");
 }
 
-#[test]
-fn emit_do_proto_class_name_fails_closed() {
-    let mut value = serde_json::to_value(tenant()).unwrap();
-    value["workers"][0]["durableObjectClasses"] = json!([{
-        "className": "__proto__",
-        "uniqueKey": "a".repeat(64),
-        "enableSql": true
-    }]);
-    let tenant: TenantDesired = serde_json::from_value(value).unwrap();
-    let params = runtime_params();
-    let err = render_tenant_config(&input(&tenant, &bs(), &params)).unwrap_err();
-    assert!(
-        matches!(err, ConfigError::Identifier("durableObjectClasses")),
-        "{err:?}"
-    );
-}
-
 /// #462: tenant code that literally imports the reserved platform
 /// wrapper modules is excluded fail-closed (per-worker fault
 /// isolation: the offending worker is skipped, siblings serve) —

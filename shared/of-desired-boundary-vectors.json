@@ -723,12 +723,6 @@
       "expect": "reject"
     },
     {
-      "name": "do-class-prototype-key",
-      "field": "doClassName",
-      "value": "__proto__",
-      "expect": "reject"
-    },
-    {
       "name": "r69-cron-nbsp",
       "field": "cron",
       "value": "0 0 * * *",

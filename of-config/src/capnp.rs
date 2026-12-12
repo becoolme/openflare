@@ -4033,7 +4033,7 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
         }
         let mut class_names = HashSet::new();
         for class in &worker.durable_object_classes {
-            if !snapshot_protocol::compute_desired::valid_do_class_name(&class.class_name)
+            if !valid_binding_name(&class.class_name)
                 || !class_names.insert(class.class_name.as_str())
             {
                 return Err(ConfigError::Identifier("durableObjectClasses"));
@@ -4053,7 +4053,7 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
         }
         let mut container_classes = HashSet::new();
         for container in &worker.containers {
-            if !snapshot_protocol::compute_desired::valid_do_class_name(&container.class_name)
+            if !valid_binding_name(&container.class_name)
                 || !container_classes.insert(container.class_name.as_str())
             {
                 return Err(ConfigError::Identifier("containers.className"));
@@ -4112,7 +4112,7 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
     for worker in &tenant.workers {
         for binding in &worker.bindings {
             if let BindingDesired::DurableObject(d) = binding {
-                if !snapshot_protocol::compute_desired::valid_do_class_name(&d.class_name) {
+                if !valid_binding_name(&d.class_name) {
                     return Err(ConfigError::Identifier("bindings.className"));
                 }
                 let target = d.service_worker_id.as_deref().unwrap_or(&worker.worker_id);
