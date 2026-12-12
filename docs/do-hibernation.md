@@ -25,8 +25,11 @@ SQLite state, or WebSocket sessions, and wake them from:
    earliest alarm per tenant/actor, refreshed from the host's read-only
    `_cf_METADATA` alarm scan and stored in `do-alarm-index.json` in the cell
    state directory. Classes whose scan failed are recorded as unknown and are
-   never considered sleepable. See `cell-controller/src/alarm_index.rs` and
-   the host `POST /v1/introspect/alarms` endpoint.
+   never considered sleepable. The index is capped globally and per tenant, so
+   a tenant that schedules alarms for many objects is truncated itself and
+   cannot fill the budget or deny scale-to-zero to other tenants. See
+   `cell-controller/src/alarm_index.rs` and the host
+   `POST /v1/introspect/alarms` endpoint.
 2. **Wake RPC — implemented** as `POST /v1/do-alarm/wake`. The pod starts the
    tenant through the shared `WakeFlight`; workerd itself loads
    `metadata.sqlite:_cf_ALARM` and fires overdue alarms. The controller
