@@ -29,7 +29,7 @@ use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError, Placement
 use crate::do_placement_store::{ManifestDoPlacement, SnapRef};
 use crate::do_snapshot::DoSnapOp;
 use of_objstore::ObjectStore;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -149,23 +149,41 @@ impl Migrator {
         seq: u64,
         kind: crate::do_placement_store::SnapKind,
     ) -> Result<SnapRef, MigError> {
-        // Upload objects + manifest object (plain puts — immutable keys).
         let stage = self.tmp_root.join(format!("mig-{}-{seq}", scope.class_key));
         let _ = std::fs::remove_dir_all(&stage);
-        let meta = of_sql::do_snap::snapshot_dir(&scope.class_dir, &stage, fenced_epoch, seq)
+        let res = self.snapshot_commit_staged(scope, fenced_epoch, seq, kind, &stage);
+        // The stage is a full scratch copy of the class; it must never
+        // outlive the attempt, success OR failure (issue #681). `seq` is
+        // minted per attempt, so leaving it on failure leaks one more
+        // copy per retry, fastest exactly when the disk is already full.
+        let _ = std::fs::remove_dir_all(&stage);
+        res
+    }
+
+    fn snapshot_commit_staged(
+        &self,
+        scope: &PlacementScope,
+        fenced_epoch: u64,
+        seq: u64,
+        kind: crate::do_placement_store::SnapKind,
+        stage: &Path,
+    ) -> Result<SnapRef, MigError> {
+        // `snapshot_dir` enforces the per-file and total byte caps on the
+        // materialized output, not just on the source stat.
+        let meta = of_sql::do_snap::snapshot_dir(&scope.class_dir, stage, fenced_epoch, seq)
             .map_err(|e| MigError::Snap(DoSnapOp::Snap(e)))?;
-        for f in &meta.files {
-            let data =
-                std::fs::read(stage.join(&f.path)).map_err(|e| MigError::Snap(DoSnapOp::Io(e)))?;
-            let key = crate::do_placement_store::snap_file_key(
-                &scope.class_key,
-                fenced_epoch,
-                seq,
-                &f.path,
-            );
-            of_objstore::block_on_store(self.store.put(&key, &data))
-                .map_err(|e| MigError::Snap(DoSnapOp::Store(e.to_string())))?;
-        }
+        // Upload objects + manifest object (plain puts -- immutable keys).
+        // Payloads stream from the staged copy, manifest LAST -- it is only
+        // valid once every listed object exists.
+        crate::do_snapshot::upload_staged_files(
+            &self.store,
+            &scope.class_key,
+            fenced_epoch,
+            seq,
+            &meta,
+            stage,
+        )
+        .map_err(MigError::Snap)?;
         let mkey =
             crate::do_placement_store::snap_manifest_key(&scope.class_key, fenced_epoch, seq);
         let mbody = serde_json::to_vec(&meta).map_err(|e| {
@@ -176,7 +194,6 @@ impl Migrator {
         })?;
         of_objstore::block_on_store(self.store.put(&mkey, &mbody))
             .map_err(|e| MigError::Snap(DoSnapOp::Store(e.to_string())))?;
-        let _ = std::fs::remove_dir_all(&stage);
         let snap = SnapRef {
             manifest_key: mkey,
             epoch: fenced_epoch,
