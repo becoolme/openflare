@@ -230,19 +230,35 @@ pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &st
         return policy;
     }
 
-    // `Vary: *` disables caching.
-    if let Some(v) = resp.get(header::VARY).and_then(|v| v.to_str().ok()) {
-        let names: Vec<String> = v
+    // `Vary: *` disables caching. Every Vary field line contributes; a line
+    // that is not visible ASCII cannot be honoured, so it bypasses rather
+    // than silently dropping a variant dimension. Stop as soon as the list
+    // is over MAX_VARY so a huge header cannot drive quadratic dedup work.
+    let mut names: Vec<String> = Vec::new();
+    for value in resp.get_all(header::VARY).iter() {
+        let Ok(value) = value.to_str() else {
+            policy.bypass = true;
+            return policy;
+        };
+        for name in value
             .split(',')
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-            .collect();
-        if names.iter().any(|n| n == "*") || names.len() > MAX_VARY {
-            policy.bypass = true;
-            return policy;
+        {
+            if name == "*" {
+                policy.bypass = true;
+                return policy;
+            }
+            if !names.contains(&name) {
+                names.push(name);
+                if names.len() > MAX_VARY {
+                    policy.bypass = true;
+                    return policy;
+                }
+            }
         }
-        policy.vary = names;
     }
+    policy.vary = names;
 
     // Effective cache-control: cloudflare-cdn-cache-control > cdn-cache-control
     // > cache-control.
@@ -1263,6 +1279,85 @@ mod tests {
         ));
         assert_eq!(store.purge_tags("t", &["PAGE".to_string()]), 2);
         assert_eq!(store.stats().0, 0);
+    }
+
+    #[test]
+    fn all_vary_field_lines_shape_variants() {
+        let mut resp = req(&[("cache-control", "max-age=60")]);
+        resp.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        resp.append(header::VARY, HeaderValue::from_static("Cookie"));
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &resp, "/x");
+        assert_eq!(
+            p.vary,
+            vec!["accept-encoding".to_string(), "cookie".to_string()]
+        );
+
+        let store = Store::new();
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/x?";
+        let first_req = req(&[("accept-encoding", "gzip"), ("cookie", "user=a")]);
+        assert!(store.put(
+            base,
+            Entry {
+                status: StatusCode::OK,
+                version: Version::HTTP_11,
+                headers: vec![],
+                body: Bytes::from_static(b"user-a"),
+                stored_at: now(),
+                fresh_for: Duration::from_secs(60),
+                stale_for: Duration::ZERO,
+                swr_for: Duration::ZERO,
+                no_cache: false,
+                vary: vary_values(&p.vary, &first_req),
+                tags: vec![],
+                size: 0,
+            }
+        ));
+        assert!(matches!(store.get(base, &first_req, now()), Lookup::Hit(_)));
+        assert!(
+            matches!(
+                store.get(
+                    base,
+                    &req(&[("accept-encoding", "gzip"), ("cookie", "user=b")]),
+                    now()
+                ),
+                Lookup::Miss
+            ),
+            "a later Vary field line must isolate cookie variants"
+        );
+    }
+
+    #[test]
+    fn non_ascii_vary_field_line_bypasses() {
+        let mut resp = req(&[("cache-control", "max-age=60")]);
+        resp.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+        resp.append(
+            header::VARY,
+            HeaderValue::from_bytes(b"cookie\xff").unwrap(),
+        );
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &resp, "/x");
+        assert!(p.bypass);
+    }
+
+    #[test]
+    fn oversized_vary_list_bypasses_early() {
+        let mut resp = req(&[("cache-control", "max-age=60")]);
+        let many: Vec<String> = (0..10_000).map(|i| format!("h{i}")).collect();
+        resp.append(
+            header::VARY,
+            HeaderValue::from_str(&many.join(",")).unwrap(),
+        );
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &resp, "/x");
+        assert!(p.bypass);
+        assert!(p.vary.is_empty());
+    }
+
+    #[test]
+    fn vary_asterisk_on_any_field_line_bypasses() {
+        let mut resp = req(&[("cache-control", "max-age=60")]);
+        resp.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+        resp.append(header::VARY, HeaderValue::from_static("*"));
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &resp, "/x");
+        assert!(p.bypass);
     }
 
     #[test]
