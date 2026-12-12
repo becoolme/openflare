@@ -161,6 +161,21 @@ pub fn purge_index_files(
     {
         return Err(crate::error::ProviderError::Protocol);
     }
+    // The root holds every tenant's index files. Refuse to operate on a
+    // root that is not currently owner-only: startup narrows a legacy
+    // root, so a loose one here means it was replaced or chmod'ed after
+    // connect. A missing root has no index files left (clean complete).
+    match std::fs::symlink_metadata(root) {
+        Ok(_) => of_securefs::validate_secure_dir(root)
+            .map_err(|_| crate::error::ProviderError::ResourceUnavailable)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(PurgeOutcome {
+                deleted: 0,
+                complete: true,
+            })
+        }
+        Err(_) => return Err(crate::error::ProviderError::ResourceUnavailable),
+    }
     let dir = root.join(tenant);
     let base = format!("{index_id}.vec.db");
     let names = [base.clone(), format!("{base}-wal"), format!("{base}-shm")];
@@ -1844,7 +1859,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("vx");
         let tenant = root.join("t1");
-        std::fs::create_dir_all(&tenant).unwrap();
+        of_securefs::ensure_secure_dir(&tenant).unwrap();
         for name in [
             "abcdefghijklmnopqrstuvwxyz.vec.db",
             "abcdefghijklmnopqrstuvwxyz.vec.db-wal",
@@ -1869,6 +1884,37 @@ mod tests {
         );
         assert!(purge_index_files(&root, "../t1", "abcdefghijklmnopqrstuvwxyz", 2).is_err());
         assert!(purge_index_files(&root, "t1", "../abcdefghijklmnopqrstuvwxyz", 2).is_err());
+    }
+
+    /// #690: purge never deletes through a root that is no longer
+    /// owner-only. A missing root is complete (nothing left); a loose
+    /// one is refused before any tenant file is touched.
+    #[test]
+    fn purge_index_files_refuses_loose_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vx");
+        let tenant = root.join("t1");
+        of_securefs::ensure_secure_dir(&tenant).unwrap();
+        let index = tenant.join("abcdefghijklmnopqrstuvwxyz.vec.db");
+        std::fs::write(&index, b"dummy tenant index data").unwrap();
+        set_mode(&root, 0o755);
+
+        assert!(
+            purge_index_files(&root, "t1", "abcdefghijklmnopqrstuvwxyz", 3).is_err(),
+            "a loose root must be refused"
+        );
+        assert!(index.exists(), "refused purge must not delete tenant data");
+
+        set_mode(&root, 0o700);
+        let outcome = purge_index_files(&root, "t1", "abcdefghijklmnopqrstuvwxyz", 3).unwrap();
+        assert_eq!(outcome.deleted, 1);
+        assert!(outcome.complete);
+
+        let missing = dir.path().join("gone");
+        let outcome = purge_index_files(&missing, "t1", "abcdefghijklmnopqrstuvwxyz", 3).unwrap();
+        assert_eq!(outcome.deleted, 0);
+        assert!(outcome.complete);
+        assert!(!missing.exists(), "purge must not create the root");
     }
 
     #[test]

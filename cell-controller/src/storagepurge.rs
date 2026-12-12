@@ -345,8 +345,17 @@ impl StoragePurgeExecutor {
         }
         let vectorize = match &cfg.vectorize {
             Some(v) => {
-                std::fs::create_dir_all(&v.dir)
-                    .map_err(|_| "storage_purge.vectorize dir is not usable".to_string())?;
+                // Shared with the provider's `[vectorize] dir`, which holds
+                // every tenant's `<tenant>/<indexId>.vec.db` including ids,
+                // metadata and embeddings. Create it `0700` and verify
+                // ownership/type through the same no-follow helper the
+                // provider uses; a legacy `0755` root left by an older
+                // release is narrowed to `0700`, and a root we cannot make
+                // owner-only fails the backend (fail closed) instead of
+                // exposing tenant index data to other local principals.
+                of_securefs::ensure_private_dir(&v.dir).map_err(|_| {
+                    "storage_purge.vectorize dir is not a usable 0700 directory".to_string()
+                })?;
                 Some(v.dir.clone())
             }
             None => None,
@@ -559,7 +568,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let exec = fs_executor(&dir);
         let indexes = dir.join("vectorize").join("t1");
-        std::fs::create_dir_all(&indexes).unwrap();
+        of_securefs::ensure_secure_dir(&indexes).unwrap();
         let id = "abcdefghijklmnopqrstuvwxyz";
         for suffix in [".vec.db", ".vec.db-wal", ".vec.db-shm"] {
             std::fs::write(indexes.join(format!("{id}{suffix}")), b"x").unwrap();
@@ -644,6 +653,105 @@ mod tests {
         assert_eq!(ack.result.as_ref().unwrap()["complete"], true);
         assert!(!bucket.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn vectorize_config(dir: PathBuf) -> StoragePurgeConfig {
+        StoragePurgeConfig {
+            kvrocks: None,
+            s3: None,
+            kv: None,
+            r2: None,
+            vectorize: Some(of_provider::config::FsVectorizeConfig {
+                dir,
+                max_vectors_per_index: 100,
+                max_bytes_per_index: 1024,
+            }),
+            max_items_per_op: 3,
+            timeout_secs: 5,
+        }
+    }
+
+    fn mode(path: &std::path::Path) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// #690: the vectorize root is shared with the provider and holds
+    /// every tenant's `<tenant>/<indexId>.vec.db` (ids, metadata and
+    /// embeddings). `connect` must create it `0700` instead of inheriting
+    /// the process umask, and narrow a legacy `0755` root, so a local
+    /// principal cannot traverse to tenant index files.
+    #[tokio::test]
+    async fn connect_makes_vectorize_root_private_before_use() {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("vectorize");
+        let exec = StoragePurgeExecutor::connect(&vectorize_config(root.clone()))
+            .await
+            .unwrap();
+        assert!(exec.has_vectorize());
+        assert_eq!(mode(&root), 0o700, "new root must be owner-only");
+        of_securefs::validate_secure_dir(&root).unwrap();
+        drop(exec);
+
+        // A dummy tenant index laid out like an older release's data: the
+        // root (and tenant dir) were world-traversable.
+        let tenant = root.join("tenant-a");
+        std::fs::create_dir(&tenant).unwrap();
+        let index = tenant.join("abcdefghijklmnopqrstuvwxyz.vec.db");
+        std::fs::write(&index, b"dummy tenant index data").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(&tenant, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let exec = StoragePurgeExecutor::connect(&vectorize_config(root.clone()))
+            .await
+            .unwrap();
+        assert!(exec.has_vectorize());
+        assert_eq!(mode(&root), 0o700, "legacy loose root must be narrowed");
+        of_securefs::validate_secure_dir(&root).unwrap();
+        assert_eq!(
+            std::fs::read(&index).unwrap(),
+            b"dummy tenant index data",
+            "connect must not touch tenant data"
+        );
+    }
+
+    /// #690: a root we cannot make owner-only (a regular file or a
+    /// symlink) fails closed before any purge reads or deletes tenant
+    /// index files; the configured backend is never claimed.
+    #[tokio::test]
+    async fn connect_refuses_unusable_vectorize_root() {
+        let base = tempfile::tempdir().unwrap();
+        let file = base.path().join("vectorize");
+        std::fs::write(&file, b"not a directory").unwrap();
+        assert!(
+            StoragePurgeExecutor::connect(&vectorize_config(file))
+                .await
+                .is_err(),
+            "a non-directory root must fail connect"
+        );
+
+        let target = base.path().join("elsewhere");
+        std::fs::create_dir(&target).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let link = base.path().join("linked");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(
+            StoragePurgeExecutor::connect(&vectorize_config(link))
+                .await
+                .is_err(),
+            "a symlinked root must fail connect"
+        );
+        assert_eq!(
+            mode(&target),
+            0o755,
+            "connect must not chmod a symlink target"
+        );
     }
 
     /// KV1/Task A5: a kvrocks backend that cannot be dialed makes
