@@ -371,3 +371,193 @@ async fn runtime_rollout_preserves_volume_marker() {
     drop(runner);
     drop(cleanup);
 }
+
+fn started_at(socket: &Path, name: &str) -> String {
+    docker_stdout(
+        socket,
+        &["inspect", name, "--format", "{{.State.StartedAt}}"],
+    )
+    .unwrap_or_default()
+}
+
+/// The issue-803 regression: a database-style container still in its slow
+/// first boot must survive a public TCP exposure touching down. Before the
+/// fix the exposure changed the replacement fingerprint, so the runner
+/// stopped the half-initialized container and started over.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn exposing_public_tcp_mid_first_boot_keeps_the_instance() {
+    use of_container_agent::standalone::model::PublicTcpDesired;
+    use of_container_agent::standalone::public_tcp::PUBLIC_TCP_MAP_FILE;
+
+    if !enabled() {
+        eprintln!("skipping: set OF_CONTAINER_RUNNER_DOCKER_TESTS=1");
+        return;
+    }
+    let socket = socket();
+    if !socket.exists()
+        || !docker_output(&socket, &["version", "--format", "{{.Server.Version}}"])
+            .status
+            .success()
+    {
+        eprintln!("skipping: Docker daemon is not reachable");
+        return;
+    }
+    if !docker_runtimes(&socket)
+        .iter()
+        .any(|runtime| runtime == "runc")
+    {
+        eprintln!("skipping: Docker runtimes must include runc");
+        return;
+    }
+
+    let names = names();
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(&root, socket.clone(), "runc");
+    let map_dir = root.path().join("public-tcp");
+    std::fs::create_dir_all(&map_dir).unwrap();
+    config.public_tcp_dir = Some(map_dir.clone());
+    for dir in [
+        &config.standalone_dir,
+        &config.render_inputs_dir,
+        &config.runtime_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let authority = serde_json::json!({
+        "version": 1,
+        "prepared": { (IMAGE): [null] },
+    });
+    std::fs::write(
+        config.standalone_dir.join("image-authority.json"),
+        serde_json::to_vec(&authority).unwrap(),
+    )
+    .unwrap();
+
+    // Slow first boot against a persistent volume: twenty seconds of
+    // "initialization", a boot counter, and a shutdown marker that only a
+    // SIGTERM would write. Any recreate leaves evidence behind.
+    let mut desired = assignment(&names);
+    let spec = &mut desired.tenants[0].standalone_containers[0];
+    spec.args = Some(vec![
+        "-c".into(),
+        "trap 'echo term > /data/shutdown; exit 0' TERM INT; echo boot >> /data/boots; sleep 20; echo ready > /data/ready; while true; do sleep 3600 & wait $!; done".into(),
+    ]);
+    spec.ports.push(PortDesired {
+        name: "db".into(),
+        container_port: 5432,
+        protocol: PortProtocol::Tcp,
+    });
+    let write = |desired: &Assignment| {
+        std::fs::write(
+            config.standalone_dir.join("assignment.json"),
+            serde_json::to_vec_pretty(desired).unwrap(),
+        )
+        .unwrap();
+    };
+    write(&desired);
+    let cleanup = Cleanup {
+        socket: socket.clone(),
+        network: naming::bridge_name(&names.network),
+        volume: naming::volume_name(&names.tenant, &names.volume),
+        container: names.container.clone(),
+    };
+
+    let control = DockerControl::new(socket.clone(), Duration::from_secs(5));
+    let docker = docker::RealDocker::new(control, Duration::from_secs(300));
+    let mut runner = of_container_agent::standalone::reconcile::Runner::new(
+        config.clone(),
+        docker,
+        NoFirewall,
+        NetProber,
+    )
+    .unwrap();
+    // Image pulls can take minutes on a cold daemon.
+    let mut up = Vec::new();
+    for _ in 0..240 {
+        runner.tick(std::time::Instant::now()).await;
+        up = live_instances(&socket, &names);
+        if !up.is_empty() {
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert_eq!(up.len(), 1, "first-boot instance never came up");
+    let instance = up[0].clone();
+    let started = started_at(&socket, &instance);
+    assert!(!started.is_empty(), "instance inspect failed");
+
+    // Expose the TCP port while the entrypoint is still in its twenty-second
+    // first boot.
+    desired.tenants[0].standalone_containers[0].public_tcp = vec![PublicTcpDesired {
+        port_name: "db".into(),
+        host_port: 29_000 + (std::process::id() % 1000) as u16,
+        allow_cidrs: vec!["0.0.0.0/0".into()],
+    }];
+    write(&desired);
+    runner.tick(std::time::Instant::now()).await;
+    assert_eq!(
+        live_instances(&socket, &names),
+        vec![instance.clone()],
+        "exposing a port recreated the container"
+    );
+    assert_eq!(
+        started_at(&socket, &instance),
+        started,
+        "the container restarted when the port was exposed"
+    );
+    let bytes = std::fs::read(map_dir.join(PUBLIC_TCP_MAP_FILE)).unwrap();
+    assert_eq!(
+        of_container_gateway::public_tcp::PublicTcpMap::parse(&bytes)
+            .unwrap()
+            .entries
+            .len(),
+        1,
+        "the ingress map gained the exposure in place"
+    );
+
+    // The first boot finishes undisturbed: exactly one boot, no SIGTERM.
+    let mut ready = false;
+    for _ in 0..80 {
+        runner.tick(std::time::Instant::now()).await;
+        let value =
+            docker_stdout(&socket, &["exec", &instance, "cat", "/data/ready"]).unwrap_or_default();
+        if value == "ready" {
+            ready = true;
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(ready, "first boot never completed");
+    let boots =
+        docker_stdout(&socket, &["exec", &instance, "cat", "/data/boots"]).unwrap_or_default();
+    assert_eq!(
+        boots.lines().count(),
+        1,
+        "entrypoint ran more than once: {boots:?}"
+    );
+    let shutdown = docker_output(&socket, &["exec", &instance, "cat", "/data/shutdown"]);
+    assert!(
+        !shutdown.status.success(),
+        "shutdown marker exists: the first-boot container was signalled"
+    );
+
+    // Unexposing again keeps the same instance, too.
+    desired.tenants[0].standalone_containers[0]
+        .public_tcp
+        .clear();
+    write(&desired);
+    runner.tick(std::time::Instant::now()).await;
+    assert_eq!(live_instances(&socket, &names), vec![instance.clone()]);
+    assert_eq!(started_at(&socket, &instance), started);
+    let bytes = std::fs::read(map_dir.join(PUBLIC_TCP_MAP_FILE)).unwrap();
+    assert!(
+        of_container_gateway::public_tcp::PublicTcpMap::parse(&bytes)
+            .unwrap()
+            .entries
+            .is_empty()
+    );
+
+    drop(runner);
+    drop(cleanup);
+}
