@@ -651,12 +651,18 @@ impl PreviewAuth {
     /// Install the startup key together with its file: from now on the
     /// file is re-validated on every preview request and a rotation
     /// takes effect without a restart.
+    ///
+    /// The fingerprint is deliberately left unset: the startup key was
+    /// read earlier (before the initial snapshot wait), so the file may
+    /// already have been rotated. Pairing the current file's fingerprint
+    /// with the earlier key would keep trusting the rotated-out key until
+    /// the next change; leaving it empty forces the first preview request
+    /// to re-read the file.
     fn set_file(&self, path: std::path::PathBuf, key: preview_token::PreviewTokenKey) {
-        let fingerprint = Self::fingerprint(&path).ok();
         let mut inner = self.lock();
         inner.path = Some(path);
         inner.key = Some(key);
-        inner.fingerprint = fingerprint;
+        inner.fingerprint = None;
     }
 
     /// The currently trusted key, reloading the file first when it
@@ -3577,6 +3583,30 @@ mod preview_auth_rotation_tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
             assert!(verifies(&auth, &new_token));
         }
+    }
+
+    #[test]
+    fn a_rotation_before_install_is_not_masked_by_the_startup_key() {
+        // The host reads the key at startup, then waits for the initial
+        // snapshot before installing it. A rotation inside that window
+        // must win: the stale startup key must not be paired with the
+        // rotated file's fingerprint.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview-token.secret");
+        let old = key(4);
+        write_key(&path, &old);
+        let new = key(5);
+        write_key(&path, &new);
+        let auth = PreviewAuth::default();
+        auth.set_file(path.clone(), old.clone());
+        assert!(
+            !verifies(&auth, &token_for(&old)),
+            "the rotated-out startup key must not verify"
+        );
+        assert!(
+            verifies(&auth, &token_for(&new)),
+            "the rotated-in key verifies"
+        );
     }
 
     #[test]
