@@ -510,9 +510,16 @@ impl http_body::Body for PermitGuardBody {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_permits, parse_d1_path, permit_denied_response, PermitGuardBody, BODY_IDLE_TIMEOUT,
-        BODY_SEND_DEADLINE,
+        acquire_permits, parse_d1_path, permit_denied_response, r2_delete, PermitGuardBody,
+        BODY_IDLE_TIMEOUT, BODY_SEND_DEADLINE,
     };
+    use crate::context::{BindingContext, BindingResource, Permissions};
+    use crate::error::ProviderError;
+    use crate::limits::{R2_MAX_DELETE_BODY_BYTES, R2_MAX_DELETE_KEYS, R2_MAX_KEY_BYTES};
+    use crate::r2::wire::{
+        R2Condition, R2ListPage, R2ObjectMetadata, R2PutOptions, R2Range, R2SsecKey,
+    };
+    use crate::r2::{R2GetResult, R2Provider};
     use http_body_util::BodyExt;
 
     #[test]
@@ -714,6 +721,111 @@ mod tests {
         assert!(std::str::from_utf8(&bytes)
             .unwrap()
             .contains("ASSET_STORAGE_UNAVAILABLE"));
+    }
+
+    #[derive(Debug, Default)]
+    struct RecordingDeleteR2 {
+        delete_calls: std::sync::Mutex<Vec<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl R2Provider for RecordingDeleteR2 {
+        async fn head(
+            &self,
+            _ctx: &BindingContext,
+            _key: &str,
+        ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
+            unreachable!("delete test does not read objects")
+        }
+
+        async fn get(
+            &self,
+            _ctx: &BindingContext,
+            _key: &str,
+            _range: Option<R2Range>,
+            _only_if: Option<&R2Condition>,
+            _ssec_key: Option<&R2SsecKey>,
+        ) -> Result<R2GetResult, ProviderError> {
+            unreachable!("delete test does not read objects")
+        }
+
+        async fn put(
+            &self,
+            _ctx: &BindingContext,
+            _key: &str,
+            _body: &[u8],
+            _options: &R2PutOptions,
+        ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
+            unreachable!("delete test does not write objects")
+        }
+
+        async fn delete(
+            &self,
+            _ctx: &BindingContext,
+            keys: &[String],
+        ) -> Result<(), ProviderError> {
+            self.delete_calls.lock().unwrap().push(keys.to_vec());
+            Ok(())
+        }
+
+        async fn list(
+            &self,
+            _ctx: &BindingContext,
+            _prefix: &str,
+            _delimiter: Option<&str>,
+            _after: Option<&str>,
+            _limit: u16,
+        ) -> Result<R2ListPage, ProviderError> {
+            unreachable!("delete test does not list objects")
+        }
+    }
+
+    fn r2_delete_context() -> BindingContext {
+        BindingContext::grant(
+            "dummy-tenant".to_string(),
+            "dummy-worker".to_string(),
+            "dummy-version".to_string(),
+            "dummy-worker~BUCKET".to_string(),
+            "BUCKET".to_string(),
+            BindingResource::R2Bucket {
+                name: "dummy-bucket".to_string(),
+            },
+            Permissions {
+                read: true,
+                write: true,
+            },
+            1,
+            1,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+    }
+
+    #[tokio::test]
+    async fn r2_delete_deduplicates_worst_case_key_list_before_backend() {
+        let prefix = "a".repeat(R2_MAX_KEY_BYTES - 24);
+        let mut input_keys: Vec<String> = (0..R2_MAX_DELETE_KEYS - 1)
+            .map(|i| format!("{prefix}{i:0>24}"))
+            .collect();
+        assert!(input_keys.iter().all(|key| key.len() == R2_MAX_KEY_BYTES));
+        input_keys.push(input_keys[0].clone());
+        assert_eq!(input_keys.len(), R2_MAX_DELETE_KEYS);
+
+        let body = serde_json::to_vec(&serde_json::json!({ "keys": &input_keys })).unwrap();
+        assert!(body.len() <= R2_MAX_DELETE_BODY_BYTES);
+
+        let provider = std::sync::Arc::new(RecordingDeleteR2::default());
+        let response = r2_delete(
+            provider.clone(),
+            r2_delete_context(),
+            axum::http::Request::new(axum::body::Body::from(body)),
+        )
+        .await;
+
+        assert_eq!(response.status(), axum::http::StatusCode::NO_CONTENT);
+        let calls = provider.delete_calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].len(), R2_MAX_DELETE_KEYS - 1);
+        assert_eq!(calls[0].as_slice(), &input_keys[..R2_MAX_DELETE_KEYS - 1]);
     }
 }
 
@@ -1396,14 +1508,15 @@ async fn r2_delete(
     if input.keys.is_empty() || input.keys.len() > R2_MAX_DELETE_KEYS {
         return r2_err(ProviderError::R2InvalidOptions);
     }
+    let mut seen = std::collections::HashSet::with_capacity(input.keys.len());
     let mut keys: Vec<String> = Vec::with_capacity(input.keys.len());
     for key in &input.keys {
         let key = match r2::validate_object_key(key) {
-            Ok(key) => key.to_string(),
+            Ok(key) => key,
             Err(err) => return r2_err(err),
         };
-        if !keys.contains(&key) {
-            keys.push(key);
+        if seen.insert(key) {
+            keys.push(key.to_string());
         }
     }
     match tokio::time::timeout(ctx.remaining(), provider.delete(&ctx, &keys)).await {
