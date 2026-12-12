@@ -667,7 +667,7 @@ impl EmailBackend for ResendBackend {
             .await
             .map_err(|e| EmailError::unavailable(format!("resend unreachable: {e}")))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.unwrap_or_default();
+        let bytes = read_response_capped(resp, EMAIL_MAX_RESPONSE_BYTES).await;
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         if status.is_success() {
             let id = v

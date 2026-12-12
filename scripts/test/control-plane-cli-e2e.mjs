@@ -68,6 +68,7 @@ let queueCreates = 0
 const hyperdriveCredentialPuts = []
 const pgCredentialPuts = []
 const containers = new Map()
+const containerCreateSecrets = []
 const containerBuildDeployments = new Map()
 const containerBuildEnvs = new Map()
 const containerBuildEnvPuts = []
@@ -884,9 +885,13 @@ const server = http.createServer((req, res) => {
         if (!Array.isArray(b.ports) || b.ports.length === 0) return json(res, 400, 'Invalid request: ports')
         // instance is required by the real plane (createContainerInput); the CLI must always send it
         if (!b.instance) return json(res, 400, 'Invalid request: instance')
+        if (b.secrets !== undefined && (!Array.isArray(b.secrets) || b.secrets.some((entry) => !entry || typeof entry.name !== 'string' || typeof entry.value !== 'string'))) {
+          return json(res, 400, 'Invalid request: secrets')
+        }
         if ([...containers.values()].some((x) => x.teamId === team && x.name === b.name)) {
           return json(res, 409, 'Container name already exists')
         }
+        containerCreateSecrets.push({ team, name: b.name, secrets: structuredClone(b.secrets ?? []) })
         const row = {
           teamId: team,
           name: b.name,
@@ -2487,8 +2492,26 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', '--env', 'NOEQUALS', '--profile', 'e2e']), /must be KEY=VALUE/)
   assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', '--volume', 'data', '--profile', 'e2e']), /must be name:mountPath:sizeGb/)
 
+  const containerCreatePostCount = () => requests.filter((line) => line === 'POST /api/v1/cells/local/teams/e2e/containers').length
+  const inlineCreateSecret = 'inline-create-secret-9f3e'
+  const createPostsBeforeInlineSecret = containerCreatePostCount()
+  const createSecretsBeforeInlineSecret = containerCreateSecrets.length
+  const inlineSecretError = await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', '--secret', `TOKEN=${inlineCreateSecret}`, '--profile', 'e2e'])
+  assert.match(inlineSecretError, /must not be passed in argv/)
+  assert.equal(inlineSecretError.includes(inlineCreateSecret), false)
+  assert.equal(containerCreatePostCount(), createPostsBeforeInlineSecret)
+  assert.equal(containerCreateSecrets.length, createSecretsBeforeInlineSecret)
+
   {
-    const created = JSON.parse(await run(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--port', 'metrics:9090:tcp', '--env', 'MODE=prod', '--secret', 'TOKEN=shh', '--instance', 'basic', '--replicas', '2', '--volume', 'data:/data:10:ro', '--project', 'site', '--environment', 'prod', '--restart-policy', 'onFailure', '--auto-domain', '--profile', 'e2e']))
+    const containerCreateSecret = 'create-secret-value-7c1d'
+    const createOutput = await run(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--port', 'metrics:9090:tcp', '--env', 'MODE=prod', '--secret-file', '-', '--instance', 'basic', '--replicas', '2', '--volume', 'data:/data:10:ro', '--project', 'site', '--environment', 'prod', '--restart-policy', 'onFailure', '--auto-domain', '--profile', 'e2e'], `TOKEN=${containerCreateSecret}\n`)
+    const created = JSON.parse(createOutput)
+    assert.equal(createOutput.includes(containerCreateSecret), false)
+    assert.deepEqual(containerCreateSecrets.at(-1), {
+      team: 'e2e',
+      name: 'web',
+      secrets: [{ name: 'TOKEN', value: containerCreateSecret }],
+    })
     assert.equal(created.container.name, 'web')
     assert.equal(created.replication, undefined)
     const stored = containers.get('e2e/web')
@@ -2694,6 +2717,8 @@ new_classes=["KvCounter"]
     assert.match(containersHelp, /of containers source show/)
     assert.match(containersHelp, /of containers source connect/)
     assert.match(containersHelp, /of containers source disconnect/)
+    assert.match(containersHelp, /--secret-file <path\|->/)
+    assert.doesNotMatch(containersHelp, /--secret K=V/)
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--profile', 'e2e']), /requires --installation/)
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'bad', '--branch', 'main', '--profile', 'e2e']), /owner\/name/)
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--build-arg', '1BAD=x', '--profile', 'e2e']), /must match/)
@@ -3294,6 +3319,8 @@ deleted_classes=["OldDO"]
   }
   assert(!allCliOutput.includes('super-secret-value'), 'CLI output must not echo secret values')
   assert(!allCliOutput.includes('build-secret-value-9f3e'), 'CLI output must not echo build secret values')
+  assert(!allCliOutput.includes('create-secret-value-7c1d'), 'CLI output must not echo container create secret values')
+  assert(!allCliOutput.includes('inline-create-secret-9f3e'), 'CLI output must not echo rejected argv secret values')
   console.log(`control-plane CLI contract e2e ok (${requests.length} requests)`)
 } finally {
   server.close()
