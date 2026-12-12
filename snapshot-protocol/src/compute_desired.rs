@@ -5200,6 +5200,44 @@ mod tests {
     }
 
     #[test]
+    fn signer_rejects_oversized_valid_desired_snapshot() {
+        let mut value = valid_payload();
+        let json_value = format!("\"{}\"", "x".repeat(MAX_JSON_BINDING_BYTES - 2));
+        let bindings: Vec<serde_json::Value> = (0..MAX_BINDINGS_PER_WORKER)
+            .map(|i| {
+                json!({
+                    "type": "json",
+                    "name": format!("J{i}"),
+                    "value": json_value.clone(),
+                })
+            })
+            .collect();
+        value["tenants"][0]["workers"][0]["bindings"] = json!(bindings);
+
+        let payload: ComputeDesired = desired(&value).unwrap();
+        payload.validate().unwrap();
+        assert!(
+            serde_json::to_vec(&payload).unwrap().len() > crate::envelope::MAX_SNAPSHOT_BYTES,
+            "the fixture must exercise the oversized-snapshot path"
+        );
+        assert_eq!(
+            sign(
+                &SignParams {
+                    kind: KIND,
+                    scope: &cell_scope("cell-01"),
+                    revision: 7,
+                    issued_at: now(),
+                    expires_at: now() + std::time::Duration::from_secs(3600),
+                    payload: &payload,
+                },
+                &key(),
+            )
+            .err(),
+            Some(SnapshotError::TooLarge)
+        );
+    }
+
+    #[test]
     fn end_to_end_sign_verify() {
         let payload: ComputeDesired = desired(&valid_payload()).unwrap();
         let raw = sign_desired(&payload, "cell-01", 7);
