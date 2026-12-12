@@ -22,11 +22,15 @@
 //!   remain readable briefly past expiry — matches CF's documented behavior.
 //!
 //! Delivery coverage is explicit, not pointer arithmetic: `_of_k2_dlv` holds
-//! one row per delivered seq (`acked` flag). A consume returns the earliest
-//! `max_records` records at/after the subscription's `start_seq` with no
-//! coverage row — nack/expiry simply deletes coverage, so the same seqs are
-//! re-picked in order. Acked coverage rows persist while their record does
-//! (they are the "already consumed" tombstone) and are reaped with it.
+//! one row per (subscription, delivered seq) (`acked` flag) — coverage is
+//! per subscription, never global to the stream, so one subscription's
+//! lease/ack cannot hide a record from another subscription. A consume
+//! returns the earliest `max_records` records at/after the subscription's
+//! `start_seq` with no coverage row for that subscription — nack/expiry
+//! simply deletes that subscription's coverage, so the same seqs are
+//! re-picked in order for it. Acked coverage rows persist while their
+//! record does (they are the "already consumed" tombstone for that
+//! subscription) and are reaped with it.
 
 use crate::engine::{EngineError, EngineRegistry, RusqliteEngine, TxnCtx};
 use rusqlite::params;
@@ -245,12 +249,72 @@ CREATE TABLE IF NOT EXISTS _of_k2_leases(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS _of_k2_leases_sub ON _of_k2_leases(sub_id);
 CREATE TABLE IF NOT EXISTS _of_k2_dlv(
-  seq INTEGER PRIMARY KEY,
+  sub_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
   batch_id TEXT NOT NULL,
-  acked INTEGER NOT NULL DEFAULT 0
+  acked INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY(sub_id, seq)
 ) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS _of_k2_dlv_batch ON _of_k2_dlv(batch_id);
+CREATE INDEX IF NOT EXISTS _of_k2_dlv_batch ON _of_k2_dlv(sub_id, batch_id);
 ";
+
+/// Migrate a pre-subscription-scoped `_of_k2_dlv` (primary key `seq` only)
+/// to the per-subscription shape (primary key `(sub_id, seq)`).
+///
+/// The old table is global to the stream: one row per seq, whatever
+/// subscription leased/acked it. Migration in the same transaction:
+/// - unacked rows follow their live lease (`batch_id` -> leases.sub_id),
+///   so a leased record stays leased only for the leasing subscription;
+/// - acked rows have no lease left to name their subscription (ack deletes
+///   it), so each acked row is expanded to one copy per subscription that
+///   exists at migration time — preserving the old "already consumed"
+///   state for exactly those subscriptions, while subscriptions created
+///   afterwards start independently from their `start_seq`;
+/// - unacked rows with no lease are orphans (no live batch owns them) and
+///   are dropped, returning their records to the pending set.
+///
+/// Detection reads the stored DDL in `sqlite_master` (the internal
+/// authorizer does not admit `PRAGMA table_info`). Idempotent: a table
+/// whose DDL already mentions `sub_id` is left untouched.
+fn migrate_k2_dlv(tx: &rusqlite::Transaction<'_>) -> Result<(), EngineError> {
+    let ddl: Option<String> = tx
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='_of_k2_dlv'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(EngineError::Sqlite)?;
+    let Some(ddl) = ddl else {
+        // No coverage table yet; the caller's SCHEMA batch creates the
+        // current shape.
+        return Ok(());
+    };
+    if ddl.to_ascii_lowercase().contains("sub_id") {
+        return Ok(());
+    }
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS _of_k2_dlv_new;
+         CREATE TABLE _of_k2_dlv_new(
+           sub_id TEXT NOT NULL,
+           seq INTEGER NOT NULL,
+           batch_id TEXT NOT NULL,
+           acked INTEGER NOT NULL DEFAULT 0,
+           PRIMARY KEY(sub_id, seq)
+         ) WITHOUT ROWID;
+         INSERT OR IGNORE INTO _of_k2_dlv_new(sub_id,seq,batch_id,acked)
+           SELECT l.sub_id, d.seq, d.batch_id, d.acked FROM _of_k2_dlv d
+           JOIN _of_k2_leases l ON l.batch_id = d.batch_id;
+         INSERT OR IGNORE INTO _of_k2_dlv_new(sub_id,seq,batch_id,acked)
+           SELECT s.id, d.seq, d.batch_id, 1 FROM _of_k2_dlv d, _of_k2_subs s
+           WHERE d.acked = 1;
+         DROP TABLE _of_k2_dlv;
+         ALTER TABLE _of_k2_dlv_new RENAME TO _of_k2_dlv;
+         CREATE INDEX _of_k2_dlv_batch ON _of_k2_dlv(sub_id, batch_id);",
+    )
+    .map_err(EngineError::Sqlite)?;
+    Ok(())
+}
 
 /// Database type gate + schema initialization (same transaction) — same
 /// contract as `queue.rs`: `kind='k2'` passes; an unkinded database with no
@@ -264,7 +328,13 @@ fn ensure_k2_db(tx: &rusqlite::Transaction<'_>) -> Result<(), EngineError> {
         .query_row("SELECT v FROM _of_k2_meta WHERE k='kind'", [], |r| r.get(0))
         .ok();
     match kind.as_deref() {
-        Some("k2") => Ok(()),
+        Some("k2") => {
+            // CREATE IF NOT EXISTS is idempotent (adds any missing table to
+            // an older stream); an old-shape `_of_k2_dlv` is then rebuilt
+            // per-subscription by `migrate_k2_dlv`.
+            tx.execute_batch(SCHEMA).map_err(EngineError::Sqlite)?;
+            migrate_k2_dlv(tx)
+        }
         Some(_) => Err(EngineError::Message(KIND_MISMATCH.into())),
         None => {
             let mut st = tx
@@ -284,7 +354,9 @@ fn ensure_k2_db(tx: &rusqlite::Transaction<'_>) -> Result<(), EngineError> {
             tx.execute_batch(SCHEMA).map_err(EngineError::Sqlite)?;
             tx.execute("INSERT INTO _of_k2_meta(k,v) VALUES('kind','k2')", [])
                 .map_err(EngineError::Sqlite)?;
-            Ok(())
+            // A pre-kind database could still carry an old-shape coverage
+            // table; SCHEMA's CREATE IF NOT EXISTS left it in place.
+            migrate_k2_dlv(tx)
         }
     }
 }
@@ -629,11 +701,11 @@ impl SqliteK2Backend {
                 .map_err(EngineError::Sqlite)?
                 > 0;
             if existed {
-                tx.execute(
-                    "DELETE FROM _of_k2_dlv WHERE batch_id IN (SELECT batch_id FROM _of_k2_leases WHERE sub_id=?1)",
-                    params![sub],
-                )
-                .map_err(EngineError::Sqlite)?;
+                // Coverage is per subscription: delete only this
+                // subscription's rows (leased and acked alike), never a
+                // batch another subscription may share a sequence with.
+                tx.execute("DELETE FROM _of_k2_dlv WHERE sub_id=?1", params![sub])
+                    .map_err(EngineError::Sqlite)?;
                 tx.execute("DELETE FROM _of_k2_leases WHERE sub_id=?1", params![sub])
                     .map_err(EngineError::Sqlite)?;
             }
@@ -675,9 +747,11 @@ impl SqliteK2Backend {
                 .map_err(EngineError::Sqlite)?
                 .ok_or_else(|| EngineError::Message(NOT_FOUND.into()))?;
 
-            // Expire stale leases: coverage returns to the pending set.
+            // Expire stale leases of THIS subscription only: its coverage
+            // returns to its pending set; other subscriptions' coverage
+            // for the same seqs is untouched.
             tx.execute(
-                "DELETE FROM _of_k2_dlv WHERE acked=0 AND batch_id IN (SELECT batch_id FROM _of_k2_leases WHERE sub_id=?1 AND leased_until_ms<?2)",
+                "DELETE FROM _of_k2_dlv WHERE sub_id=?1 AND acked=0 AND batch_id IN (SELECT batch_id FROM _of_k2_leases WHERE sub_id=?1 AND leased_until_ms<?2)",
                 params![sub, now],
             )
             .map_err(EngineError::Sqlite)?;
@@ -699,11 +773,11 @@ impl SqliteK2Backend {
             if let Some((batch_id, _)) = held {
                 let until = now + lease_ms;
                 tx.execute(
-                    "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE batch_id=?2",
-                    params![until, batch_id],
+                    "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE sub_id=?2 AND batch_id=?3",
+                    params![until, sub, batch_id],
                 )
                 .map_err(EngineError::Sqlite)?;
-                let records = read_batch(tx, &batch_id)?;
+                let records = read_batch(tx, &sub, &batch_id)?;
                 return Ok(ConsumeBatch {
                     batch_id: Some(batch_id),
                     leased_until_ms: Some(until),
@@ -735,17 +809,19 @@ impl SqliteK2Backend {
                 .unwrap_or(RETENTION_DEFAULT_MS);
             let cutoff = now - retention;
 
-            // Earliest uncovered records at/after the subscription start.
+            // Earliest records at/after the subscription start with no
+            // coverage row FOR THIS SUBSCRIPTION (another subscription's
+            // lease/ack of the same seq does not hide it here).
             let mut st = tx
                 .prepare(
                     "SELECT r.seq, r.ts_ms, r.content, r.headers FROM _of_k2_records r \
                      WHERE r.seq >= ?1 AND r.ts_ms >= ?3 \
-                     AND NOT EXISTS(SELECT 1 FROM _of_k2_dlv d WHERE d.seq = r.seq) \
+                     AND NOT EXISTS(SELECT 1 FROM _of_k2_dlv d WHERE d.sub_id = ?4 AND d.seq = r.seq) \
                      ORDER BY r.seq LIMIT ?2",
                 )
                 .map_err(EngineError::Sqlite)?;
             let pending: Vec<ConsumedRecord> = st
-                .query_map(params![start_seq, max_records as i64, cutoff], |r| {
+                .query_map(params![start_seq, max_records as i64, cutoff, sub], |r| {
                     Ok(ConsumedRecord {
                         seq: r.get(0)?,
                         timestamp_ms: r.get(1)?,
@@ -772,10 +848,10 @@ impl SqliteK2Backend {
             .map_err(EngineError::Sqlite)?;
             {
                 let mut ins = tx
-                    .prepare("INSERT INTO _of_k2_dlv(seq,batch_id) VALUES(?1,?2)")
+                    .prepare("INSERT INTO _of_k2_dlv(sub_id,seq,batch_id) VALUES(?1,?2,?3)")
                     .map_err(EngineError::Sqlite)?;
                 for r in &pending {
-                    ins.execute(params![r.seq, batch_id])
+                    ins.execute(params![sub, r.seq, batch_id])
                         .map_err(EngineError::Sqlite)?;
                 }
             }
@@ -817,13 +893,13 @@ impl SqliteK2Backend {
                 .is_some();
             if has {
                 tx.execute(
-                    "UPDATE _of_k2_dlv SET acked=1 WHERE batch_id=?1",
-                    params![batch],
+                    "UPDATE _of_k2_dlv SET acked=1 WHERE sub_id=?1 AND batch_id=?2",
+                    params![sub, batch],
                 )
                 .map_err(EngineError::Sqlite)?;
                 tx.execute(
-                    "DELETE FROM _of_k2_leases WHERE batch_id=?1",
-                    params![batch],
+                    "DELETE FROM _of_k2_leases WHERE sub_id=?1 AND batch_id=?2",
+                    params![sub, batch],
                 )
                 .map_err(EngineError::Sqlite)?;
             }
@@ -857,11 +933,14 @@ impl SqliteK2Backend {
                 .map_err(EngineError::Sqlite)?
                 .is_some();
             if has {
-                tx.execute("DELETE FROM _of_k2_dlv WHERE batch_id=?1", params![batch])
-                    .map_err(EngineError::Sqlite)?;
                 tx.execute(
-                    "DELETE FROM _of_k2_leases WHERE batch_id=?1",
-                    params![batch],
+                    "DELETE FROM _of_k2_dlv WHERE sub_id=?1 AND batch_id=?2",
+                    params![sub, batch],
+                )
+                .map_err(EngineError::Sqlite)?;
+                tx.execute(
+                    "DELETE FROM _of_k2_leases WHERE sub_id=?1 AND batch_id=?2",
+                    params![sub, batch],
                 )
                 .map_err(EngineError::Sqlite)?;
             }
@@ -901,8 +980,8 @@ impl SqliteK2Backend {
                 Some((holder, until)) if holder == worker => {
                     let next = until.max(now + lease_ms);
                     tx.execute(
-                        "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE batch_id=?2",
-                        params![next, batch],
+                        "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE sub_id=?2 AND batch_id=?3",
+                        params![next, sub, batch],
                     )
                     .map_err(EngineError::Sqlite)?;
                     Ok(next)
@@ -913,8 +992,9 @@ impl SqliteK2Backend {
         .await
     }
 
-    /// TTL reaper: delete expired records and every coverage row whose record
-    /// no longer exists. Bounded single transaction.
+    /// TTL reaper: delete expired records and every coverage row (for every
+    /// subscription) whose record no longer exists — a dead record's
+    /// coverage is dead for all subscriptions. Bounded single transaction.
     pub async fn reap(&self, stream: &StreamId) -> Result<(u64, u64), K2Error> {
         let engine = self.engine(stream).await?;
         let ctx = self.ctx(&engine);
@@ -957,19 +1037,22 @@ impl SqliteK2Backend {
     }
 }
 
-/// Read the records pinned by a live batch (join coverage → record).
+/// Read the records pinned by a live batch of one subscription (join
+/// coverage → record, scoped by subscription).
 fn read_batch(
     tx: &rusqlite::Transaction<'_>,
+    sub_id: &str,
     batch_id: &str,
 ) -> Result<Vec<ConsumedRecord>, EngineError> {
     let mut st = tx
         .prepare(
             "SELECT r.seq, r.ts_ms, r.content, r.headers FROM _of_k2_dlv d \
-             JOIN _of_k2_records r ON r.seq = d.seq WHERE d.batch_id=?1 ORDER BY r.seq",
+             JOIN _of_k2_records r ON r.seq = d.seq \
+             WHERE d.sub_id=?1 AND d.batch_id=?2 ORDER BY r.seq",
         )
         .map_err(EngineError::Sqlite)?;
     let out = st
-        .query_map(params![batch_id], |r| {
+        .query_map(params![sub_id, batch_id], |r| {
             Ok(ConsumedRecord {
                 seq: r.get(0)?,
                 timestamp_ms: r.get(1)?,
@@ -1130,6 +1213,103 @@ mod tests {
         // Unconfigured stream is still usable (config only gates retention).
         let s = sid();
         assert!(b.stream_config(&s).await.unwrap().is_none());
+    }
+
+    #[test]
+    fn dlv_migration_scopes_old_global_rows_per_subscription() {
+        let tmp = TempDir::new().unwrap();
+        let e = RusqliteEngine::open_file(&tmp.path().join("x.db"), "x").unwrap();
+        let ctx = || TxnCtx {
+            epoch: 0,
+            deadline: Instant::now() + std::time::Duration::from_secs(5),
+            dedup: None,
+            query_source: crate::qstats::QuerySource::Internal,
+        };
+        // Build a pre-scoping database: `_of_k2_dlv` keyed by seq alone.
+        e.exec_internal(&ctx(), |tx| {
+            tx.execute_batch(
+                "CREATE TABLE _of_k2_meta(k TEXT PRIMARY KEY, v TEXT NOT NULL) WITHOUT ROWID;\
+                 CREATE TABLE _of_k2_records(seq INTEGER PRIMARY KEY AUTOINCREMENT, ts_ms INTEGER NOT NULL, content BLOB NOT NULL, headers TEXT NOT NULL);\
+                 CREATE TABLE _of_k2_subs(id TEXT PRIMARY KEY, name TEXT NOT NULL COLLATE NOCASE, start_type TEXT NOT NULL, start_seq INTEGER NOT NULL, created_ms INTEGER NOT NULL) WITHOUT ROWID;\
+                 CREATE TABLE _of_k2_leases(batch_id TEXT PRIMARY KEY, sub_id TEXT NOT NULL, worker_id TEXT NOT NULL, leased_until_ms INTEGER NOT NULL) WITHOUT ROWID;\
+                 CREATE TABLE _of_k2_dlv(seq INTEGER PRIMARY KEY, batch_id TEXT NOT NULL, acked INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID;\
+                 CREATE INDEX _of_k2_dlv_batch ON _of_k2_dlv(batch_id);",
+            )
+            .map_err(EngineError::Sqlite)?;
+            tx.execute("INSERT INTO _of_k2_meta(k,v) VALUES('kind','k2')", [])
+                .map_err(EngineError::Sqlite)?;
+            for (id, name) in [("sub-a", "a"), ("sub-b", "b")] {
+                tx.execute(
+                    "INSERT INTO _of_k2_subs(id,name,start_type,start_seq,created_ms) VALUES(?1,?2,'earliest',0,1)",
+                    params![id, name],
+                )
+                .map_err(EngineError::Sqlite)?;
+            }
+            // seq 1 leased by sub-a (live lease), seq 2 acked (lease gone),
+            // seq 3 unacked orphan (no lease anywhere).
+            tx.execute(
+                "INSERT INTO _of_k2_leases(batch_id,sub_id,worker_id,leased_until_ms) VALUES('batch-a','sub-a','w',9999999999)",
+                [],
+            )
+            .map_err(EngineError::Sqlite)?;
+            for (seq, batch, acked) in [(1i64, "batch-a", 0i64), (2, "batch-acked", 1), (3, "batch-ghost", 0)] {
+                tx.execute(
+                    "INSERT INTO _of_k2_dlv(seq,batch_id,acked) VALUES(?1,?2,?3)",
+                    params![seq, batch, acked],
+                )
+                .map_err(EngineError::Sqlite)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        let read_rows = |e: &RusqliteEngine| {
+            e.exec_internal(&ctx(), |tx| {
+                ensure_k2_db(tx)?;
+                let ddl: String = tx
+                    .query_row(
+                        "SELECT sql FROM sqlite_master WHERE type='table' AND name='_of_k2_dlv'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .map_err(EngineError::Sqlite)?;
+                let mut st = tx
+                    .prepare("SELECT sub_id,seq,batch_id,acked FROM _of_k2_dlv ORDER BY sub_id,seq")
+                    .map_err(EngineError::Sqlite)?;
+                let rows = st
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    })
+                    .map_err(EngineError::Sqlite)?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(EngineError::Sqlite)?;
+                Ok((ddl, rows))
+            })
+            .unwrap()
+        };
+
+        let (ddl, rows) = read_rows(&e);
+        assert!(ddl.to_ascii_lowercase().contains("sub_id"), "{ddl}");
+        assert_eq!(
+            rows,
+            vec![
+                // Leased row follows its lease to sub-a only.
+                ("sub-a".to_string(), 1, "batch-a".to_string(), 0),
+                // Acked row expands to every subscription existing at
+                // migration time, preserving its consumed state for them.
+                ("sub-a".to_string(), 2, "batch-acked".to_string(), 1),
+                ("sub-b".to_string(), 2, "batch-acked".to_string(), 1),
+                // seq 3 (orphan, no lease) is dropped back to pending.
+            ]
+        );
+        // Idempotent: a second ensure leaves the migrated shape untouched.
+        let (_ddl2, rows2) = read_rows(&e);
+        assert_eq!(rows2, rows);
     }
 
     #[test]
