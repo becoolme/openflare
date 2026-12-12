@@ -67,6 +67,10 @@ pub struct D1Op {
     pub kind: D1OpKind,
     pub database_id: String,
     pub payload: serde_json::Value,
+    /// Control-plane-attested tenant. Present on the generic cell-ops wire;
+    /// EXPORT/IMPORT require it for signed of-sql quota attribution.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     /// Unix seconds; ops past this are EXPIRED — never executed (T35b).
     /// Absent on DROP ops (cleanup must not be abandoned).
     #[serde(default)]
@@ -226,6 +230,7 @@ impl D1Op {
             kind,
             database_id: op.resource_key.clone(),
             payload: op.payload.clone(),
+            tenant_id: op.tenant_id.clone(),
             expires_at: op.expires_at,
             chan: CELL_OPS_SEQ_FLAG,
         })
@@ -361,7 +366,8 @@ fn engine_seq(op_seq: i64, stmt_idx: usize, chan: u64) -> u64 {
 ///   `<svc>.<ns>.svc.cluster.local`, every label a DNS-1123 label.
 ///
 /// Why this is safe: requests carry an HMAC (`v1:<ts>:<mac>` over
-/// ts|method|path|body-sha256|epoch|seq, +-30 s window) keyed by the shared
+/// ts|method|path|body-sha256|epoch|seq (plus the transfer tenant as a
+/// final field when present), +-30 s window) keyed by the shared
 /// `of-sql-auth-secret`, which is never sent on the wire; of-sql rejects
 /// unsigned/stale requests. Transport is cleartext in-cluster, exactly like
 /// the provider->of-sql hop. Bare IPs (other than loopback), public DNS
@@ -1473,6 +1479,7 @@ mod tests {
             kind,
             database_id: db.to_string(),
             payload,
+            tenant_id: None,
             expires_at: None,
         }
     }
@@ -2444,10 +2451,12 @@ mod tests {
             worker_id: "w1".into(),
             resource_key: "a".repeat(26),
             payload: serde_json::json!({"sql":"select 1"}),
+            tenant_id: Some("tenant-a".to_string()),
             expires_at: Some(9_999_999),
         };
         let d = D1Op::from_cell_op(&cell_op).unwrap();
         assert_eq!(d.database_id, "a".repeat(26));
+        assert_eq!(d.tenant_id.as_deref(), Some("tenant-a"));
         assert_eq!(d.kind, D1OpKind::Execute);
         assert_eq!(d.chan, CELL_OPS_SEQ_FLAG);
         // Non-D1 kinds refuse.
@@ -2864,6 +2873,30 @@ fn valid_digest_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Tenant attribution the control plane attested on the cell-op row. It is
+/// required for transfer submission because of-sql uses it as the fairness
+/// quota key; a missing or malformed value fails before any artifact or
+/// database work starts.
+fn valid_transfer_tenant(id: &str) -> bool {
+    // Same identifier shape compute.desired validates for tenantId. The
+    // transfer path uses it only as a signed quota key, never as a path.
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.len() <= 128
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+        })
+}
+
+fn transfer_op_tenant(op: &D1Op) -> Result<String, String> {
+    op.tenant_id
+        .as_deref()
+        .filter(|t| valid_transfer_tenant(t))
+        .map(str::to_string)
+        .ok_or_else(|| "transfer op tenantId missing or invalid".to_string())
+}
+
 /// Temp spool guard — the file is deleted when the guard drops, whatever
 /// path the execution takes.
 struct TempSpool(std::path::PathBuf);
@@ -3046,14 +3079,18 @@ impl D1TransferPlane {
 }
 
 impl D1OpsExecutor {
-    /// Signed JSON POST to an of-sql internal endpoint (epoch/seq 0 — the
-    /// internal no-dedup contract time travel uses).
+    /// Signed JSON POST to an of-sql transfer endpoint (epoch/seq 0 — the
+    /// internal no-dedup contract). The tenant attribution is both sent and
+    /// covered by the signature; of-sql uses it as the quota key.
     async fn transfer_sql_post(
         &self,
         path_query: &str,
         body: &[u8],
+        tenant: &str,
     ) -> Result<(u16, serde_json::Value), String> {
-        let auth = self.signer.sign("POST", path_query, body, 0, 0);
+        let auth = self
+            .signer
+            .sign_with_tenant("POST", path_query, body, 0, 0, Some(tenant));
         let resp = tokio::time::timeout(
             self.timeout,
             self.http
@@ -3061,6 +3098,7 @@ impl D1OpsExecutor {
                 .header(of_provider::d1::SQL_AUTH_HEADER, auth)
                 .header(of_provider::d1::SQL_EPOCH_HEADER, "0")
                 .header(of_provider::d1::SQL_SEQ_HEADER, "0")
+                .header(of_provider::d1::SQL_TRANSFER_TENANT_HEADER, tenant)
                 .header("content-type", "application/json")
                 .body(body.to_vec())
                 .send(),
@@ -3151,6 +3189,7 @@ impl D1OpsExecutor {
         let Some(plane) = &self.transfer_plane else {
             return Err("d1 transfer artifact channel not wired".into());
         };
+        let tenant = transfer_op_tenant(op)?;
         // Payload validation mirrors the wire contract exactly — a malformed
         // op fails here, before any of-sql work starts.
         let obj = op
@@ -3184,7 +3223,9 @@ impl D1OpsExecutor {
         }
         let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("export body: {e}"))?;
         let base_path = format!("/internal/dbs/{}/export", op.database_id);
-        let (status, value) = self.transfer_sql_post(&base_path, &body_bytes).await?;
+        let (status, value) = self
+            .transfer_sql_post(&base_path, &body_bytes, &tenant)
+            .await?;
         // A terminal job state can come back inline when the jobId replays.
         let outcome = match (status, value.get("status").and_then(|v| v.as_str())) {
             (_, Some("done")) => value.get("outcome").cloned().unwrap_or(value),
@@ -3274,6 +3315,7 @@ impl D1OpsExecutor {
         let Some(plane) = &self.transfer_plane else {
             return Err("d1 transfer artifact channel not wired".into());
         };
+        let tenant = transfer_op_tenant(op)?;
         let obj = op
             .payload
             .as_object()
@@ -3313,9 +3355,14 @@ impl D1OpsExecutor {
         // second pass and never in memory.
         let seq = engine_seq(op.seq, 0, op.chan);
         let path_query = format!("/internal/dbs/{}/import?jobId={}", op.database_id, op.id);
-        let auth = self
-            .signer
-            .sign_with_digest("POST", &path_query, &sha256, 1, seq);
+        let auth = self.signer.sign_with_digest_and_tenant(
+            "POST",
+            &path_query,
+            &sha256,
+            1,
+            seq,
+            Some(&tenant),
+        );
         let file = tokio::fs::File::open(spool.path())
             .await
             .map_err(|e| format!("import spool open: {e}"))?;
@@ -3326,6 +3373,7 @@ impl D1OpsExecutor {
                 .header(of_provider::d1::SQL_AUTH_HEADER, auth)
                 .header(of_provider::d1::SQL_EPOCH_HEADER, "1")
                 .header(of_provider::d1::SQL_SEQ_HEADER, seq.to_string())
+                .header(of_provider::d1::SQL_TRANSFER_TENANT_HEADER, tenant)
                 .header("content-type", "application/octet-stream")
                 .body(reqwest::Body::from(file))
                 .send(),
@@ -3360,6 +3408,17 @@ impl D1OpsExecutor {
 #[cfg(test)]
 mod temp_spool_security_tests {
     use super::*;
+
+    #[test]
+    fn transfer_tenant_matches_the_control_plane_identifier_shape() {
+        assert!(valid_transfer_tenant("team-alpha"));
+        assert!(valid_transfer_tenant("tenant.with.dots:and-colons"));
+        assert!(valid_transfer_tenant(&"t".repeat(128)));
+        for bad in ["", ".", "..", "tenant/with-slash", "tenant with space"] {
+            assert!(!valid_transfer_tenant(bad), "{bad:?}");
+        }
+        assert!(!valid_transfer_tenant(&"t".repeat(129)));
+    }
 
     #[test]
     fn temp_spool_uses_private_directory_and_unique_path() {
