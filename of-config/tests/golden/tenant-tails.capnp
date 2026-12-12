@@ -449,7 +449,7 @@ const config :Workerd.Config = (
         (name = "facade/egress/policy.js", esModule = embed "sys/e6dc4ee5d55668354c4a180e570142fb0a0df195e6228baa038c4d7a96d72fef"),
         (name = "facade/egress/shared.js", esModule = embed "sys/c2282ca3ae7a572b69f1683c0b7bebb9ef272f0583655a3eaa03890bb50c0076"),
         (name = "facade/images-wire.js", esModule = embed "sys/e9cf80365a712a15e370ebeddfa22248c6d6f11ac952045f9db04298efb28c09"),
-        (name = "facade/svg-hush.js", esModule = embed "sys/2251aaae598975058943d5e3fee903b840de20b2f0c9b9aacb6bd659f67a1161"),
+        (name = "facade/svg-hush.js", esModule = embed "sys/1cbea85b97a30249d74963dd68f4033b194c710a720c9bde4fd401c5ed95299e"),
         (name = "facade/text-spec.js", esModule = embed "sys/83e15c5309b09d2132cfde681bc15d89b7e40c69c1af8e7175bfb83f12013181"),
       ],
       bindings = [
