@@ -1133,12 +1133,16 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         }
         // Only fields that end up in the create body: replicas, routes,
         // health check and restart policy are applied by the runner in
-        // place and never force a replacement.
+        // place and never force a replacement. Public TCP exposures never
+        // reach the create body either: they are rendered into the TCP
+        // ingress map out of band, so exposing or unexposing a port must
+        // not replace the instance.
         let mut body_spec = spec.clone();
         body_spec.replicas = 1;
         body_spec.routes.clear();
         body_spec.health_check = None;
         body_spec.restart_policy = RestartPolicy::Always;
+        body_spec.public_tcp.clear();
         let resolved = hex::encode(secrets.finalize());
         let mut hashed = json!({
             "spec": body_spec,
@@ -3499,6 +3503,82 @@ mod tests {
         h.runner
             .set_assignment(assignment(vec![]), Inputs::default());
         h.tick(Duration::ZERO).await;
+        let bytes = std::fs::read(map_dir.path().join(PUBLIC_TCP_MAP_FILE)).unwrap();
+        assert!(PublicTcpMap::parse(&bytes).unwrap().entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exposing_public_tcp_never_replaces_the_instance() {
+        use crate::standalone::model::{PortDesired, PortProtocol, PublicTcpDesired};
+        use crate::standalone::public_tcp::PUBLIC_TCP_MAP_FILE;
+        let map_dir = tempfile::tempdir().unwrap();
+        let (dir, file) = {
+            let status_file = map_dir.path().join("ingress-status.json");
+            (map_dir.path().to_path_buf(), status_file)
+        };
+        let mut h = Harness::with_config(|config| {
+            config.public_tcp_dir = Some(dir);
+            config.public_tcp_status_file = Some(file);
+        });
+        // A database-style container with a volume, still in its first boot:
+        // the instance never went ready before the exposure arrives.
+        let mut pg = with_volume(container("c1", "d1"));
+        pg.ports.push(PortDesired {
+            name: "pg".into(),
+            container_port: 5432,
+            protocol: PortProtocol::Tcp,
+        });
+        h.runner
+            .set_assignment(assignment(vec![pg.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let before = live_containers(&h, "c1");
+        assert_eq!(before.len(), 1, "first boot instance is up");
+        assert!(
+            h.docker.state().stops.is_empty(),
+            "nothing stopped during creation"
+        );
+
+        // Exposing a port mid-boot only rewrites the ingress map.
+        pg.public_tcp = vec![PublicTcpDesired {
+            port_name: "pg".into(),
+            host_port: 20000,
+            allow_cidrs: vec!["0.0.0.0/0".into()],
+        }];
+        h.runner
+            .set_assignment(assignment(vec![pg.clone()]), Inputs::default());
+        let calls = h.tick(Duration::ZERO).await;
+        assert_eq!(
+            live_containers(&h, "c1"),
+            before,
+            "the first-boot instance is not recreated"
+        );
+        assert!(
+            h.docker.state().stops.is_empty(),
+            "no stop call when a port is exposed: {:?}",
+            h.docker.state().stops
+        );
+        assert_eq!(count_calls(&calls, "create ofc-"), 0, "{calls:?}");
+        let bytes = std::fs::read(map_dir.path().join(PUBLIC_TCP_MAP_FILE)).unwrap();
+        assert_eq!(
+            PublicTcpMap::parse(&bytes).unwrap().entries.len(),
+            1,
+            "the ingress map gained the exposure in place"
+        );
+
+        // Changing the allow list and unexposing again stay in place too.
+        pg.public_tcp[0].allow_cidrs = vec!["10.0.0.0/8".into()];
+        h.runner
+            .set_assignment(assignment(vec![pg.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        pg.public_tcp.clear();
+        h.runner
+            .set_assignment(assignment(vec![pg]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1"), before);
+        assert!(
+            h.docker.state().stops.is_empty(),
+            "no stop call across allow-list change and unexpose"
+        );
         let bytes = std::fs::read(map_dir.path().join(PUBLIC_TCP_MAP_FILE)).unwrap();
         assert!(PublicTcpMap::parse(&bytes).unwrap().entries.is_empty());
     }
