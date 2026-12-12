@@ -245,6 +245,25 @@ fn containers_help_lists_build_env_commands() {
 }
 
 #[test]
+fn containers_create_catalog_exposes_only_secret_file() {
+    let sandbox = Sandbox::new();
+    let catalog = catalog_json(&sandbox);
+    let commands = catalog["commands"].as_array().expect("commands");
+    let spec = commands
+        .iter()
+        .find(|entry| entry["command"] == "containers create")
+        .expect("containers create in catalog");
+    let names: Vec<&str> = spec["flags"]
+        .as_array()
+        .expect("flags")
+        .iter()
+        .filter_map(|flag| flag["name"].as_str())
+        .collect();
+    assert!(names.contains(&"--secret-file"), "{names:?}");
+    assert!(!names.contains(&"--secret"), "{names:?}");
+}
+
+#[test]
 fn catalog_is_hidden_from_user_help() {
     for args in [vec!["--help"], vec!["help", "--all"]] {
         let out = run(
