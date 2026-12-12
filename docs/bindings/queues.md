@@ -129,7 +129,17 @@ standalone `of serve` loop (1 s cadence).
 - Consumer field bounds (validated both at normalize and in the signed
   snapshot): `max_batch_size` 1–100, `max_batch_timeout` 0–60 s,
   `max_retries` 0–100, `retry_delay` 0–86,400 s, `max_concurrency`
-  1–1000. `dead_letter_queue` must differ from `queue`.
+  1–1000. `dead_letter_queue` must differ from `queue` and must belong to
+  the same tenant. The control plane resolves it within the consumer's
+  team; it does not have to be bound or consumed anywhere. The signed
+  `compute.desired` validation rejects a target that the snapshot shows is
+  bound, consumed or dead-lettered by another tenant, and the dispatcher
+  re-checks this before creating a lane. `of-sql` binds each queue to its
+  first authenticated tenant: a producer send, consumer claim, or
+  dead-letter forward from a different tenant is rejected instead of
+  written. A queue written before ownership existed stays unowned until its
+  first authenticated write, and an unowned source may only forward
+  dead letters into an unowned target.
 - An unset `max_concurrency` defaults to 10 in-flight batches on this
   platform (Cloudflare documents "scale to the currently supported
   maximum" instead); the standalone dispatcher runs on a fixed 1 s tick
@@ -261,5 +271,6 @@ Cloudflare's pull-consumer reference defines the payload and delivery
 behavior: <https://developers.cloudflare.com/queues/configuration/pull-consumers/>.
 ## Changelog
 
+- 2026-12-12: Scoped dead-letter targets to the owning tenant in snapshot validation, the dispatcher and `of-sql`.
 - 2026-11-29: Documented control-plane queue update, send, stats, asynchronous send semantics, and the UTF-8 body boundary.
 - 2026-11-29: Documented control-plane deploy translation for queue consumers, including id resolution, DLQ validation, numeric bounds, and authoritative removal semantics.

@@ -43,7 +43,7 @@
 use crate::assign::PodAssignment;
 use of_provider::d1::{SqlAuthSigner, SQL_AUTH_HEADER, SQL_EPOCH_HEADER, SQL_SEQ_HEADER};
 use serde::Deserialize;
-use snapshot_protocol::compute_desired::{ComputeDesired, QueueConsumerDesired};
+use snapshot_protocol::compute_desired::{BindingDesired, ComputeDesired, QueueConsumerDesired};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -316,12 +316,14 @@ impl QueueSqlClient {
         max: u32,
         max_bytes: Option<u64>,
         lease_ttl_ms: i64,
+        owner_tenant: &str,
     ) -> Result<serde_json::Value, SqlCallError> {
         let mut req = serde_json::json!({
             "holderId": holder,
             "holderTtlMs": holder_ttl_ms,
             "max": max,
             "leaseTtlMs": lease_ttl_ms,
+            "ownerTenant": owner_tenant,
         });
         if let Some(b) = max_bytes {
             req["maxBytes"] = b.into();
@@ -421,13 +423,30 @@ impl QueueSqlClient {
         &self,
         queue_id: &str,
         body: &serde_json::Value,
+        owner_tenant: &str,
     ) -> Result<(), SqlCallError> {
-        self.call(queue_id, "send", body).await.map(|_| ())
+        let mut body = body.clone();
+        if let Some(object) = body.as_object_mut() {
+            object.insert(
+                "ownerTenant".into(),
+                serde_json::Value::String(owner_tenant.to_string()),
+            );
+        }
+        self.call(queue_id, "send", &body).await.map(|_| ())
     }
 
     /// DLQ forwarding enqueue (same original msg id => idempotent).
-    async fn dlq_send(&self, dlq_queue_id: &str, msgs: &[&PendingMsg]) -> Result<(), SqlCallError> {
+    /// `owner_tenant` lets of-sql reject a target queue already owned by a
+    /// different tenant; the dispatcher checked snapshot ownership before
+    /// creating this lane, so this is defense in depth at the backend.
+    async fn dlq_send(
+        &self,
+        dlq_queue_id: &str,
+        msgs: &[&PendingMsg],
+        owner_tenant: &str,
+    ) -> Result<(), SqlCallError> {
         let body = serde_json::json!({
+            "ownerTenant": owner_tenant,
             "messages": msgs.iter().map(|m| serde_json::json!({
                 "id": m.id,
                 "body": m.body_hex,
@@ -913,6 +932,31 @@ impl QueueDispatcher {
                 pod_of.insert((w.tenant_id.as_str(), w.worker_id.as_str()), pod.as_str());
             }
         }
+        // Queue id -> tenants that bind or consume it. A dead-letter target
+        // attributed to another tenant is refused; snapshot validation
+        // enforces this, and the dispatcher re-checks it so a legacy or
+        // hand-built document cannot make a lane forward into another
+        // tenant's queue. An unbound target is the team's own DLQ (resolved
+        // by the control plane) and the queue store checks its owner on write.
+        let mut queue_tenants: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for tenant in &desired.tenants {
+            for worker in &tenant.workers {
+                for binding in &worker.bindings {
+                    if let BindingDesired::Queue(queue) = binding {
+                        queue_tenants
+                            .entry(queue.queue_id.as_str())
+                            .or_default()
+                            .insert(tenant.tenant_id.as_str());
+                    }
+                }
+                for consumer in &worker.queue_consumers {
+                    queue_tenants
+                        .entry(consumer.queue_id.as_str())
+                        .or_default()
+                        .insert(tenant.tenant_id.as_str());
+                }
+            }
+        }
         // queue_id -> lane spec (snapshot-level uniqueness is already enforced by validate).
         let mut wanted: BTreeMap<String, (String, String, String, ResolvedConsumer)> =
             BTreeMap::new();
@@ -924,6 +968,20 @@ impl QueueDispatcher {
                     else {
                         continue; // consumer worker not assigned -- this cell does not dispatch
                     };
+                    if let Some(dlq) = consumer.dead_letter_queue_id.as_deref() {
+                        let foreign = queue_tenants
+                            .get(dlq)
+                            .is_some_and(|owners| owners.iter().any(|t| *t != tenant.tenant_id));
+                        if foreign {
+                            tracing::warn!(
+                                tenant = %tenant.tenant_id,
+                                worker = %worker.worker_id,
+                                queue = %consumer.queue_id,
+                                "queue consumer dead-letter target belongs to another tenant; lane skipped"
+                            );
+                            continue;
+                        }
+                    }
                     wanted.insert(
                         consumer.queue_id.clone(),
                         (
@@ -1116,6 +1174,7 @@ impl QueueDispatcher {
                     want,
                     max_bytes,
                     self.cfg.msg_lease_ms,
+                    &lane.tenant_id,
                 )
                 .await
             {
@@ -1376,7 +1435,7 @@ impl QueueDispatcher {
                         _ => "other",
                     });
                     let settle_failure =
-                        settle(&sql, &throttle, &queue_id, &cfg, &batch, &result).await;
+                        settle(&sql, &throttle, &queue_id, &tenant, &cfg, &batch, &result).await;
                     if let Some(lane) = lane_handle(&lanes, &qid2).await {
                         let mut l = lane.lock().await;
                         l.inflight = l.inflight.saturating_sub(1);
@@ -1553,6 +1612,7 @@ async fn settle(
     sql: &QueueSqlClient,
     throttle: &Arc<LogThrottle>,
     queue_id: &str,
+    tenant_id: &str,
     cfg: &ResolvedConsumer,
     batch: &[PendingMsg],
     result: &QueueOutcome,
@@ -1679,7 +1739,7 @@ async fn settle(
         if let Some(dlq_id) = &cfg.dlq_queue_id {
             // Write to the DLQ first (same msg id => idempotent dedup), then dead-letter the source
             // queue -- on failure this batch is re-delivered after lease expiry, never double-written and never lost.
-            match sql.dlq_send(dlq_id, msgs).await {
+            match sql.dlq_send(dlq_id, msgs, tenant_id).await {
                 Ok(()) => {}
                 // Any DLQ write failure skips dead_letter -- the source row keeps its lease and is
                 // re-delivered after expiry => takes the DLQ path again and is deduplicated idempotently by id.
@@ -2063,7 +2123,11 @@ mod tests {
                         "compatibilityDate": "2025-01-01",
                         "compatibilityFlags": []
                     },
-                    "bindings": [],
+                    "bindings": [
+                        {"type": "queue", "name": "Q", "queueId": QID, "queueName": "q", "permissions": {"read": true, "write": true}},
+                        {"type": "queue", "name": "Q2", "queueId": QID2, "queueName": "q2", "permissions": {"read": true, "write": true}},
+                        {"type": "queue", "name": "DLQ", "queueId": DLQID, "queueName": "dlq", "permissions": {"read": true, "write": true}}
+                    ],
                     "routes": [],
                     "crons": [],
                     "queueConsumers": consumers,
@@ -2327,6 +2391,65 @@ mod tests {
             w.queues[QID].holder.is_none(),
             "no dispatch lease should be taken while idle"
         );
+    }
+
+    /// A consumer whose dead-letter target belongs to another tenant is not
+    /// dispatched, even if a hand-built snapshot skipped validation.
+    #[tokio::test]
+    async fn cross_tenant_dead_letter_consumer_is_not_dispatched() {
+        let (addr, world) = spawn_fake_sql().await;
+        {
+            let mut w = world.lock().unwrap();
+            w.queues.entry(QID.into()).or_default().msgs.insert(
+                "m1".into(),
+                FakeMsg {
+                    body_hex: "aa".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let victim = "v".repeat(26);
+        let mut value = serde_json::to_value(desired_with(json!([{
+            "queueId": QID,
+            "queueName": "q",
+            "deadLetterQueueId": victim
+        }])))
+        .unwrap();
+        value["tenants"].as_array_mut().unwrap().push(json!({
+            "tenantId": "t2",
+            "workers": [{
+                "workerId": "w2",
+                "name": "victim",
+                "activeVersion": {
+                    "versionId": "v2",
+                    "artifactDigest": "b".repeat(64),
+                    "compatibilityDate": "2025-01-01",
+                    "compatibilityFlags": []
+                },
+                "bindings": [{
+                    "type": "queue", "name": "V", "queueId": victim.clone(),
+                    "queueName": "victim", "permissions": {"read": true, "write": true}
+                }],
+                "routes": [],
+                "crons": [],
+                "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 0, "outboundConnections": 0}
+            }]
+        }));
+        let desired: ComputeDesired = serde_json::from_value(value).unwrap();
+        let inv = Arc::new(AlwaysOk {
+            calls: AtomicU64::new(0),
+        });
+        let d = dispatcher(&addr, inv, cfg("h1"));
+        let out = tick_pair(
+            &d,
+            &desired,
+            chrono::Utc::now() + chrono::Duration::minutes(5),
+            &assignments(),
+        )
+        .await;
+        assert_eq!(out.claimed, 0);
+        assert_eq!(out.dispatched, 0);
+        assert_eq!(world.lock().unwrap().claims, 0);
     }
 
     /// The hint only suppresses claims when there is nothing to take.
@@ -3163,11 +3286,14 @@ mod tests {
         }
         let sql = QueueSqlClient::new(&addr, b"s".to_vec(), Duration::from_secs(5)).unwrap();
         // holder claims with the lease -- leaseTtl uses the smallest positive value so the lease expires quickly
-        let doc = sql.claim(QID, "h", 5_000, 1, None, 1).await.unwrap();
+        let doc = sql.claim(QID, "h", 5_000, 1, None, 1, "t1").await.unwrap();
         let old_lease = doc["messages"][0]["leaseId"].as_str().unwrap().to_string();
         tokio::time::sleep(Duration::from_millis(10)).await;
         // Re-claim -- the old lease expired, the new lease_id takes over
-        let doc2 = sql.claim(QID, "h", 5_000, 1, None, 30_000).await.unwrap();
+        let doc2 = sql
+            .claim(QID, "h", 5_000, 1, None, 30_000, "t1")
+            .await
+            .unwrap();
         assert_ne!(doc2["messages"][0]["leaseId"].as_str().unwrap(), old_lease);
         // Settling with the old lease -> LeaseLost (never touch another's batch by mistake)
         let err = sql

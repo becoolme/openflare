@@ -2974,6 +2974,7 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                     serde_json::from_slice(&body).map_err(|e| {
                         crate::queue::QueueError::InvalidInput(format!("body json: {e}"))
                     })?;
+                let owner = req.owner_tenant.clone();
                 let mut msgs = Vec::with_capacity(req.messages.len());
                 for m in req.messages {
                     let body_bytes = hex::decode(&m.body).map_err(|_| {
@@ -2987,7 +2988,9 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                         timestamp_ms: m.timestamp_ms,
                     });
                 }
-                let r = backend.send(&queue, &msgs, now).await?;
+                let r = backend
+                    .send_for_tenant(&queue, &msgs, owner.as_deref(), now)
+                    .await?;
                 Ok(json!({
                     "success": true,
                     "enqueued": r.inserted,
@@ -3001,13 +3004,14 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                         crate::queue::QueueError::InvalidInput(format!("body json: {e}"))
                     })?;
                 let batch = backend
-                    .claim(
+                    .claim_for_tenant(
                         &queue,
                         &req.holder_id,
                         req.holder_ttl_ms,
                         req.max,
                         req.max_bytes,
                         req.lease_ttl_ms,
+                        req.owner_tenant.as_deref(),
                         now,
                     )
                     .await?;
