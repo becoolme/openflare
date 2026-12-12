@@ -350,7 +350,13 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     // env-resolved config (wrangler sources); a native `of.toml`
     // carries `dev` inside `WorkerToml` instead.
     let dev_cfg = session_dev_table(&config_dir, opts.env_name.as_deref(), &src, &meta)?;
-    let ports = DevPorts::alloc(&opts, dev_cfg.as_ref())?;
+    // Hold the allocation gate only while drawing ports; the probe
+    // listeners returned alongside them keep the numbers reserved
+    // through the (potentially slow) config write and deploy below.
+    let (ports, held) = {
+        let _gate = acquire_launch_gate().await;
+        DevPorts::alloc(&opts, dev_cfg.as_ref())?
+    };
 
     // wrangler `[build] command` custom builds run before dev/deploy.
     // Vite-plugin projects are documented as not applicable, and the
@@ -484,6 +490,12 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         },
     };
     let serve_root = root.clone();
+    // Handoff under the launch gate: close the probe listeners and
+    // spawn the supervised children immediately, then hold the gate
+    // until the host answers `/readyz`. That way no sibling session can
+    // draw these ports between the close and the child's bind.
+    let handoff = acquire_launch_gate().await;
+    drop(held);
     let mut serve_task =
         tokio::spawn(async move { crate::serve::run(&serve_root, &serve_opts).await });
 
@@ -494,6 +506,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         let _ = serve_task.await;
         return Err(e);
     }
+    drop(handoff);
     clock.mark("children ready");
 
     // Live worker logs on the terminal (`--no-logs` disables) —
@@ -1362,10 +1375,15 @@ struct DevPorts {
 }
 
 impl DevPorts {
+    /// Allocate every listener address and return them together with
+    /// the probe listeners, which stay bound until the handoff in
+    /// [`start`]. Keeping them open makes the numbers unique within a
+    /// session and stops a parallel `of dev` from drawing the same
+    /// ephemeral port before the child binds it.
     fn alloc(
         opts: &DevOptions,
         dev: Option<&crate::worker_pkg::DevToml>,
-    ) -> Result<Self, LocalError> {
+    ) -> Result<(Self, PortHold), LocalError> {
         // `--listen` wins over `[dev]` (same precedence as wrangler's
         // `--ip`/`--port` flags over the config table); `[dev]` wins
         // over the default.
@@ -1393,19 +1411,21 @@ impl DevPorts {
         let explicit = opts.listen.is_some() || (!opts.test_mode && dev_listen.is_some());
         let requested = match (&opts.listen, opts.test_mode) {
             (Some(l), _) => l.clone(),
-            (None, true) => ephemeral_addr_for(DEFAULT_IP)?,
+            (None, true) => std::net::SocketAddr::new(DEFAULT_IP, 0).to_string(),
             (None, false) => dev_listen.unwrap_or_else(default_listen),
         };
+        let mut hold = PortHold::default();
         let mut listen_addr: std::net::SocketAddr = requested
             .parse()
             .map_err(|_| LocalError::Op("dev", "--listen must be ip:port".into()))?;
         // Port 0 means "any free port" — resolve it now so the
         // summary URL names the port the host will actually bind.
-        if listen_addr.port() == 0 {
-            listen_addr = ephemeral_addr_for(listen_addr.ip())?
-                .parse()
-                .map_err(|_| LocalError::Op("dev", "--listen must be ip:port".into()))?;
-        }
+        let listen_held = if listen_addr.port() == 0 {
+            listen_addr = hold.bind_any(listen_addr.ip())?;
+            true
+        } else {
+            false
+        };
         let requested = listen_addr.to_string();
         if !listen_addr.ip().is_loopback() {
             return Err(LocalError::Op(
@@ -1413,63 +1433,160 @@ impl DevPorts {
                 "of dev binds loopback only — use 127.0.0.1:<port>".into(),
             ));
         }
-        let listen = if port_free(listen_addr) {
+        let listen = if listen_held {
             requested
-        } else if explicit {
-            return Err(LocalError::Op(
-                "dev",
-                format!("port {requested} in use — stop the process holding it or pass --listen 127.0.0.1:<port>"),
-            ));
         } else {
-            let addr = next_free_port(listen_addr).ok_or_else(|| {
-                LocalError::Op(
-                    "dev",
-                    format!("port {requested} in use and no free port nearby — pass --listen 127.0.0.1:<port>"),
-                )
-            })?;
-            eprintln!("dev: port {requested} in use, using {addr}");
-            addr.to_string()
+            match hold.bind(listen_addr) {
+                Ok(_) => requested,
+                Err(_) if explicit => {
+                    return Err(LocalError::Op(
+                        "dev",
+                        format!("port {requested} in use — stop the process holding it or pass --listen 127.0.0.1:<port>"),
+                    ));
+                }
+                Err(_) => {
+                    let addr = next_free_held(&mut hold, listen_addr).ok_or_else(|| {
+                        LocalError::Op(
+                            "dev",
+                            format!("port {requested} in use and no free port nearby — pass --listen 127.0.0.1:<port>"),
+                        )
+                    })?;
+                    eprintln!("dev: port {requested} in use, using {addr}");
+                    addr.to_string()
+                }
+            }
         };
-        Ok(Self {
-            listen,
-            control: ephemeral_addr()?,
-            metrics: ephemeral_addr()?,
-            sql_listen: ephemeral_addr()?,
-            sql_metrics: ephemeral_addr()?,
-            provider_metrics: ephemeral_addr()?,
-        })
+        Ok((
+            Self {
+                listen,
+                control: hold.bind_any(DEFAULT_IP)?.to_string(),
+                metrics: hold.bind_any(DEFAULT_IP)?.to_string(),
+                sql_listen: hold.bind_any(DEFAULT_IP)?.to_string(),
+                sql_metrics: hold.bind_any(DEFAULT_IP)?.to_string(),
+                provider_metrics: hold.bind_any(DEFAULT_IP)?.to_string(),
+            },
+            hold,
+        ))
+    }
+}
+
+/// Probe listeners held from allocation until the child handoff.
+/// `bind(0)` only reserves a number while the listener lives: closing it
+/// immediately lets a parallel session draw the same number before
+/// either child binds. Binding every candidate up front also guarantees
+/// the addresses inside one session differ.
+#[derive(Default)]
+struct PortHold(Vec<std::net::TcpListener>);
+
+impl PortHold {
+    fn bind(&mut self, addr: std::net::SocketAddr) -> std::io::Result<std::net::SocketAddr> {
+        let listener = std::net::TcpListener::bind(addr)?;
+        let bound = listener.local_addr()?;
+        self.0.push(listener);
+        Ok(bound)
+    }
+
+    /// Bind an ephemeral port on `ip` (the kernel picks it).
+    fn bind_any(&mut self, ip: std::net::IpAddr) -> Result<std::net::SocketAddr, LocalError> {
+        self.bind(std::net::SocketAddr::new(ip, 0))
+            .map_err(|_| LocalError::Op("dev", "ephemeral port".into()))
     }
 }
 
 /// How many ports after the default `of dev` tries before giving up.
 const PORT_FALLBACK_SPAN: u16 = 32;
 
-fn port_free(addr: std::net::SocketAddr) -> bool {
-    std::net::TcpListener::bind(addr).is_ok()
-}
-
 /// First free port after `addr` (same IP), probing a small window so the
-/// URL stays predictable (8788, 8789, …).
-fn next_free_port(addr: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
+/// URL stays predictable (8788, 8789, …). The chosen listener joins
+/// `hold`, so the next allocation in the session cannot pick it.
+fn next_free_held(hold: &mut PortHold, addr: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
     (1..=PORT_FALLBACK_SPAN)
         .filter_map(|i| addr.port().checked_add(i))
         .map(|port| std::net::SocketAddr::new(addr.ip(), port))
-        .find(|candidate| port_free(*candidate))
+        .find_map(|candidate| hold.bind(candidate).ok())
 }
 
-/// `127.0.0.1:0` → bound → released. The tiny bind window is a
-/// loopback-only risk accepted for dev ergonomics.
-fn ephemeral_addr() -> Result<String, LocalError> {
-    ephemeral_addr_for(DEFAULT_IP)
+/// Serializes the two windows where a dev listener is not yet bound by
+/// the child: drawing ephemeral ports (the probe listeners are then
+/// closed) and the handoff that follows. In-process dev sessions take a
+/// tokio mutex; sibling processes (`of dev --test` spawned by a test, or
+/// a second terminal) take the same `flock`. The handoff gate is held
+/// until `/readyz` answers, so the previous child is bound before the
+/// next session releases its probes.
+struct LaunchGate {
+    _local: tokio::sync::OwnedMutexGuard<()>,
+    /// `None` when the lock file cannot be opened — the in-process gate
+    /// still applies, and a dev start must not fail for it.
+    _cross_process: Option<std::fs::File>,
 }
 
-/// The same bind-and-release on a caller-chosen loopback IP.
-fn ephemeral_addr_for(ip: std::net::IpAddr) -> Result<String, LocalError> {
-    let l = std::net::TcpListener::bind((ip, 0))
-        .map_err(|_| LocalError::Op("dev", "ephemeral port".into()))?;
-    Ok(l.local_addr()
-        .map_err(|_| LocalError::Op("dev", "addr".into()))?
-        .to_string())
+/// A stuck sibling must not block a new dev session forever; after this
+/// the gate degrades to the in-process mutex.
+const LAUNCH_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn acquire_launch_gate() -> LaunchGate {
+    static LOCAL: std::sync::OnceLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+        std::sync::OnceLock::new();
+    let local = LOCAL
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let guard = local.lock_owned().await;
+    let file = open_launch_lock();
+    if let Some(f) = &file {
+        lock_launch_file(f).await;
+    }
+    LaunchGate {
+        _local: guard,
+        _cross_process: file,
+    }
+}
+
+/// Open the cross-process lock file. It lives in the per-user private
+/// temp dir, is created 0600 and refuses a symlink so another local user
+/// cannot redirect the lock.
+fn open_launch_lock() -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let dir = std::env::temp_dir().join(format!("openflare-{uid}"));
+    std::fs::create_dir_all(&dir).ok()?;
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+        return None;
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(dir.join("dev-launch.lock"))
+        .ok()
+}
+
+async fn lock_launch_file(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    let deadline = Instant::now() + LAUNCH_LOCK_TIMEOUT;
+    loop {
+        // SAFETY: `file` owns a valid descriptor; flock(2) only installs
+        // an advisory lock on it and has no other preconditions.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            // Unsupported filesystem or another lock error: the
+            // in-process gate still serializes this process.
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 /// Render dev configs from the SAME standalone templates `of init`
@@ -2070,7 +2187,7 @@ mod tests {
             test_mode: true,
             ..DevOptions::default()
         };
-        let ports = DevPorts::alloc(&opts, None).expect("test-mode alloc");
+        let (ports, _hold) = DevPorts::alloc(&opts, None).expect("test-mode alloc");
         let addr: std::net::SocketAddr = ports.listen.parse().unwrap();
         assert!(addr.ip().is_loopback(), "{}", ports.listen);
         assert_ne!(addr.port(), 0, "ephemeral must resolve to a real port");
@@ -2082,7 +2199,8 @@ mod tests {
             port: Some(8787),
             host: None,
         };
-        let ports = DevPorts::alloc(&opts, Some(&dev)).expect("test-mode alloc with [dev]");
+        let (ports, _hold) =
+            DevPorts::alloc(&opts, Some(&dev)).expect("test-mode alloc with [dev]");
         let addr: std::net::SocketAddr = ports.listen.parse().unwrap();
         assert_ne!(addr.port(), 8787, "[dev] port must not pin a test server");
         assert_ne!(addr.port(), 0);
@@ -2092,7 +2210,7 @@ mod tests {
             listen: Some("127.0.0.1:0".into()),
             ..DevOptions::default()
         };
-        let ports = DevPorts::alloc(&opts, None).expect("explicit :0 alloc");
+        let (ports, _hold) = DevPorts::alloc(&opts, None).expect("explicit :0 alloc");
         let addr: std::net::SocketAddr = ports.listen.parse().unwrap();
         assert_ne!(addr.port(), 0);
     }
@@ -2110,15 +2228,69 @@ mod tests {
     }
 
     #[test]
-    fn next_free_port_skips_busy_ports() {
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let busy = held.local_addr().unwrap();
-        assert!(!port_free(busy));
-        let next = next_free_port(busy).expect("a free port nearby");
-        assert_eq!(next.ip(), busy.ip());
-        assert!(next.port() > busy.port());
-        assert!(next.port() <= busy.port() + PORT_FALLBACK_SPAN);
-        assert!(port_free(next));
+    fn port_hold_skips_busy_ports_and_reserves_choices() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_addr = busy.local_addr().unwrap();
+        let mut hold = PortHold::default();
+        let next = next_free_held(&mut hold, busy_addr).expect("a free port nearby");
+        assert_eq!(next.ip(), busy_addr.ip());
+        assert!(next.port() > busy_addr.port());
+        assert!(next.port() <= busy_addr.port() + PORT_FALLBACK_SPAN);
+        // The chosen listener is held: the session's next allocation,
+        // and any sibling that binds the same address, sees it busy.
+        assert!(hold.bind(next).is_err(), "held port must not be reused");
+        let other = hold.bind_any(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        assert!(other.is_ok());
+        drop(busy);
+    }
+
+    /// Regression for #694: a burst of parallel allocations must never
+    /// hand two sessions the same listener address, even before either
+    /// releases its probe listeners.
+    #[test]
+    fn parallel_allocations_hold_distinct_ports() {
+        let opts = DevOptions {
+            test_mode: true,
+            ..DevOptions::default()
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let barrier = barrier.clone();
+            let opts = DevOptions {
+                test_mode: opts.test_mode,
+                ..DevOptions::default()
+            };
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                let (ports, hold) = DevPorts::alloc(&opts, None).expect("parallel alloc");
+                (
+                    vec![
+                        ports.listen,
+                        ports.control,
+                        ports.metrics,
+                        ports.sql_listen,
+                        ports.sql_metrics,
+                        ports.provider_metrics,
+                    ],
+                    hold,
+                )
+            }));
+        }
+        let mut all = Vec::new();
+        let mut holds = Vec::new();
+        for t in threads {
+            let (ports, hold) = t.join().expect("alloc thread");
+            all.extend(ports);
+            holds.push(hold);
+        }
+        let unique: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(
+            unique.len(),
+            all.len(),
+            "parallel dev allocations collided: {all:?}"
+        );
+        drop(holds);
     }
 
     #[test]
@@ -2133,7 +2305,7 @@ mod tests {
         };
         let opts = DevOptions::default();
         // `[dev]` wins over the default.
-        let ports = DevPorts::alloc(&opts, dev(None, Some(0)).as_ref())
+        let (ports, _hold) = DevPorts::alloc(&opts, dev(None, Some(0)).as_ref())
             .expect("dev port-only must allocate");
         assert!(ports.listen.starts_with("127.0.0.1:"), "{}", ports.listen);
         // `--listen` wins over `[dev]` (wrangler flag-over-config order).
@@ -2141,7 +2313,7 @@ mod tests {
             listen: Some("127.0.0.1:0".into()),
             ..DevOptions::default()
         };
-        let ports = DevPorts::alloc(&opts, dev(Some("127.0.0.2"), Some(9999)).as_ref())
+        let (ports, _hold) = DevPorts::alloc(&opts, dev(Some("127.0.0.2"), Some(9999)).as_ref())
             .expect("explicit --listen must allocate");
         assert!(ports.listen.starts_with("127.0.0.1:"), "{}", ports.listen);
         // A `[dev]` public bind is refused by the same loopback gate.
@@ -2150,8 +2322,9 @@ mod tests {
         );
         // IPv6 loopback binds as a bracketed SocketAddr, not the
         // unparseable `::1:PORT` a naive `format!("{ip}:{port}")` made.
-        let ports = DevPorts::alloc(&DevOptions::default(), dev(Some("::1"), None).as_ref())
-            .expect("v6 loopback must allocate");
+        let (ports, _hold) =
+            DevPorts::alloc(&DevOptions::default(), dev(Some("::1"), None).as_ref())
+                .expect("v6 loopback must allocate");
         assert!(ports.listen.starts_with("[::1]:"), "{}", ports.listen);
     }
 
