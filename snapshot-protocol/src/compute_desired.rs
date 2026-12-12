@@ -756,8 +756,9 @@ pub struct WorkerDesired {
     ///   (single-consumer and engine relations stay production-scoped) and
     ///   declares no `durableObjectClasses` (no version-isolated DO
     ///   storage yet);
-    /// - it carries no `secret` bindings — tenant secrets are not
-    ///   version-scoped, so a preview never receives them.
+    /// - it carries no `secret` or `secretsStore` bindings — tenant
+    ///   secrets are not version-scoped, so a preview never receives
+    ///   them.
     ///
     /// Skipped when absent so snapshots without previews stay
     /// byte-identical; `deny_unknown_fields` makes older cells reject a
@@ -2373,12 +2374,7 @@ impl ComputeDesired {
                 // Both variants resolve the tenant secret map: `secret`
                 // injects the value directly and `secretsStore` exposes
                 // it through the per-worker `SecretsStoreSecret` stub.
-                if worker.bindings.iter().any(|b| {
-                    matches!(
-                        b,
-                        BindingDesired::Secret(_) | BindingDesired::SecretsStore(_)
-                    )
-                }) {
+                if worker.bindings.iter().any(|b| b.delivers_tenant_secret()) {
                     return Err(DesiredError::PreviewSecretBinding);
                 }
                 let count = previews_per_worker
@@ -3625,6 +3621,17 @@ impl BindingDesired {
             Self::Browser(b) => &b.name,
             Self::ContainerService(b) => &b.name,
         }
+    }
+
+    /// True for the binding variants that resolve a tenant secret
+    /// value: `secret` injects it directly and `secretsStore` exposes
+    /// it through the per-worker `SecretsStoreSecret` stub. This is
+    /// the single definition every preview gate (admission, preview
+    /// projection, snapshot validation, config render) must share —
+    /// tenant secrets are not version-scoped, so a preview instance
+    /// must never carry either variant.
+    pub fn delivers_tenant_secret(&self) -> bool {
+        matches!(self, Self::Secret(_) | Self::SecretsStore(_))
     }
 
     /// The signed access grant for bindings that have one — verbatim
@@ -5096,6 +5103,29 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .push(b);
+    }
+
+    #[test]
+    fn tenant_secret_binding_predicate_covers_both_variants() {
+        // The one definition every preview gate shares: both variants
+        // that resolve the tenant secret map, and nothing else.
+        let secret = BindingDesired::Secret(SecretBinding {
+            name: "API_TOKEN".into(),
+            secret_ref: "sec:tok".into(),
+        });
+        let store = BindingDesired::SecretsStore(SecretsStoreBinding {
+            name: "STORE_TOKEN".into(),
+            store_id: "default".into(),
+            secret_name: "api-key".into(),
+            secret_ref: secrets_store_secret_ref("default", "api-key"),
+        });
+        let var = BindingDesired::Var(VarBinding {
+            name: "LOG_LEVEL".into(),
+            var_ref: "var:log".into(),
+        });
+        assert!(secret.delivers_tenant_secret());
+        assert!(store.delivers_tenant_secret());
+        assert!(!var.delivers_tenant_secret());
     }
 
     #[test]

@@ -272,12 +272,7 @@ fn preview_worker_desired(
         bindings: version
             .bindings
             .iter()
-            .filter(|b| {
-                !matches!(
-                    b,
-                    BindingDesired::Secret(_) | BindingDesired::SecretsStore(_)
-                )
-            })
+            .filter(|b| !b.delivers_tenant_secret())
             .cloned()
             .collect(),
         routes: Vec::new(),
