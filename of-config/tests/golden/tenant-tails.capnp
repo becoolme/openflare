@@ -232,7 +232,7 @@ const config :Workerd.Config = (
         (name = "facade/images-decode.js", esModule = embed "sys/9918195eb004ae7d72b86e021f0c79e133b1348e6cd4b1629f3912cc85beaa92"),
         (name = "facade/images-engine.js", esModule = embed "sys/b6cdedbadfca07ddac27b40203c3286a47fc93a8c974e83fb75d05723166ee33"),
         (name = "facade/images-metadata.js", esModule = embed "sys/db3489722d8243fc78ab279c6787e2b916ccb2adc0789b7365d35480f626195b"),
-        (name = "facade/images-transform.js", esModule = embed "sys/d123fdba94d60fc13c3f0929a36d741c41c50eba29993bef82c5a23bb71f12af"),
+        (name = "facade/images-transform.js", esModule = embed "sys/4e6fb66512dc9ec30e7086708c45d160ed34b2276f887d4c6815df46bc5b0751"),
         (name = "facade/images-wire.js", esModule = embed "sys/e9cf80365a712a15e370ebeddfa22248c6d6f11ac952045f9db04298efb28c09"),
         (name = "facade/text-rasterize.js", esModule = embed "sys/50f4362a0236019914e78dda66ef26044f9fa16229c56ae4fdb57f7893db8c2c"),
         (name = "facade/text-spec.js", esModule = embed "sys/83e15c5309b09d2132cfde681bc15d89b7e40c69c1af8e7175bfb83f12013181"),

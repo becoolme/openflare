@@ -170,8 +170,9 @@ pub enum LocalError {
     WrongTenant,
     /// PREVIEW: this version cannot be served as a preview (e.g. it
     /// declares durable-object classes or workflows, which are not
-    /// version-isolated yet). Fail closed instead of publishing a
-    /// preview that would silently behave like production.
+    /// version-isolated yet, or a tenant-secret binding, which is not
+    /// version-scoped). Fail closed instead of publishing a preview
+    /// that would silently behave like production.
     #[error("preview: {0}")]
     Preview(&'static str),
 }
@@ -774,6 +775,20 @@ impl OfLocal {
         }
         if preview && !pkg.workflows.is_empty() {
             return Err(LocalError::Preview("workflows"));
+        }
+        // PREVIEW: tenant secrets are not version-scoped, so a preview
+        // must never receive them. Both `secret` and `secretsStore`
+        // bindings resolve the same tenant secret map, so neither may
+        // appear in a preview version.
+        if preview
+            && pkg.bindings.iter().any(|b| {
+                matches!(
+                    b,
+                    BindingDesired::Secret(_) | BindingDesired::SecretsStore(_)
+                )
+            })
+        {
+            return Err(LocalError::Preview("secretBindings"));
         }
         let mut st = state::read(&self.root)?;
         st.revision = st
