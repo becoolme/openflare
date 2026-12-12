@@ -129,6 +129,20 @@ fn fs_kv_sweep_batch_must_be_positive_and_bounded() {
 }
 
 #[test]
+fn kvrocks_sweep_batch_must_be_positive_and_bounded() {
+    let kv = |batch: usize| format!("[kvrocks]\nurlEnv = \"U\"\nsweepBatch = {batch}");
+    assert!(err("", &kv(0)).contains("kvrocks.sweepBatch"));
+    assert!(err("", &kv(100_001)).contains("kvrocks.sweepBatch"));
+    parse("", &kv(1_024)).validate().unwrap();
+    // Older configs without the sweep keys still parse: both have
+    // documented defaults, and 0 disables the sweep interval.
+    parse("", "[kvrocks]\nurlEnv = \"U\"").validate().unwrap();
+    parse("", "[kvrocks]\nurlEnv = \"U\"\nsweepIntervalMs = 0")
+        .validate()
+        .unwrap();
+}
+
+#[test]
 fn s3_endpoint_requires_https_unless_loopback_or_dev_switch() {
     let s3 = |ep: &str| format!("[s3]\nendpoint = \"{ep}\"\n{S3}");
     parse("", &s3("https://s3.example.com")).validate().unwrap();

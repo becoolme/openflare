@@ -659,6 +659,8 @@ mod tests {
                 timeout_ms: 100,
                 connect_timeout_ms: 100,
                 disable_read_retry: false,
+                sweep_interval_ms: 0,
+                sweep_batch: 1024,
             }),
             s3: None,
             kv: None,
