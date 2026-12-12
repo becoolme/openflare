@@ -998,15 +998,20 @@ different credentialRef uses fail closed because the shared image store and
 singleflight cannot distinguish them. cell-controller materializes the
 control plane's host-only `containerRegistry` render-inputs projection into
 `container-registry-credentials.json` (0600, atomic, separate from the
-isolate-facing render-inputs file), preserving `repositoryPrefix` and
-`credentialRevision` as distribution metadata. of-host re-reads that artifact
-on every reconcile, requires the artifact registry plus `/`-terminated
-repository prefix to cover each signed reference, writes only the narrow
-runtime schema into the supervisor's dedicated credential directory, emits
-descriptor `imageCredentials` solely from signed provenance, and prunes stale
-credentialRef files only after descriptor reconciliation succeeds. Missing,
-malformed, out-of-scope, or unsigned credential use blocks provisioning before
-snapshot adoption; the previous generation keeps serving.
+isolate-facing render-inputs file), preserving `tenantId`, `repositoryPrefix`
+and `credentialRevision` as distribution metadata. `tenantId` is the owning
+tenant, not a hint: of-host authorizes a signed credential reference only for
+that tenant, and the standalone runner keys its lookup by tenant plus
+credentialRef. cell-controller does not redistribute an entry without ownership
+evidence, and consumers treat such an entry in a pre-existing artifact as
+unusable rather than cell-global. of-host re-reads that artifact on every
+reconcile, requires the artifact registry plus `/`-terminated repository
+prefix to cover each signed reference, writes only the narrow runtime schema into the supervisor's
+dedicated credential directory, emits descriptor `imageCredentials` solely
+from signed provenance, and prunes stale credentialRef files only after
+descriptor reconciliation succeeds. Missing, malformed, wrongly owned,
+out-of-scope, or unsigned credential use blocks provisioning before snapshot
+adoption; the previous generation keeps serving.
 
 `deploy/standalone/e2e-private-registry-pull.sh` is the live preparation
 acceptance for this contract. It uses a digest-pinned local registry with
@@ -1155,6 +1160,12 @@ control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
 ## Changelog
+- 2026-12-12: scope host-only registry credentials to their owning tenant.
+  The distribution artifact carries `tenantId` as ownership evidence, of-host
+  authorizes signed image credential use only for that tenant, and the
+  standalone runner resolves credentials through the tenant plus credentialRef
+  key. Entries without ownership evidence are not redistributed and fail closed
+  instead of becoming cell-global capabilities.
 - 2026-12-10: paginate object listings and make placement-lease reaping require
   a complete lease view. `ObjectStore::list_children_complete` pages through S3
   continuation tokens (bounded by an explicit item limit that errors instead of

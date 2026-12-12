@@ -1576,7 +1576,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     ) -> Result<Instance, String> {
         let name = naming::instance_name(&key.0, &key.1, &spec.deployment_id, replica, generation);
         let auth = match &spec.image_credential_ref {
-            Some(reference) => Some(self.inputs.registry_auth(reference, &spec.image)?),
+            Some(reference) => Some(self.inputs.registry_auth(&key.0, reference, &spec.image)?),
             None => None,
         };
         self.docker
@@ -3872,6 +3872,55 @@ mod tests {
         );
         assert!(h.runner.containers.values().next().unwrap().error.is_some());
         assert_eq!(h.backends("c1").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn registry_credentials_are_scoped_to_their_owning_tenant() {
+        let mut h = Harness::new();
+        let mut owner_spec = container("c1", "d1");
+        owner_spec.image_credential_ref = Some("reg1".into());
+        let mut attacker_spec = container("c2", "d1");
+        attacker_spec.name = "api2".into();
+        attacker_spec.network_id = "env_2".into();
+        attacker_spec.image = format!("ghcr.io/acme/victim-api@sha256:{}", "b".repeat(64));
+        attacker_spec.image_credential_ref = Some("reg1".into());
+
+        let mut desired = assignment(vec![owner_spec]);
+        let mut attacker_tenant = assignment(vec![attacker_spec])
+            .tenants
+            .pop()
+            .expect("attacker tenant");
+        attacker_tenant.tenant_id = "t2".into();
+        attacker_tenant.networks[0].network_id = "env_2".into();
+        desired.tenants.push(attacker_tenant);
+
+        h.runner.set_assignment(
+            desired,
+            Inputs::default().with_registry_credential("t1", "reg1", "ghcr.io", "acme/"),
+        );
+        let calls = h.tick(Duration::ZERO).await;
+        let pulls: Vec<&String> = calls
+            .iter()
+            .filter(|call| call.starts_with("pull "))
+            .collect();
+        assert_eq!(pulls.len(), 1, "{calls:?}");
+        assert!(pulls[0].contains("ghcr.io/acme/api@"), "{calls:?}");
+        assert!(pulls[0].ends_with("auth=true"), "{calls:?}");
+        assert!(
+            !calls.iter().any(|call| call.contains("victim-api")),
+            "{calls:?}"
+        );
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        assert_eq!(count_calls(&calls, "start ofc-"), 1, "{calls:?}");
+        let attacker_state = h
+            .runner
+            .containers
+            .get(&("t2".to_string(), "c2".to_string()))
+            .expect("attacker container state");
+        assert!(attacker_state.instances.is_empty());
+        let error = attacker_state.error.as_deref().unwrap_or("");
+        assert!(error.contains("reg1 unavailable"), "{error}");
+        assert!(!error.contains("password"), "{error}");
     }
 
     #[tokio::test]

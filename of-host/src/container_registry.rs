@@ -2,9 +2,10 @@
 //!
 //! The cell-controller artifact is a distribution document keyed by
 //! `credentialRef` and intentionally carries authorization metadata
-//! (`repositoryPrefix`/`credentialRevision`) in addition to the runtime
-//! secret. of-host uses that metadata to decide whether signed provenance
-//! may authorize a credential for one exact immutable image reference, then
+//! (`tenantId`, `repositoryPrefix` and `credentialRevision`) in addition to
+//! the runtime secret. of-host uses that metadata to decide whether signed
+//! provenance may authorize a credential for one exact immutable image
+//! reference on behalf of its owning tenant, then
 //! writes only the narrower agent runtime shape into the supervisor's
 //! dedicated credential directory. Password material never appears in Debug
 //! output, error text, descriptors, logs, or tenant-facing configuration.
@@ -22,6 +23,10 @@ const MAX_CREDENTIALS: usize = 64;
 
 #[derive(Clone)]
 pub struct ContainerRegistryCredential {
+    /// Owning tenant. `None` is accepted only as a rolling-upgrade wire shape;
+    /// authorization refuses it because a cell-global credential is not a
+    /// tenant capability.
+    tenant_id: Option<String>,
     pub registry: String,
     pub username: String,
     password: SecretValue,
@@ -32,6 +37,7 @@ pub struct ContainerRegistryCredential {
 impl std::fmt::Debug for ContainerRegistryCredential {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ContainerRegistryCredential")
+            .field("tenant_id", &self.tenant_id)
             .field("registry", &self.registry)
             .field("username", &self.username)
             .field("password", &"***")
@@ -68,6 +74,8 @@ struct ArtifactWire {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct CredentialWire {
     schema: String,
+    #[serde(default)]
+    tenant_id: Option<String>,
     registry: String,
     username: String,
     password: String,
@@ -75,12 +83,16 @@ struct CredentialWire {
     credential_revision: u64,
 }
 
-pub fn valid_container_credential_ref(value: &str) -> bool {
+fn valid_container_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b':'))
+}
+
+pub fn valid_container_credential_ref(value: &str) -> bool {
+    valid_container_identifier(value)
 }
 
 impl ContainerRegistryCredentials {
@@ -121,6 +133,13 @@ impl ContainerRegistryCredentials {
             if credential.schema != CONTAINER_REGISTRY_CREDENTIAL_SCHEMA {
                 return Err("container registry credential schema mismatch".into());
             }
+            if credential
+                .tenant_id
+                .as_deref()
+                .is_some_and(|tenant| !valid_container_identifier(tenant))
+            {
+                return Err("container registry credential tenant invalid".into());
+            }
             for (value, max) in [
                 (&credential.registry, 253usize),
                 (&credential.username, 256usize),
@@ -143,6 +162,7 @@ impl ContainerRegistryCredentials {
             credentials.insert(
                 credential_ref,
                 ContainerRegistryCredential {
+                    tenant_id: credential.tenant_id,
                     registry: credential.registry,
                     username: credential.username,
                     password: SecretValue::new(credential.password),
@@ -159,17 +179,26 @@ impl ContainerRegistryCredentials {
     }
 
     /// Validate that `credential_ref` may prepare exactly this signed image
-    /// reference. The registry comparison uses the same Docker-normalized
-    /// identity helper as the agent; the repository-prefix check is additional
-    /// host-side blast-radius scoping and is not a substitute for the signed
-    /// provenance field.
-    pub fn authorize_reference(&self, credential_ref: &str, reference: &str) -> Result<(), String> {
-        if !valid_container_credential_ref(credential_ref) {
-            return Err("signed container credential ref invalid".into());
+    /// reference for `tenant_id`. The registry comparison uses the same
+    /// Docker-normalized identity helper as the agent; the repository-prefix
+    /// check is additional host-side blast-radius scoping and is not a
+    /// substitute for the signed provenance field.
+    pub fn authorize_reference(
+        &self,
+        tenant_id: &str,
+        credential_ref: &str,
+        reference: &str,
+    ) -> Result<(), String> {
+        if !valid_container_identifier(tenant_id) || !valid_container_credential_ref(credential_ref)
+        {
+            return Err("signed container credential tenant/ref invalid".into());
         }
         let credential = self
             .get(credential_ref)
             .ok_or_else(|| "signed container credential ref missing from artifact".to_string())?;
+        if credential.tenant_id.as_deref() != Some(tenant_id) {
+            return Err("container registry credential tenant scope mismatch".into());
+        }
         let Some((identity, _digest)) = of_config::normalized_image_identity(reference) else {
             return Err("signed credential-scoped image reference invalid".into());
         };
@@ -262,6 +291,7 @@ mod tests {
             "credentials": {
                 "platform-runtime-images": {
                     "schema": CONTAINER_REGISTRY_CREDENTIAL_SCHEMA,
+                    "tenantId": "tenant:alpha",
                     "registry": "ghcr.io",
                     "username": "builder",
                     "password": password,
@@ -288,6 +318,7 @@ mod tests {
         assert!(!debug.contains("registry-secret"));
         credentials
             .authorize_reference(
+                "tenant:alpha",
                 "platform-runtime-images",
                 &reference("vibeploy/of-containers/worker/source"),
             )
@@ -297,15 +328,53 @@ mod tests {
             "vibeploy/of-containers-evil/worker/source",
         ] {
             assert!(credentials
-                .authorize_reference("platform-runtime-images", &reference(repo))
+                .authorize_reference("tenant:alpha", "platform-runtime-images", &reference(repo))
                 .is_err());
         }
         assert!(credentials
             .authorize_reference(
+                "tenant:alpha",
                 "missing",
                 &reference("vibeploy/of-containers/worker/source")
             )
             .is_err());
+        assert!(credentials
+            .authorize_reference(
+                "tenant:beta",
+                "platform-runtime-images",
+                &reference("vibeploy/of-containers/worker/source")
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn credential_without_ownership_evidence_cannot_authorize() {
+        let root = root("of-creg-unowned");
+        let path = root.path().join("credentials.json");
+        let body = serde_json::json!({
+            "credentials": {
+                "platform-runtime-images": {
+                    "schema": CONTAINER_REGISTRY_CREDENTIAL_SCHEMA,
+                    "registry": "ghcr.io",
+                    "username": "builder",
+                    "password": "registry-secret",
+                    "repositoryPrefix": "vibeploy/of-containers/",
+                    "credentialRevision": 7,
+                }
+            }
+        });
+        of_securefs::atomic_write(&path, serde_json::to_vec(&body).unwrap().as_slice(), 0o600)
+            .unwrap();
+        let credentials = ContainerRegistryCredentials::load(&path).unwrap();
+        let error = credentials
+            .authorize_reference(
+                "tenant:alpha",
+                "platform-runtime-images",
+                &reference("vibeploy/of-containers/worker/source"),
+            )
+            .unwrap_err();
+        assert!(error.contains("tenant scope"), "{error}");
+        assert!(!error.contains("registry-secret"), "{error}");
     }
 
     #[test]
