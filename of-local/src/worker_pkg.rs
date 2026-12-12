@@ -1192,6 +1192,19 @@ pub fn worker_id_for_name(name: &str) -> String {
     format!("w_{}", &id_material[..16])
 }
 
+pub(crate) fn hyperdrive_binding_identity(
+    tenant_id: &str,
+    worker_id: &str,
+    binding: &str,
+) -> (String, String) {
+    let binding_id = format!("ofhd:{tenant_id}:{worker_id}:{binding}");
+    let digest = hex::encode(sha2::Sha256::digest(binding_id.as_bytes()));
+    (
+        binding_id,
+        format!("hd{}.hyperdrive.of.internal", &digest[..24]),
+    )
+}
+
 /// [`pack_with_resolver`] + DO context -- the deploy entry point (the only caller that can supply
 /// keys/state for uniqueKey derivation and rename lineage).
 pub fn pack_with_ctx(
@@ -1601,6 +1614,7 @@ pub fn assemble(
         meta.vars.insert(k.clone(), v.clone());
     }
     let name = overrides.name.clone().unwrap_or_else(|| meta.name.clone());
+    let worker_id = worker_id_for_name(&name);
 
     // --- modules → pack JSON: typing, caps, and the wire forms the
     // TS builder emits — one shared path for local and remote. ---
@@ -1798,12 +1812,12 @@ pub fn assemble(
             }));
         }
         for (binding, database_tenant) in &b.hyperdrive {
-            let binding_id = format!("ofhd:{tenant_id}:{binding}");
-            let digest = hex::encode(sha2::Sha256::digest(binding_id.as_bytes()));
+            let (binding_id, synthetic_host) =
+                hyperdrive_binding_identity(tenant_id, &worker_id, binding);
             bindings.push(BindingDesired::Hyperdrive(HyperdriveBinding {
                 name: binding.clone(),
                 binding_id,
-                synthetic_host: format!("hd{}.hyperdrive.of.internal", &digest[..24]),
+                synthetic_host,
                 credential_ref: format!("ofpgcred:{database_tenant}"),
                 permissions: read_write.clone(),
             }));
@@ -1981,7 +1995,6 @@ pub fn assemble(
     // set; uniqueKey = HMAC(pepper, "of-do:{tenant}:{worker}:{class}")
     // (ring hmac; pepper = deploy signing key material -- unpredictable to the worker,
     // stable server-side; rename inherits `from`'s key so the directory survives renames).
-    let worker_id = worker_id_for_name(&name);
     let mut durable_object_classes: Vec<DoClassDesired> = Vec::new();
     let mut deleted_do_unique_keys: Vec<String> = Vec::new();
     let has_do_cfg =

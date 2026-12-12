@@ -366,7 +366,7 @@ pub fn smoke_params() -> RuntimeParams {
 }
 
 pub fn binding_id(spec: &HdSpec, name: &str) -> String {
-    format!("ofhd:{}:{name}", spec.tenant)
+    format!("ofhd:{}:{}:{name}", spec.tenant, spec.worker)
 }
 
 pub fn synthetic_host(spec: &HdSpec, name: &str) -> String {

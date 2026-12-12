@@ -27,6 +27,7 @@ use of_provider::desired_file::FileDesiredStore;
 use of_provider::pg::PgCredentialStore;
 use of_provider::pgproxy::PgProxy;
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use snapshot_protocol::compute_desired::{cell_scope, ComputeDesired};
 use snapshot_protocol::envelope::{sign, SignParams, SigningKey};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -158,16 +159,14 @@ fn start_pg() -> Option<TempPg> {
 // ------------------------------------------------------ provider fixtures
 
 fn binding_id(tenant: &str) -> String {
-    format!("ofhd:{tenant}:DB")
+    format!("ofhd:{tenant}:w-{tenant}:DB")
 }
 
 fn synthetic_host(tenant: &str) -> String {
     // Same shape as the platform mint: `hd<hex>.hyperdrive.of.internal`
     // (the first label is the pinned proxy route, `[a-z0-9]` only).
-    format!(
-        "hd{}.hyperdrive.of.internal",
-        hex::encode(tenant.as_bytes())
-    )
+    let digest = hex::encode(Sha256::digest(binding_id(tenant).as_bytes()));
+    format!("hd{}.hyperdrive.of.internal", &digest[..24])
 }
 
 /// Signed `compute.desired` with one Hyperdrive binding per tenant —

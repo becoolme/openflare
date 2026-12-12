@@ -313,7 +313,7 @@ explicitly `BINDING_CAPABILITY_UNSUPPORTED`.
 
 - `database_tenant` is required and is an OpenFlare key — Cloudflare's
   account `id` is accepted and type-checked but never used as an
-  identity (the server mints `ofhd:<tenant>:<name>` binding ids).
+  identity (the server mints `ofhd:<tenant>:<workerId>:<name>` binding ids).
 - `localConnectionString` and `remote` are dev-only keys accepted and
   dropped.
 - Postgres wire protocol only — no MySQL.
@@ -400,6 +400,10 @@ error.
 
 ## Changelog
 
+- 2026-12-12: Hyperdrive binding identities are worker-scoped
+  (`ofhd:<tenant>:<workerId>:<name>`), and the proxy refuses a
+  duplicate synthetic-host label instead of overwriting one
+  route with another (#691).
 - 2026-12-12: Per-tenant shares for Hyperdrive sessions and pooled
   backend connections (#652): `maxConnectionsPerTenant` (default half
   of `maxConnections`) bounds one tenant's live pool sockets with a
