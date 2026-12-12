@@ -36,10 +36,13 @@ use std::time::{Duration, Instant};
 /// Bound on files inside one class dir (workerd writes one
 /// `<objectId>.sqlite` per object plus `metadata.sqlite`).
 pub const SNAP_MAX_FILES: usize = 4096;
-/// Bound on a single file's snapshot bytes (stat BEFORE reading —
-/// over-cap aborts rather than streaming unbounded).
+/// Bound on a single file's snapshot bytes. The source stat is checked
+/// during collection as an early rejection, and the materialized
+/// destination is checked again after every copy/backup: an online
+/// sqlite backup reads through the pager, so it can include still-open
+/// `-wal` pages and be larger than the source stat.
 pub const SNAP_MAX_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
-/// Bound on total snapshot bytes.
+/// Bound on the total bytes of materialized snapshot files.
 pub const SNAP_MAX_TOTAL_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 /// Default per-file deadline for the incremental online-backup
 /// phase. A writer committing frequently can make the paged backup
@@ -62,6 +65,21 @@ const BACKUP_FALLBACK_PAUSE: Duration = Duration::from_millis(10);
 /// check between steps stays responsive; the loop retries, so the
 /// short wait costs nothing.
 const BACKUP_BUSY_TIMEOUT: Duration = Duration::from_millis(100);
+
+/// Byte bounds for one snapshot. Production uses the public
+/// `SNAP_MAX_*` values; tests pass small limits so the post-copy
+/// actual-output checks can be exercised without multi-gigabyte
+/// fixtures.
+#[derive(Debug, Clone, Copy)]
+struct SnapLimits {
+    max_file_bytes: u64,
+    max_total_bytes: u64,
+}
+
+const DEFAULT_SNAP_LIMITS: SnapLimits = SnapLimits {
+    max_file_bytes: SNAP_MAX_FILE_BYTES,
+    max_total_bytes: SNAP_MAX_TOTAL_BYTES,
+};
 
 /// Grace window for the single-step fallback after the incremental
 /// deadline expires, clamped to [1s, 5s] of the requested deadline.
@@ -133,8 +151,14 @@ pub fn valid_relpath_pub(rel: &str) -> bool {
             .all(|s| !s.is_empty() && s != "." && s != "..")
 }
 
-/// Collect `(abs, rel)` file pairs under `root`, enforcing bounds.
-fn collect_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>, SnapError> {
+/// Collect `(abs, rel)` file pairs under `root`, enforcing the
+/// per-file bound on the source stat. The stat is only an early
+/// rejection: the materialized destination is re-checked after the
+/// copy/backup, because a sqlite backup can be larger than its source.
+fn collect_files(
+    root: &Path,
+    max_file_bytes: u64,
+) -> Result<Vec<(PathBuf, String, u64)>, SnapError> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -183,7 +207,7 @@ fn collect_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>, SnapError> 
             if rel.ends_with("-wal") || rel.ends_with("-shm") || rel.ends_with("-journal") {
                 continue;
             }
-            if meta.len() > SNAP_MAX_FILE_BYTES {
+            if meta.len() > max_file_bytes {
                 return Err(SnapError::OverCap(rel));
             }
             out.push((path, rel, meta.len()));
@@ -214,7 +238,18 @@ fn collect_files(root: &Path) -> Result<Vec<(PathBuf, String, u64)>, SnapError> 
 /// copy inside its grace window the snapshot fails with
 /// [`SnapError::Timeout`] — callers retry next interval rather
 /// than blocking indefinitely.
-fn backup_sqlite(src: &Path, dst: &Path, deadline: Duration) -> Result<(), SnapError> {
+///
+/// The destination is stat'ed after every paged step and again on
+/// completion; `max_bytes` (the per-file cap or the remaining total)
+/// aborts the backup as soon as the materialized output passes it.
+/// The single-step fallback cannot be interrupted mid-copy, so its
+/// output is checked immediately after the step returns.
+fn backup_sqlite(
+    src: &Path,
+    dst: &Path,
+    deadline: Duration,
+    max_bytes: u64,
+) -> Result<(), SnapError> {
     let src_conn = Connection::open_with_flags(
         src,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -230,7 +265,9 @@ fn backup_sqlite(src: &Path, dst: &Path, deadline: Duration) -> Result<(), SnapE
     let paged_done = {
         let backup = Backup::new(&src_conn, &mut dst_conn)?;
         loop {
-            match backup.step(BACKUP_PAGE_BATCH)? {
+            let step = backup.step(BACKUP_PAGE_BATCH)?;
+            check_backup_dst_size(dst, max_bytes)?;
+            match step {
                 StepResult::Done => break true,
                 // `StepResult` is non-exhaustive; any future
                 // transient variant retries like Busy/Locked.
@@ -275,7 +312,10 @@ fn backup_sqlite(src: &Path, dst: &Path, deadline: Duration) -> Result<(), SnapE
         };
         drop(dst_conn);
         match result {
-            StepResult::Done => return Ok(()),
+            StepResult::Done => {
+                check_backup_dst_size(dst, max_bytes)?;
+                return Ok(());
+            }
             // No single step holds the lock across a writer commit,
             // so Busy/Locked here is a writer that was mid-commit
             // at capture instant — retry until the grace deadline.
@@ -297,6 +337,57 @@ fn backup_sqlite(src: &Path, dst: &Path, deadline: Duration) -> Result<(), SnapE
     }
 }
 
+/// Fail closed as soon as the sqlite backup destination's actual
+/// length passes `max_bytes`. The source stat cannot predict this:
+/// the online-backup pager folds still-open `-wal` pages into the
+/// destination.
+fn check_backup_dst_size(dst: &Path, max_bytes: u64) -> Result<(), SnapError> {
+    // A missing destination has no bytes yet; the caller's final stat
+    // reports an unexpected disappearance as an io error.
+    let len = match std::fs::metadata(dst) {
+        Ok(m) => m.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(SnapError::Io(e)),
+    };
+    if len > max_bytes {
+        return Err(SnapError::OverCap(format!(
+            "sqlite backup destination grew to {len} bytes (cap {max_bytes})"
+        )));
+    }
+    Ok(())
+}
+
+/// Copy `src` to `dst`, stopping before the destination passes
+/// `max_bytes`. A plain `fs::copy` of a file that grew past its
+/// preflight stat (or past the remaining total budget) would fill the
+/// scratch disk unchecked.
+fn copy_bounded(src: &Path, dst: &Path, max_bytes: u64) -> Result<(), SnapError> {
+    use std::io::{Read, Write};
+    let src_meta = std::fs::metadata(src)?;
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::File::create(dst)?;
+    // Match `fs::copy`: the staged file keeps the source permissions,
+    // so a restore does not widen a private class artifact.
+    writer.set_permissions(src_meta.permissions())?;
+    let mut buf = [0u8; 64 * 1024];
+    let mut copied: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        copied = copied
+            .checked_add(n as u64)
+            .ok_or_else(|| SnapError::OverCap("copy size overflow".into()))?;
+        if copied > max_bytes {
+            return Err(SnapError::OverCap(format!(
+                "copy destination exceeded {max_bytes} bytes"
+            )));
+        }
+        writer.write_all(&buf[..n])?;
+    }
+}
+
 /// Remove a (partial) backup destination and its sidecars before a
 /// fallback attempt starts over.
 fn remove_dst_sidecars(dst: &Path) {
@@ -315,6 +406,11 @@ fn remove_dst_sidecars(dst: &Path) {
 /// `backup_sqlite`); a hot-writer file that cannot land even via
 /// the single-step fallback fails the snapshot with
 /// [`SnapError::Timeout`] instead of blocking forever.
+///
+/// Every materialized destination is measured after its copy/backup
+/// and checked against [`SNAP_MAX_FILE_BYTES`], with the running sum
+/// checked against [`SNAP_MAX_TOTAL_BYTES`]. A violation aborts the
+/// attempt and removes `out_dir`.
 pub fn snapshot_dir(
     src_dir: &Path,
     out_dir: &Path,
@@ -335,61 +431,121 @@ pub fn snapshot_dir_with_deadline(
     seq: u64,
     backup_deadline: Duration,
 ) -> Result<SnapshotMeta, SnapError> {
-    let files = collect_files(src_dir)?;
-    std::fs::create_dir_all(out_dir)?;
-    let mut total: u64 = 0;
-    let mut metas = Vec::with_capacity(files.len());
-    for (abs, rel, size) in files {
-        total = total
-            .checked_add(size)
-            .ok_or_else(|| SnapError::OverCap("total".into()))?;
-        if total > SNAP_MAX_TOTAL_BYTES {
-            return Err(SnapError::OverCap("total".into()));
-        }
-        let dst = out_dir.join(&rel);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let sqlite = is_sqlite_name(&rel);
-        if sqlite {
-            backup_sqlite(&abs, &dst, backup_deadline)?;
-            // An over-cap destination (grew vs stat) is still fine —
-            // the cap bounds the SOURCE stat for preflight only.
-        } else {
-            std::fs::copy(&abs, &dst)?;
-        }
-        metas.push(SnapFile {
-            path: rel,
-            sha256: sha256_file(&dst)?,
-            size: std::fs::metadata(&dst)?.len(),
-            sqlite,
-        });
-    }
-    Ok(SnapshotMeta {
-        v: 1,
-        created_ms: std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0),
+    snapshot_dir_with_limits(
+        src_dir,
+        out_dir,
         epoch,
         seq,
-        files: metas,
-    })
+        backup_deadline,
+        DEFAULT_SNAP_LIMITS,
+    )
 }
 
-/// Verify `files_dir` against `meta` (sha256 + integrity_check) and
-/// return the verified meta. Pure check — no placement.
-pub fn verify_snapshot_files(meta: &SnapshotMeta, files_dir: &Path) -> Result<(), SnapError> {
+/// [`snapshot_dir_with_deadline`] with explicit byte caps. The
+/// materialized destination of every file is checked against
+/// `max_file_bytes` and the running total against `max_total_bytes`;
+/// a violation aborts the whole attempt and removes `out_dir` so a
+/// partial over-cap stage never outlives the failure.
+fn snapshot_dir_with_limits(
+    src_dir: &Path,
+    out_dir: &Path,
+    epoch: u64,
+    seq: u64,
+    backup_deadline: Duration,
+    limits: SnapLimits,
+) -> Result<SnapshotMeta, SnapError> {
+    let files = collect_files(src_dir, limits.max_file_bytes)?;
+    std::fs::create_dir_all(out_dir)?;
+    let res = (|| -> Result<SnapshotMeta, SnapError> {
+        let mut total: u64 = 0;
+        let mut metas = Vec::with_capacity(files.len());
+        for (abs, rel, _source_size) in files {
+            // The source stat is only an early rejection: reserve the
+            // remaining total budget and let the copy/backup stop as
+            // soon as the real destination reaches the limit.
+            let remaining = limits.max_total_bytes.saturating_sub(total);
+            if remaining == 0 {
+                return Err(SnapError::OverCap("total".into()));
+            }
+            let limit = limits.max_file_bytes.min(remaining);
+            let dst = out_dir.join(&rel);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let sqlite = is_sqlite_name(&rel);
+            if sqlite {
+                backup_sqlite(&abs, &dst, backup_deadline, limit)?;
+            } else {
+                copy_bounded(&abs, &dst, limit)?;
+            }
+            let actual = std::fs::metadata(&dst)?.len();
+            if actual > limits.max_file_bytes {
+                return Err(SnapError::OverCap(rel));
+            }
+            total = total
+                .checked_add(actual)
+                .ok_or_else(|| SnapError::OverCap("total".into()))?;
+            if total > limits.max_total_bytes {
+                return Err(SnapError::OverCap("total".into()));
+            }
+            metas.push(SnapFile {
+                path: rel,
+                sha256: sha256_file(&dst)?,
+                size: actual,
+                sqlite,
+            });
+        }
+        Ok(SnapshotMeta {
+            v: 1,
+            created_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0),
+            epoch,
+            seq,
+            files: metas,
+        })
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_dir_all(out_dir);
+    }
+    res
+}
+
+/// Validate a manifest's shape and declared byte bounds without
+/// touching any payload. Restore calls this before downloading: a
+/// manifest must never make the restore stage more than the declared
+/// per-file/total caps, however large each object claims to be.
+pub fn validate_snapshot_meta(meta: &SnapshotMeta) -> Result<(), SnapError> {
     if meta.v != 1 {
         return Err(SnapError::Corrupt(format!("meta v{}", meta.v)));
     }
     if meta.files.len() > SNAP_MAX_FILES {
         return Err(SnapError::OverCap("meta files".into()));
     }
+    let mut total: u64 = 0;
     for f in &meta.files {
         if !valid_relpath_pub(&f.path) {
             return Err(SnapError::Unsafe(f.path.clone()));
         }
+        if f.size > SNAP_MAX_FILE_BYTES {
+            return Err(SnapError::OverCap(format!("meta file {}", f.path)));
+        }
+        total = total
+            .checked_add(f.size)
+            .ok_or_else(|| SnapError::OverCap("meta total".into()))?;
+        if total > SNAP_MAX_TOTAL_BYTES {
+            return Err(SnapError::OverCap("meta total".into()));
+        }
+    }
+    Ok(())
+}
+
+/// Verify `files_dir` against `meta` (sha256 + integrity_check) and
+/// return the verified meta. Pure check — no placement.
+pub fn verify_snapshot_files(meta: &SnapshotMeta, files_dir: &Path) -> Result<(), SnapError> {
+    validate_snapshot_meta(meta)?;
+    for f in &meta.files {
         let p = files_dir.join(&f.path);
         let m = std::fs::metadata(&p)
             .map_err(|e| SnapError::Corrupt(format!("missing {}: {e}", f.path)))?;
@@ -560,6 +716,163 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM t", [], |r| r.get(0))
             .unwrap();
         assert_eq!(n, 1);
+    }
+
+    /// Build a WAL-mode database whose still-open `-wal` holds
+    /// committed pages beyond the main file's checkpointed length.
+    /// Returns the live writer plus the main file's stat length: the
+    /// baseline is folded into the main file, then more rows are
+    /// committed to the WAL only, so a destination sized from the stat
+    /// is smaller than the online backup's actual output.
+    fn mk_wal_grown_db(src: &Path) -> (Connection, u64) {
+        std::fs::create_dir_all(src).unwrap();
+        let db = src.join("obj.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "PRAGMA page_size=1024; \
+             PRAGMA journal_mode=WAL; \
+             PRAGMA wal_autocheckpoint=1000; \
+             CREATE TABLE t(v BLOB); \
+             INSERT INTO t VALUES (zeroblob(8192));",
+        )
+        .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        let source_stat = std::fs::metadata(&db).unwrap().len();
+        let tx = conn.unchecked_transaction().unwrap();
+        for _ in 0..8 {
+            tx.execute("INSERT INTO t VALUES (zeroblob(8192))", [])
+                .unwrap();
+        }
+        tx.commit().unwrap();
+        (conn, source_stat)
+    }
+
+    /// Issue #639 regression: the per-file cap must be enforced on the
+    /// materialized destination, not only on the source stat. The
+    /// online backup folds the still-open `-wal` into the destination,
+    /// so a cap equal to the source stat used to be bypassed.
+    #[test]
+    fn snapshot_rejects_wal_grown_sqlite_over_file_cap() {
+        let dir = std::env::temp_dir().join(format!("of-dosnap-cap-file-{}", std::process::id()));
+        let _g = Scopeguard(dir.clone());
+        let src = dir.join("src");
+        let (writer, source_stat) = mk_wal_grown_db(&src);
+
+        // Probe with the production caps to learn the real size.
+        let probe = dir.join("probe");
+        let probe_meta = snapshot_dir_with_limits(
+            &src,
+            &probe,
+            1,
+            1,
+            SNAP_BACKUP_DEADLINE,
+            DEFAULT_SNAP_LIMITS,
+        )
+        .unwrap();
+        let actual = probe_meta
+            .files
+            .iter()
+            .find(|f| f.path == "obj.sqlite")
+            .unwrap()
+            .size;
+        assert!(
+            actual > source_stat,
+            "fixture needs WAL bytes beyond the main-file stat: {actual} <= {source_stat}"
+        );
+        std::fs::remove_dir_all(&probe).unwrap();
+
+        let out = dir.join("snap");
+        let err = snapshot_dir_with_limits(
+            &src,
+            &out,
+            1,
+            1,
+            SNAP_BACKUP_DEADLINE,
+            SnapLimits {
+                max_file_bytes: source_stat,
+                max_total_bytes: SNAP_MAX_TOTAL_BYTES,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SnapError::OverCap(_)),
+            "expected OverCap from the actual destination, got {err:?}"
+        );
+        assert!(
+            !out.exists(),
+            "a failed over-cap snapshot must remove its staging dir"
+        );
+        drop(writer);
+    }
+
+    /// The total cap is a running sum of actual materialized lengths,
+    /// so a later file cannot push the stage past the budget even when
+    /// every individual file is under the per-file cap.
+    #[test]
+    fn snapshot_rejects_running_total_of_actual_bytes() {
+        let dir = std::env::temp_dir().join(format!("of-dosnap-cap-total-{}", std::process::id()));
+        let _g = Scopeguard(dir.clone());
+        let src = dir.join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.bin"), b"12345678").unwrap();
+        std::fs::write(src.join("b.bin"), b"abcdefgh").unwrap();
+
+        let out = dir.join("snap");
+        let err = snapshot_dir_with_limits(
+            &src,
+            &out,
+            1,
+            1,
+            SNAP_BACKUP_DEADLINE,
+            SnapLimits {
+                max_file_bytes: 100,
+                max_total_bytes: 12,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, SnapError::OverCap(_)),
+            "expected OverCap from the running total, got {err:?}"
+        );
+        assert!(
+            !out.exists(),
+            "a failed over-cap snapshot must remove its staging dir"
+        );
+    }
+
+    /// A restore manifest is validated before any payload is fetched,
+    /// so a forged document cannot declare more bytes than the caps.
+    #[test]
+    fn validate_snapshot_meta_rejects_over_cap_sizes() {
+        let file = |path: &str, size: u64| SnapFile {
+            path: path.into(),
+            sha256: "0".repeat(64),
+            size,
+            sqlite: true,
+        };
+        let meta = SnapshotMeta {
+            v: 1,
+            created_ms: 0,
+            epoch: 1,
+            seq: 1,
+            files: vec![file("a.sqlite", SNAP_MAX_FILE_BYTES + 1)],
+        };
+        assert!(matches!(
+            validate_snapshot_meta(&meta),
+            Err(SnapError::OverCap(_))
+        ));
+
+        let mut total = meta.clone();
+        total.files = vec![
+            file("a.sqlite", SNAP_MAX_FILE_BYTES),
+            file("b.sqlite", SNAP_MAX_FILE_BYTES),
+            file("c.sqlite", SNAP_MAX_FILE_BYTES),
+        ];
+        assert!(matches!(
+            validate_snapshot_meta(&total),
+            Err(SnapError::OverCap(_))
+        ));
     }
 
     #[test]
