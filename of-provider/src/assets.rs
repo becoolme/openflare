@@ -1685,9 +1685,14 @@ pub fn can_fetch(
                         } else {
                             // `_routes.json` decides invocation directly when
                             // no explicit `run_worker_first` policy is active
-                            // (has_static_routing). It matches the raw path, the
-                            // same input the router matches; an invalid policy
-                            // fails closed instead of guessing a side.
+                            // (has_static_routing). It matches the normalized
+                            // (percent-decoded) path — the same path the
+                            // manifest lookup below uses — so an encoded
+                            // spelling of a gated prefix (for example
+                            // `/ad%6din/x` for `/admin/x`) cannot evade an
+                            // include rule and be served as a static asset.
+                            // An invalid policy fails closed instead of
+                            // guessing a side.
                             let routes = match store.route_rules(tenant, &manifest) {
                                 Ok(routes) => routes,
                                 Err(_) => {
@@ -1701,9 +1706,7 @@ pub fn can_fetch(
                             let routed = if has_static_routing {
                                 None
                             } else {
-                                routes
-                                    .as_deref()
-                                    .map(|routes| !routes.worker_first(raw_path))
+                                routes.as_deref().map(|routes| !routes.worker_first(&path))
                             };
                             if let Some(assets) = routed {
                                 assets
