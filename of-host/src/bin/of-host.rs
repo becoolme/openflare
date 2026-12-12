@@ -1078,11 +1078,40 @@ fn converge_once(
             // error keeps the previous generation instead of rendering a
             // worker whose containers would start without enforcement.
             if let Some(provisioner) = &ctx.container_provisioner {
-                if let Err(error) = provisioner.reconcile(&effective) {
-                    tracing::warn!(error = %error, "container agent provisioning failed");
-                    let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
-                    st.blocked_reason = Some("container-provisioning-failed".to_string());
-                    return;
+                match provisioner.reconcile(&effective) {
+                    Ok(report) => {
+                        // A tenant whose signed container declaration cannot
+                        // be trusted keeps its previous descriptor and does
+                        // not stop the other tenants from adopting this
+                        // snapshot. Host-local failures still block adoption.
+                        for (tenant, error) in report
+                            .rejected
+                            .iter()
+                            .take(of_host::container_provision::MAX_REPORTED_REJECTED_TENANTS)
+                        {
+                            tracing::warn!(
+                                tenant = %tenant,
+                                error = %error,
+                                "container agent provisioning rejected tenant"
+                            );
+                        }
+                        if report.rejected.len()
+                            > of_host::container_provision::MAX_REPORTED_REJECTED_TENANTS
+                        {
+                            tracing::warn!(
+                                rejected = report.rejected.len(),
+                                reported =
+                                    of_host::container_provision::MAX_REPORTED_REJECTED_TENANTS,
+                                "additional container agent tenant rejections omitted"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "container agent provisioning failed");
+                        let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
+                        st.blocked_reason = Some("container-provisioning-failed".to_string());
+                        return;
+                    }
                 }
             }
             // Converge BEFORE publishing the adopted revision: per-tenant
