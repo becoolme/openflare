@@ -370,7 +370,7 @@ impl DockerControl {
         ))
     }
 
-    async fn image_present(&mut self, reference: &str) -> io::Result<bool> {
+    pub(crate) async fn image_present(&mut self, reference: &str) -> io::Result<bool> {
         let Some(image) = self.inspect_image(reference).await? else {
             return Ok(false);
         };

@@ -2,6 +2,8 @@
 //! be tested against an in-memory mock that records call order.
 
 use std::collections::BTreeMap;
+#[cfg(test)]
+use std::collections::BTreeSet;
 use std::io;
 use std::time::Duration;
 
@@ -95,6 +97,8 @@ pub struct ExecOutput {
 #[async_trait]
 pub trait DockerApi: Send {
     async fn ensure_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()>;
+    /// Whether the exact immutable reference is already present locally.
+    async fn image_present(&mut self, reference: &str) -> io::Result<bool>;
     /// `Config.User` of the image (empty = root).
     async fn image_user(&mut self, reference: &str) -> io::Result<String>;
     async fn list_instances(&mut self) -> io::Result<Vec<Listed>>;
@@ -315,6 +319,10 @@ impl DockerApi for RealDocker {
         self.control
             .ensure_image(reference, self.pull_timeout, auth)
             .await
+    }
+
+    async fn image_present(&mut self, reference: &str) -> io::Result<bool> {
+        self.control.image_present(reference).await
     }
 
     async fn image_user(&mut self, reference: &str) -> io::Result<String> {
@@ -832,6 +840,8 @@ pub mod mock {
         pub networks: BTreeMap<String, String>,
         pub volumes: BTreeMap<String, BTreeMap<String, String>>,
         pub image_user: String,
+        /// Locally present immutable references.
+        pub images: BTreeSet<String>,
         pub fail_create: bool,
         pub stats: BTreeMap<String, RawStats>,
         pub fail_stats: Vec<String>,
@@ -881,7 +891,11 @@ pub mod mock {
     impl DockerApi for MockDocker {
         async fn ensure_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()> {
             self.log(format!("pull {reference} auth={}", auth.is_some()));
+            self.state().images.insert(reference.to_string());
             Ok(())
+        }
+        async fn image_present(&mut self, reference: &str) -> io::Result<bool> {
+            Ok(self.state().images.contains(reference))
         }
         async fn image_user(&mut self, _reference: &str) -> io::Result<String> {
             Ok(self.state().image_user.clone())

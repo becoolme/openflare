@@ -1154,7 +1154,33 @@ agent socket runtime triple is provisioned. A false/absent bit makes
 control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
+## Standalone runner image authority
+
+The standalone runner (`of-container-runner`) shares one node-local Docker
+image store across tenants. It therefore applies the same authority rule as the
+supervisor: one immutable reference must have one credential authority across
+every container that uses it, and mixed anonymous/credentialed or
+different-`imageCredentialRef` uses fail closed for every affected container
+before any instance starts.
+
+Docker does not report which credential pulled a local image, so the runner
+records the preparing authority in `<standalone.dir>/image-authority.json`
+(owner-only `0600`, atomic): exact reference to the `imageCredentialRef` that
+prepared it, with `null` for an anonymous pull. A later anonymous request for a
+reference another tenant pulled with a credential is refused even after a
+runner restart. If the state file is missing (a runner upgraded from an older
+generation) and the exact reference is still present locally, anonymous use
+fails closed with a status error instead of trusting an unattributable copy;
+removing the local image or keeping the credential on the declaration resolves
+it. An unreadable or invalid state file disables image preparation entirely
+rather than forgetting attribution.
+
 ## Changelog
+- 2026-12-12: enforce standalone image credential authority. The runner fails
+  closed when one immutable reference is used with different credential
+  authority, and records every prepared reference in `image-authority.json` so
+  an anonymous container cannot reuse a copy another tenant pulled with a
+  private-registry credential.
 - 2026-12-10: paginate object listings and make placement-lease reaping require
   a complete lease view. `ObjectStore::list_children_complete` pages through S3
   continuation tokens (bounded by an explicit item limit that errors instead of

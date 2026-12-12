@@ -281,6 +281,18 @@ async fn runtime_rollout_preserves_volume_marker() {
     ] {
         std::fs::create_dir_all(dir).unwrap();
     }
+    // The image may already be in the shared local store from an earlier run;
+    // record the anonymous preparation this test would otherwise establish, so
+    // the authority check does not depend on whether Docker had to pull.
+    let authority = serde_json::json!({
+        "version": 1,
+        "prepared": { (IMAGE): null },
+    });
+    std::fs::write(
+        initial.standalone_dir.join("image-authority.json"),
+        serde_json::to_vec(&authority).unwrap(),
+    )
+    .unwrap();
     write_assignment(&initial, &names);
     let cleanup = Cleanup {
         socket: socket.clone(),
