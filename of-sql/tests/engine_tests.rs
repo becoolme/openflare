@@ -1050,6 +1050,51 @@ fn oversized_value_hit_length_limit() {
     assert!(batch(&e, &["SELECT randomblob(64*1024*1024)"]).is_err());
 }
 
+#[test]
+fn large_sorter_and_temp_table_spill_rather_than_grow_heap() {
+    // Temporary B-trees live in temp files (temp_store=FILE with cache
+    // spill), not the process heap: a sorter and a temp table well
+    // past the 2 MiB cache budget must still produce correct results
+    // via the spill path.
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    batch(
+        &e,
+        &[
+            "CREATE TEMP TABLE tt(x TEXT)",
+            "WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM c WHERE n<100000) \
+             INSERT INTO tt SELECT printf('%099d', n) FROM c",
+        ],
+    )
+    .unwrap();
+    let r = batch(
+        &e,
+        &["SELECT count(*) AS n, min(x) AS lo, max(x) AS hi FROM \
+           (SELECT x FROM tt ORDER BY x DESC)"],
+    )
+    .unwrap();
+    assert_eq!(r[0].results[0]["n"], serde_json::json!(100_000));
+    assert_eq!(
+        r[0].results[0]["lo"],
+        serde_json::json!(format!("{n:099}", n = 1))
+    );
+    assert_eq!(
+        r[0].results[0]["hi"],
+        serde_json::json!(format!("{n:099}", n = 100_000))
+    );
+    // A tenant cannot flip its own connection back to an unbounded
+    // heap temp store or raise the spill/cache bounds.
+    for sql in [
+        "PRAGMA temp_store=MEMORY",
+        "PRAGMA temp_store",
+        "PRAGMA cache_spill=OFF",
+        "PRAGMA cache_size=-2147483648",
+        "PRAGMA hard_heap_limit=0",
+    ] {
+        assert!(batch(&e, &[sql]).is_err(), "should deny: {sql}");
+    }
+}
+
 // ---------- T33b S3: information leak ----------
 
 #[test]
