@@ -29,6 +29,7 @@ import {
   wrapBindingBackend,
   type ResourceProps,
 } from "./props.js";
+import { drainToBuffer } from "./queue-wire.js";
 
 const PG_PROVIDER_PREFIX = "/internal/bindings/v1/pg/";
 const OPEN_COMPUTE_PREFIX = "x-open-compute-";
@@ -37,6 +38,10 @@ const OPEN_COMPUTE_PREFIX = "x-open-compute-";
 const OF_PREFIX = "x-of-";
 
 const MAX_BODY_BYTES = 256 * 1024;
+// Garbage-stream bound for the fetch() drain: past MAX_BODY_BYTES the
+// facade keeps reading only to satisfy read-before-return, then
+// cancels at this hard multiple (same discipline as queue-wire.ts).
+const PG_DRAIN_MAX_BYTES = MAX_BODY_BYTES * 4;
 const MAX_SQL_CHARS = 64 * 1024;
 const MAX_PARAMS = 255;
 const MAX_STATEMENTS = 64;
@@ -199,14 +204,27 @@ export class PgTransport extends WorkerEntrypoint {
    * inbound headers are ignored/stripped — only the parsed body is
    * forwarded. */
   async fetch(request: Request): Promise<Response> {
+    // Bounded streaming read (never request.text()): buffer at most
+    // MAX_BODY_BYTES, discard past the cap, and cancel at the drain
+    // cap, so an oversized or pathological body cannot exhaust the
+    // shared facade's memory before the limit is enforced. Drain
+    // before every return (read-before-return) so no response path
+    // leaves the inbound body unread.
+    let drained: Awaited<ReturnType<typeof drainToBuffer>>;
+    try {
+      drained = await drainToBuffer(request.body, MAX_BODY_BYTES, PG_DRAIN_MAX_BYTES);
+    } catch {
+      return pgError("BINDING_PROTOCOL_ERROR");
+    }
     if (request.method !== "POST") {
       return pgError("BINDING_PROTOCOL_ERROR");
     }
+    if (!drained.ok) {
+      return pgError("BINDING_LIMIT_EXCEEDED");
+    }
     let body: unknown;
     try {
-      const text = await request.text();
-      if (text.length > MAX_BODY_BYTES) return pgError("BINDING_LIMIT_EXCEEDED");
-      body = JSON.parse(text);
+      body = JSON.parse(new TextDecoder().decode(drained.body));
     } catch {
       return pgError("BINDING_PROTOCOL_ERROR");
     }

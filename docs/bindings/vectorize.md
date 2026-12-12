@@ -160,7 +160,12 @@ plus an f32-blob side table that owns ids, namespaces, metadata and
 values. `dot-product` indexes rank via an exact Rust scan (vec0 has
 no dot metric), as do all metadata- or namespace-filtered queries —
 recall is always exact. Exact scans stream SQLite rows and retain only a
-top-k heap, so candidate memory does not scale with index size. `[vectorize] dir`
+top-k heap, so candidate memory does not scale with index size. Every op
+also runs under the provider operation budget (`operationTimeoutMs`): the
+blocking store checks the deadline before starting and periodically while
+scanning or applying a batch, and dispatch times out the blocking await,
+so a long exact scan cannot hold the shared dispatch permits past the
+budget. `[vectorize] dir`
 on the provider config enables the backend; absent → ops fail closed
 (`code: 3100`). The same section accepts `maxVectorsPerIndex` and
 `maxBytesPerIndex` resource ceilings (defaults in *Limits*).
@@ -179,7 +184,8 @@ on the provider config enables the backend; absent → ops fail closed
   namespace too long → `3013`, per-index count/byte capacity exceeded
   → `3014`, duplicate id on `insert` → `3020`, unknown `vectorId` →
   `3030`, permission denied → `3004`, backend unavailable → `3100`,
-  spec drift → `3101`.
+  spec drift → `3101`, operation budget exceeded → `3059` (HTTP 504;
+  an expired batch applies nothing).
 
 ## Examples and tests
 

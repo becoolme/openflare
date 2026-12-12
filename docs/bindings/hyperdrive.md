@@ -401,9 +401,10 @@ error.
 ## Changelog
 
 - 2026-12-12: Hyperdrive binding identities are worker-scoped
-  (`ofhd:<tenant>:<workerId>:<name>`), and the proxy refuses a
-  duplicate synthetic-host label instead of overwriting one
-  route with another (#691).
+  (`ofhd:<tenant>:<workerId>:<name>`) in standalone mode, and the
+  proxy refuses a synthetic-host label that maps to different
+  routes instead of overwriting one route with another; workers
+  sharing an identical route under one label stay routed (#691).
 - 2026-12-12: Per-tenant shares for Hyperdrive sessions and pooled
   backend connections (#652): `maxConnectionsPerTenant` (default half
   of `maxConnections`) bounds one tenant's live pool sockets with a

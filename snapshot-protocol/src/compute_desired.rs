@@ -314,7 +314,10 @@ pub struct ContainerDeletionDesired {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NetworkDesired {
-    /// Network identifier, identifier charset; unique per tenant.
+    /// Network identifier, identifier charset; unique across the
+    /// snapshot. The standalone runner keys a bridge by `networkId`
+    /// alone, so the same id under two tenants would map both onto one
+    /// bridge.
     pub network_id: String,
     /// Outbound policy for containers on this network.
     pub egress: EgressMode,
@@ -1192,7 +1195,8 @@ pub struct PgBinding {
 pub struct HyperdriveBinding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
-    /// Server-minted binding identity (`ofhd:<tenantId>:<workerId>:<name>`).
+    /// Server-minted binding identity: `ofhd:<tenantId>:<name>` from control,
+    /// `ofhd:<tenantId>:<workerId>:<name>` from standalone `of-local`.
     pub binding_id: String,
     /// Synthetic internal hostname (`hd<hex24>.hyperdrive.of.internal`)
     /// the egress policy routes to the internal TCP provider.
@@ -2243,6 +2247,11 @@ impl ComputeDesired {
         // tenant has been seen (the owner may be listed later).
         let mut dead_letters: Vec<(&str, &str)> = Vec::new();
         let mut container_ids = HashSet::new();
+        // networkId -> owning tenant. The runner keys an `ofn-<hash>`
+        // bridge by networkId alone, so an id reused by another tenant
+        // would make it refuse the whole assignment (blocking every
+        // tenant's containers on the cell). Reject the snapshot here.
+        let mut network_owners: HashMap<&str, &str> = HashMap::new();
         for tenant in &self.tenants {
             if !tenant_ids.insert(&tenant.tenant_id) {
                 return Err(DesiredError::Duplicate("tenantId"));
@@ -2314,7 +2323,7 @@ impl ComputeDesired {
             // Standalone containers: networks, containers, their routes
             // (sharing the snapshot-wide hostname set), and worker
             // network membership.
-            let networks = tenant.validate_networks()?;
+            let networks = tenant.validate_networks(&mut network_owners)?;
             for worker in &tenant.workers {
                 if let Some(network_id) = &worker.network_id {
                     if !valid_identifier(network_id, MAX_IDENTIFIER_LEN) {
@@ -2627,8 +2636,12 @@ impl ComputeDesired {
 }
 
 impl TenantDesired {
-    /// Network ids unique and well-formed; returns the declared set.
-    fn validate_networks(&self) -> Result<HashSet<&String>, DesiredError> {
+    /// Network ids well-formed and unique within this tenant and across
+    /// the whole snapshot; returns the declared set.
+    fn validate_networks<'a>(
+        &'a self,
+        network_owners: &mut HashMap<&'a str, &'a str>,
+    ) -> Result<HashSet<&'a String>, DesiredError> {
         if self.networks.len() > MAX_NETWORKS_PER_TENANT {
             return Err(DesiredError::Capacity("networks"));
         }
@@ -2638,6 +2651,12 @@ impl TenantDesired {
                 return Err(DesiredError::Identifier("networks.networkId"));
             }
             if !ids.insert(&network.network_id) {
+                return Err(DesiredError::Duplicate("networks.networkId"));
+            }
+            if network_owners
+                .insert(network.network_id.as_str(), self.tenant_id.as_str())
+                .is_some_and(|owner| owner != self.tenant_id.as_str())
+            {
                 return Err(DesiredError::Duplicate("networks.networkId"));
             }
         }

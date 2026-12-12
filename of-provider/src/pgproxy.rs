@@ -319,10 +319,19 @@ impl PgProxy {
                                 credential_ref: h.credential_ref.clone(),
                                 permissions: h.permissions.clone(),
                             };
-                            if out.contains_key(label) {
-                                duplicate_labels.insert(label.to_string());
-                            } else {
-                                out.insert(label.to_string(), route);
+                            // Control mints one binding id (and so one
+                            // label) per tenant database and binding
+                            // name, so several workers can legitimately
+                            // carry the same route. Only a label that
+                            // maps to DIFFERENT routes is ambiguous.
+                            match out.get(label) {
+                                Some(existing) if *existing != route => {
+                                    duplicate_labels.insert(label.to_string());
+                                }
+                                Some(_) => {}
+                                None => {
+                                    out.insert(label.to_string(), route);
+                                }
                             }
                         }
                     }
@@ -1596,6 +1605,20 @@ mod tests {
                 "ref-3",
                 "hdunique.hyperdrive.of.internal",
             ),
+            // Two workers sharing one control-minted binding (same
+            // label, same credential, same grant): one route, kept.
+            (
+                "w-d",
+                "ofhd:team-a:DB",
+                "ref-3",
+                "hdshared.hyperdrive.of.internal",
+            ),
+            (
+                "w-e",
+                "ofhd:team-a:DB",
+                "ref-3",
+                "hdshared.hyperdrive.of.internal",
+            ),
         ]
         .map(|(id, binding_id, credential_ref, synthetic_host)| {
             worker(id, binding_id, credential_ref, synthetic_host)
@@ -1783,6 +1806,10 @@ mod tests {
         let proxy = PgProxy::new(cfg(2_000), None, creds, desired);
         assert!(!proxy.routes().contains_key("hdduplicate"));
         assert!(proxy.routes().contains_key("hdunique"));
+        assert!(
+            proxy.routes().contains_key("hdshared"),
+            "identical routes under one label must stay routed"
+        );
 
         let addr = serve_proxy(&proxy).await;
         let mut c = TcpStream::connect(addr).await.unwrap();

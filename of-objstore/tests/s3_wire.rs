@@ -29,6 +29,11 @@ const COMPLETE_TIMEOUT_TEST: Duration = Duration::from_millis(500);
 /// the client timeout, not when the mock finally answers.
 const SLOW_COMPLETE: Duration = Duration::from_secs(5);
 
+/// Mirrors the (unexported) in-memory object bound in `src/s3.rs`.
+const MAX_OBJECT_BYTES_FOR_TEST: u64 = 256 * 1024 * 1024;
+/// Mirrors the (unexported) XML body cap in `src/s3.rs`.
+const MAX_XML_BYTES_FOR_TEST: u64 = 16 * 1024 * 1024;
+
 #[derive(Default)]
 struct MockState {
     /// key -> stored bytes (the key part of the path-style `/{bucket}/{key}`).
@@ -66,6 +71,16 @@ struct MockState {
     /// When set, HEAD reports this ETag instead of the stored one (a competing
     /// writer that committed a same-sized object under the same key).
     head_etag_override: Option<String>,
+    /// When true, GET honors the `Range` header with a 206 slice. The
+    /// default mock ignores `Range` and answers 200 with the whole object,
+    /// like the backends the ranged-read slicing defends against.
+    honor_range: bool,
+    /// When set, object GET responses declare this Content-Length instead
+    /// of the actual body length (a backend lying about its body size).
+    get_declared_content_length: Option<u64>,
+    /// When set, list responses declare this Content-Length instead of the
+    /// actual XML body length.
+    list_declared_content_length: Option<u64>,
     /// When set, every request answers this status with this `Location`
     /// instead of its normal response. The target is a canary server: a store
     /// that follows the redirect contacts it.
@@ -383,13 +398,25 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
             xml.push_str(&body);
             xml.push_str("</ListBucketResult>");
         }
+        let declared_cl = st.list_declared_content_length.map(|v| v as usize);
         drop(st);
-        respond(
-            &mut stream,
-            "200 OK",
-            &[("content-type", "application/xml")],
-            xml.as_bytes(),
-        );
+        match declared_cl {
+            Some(cl) => {
+                let _ = respond_with_length(
+                    &mut stream,
+                    "200 OK",
+                    &[("content-type", "application/xml")],
+                    cl,
+                    xml.as_bytes(),
+                );
+            }
+            None => respond(
+                &mut stream,
+                "200 OK",
+                &[("content-type", "application/xml")],
+                xml.as_bytes(),
+            ),
+        }
     } else if method == "HEAD" {
         match st.objects.get(&key) {
             Some(bytes) => {
@@ -418,8 +445,48 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
             Some(bytes) => {
                 let bytes = bytes.clone();
                 let slow = st.slow_body_chunk_delay;
+                let honor_range = st.honor_range;
+                let declared_cl = st.get_declared_content_length.map(|v| v as usize);
+                let range_header = headers
+                    .iter()
+                    .find(|(k, _)| k == "range")
+                    .map(|(_, v)| v.clone());
                 drop(st);
-                if let Some(delay) = slow {
+                // Ranged mode: answer 206 with exactly the requested slice
+                // (or 416 past the end), declaring any overridden length.
+                let ranged = honor_range.then(|| {
+                    let spec = range_header?;
+                    let (start, end) = spec.strip_prefix("bytes=")?.split_once('-')?;
+                    let start: usize = start.parse().ok()?;
+                    let end: usize = end.parse().ok()?;
+                    Some((start, end))
+                });
+                if let Some(Some((start, end))) = ranged {
+                    if start >= bytes.len() {
+                        let _ = respond_with_length(
+                            &mut stream,
+                            "416 Range Not Satisfiable",
+                            &[("etag", "\"deadbeef\"")],
+                            0,
+                            b"",
+                        );
+                    } else {
+                        let slice_end = (end + 1).min(bytes.len());
+                        let slice = &bytes[start..slice_end];
+                        let content_range =
+                            format!("bytes {start}-{}/{}", slice_end - 1, bytes.len());
+                        let _ = respond_with_length(
+                            &mut stream,
+                            "206 Partial Content",
+                            &[
+                                ("etag", "\"deadbeef\""),
+                                ("content-range", content_range.as_str()),
+                            ],
+                            declared_cl.unwrap_or(slice.len()),
+                            slice,
+                        );
+                    }
+                } else if let Some(delay) = slow {
                     // Eight writes with pauses: the whole body takes
                     // 8*delay, well past the client's per-request timeout,
                     // but no single read stalls for that long.
@@ -444,6 +511,14 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
                         }
                         std::thread::sleep(delay);
                     }
+                } else if let Some(cl) = declared_cl {
+                    let _ = respond_with_length(
+                        &mut stream,
+                        "200 OK",
+                        &[("etag", "\"deadbeef\"")],
+                        cl,
+                        &bytes,
+                    );
                 } else {
                     respond(&mut stream, "200 OK", &[("etag", "\"deadbeef\"")], &bytes);
                 }
@@ -1190,4 +1265,168 @@ fn put_file_multipart_rejects_unprovable_part_etags() {
         Some(&payload),
         "the mock committed the bytes; the client still must not claim them"
     );
+}
+
+/// Regression for the ranged-read audit finding: a backend that answers a
+/// ranged GET with 200 and the whole object must not leak the whole body to
+/// the caller -- `get_range` returns exactly `[start, start+len)`, cut while
+/// streaming, plus the short tail past the end. The default mock ignores
+/// `Range`, which is the backend behavior under test.
+#[test]
+fn get_range_slices_whole_object_when_backend_ignores_range() {
+    let (store, state) = spawn_mock(false);
+    let payload: Vec<u8> = (0u8..100).collect();
+    block(store.put("w/data.bin", &payload)).unwrap();
+
+    let slice = block(store.get_range("w/data.bin", 10, 5))
+        .unwrap()
+        .expect("object exists");
+    assert_eq!(slice.as_slice(), &payload[10..15]);
+
+    // The Range header really went on the wire.
+    let st = state.lock().unwrap();
+    assert!(
+        st.requests.iter().any(|(m, p, h, _)| {
+            m == "GET"
+                && p.starts_with("/b/w/data.bin")
+                && h.iter().any(|(k, v)| k == "range" && v == "bytes=10-14")
+        }),
+        "ranged GET must carry bytes=10-14"
+    );
+    drop(st);
+
+    // A range reaching past the end returns the short tail, never the whole
+    // object and never an error.
+    let tail = block(store.get_range("w/data.bin", 95, 50))
+        .unwrap()
+        .expect("object exists");
+    assert_eq!(tail.as_slice(), &payload[95..]);
+
+    // A range starting past the end is the empty tail.
+    let past = block(store.get_range("w/data.bin", 200, 50))
+        .unwrap()
+        .expect("object exists");
+    assert!(past.is_empty());
+
+    // Zero-length reads distinguish missing from empty-result.
+    assert_eq!(
+        block(store.get_range("w/data.bin", 5, 0)).unwrap(),
+        Some(Vec::new())
+    );
+    assert_eq!(block(store.get_range("w/missing", 0, 0)).unwrap(), None);
+
+    // Missing objects stay missing on the ordinary path too.
+    assert_eq!(block(store.get_range("w/missing", 0, 5)).unwrap(), None);
+}
+
+/// The 206 path: the body already starts at `start`, so it must not be
+/// sliced a second time, and a 416 (range past the end) is the empty tail.
+#[test]
+fn get_range_honors_206_and_416() {
+    let (store, _state) = spawn_mock_with(MockState {
+        honor_range: true,
+        ..Default::default()
+    });
+    let payload: Vec<u8> = (0u8..100).collect();
+    block(store.put("w/data.bin", &payload)).unwrap();
+
+    let slice = block(store.get_range("w/data.bin", 10, 5))
+        .unwrap()
+        .expect("object exists");
+    assert_eq!(slice.as_slice(), &payload[10..15]);
+
+    let tail = block(store.get_range("w/data.bin", 95, 50))
+        .unwrap()
+        .expect("object exists");
+    assert_eq!(tail.as_slice(), &payload[95..]);
+
+    let past = block(store.get_range("w/data.bin", 200, 5))
+        .unwrap()
+        .expect("object exists");
+    assert!(past.is_empty(), "416 is the empty tail, not an error");
+
+    assert_eq!(block(store.get_range("w/missing", 0, 5)).unwrap(), None);
+}
+
+/// A 206 whose declared Content-Length exceeds the requested range is a
+/// backend contract violation: refused from the header, before any body
+/// bytes are buffered.
+#[test]
+fn get_range_rejects_206_declaring_more_than_requested() {
+    let (store, state) = spawn_mock_with(MockState {
+        honor_range: true,
+        ..Default::default()
+    });
+    block(store.put("w/data.bin", &[7u8; 100])).unwrap();
+    // The 206 slice is 5 bytes, but the backend declares 999.
+    state.lock().unwrap().get_declared_content_length = Some(999);
+
+    let err = block(store.get_range("w/data.bin", 10, 5)).unwrap_err();
+    match err {
+        of_objstore::StoreError::Unavailable { retryable, reason } => {
+            assert!(!retryable, "oversized range body is a hard reject");
+            assert!(reason.contains("range body too large"), "reason: {reason}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+}
+
+/// A range wider than the in-memory object bound is refused before any
+/// request reaches the backend -- no allocation is authorized by it.
+#[test]
+fn get_range_refuses_len_over_cap_before_any_request() {
+    let (store, state) = spawn_mock(false);
+    block(store.put("w/data.bin", b"data")).unwrap();
+    let before = state.lock().unwrap().requests.len();
+
+    let err = block(store.get_range("w/data.bin", 0, MAX_OBJECT_BYTES_FOR_TEST + 1)).unwrap_err();
+    match err {
+        of_objstore::StoreError::Unavailable { retryable, reason } => {
+            assert!(!retryable, "oversized range request is a hard reject");
+            assert!(reason.contains("range too large"), "reason: {reason}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    assert_eq!(
+        state.lock().unwrap().requests.len(),
+        before,
+        "refusal must happen before any request is sent"
+    );
+}
+
+/// `get` refuses a declared Content-Length over the object bound from the
+/// header, without buffering the body (the stored body here is tiny, so only
+/// the precheck can produce this hard reject).
+#[test]
+fn get_refuses_declared_content_length_over_cap() {
+    let (store, state) = spawn_mock(false);
+    block(store.put("w/data.bin", b"tiny")).unwrap();
+    state.lock().unwrap().get_declared_content_length = Some(MAX_OBJECT_BYTES_FOR_TEST + 1);
+
+    let err = block(store.get("w/data.bin")).unwrap_err();
+    match err {
+        of_objstore::StoreError::Unavailable { retryable, reason } => {
+            assert!(!retryable, "oversized get body is a hard reject");
+            assert!(reason.contains("body too large"), "reason: {reason}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+}
+
+/// A list page whose declared Content-Length exceeds the XML cap is refused
+/// from the header, before the body is buffered or parsed.
+#[test]
+fn list_refuses_declared_content_length_over_cap() {
+    let (store, state) = spawn_mock(false);
+    block(store.put("w/a", b"1")).unwrap();
+    state.lock().unwrap().list_declared_content_length = Some(MAX_XML_BYTES_FOR_TEST + 1);
+
+    let err = block(store.list("w/")).unwrap_err();
+    match err {
+        of_objstore::StoreError::Unavailable { retryable, reason } => {
+            assert!(!retryable, "oversized list body is a hard reject");
+            assert!(reason.contains("list body too large"), "reason: {reason}");
+        }
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
 }

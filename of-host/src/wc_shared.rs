@@ -28,7 +28,10 @@ use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::wc::{Entry, Lookup, MAX_TAGS, MAX_TAG_LEN};
+use crate::wc::{
+    entry_accounted_size, Entry, Lookup, MAX_ENTRY_BYTES, MAX_GLOBAL_BYTES, MAX_TAGS, MAX_TAG_LEN,
+    MAX_TENANT_BYTES,
+};
 
 /// One shared-tier failure. The caller logs it and degrades to the lower
 /// tier — it must never surface as a cache hit.
@@ -123,6 +126,7 @@ fn key_path(key: &str) -> Option<&str> {
 #[derive(Default)]
 pub struct InMemorySharedTier {
     inner: Mutex<HashMap<String, Vec<Entry>>>,
+    quotas: SharedQuotas,
 }
 
 impl InMemorySharedTier {
@@ -139,10 +143,83 @@ impl InMemorySharedTier {
     }
 }
 
-/// One base may hold at most this many Vary variants (mirrors the lower
-/// store's `MAX_VARY` bound; prevents a hostile stream of variants growing a
-/// shared key without bound).
+/// One base may hold at most this many Vary variants (prevents a hostile
+/// stream of variants growing a shared key without bound).
 const MAX_VARIANTS_PER_BASE: usize = 64;
+
+/// Admission limits every shared-tier implementation must enforce inside
+/// `put`, for direct callers as well as tiered writes. The defaults mirror
+/// the lower store (`wc::MAX_ENTRY_BYTES`/`MAX_TENANT_BYTES`/
+/// `MAX_GLOBAL_BYTES`); `put_tiered` gating on local admission is the
+/// second line of defence, not a substitute for these checks.
+#[derive(Clone, Copy, Debug)]
+struct SharedQuotas {
+    max_entry_bytes: usize,
+    max_tenant_bytes: usize,
+    max_global_bytes: usize,
+    max_variants_per_base: usize,
+}
+
+impl Default for SharedQuotas {
+    fn default() -> Self {
+        Self {
+            max_entry_bytes: MAX_ENTRY_BYTES,
+            max_tenant_bytes: MAX_TENANT_BYTES,
+            max_global_bytes: MAX_GLOBAL_BYTES,
+            max_variants_per_base: MAX_VARIANTS_PER_BASE,
+        }
+    }
+}
+
+/// Decide whether one shared-tier `put` may proceed. `tenant_used` and
+/// `global_used` are the charged bytes before this put (including any
+/// entry this put replaces, whose `replaced_size` is credited back);
+/// `quota_size` is the byte basis the tier charges (accounted size for
+/// the in-memory tier, encoded length for Redis). `entry_size` is the
+/// accounted size checked against the per-entry cap. Rejection is an
+/// error (never a silent drop) so the caller logs and degrades locally.
+/// Error text carries no key material.
+#[allow(clippy::too_many_arguments)]
+fn admit_put(
+    entry_size: usize,
+    quota_size: usize,
+    replaced_size: usize,
+    variant_count: usize,
+    is_replacement: bool,
+    tenant_used: usize,
+    global_used: usize,
+    quotas: &SharedQuotas,
+) -> Result<(), SharedError> {
+    if entry_size > quotas.max_entry_bytes {
+        return Err(SharedError(
+            "shared cache entry exceeds per-entry limit".to_string(),
+        ));
+    }
+    if !is_replacement && variant_count >= quotas.max_variants_per_base {
+        return Err(SharedError(
+            "shared cache variant limit reached".to_string(),
+        ));
+    }
+    if tenant_used
+        .saturating_sub(replaced_size)
+        .saturating_add(quota_size)
+        > quotas.max_tenant_bytes
+    {
+        return Err(SharedError(
+            "shared cache tenant quota exceeded".to_string(),
+        ));
+    }
+    if global_used
+        .saturating_sub(replaced_size)
+        .saturating_add(quota_size)
+        > quotas.max_global_bytes
+    {
+        return Err(SharedError(
+            "shared cache global quota exceeded".to_string(),
+        ));
+    }
+    Ok(())
+}
 
 #[async_trait]
 impl SharedTier for InMemorySharedTier {
@@ -166,13 +243,47 @@ impl SharedTier for InMemorySharedTier {
 
     async fn put(&self, base: &str, entry: &Entry) -> Result<(), SharedError> {
         let now = SystemTime::now();
+        let size = entry_accounted_size(entry);
+        let tenant = base.split('\u{1f}').next().unwrap_or("");
+        let tenant_prefix = format!("{tenant}\u{1f}");
         let mut inner = self.inner.lock().unwrap();
-        let entries = inner.entry(base.to_string()).or_default();
-        entries.retain(|e| !entry_expired(e, now));
-        entries.retain(|e| !same_variant(e, entry));
-        if entries.len() >= MAX_VARIANTS_PER_BASE {
-            entries.remove(0);
+        let (replaced_size, is_replacement, variant_count) = {
+            let entries = inner.entry(base.to_string()).or_default();
+            entries.retain(|e| !entry_expired(e, now));
+            let replaced_size: usize = entries
+                .iter()
+                .filter(|e| same_variant(e, entry))
+                .map(entry_accounted_size)
+                .sum();
+            let is_replacement = entries.iter().any(|e| same_variant(e, entry));
+            (replaced_size, is_replacement, entries.len())
+        };
+        // Charge the tenant/global totals before this put (the replaced
+        // variant's bytes are credited back inside admit_put). Expired
+        // entries elsewhere do not count.
+        let mut tenant_used = 0usize;
+        let mut global_used = 0usize;
+        for (key, variants) in inner.iter() {
+            for e in variants.iter().filter(|e| !entry_expired(e, now)) {
+                let charged = entry_accounted_size(e);
+                global_used = global_used.saturating_add(charged);
+                if key.starts_with(&tenant_prefix) {
+                    tenant_used = tenant_used.saturating_add(charged);
+                }
+            }
         }
+        admit_put(
+            size,
+            size,
+            replaced_size,
+            variant_count,
+            is_replacement,
+            tenant_used,
+            global_used,
+            &self.quotas,
+        )?;
+        let entries = inner.entry(base.to_string()).or_default();
+        entries.retain(|e| !same_variant(e, entry));
         entries.push(entry.clone());
         Ok(())
     }
@@ -367,6 +478,174 @@ fn base_of_key(key: &str) -> &str {
     key.strip_prefix("of:wc:").unwrap_or(key)
 }
 
+/// Live bytes charged to one tenant (string counter). The Lua scripts
+/// below rebuild this key from a data key's tenant segment as
+/// `'of:wc:quota:tenant:' .. tenant`; keep the two spellings identical.
+fn tenant_quota_key(tenant: &str) -> String {
+    format!("of:wc:quota:tenant:{tenant}")
+}
+/// Live bytes charged across every tenant (string counter).
+const GLOBAL_QUOTA_KEY: &str = "of:wc:quota:global";
+/// Charged data keys: a sorted set of base hash keys scored by the hash's
+/// expiry (epoch ms). Pruning its expired scores is how bytes of entries
+/// that Redis expired on its own are credited back to the counters.
+const QUOTA_EXPIRY_KEY: &str = "of:wc:quota:exp";
+/// Bytes currently charged per data key (hash field = base hash key).
+/// Needed because an expired hash can no longer be measured.
+const QUOTA_SIZE_KEY: &str = "of:wc:quota:size";
+/// Most expired charged keys one store prunes. Bounds the work a single
+/// script does inside Redis; a backlog drains over subsequent stores and
+/// the counters only ever over-count (never admit past a quota) meanwhile.
+const QUOTA_PRUNE_BATCH: usize = 256;
+
+/// Shared Lua helpers for quota accounting. `charge(member, delta)` moves
+/// both the owning tenant's counter (tenant = data key segment before the
+/// first U+001F, matching `base.split('\u{1f}').next()`) and the global
+/// counter; a counter that reaches zero is deleted instead of lingering.
+const REDIS_QUOTA_LUA_PRELUDE: &str = r#"
+local function adjust(key, delta)
+  if delta == 0 then return end
+  local v = tonumber(redis.call('GET', key) or '0') + delta
+  if v <= 0 then redis.call('DEL', key) else redis.call('SET', key, v) end
+end
+local function charge(member, global_key, delta)
+  local tenant = string.match(member, '^of:wc:([^\31]*)')
+  if tenant then adjust('of:wc:quota:tenant:' .. tenant, delta) end
+  adjust(global_key, delta)
+end
+"#;
+
+/// Atomic quota admission + write + tag indexing for one variant.
+///
+/// KEYS: 1 base hash, 2 tenant counter, 3 global counter, 4 expiry zset,
+/// 5 size hash, 6 tenant tag registry, then one tag SET per planned tag.
+/// ARGV: 1 field, 2 encoded value, 3 ttl_ms, 4 now_ms, 5 tenant limit,
+/// 6 global limit, 7 variant limit, 8 prune batch, 9 registry expiry ms
+/// (0 = keep), 10 planned tag count, then per tag: name, tag expiry ms
+/// (0 = keep), registry score.
+///
+/// Counters charge encoded bytes of live entries only: expired charged
+/// keys are pruned (bytes credited) before admission, this key's charge
+/// is reconciled to what the hash really holds, and an overwrite charges
+/// just the size difference.
+const REDIS_PUT_SCRIPT_BODY: &str = r#"
+local data, tenant_ctr, global_ctr, exp, sizes = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
+local now = tonumber(ARGV[4])
+local expired = redis.call('ZRANGEBYSCORE', exp, '-inf', now, 'LIMIT', 0, tonumber(ARGV[8]))
+for _, member in ipairs(expired) do
+  local pttl = redis.call('PTTL', member)
+  if pttl == -2 then
+    local bytes = tonumber(redis.call('HGET', sizes, member) or '0')
+    redis.call('HDEL', sizes, member)
+    redis.call('ZREM', exp, member)
+    charge(member, global_ctr, -bytes)
+  else
+    -- Still stored (clock skew, or a later store extended the hash):
+    -- keep it charged and re-score it to its real expiry.
+    if pttl < 0 then pttl = 60000 end
+    redis.call('ZADD', exp, now + pttl, member)
+  end
+end
+local live = 0
+for _, f in ipairs(redis.call('HKEYS', data)) do
+  live = live + redis.call('HSTRLEN', data, f)
+end
+local tracked = tonumber(redis.call('HGET', sizes, data) or '0')
+if live ~= tracked then
+  charge(data, global_ctr, live - tracked)
+  if live == 0 then
+    redis.call('HDEL', sizes, data)
+    redis.call('ZREM', exp, data)
+  else
+    redis.call('HSET', sizes, data, live)
+    local pttl = redis.call('PTTL', data)
+    if pttl < 0 then pttl = 60000 end
+    redis.call('ZADD', exp, now + pttl, data)
+  end
+end
+local replaced = redis.call('HSTRLEN', data, ARGV[1])
+if redis.call('HEXISTS', data, ARGV[1]) == 0
+  and redis.call('HLEN', data) >= tonumber(ARGV[7]) then
+  return redis.error_reply('shared cache variant limit reached')
+end
+local delta = #ARGV[2] - replaced
+if tonumber(redis.call('GET', tenant_ctr) or '0') + delta > tonumber(ARGV[5]) then
+  return redis.error_reply('shared cache tenant quota exceeded')
+end
+if tonumber(redis.call('GET', global_ctr) or '0') + delta > tonumber(ARGV[6]) then
+  return redis.error_reply('shared cache global quota exceeded')
+end
+redis.call('HSET', data, ARGV[1], ARGV[2])
+redis.call('PEXPIRE', data, ARGV[3])
+redis.call('HSET', sizes, data, live + delta)
+redis.call('ZADD', exp, now + tonumber(ARGV[3]), data)
+charge(data, global_ctr, delta)
+local n = tonumber(ARGV[10])
+if n > 0 then
+  local registry = KEYS[6]
+  redis.call('ZREMRANGEBYSCORE', registry, '-inf', now)
+  for i = 1, n do
+    local at = 10 + (i - 1) * 3
+    local idx = KEYS[6 + i]
+    redis.call('SADD', idx, data)
+    if tonumber(ARGV[at + 2]) > 0 then redis.call('PEXPIREAT', idx, ARGV[at + 2]) end
+    redis.call('ZADD', registry, ARGV[at + 3], ARGV[at + 1])
+  end
+  if tonumber(ARGV[9]) > 0 then redis.call('PEXPIREAT', registry, ARGV[9]) end
+end
+return 1
+"#;
+
+/// Delete whole base hashes and credit what they were charged, atomically.
+/// KEYS: 1 expiry zset, 2 size hash, 3 global counter. ARGV: base hash keys.
+const REDIS_DROP_KEYS_SCRIPT_BODY: &str = r#"
+local exp, sizes, global_ctr = KEYS[1], KEYS[2], KEYS[3]
+for i = 1, #ARGV do
+  local member = ARGV[i]
+  local bytes = tonumber(redis.call('HGET', sizes, member) or '0')
+  redis.call('DEL', member)
+  redis.call('HDEL', sizes, member)
+  redis.call('ZREM', exp, member)
+  charge(member, global_ctr, -bytes)
+end
+return #ARGV
+"#;
+
+/// Delete some variants of one base hash and credit their bytes,
+/// atomically; a hash left empty is deleted and its whole charge released.
+/// KEYS: 1 base hash, 2 expiry zset, 3 size hash, 4 global counter.
+/// ARGV: fields to delete (may be empty to just settle an emptied hash).
+const REDIS_DROP_FIELDS_SCRIPT_BODY: &str = r#"
+local data, exp, sizes, global_ctr = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+local freed = 0
+for i = 1, #ARGV do
+  freed = freed + redis.call('HSTRLEN', data, ARGV[i])
+end
+if #ARGV > 0 then redis.call('HDEL', data, unpack(ARGV)) end
+local tracked = tonumber(redis.call('HGET', sizes, data) or '0')
+local credit = freed
+if redis.call('HLEN', data) == 0 then
+  redis.call('DEL', data)
+  redis.call('HDEL', sizes, data)
+  redis.call('ZREM', exp, data)
+  credit = tracked
+else
+  if credit > tracked then credit = tracked end
+  if tracked - credit > 0 then
+    redis.call('HSET', sizes, data, tracked - credit)
+  else
+    redis.call('HDEL', sizes, data)
+    redis.call('ZREM', exp, data)
+  end
+end
+charge(data, global_ctr, -credit)
+return 1
+"#;
+
+fn quota_script(body: &str) -> String {
+    format!("{REDIS_QUOTA_LUA_PRELUDE}{body}")
+}
+
 /// Most members (cached base keys) one tag-index SET may hold. A tenant
 /// Worker controls `Cache-Tag` values, so without this bound a single
 /// popular tag could grow one Redis SET without limit. At the cap the
@@ -553,6 +832,11 @@ fn value_score_ms(value: &redis::Value) -> Option<i64> {
 /// and distinct-tag counts per tenant are capped before any write, purges
 /// remove the deleted base keys from their tag sets, and tag purges walk
 /// sets with `SSCAN` pages instead of loading a whole set into memory.
+///
+/// Byte quotas track live bytes only: every charged base hash sits in an
+/// expiry-scored sorted set, stores prune expired members (crediting their
+/// bytes) before admission, overwrites charge the size difference, and
+/// purges credit what they delete in the same script that deletes it.
 const REDIS_RETRY_AFTER: Duration = Duration::from_secs(5);
 
 pub struct RedisSharedTier {
@@ -562,6 +846,7 @@ pub struct RedisSharedTier {
     timeout: Duration,
     max_tag_members_per_tag: usize,
     max_distinct_tag_keys_per_tenant: usize,
+    quotas: SharedQuotas,
 }
 
 impl RedisSharedTier {
@@ -577,6 +862,7 @@ impl RedisSharedTier {
             timeout: Duration::from_millis(timeout_ms.max(1)),
             max_tag_members_per_tag: MAX_TAG_INDEX_MEMBERS_PER_TAG,
             max_distinct_tag_keys_per_tenant: MAX_DISTINCT_TAG_INDEX_KEYS_PER_TENANT,
+            quotas: SharedQuotas::default(),
         })
     }
 
@@ -742,7 +1028,17 @@ impl RedisSharedTier {
                     }
                 }
                 let mut pipe = redis::pipe();
-                pipe.del(&keys).ignore();
+                // Delete and credit the deleted keys' quota charge in one
+                // atomic script so a racing store cannot observe (or
+                // re-charge) a half-released key.
+                pipe.cmd("EVAL")
+                    .arg(quota_script(REDIS_DROP_KEYS_SCRIPT_BODY))
+                    .arg(3)
+                    .arg(QUOTA_EXPIRY_KEY)
+                    .arg(QUOTA_SIZE_KEY)
+                    .arg(GLOBAL_QUOTA_KEY)
+                    .arg(&keys)
+                    .ignore();
                 for (tag, members) in &affected {
                     pipe.srem(tag_key(tenant, tag), members).ignore();
                 }
@@ -791,6 +1087,14 @@ impl SharedTier for RedisSharedTier {
     async fn put(&self, base: &str, entry: &Entry) -> Result<(), SharedError> {
         let key = redis_key(base);
         let field = variant_field(entry);
+        // Reject oversize entries before encoding or contacting Redis;
+        // the Lua script checks the variant and byte quotas atomically
+        // with the write so concurrent pods cannot race past them.
+        if entry_accounted_size(entry) > self.quotas.max_entry_bytes {
+            return Err(SharedError(
+                "shared cache entry exceeds per-entry limit".to_string(),
+            ));
+        }
         let value = serde_json::to_string(&SharedRecord::from(entry))
             .map_err(|e| SharedError(e.to_string()))?;
         let ttl = (entry.fresh_for + entry.stale_for.max(entry.swr_for))
@@ -825,36 +1129,47 @@ impl SharedTier for RedisSharedTier {
                 self.max_distinct_tag_keys_per_tenant,
             )?)
         };
-        // One write round trip: metadata + TTL + every tag-index
-        // membership, its extend-only expiry, and the tenant registry
-        // entry. A response may carry up to MAX_TAGS tags; per-tag round
-        // trips would make a single store cost thousands of round trips.
-        let mut pipe = redis::pipe();
-        pipe.hset_multiple(&key, &[(field.as_str(), value.as_str())])
-            .ignore();
-        pipe.pexpire(&key, ttl).ignore();
-        if let (Some(tenant), Some(plan)) = (tenant, &plan) {
-            let registry = tenant_tag_registry_key(tenant);
-            pipe.cmd("ZREMRANGEBYSCORE")
-                .arg(&registry)
-                .arg("-inf")
-                .arg(now_ms)
-                .ignore();
-            for item in &plan.items {
-                let idx = tag_key(tenant, &item.tag);
-                pipe.sadd(&idx, key.as_str()).ignore();
-                if let Some(expiry_ms) = item.tag_expiry_ms {
-                    pipe.pexpire_at(&idx, expiry_ms).ignore();
-                }
-                pipe.zadd(&registry, item.tag.as_str(), item.registry_score_ms)
-                    .ignore();
-            }
-            if let Some(expiry_ms) = plan.registry_expiry_ms {
-                pipe.pexpire_at(&registry, expiry_ms).ignore();
-            }
+        let tenant = tenant.unwrap_or_default();
+        let items: &[TagIndexItem] = plan.as_ref().map_or(&[], |p| p.items.as_slice());
+        let registry_expiry_ms = plan
+            .as_ref()
+            .and_then(|p| p.registry_expiry_ms)
+            .unwrap_or(0);
+        let to_i64 = |v: usize| i64::try_from(v).unwrap_or(i64::MAX);
+        // One round trip: quota admission (live-byte tenant/global
+        // quotas, variant cap), metadata + TTL, quota charge, and every
+        // tag-index membership with its extend-only expiry and tenant
+        // registry entry. A response may carry up to MAX_TAGS tags;
+        // per-tag round trips would make a single store cost thousands.
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(quota_script(REDIS_PUT_SCRIPT_BODY))
+            .arg(6 + items.len())
+            .arg(&key)
+            .arg(tenant_quota_key(tenant))
+            .arg(GLOBAL_QUOTA_KEY)
+            .arg(QUOTA_EXPIRY_KEY)
+            .arg(QUOTA_SIZE_KEY)
+            .arg(tenant_tag_registry_key(tenant));
+        for item in items {
+            cmd.arg(tag_key(tenant, &item.tag));
+        }
+        cmd.arg(&field)
+            .arg(&value)
+            .arg(ttl)
+            .arg(now_ms)
+            .arg(to_i64(self.quotas.max_tenant_bytes))
+            .arg(to_i64(self.quotas.max_global_bytes))
+            .arg(to_i64(self.quotas.max_variants_per_base))
+            .arg(QUOTA_PRUNE_BATCH)
+            .arg(registry_expiry_ms)
+            .arg(items.len());
+        for item in items {
+            cmd.arg(&item.tag)
+                .arg(item.tag_expiry_ms.unwrap_or(0))
+                .arg(item.registry_score_ms);
         }
         let mut conn = self.connection().await?;
-        let _: () = self.cmd(pipe.query_async(&mut conn)).await?;
+        let _: i64 = self.cmd(cmd.query_async(&mut conn)).await?;
         Ok(())
     }
 
@@ -908,17 +1223,24 @@ impl SharedTier for RedisSharedTier {
                             fields.push(field.clone());
                         }
                     }
-                    if !fields.is_empty() {
-                        removed += fields.len();
-                        let mut conn = self.connection().await?;
-                        let _: () = self.cmd(conn.hdel(key, fields)).await?;
-                    }
+                    removed += fields.len();
+                    // Delete the matching variants, drop a hash left
+                    // empty, and credit the freed bytes back to the
+                    // quota counters in one atomic script.
                     let mut conn = self.connection().await?;
-                    let remaining: usize = self.cmd(conn.hlen(key)).await?;
-                    if remaining == 0 {
-                        let mut conn = self.connection().await?;
-                        let _: () = self.cmd(conn.del(key)).await?;
-                    }
+                    let _: i64 = self
+                        .cmd(
+                            redis::cmd("EVAL")
+                                .arg(quota_script(REDIS_DROP_FIELDS_SCRIPT_BODY))
+                                .arg(4)
+                                .arg(key)
+                                .arg(QUOTA_EXPIRY_KEY)
+                                .arg(QUOTA_SIZE_KEY)
+                                .arg(GLOBAL_QUOTA_KEY)
+                                .arg(&fields)
+                                .query_async(&mut conn),
+                        )
+                        .await?;
                 }
                 if !members.is_empty() {
                     let mut conn = self.connection().await?;
@@ -1249,6 +1571,105 @@ mod tests {
         );
     }
 
+    #[test]
+    fn admit_put_boundaries() {
+        let quotas = SharedQuotas {
+            max_entry_bytes: 100,
+            max_tenant_bytes: 1_000,
+            max_global_bytes: 1_000,
+            max_variants_per_base: 2,
+        };
+        // Exactly at every limit is admitted.
+        assert!(admit_put(100, 100, 0, 0, false, 900, 900, &quotas).is_ok());
+        // One byte over the per-entry cap.
+        assert!(admit_put(101, 1, 0, 0, false, 0, 0, &quotas).is_err());
+        // A new variant at the cap is refused; replacing one is not.
+        assert!(admit_put(50, 50, 0, 2, false, 0, 0, &quotas).is_err());
+        assert!(admit_put(50, 50, 50, 2, true, 1_000, 1_000, &quotas).is_ok());
+        // Tenant quota, then global quota (replaced bytes credited back).
+        assert!(admit_put(1, 1, 0, 0, false, 1_000, 0, &quotas).is_err());
+        assert!(admit_put(1, 1, 0, 0, false, 0, 1_000, &quotas).is_err());
+        assert!(admit_put(1, 1, 1, 0, true, 1_000, 1_000, &quotas).is_ok());
+    }
+
+    #[tokio::test]
+    async fn inmemory_variant_cap_rejects_new_but_allows_replacement() {
+        let tier = InMemorySharedTier::new();
+        let b = base();
+        let variant = |i: usize, body: &'static [u8]| {
+            let mut e = entry();
+            e.body = Bytes::from_static(body);
+            e.vary = vec![("x-v".to_string(), Some(format!("v{i}")))];
+            e
+        };
+        for i in 0..MAX_VARIANTS_PER_BASE {
+            tier.put(&b, &variant(i, b"x")).await.unwrap();
+        }
+        let err = tier.put(&b, &variant(999, b"x")).await.unwrap_err();
+        assert!(err.0.contains("variant"), "{err}");
+        // Replacing an existing variant at the cap still works.
+        tier.put(&b, &variant(0, b"y")).await.unwrap();
+        assert_eq!(tier.len(), MAX_VARIANTS_PER_BASE);
+    }
+
+    #[tokio::test]
+    async fn inmemory_quotas_reject_oversize_and_overquota() {
+        // Accounted size of entry() is 1 body byte + 0 headers + 256
+        // overhead = 257, so a 300-byte entry cap and 550-byte tenant cap
+        // admit exactly two default entries.
+        let mut tier = InMemorySharedTier::new();
+        tier.quotas = SharedQuotas {
+            max_entry_bytes: 300,
+            max_tenant_bytes: 550,
+            max_global_bytes: 10_000,
+            max_variants_per_base: MAX_VARIANTS_PER_BASE,
+        };
+        let b1 = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/a?".to_string();
+        let b2 = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/b?".to_string();
+        let b3 = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/c?".to_string();
+        tier.put(&b1, &entry()).await.unwrap();
+        tier.put(&b2, &entry()).await.unwrap();
+        let err = tier.put(&b3, &entry()).await.unwrap_err();
+        assert!(err.0.contains("tenant"), "{err}");
+        // Oversize is refused by the per-entry cap first.
+        let mut big = entry();
+        big.body = Bytes::from(vec![0u8; 100]);
+        let err = tier.put(&b3, &big).await.unwrap_err();
+        assert!(err.0.contains("per-entry"), "{err}");
+        // Replacing with a larger body that crosses the tenant cap fails;
+        // a same-size replacement succeeds.
+        let mut grown = entry();
+        grown.body = Bytes::from(vec![0u8; 44]);
+        assert!(tier.put(&b1, &grown).await.is_err());
+        tier.put(&b1, &entry()).await.unwrap();
+
+        // The global quota binds across tenants.
+        let mut tier = InMemorySharedTier::new();
+        tier.quotas = SharedQuotas {
+            max_entry_bytes: MAX_ENTRY_BYTES,
+            max_tenant_bytes: MAX_TENANT_BYTES,
+            max_global_bytes: 600,
+            max_variants_per_base: MAX_VARIANTS_PER_BASE,
+        };
+        for tenant in ["t1", "t2"] {
+            let b = format!("{tenant}\u{1f}w\u{1f}v\u{1f}default\u{1f}/a?");
+            tier.put(&b, &entry()).await.unwrap();
+        }
+        let b3 = "t3\u{1f}w\u{1f}v\u{1f}default\u{1f}/a?".to_string();
+        let err = tier.put(&b3, &entry()).await.unwrap_err();
+        assert!(err.0.contains("global"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn redis_put_rejects_oversized_before_connecting() {
+        // Unreachable Redis: an oversize entry must be refused by the
+        // per-entry check, before any connection or encoding-sized write.
+        let mut tier = RedisSharedTier::new("redis://127.0.0.1:1", 100).unwrap();
+        tier.quotas.max_entry_bytes = 10;
+        let err = tier.put(&base(), &entry()).await.unwrap_err();
+        assert!(err.0.contains("per-entry"), "{err}");
+    }
+
     #[tokio::test]
     async fn redis_roundtrip_when_configured() {
         let Ok(url) = std::env::var("OF_TEST_REDIS_URL") else {
@@ -1270,6 +1691,135 @@ mod tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn redis_limits_when_configured() {
+        let Ok(url) = std::env::var("OF_TEST_REDIS_URL") else {
+            return;
+        };
+        let mut tier = RedisSharedTier::new(&url, 1_000).unwrap();
+        let tenant = format!("rl-{}", std::process::id());
+        let base = format!("{tenant}\u{1f}w\u{1f}v\u{1f}default\u{1f}/lim?");
+        let variant = |value: &str, body: &'static [u8]| {
+            let mut e = entry();
+            e.body = Bytes::from_static(body);
+            e.vary = vec![("x-v".to_string(), Some(value.to_string()))];
+            e
+        };
+        let _ = tier.purge_all(&tenant).await;
+        tier.quotas.max_variants_per_base = 2;
+        tier.put(&base, &variant("a", b"x")).await.unwrap();
+        tier.put(&base, &variant("b", b"x")).await.unwrap();
+        let err = tier.put(&base, &variant("c", b"x")).await.unwrap_err();
+        assert!(err.0.contains("variant"), "{err}");
+        // Replacing an existing variant at the cap is admitted.
+        tier.put(&base, &variant("a", b"z")).await.unwrap();
+
+        // Tenant quota charges encoded bytes: two stored variants already
+        // exceed a one-entry quota, so a new base is refused until purge
+        // credits the counters back.
+        let encoded = serde_json::to_string(&SharedRecord::from(&variant("a", b"x")))
+            .unwrap()
+            .len();
+        tier.quotas.max_tenant_bytes = encoded;
+        let other = format!("{tenant}\u{1f}w\u{1f}v\u{1f}default\u{1f}/other?");
+        let err = tier.put(&other, &entry()).await.unwrap_err();
+        assert!(err.0.contains("tenant"), "{err}");
+        tier.purge_all(&tenant).await.unwrap();
+        tier.put(&other, &entry()).await.unwrap();
+        tier.purge_all(&tenant).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn inmemory_quota_ignores_expired_entries() {
+        let mut tier = InMemorySharedTier::new();
+        tier.quotas.max_tenant_bytes = 2 * entry_accounted_size(&entry());
+        let base_for = |path: &str| format!("t\u{1f}w\u{1f}v\u{1f}default\u{1f}{path}?");
+        tier.put(&base_for("/live"), &entry()).await.unwrap();
+        let mut gone = entry();
+        gone.stored_at = SystemTime::now() - Duration::from_secs(120);
+        tier.put(&base_for("/gone"), &gone).await.unwrap();
+        // The expired entry no longer counts, so a new one fits.
+        tier.put(&base_for("/new"), &entry()).await.unwrap();
+        assert!(tier.put(&base_for("/over"), &entry()).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn redis_quota_credits_expired_and_deleted_bytes_when_configured() {
+        let Ok(url) = std::env::var("OF_TEST_REDIS_URL") else {
+            return;
+        };
+        async fn charged(tier: &RedisSharedTier, tenant: &str) -> i64 {
+            let mut conn = tier.connection().await.unwrap();
+            let v: Option<i64> = tier.cmd(conn.get(tenant_quota_key(tenant))).await.unwrap();
+            v.unwrap_or(0)
+        }
+        async fn pttl(tier: &RedisSharedTier, key: &str) -> i64 {
+            let mut conn = tier.connection().await.unwrap();
+            tier.cmd(conn.pttl(key)).await.unwrap()
+        }
+        let encoded = |e: &Entry| -> i64 {
+            serde_json::to_string(&SharedRecord::from(e)).unwrap().len() as i64
+        };
+        let mut tier = RedisSharedTier::new(&url, 1_000).unwrap();
+        let tenant = format!("rq-{}", std::process::id());
+        let base_for = |path: &str| format!("{tenant}\u{1f}w\u{1f}v\u{1f}default\u{1f}{path}?");
+        tier.purge_all(&tenant).await.unwrap();
+
+        let mut long = entry();
+        long.tags = vec!["keep".to_string()];
+        let mut short = entry();
+        short.tags = vec![];
+        short.fresh_for = Duration::from_millis(300);
+        let mut fresh = short.clone();
+        fresh.fresh_for = Duration::from_secs(60);
+        fresh.tags = vec!["drop".to_string()];
+        // Room for the long-lived entry plus one short one (with slack),
+        // never for both short ones at once.
+        let quota = encoded(&long) + encoded(&short) + encoded(&short) / 2;
+        assert!(encoded(&fresh) <= encoded(&short) + encoded(&short) / 2);
+        tier.quotas.max_tenant_bytes = quota as usize;
+
+        tier.put(&base_for("/long"), &long).await.unwrap();
+        tier.put(&base_for("/short"), &short).await.unwrap();
+        assert_eq!(
+            charged(&tier, &tenant).await,
+            encoded(&long) + encoded(&short)
+        );
+        assert!(tier.put(&base_for("/fresh"), &fresh).await.is_err());
+
+        // Let Redis expire the short entry on its own (no purge). Its
+        // bytes must be credited back, so the next store is admitted
+        // even though the long entry keeps the tenant active.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while pttl(&tier, &redis_key(&base_for("/short"))).await != -2 {
+            assert!(std::time::Instant::now() < deadline, "entry never expired");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tier.put(&base_for("/fresh"), &fresh).await.unwrap();
+        assert_eq!(
+            charged(&tier, &tenant).await,
+            encoded(&long) + encoded(&fresh)
+        );
+
+        // Overwriting a variant charges only the difference.
+        tier.put(&base_for("/long"), &long).await.unwrap();
+        assert_eq!(
+            charged(&tier, &tenant).await,
+            encoded(&long) + encoded(&fresh)
+        );
+
+        // Explicit deletes credit what they remove.
+        assert_eq!(
+            tier.purge_tags(&tenant, &["drop".to_string()])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(charged(&tier, &tenant).await, encoded(&long));
+        tier.purge_all(&tenant).await.unwrap();
+        assert_eq!(charged(&tier, &tenant).await, 0);
     }
 
     #[tokio::test]

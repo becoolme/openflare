@@ -289,9 +289,10 @@ const config :Workerd.Config = (
       compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
       limits = (cpuMs = 1000, memoryMb = 128, subRequests = 8),
       modules = [
-        (name = "facade/facade-pg.js", esModule = embed "sys/1bf70b59b4bd38dae249dcaa1badb8dcd6c59d73ed6b468cb4f9d8699362f30d"),
+        (name = "facade/facade-pg.js", esModule = embed "sys/9a61b25032686068274022e87eec10149a42dfcf6872fbdd417dad4eb34d30b7"),
         (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
         (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
+        (name = "facade/queue-wire.js", esModule = embed "sys/db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"),
         (name = "third_party/open-compute/facade/bindings/json-body.js", esModule = embed "sys/d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"),
         (name = "third_party/open-compute/facade/loader/python-snapshot.js", esModule = embed "sys/97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"),
         (name = "third_party/open-compute/facade/loader/shared.js", esModule = embed "sys/ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"),

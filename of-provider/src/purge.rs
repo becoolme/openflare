@@ -9,6 +9,12 @@
 //!   `[A-Za-z0-9_-%]` (no `:`/`/`/glob metachars), and every layout
 //!   separates segments with a literal `:` or `/` — so purging
 //!   `{t}/a/` can never touch `{t}/ab/`.
+//! - **enumeration is bounded**: a purge only walks structures the
+//!   backend owns — the namespace's own directory, the KV lex index
+//!   (the authoritative list of entry hashes), and a prefix-filtered
+//!   object listing. It never scans the shared keyspace, because a
+//!   match-filtered scan examines every key and cannot be bounded by
+//!   the per-op budget (#673).
 //! - **`complete` means verified gone**: a bounded pass returns
 //!   `complete:false` whenever work may remain; `true` is emitted only
 //!   after a clean final enumeration saw zero targets.
