@@ -20,7 +20,8 @@ new_sqlite_classes = ["Counter"]
 
 A binding in another worker of the same tenant is allowed via
 `script_name` — the target worker must already be deployed (it is
-resolved to a worker id at pack time, fail closed on a miss).
+resolved to a worker id at pack time, fail closed on a miss). The exact
+class name `__proto__` is reserved and rejected fail closed.
 
 ## Where it runs
 

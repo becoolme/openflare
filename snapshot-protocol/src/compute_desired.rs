@@ -3100,7 +3100,7 @@ impl WorkerDesired {
                     // class_name is a JS identifier too (it exports a
                     // class); declaration resolution needs tenant scope
                     // (ComputeDesired::validate).
-                    if !valid_binding_name(&d.class_name) {
+                    if !valid_do_class_name(&d.class_name) {
                         return Err(DesiredError::Identifier("bindings.className"));
                     }
                     if let Some(svc) = &d.service_worker_id {
@@ -3375,7 +3375,7 @@ impl WorkerDesired {
         let mut seen = HashSet::new();
         let mut seen_keys = HashSet::new();
         for class in &self.durable_object_classes {
-            if !valid_binding_name(&class.class_name) {
+            if !valid_do_class_name(&class.class_name) {
                 return Err(DesiredError::Identifier("durableObjectClasses.className"));
             }
             if !seen.insert(&class.class_name) {
@@ -3414,7 +3414,7 @@ impl WorkerDesired {
         }
         let mut seen = HashSet::new();
         for container in &self.containers {
-            if !valid_binding_name(&container.class_name) {
+            if !valid_do_class_name(&container.class_name) {
                 return Err(DesiredError::Identifier("containers.className"));
             }
             if !seen.insert(&container.class_name) {
@@ -3742,6 +3742,12 @@ fn valid_binding_name(value: &str) -> bool {
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
+}
+
+/// Whether `value` is a Durable Object class name. `__proto__` is
+/// reserved because class names key runtime usage snapshots.
+pub fn valid_do_class_name(value: &str) -> bool {
+    valid_binding_name(value) && value != "__proto__"
 }
 
 /// R2-style bucket name: lowercase DNS label, 3–63 chars.
@@ -5024,13 +5030,15 @@ mod tests {
         assert_eq!(desired(&v).unwrap().validate(), Err(DesiredError::DoClass));
 
         // 5. invalid class name on declaration.
-        let mut v = valid_payload();
-        v["tenants"][0]["workers"][0]["durableObjectClasses"] =
-            json!([{"className":"1Bad","uniqueKey":key64,"enableSql":true}]);
-        assert_eq!(
-            desired(&v).unwrap().validate(),
-            Err(DesiredError::Identifier("durableObjectClasses.className"))
-        );
+        for bad in ["1Bad", "__proto__"] {
+            let mut v = valid_payload();
+            v["tenants"][0]["workers"][0]["durableObjectClasses"] =
+                json!([{"className":bad,"uniqueKey":key64,"enableSql":true}]);
+            assert_eq!(
+                desired(&v).unwrap().validate(),
+                Err(DesiredError::Identifier("durableObjectClasses.className"))
+            );
+        }
 
         // 6. duplicate class names.
         let mut v = valid_payload();
@@ -5372,7 +5380,8 @@ mod tests {
             let actual = match field {
                 "identifier" => valid_identifier(value, MAX_IDENTIFIER_LEN),
                 "workerName" => valid_worker_name(value),
-                "bindingName" | "doClassName" => valid_binding_name(value),
+                "bindingName" => valid_binding_name(value),
+                "doClassName" => valid_do_class_name(value),
                 "bucket" => valid_bucket_name(value),
                 "hostname" => valid_hostname(value),
                 "cron" => valid_cron_expression(value),

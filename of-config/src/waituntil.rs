@@ -198,7 +198,7 @@ export function __doWsUpgrades(t, name) {
 }
 export function __doUsage(t) {
   if (!__doOk(t)) return {};
-  const out = {};
+  const out = Object.create(null);
   for (const [name, c] of __doCounters) {
     out[name] = {
       sqlRowsRead: c.sqlRowsRead,
@@ -970,7 +970,7 @@ pub fn probe_js_for(bindings: &[(String, String)], token: &str) -> String {
         )
     };
     format!(
-        "// of platform waitUntil aggregate probe (MIG-12). No tenant\n// bindings, deny-all globalOutbound — platform-only by construction.\nconst __TARGETS = {targets};\nconst __WORKERS = {workers};\nexport default {{\n  async fetch(req, env) {{\n    let __path = \"\";\n    try {{ __path = new URL(req.url).pathname; }} catch (e) {{}}\n    if (__path === \"{DO_USAGE_PATH}\") {{\n      const uout = {{}};\n      await Promise.all(__TARGETS.map(async (k, i) => {{\n        const worker = __WORKERS[i] || k;\n        try {{\n          const r = await env[k].fetch(\"http://of-wu{DO_USAGE_PATH}\", {{ {usage_init} }});\n          const j = await r.json();\n          if (!r.ok || j === null || typeof j !== \"object\" || j.usage === null || typeof j.usage !== \"object\") {{ uout[worker] = {{}}; return; }}\n          uout[worker] = j.usage;\n        }} catch (e) {{ uout[worker] = {{}}; }}\n      }}));\n      return Response.json(uout);\n    }}\n    const out = {{ pending: 0, alarms: 0, failed: 0 }};\n    await Promise.all(__TARGETS.map(async (k) => {{\n      try {{\n        const r = await env[k].fetch(\"http://of-wu{PROBE_PATH}\", {{\n          signal: AbortSignal.timeout(1500),\n        }});\n        const j = await r.json();\n        if (!r.ok || typeof j.pending !== \"number\" || j.wrapped === false) {{\n          out.failed += 1;\n          return;\n        }}\n        out.pending += j.pending;\n        out.alarms += typeof j.alarms === \"number\" ? j.alarms : 0;\n      }} catch {{\n        out.failed += 1;\n      }}\n    }}));\n    return Response.json(out);\n  }},\n}};\n"
+        "// of platform waitUntil aggregate probe (MIG-12). No tenant\n// bindings, deny-all globalOutbound — platform-only by construction.\nconst __TARGETS = {targets};\nconst __WORKERS = {workers};\nexport default {{\n  async fetch(req, env) {{\n    let __path = \"\";\n    try {{ __path = new URL(req.url).pathname; }} catch (e) {{}}\n    if (__path === \"{DO_USAGE_PATH}\") {{\n      const uout = Object.create(null);\n      await Promise.all(__TARGETS.map(async (k, i) => {{\n        const worker = __WORKERS[i] || k;\n        try {{\n          const r = await env[k].fetch(\"http://of-wu{DO_USAGE_PATH}\", {{ {usage_init} }});\n          const j = await r.json();\n          if (!r.ok || j === null || typeof j !== \"object\" || j.usage === null || typeof j.usage !== \"object\") {{ uout[worker] = {{}}; return; }}\n          uout[worker] = j.usage;\n        }} catch (e) {{ uout[worker] = {{}}; }}\n      }}));\n      return Response.json(uout);\n    }}\n    const out = {{ pending: 0, alarms: 0, failed: 0 }};\n    await Promise.all(__TARGETS.map(async (k) => {{\n      try {{\n        const r = await env[k].fetch(\"http://of-wu{PROBE_PATH}\", {{\n          signal: AbortSignal.timeout(1500),\n        }});\n        const j = await r.json();\n        if (!r.ok || typeof j.pending !== \"number\" || j.wrapped === false) {{\n          out.failed += 1;\n          return;\n        }}\n        out.pending += j.pending;\n        out.alarms += typeof j.alarms === \"number\" ? j.alarms : 0;\n      }} catch {{\n        out.failed += 1;\n      }}\n    }}));\n    return Response.json(out);\n  }},\n}};\n"
     )
 }
 
@@ -1171,5 +1171,12 @@ mod tests {
         // The aggregate merges per-worker usage keyed by worker.
         assert!(js.contains("__WORKERS"), "{js}");
         assert!(js.contains("usage"), "{js}");
+    }
+
+    #[test]
+    fn do_usage_snapshots_use_null_prototype_objects() {
+        assert!(PRELUDE_JS.contains("const out = Object.create(null);"));
+        let js = probe_js(&["OF_WU_0".into()]);
+        assert!(js.contains("const uout = Object.create(null);"), "{js}");
     }
 }
