@@ -114,10 +114,23 @@ export default {
 | Limit | Value |
 |---|---|
 | Vectors per `insert`/`upsert` batch | 1000 |
+| Vectors per index | 100,000 by default; operator-tunable with `[vectorize] maxVectorsPerIndex` (`1..=10,000,000`) |
+| Logical bytes per index | 1 GiB by default; operator-tunable with `[vectorize] maxBytesPerIndex` (`1..=1 TiB`) |
 | Vector id | 1–64 bytes |
 | Metadata per vector | ≤ ~1 KB; values: string, number, boolean, `string[]` |
 | Namespace | ≤ 63 bytes |
 | Request body | 8 MiB |
+
+Logical index bytes are the stored id, namespace, metadata JSON and f32
+vector payload bytes. SQLite pages, indexes and WAL overhead are additional,
+and the `vec0` table keeps a second copy of each embedding, so disk use is
+roughly twice the logical figure. An `insert` or `upsert` that would leave
+the index above either per-index ceiling is rejected atomically with `3014`.
+An index created before these ceilings that is already above them keeps
+serving queries and deletes; it accepts new writes again once deletes bring
+it back under the ceilings. The 1 GiB byte default fits a full
+100,000-vector index at 1536 dimensions, so the count ceiling is the
+binding limit for realistic indexes.
 
 ## Where it runs
 
@@ -146,8 +159,11 @@ sqlite-vec's `vec0` virtual table for the cosine/euclidean fast path
 plus an f32-blob side table that owns ids, namespaces, metadata and
 values. `dot-product` indexes rank via an exact Rust scan (vec0 has
 no dot metric), as do all metadata- or namespace-filtered queries —
-recall is always exact. `[vectorize] dir` on the provider config
-enables the backend; absent → ops fail closed (`code: 3100`).
+recall is always exact. Exact scans stream SQLite rows and retain only a
+top-k heap, so candidate memory does not scale with index size. `[vectorize] dir`
+on the provider config enables the backend; absent → ops fail closed
+(`code: 3100`). The same section accepts `maxVectorsPerIndex` and
+`maxBytesPerIndex` resource ceilings (defaults in *Limits*).
 
 ## Unsupported keys and error shape
 
@@ -160,9 +176,10 @@ enables the backend; absent → ops fail closed (`code: 3100`).
   `DESIRED_DUPLICATE` (`bindingName`) at snapshot validation.
 - At runtime, ops map to typed errors: bad route/body → `3000`,
   oversize body → `3001`, dims mismatch → `3010`, invalid id → `3012`,
-  namespace too long → `3013`, duplicate id on `insert` → `3020`,
-  unknown `vectorId` → `3030`, permission denied → `3004`, backend
-  unavailable → `3100`, spec drift → `3101`.
+  namespace too long → `3013`, per-index count/byte capacity exceeded
+  → `3014`, duplicate id on `insert` → `3020`, unknown `vectorId` →
+  `3030`, permission denied → `3004`, backend unavailable → `3100`,
+  spec drift → `3101`.
 
 ## Examples and tests
 
@@ -180,8 +197,10 @@ enables the backend; absent → ops fail closed (`code: 3100`).
   strip + mint, `{code,error}` envelope pass-through (5 tests).
 - `of-provider/src/vectorize.rs` — backend unit tests: cosine/euclidean
   ordering, negative-dot-product scores, namespace + metadata filters,
-  insert/upsert/delete/getByIds round-trips, dims/spec-drift
-  fail-closed (8 tests).
+  bounded exact top-k selection, insert/upsert/delete/getByIds
+  round-trips, per-index count/byte capacity enforcement, oversized
+  legacy indexes staying queryable while growth is refused, and
+  dims/spec-drift fail-closed.
 
 ## Known differences from Cloudflare
 
