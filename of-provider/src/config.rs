@@ -500,6 +500,22 @@ fn default_kv_sweep_batch() -> usize {
 pub struct FsVectorizeConfig {
     /// Data root (`0700`, created if absent).
     pub dir: PathBuf,
+    /// Per-index vector-count ceiling enforced on insert/upsert and
+    /// before every exact scan (default 100_000).
+    #[serde(default = "default_vectorize_max_vectors_per_index")]
+    pub max_vectors_per_index: u64,
+    /// Per-index logical byte ceiling over id + namespace + metadata +
+    /// vector payload bytes (default 64 MiB). Together with the count
+    /// ceiling this bounds exact-scan work and per-index disk growth.
+    #[serde(default = "default_vectorize_max_bytes_per_index")]
+    pub max_bytes_per_index: u64,
+}
+
+fn default_vectorize_max_vectors_per_index() -> u64 {
+    crate::vectorize::DEFAULT_MAX_VECTORS_PER_INDEX
+}
+fn default_vectorize_max_bytes_per_index() -> u64 {
+    crate::vectorize::DEFAULT_MAX_VECTOR_BYTES_PER_INDEX
 }
 
 /// Local-filesystem R2 backend configuration (standalone, T17).
@@ -749,6 +765,22 @@ impl ProviderConfig {
             // A zero batch would make the background sweep a no-op that
             // still costs a pass per namespace per interval.
             ensure_range!(fs.sweep_batch, "kv.sweepBatch", 1, 100_000, err);
+        }
+        if let Some(vx) = &self.vectorize {
+            ensure_range!(
+                vx.max_vectors_per_index,
+                "vectorize.maxVectorsPerIndex",
+                1,
+                10_000_000,
+                err
+            );
+            ensure_range!(
+                vx.max_bytes_per_index,
+                "vectorize.maxBytesPerIndex",
+                1,
+                1_099_511_627_776,
+                err
+            );
         }
         if let Some(k) = &self.kvrocks {
             ensure_timeout_ms!(k.timeout_ms, "kvrocks.timeoutMs", err);

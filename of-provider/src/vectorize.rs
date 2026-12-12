@@ -10,7 +10,8 @@
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
 
@@ -18,6 +19,12 @@ use crate::purge::PurgeOutcome;
 
 /// CF caps: vectors per insert/upsert batch, vector id, metadata blob.
 pub const MAX_VECTORS_PER_BATCH: usize = 1000;
+/// Default per-index vector-count cap. Operators may tune it in the
+/// provider config; every exact scan and mutation enforces the bound.
+pub const DEFAULT_MAX_VECTORS_PER_INDEX: u64 = 100_000;
+/// Default per-index logical byte cap (id + namespace + metadata +
+/// vector bytes). This bounds both disk growth and exact-scan work.
+pub const DEFAULT_MAX_VECTOR_BYTES_PER_INDEX: u64 = 64 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 64;
 const MAX_META_BYTES: usize = 1024;
 const MAX_NAMESPACE_BYTES: usize = 63;
@@ -98,6 +105,8 @@ struct Index {
     conn: Connection,
     dims: u32,
     metric: Metric,
+    max_vectors: u64,
+    max_bytes: u64,
 }
 
 /// Cache entry whose signed spec is immutable, so spec validation never
@@ -172,6 +181,8 @@ pub struct VectorizeStore {
     root: PathBuf,
     conns: Mutex<HashMap<String, Arc<CachedIndex>>>,
     init_lock: Mutex<()>,
+    max_vectors_per_index: u64,
+    max_bytes_per_index: u64,
 }
 
 /// `{code,error}` wire envelope — the upstream shim turns a non-200
@@ -188,7 +199,17 @@ impl VectorizeStore {
             root,
             conns: Mutex::new(HashMap::new()),
             init_lock: Mutex::new(()),
+            max_vectors_per_index: DEFAULT_MAX_VECTORS_PER_INDEX,
+            max_bytes_per_index: DEFAULT_MAX_VECTOR_BYTES_PER_INDEX,
         })
+    }
+
+    /// Override the per-index resource caps. Both limits are positive;
+    /// the provider config validates them before constructing the store.
+    pub fn with_index_limits(mut self, max_vectors: u64, max_bytes: u64) -> Self {
+        self.max_vectors_per_index = max_vectors;
+        self.max_bytes_per_index = max_bytes;
+        self
     }
 
     fn index(
@@ -294,7 +315,13 @@ impl VectorizeStore {
         let ix = Arc::new(CachedIndex {
             dims,
             metric,
-            inner: Mutex::new(Index { conn, dims, metric }),
+            inner: Mutex::new(Index {
+                conn,
+                dims,
+                metric,
+                max_vectors: self.max_vectors_per_index,
+                max_bytes: self.max_bytes_per_index,
+            }),
         });
         conns.insert(key, ix.clone());
         Ok(ix)
@@ -344,6 +371,86 @@ fn encode_vals(v: &[f32]) -> Vec<u8> {
 }
 
 type ScoredRow = (f64, i64, String, String, Vec<u8>);
+
+/// Ordering used for the exact top-k heap: `Ordering::Less` means the
+/// left row ranks ahead of the right row. Rowid is the deterministic
+/// tie-break.
+fn best_row_order(metric: Metric, a: &ScoredRow, b: &ScoredRow) -> Ordering {
+    let by_score = match metric {
+        Metric::Cosine => b.0.total_cmp(&a.0),
+        Metric::Euclidean | Metric::DotProduct => a.0.total_cmp(&b.0),
+    };
+    by_score.then_with(|| a.1.cmp(&b.1))
+}
+
+/// BinaryHeap is a max-heap under `Ord`. Because `best_row_order`
+/// orders best-before-worst, the greatest element is the current worst
+/// row - exactly the element a bounded top-k heap must evict.
+struct HeapRow {
+    metric: Metric,
+    row: ScoredRow,
+}
+
+impl Ord for HeapRow {
+    fn cmp(&self, other: &Self) -> Ordering {
+        best_row_order(self.metric, &self.row, &other.row)
+    }
+}
+
+impl PartialOrd for HeapRow {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for HeapRow {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for HeapRow {}
+
+fn usage_err() -> (u16, Value) {
+    vec_err(3100, "index usage read failed")
+}
+
+fn capacity_err() -> (u16, Value) {
+    vec_err(3014, "vectorize index capacity exceeded")
+}
+
+/// Bounded logical usage: the subquery scans at most
+/// `max_vectors + 1` rows, so even a legacy or externally corrupted
+/// oversized index cannot make the limit check itself unbounded.
+fn index_usage_limited(conn: &Connection, max_vectors: u64) -> Result<(u64, u64), (u16, Value)> {
+    let scan_limit = max_vectors.saturating_add(1).min(i64::MAX as u64) as i64;
+    let (count, bytes): (i64, i64) = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(
+               LENGTH(CAST(vid AS BLOB)) +
+               LENGTH(CAST(ns AS BLOB)) +
+               LENGTH(CAST(meta AS BLOB)) +
+               LENGTH(vals)
+             ), 0)
+             FROM (SELECT vid, ns, meta, vals FROM ids LIMIT ?1)",
+            params![scan_limit],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map_err(|_| usage_err())?;
+    Ok((count.max(0) as u64, bytes.max(0) as u64))
+}
+
+fn enforce_index_limits(
+    conn: &Connection,
+    max_vectors: u64,
+    max_bytes: u64,
+) -> Result<(), (u16, Value)> {
+    let (count, bytes) = index_usage_limited(conn, max_vectors)?;
+    if count > max_vectors || bytes > max_bytes {
+        return Err(capacity_err());
+    }
+    Ok(())
+}
 
 fn vector_score(metric: Metric, qvec: &[f32], vals: &[f32]) -> f64 {
     match metric {
@@ -565,6 +672,7 @@ impl Index {
                 Err(_) => return Err(vec_err(3100, "index write failed")),
             }
         }
+        enforce_index_limits(&tx, self.max_vectors, self.max_bytes)?;
         tx.commit()
             .map_err(|_| vec_err(3100, "index write failed"))?;
         let mutation_id = new_mutation(self)?;
@@ -613,8 +721,13 @@ impl Index {
         qvec: &[f32],
         ns: Option<&str>,
         filter: Option<&Value>,
+        top_k: usize,
+        return_values: bool,
+        return_metadata: bool,
     ) -> Result<Vec<ScoredRow>, (u16, Value)> {
         // Candidates = namespace filter (if any), else the full index.
+        // Rows are streamed one at a time; the heap below is the only
+        // candidate storage and is bounded by top_k.
         let mut stmt = self
             .conn
             .prepare(if ns.is_some() {
@@ -623,35 +736,45 @@ impl Index {
                 "SELECT rowid, vid, meta, vals FROM ids"
             })
             .map_err(|_| vec_err(3100, "index read failed"))?;
-        let rows: Vec<(i64, String, String, Vec<u8>)> = match ns {
-            Some(n) => stmt
-                .query_map(params![n], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-                })
-                .map_err(|_| vec_err(3100, "index read failed"))?
-                .collect::<Result<_, _>>()
-                .map_err(|_| vec_err(3100, "index read failed"))?,
-            None => stmt
-                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
-                .map_err(|_| vec_err(3100, "index read failed"))?
-                .collect::<Result<_, _>>()
-                .map_err(|_| vec_err(3100, "index read failed"))?,
-        };
-        drop(stmt);
+        let mut rows = match ns {
+            Some(n) => stmt.query(params![n]),
+            None => stmt.query([]),
+        }
+        .map_err(|_| vec_err(3100, "index read failed"))?;
 
-        Ok(rows
+        let mut heap = BinaryHeap::new();
+        while let Some(row) = rows
+            .next()
+            .map_err(|_| vec_err(3100, "index read failed"))?
+        {
+            let rowid: i64 = row.get(0).map_err(|_| vec_err(3100, "index read failed"))?;
+            let vid: String = row.get(1).map_err(|_| vec_err(3100, "index read failed"))?;
+            let meta: String = row.get(2).map_err(|_| vec_err(3100, "index read failed"))?;
+            let vals: Vec<u8> = row.get(3).map_err(|_| vec_err(3100, "index read failed"))?;
+            if !meta_matches(&meta, filter) {
+                continue;
+            }
+            let decoded = decode_vals(&vals);
+            let score = vector_score(self.metric, qvec, &decoded);
+            let vals = if return_values { vals } else { Vec::new() };
+            let meta = if return_metadata { meta } else { String::new() };
+            let candidate = HeapRow {
+                metric: self.metric,
+                row: (score, rowid, vid, meta, vals),
+            };
+            if heap.len() < top_k {
+                heap.push(candidate);
+            } else if let Some(mut worst) = heap.peek_mut() {
+                if candidate.cmp(&worst) == Ordering::Less {
+                    *worst = candidate;
+                }
+            }
+        }
+
+        Ok(heap
+            .into_sorted_vec()
             .into_iter()
-            .filter(|(_, _, meta, _)| meta_matches(meta, filter))
-            .map(|(rowid, vid, meta, vals)| {
-                let decoded = decode_vals(&vals);
-                (
-                    vector_score(self.metric, qvec, &decoded),
-                    rowid,
-                    vid,
-                    meta,
-                    vals,
-                )
-            })
+            .map(|candidate| candidate.row)
             .collect())
     }
 
@@ -676,6 +799,16 @@ impl Index {
         }
         let ns = parsed.get("namespace").and_then(|v| v.as_str());
         let filter = parsed.get("filter");
+        let use_vec0 = self.metric != Metric::DotProduct
+            && ns.is_none()
+            && filter.is_none()
+            && top_k <= MAX_VEC0_K;
+        if !use_vec0 {
+            // Refuse legacy/oversized indexes before vectorId lookup or
+            // candidate scanning. The usage probe itself scans at most
+            // max_vectors + 1 rows.
+            enforce_index_limits(&self.conn, self.max_vectors, self.max_bytes)?;
+        }
         // Resolve the query vector: raw `vector` or `vectorId` lookup.
         let qvec = if let Some(q) = parsed.get("vector") {
             parse_vec(q, self.dims)?
@@ -695,14 +828,17 @@ impl Index {
             return Err(vec_err(3000, "missing query vector"));
         };
 
-        let use_vec0 = self.metric != Metric::DotProduct
-            && ns.is_none()
-            && filter.is_none()
-            && top_k <= MAX_VEC0_K;
         let mut scored = if use_vec0 {
             self.vec0_candidates(&qvec, top_k)?
         } else {
-            self.exact_candidates(&qvec, ns, filter)?
+            self.exact_candidates(
+                &qvec,
+                ns,
+                filter,
+                top_k,
+                return_values,
+                return_metadata != "none",
+            )?
         };
         // Score = CF semantics: cosine → similarity in [-1,1];
         // euclidean → L2 distance; dot-product → NEGATIVE dot.
@@ -1323,6 +1459,232 @@ mod tests {
                 .any(|detail| detail.contains("SCAN vecs VIRTUAL TABLE INDEX 0:3")),
             "plan: {plan:?}"
         );
+    }
+
+    #[test]
+    fn filtered_exact_query_keeps_true_top_k() {
+        let (_dir, store) = store();
+        let vectors: Vec<Value> = (0..20)
+            .map(|i| {
+                json!({
+                    "id": format!("v{i}"),
+                    "values": [i as f32, (20 - i) as f32, 0.0],
+                    "metadata": {"group":"g"},
+                })
+            })
+            .collect();
+        assert_eq!(insert(&store, json!(vectors)).0, 200);
+
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "query",
+            &body(json!({
+                "vector":[1.0,0.0,0.0],
+                "topK":5,
+                "filter":{"group":{"$eq":"g"}},
+                "returnValues":true,
+            })),
+        );
+        assert_eq!(s, 200);
+        let ids: Vec<&str> = out["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["v19", "v18", "v17", "v16", "v15"]);
+        assert_eq!(out["matches"][0]["values"], json!([19.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn exact_heap_eviction_uses_ascending_metric_order() {
+        let (_dir, store) = store();
+        let (s, _) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "euclidean",
+            "insert",
+            &body(json!({"vectors":[
+                {"id":"far","values":[10.0,0.0,0.0]},
+                {"id":"near","values":[1.0,0.0,0.0]},
+                {"id":"mid","values":[2.0,0.0,0.0]}
+            ]})),
+        );
+        assert_eq!(s, 200);
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "euclidean",
+            "query",
+            &body(json!({"vector":[0.0,0.0,0.0],"topK":2,"filter":{}})),
+        );
+        assert_eq!(s, 200);
+        assert_eq!(out["matches"][0]["id"], "near");
+        assert_eq!(out["matches"][1]["id"], "mid");
+
+        let (s, _) = store.op(
+            "t1",
+            "bcdefghijklmnopqrstuvwxyza",
+            3,
+            "dot-product",
+            "insert",
+            &body(json!({"vectors":[
+                {"id":"small","values":[1.0,0.0,0.0]},
+                {"id":"big","values":[10.0,0.0,0.0]},
+                {"id":"mid","values":[5.0,0.0,0.0]}
+            ]})),
+        );
+        assert_eq!(s, 200);
+        let (s, out) = store.op(
+            "t1",
+            "bcdefghijklmnopqrstuvwxyza",
+            3,
+            "dot-product",
+            "query",
+            &body(json!({"vector":[1.0,0.0,0.0],"topK":2})),
+        );
+        assert_eq!(s, 200);
+        assert_eq!(out["matches"][0]["id"], "big");
+        assert_eq!(out["matches"][1]["id"], "mid");
+    }
+
+    #[test]
+    fn insert_count_cap_is_atomic_and_upsert_can_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = VectorizeStore::new(dir.path().join("vx"))
+            .unwrap()
+            .with_index_limits(2, 1024 * 1024);
+
+        let (s, e) = insert(
+            &store,
+            json!([
+                {"id":"a","values":[1.0,0.0,0.0]},
+                {"id":"b","values":[0.0,1.0,0.0]},
+                {"id":"c","values":[0.0,0.0,1.0]}
+            ]),
+        );
+        assert_eq!(s, 400);
+        assert_eq!(e["code"], 3014);
+        let (s, out) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        assert_eq!(s, 200);
+        assert_eq!(out["vectorCount"], 0);
+
+        assert_eq!(
+            insert(
+                &store,
+                json!([
+                    {"id":"a","values":[1.0,0.0,0.0]},
+                    {"id":"b","values":[0.0,1.0,0.0]}
+                ]),
+            )
+            .0,
+            200
+        );
+        let (s, e) = insert(&store, json!([{"id":"c","values":[0.0,0.0,1.0]}]));
+        assert_eq!(s, 400);
+        assert_eq!(e["code"], 3014);
+
+        let (s, _) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "upsert",
+            &body(json!({"vectors":[{"id":"a","values":[0.5,0.0,0.0]}]})),
+        );
+        assert_eq!(s, 200);
+        let (s, out) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        assert_eq!(s, 200);
+        assert_eq!(out["vectorCount"], 2);
+
+        let (s, _) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "deleteByIds",
+            &body(json!({"ids":["b"]})),
+        );
+        assert_eq!(s, 200);
+        assert_eq!(
+            insert(&store, json!([{"id":"c","values":[0.0,0.0,1.0]}])).0,
+            200
+        );
+    }
+
+    #[test]
+    fn insert_byte_cap_counts_stored_row_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        // One row is exactly 15 logical bytes with the fixture shape:
+        // id 1 + empty namespace 0 + default metadata 2 + 3 f32 bytes 12.
+        let store = VectorizeStore::new(dir.path().join("vx"))
+            .unwrap()
+            .with_index_limits(100, 15);
+        assert_eq!(
+            insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}])).0,
+            200
+        );
+        let (s, _) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "upsert",
+            &body(json!({"vectors":[{"id":"a","values":[0.5,0.0,0.0]}]})),
+        );
+        assert_eq!(s, 200);
+
+        let (s, e) = insert(&store, json!([{"id":"b","values":[0.0,1.0,0.0]}]));
+        assert_eq!(s, 400);
+        assert_eq!(e["code"], 3014);
+        let (s, out) = store.op("t1", "abcdefghijklmnopqrstuvwxyz", 3, "cosine", "info", b"");
+        assert_eq!(s, 200);
+        assert_eq!(out["vectorCount"], 1);
+    }
+
+    #[test]
+    fn exact_scan_rejects_existing_index_above_count_or_byte_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vx");
+        {
+            let store = VectorizeStore::new(root.clone()).unwrap();
+            assert_eq!(
+                insert(
+                    &store,
+                    json!([
+                        {"id":"a","values":[1.0,0.0,0.0]},
+                        {"id":"b","values":[0.0,1.0,0.0]}
+                    ]),
+                )
+                .0,
+                200
+            );
+        }
+
+        for (max_vectors, max_bytes) in [(1, 1024 * 1024), (100, 1)] {
+            let store = VectorizeStore::new(root.clone())
+                .unwrap()
+                .with_index_limits(max_vectors, max_bytes);
+            let (s, e) = store.op(
+                "t1",
+                "abcdefghijklmnopqrstuvwxyz",
+                3,
+                "cosine",
+                "query",
+                &body(json!({
+                    "vectorId":"missing",
+                    "topK":1,
+                    "filter":{},
+                })),
+            );
+            assert_eq!(s, 400);
+            assert_eq!(e["code"], 3014);
+        }
     }
 
     #[test]

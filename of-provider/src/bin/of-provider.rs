@@ -297,7 +297,9 @@ async fn run() -> ExitCode {
 
     let vectorize = match &config.vectorize {
         Some(fs) => match of_provider::vectorize::VectorizeStore::new(fs.dir.clone()) {
-            Ok(store) => Some(std::sync::Arc::new(store)),
+            Ok(store) => Some(std::sync::Arc::new(
+                store.with_index_limits(fs.max_vectors_per_index, fs.max_bytes_per_index),
+            )),
             Err(e) => {
                 tracing::error!(error = %e, "vectorize store init failed");
                 return ExitCode::FAILURE;
