@@ -22,6 +22,11 @@ export const IMAGES_BODY_MAX_BYTES = 64 * 1024 * 1024;
 /** Pixel bound across decode/transform (CF ~70MP). */
 export const IMAGES_MAX_PIXELS = 70_000_000;
 
+/** Decode/transform pixel bound — decoded RGBA needs headroom inside the
+ * worker memory limit (70MP would be ~280MB). The container header is
+ * checked against this before a codec allocates the frame. */
+export const IMAGES_TRANSFORM_MAX_PIXELS = 16_000_000;
+
 /** Decoded RGBA frame — jSquash codecs return `ImageData` instances;
  * workerd has no DOM `ImageData` global, so the engine carries this
  * structural twin. */

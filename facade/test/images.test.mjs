@@ -73,6 +73,18 @@ function webpVp8x({ width = 300, height = 200 } = {}) {
   return buf;
 }
 
+function avif({ width = 8, height = 8 } = {}) {
+  // ftyp "avif" then an `ispe` property box carrying the dims.
+  const buf = new Uint8Array(32);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(4, 0x66747970); // ftyp
+  dv.setUint32(8, 0x61766966); // avif
+  dv.setUint32(16, 0x69737065); // "ispe" at off+4 for off=12
+  dv.setUint32(24, width);
+  dv.setUint32(28, height);
+  return buf;
+}
+
 function post(pathname, fields) {
   const form = new FormData();
   for (const [k, v] of Object.entries(fields)) {
@@ -252,22 +264,99 @@ test("transform: real gif decodes (first frame); truncated gif → err=9420", as
   assert.equal(errCode(bad), 9420);
 });
 
-test("transform: gif over the 70MP decode cap is rejected before canvas allocation", async () => {
-  const bomb = Uint8Array.from(
+test("transform: declared dimensions over the transform cap are rejected before decode", async () => {
+  // Every fixture is header-only or trivially decodable, and the huge
+  // dims live in the container header. err=9401 (not the 9420/9523
+  // decode-failure class) proves the pixel guard ran before a codec
+  // allocated the RGBA frame.
+  const gifBomb = Uint8Array.from(
     atob("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="),
     (c) => c.charCodeAt(0),
   );
-  const dv = new DataView(bomb.buffer);
-  dv.setUint16(6, 16384, true);
-  dv.setUint16(8, 4273, true);
+  new DataView(gifBomb.buffer).setUint16(6, 16384, true);
+  new DataView(gifBomb.buffer).setUint16(8, 4273, true);
+  const cases = {
+    png: png({ width: 60000, height: 60000 }),
+    jpeg: jpeg({ width: 60000, height: 40000 }),
+    webp: webpVp8x({ width: 16384, height: 16384 }),
+    avif: avif({ width: 60000, height: 60000 }),
+    gif: gifBomb,
+  };
+  for (const [format, bytes] of Object.entries(cases)) {
+    const resp = await post("/transform", {
+      image: imageField(bytes),
+      transforms: "[]",
+      output_format: "image/png",
+    });
+    assert.equal(resp.status, 415, format);
+    assert.equal(errCode(resp), 9401, format);
+    const body = await resp.text();
+    assert.match(body, /exceeds the transform pixel cap before decode/, format);
+    assert.doesNotMatch(body, /decode failed/, format);
+  }
+});
+
+test("transform: draw_image overlay over the pixel cap is rejected before decode", async () => {
+  const eng = await import(facadeModule("images-engine.js"));
+  const src = await eng.encodeImage(solidFrame(8, 8), "png", 90);
   const resp = await post("/transform", {
-    image: imageField(bomb),
+    image: imageField(src.bytes),
+    draw_image: imageField(png({ width: 60000, height: 60000 })),
+    transforms: "[]",
+    output_format: "image/png",
+  });
+  assert.equal(resp.status, 415);
+  assert.equal(errCode(resp), 9401);
+  assert.match(await resp.text(), /draw_image 1 exceeds the transform pixel cap before decode/);
+});
+
+test("transform: a header without usable dimensions fails closed", async () => {
+  // SOI alone sniffs as JPEG with 0x0 dims: there is no declared bound
+  // to check, so the wire refuses instead of letting a codec decode
+  // unbounded.
+  const resp = await post("/transform", {
+    image: imageField(new Uint8Array([0xff, 0xd8, 0x00, 0x00])),
     transforms: "[]",
     output_format: "image/png",
   });
   assert.equal(resp.status, 415);
   assert.equal(errCode(resp), 9420);
-  assert.match(await resp.text(), /gif bad dimensions/);
+  assert.match(await resp.text(), /no usable dimensions/);
+});
+
+test("decodeImage bounds the frame allocation with the caller-supplied pixel cap", async () => {
+  const eng = await import(facadeModule("images-engine.js"));
+  // Declared 60000x60000 over the default 16MP cap.
+  await assert.rejects(
+    eng.decodeImage(png({ width: 60000, height: 60000 }), "png"),
+    (e) => e.code === 9401,
+  );
+  // Explicit cap: the same 4x4 header is refused under an 8-pixel budget.
+  await assert.rejects(
+    eng.decodeImage(png({ width: 4, height: 4 }), "png", 8),
+    (e) => e.code === 9401,
+  );
+  // A real frame under the cap still decodes.
+  const src = await eng.encodeImage(solidFrame(4, 4), "png", 90);
+  const dec = await eng.decodeImage(src.bytes, "png", 16);
+  assert.equal(dec.width, 4);
+  assert.equal(dec.height, 4);
+});
+
+test("pure-TS gif/bmp decoders honour the explicit pixel cap", async () => {
+  const dec = await import(facadeModule("images-decode.js"));
+  const realGif = Uint8Array.from(
+    atob("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="),
+    (c) => c.charCodeAt(0),
+  );
+  assert.throws(() => dec.decodeGif(realGif, 0), (e) => e.code === 9420);
+  const bmp = new Uint8Array(70);
+  const dv = new DataView(bmp.buffer);
+  bmp[0] = 0x42; bmp[1] = 0x4d;
+  dv.setUint32(2, 70, true); dv.setUint32(10, 54, true); dv.setUint32(14, 40, true);
+  dv.setInt32(18, 2, true); dv.setInt32(22, 2, true);
+  dv.setUint16(26, 1, true); dv.setUint16(28, 24, true);
+  assert.throws(() => dec.decodeBmp(bmp, 0), (e) => e.code === 9420);
 });
 
 test("transform: bmp input decodes", async () => {

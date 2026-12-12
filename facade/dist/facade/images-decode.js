@@ -1,4 +1,4 @@
-import { EngineError, IMAGES_MAX_PIXELS } from "./images-wire.js";
+import { EngineError, IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
 function u16(b, o) {
     return b[o] | b[o + 1] << 8;
 }
@@ -99,13 +99,13 @@ function readSubBlocks(b, o) {
         pos += 1 + n;
     }
 }
-export function decodeGif(bytes) {
+export function decodeGif(bytes, maxPixels = IMAGES_TRANSFORM_MAX_PIXELS) {
     if (bytes.length < 13 || bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46) {
         throw new EngineError(9420, "images: not a gif");
     }
     const width = u16(bytes, 6);
     const height = u16(bytes, 8);
-    if (!width || !height || width > 16384 || height > 16384 || width * height > IMAGES_MAX_PIXELS) {
+    if (!width || !height || width > 16384 || height > 16384 || width * height > maxPixels) {
         throw new EngineError(9420, "images: gif bad dimensions");
     }
     const packed = bytes[10];
@@ -227,7 +227,7 @@ export function decodeGif(bytes) {
         height
     };
 }
-export function decodeBmp(bytes) {
+export function decodeBmp(bytes, maxPixels = IMAGES_TRANSFORM_MAX_PIXELS) {
     if (bytes.length < 54 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) {
         throw new EngineError(9420, "images: not a bmp");
     }
@@ -244,7 +244,7 @@ export function decodeBmp(bytes) {
     if (planes !== 1 || bpp !== 24 && bpp !== 32 || compression !== 0) {
         throw new EngineError(9401, `images: bmp ${bpp}bpp/compression=${compression} unsupported`);
     }
-    if (!w || !h || w > 16384 || h > 16384 || w * h > IMAGES_MAX_PIXELS) {
+    if (!w || !h || w > 16384 || h > 16384 || w * h > maxPixels) {
         throw new EngineError(9420, "images: bmp bad dimensions");
     }
     const stride = Math.ceil(w * bpp / 32) * 4;

@@ -7,6 +7,7 @@
 // Order inside one ImageTransform object (the order CF applies them):
 //   trim → gravity crop → fit resize/pad → rotate → flip → color ops →
 //   blur → sharpen → border paint
+import { IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
 import {
   EngineError,
   adjustImage,
@@ -23,9 +24,6 @@ import {
   type ImageDataLike,
 } from "./images-engine.js";
 
-/** Decode-path pixel bound — decoded RGBA needs headroom inside the
- * worker memory limit (70MP would be ~280MB). */
-export const IMAGES_TRANSFORM_MAX_PIXELS = 16_000_000;
 /** Overlay count bound. */
 const MAX_DRAW_IMAGES = 16;
 
