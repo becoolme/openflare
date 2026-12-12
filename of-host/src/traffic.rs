@@ -25,6 +25,14 @@ use std::task::{Context, Poll};
 /// Completed minute tables kept before slot reuse. Uncollected older
 /// tables are dropped so memory stays bounded when a collector is down.
 pub const WINDOW_SLOTS: usize = 8;
+/// Hard cap on distinct hostnames recorded in one minute window. Past
+/// the cap new hostnames are not recorded and the window is marked
+/// approximate; hostnames already recorded in the window keep counting.
+/// The value aligns with the window memory budget: at typical hostname
+/// lengths the charged fixed series for one host cost over 1 KiB, so the
+/// budget binds first for long hostnames and this count is the backstop
+/// for short ones.
+pub const MAX_HOSTS_PER_WINDOW: usize = 4096;
 /// Hard path cardinality cap required by the analytics contract.
 pub const MAX_PATHS_PER_HOST_WINDOW: usize = 2000;
 /// Exported hashes also bound response size; overflow is approximate.
@@ -39,6 +47,7 @@ const APPROXIMATE_FLAG: u64 = 1;
 /// Runtime bounds used by every minute table.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrafficLimits {
+    pub max_hosts_per_window: usize,
     pub max_paths_per_host: usize,
     pub max_visitors_per_host: usize,
     pub per_host_memory_bytes: usize,
@@ -48,6 +57,7 @@ pub struct TrafficLimits {
 impl Default for TrafficLimits {
     fn default() -> Self {
         Self {
+            max_hosts_per_window: MAX_HOSTS_PER_WINDOW,
             max_paths_per_host: MAX_PATHS_PER_HOST_WINDOW,
             max_visitors_per_host: MAX_VISITORS_PER_HOST_WINDOW,
             per_host_memory_bytes: PER_HOST_MEMORY_BUDGET_BYTES,
@@ -360,6 +370,11 @@ struct MinuteTable {
     minute: u64,
     entries: LfMap<TrafficKey, Series>,
     memory_bytes: AtomicUsize,
+    /// Monotonic tickets handed to first-seen hostnames in this window.
+    /// A ticket is never handed back, so the distinct-host count can
+    /// never exceed `max_hosts_per_window` under concurrent first
+    /// requests; a lost same-host insertion race can only burn a ticket.
+    host_count: AtomicUsize,
     active_recorders: AtomicUsize,
     sealed: AtomicBool,
     approximate: AtomicBool,
@@ -372,6 +387,7 @@ impl MinuteTable {
             minute,
             entries: LfMap::new(MAP_BUCKETS),
             memory_bytes: AtomicUsize::new(0),
+            host_count: AtomicUsize::new(0),
             active_recorders: AtomicUsize::new(0),
             sealed: AtomicBool::new(false),
             approximate: AtomicBool::new(false),
@@ -616,14 +632,70 @@ impl TrafficAnalytics {
         }
     }
 
-    fn series<'a>(
+    /// Return the per-host state series for `host`, admitting the
+    /// hostname to this window on first sight. Admission takes a
+    /// monotonic host ticket (never handed back, so concurrent first
+    /// requests can never admit more distinct hostnames than the cap)
+    /// and charges the HostState series to the window memory budget.
+    /// Past the cap, or when the budget is exhausted, the hostname is
+    /// not recorded in this window and the window is marked approximate.
+    /// A hostname already admitted in the window always resolves here,
+    /// so it keeps counting after the cap is reached.
+    fn host_state<'a>(&self, table: &'a MinuteTable, host: &Arc<str>) -> Option<&'a Series> {
+        let key = TrafficKey::new(host, Dimension::HostState);
+        if let Some(existing) = table.entries.get(&key) {
+            return Some(existing);
+        }
+        let host_no = table.host_count.fetch_add(1, Ordering::Relaxed) + 1;
+        if host_no > self.limits.max_hosts_per_window {
+            table.approximate.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let estimate = key.estimated_bytes();
+        if !self.reserve_window_memory(table, estimate) {
+            table.approximate.store(true, Ordering::Relaxed);
+            return None;
+        }
+        let (series, created) = table.entries.get_or_insert_with(&key, Series::new);
+        if !created {
+            // Another thread won insertion for the same hostname. Hand
+            // the speculative window reservation back; the host ticket
+            // stays burned, which can only reduce capacity below the
+            // hard cap, never exceed it.
+            self.unreserve_window_memory(table, estimate);
+        }
+        Some(series)
+    }
+
+    /// Return the series for one fixed host dimension (total, status,
+    /// method or country), creating and charging it on first sight.
+    /// Every insertion is charged to both memory budgets; when a budget
+    /// is exhausted the dimension is skipped for this request and the
+    /// host and window are marked approximate.
+    fn fixed_series<'a>(
         &self,
         table: &'a MinuteTable,
+        host_state: &Series,
         host: &Arc<str>,
         dimension: Dimension,
-    ) -> &'a Series {
+    ) -> Option<&'a Series> {
         let key = TrafficKey::new(host, dimension);
-        table.entries.get_or_insert_with(&key, Series::new).0
+        if let Some(existing) = table.entries.get(&key) {
+            return Some(existing);
+        }
+        let estimate = key.estimated_bytes();
+        if !self.reserve_memory(table, host_state, estimate) {
+            self.mark_approximate(table, host_state);
+            return None;
+        }
+        let (series, created) = table.entries.get_or_insert_with(&key, Series::new);
+        if !created {
+            // Another thread won insertion for the same key. Roll back
+            // only the speculative reservation; the existing series is
+            // used as-is.
+            self.unreserve_memory(table, host_state, estimate);
+        }
+        Some(series)
     }
 
     /// Reserve memory for a host-scoped key. A failed reservation is
@@ -646,6 +718,24 @@ impl TrafficAnalytics {
         table.memory_bytes.fetch_sub(bytes, Ordering::Relaxed);
     }
 
+    /// Reserve window memory without a per-host counter. Used for the
+    /// HostState series itself, whose per-host counter lives inside the
+    /// series being admitted. A failed reservation is rolled back;
+    /// concurrent overshoot is small and self-correcting, as in
+    /// `reserve_memory`.
+    fn reserve_window_memory(&self, table: &MinuteTable, bytes: usize) -> bool {
+        let table_before = table.memory_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if table_before + bytes <= self.limits.window_memory_bytes {
+            return true;
+        }
+        table.memory_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        false
+    }
+
+    fn unreserve_window_memory(&self, table: &MinuteTable, bytes: usize) {
+        table.memory_bytes.fetch_sub(bytes, Ordering::Relaxed);
+    }
+
     fn mark_approximate(&self, table: &MinuteTable, host_state: &Series) {
         host_state
             .flags
@@ -663,10 +753,22 @@ impl TrafficAnalytics {
         let host = &exchange.host;
         let bytes_in = exchange.request_bytes.load(Ordering::Relaxed);
         let bytes_out = exchange.response_bytes.load(Ordering::Relaxed);
-        let host_state = self.series(&table, host, Dimension::HostState);
+        // Hosts past the per-window cap (or past the window memory
+        // budget) are not recorded at all in this window; recording
+        // stops before any series for the hostname is created.
+        let Some(host_state) = self.host_state(&table, host) else {
+            return;
+        };
+
+        // The total gates export (hosts with no total requests are
+        // filtered out), so a hostname whose total cannot be admitted
+        // is not recorded further in this request.
+        let Some(total) = self.fixed_series(&table, host_state, host, Dimension::Total) else {
+            return;
+        };
+        total.add(bytes_in, bytes_out);
 
         for dimension in [
-            Dimension::Total,
             Dimension::Status(StatusClassKey::new(
                 http::StatusCode::from_u16(exchange.status.load(Ordering::Relaxed))
                     .unwrap_or(http::StatusCode::INTERNAL_SERVER_ERROR),
@@ -674,8 +776,9 @@ impl TrafficAnalytics {
             Dimension::Method(exchange.method),
             Dimension::Country(exchange.country),
         ] {
-            self.series(&table, host, dimension)
-                .add(bytes_in, bytes_out);
+            if let Some(series) = self.fixed_series(&table, host_state, host, dimension) {
+                series.add(bytes_in, bytes_out);
+            }
         }
 
         if let Some(path) = &exchange.path {
@@ -690,6 +793,9 @@ impl TrafficAnalytics {
                     // Tickets are monotonic: never hand a path ticket back.
                     // That is what makes the hard cap race-safe; a duplicate
                     // insertion race can burn a slot, but can never exceed it.
+                    // The shared `other` series is intentionally uncharged:
+                    // there is at most one per admitted hostname, so the
+                    // host cap bounds it.
                     self.mark_approximate(&table, host_state);
                     key_to_insert = (
                         TrafficKey::new(host, Dimension::Path(Arc::from("other"))),
@@ -1167,8 +1273,17 @@ mod tests {
         path: Option<String>,
         ip: std::net::IpAddr,
     ) -> Arc<TrafficExchange> {
+        exchange_for_host(analytics, "example.com", path, ip)
+    }
+
+    fn exchange_for_host(
+        analytics: &Arc<TrafficAnalytics>,
+        host: &str,
+        path: Option<String>,
+        ip: std::net::IpAddr,
+    ) -> Arc<TrafficExchange> {
         let exchange = analytics.begin_exchange(
-            "example.com",
+            host,
             &http::Method::GET,
             path,
             Some("US"),
@@ -1179,6 +1294,15 @@ mod tests {
         exchange.request_bytes.store(11, Ordering::Relaxed);
         exchange.response_bytes.store(23, Ordering::Relaxed);
         exchange
+    }
+
+    fn total_requests(table: &MinuteTable, host: &str) -> Option<u64> {
+        let host: Arc<str> = Arc::from(host);
+        let key = TrafficKey::new(&host, Dimension::Total);
+        table
+            .entries
+            .get(&key)
+            .map(|series| series.requests.load(Ordering::Relaxed))
     }
 
     #[test]
@@ -1209,6 +1333,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn one_million_random_paths_stay_cardinality_and_memory_bounded() {
         let analytics = TrafficAnalytics::new(TrafficLimits {
+            max_hosts_per_window: MAX_HOSTS_PER_WINDOW,
             max_paths_per_host: MAX_PATHS_PER_HOST_WINDOW,
             max_visitors_per_host: MAX_VISITORS_PER_HOST_WINDOW,
             per_host_memory_bytes: PER_HOST_MEMORY_BUDGET_BYTES,
@@ -1245,6 +1370,138 @@ mod tests {
         });
         assert!(paths <= MAX_PATHS_PER_HOST_WINDOW + 1, "paths={paths}");
         assert!(table.memory_bytes.load(Ordering::Relaxed) <= WINDOW_MEMORY_BUDGET_BYTES);
+        assert!(table.approximate.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn hosts_beyond_window_cap_are_not_recorded_and_window_is_marked_approximate() {
+        let analytics = TrafficAnalytics::new(TrafficLimits {
+            max_hosts_per_window: 3,
+            max_paths_per_host: MAX_PATHS_PER_HOST_WINDOW,
+            max_visitors_per_host: MAX_VISITORS_PER_HOST_WINDOW,
+            // Large budgets isolate the host-count cap: memory must not
+            // be what stops recording here.
+            per_host_memory_bytes: 64 * 1024 * 1024,
+            window_memory_bytes: 64 * 1024 * 1024,
+        });
+        let at = now_secs() - 180;
+        let ip = std::net::IpAddr::from([203, 0, 113, 9]);
+        for i in 0..10 {
+            let exchange = exchange_for_host(&analytics, &format!("h{i}.example.com"), None, ip);
+            analytics.record(&exchange, at);
+        }
+        // An admitted hostname keeps counting after the cap is reached,
+        // and a rejected hostname stays rejected.
+        analytics.record(
+            &exchange_for_host(&analytics, "h0.example.com", None, ip),
+            at,
+        );
+        analytics.record(
+            &exchange_for_host(&analytics, "h9.example.com", None, ip),
+            at,
+        );
+
+        let table = analytics.minute_table(at / 60);
+        let mut host_states = 0usize;
+        table.entries.for_each(|key, _| {
+            if matches!(key.dimension, Dimension::HostState) {
+                host_states += 1;
+            }
+        });
+        assert_eq!(host_states, 3, "only admitted hostnames get a series");
+        assert_eq!(total_requests(&table, "h0.example.com"), Some(2));
+        assert_eq!(total_requests(&table, "h1.example.com"), Some(1));
+        assert_eq!(total_requests(&table, "h2.example.com"), Some(1));
+        for i in 3..10 {
+            assert_eq!(total_requests(&table, &format!("h{i}.example.com")), None);
+        }
+        assert!(table.approximate.load(Ordering::Relaxed));
+
+        let window = export_window(&table);
+        assert!(window.approximate);
+        let exported: Vec<&str> = window
+            .hosts
+            .iter()
+            .map(|host| host.hostname.as_str())
+            .collect();
+        assert_eq!(
+            exported,
+            ["h0.example.com", "h1.example.com", "h2.example.com"]
+        );
+    }
+
+    #[test]
+    fn fixed_host_series_are_charged_to_the_window_memory_budget() {
+        // One host with no path records six charged series: host state,
+        // total, status, method, country and visitor. Budget exactly
+        // two such hosts so the third hostname must be refused before
+        // any series for it is created.
+        let host: Arc<str> = Arc::from("h0.example.com");
+        let per_series = TrafficKey::new(&host, Dimension::HostState).estimated_bytes();
+        let two_hosts = per_series * 6 * 2;
+        let analytics = TrafficAnalytics::new(TrafficLimits {
+            max_hosts_per_window: 1000,
+            max_paths_per_host: MAX_PATHS_PER_HOST_WINDOW,
+            max_visitors_per_host: MAX_VISITORS_PER_HOST_WINDOW,
+            per_host_memory_bytes: 64 * 1024 * 1024,
+            window_memory_bytes: two_hosts,
+        });
+        let at = now_secs() - 180;
+        let ip = std::net::IpAddr::from([203, 0, 113, 9]);
+        for i in 0..4 {
+            let exchange = exchange_for_host(&analytics, &format!("h{i}.example.com"), None, ip);
+            analytics.record(&exchange, at);
+        }
+
+        let table = analytics.minute_table(at / 60);
+        assert_eq!(table.memory_bytes.load(Ordering::Relaxed), two_hosts);
+        assert_eq!(total_requests(&table, "h0.example.com"), Some(1));
+        assert_eq!(total_requests(&table, "h1.example.com"), Some(1));
+        assert_eq!(total_requests(&table, "h2.example.com"), None);
+        assert_eq!(total_requests(&table, "h3.example.com"), None);
+        assert!(table.approximate.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn concurrent_distinct_hosts_never_exceed_window_cap() {
+        let analytics = TrafficAnalytics::new(TrafficLimits {
+            max_hosts_per_window: 64,
+            max_paths_per_host: MAX_PATHS_PER_HOST_WINDOW,
+            max_visitors_per_host: MAX_VISITORS_PER_HOST_WINDOW,
+            per_host_memory_bytes: 64 * 1024 * 1024,
+            window_memory_bytes: 64 * 1024 * 1024,
+        });
+        let at = now_secs() - 180;
+        let mut threads = Vec::new();
+        for worker in 0..4usize {
+            let analytics = analytics.clone();
+            threads.push(std::thread::spawn(move || {
+                for i in 0..250usize {
+                    let n = worker * 250 + i;
+                    let exchange = exchange_for_host(
+                        &analytics,
+                        &format!("h{n}.example.com"),
+                        None,
+                        std::net::IpAddr::from([203, 0, 113, 9]),
+                    );
+                    analytics.record(&exchange, at);
+                }
+            }));
+        }
+        for thread in threads {
+            thread.join().unwrap();
+        }
+
+        let table = analytics.minute_table(at / 60);
+        let mut host_states = 0usize;
+        let mut totals = 0usize;
+        table.entries.for_each(|key, _| match key.dimension {
+            Dimension::HostState => host_states += 1,
+            Dimension::Total => totals += 1,
+            _ => {}
+        });
+        assert_eq!(host_states, 64);
+        assert_eq!(totals, 64);
         assert!(table.approximate.load(Ordering::Relaxed));
     }
 

@@ -45,6 +45,15 @@ Both containers must read the token from the same secret.
   the runtime's `other` overflow path and invalid paths become `/*`, paths
   are capped at 2000, visitors at 4096 and countries at 250 per window
   (the window is then marked `approximate`).
+- Per-minute tables in of-host are bounded: at most 4096 distinct
+  hostnames are recorded per window (new hostnames past the cap are not
+  recorded and the window is marked `approximate`; hostnames already
+  recorded keep counting), the fixed series a host creates (host state,
+  total, status, method, country) are charged to the window memory
+  budget — total/status/method/country also to the per-host budget —
+  and paths per host are capped at 2000 and visitors per host at 4096
+  (overflow folds paths into `other` or drops the visitor and marks the
+  window `approximate`).
 - Pushes are chunked at 2000 windows / about 6 MiB per request.
 
 ## Limitations
