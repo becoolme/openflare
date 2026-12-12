@@ -117,11 +117,14 @@ fn upload_staged(
         h();
     }
     // Upload payload objects first, manifest LAST — a manifest is
-    // only valid once every listed object exists.
+    // only valid once every listed object exists. Stream from the
+    // staged file instead of reading it whole: a capped snapshot can
+    // still be up to the per-file bound, which must never be buffered
+    // in the host process just to be uploaded.
     for f in &meta.files {
-        let data = std::fs::read(stage.join(&f.path)).map_err(DoSnapOp::Io)?;
+        let src = stage.join(&f.path);
         let key = snap_file_key(&scope.class_key, epoch.0, seq, &f.path);
-        of_objstore::block_on_store(store.put(&key, &data)).map_err(serr)?;
+        of_objstore::block_on_store(store.put_file(&key, &src, false)).map_err(serr)?;
     }
     let mkey = snap_manifest_key(&scope.class_key, epoch.0, seq);
     let mbody = serde_json::to_vec(&meta)
@@ -226,6 +229,9 @@ pub fn restore_snapshot(
     if meta.epoch != snap.epoch || meta.seq != snap.seq {
         return Err(DoSnapOp::Corrupt("manifest epoch/seq mismatch".into()));
     }
+    // Enforce the declared caps BEFORE any payload download: a forged
+    // manifest must not make restore stage more than the bounds.
+    do_snap::validate_snapshot_meta(&meta).map_err(DoSnapOp::Snap)?;
     if local_nonempty {
         match local_restore_state(&scope.class_dir, &meta) {
             LocalDirState::Intact => {
@@ -510,14 +516,21 @@ fn stage_and_place(
             return Err(DoSnapOp::Corrupt(format!("unsafe path {}", f.path)));
         }
         let key = snap_file_key(&scope.class_key, snap.epoch, snap.seq, &f.path);
-        let obj = of_objstore::block_on_store(store.get(&key))
-            .map_err(serr)?
-            .ok_or_else(|| DoSnapOp::Corrupt(format!("missing object {key}")))?;
         let dst = stage.join(&f.path);
         if let Some(p) = dst.parent() {
             std::fs::create_dir_all(p).map_err(DoSnapOp::Io)?;
         }
-        std::fs::write(&dst, &obj.body).map_err(DoSnapOp::Io)?;
+        // Stream straight to the stage file: the previous whole-object
+        // read buffered up to the per-file cap in the host process.
+        let got = of_objstore::block_on_store(store.get_to_file(&key, &dst))
+            .map_err(serr)?
+            .ok_or_else(|| DoSnapOp::Corrupt(format!("missing object {key}")))?;
+        if got.len != f.size {
+            return Err(DoSnapOp::Corrupt(format!(
+                "object {key} size {} != manifest size {}",
+                got.len, f.size
+            )));
+        }
     }
     do_snap::verify_snapshot_files(meta, stage).map_err(DoSnapOp::Snap)?;
     // 3. atomic install: place_verified copies stage → class_dir.

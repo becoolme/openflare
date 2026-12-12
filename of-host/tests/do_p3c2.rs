@@ -94,6 +94,62 @@ fn snapshot_upload_restore_roundtrip() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+/// Issue #639: a manifest declaring a file over the per-file cap is
+/// refused before any payload lookup or stage allocation. The payload
+/// objects are deleted first, so a restore that fetched before
+/// validating would report a missing object instead of `OverCap`.
+#[test]
+fn over_cap_manifest_is_refused_before_payload_lookup() {
+    use of_host::do_placement_store::{snap_file_key, snap_manifest_key};
+    use of_sql::do_snap::{SnapError, SnapshotMeta, SNAP_MAX_FILE_BYTES};
+
+    let tmp = tmpdir("overcap");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 3);
+
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let plc = Arc::new(ManifestDoPlacement::new(store.clone(), "c", 60_000, 5_000));
+    let sc = scope(class_dir.clone());
+    let lease = plc.acquire(&sc).unwrap();
+    let snap = upload_snapshot(
+        &store,
+        &plc,
+        &sc,
+        lease.epoch,
+        1,
+        &tmp.join("stage"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+
+    let manifest_key = snap_manifest_key(&sc.class_key, snap.epoch, snap.seq);
+    let body = of_objstore::block_on_store(store.get(&manifest_key))
+        .unwrap()
+        .unwrap()
+        .body;
+    let mut meta: SnapshotMeta = serde_json::from_slice(&body).unwrap();
+    meta.files[0].size = SNAP_MAX_FILE_BYTES + 1;
+    mem.corrupt(&manifest_key, serde_json::to_vec(&meta).unwrap());
+    for f in &meta.files {
+        let key = snap_file_key(&sc.class_key, snap.epoch, snap.seq, &f.path);
+        of_objstore::block_on_store(store.delete(&key)).unwrap();
+    }
+
+    std::fs::remove_dir_all(&class_dir).unwrap();
+    let err = restore_snapshot(&store, &snap, &sc, false, None).unwrap_err();
+    match err {
+        of_host::do_snapshot::DoSnapOp::Snap(SnapError::OverCap(_)) => {}
+        other => panic!("expected OverCap before any payload lookup, got {other:?}"),
+    }
+    assert!(
+        !tmp.join("class.restore-tmp").exists(),
+        "an over-cap manifest must be refused before the restore stage is created"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 /// A failed upload must not leak the staged full copy of the class.
 /// `seq` is `now_ms`, so every failed attempt stages under a fresh
 /// `snap-{class}-{seq}` name — without unconditional cleanup each
