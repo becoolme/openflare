@@ -1081,9 +1081,25 @@ fn http_transaction(
             let mut bytes = 0;
             for (id, body, ct, attempts, ts) in candidates {
                 if ct == "v8" {
-                    return Err(EngineError::Message(
-                        "HTTP pull cannot decode v8 messages".into(),
-                    ));
+                    // The HTTP pull wire format cannot carry v8 bodies. Quarantine
+                    // only this message: aborting the transaction would leave every
+                    // row unleased, so the same v8 row would be selected again on
+                    // each pull and block the queue indefinitely.
+                    let target: String = tx
+                        .query_row("SELECT v FROM _of_q_meta WHERE k='http_dlq'", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap_or_default();
+                    if !target.is_empty() {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO _of_q_http_outbox VALUES(?1,?2)",
+                            params![id, target],
+                        )?;
+                    } else {
+                        tx.execute("INSERT OR REPLACE INTO _of_q_dead SELECT id,body,content_type,created_at,attempts,?2,'HTTP pull cannot decode v8 messages' FROM _of_q_messages WHERE id=?1", params![id,now])?;
+                        tx.execute("DELETE FROM _of_q_messages WHERE id=?1", params![id])?;
+                    }
+                    continue;
                 }
                 if attempts > max_retries {
                     let target: String = tx
