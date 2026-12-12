@@ -571,6 +571,136 @@ fn http_protocol(version: axum::http::Version) -> &'static str {
     }
 }
 
+/// Reloadable preview-token verifier (issue #685).
+///
+/// The key is loaded from `[preview] tokenSecretFile` at startup, but
+/// the file is the rotation mechanism: rotating the signing key
+/// rewrites it, and a running host must stop accepting tokens minted
+/// under the old key (and start accepting tokens minted under the new
+/// one) without a restart. So every preview request stats the file
+/// and, when its fingerprint changed (mtime/length/inode/mode — an
+/// atomic rewrite changes the inode, a chmod changes the mode),
+/// re-loads and re-validates it through
+/// [`crate::config::load_preview_token_key`]. A missing, unreadable,
+/// malformed or wrongly-moded file CLEARS the key (fail closed: every
+/// preview request is then a 403) instead of keeping the startup key;
+/// the next request retries, so restoring a valid file re-enables
+/// previews. A static key installed with `set_preview_auth` (tests,
+/// embedding) has no file to watch and is used as-is until replaced.
+#[derive(Default)]
+struct PreviewAuth {
+    inner: Mutex<PreviewAuthInner>,
+}
+
+#[derive(Default)]
+struct PreviewAuthInner {
+    /// Key file to watch for rotation; `None` for a static key.
+    path: Option<std::path::PathBuf>,
+    /// Currently trusted verification key; `None` = previews closed.
+    key: Option<preview_token::PreviewTokenKey>,
+    /// Fingerprint of the file `key` was loaded from (or of the bad
+    /// file that cleared it, so a broken rotation is not re-read on
+    /// every request — any later change re-triggers the reload).
+    fingerprint: Option<PreviewAuthFingerprint>,
+}
+
+/// Change detector for the key file: everything `stat` reports that a
+/// rotation (rewrite, replace, chmod, delete-then-recreate) changes.
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewAuthFingerprint {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    /// Inode on unix (atomic rename replaces it); 0 elsewhere.
+    inode: u64,
+    /// Permission bits on unix; 0 elsewhere.
+    mode: u32,
+}
+
+impl PreviewAuth {
+    fn fingerprint(path: &std::path::Path) -> std::io::Result<PreviewAuthFingerprint> {
+        let meta = std::fs::metadata(path)?;
+        #[cfg(unix)]
+        let (inode, mode) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            (meta.ino(), meta.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let (inode, mode) = (0u64, 0u32);
+        Ok(PreviewAuthFingerprint {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            inode,
+            mode,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PreviewAuthInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Install (or replace) a static key with no file to watch.
+    fn set_static(&self, key: Option<preview_token::PreviewTokenKey>) {
+        let mut inner = self.lock();
+        inner.path = None;
+        inner.key = key;
+        inner.fingerprint = None;
+    }
+
+    /// Install the startup key together with its file: from now on the
+    /// file is re-validated on every preview request and a rotation
+    /// takes effect without a restart.
+    fn set_file(&self, path: std::path::PathBuf, key: preview_token::PreviewTokenKey) {
+        let fingerprint = Self::fingerprint(&path).ok();
+        let mut inner = self.lock();
+        inner.path = Some(path);
+        inner.key = Some(key);
+        inner.fingerprint = fingerprint;
+    }
+
+    /// The currently trusted key, reloading the file first when it
+    /// changed. `None` (previews closed) when no key is configured or
+    /// the file no longer validates — never the stale startup key.
+    fn current_key(&self) -> Option<preview_token::PreviewTokenKey> {
+        let mut inner = self.lock();
+        let Some(path) = inner.path.clone() else {
+            return inner.key.clone();
+        };
+        match Self::fingerprint(&path) {
+            Ok(fingerprint) if inner.fingerprint.as_ref() == Some(&fingerprint) => {
+                inner.key.clone()
+            }
+            Ok(fingerprint) => match crate::config::load_preview_token_key(&path) {
+                Ok(key) => {
+                    inner.key = Some(key.clone());
+                    inner.fingerprint = Some(fingerprint);
+                    Some(key)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "preview token secret reload failed; previews stay closed until a valid key file is restored"
+                    );
+                    inner.key = None;
+                    inner.fingerprint = Some(fingerprint);
+                    None
+                }
+            },
+            Err(_) => {
+                if inner.key.is_some() {
+                    tracing::warn!(
+                        "preview token secret file is gone; previews stay closed until a valid key file is restored"
+                    );
+                }
+                inner.key = None;
+                inner.fingerprint = None;
+                None
+            }
+        }
+    }
+}
+
 /// Shared ingress state.
 pub struct IngressState {
     /// Test instrumentation (`#[doc(hidden)]`): when set, the next
@@ -620,11 +750,12 @@ pub struct IngressState {
     /// route table's single-worker catch-all target. Production
     /// configs never set it — `RouteTable::lookup` stays exact-match.
     dev_catch_all: Arc<AtomicBool>,
-    /// PREVIEW ACCESS: HMAC key for signed preview tokens, resolved once
-    /// from `[preview] tokenSecretFile`. `None` means preview routing is
-    /// off; if a preview route still exists (a bug), every request 403s
-    /// rather than serving anonymously.
-    preview_auth: std::sync::OnceLock<preview_token::PreviewTokenKey>,
+    /// PREVIEW ACCESS: reloadable HMAC verifier for signed preview
+    /// tokens, resolved from `[preview] tokenSecretFile` and re-loaded
+    /// when that file rotates (see [`PreviewAuth`]). No trusted key
+    /// means preview routing is off; if a preview route still exists
+    /// (a bug), every request 403s rather than serving anonymously.
+    preview_auth: Arc<PreviewAuth>,
     /// Workers Cache (`[cache]`): per-pod ingress response cache. Always
     /// constructed; only consulted for routes whose snapshot enables it.
     wc: Arc<crate::wc::Store>,
@@ -685,7 +816,7 @@ impl IngressState {
             ws_max_per_tenant: WS_DEFAULT_MAX_PER_TENANT,
             logs: std::sync::OnceLock::new(),
             dev_catch_all: Arc::new(AtomicBool::new(false)),
-            preview_auth: std::sync::OnceLock::new(),
+            preview_auth: Arc::new(PreviewAuth::default()),
             wc: Arc::new(crate::wc::Store::new()),
             flights: crate::wc::Flights::default(),
             traffic: crate::traffic::TrafficAnalytics::new(Default::default()),
@@ -694,12 +825,28 @@ impl IngressState {
         })
     }
 
-    /// Attach the preview-token verifier (once; later calls are ignored).
-    /// `None` keeps preview access closed.
+    /// Attach a static preview-token verifier. Later calls REPLACE the
+    /// previous key (`None` closes previews) — a rotation must never be
+    /// silently ignored. The running host uses
+    /// [`Self::set_preview_auth_file`] instead, which additionally
+    /// watches the key file for rotations.
     pub fn set_preview_auth(&self, key: Option<preview_token::PreviewTokenKey>) {
-        if let Some(key) = key {
-            let _ = self.preview_auth.set(key);
-        }
+        self.preview_auth.set_static(key);
+    }
+
+    /// Attach the preview-token verifier loaded from
+    /// `[preview] tokenSecretFile`: `key` is the startup-validated key
+    /// and `path` is watched on every preview request, so rewriting
+    /// the file (key rotation) revokes outstanding tokens and enables
+    /// freshly minted ones without a host restart. A file that stops
+    /// validating closes previews (fail closed) until a valid file is
+    /// restored.
+    pub fn set_preview_auth_file(
+        &self,
+        path: std::path::PathBuf,
+        key: preview_token::PreviewTokenKey,
+    ) {
+        self.preview_auth.set_file(path, key);
     }
 
     /// Attach the dev-mode catch-all switch (once; default off).
@@ -785,7 +932,7 @@ impl IngressState {
                 None => std::sync::OnceLock::new(),
             },
             dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -826,7 +973,7 @@ impl IngressState {
                 None => std::sync::OnceLock::new(),
             },
             dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -867,7 +1014,7 @@ impl IngressState {
                 None => std::sync::OnceLock::new(),
             },
             dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -909,7 +1056,7 @@ impl IngressState {
                 None => std::sync::OnceLock::new(),
             },
             dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -957,7 +1104,7 @@ impl IngressState {
                 None => std::sync::OnceLock::new(),
             },
             dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -1370,9 +1517,12 @@ fn authorize_preview(
     req: &mut Request,
     binding: &PreviewBinding,
 ) -> Result<Option<String>, IngressError> {
+    // Re-loads (and re-validates) the key file when it rotated since
+    // the previous preview request, and fails closed when it no
+    // longer validates — a revoked key never keeps verifying.
     let key = state
         .preview_auth
-        .get()
+        .current_key()
         .ok_or(IngressError::PreviewForbidden("preview_auth_unconfigured"))?;
     let now = chrono::Utc::now().timestamp().max(0) as u64;
 
@@ -3349,6 +3499,100 @@ mod platform_code_tests {
         ] {
             assert_eq!(e.platform_code(), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod preview_auth_rotation_tests {
+    //! Issue #685: the preview-token key file is the rotation mechanism.
+    //! A running host must stop trusting tokens minted under the old
+    //! key once the file is rewritten, and must fail closed (never keep
+    //! the stale key) when the file is deleted or stops validating.
+
+    use super::*;
+
+    fn key(seed: u8) -> preview_token::PreviewTokenKey {
+        preview_token::PreviewTokenKey::from_signing_seed(&[seed; 32])
+    }
+
+    fn write_key(path: &std::path::Path, key: &preview_token::PreviewTokenKey) {
+        of_securefs::atomic_write(path, key.to_hex().as_bytes(), 0o600).unwrap();
+    }
+
+    fn token_for(key: &preview_token::PreviewTokenKey) -> String {
+        key.mint("of_v", "w_1", 2_000)
+    }
+
+    fn verifies(auth: &PreviewAuth, token: &str) -> bool {
+        auth.current_key()
+            .is_some_and(|k| k.verify("of_v", "w_1", token, 1_000).is_ok())
+    }
+
+    #[test]
+    fn rotating_the_key_file_revokes_outstanding_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview-token.secret");
+        let old = key(3);
+        write_key(&path, &old);
+        let auth = PreviewAuth::default();
+        auth.set_file(path.clone(), old.clone());
+        let old_token = token_for(&old);
+        assert!(verifies(&auth, &old_token), "startup key verifies");
+
+        // Rotation (the `of-local` rewrite after a signing-key change):
+        // the old token stops verifying and the new key's tokens work,
+        // with no reinstall/restart of the verifier.
+        let new = key(9);
+        write_key(&path, &new);
+        assert!(
+            !verifies(&auth, &old_token),
+            "a token minted under the rotated-out key must be revoked"
+        );
+        let new_token = token_for(&new);
+        assert!(verifies(&auth, &new_token), "rotated-in key verifies");
+
+        // Deleted file: fail closed, never fall back to the last key.
+        std::fs::remove_file(&path).unwrap();
+        assert!(auth.current_key().is_none());
+        assert!(!verifies(&auth, &new_token));
+
+        // Restoring a valid file re-enables previews on the next request.
+        write_key(&path, &new);
+        assert!(verifies(&auth, &new_token));
+
+        // Malformed replacement: fail closed as well.
+        of_securefs::atomic_write(&path, b"not-a-key", 0o600).unwrap();
+        assert!(auth.current_key().is_none());
+        assert!(!verifies(&auth, &new_token));
+
+        // World-readable replacement: fail closed; fixing the mode
+        // (a fingerprint change) re-enables previews.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write_key(&path, &new);
+            assert!(verifies(&auth, &new_token));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(auth.current_key().is_none(), "0644 key must be refused");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(verifies(&auth, &new_token));
+        }
+    }
+
+    #[test]
+    fn a_static_key_can_be_replaced_and_cleared() {
+        // Regression shape of the old OnceLock: a later install must
+        // take effect, not be silently ignored.
+        let old = key(3);
+        let new = key(9);
+        let auth = PreviewAuth::default();
+        auth.set_static(Some(old.clone()));
+        assert!(verifies(&auth, &token_for(&old)));
+        auth.set_static(Some(new.clone()));
+        assert!(!verifies(&auth, &token_for(&old)));
+        assert!(verifies(&auth, &token_for(&new)));
+        auth.set_static(None);
+        assert!(auth.current_key().is_none());
     }
 }
 

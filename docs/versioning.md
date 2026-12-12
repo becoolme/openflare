@@ -165,6 +165,11 @@ tokenSecretFile = "/data/keys/preview-token.secret"
   hex chars. A configured-but-unreadable/malformed/world-readable file
   fails host startup; a domain with NO `tokenSecretFile` leaves preview
   serving **off** (a warning is logged). There is no anonymous mode.
+  The running host re-checks the file on every preview request and
+  re-loads it when it changes, so a rotated key takes effect without a
+  restart; a file that is deleted or stops validating closes previews
+  (403) until a valid file is restored — the previous key is never
+  kept.
 - The host derives every preview hostname itself; the suffix is never
   read from a snapshot, a worker config or a request.
 - `of-local` reads the **same file** only to report `previewUrl` in the
@@ -222,7 +227,11 @@ MAC input: "openflare.preview-token.v1\n<versionId>\n<workerId>\n<expiresAt>"
   as `<root>/keys/preview-token.secret` (`0600`) so `of-host` can verify
   without holding the Ed25519 seed. Rotating the signing key invalidates
   every outstanding token — the only revocation mechanism (tokens are
-  stateless and cannot be revoked individually).
+  stateless and cannot be revoked individually). The running host
+  re-reads the file when it changes, so the revocation takes effect on
+  the next preview request with no `of-host` restart; deleting the
+  file (or leaving an invalid one) closes previews until a valid key
+  file is restored.
 - **Binding**: the host recomputes the MAC from the route it already
   resolved and the expiry field inside the token. Neither the version id
   nor the worker id is parsed out of attacker input, so a token cannot
@@ -612,7 +621,10 @@ write the active pointer.
   (cookie-only subresource request succeeds); production needs no token;
   a domain without a token secret stays closed (404, `previewUrl: null`)
   even with a valid token; the active version's preview host is gated
-  too.
+  too; rotating `tokenSecretFile` on the running host revokes
+  outstanding tokens and accepts tokens minted under the new key, and a
+  deleted/invalid key file closes previews (fail closed) until a valid
+  file is restored.
 - Real-machine compose acceptance in `scripts/e2e-versioning.sh`: brings
   up `deploy/standalone` with a pinned real workerd, enables
   `[preview] domain` + `tokenSecretFile`, then drives one worker through
