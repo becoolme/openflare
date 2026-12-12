@@ -108,7 +108,16 @@ impl ListBounds {
         }
     }
 }
+/// Single-object in-memory bound: applies to buffered puts and to buffered
+/// reads (`get`, and the length `get_range` may return). Streaming paths
+/// (`get_to_file`, multipart `put_file`) are not subject to it.
 const MAX_OBJECT_BYTES: usize = 256 * 1024 * 1024;
+/// Cap on one S3 XML response body (a ListObjectsV2 page, a multipart
+/// initiate/complete answer). A list page holds at most [`LIST_PAGE_KEYS`]
+/// keys (at most 1024 bytes each by `validate_key`) plus per-entry XML
+/// overhead, so 16 MiB is generous headroom while still refusing a backend
+/// that streams an unbounded XML body into memory.
+const MAX_XML_BYTES: u64 = 16 * 1024 * 1024;
 /// Files at or below this size are uploaded with one buffered PUT (a single
 /// round trip, at most this much memory). Larger files stream through the
 /// multipart API in bounded part-sized chunks, so the memory ceiling does not
@@ -356,10 +365,7 @@ impl S3Store {
         if !(200..300).contains(&status) {
             return Err(status_err(status));
         }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| StoreError::unavailable(true, format!("create multipart body: {e}")))?;
+        let bytes = read_body_bounded(resp, MAX_XML_BYTES, "create multipart body").await?;
         let parsed: InitiateMultipartUploadResult = xml_from_str(
             std::str::from_utf8(&bytes)
                 .map_err(|_| StoreError::Corrupt("create multipart xml not utf8".into()))?,
@@ -454,10 +460,7 @@ impl S3Store {
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim_matches('"').to_string());
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| StoreError::unavailable(true, format!("complete multipart body: {e}")))?;
+        let bytes = read_body_bounded(resp, MAX_XML_BYTES, "complete multipart body").await?;
         let parsed: CompleteMultipartUploadResult = xml_from_str(
             std::str::from_utf8(&bytes)
                 .map_err(|_| StoreError::Corrupt("complete multipart xml not utf8".into()))?,
@@ -492,7 +495,7 @@ impl S3Store {
             body: Vec::new(),
         };
         if let Ok(resp) = self.send(req).await {
-            let _ = resp.bytes().await;
+            let _ = read_body_bounded(resp, MAX_XML_BYTES, "abort multipart body").await;
         }
     }
 
@@ -677,6 +680,94 @@ fn status_err(status: u16) -> StoreError {
     }
 }
 
+fn content_length_of(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+}
+
+/// Read a whole response body under a hard cap, mirroring the provider S3
+/// client (`of-provider/src/r2/s3.rs`): refuse a declared `Content-Length`
+/// over the cap before reading anything, then stream chunk by chunk and
+/// refuse as soon as the accumulated bytes pass the cap (a backend whose
+/// declared length lies, or that sends no length at all, is still bounded).
+/// Oversize is non-retryable: re-reading the same body would only spend the
+/// same memory again. Transport failures stay retryable.
+async fn read_body_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: u64,
+    context: &str,
+) -> Result<Vec<u8>, StoreError> {
+    if let Some(cl) = content_length_of(resp.headers()) {
+        if cl > max_bytes {
+            return Err(StoreError::unavailable(
+                false,
+                format!("{context} too large: content-length {cl} exceeds {max_bytes} bytes"),
+            ));
+        }
+    }
+    let mut body = Vec::new();
+    loop {
+        let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| StoreError::unavailable(true, format!("{context}: {e}")))?
+        else {
+            break;
+        };
+        if body.len() as u64 + chunk.len() as u64 > max_bytes {
+            return Err(StoreError::unavailable(
+                false,
+                format!("{context} too large: exceeds {max_bytes} bytes"),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Stream a ranged response down to at most `len` stored bytes: discard the
+/// first `skip` bytes without storing them (a backend that ignored the
+/// `Range` header and answered 200 sends the whole object from byte 0), store
+/// the next `len` bytes, and stop reading as soon as the slice is complete --
+/// the rest of a multi-GiB body is never buffered. Memory is therefore
+/// bounded by the caller's requested `len`, not by the object's size, and a
+/// body that ends early yields the short tail (the trait contract), never a
+/// zero-filled pad.
+async fn read_range_bounded(
+    mut resp: reqwest::Response,
+    skip: u64,
+    len: u64,
+    capacity_hint: u64,
+    context: &str,
+) -> Result<Vec<u8>, StoreError> {
+    let capacity = capacity_hint.min(len).min(usize::MAX as u64) as usize;
+    let mut body = Vec::with_capacity(capacity);
+    let mut remaining_skip = skip;
+    while (body.len() as u64) < len {
+        let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| StoreError::unavailable(true, format!("{context}: {e}")))?
+        else {
+            break;
+        };
+        let mut slice = &chunk[..];
+        if remaining_skip > 0 {
+            let skipped = remaining_skip.min(slice.len() as u64) as usize;
+            slice = &slice[skipped..];
+            remaining_skip -= skipped as u64;
+        }
+        if slice.is_empty() {
+            continue;
+        }
+        let take = slice.len().min((len - body.len() as u64) as usize);
+        body.extend_from_slice(&slice[..take]);
+    }
+    Ok(body)
+}
+
 impl S3Store {
     /// Shared ListObjectsV2 walk (RV-R28 #3): `start_after` maps to
     /// the S3 `start-after` param (exclusive resume cursor) and
@@ -774,10 +865,7 @@ impl S3Store {
             if !resp.status().is_success() {
                 return Err(status_err(resp.status().as_u16()));
             }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| StoreError::unavailable(true, format!("list body: {e}")))?;
+            let bytes = read_body_bounded(resp, MAX_XML_BYTES, "list body").await?;
             let page: ListBucketResult = xml_from_str(
                 std::str::from_utf8(&bytes)
                     .map_err(|_| StoreError::Corrupt("list xml not utf8".into()))?,
@@ -882,11 +970,14 @@ impl ObjectStore for S3Store {
                 .unwrap_or_default()
                 .trim_matches('"')
                 .to_string();
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| StoreError::unavailable(true, format!("body: {e}")))?
-                .to_vec();
+            // Buffered reads are capped at the single-object bound (the
+            // same bound `put_raw` enforces on writes): a backend streaming
+            // a larger object into `get` is refused -- by its declared
+            // Content-Length when it sends one, otherwise as soon as the
+            // accumulated bytes pass the cap -- instead of materializing
+            // the whole body in memory. Large snapshots go through
+            // `get_to_file`, which streams to disk.
+            let body = read_body_bounded(resp, MAX_OBJECT_BYTES as u64, "body").await?;
             Ok(Some(StoredObject {
                 meta: ObjectMeta {
                     etag,
@@ -903,16 +994,35 @@ impl ObjectStore for S3Store {
             .await
     }
 
-    /// RV-R31 #5: streaming download -- the body is written and hashed with sha256 as it arrives, so snapshots no longer
-    /// go wholly into memory (MAX_OBJECT_BYTES constrains put; the GET cap is
-    /// validated by the caller against the snapshot budget).
+    /// Ranged read: sends a `Range` header, then cuts exactly
+    /// `[start, start+len)` out of the streamed body (see
+    /// `read_range_bounded`), so the stored slice never exceeds the
+    /// requested length no matter what the backend sends.
     async fn get_range(
         &self,
         key: &str,
         start: u64,
         len: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        // The returned slice is buffered in memory, so a request wider than
+        // the single-object bound is refused before any request is sent --
+        // the caller asked for that allocation, and this is its ceiling.
+        if len > MAX_OBJECT_BYTES as u64 {
+            return Err(StoreError::unavailable(
+                false,
+                format!(
+                    "range too large: requested {len} bytes exceeds {} bytes",
+                    MAX_OBJECT_BYTES
+                ),
+            ));
+        }
         self.idempotent(|| async {
+            if len == 0 {
+                // A Range header cannot express an empty slice
+                // (`bytes=start-(start-1)` would be malformed); HEAD
+                // distinguishes a missing object from an empty result.
+                return Ok(self.head_raw(key).await?.map(|_| Vec::new()));
+            }
             let path = self.object_path(key)?;
             let end = start.saturating_add(len).saturating_sub(1);
             let req = SignedRequest {
@@ -927,18 +1037,60 @@ impl ObjectStore for S3Store {
             if status == 404 {
                 return Ok(None);
             }
-            // 206 partial content is the success path; some backends answer
-            // 200 with the whole object when len overshoots — slicing locally
-            // keeps the contract exact either way.
+            if status == 416 {
+                // The range starts past the end of the object: the trait
+                // contract returns the short tail (here empty), never an
+                // error.
+                return Ok(Some(Vec::new()));
+            }
             if !(200..300).contains(&status) {
                 return Err(status_err(status));
             }
-            let body = resp
-                .bytes()
-                .await
-                .map_err(|e| StoreError::unavailable(true, format!("range body: {e}")))?
-                .to_vec();
-            Ok(Some(body))
+            let declared = content_length_of(resp.headers());
+            // 206 partial content is the success path and its body already
+            // starts at `start`; some backends answer 200 with the whole
+            // object from byte 0 instead. Either way the slice is cut
+            // locally while streaming -- skipped bytes are discarded chunk
+            // by chunk, at most `len` bytes are stored, and reading stops
+            // once the slice is complete -- so a small range read can never
+            // materialize the whole object in memory.
+            if status == 206 {
+                // A 206 promises exactly the requested range: a declared
+                // length beyond it is a backend contract violation, refused
+                // before the body is read rather than silently truncated.
+                if let Some(cl) = declared {
+                    if cl > len {
+                        return Err(StoreError::unavailable(
+                            false,
+                            format!(
+                                "range body too large: content-length {cl} exceeds requested {len} bytes"
+                            ),
+                        ));
+                    }
+                }
+                let hint = declared.unwrap_or(len);
+                Ok(Some(
+                    read_range_bounded(resp, 0, len, hint, "range body").await?,
+                ))
+            } else if status == 200 {
+                if let Some(cl) = declared {
+                    if cl <= start {
+                        // The whole object ends at or before `start`: the
+                        // requested slice is empty without reading the body.
+                        return Ok(Some(Vec::new()));
+                    }
+                }
+                let hint = declared
+                    .map(|cl| cl.saturating_sub(start).min(len))
+                    .unwrap_or(len);
+                Ok(Some(
+                    read_range_bounded(resp, start, len, hint, "range body").await?,
+                ))
+            } else {
+                Ok(Some(
+                    read_range_bounded(resp, 0, len, len, "range body").await?,
+                ))
+            }
         })
         .await
     }
