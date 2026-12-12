@@ -5,10 +5,22 @@
 //! cannot name data outside it — cross-tenant references fail as unknown
 //! tables. The SQL surface is further constrained to exactly one read-only
 //! SELECT statement; everything else (DDL, DML, multi-statement, EXPLAIN into
-//! writer paths) is rejected before planning.
+//! writer paths) is rejected before planning. Table-valued functions are
+//! rejected anywhere in the statement, including nested subqueries, CTEs and
+//! set-operation arms: `read_parquet('...')` would otherwise bypass the table
+//! registry and read arbitrary keys (or cell host files through `file://`).
+//!
+//! Two more controls keep the structural prefix assumption true:
+//!
+//! - `tenant` is restricted to `[A-Za-z0-9_-]{1,64}` before it is turned into
+//!   a path segment, so a `..` (or `%2E%2E`) id can never reach the URL parser
+//!   and be normalized into a parent directory.
+//! - The object-store bridge carries the tenant's dataset prefix and refuses
+//!   reads and listings outside it, even if a planner bug ever asks for one.
 
-use datafusion::sql::sqlparser::ast::{SetExpr, Statement, TableFactor};
+use datafusion::sql::sqlparser::ast::{SetExpr, Statement, TableFactor, Visit, Visitor};
 use futures::StreamExt as _;
+use std::ops::ControlFlow;
 
 /// Hard caps — defense in depth on top of the memory/timeout bounds.
 pub const MAX_SQL_BYTES: usize = 16 * 1024;
@@ -97,23 +109,36 @@ pub fn validate_sql(sql: &str) -> Result<Statement, SqlRejection> {
                 SetExpr::SetOperation { .. } | SetExpr::Query(_) => {}
                 _ => return Err(SqlRejection::NotPlainSelect),
             }
-            // Every table factor must be a plain table name — no table-valued
-            // functions, no nested exotic sources beyond plain subselects
-            // (subselects are fine: they can only reference the registered
-            // tenant-scoped table anyway).
-            if let SetExpr::Select(sel) = query.body.as_ref() {
-                for t in &sel.from {
-                    if !matches!(
-                        t.relation,
-                        TableFactor::Table { .. } | TableFactor::Derived { .. }
-                    ) {
-                        return Err(SqlRejection::NotPlainSelect);
-                    }
-                }
+            // Every table factor anywhere in the statement must be a plain
+            // table name or a derived subquery — no table-valued functions
+            // (`read_parquet(...)`) and no exotic source kinds. The visitor
+            // walks the whole AST: nested subqueries, CTEs, set-operation
+            // arms, parenthesized queries and scalar subqueries.
+            if stmt.visit(&mut PlainTableSources).is_break() {
+                return Err(SqlRejection::NotPlainSelect);
             }
             Ok(stmt)
         }
         _ => Err(SqlRejection::NotASelect),
+    }
+}
+
+/// Rejects any table source that is not a plain relation or a derived
+/// subquery. A `TableFactor::Table` with `args` is a table-valued function
+/// (`read_parquet`, `read_csv`, ...), which datafusion would resolve against
+/// its own registry instead of the registered tenant table.
+struct PlainTableSources;
+
+impl Visitor for PlainTableSources {
+    type Break = ();
+
+    fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+        match factor {
+            TableFactor::Table { args: None, .. } | TableFactor::Derived { .. } => {
+                ControlFlow::Continue(())
+            }
+            _ => ControlFlow::Break(()),
+        }
     }
 }
 
@@ -123,8 +148,14 @@ pub fn validate_sql(sql: &str) -> Result<Statement, SqlRejection> {
 /// reads); the workspace standard is `of_objstore` (bounded retries, fs/s3
 /// backends, one client implementation). Read-only adapter — the query path
 /// never writes, and the write methods error rather than silently diverging.
+///
+/// The bridge is scoped to one tenant dataset prefix. Every read and listing
+/// must stay under that root, so even a planner bug that resolves an
+/// attacker-chosen key cannot reach another tenant (or the local
+/// filesystem).
 pub struct ObjStoreBridge {
     inner: std::sync::Arc<dyn of_objstore::ObjectStore>,
+    root: String,
 }
 
 impl std::fmt::Debug for ObjStoreBridge {
@@ -147,12 +178,41 @@ fn err_of(e: of_objstore::StoreError, path: &object_store::path::Path) -> object
 }
 
 impl ObjStoreBridge {
-    pub fn new(inner: std::sync::Arc<dyn of_objstore::ObjectStore>) -> Self {
-        Self { inner }
+    /// `root` is the tenant dataset prefix without a trailing slash, for
+    /// example `ae/<segment_encode(tenant)>/<dataset>`.
+    pub fn new(
+        inner: std::sync::Arc<dyn of_objstore::ObjectStore>,
+        root: impl Into<String>,
+    ) -> Self {
+        Self {
+            inner,
+            root: root.into(),
+        }
     }
 
     fn key_of(location: &object_store::path::Path) -> String {
         location.as_ref().to_string()
+    }
+
+    /// A key is in scope when it is the root itself or a descendant of it.
+    /// The separator check keeps `ae/t1/weather2` out of `ae/t1/weather`.
+    fn key_in_root(root: &str, key: &str) -> bool {
+        root.is_empty()
+            || key == root
+            || key
+                .strip_prefix(root)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }
+
+    fn in_scope(&self, key: &str) -> bool {
+        Self::key_in_root(&self.root, key)
+    }
+
+    fn out_of_scope(&self, key: &str) -> object_store::Error {
+        object_store::Error::Generic {
+            store: "of-objstore",
+            source: format!("{key}: outside tenant dataset scope").into(),
+        }
     }
 }
 
@@ -185,6 +245,9 @@ impl object_store::ObjectStore for ObjStoreBridge {
         options: object_store::GetOptions,
     ) -> object_store::Result<object_store::GetResult> {
         let key = Self::key_of(location);
+        if !self.in_scope(&key) {
+            return Err(self.out_of_scope(&key));
+        }
         let meta = self
             .inner
             .head(&key)
@@ -279,10 +342,20 @@ impl object_store::ObjectStore for ObjStoreBridge {
         prefix: Option<&object_store::path::Path>,
     ) -> futures::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>> {
         let inner = self.inner.clone();
+        let root = self.root.clone();
         let key_prefix = prefix.map(Self::key_of).unwrap_or_default();
+        if !self.in_scope(&key_prefix) {
+            let label = if key_prefix.is_empty() {
+                "<store root>"
+            } else {
+                key_prefix.as_str()
+            };
+            return futures::stream::once(futures::future::ready(Err(self.out_of_scope(label))))
+                .boxed();
+        }
         futures::stream::unfold(
-            (inner, key_prefix, None::<String>, true),
-            |(inner, prefix, cursor, first)| async move {
+            (inner, root, key_prefix, None::<String>, true),
+            |(inner, root, prefix, cursor, first)| async move {
                 if !first && cursor.is_none() {
                     return None;
                 }
@@ -298,7 +371,7 @@ impl object_store::ObjectStore for ObjStoreBridge {
                                 store: "of-objstore",
                                 source: e.to_string().into(),
                             }),
-                            (inner, prefix, None, false),
+                            (inner, root, prefix, None, false),
                         ))
                     }
                 };
@@ -310,6 +383,9 @@ impl object_store::ObjectStore for ObjStoreBridge {
                 let metas: Vec<object_store::ObjectMeta> = page
                     .entries
                     .into_iter()
+                    // Defense in depth: never surface a key outside the
+                    // tenant dataset root, even if a backend over-lists.
+                    .filter(|e| ObjStoreBridge::key_in_root(&root, &e.key))
                     .map(|e| object_store::ObjectMeta {
                         location: object_store::path::Path::from(e.key),
                         last_modified: chrono::DateTime::default(),
@@ -318,7 +394,7 @@ impl object_store::ObjectStore for ObjStoreBridge {
                         version: None,
                     })
                     .collect();
-                Some((Ok(metas), (inner, prefix, next_cursor, false)))
+                Some((Ok(metas), (inner, root, prefix, next_cursor, false)))
             },
         )
         .flat_map(|batch| match batch {
@@ -354,11 +430,23 @@ pub struct AeQueryResult {
 }
 
 pub const MAX_DATASET_LEN: usize = 256;
+/// Tenant ids are path segments in the object-store layout, so the charset is
+/// restricted to characters `segment_encode` leaves untouched. In particular
+/// this rules out `.` / `..`, which a URL parser would normalize away and
+/// turn `ae/<tenant>/<dataset>` into another prefix.
+pub const MAX_TENANT_LEN: usize = 64;
 
 fn valid_dataset(d: &str) -> bool {
     !d.is_empty()
         && d.len() <= MAX_DATASET_LEN
         && d.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn valid_tenant(t: &str) -> bool {
+    !t.is_empty()
+        && t.len() <= MAX_TENANT_LEN
+        && t.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
 /// Execute one decoded op. The tenant must already be authenticated by the
@@ -468,7 +556,7 @@ pub async fn execute_query_op(
 ) -> Result<AeQueryResult, String> {
     let p: AeQueryPayload =
         serde_json::from_value(payload).map_err(|_| "malformed payload".to_string())?;
-    if p.tenant.is_empty() || p.tenant.len() > 512 {
+    if !valid_tenant(&p.tenant) {
         return Err("invalid tenant".into());
     }
     if !valid_dataset(&p.dataset) {
@@ -521,11 +609,20 @@ async fn run_query_classified(
     dataset: &str,
     sql: &str,
 ) -> Result<QueryOutput, QueryFail> {
+    // Re-check here as well as at the op boundary: every caller gets the
+    // same guarantee, and the prefix below is only built from validated,
+    // path-safe segments.
+    if !valid_tenant(tenant) {
+        return Err(QueryFail::Failed("invalid tenant".into()));
+    }
+    if !valid_dataset(dataset) {
+        return Err(QueryFail::Failed("invalid dataset".into()));
+    }
     validate_sql(sql).map_err(|e| QueryFail::Failed(e.to_string()))?;
     let seg = of_securefs::segment_encode(tenant);
     let prefix = format!("ae/{seg}/{dataset}");
     let bridge: std::sync::Arc<dyn object_store::ObjectStore> =
-        std::sync::Arc::new(ObjStoreBridge::new(store));
+        std::sync::Arc::new(ObjStoreBridge::new(store, prefix.clone()));
     run_query_inner(bridge, &prefix, dataset, sql, MAX_MEMORY_BYTES).await
 }
 
@@ -946,7 +1043,7 @@ mod tests {
             .await
             .unwrap();
         let bridge: std::sync::Arc<dyn object_store::ObjectStore> =
-            std::sync::Arc::new(ObjStoreBridge::new(store));
+            std::sync::Arc::new(ObjStoreBridge::new(store, format!("ae/{seg}/weather")));
         let prefix = format!("ae/{seg}/weather");
         // 1 KiB pool — the 1000-group aggregation cannot fit.
         let err = run_query_inner(
@@ -1002,6 +1099,167 @@ mod tests {
             .await
             .unwrap_err()
             .contains("SELECT"));
+    }
+
+    #[test]
+    fn rejects_table_functions_in_every_nested_position() {
+        // read_parquet is resolved by datafusion's own function registry and
+        // would bypass the registered tenant table entirely. The rejection
+        // must follow the AST everywhere a query can hide a FROM clause.
+        for sql in [
+            "SELECT * FROM read_parquet('/etc/passwd')",
+            "SELECT * FROM read_parquet('ae/other/weather/dt=2026-01-02/part.parquet')",
+            "SELECT * FROM weather JOIN read_parquet('x') ON true",
+            "SELECT * FROM (SELECT * FROM read_parquet('x'))",
+            "SELECT 1 UNION ALL SELECT * FROM read_parquet('x')",
+            "SELECT 1 EXCEPT SELECT * FROM read_parquet('x')",
+            "(SELECT * FROM read_parquet('x'))",
+            "SELECT (SELECT count(*) FROM read_parquet('x'))",
+            "SELECT * FROM weather WHERE double1 IN (SELECT double1 FROM read_parquet('x'))",
+            "SELECT * FROM weather WHERE EXISTS (SELECT 1 FROM read_parquet('x'))",
+            "WITH x AS (SELECT * FROM read_parquet('x')) SELECT * FROM x",
+            "SELECT * FROM TABLE(read_parquet('x'))",
+            "SELECT * FROM UNNEST([1, 2])",
+        ] {
+            assert_eq!(
+                validate_sql(sql).unwrap_err(),
+                SqlRejection::NotPlainSelect,
+                "sql: {sql}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_nested_plain_sources() {
+        for sql in [
+            "SELECT * FROM (SELECT * FROM weather) t",
+            "SELECT 1 UNION ALL SELECT 1",
+            "WITH x AS (SELECT * FROM weather) SELECT * FROM x",
+            "SELECT * FROM weather w JOIN weather w2 ON w.index1 = w2.index1",
+            "SELECT * FROM weather WHERE double1 IN (SELECT double1 FROM weather)",
+        ] {
+            assert!(validate_sql(sql).is_ok(), "sql: {sql}");
+        }
+    }
+
+    #[test]
+    fn tenant_charset_and_length() {
+        assert!(valid_tenant("team-1"));
+        assert!(valid_tenant("t1"));
+        assert!(valid_tenant(&"a".repeat(MAX_TENANT_LEN)));
+        for bad in [
+            "",
+            ".",
+            "..",
+            "%2E%2E",
+            "a/b",
+            "a\\b",
+            "team 1",
+            "team.1",
+            "team:1",
+            &"a".repeat(MAX_TENANT_LEN + 1),
+        ] {
+            assert!(!valid_tenant(bad), "tenant: {bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rejects_dot_dot_tenant_before_any_lookup() {
+        // `..` used to be percent-encoded and then normalized away by the URL
+        // parser, turning the listing prefix into `ae/` (every tenant). The
+        // tenant segment must now fail validation before a store is touched.
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        for tenant in ["..", ".", "%2E%2E", "../t1", "t1/../t2"] {
+            let err = run_query(store.clone(), tenant, "ae", "SELECT * FROM ae")
+                .await
+                .unwrap_err();
+            assert_eq!(err, "invalid tenant", "tenant: {tenant}");
+        }
+        let bad = serde_json::json!({"tenant":"..","dataset":"ae","sql":"SELECT * FROM ae"});
+        assert_eq!(
+            execute_query_op(&store, bad).await.unwrap_err(),
+            "invalid tenant"
+        );
+    }
+
+    #[tokio::test]
+    async fn bridge_refuses_reads_and_listings_outside_root() {
+        use object_store::ObjectStore as _;
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let root = format!("ae/{}/weather", of_securefs::segment_encode("t1"));
+        let own = format!("{root}/dt=2026-01-02/part-own.parquet");
+        let other = format!(
+            "ae/{}/weather/dt=2026-01-02/part-other.parquet",
+            of_securefs::segment_encode("t2")
+        );
+        let sibling = format!("{root}2/dt=2026-01-02/part.parquet");
+        for key in [&own, &other, &sibling] {
+            store.put(key, &[]).await.unwrap();
+        }
+        let bridge: std::sync::Arc<dyn object_store::ObjectStore> =
+            std::sync::Arc::new(ObjStoreBridge::new(store.clone(), root.clone()));
+
+        // Own keys read fine.
+        bridge
+            .get_opts(
+                &object_store::path::Path::from(own.clone()),
+                object_store::GetOptions::default(),
+            )
+            .await
+            .expect("own key is readable");
+
+        // Another tenant's key, and a sibling dataset sharing the root as a
+        // string prefix, are both refused before the backend is queried.
+        for key in [&other, &sibling] {
+            let err = bridge
+                .get_opts(
+                    &object_store::path::Path::from(key.clone()),
+                    object_store::GetOptions::default(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("outside tenant dataset scope"),
+                "key: {key}, err: {err}"
+            );
+        }
+
+        // Listing a broader prefix is refused, and listing the root exposes
+        // only keys under it.
+        let mut broader = bridge.list(Some(&object_store::path::Path::from("ae")));
+        assert!(broader.next().await.unwrap().is_err());
+        let listed: Vec<String> = bridge
+            .list(Some(&object_store::path::Path::from(root.clone())))
+            .map(|r| r.unwrap().location.to_string())
+            .collect()
+            .await;
+        assert_eq!(listed, vec![own]);
+    }
+
+    #[tokio::test]
+    async fn rejects_table_function_bypass_before_reading() {
+        // The exact audit path: a table function naming a key outside the
+        // caller's dataset. Validation must refuse the statement before any
+        // object is looked up, even though the target part exists.
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let other = format!(
+            "ae/{}/weather/dt=2026-01-02/part.parquet",
+            of_securefs::segment_encode("t2")
+        );
+        store.put(&other, b"not parquet").await.unwrap();
+        for sql in [
+            format!("SELECT * FROM read_parquet('{other}')"),
+            "SELECT * FROM read_parquet('file:///etc/passwd')".to_string(),
+            "SELECT * FROM (SELECT * FROM read_parquet('/etc/passwd'))".to_string(),
+        ] {
+            let err = run_query(store.clone(), "t1", "weather", &sql)
+                .await
+                .unwrap_err();
+            assert_eq!(err, "only plain SELECT queries are allowed", "sql: {sql}");
+        }
     }
 
     #[test]
