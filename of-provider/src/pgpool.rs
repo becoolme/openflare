@@ -17,6 +17,13 @@
 //!   connection after the client leaves.
 //! - `max_connections` bounds live backend sockets **per process**. With
 //!   `N` replicas the cluster-wide ceiling is `N × max_connections`.
+//! - One tenant may hold at most `max_connections_per_tenant` of those
+//!   sockets (idle + in use, across all of its pool keys; default half
+//!   of `max_connections` rounded up). A tenant at its share queues
+//!   without holding a global slot and is denied after
+//!   `acquire_timeout_ms`, so a single binding can never exhaust the
+//!   shared pool for other tenants (#652). Reusing one of the tenant's
+//!   own idle sockets needs no new share and is always allowed.
 //! - Acquisition beyond the cap is queued for at most
 //!   `acquire_timeout_ms`, then denied (`AcquireError::Timeout`) — never
 //!   unbounded waiting.
@@ -34,7 +41,7 @@
 //! connection, which is expected and never a correctness problem.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::io::{ReadHalf, WriteHalf};
@@ -130,7 +137,8 @@ impl CloseReason {
 /// connection).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcquireError {
-    /// `max_connections` reached and nothing freed up within
+    /// `max_connections` reached, or the tenant already holds its
+    /// per-tenant share, and nothing freed up within
     /// `acquire_timeout_ms`.
     Timeout,
     /// Dialling/authenticating a replacement backend failed.
@@ -146,6 +154,8 @@ pub struct PooledConn {
     opened: Instant,
     /// Holds one `max_connections` slot for the socket's lifetime.
     _permit: OwnedSemaphorePermit,
+    /// Holds one per-tenant share slot for the socket's lifetime.
+    _tenant_slot: TenantSlot,
 }
 
 impl PooledConn {
@@ -187,11 +197,35 @@ struct IdleConn {
     opened: Instant,
     idle_since: Instant,
     _permit: OwnedSemaphorePermit,
+    _tenant_slot: TenantSlot,
 }
 
 #[derive(Default)]
 struct PoolState {
     idle: HashMap<PoolKey, Vec<IdleConn>>,
+}
+
+/// One tenant's share of the pool, held for a backend socket's whole
+/// lifetime (in use and while parked idle). Dropping the slot — socket
+/// closed, discarded, reaped, evicted, or a checked-out connection
+/// dropped without checkin — releases the share and wakes queued
+/// acquisitions.
+///
+/// The count lives behind its own mutex, separate from
+/// [`ConnectionPool::state`]: idle sockets are dropped while the state
+/// lock is held (reaper, tenant eviction, expiry on checkout), so the
+/// drop path must never lock the state or republish gauges from here.
+struct TenantSlot {
+    pool: Weak<ConnectionPool>,
+    tenant: String,
+}
+
+impl Drop for TenantSlot {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.release_tenant_slot(&self.tenant);
+        }
+    }
 }
 
 /// Per-process session pool over `max_connections` backend sockets.
@@ -205,6 +239,9 @@ pub struct ConnectionPool {
     /// signal).
     notify: tokio::sync::Notify,
     state: Mutex<PoolState>,
+    /// Live sockets (idle + in use) reserved per tenant. Separate
+    /// from `state` (see [`TenantSlot`]).
+    tenant_live: Mutex<HashMap<String, usize>>,
     #[cfg(test)]
     allow_private_origin: bool,
 }
@@ -220,6 +257,7 @@ impl ConnectionPool {
             sem,
             notify: tokio::sync::Notify::new(),
             state: Mutex::new(PoolState::default()),
+            tenant_live: Mutex::new(HashMap::new()),
             #[cfg(test)]
             allow_private_origin: false,
         });
@@ -236,6 +274,7 @@ impl ConnectionPool {
             sem,
             notify: tokio::sync::Notify::new(),
             state: Mutex::new(PoolState::default()),
+            tenant_live: Mutex::new(HashMap::new()),
             allow_private_origin: true,
         });
         pool.publish();
@@ -250,7 +289,7 @@ impl ConnectionPool {
     /// Borrow an idle connection for `key`, else dial one. Bounded by
     /// `acquire_timeout_ms`.
     pub async fn acquire(
-        &self,
+        self: &Arc<Self>,
         key: &PoolKey,
         tcp: &PgTcpCredential,
     ) -> Result<PooledConn, AcquireError> {
@@ -258,38 +297,65 @@ impl ConnectionPool {
         let mut evicted = false;
         loop {
             // 1. Reuse an idle socket of this key (LIFO, expiry-checked).
+            // Reuse needs no new tenant share: the parked socket already
+            // counts against its tenant.
             if let Some(idle) = self.take_idle(key) {
                 if let Some(conn) = self.try_reuse(idle, started).await {
                     return Ok(conn);
                 }
             }
-            // 2. A free capacity slot means a fresh dial.
-            if let Ok(permit) = self.sem.clone().try_acquire_owned() {
-                return self.dial(key, tcp, permit, started).await;
-            }
-            // 3. Full of idle sockets for other keys: reclaim the oldest
-            // so a different tenant/database cannot starve a new key
-            // until `idle_timeout_ms` elapses.
-            if !evicted {
-                evicted = true;
-                if self.evict_oldest_idle() {
-                    continue;
+            // 2. A fresh dial needs a tenant-share slot first, reserved
+            // atomically so concurrent acquisitions of one tenant cannot
+            // race past the cap. A tenant at its share queues below
+            // without holding a global permit — other tenants keep
+            // theirs (#652).
+            let reserved = if self.tenant_at_cap(key.tenant()) {
+                None
+            } else {
+                self.try_reserve_tenant_slot(key.tenant())
+            };
+            let tenant_capped = reserved.is_none();
+            if let Some(slot) = reserved {
+                if let Ok(permit) = self.sem.clone().try_acquire_owned() {
+                    return self.dial(key, tcp, permit, slot, started).await;
+                }
+                // Global pool full: release the reservation while
+                // queueing/evicting, then re-reserve next round.
+                drop(slot);
+                // 3. Full of idle sockets for other keys: reclaim the
+                // oldest so a different tenant/database cannot starve a
+                // new key until `idle_timeout_ms` elapses.
+                if !evicted {
+                    evicted = true;
+                    if self.evict_oldest_idle() {
+                        continue;
+                    }
                 }
             }
-            // 4. Bounded queue: wake on a return (idle reuse) or on a
-            // capacity free (close/expiry), never indefinitely.
+            // 4. Bounded queue: wake on a return (idle reuse), a
+            // capacity free (close/expiry) or a tenant share freeing,
+            // never indefinitely.
             let wait_left = Duration::from_millis(self.cfg.acquire_timeout_ms)
                 .checked_sub(started.elapsed())
                 .unwrap_or_default();
             if wait_left.is_zero() {
-                return Err(self.acquire_timeout(started));
+                return Err(self.acquire_timeout(started, tenant_capped));
             }
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            if tenant_capped {
+                tokio::select! {
+                    _ = tokio::time::sleep(wait_left) => {
+                        return Err(self.acquire_timeout(started, true));
+                    }
+                    _ = notified => {}
+                }
+                continue;
+            }
             let permit = self.sem.clone().acquire_owned();
             tokio::select! {
-                _ = tokio::time::sleep(wait_left) => return Err(self.acquire_timeout(started)),
+                _ = tokio::time::sleep(wait_left) => return Err(self.acquire_timeout(started, false)),
                 _ = notified => {}
                 acquired = permit => match acquired {
                     Ok(permit) => {
@@ -302,13 +368,68 @@ impl ConnectionPool {
                             }
                             continue;
                         }
-                        return self.dial(key, tcp, permit, started).await;
+                        match self.try_reserve_tenant_slot(key.tenant()) {
+                            Some(slot) => {
+                                return self.dial(key, tcp, permit, slot, started).await;
+                            }
+                            // The last share was taken while queueing:
+                            // drop the global permit and queue on the
+                            // tenant cap until the deadline instead.
+                            None => drop(permit),
+                        }
                     }
                     // The semaphore is never closed; treat it as a denial.
-                    Err(_) => return Err(self.acquire_timeout(started)),
+                    Err(_) => return Err(self.acquire_timeout(started, false)),
                 },
             }
         }
+    }
+
+    /// Live sockets (idle + in use) currently counted for `tenant`.
+    fn tenant_live_count(&self, tenant: &str) -> usize {
+        self.tenant_live
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(tenant)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn tenant_at_cap(&self, tenant: &str) -> bool {
+        self.tenant_live_count(tenant) >= self.cfg.effective_max_connections_per_tenant()
+    }
+
+    /// Atomically take one tenant-share slot, or `None` at the cap.
+    fn try_reserve_tenant_slot(self: &Arc<Self>, tenant: &str) -> Option<TenantSlot> {
+        let mut live = self.tenant_live.lock().unwrap_or_else(|e| e.into_inner());
+        let n = live.entry(tenant.to_string()).or_insert(0);
+        if *n >= self.cfg.effective_max_connections_per_tenant() {
+            return None;
+        }
+        *n += 1;
+        Some(TenantSlot {
+            pool: Arc::downgrade(self),
+            tenant: tenant.to_string(),
+        })
+    }
+
+    fn release_tenant_slot(&self, tenant: &str) {
+        {
+            let mut live = self.tenant_live.lock().unwrap_or_else(|e| e.into_inner());
+            let at_zero = match live.get_mut(tenant) {
+                Some(n) => {
+                    *n = n.saturating_sub(1);
+                    *n == 0
+                }
+                None => false,
+            };
+            if at_zero {
+                live.remove(tenant);
+            }
+        }
+        // A queued acquisition may now fit under its tenant cap (and a
+        // global permit freed with the same socket).
+        self.notify.notify_waiters();
     }
 
     /// Return a connection after the client left. Rolls back an open
@@ -341,6 +462,7 @@ impl ConnectionPool {
             key,
             opened,
             _permit,
+            _tenant_slot,
         } = conn;
         let idle = IdleConn {
             rd,
@@ -349,6 +471,7 @@ impl ConnectionPool {
             opened,
             idle_since: Instant::now(),
             _permit,
+            _tenant_slot,
         };
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -457,6 +580,7 @@ impl ConnectionPool {
         key: &PoolKey,
         tcp: &PgTcpCredential,
         permit: OwnedSemaphorePermit,
+        tenant_slot: TenantSlot,
         started: Instant,
     ) -> Result<PooledConn, AcquireError> {
         let connect_started = Instant::now();
@@ -483,10 +607,13 @@ impl ConnectionPool {
                     key: key.clone(),
                     opened: Instant::now(),
                     _permit: permit,
+                    _tenant_slot: tenant_slot,
                 })
             }
             Err(e) => {
+                // Permit and tenant slot drop here, freeing both shares.
                 drop(permit);
+                drop(tenant_slot);
                 self.publish();
                 Err(AcquireError::Upstream(e))
             }
@@ -502,6 +629,7 @@ impl ConnectionPool {
             key,
             opened,
             _permit,
+            _tenant_slot,
             ..
         } = idle;
         let ready = match tokio::time::timeout(
@@ -522,6 +650,7 @@ impl ConnectionPool {
             key,
             opened,
             _permit,
+            _tenant_slot,
         })
     }
 
@@ -627,8 +756,12 @@ impl ConnectionPool {
         self.notify.notify_waiters();
     }
 
-    fn acquire_timeout(&self, started: Instant) -> AcquireError {
-        reg().inc("of_provider_pgproxy_pool_acquire_timeout_total", &[], 1.0);
+    fn acquire_timeout(&self, started: Instant, tenant_quota: bool) -> AcquireError {
+        if tenant_quota {
+            reg().inc("of_provider_pgproxy_pool_tenant_quota_total", &[], 1.0);
+        } else {
+            reg().inc("of_provider_pgproxy_pool_acquire_timeout_total", &[], 1.0);
+        }
         self.observe_wait(started);
         AcquireError::Timeout
     }
@@ -702,6 +835,7 @@ mod tests {
     fn cfg(max: usize, acquire: u64, idle: u64, lifetime: u64) -> PoolConfig {
         PoolConfig {
             max_connections: max,
+            max_connections_per_tenant: None,
             acquire_timeout_ms: acquire,
             idle_timeout_ms: idle,
             max_lifetime_ms: lifetime,
@@ -765,6 +899,115 @@ mod tests {
             "the denial must be the bounded queue expiring, not an instant refusal"
         );
         drop(held);
+    }
+
+    /// #652 regression: with the defaults one binding could take every
+    /// backend socket (pool 8, per-binding sessions 8) and deny other
+    /// tenants for up to `max_session_ms`. The per-tenant share must
+    /// stop the hog tenant before any further dial, while a victim
+    /// tenant still gets its own connection, and dropping a held
+    /// connection (no checkin) must free the hog's share again.
+    #[tokio::test]
+    async fn one_tenant_cannot_exhaust_the_shared_pool() {
+        let (port, mock) = mock_backend().await;
+        let cred = tcp(port);
+        let mut pool_cfg = cfg(4, 200, 30_000, 60_000);
+        pool_cfg.max_connections_per_tenant = Some(2);
+        let pool =
+            ConnectionPool::new_unrestricted_for_test(pool_cfg, Duration::from_secs(2));
+        let hog = PoolKey::new("team-a", &cred);
+        let victim_key = PoolKey::new("team-b", &cred);
+
+        let held1 = pool.acquire(&hog, &cred).await.expect("hog 1");
+        let held2 = pool.acquire(&hog, &cred).await.expect("hog 2");
+        assert_eq!(mock.accepted(), 2);
+
+        // The hog's third concurrent socket is refused after the
+        // bounded queue — before any further dial happens.
+        let started = Instant::now();
+        match pool.acquire(&hog, &cred).await {
+            Err(AcquireError::Timeout) => {}
+            Err(other) => panic!("want tenant-quota timeout, got {:?}", other),
+            Ok(_) => panic!("per-tenant share of 2 must not admit a third socket"),
+        }
+        assert!(
+            started.elapsed() >= Duration::from_millis(180),
+            "the denial must be the bounded queue expiring, not an instant refusal"
+        );
+        assert_eq!(mock.accepted(), 2, "denied acquisition must not dial");
+
+        // The victim tenant is unaffected while the hog holds its share.
+        let victim = pool.acquire(&victim_key, &cred).await.expect("victim dial");
+        assert_eq!(mock.accepted(), 3);
+
+        // Dropping a held connection without checkin frees the hog's
+        // share (the socket closes), so it may dial again.
+        drop(held1);
+        let again = pool.acquire(&hog, &cred).await.expect("hog redial");
+        assert_eq!(mock.accepted(), 4);
+        drop(again);
+        drop(held2);
+        drop(victim);
+    }
+
+    #[tokio::test]
+    async fn parked_idle_sockets_count_toward_the_tenant_share_but_reuse_is_allowed() {
+        let (port, mock) = mock_backend().await;
+        let cred = tcp(port);
+        let mut pool_cfg = cfg(4, 200, 30_000, 60_000);
+        pool_cfg.max_connections_per_tenant = Some(2);
+        let pool =
+            ConnectionPool::new_unrestricted_for_test(pool_cfg, Duration::from_secs(2));
+        let key = PoolKey::new("team-a", &cred);
+
+        // Park both share sockets idle (held concurrently first, so
+        // the second acquisition dials instead of reusing the first).
+        let first = pool.acquire(&key, &cred).await.expect("dial 1");
+        let second = pool.acquire(&key, &cred).await.expect("dial 2");
+        pool.checkin(first, CLEAN).await;
+        pool.checkin(second, CLEAN).await;
+        assert_eq!(mock.accepted(), 2);
+
+        // Reusing an own idle socket needs no new share.
+        let reused = pool.acquire(&key, &cred).await.expect("reuse own idle");
+        assert_eq!(mock.accepted(), 2, "reuse must not dial");
+        pool.checkin(reused, CLEAN).await;
+
+        // A new pool key (other database) of the same tenant is a new
+        // socket: the parked idle sockets count against the share.
+        let mut other_db = cred.clone();
+        other_db.database = "other".into();
+        let other_key = PoolKey::new("team-a", &other_db);
+        match pool.acquire(&other_key, &other_db).await {
+            Err(AcquireError::Timeout) => {}
+            Err(other) => panic!("want tenant-quota timeout, got {:?}", other),
+            Ok(_) => panic!("parked sockets must count toward the tenant share"),
+        }
+        assert_eq!(mock.accepted(), 2, "denied acquisition must not dial");
+
+        // Another tenant still dials freely.
+        let victim_key = PoolKey::new("team-b", &cred);
+        pool.acquire(&victim_key, &cred).await.expect("victim dial");
+        assert_eq!(mock.accepted(), 3);
+    }
+
+    #[test]
+    fn per_tenant_share_defaults_to_half_the_pool() {
+        assert_eq!(cfg(8, 100, 100, 1_000).effective_max_connections_per_tenant(), 4);
+        assert_eq!(cfg(4, 100, 100, 1_000).effective_max_connections_per_tenant(), 2);
+        assert_eq!(cfg(3, 100, 100, 1_000).effective_max_connections_per_tenant(), 2);
+        assert_eq!(cfg(2, 100, 100, 1_000).effective_max_connections_per_tenant(), 1);
+        assert_eq!(cfg(1, 100, 100, 1_000).effective_max_connections_per_tenant(), 1);
+
+        let mut explicit = cfg(8, 100, 100, 1_000);
+        explicit.max_connections_per_tenant = Some(3);
+        assert_eq!(explicit.effective_max_connections_per_tenant(), 3);
+        explicit.max_connections_per_tenant = Some(8);
+        explicit.validate().expect("share equal to the pool validates");
+        explicit.max_connections_per_tenant = Some(9);
+        assert!(explicit.validate().is_err(), "share above the pool is a typo");
+        explicit.max_connections_per_tenant = Some(0);
+        assert!(explicit.validate().is_err(), "zero share would deny everyone");
     }
 
     #[tokio::test]

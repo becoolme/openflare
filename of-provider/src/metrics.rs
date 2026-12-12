@@ -110,6 +110,10 @@ pub(crate) fn reg() -> &'static Registry {
             "Acquisitions denied because maxConnections stayed saturated.",
         );
         r.declare_counter(
+            "of_provider_pgproxy_pool_tenant_quota_total",
+            "Acquisitions denied because the tenant held its per-tenant pool share.",
+        );
+        r.declare_counter(
             "of_provider_pgproxy_pool_reset_failed_total",
             "Connections discarded because DISCARD ALL failed.",
         );

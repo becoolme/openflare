@@ -235,6 +235,10 @@ fn hyperdrive_pool_defaults_are_bounded_and_valid() {
     cfg.validate().unwrap();
     let pool = cfg.hyperdrive.expect("pool configured").pool;
     assert_eq!(pool.max_connections, 8);
+    // #652: unset per-tenant share derives to half the pool (4 of 8),
+    // so one tenant cannot exhaust the shared backend pool.
+    assert_eq!(pool.max_connections_per_tenant, None);
+    assert_eq!(pool.effective_max_connections_per_tenant(), 4);
     assert_eq!(pool.acquire_timeout_ms, 5_000);
     assert_eq!(pool.idle_timeout_ms, 30_000);
     assert_eq!(pool.max_lifetime_ms, 1_800_000);
@@ -256,6 +260,20 @@ fn hyperdrive_pool_rejects_out_of_range_values() {
     for (body, field) in [
         ("maxConnections = 0", "hyperdrive.pool.maxConnections"),
         ("maxConnections = 1025", "hyperdrive.pool.maxConnections"),
+        (
+            "maxConnectionsPerTenant = 0",
+            "hyperdrive.pool.maxConnectionsPerTenant",
+        ),
+        (
+            "maxConnectionsPerTenant = 1025",
+            "hyperdrive.pool.maxConnectionsPerTenant",
+        ),
+        // A share above the pool itself would silently re-enable
+        // single-tenant exhaustion: fail closed instead.
+        (
+            "maxConnections = 4\nmaxConnectionsPerTenant = 5",
+            "hyperdrive.pool.maxConnectionsPerTenant",
+        ),
         ("acquireTimeoutMs = 0", "hyperdrive.pool.acquireTimeoutMs"),
         ("acquireTimeoutMs = 99", "hyperdrive.pool.acquireTimeoutMs"),
         (
@@ -305,6 +323,62 @@ fn hyperdrive_pool_rejects_unknown_keys_and_orphan_sections() {
     // silent no-op.
     let orphan = "[pg]\ncredentialsFile = \"/tmp/c.json\"\n[pgProxy]\nlisten = \"127.0.0.1:19543\"\n[hyperdrive]\n";
     assert!(toml::from_str::<of_provider::config::ProviderConfig>(orphan).is_err());
+}
+
+#[test]
+fn per_tenant_shares_are_validated_and_derive_to_half_when_unset() {
+    // Explicit pool shares up to the pool itself validate.
+    parse(
+        "",
+        &pool_toml("maxConnections = 8\nmaxConnectionsPerTenant = 2"),
+    )
+    .validate()
+    .unwrap();
+    parse(
+        "",
+        &pool_toml("maxConnections = 8\nmaxConnectionsPerTenant = 8"),
+    )
+    .validate()
+    .unwrap();
+
+    // `[pgProxy]` session caps (#652): unset per-tenant share derives
+    // to half of `maxSessions` (128 of the 256 default).
+    let proxy_toml = |body: &str| {
+        format!(
+            "[pg]\ncredentialsFile = \"/tmp/pg-credentials.json\"\n\n\
+             [pgProxy]\nlisten = \"127.0.0.1:19543\"\n{body}"
+        )
+    };
+    let cfg = parse("", &proxy_toml(""));
+    cfg.validate().unwrap();
+    let px = cfg.pg_proxy.expect("pgProxy configured");
+    assert_eq!(px.max_sessions_per_tenant, None);
+    assert_eq!(px.effective_max_sessions_per_tenant(), 128);
+
+    let cfg = parse(
+        "",
+        &proxy_toml("maxSessions = 16\nmaxSessionsPerBinding = 4\nmaxSessionsPerTenant = 6"),
+    );
+    cfg.validate().unwrap();
+    assert_eq!(
+        cfg.pg_proxy
+            .expect("pgProxy configured")
+            .effective_max_sessions_per_tenant(),
+        6
+    );
+
+    for (body, field) in [
+        ("maxSessionsPerTenant = 0", "pgProxy.maxSessionsPerTenant"),
+        (
+            "maxSessions = 4\nmaxSessionsPerTenant = 5",
+            "pgProxy.maxSessionsPerTenant",
+        ),
+        ("maxSessions = 0", "pgProxy.maxSessions"),
+        ("maxSessionsPerBinding = 0", "pgProxy.maxSessionsPerBinding"),
+    ] {
+        let e = err("", &proxy_toml(body));
+        assert!(e.contains(field), "{body}: {e}");
+    }
 }
 
 #[test]
