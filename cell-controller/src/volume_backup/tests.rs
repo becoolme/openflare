@@ -307,6 +307,7 @@ async fn hands_the_request_to_the_runner_once() {
     let op = op_with("op1", payload(), Some(expires));
     let before = now_ms();
     assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    let after = now_ms();
     let path = h.dir.join("op1.request.json");
     let request: RunnerRequest = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
     assert_eq!(request.op_id, "op1");
@@ -319,8 +320,13 @@ async fn hands_the_request_to_the_runner_once() {
     assert_eq!(request.recipients, vec![RECIPIENT.to_string()]);
     // A quarter of what is left (just under four hours here) is kept for
     // the upload.
+    // The executor reads the clock somewhere between `before` and `after`;
+    // a later read leaves less time, so a smaller reserve and a later
+    // deadline. Bound it on both sides instead of assuming the same
+    // millisecond.
     let expires_ms = expires as u64 * 1000;
-    assert!(request.deadline_unix_ms <= expires_ms - (expires_ms - before) / 4);
+    assert!(request.deadline_unix_ms <= expires_ms - (expires_ms - after) / 4);
+    assert!(request.deadline_unix_ms >= expires_ms - (expires_ms - before) / 4);
     assert!(request.deadline_unix_ms >= expires_ms - 3600 * 1000);
     assert!(request.deadline_unix_ms > before);
     #[cfg(unix)]
