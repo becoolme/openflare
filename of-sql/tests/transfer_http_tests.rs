@@ -522,6 +522,66 @@ async fn import_authenticates_the_streamed_digest_and_cleans_up_on_refusal() {
 }
 
 #[tokio::test]
+async fn unauthenticated_import_leaves_no_per_db_spool_state() {
+    // Ingress is spooled before auth (the signature covers the streamed
+    // digest), so a refused request must not create per-db spool
+    // directories: an unauthenticated loop over fresh valid db ids would
+    // otherwise grow directories/inodes without bound until restart.
+    let tmp = TempDir::new().unwrap();
+    let (st0, _registry) = state(tmp.path());
+    let spool = tmp.path().join("spool");
+    let auth = of_sql::service::ServiceAuth::new(b"import-test-secret".to_vec());
+    let st = st0.with_auth(auth.clone());
+    let app = wire::app(st);
+    use tower::ServiceExt as _;
+    let dbs = [
+        "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "bbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "0123456789abcdef0123456789abcdef",
+    ];
+    for (i, db) in dbs.iter().enumerate() {
+        let uri = format!("/internal/dbs/{db}/import?jobId=a");
+        let mut builder = axum::http::Request::builder()
+            .method("POST")
+            .uri(&uri)
+            .header("x-of-epoch", "1")
+            .header("x-of-seq", "1");
+        if i % 2 == 1 {
+            // Signed for a different body: present but wrong.
+            let token = auth.sign("POST", &uri, b"y", Some(1), Some(1));
+            builder = builder.header(of_sql::service::AUTH_HEADER, token);
+        }
+        let req = builder.body(axum::body::Body::from("x")).unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status().as_u16(), 401, "db {db}");
+        assert!(
+            !spool.join(db).exists(),
+            "refused import must not create a per-db spool dir for {db}"
+        );
+    }
+    let ingress = spool.join("_ingress");
+    let leftovers: Vec<_> = std::fs::read_dir(&ingress)
+        .map(|rd| rd.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(
+        leftovers.is_empty(),
+        "ingress temp files left behind: {leftovers:?}"
+    );
+    // Nothing but the flat ingress dir may exist under the spool root.
+    let roots: Vec<_> = std::fs::read_dir(&spool)
+        .map(|rd| rd.flatten().map(|e| e.file_name()).collect())
+        .unwrap_or_default();
+    assert!(
+        roots.iter().all(|n| n == "_ingress"),
+        "unexpected spool root entries: {roots:?}"
+    );
+    // The startup sweep reclaims the ingress dir with the rest of the tree.
+    std::fs::write(ingress.join("orphan.part"), b"partial").unwrap();
+    wire::sweep_transfer_spool(&spool);
+    assert!(!ingress.exists());
+}
+
+#[tokio::test]
 async fn import_cap_fails_closed() {
     let tmp = TempDir::new().unwrap();
     let (st, registry) = state(tmp.path());

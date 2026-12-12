@@ -2115,6 +2115,49 @@ fn transfer_spool_dir(state: &AppState, db: &str) -> std::path::PathBuf {
     state.transfer_spool.join(db)
 }
 
+/// Flat directory (directly under the spool root) that holds import bodies
+/// while they stream, i.e. before the caller is authenticated. Keeping
+/// unauthenticated ingress out of the per-db tree means a refused request
+/// leaves no per-db directory behind. The leading `_` is outside the
+/// database-id charset (`validate_database_id` accepts lowercase ASCII
+/// alphanumerics only), so this name can never collide with a per-db
+/// spool directory. Same filesystem as the per-db dirs, so the claim-time
+/// rename stays atomic; the startup sweep clears it with the rest of the
+/// tree.
+const TRANSFER_INGRESS_DIR: &str = "_ingress";
+
+fn transfer_ingress_dir(state: &AppState) -> std::path::PathBuf {
+    state.transfer_spool.join(TRANSFER_INGRESS_DIR)
+}
+
+/// Owns an import-ingress temp spool file until it is renamed into the
+/// job's spool path: every early return, and a handler future dropped
+/// mid-stream (client disconnect), removes the file.
+struct IngressTempGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl IngressTempGuard {
+    fn path(&self) -> &std::path::Path {
+        self.path
+            .as_deref()
+            .expect("ingress temp guard already disarmed")
+    }
+
+    /// The file was renamed away; nothing is left to clean up.
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for IngressTempGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            transfer_remove_spool(&path);
+        }
+    }
+}
+
 /// Delete the job's spool artifact if present. Import scripts are removed
 /// at terminal time; export artifacts only when the job is evicted (the
 /// cell may need the download again after a crash mid-upload).
@@ -2570,21 +2613,25 @@ async fn transfer_import_handler(
     // Spool to a unique temp file first: the job claim (and its replay /
     // conflict answers) can only be decided once the script digest exists,
     // and two concurrent submissions of one jobId must not share a path.
-    // The temp file is renamed to the job's spool path at claim time, or
-    // removed on every refusal path; a crash orphan is reclaimed by the
+    // The caller is not authenticated yet, so the temp file lives in the
+    // flat ingress dir, never in a per-db dir: a refused request must not
+    // leave per-db filesystem state behind. The per-db dir is created and
+    // the temp file renamed into it only at claim time, after auth; every
+    // other path (including a dropped handler future) removes the temp
+    // file through the guard, and a crash orphan is reclaimed by the
     // startup sweep.
     let spool_dir = transfer_spool_dir(&state, &db_id);
     let spool_path = spool_dir.join(format!("{job_id}.import.sql"));
-    let tmp_path = spool_dir.join(format!(
-        "{job_id}.import.sql.part-{}-{}",
+    let ingress_dir = transfer_ingress_dir(&state);
+    let tmp_path = ingress_dir.join(format!(
+        "{db_id}.{job_id}.import.sql.part-{}-{}",
         std::process::id(),
         TRANSFER_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let created = {
-        let dir = spool_dir.clone();
         let tmp = tmp_path.clone();
         tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
-            of_securefs::ensure_secure_dir(&dir)?;
+            of_securefs::ensure_secure_dir(&ingress_dir)?;
             transfer_open_spool_write(&tmp)
         })
         .await
@@ -2598,6 +2645,10 @@ async fn transfer_import_handler(
             )
         }
     };
+    // `create_new` succeeded, so this request owns the temp file from here.
+    let mut tmp_guard = IngressTempGuard {
+        path: Some(tmp_path),
+    };
     // An import body may legitimately be up to `transfer_max_bytes` (256 MiB
     // by default, 1 GiB at most), far more than the general body deadline
     // allows on a slow link. It gets the transfer deadline instead; the
@@ -2610,21 +2661,18 @@ async fn transfer_import_handler(
         match stream_import_body_to_file(request.into_body(), tokio::fs::File::from_std(std_file), cap, read_deadline).await {
             Ok(done) => done,
             Err(ImportSpoolError::TooLarge) => {
-                transfer_remove_spool(&tmp_path);
                 return tt_json(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     json!({"error": "import script exceeds the transfer byte cap"}),
                 );
             }
             Err(ImportSpoolError::TimedOut) => {
-                transfer_remove_spool(&tmp_path);
                 return tt_json(
                     StatusCode::REQUEST_TIMEOUT,
                     json!({"error": "request body read timed out"}),
                 );
             }
             Err(ImportSpoolError::Io) => {
-                transfer_remove_spool(&tmp_path);
                 return tt_json(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     json!({"error": "transfer spool write failed"}),
@@ -2636,16 +2684,13 @@ async fn transfer_import_handler(
     // `verify` computes it over a buffered body.
     if let Some(auth) = &state.auth {
         if !auth.verify_body_sha256_hex(&headers, &method, &path_query, &script_sha256) {
-            transfer_remove_spool(&tmp_path);
             return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
         }
     }
     if spooled_bytes == 0 {
-        transfer_remove_spool(&tmp_path);
         return tt_json(StatusCode::BAD_REQUEST, json!({"error": "import script is empty"}));
     }
     if spool_file.sync_all().await.is_err() {
-        transfer_remove_spool(&tmp_path);
         return tt_json(
             StatusCode::INTERNAL_SERVER_ERROR,
             json!({"error": "transfer spool write failed"}),
@@ -2659,7 +2704,6 @@ async fn transfer_import_handler(
     let call = match trusted_ctx_from_headers(&headers, deadline_probe) {
         Ok(c) => c,
         Err(()) => {
-            transfer_remove_spool(&tmp_path);
             return tt_json(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "x-of-epoch/x-of-seq must be a u64 pair"}),
@@ -2667,7 +2711,6 @@ async fn transfer_import_handler(
         }
     };
     let Some(seq) = call.seq else {
-        transfer_remove_spool(&tmp_path);
         return tt_json(
             StatusCode::BAD_REQUEST,
             json!({"error": "import requires a dedup x-of-seq"}),
@@ -2676,14 +2719,14 @@ async fn transfer_import_handler(
     let fingerprint = format!("{}|{seq}|{script_sha256}", call.epoch);
     let key = (db_id.clone(), "import", job_id.clone());
     // Claim under the lock: replay/conflict answers are decided here, and
-    // the rename happens inside the same critical section so a concurrent
-    // submission of the same jobId can never observe a half-claimed job or
-    // overwrite the winner's spool path. Every refusal removes the temp
-    // spool first.
+    // the per-db dir creation + rename happen inside the same critical
+    // section so a concurrent submission of the same jobId can never
+    // observe a half-claimed job or overwrite the winner's spool path.
+    // Every refusal removes the temp spool (guard drop).
     {
         let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(existing) = map.get(&key) {
-            let response = if existing.fingerprint != fingerprint {
+            return if existing.fingerprint != fingerprint {
                 tt_json(
                     StatusCode::CONFLICT,
                     json!({"error": "jobId already used with a different import"}),
@@ -2697,23 +2740,22 @@ async fn transfer_import_handler(
                     _ => tt_json(StatusCode::OK, transfer_status_json(existing)),
                 }
             };
-            transfer_remove_spool(&tmp_path);
-            return response;
         }
         if !transfer_evict(&mut map) {
-            transfer_remove_spool(&tmp_path);
             return tt_json(
                 StatusCode::TOO_MANY_REQUESTS,
                 json!({"error": "too many transfer jobs running"}),
             );
         }
-        if std::fs::rename(&tmp_path, &spool_path).is_err() {
-            transfer_remove_spool(&tmp_path);
+        if of_securefs::ensure_secure_dir(&spool_dir).is_err()
+            || std::fs::rename(tmp_guard.path(), &spool_path).is_err()
+        {
             return tt_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"error": "transfer spool write failed"}),
             );
         }
+        tmp_guard.disarm();
         map.insert(
             key.clone(),
             TransferJob {
