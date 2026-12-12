@@ -256,8 +256,12 @@ Changing a consumer configuration waits for pending transfers to finish.
 
 Pull operation replay returns the recorded batch, including an empty
 batch, without consuming another batch. Receipts and results persist
-with the queue database. Replay records are retained for the message
-retention window; management operations expire after one hour.
+with the queue database. Replay records are retained for up to the message
+retention window, subject to per-queue bounds of 1,024 result rows and
+16 MiB of serialized result data; when either bound is reached the
+oldest records are evicted first. Expired receipts and results are
+purged lazily in bounded batches. Management operations expire after
+one hour.
 
 The console exposes enable/disable, pull, acknowledge and retry actions.
 The Rust CLI uses the selected control-plane profile:
@@ -274,6 +278,7 @@ Cloudflare's pull-consumer reference defines the payload and delivery
 behavior: <https://developers.cloudflare.com/queues/configuration/pull-consumers/>.
 ## Changelog
 
+- 2026-12-12: Documented bounded HTTP pull replay retention and lazy receipt cleanup.
 - 2026-12-12: Scoped dead-letter targets to the owning tenant in snapshot validation, the dispatcher and `of-sql`.
 - 2026-11-29: Documented control-plane queue update, send, stats, asynchronous send semantics, and the UTF-8 body boundary.
 - 2026-11-29: Documented control-plane deploy translation for queue consumers, including id resolution, DLQ validation, numeric bounds, and authoritative removal semantics.
