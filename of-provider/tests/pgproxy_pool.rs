@@ -170,14 +170,15 @@ fn synthetic_host(tenant: &str) -> String {
     )
 }
 
-/// Signed `compute.desired` with one Hyperdrive binding per tenant, all
-/// pointing at the same throwaway PostgreSQL through `credentialRef`.
-fn desired_store(dir: &Path, tenants: &[&str]) -> Arc<FileDesiredStore> {
+/// Signed `compute.desired` with one Hyperdrive binding per tenant —
+/// `(tenant, read, write)` signed permissions — all pointing at the
+/// same throwaway PostgreSQL through `credentialRef`.
+fn desired_store_grants(dir: &Path, specs: &[(&str, bool, bool)]) -> Arc<FileDesiredStore> {
     let payload: ComputeDesired = serde_json::from_value(json!({
         "schemaVersion": 1,
         "cellId": CELL,
         "revision": 1,
-        "tenants": tenants.iter().map(|t| json!({
+        "tenants": specs.iter().map(|(t, read, write)| json!({
             "tenantId": t,
             "workers": [{
                 "workerId": format!("w-{t}"),
@@ -194,7 +195,7 @@ fn desired_store(dir: &Path, tenants: &[&str]) -> Arc<FileDesiredStore> {
                     "bindingId": binding_id(t),
                     "syntheticHost": synthetic_host(t),
                     "credentialRef": "ofpgcred:db",
-                    "permissions": {"read": true, "write": true},
+                    "permissions": {"read": read, "write": write},
                 }],
                 "routes": [],
                 "crons": [],
@@ -235,10 +236,12 @@ fn desired_store(dir: &Path, tenants: &[&str]) -> Arc<FileDesiredStore> {
     store
 }
 
-/// Credential file: one `tcp` payload per tenant, same upstream login.
-fn credentials(dir: &Path, port: u16, tenants: &[&str]) -> PathBuf {
+/// Credential file: one `tcp` payload per tenant, same upstream
+/// login, with a per-tenant credential `readOnly` flag
+/// `(tenant, credential_read_only)`.
+fn credentials_grants(dir: &Path, port: u16, specs: &[(&str, bool)]) -> PathBuf {
     let mut doc = serde_json::Map::new();
-    for t in tenants {
+    for (t, read_only) in specs {
         doc.insert(
             (*t).to_string(),
             json!({
@@ -247,7 +250,7 @@ fn credentials(dir: &Path, port: u16, tenants: &[&str]) -> PathBuf {
                     "endpoint": "http://gw",
                     "tenantSlug": format!("{t}-x"),
                     "credentialVersion": 1,
-                    "readOnly": false,
+                    "readOnly": read_only,
                     "tcp": {
                         "host": "127.0.0.1",
                         "port": port,
@@ -273,7 +276,29 @@ async fn start_proxy(
     tenants: &[&str],
     pool: PoolConfig,
 ) -> (SocketAddr, Arc<PgProxy>) {
-    let creds = Arc::new(PgCredentialStore::new(credentials(dir, pg_port, tenants)));
+    let specs: Vec<(&str, bool, bool, bool)> =
+        tenants.iter().map(|t| (*t, true, true, false)).collect();
+    start_proxy_grants(dir, pg_port, &specs, pool).await
+}
+
+/// Same, with per-tenant grants
+/// `(tenant, binding_read, binding_write, credential_read_only)`.
+/// All tenants share the one throwaway PostgreSQL and login: the
+/// grants are the only thing separating their sessions.
+async fn start_proxy_grants(
+    dir: &Path,
+    pg_port: u16,
+    specs: &[(&str, bool, bool, bool)],
+    pool: PoolConfig,
+) -> (SocketAddr, Arc<PgProxy>) {
+    let cred_specs: Vec<(&str, bool)> = specs.iter().map(|(t, _, _, ro)| (*t, *ro)).collect();
+    let desired_specs: Vec<(&str, bool, bool)> =
+        specs.iter().map(|(t, r, w, _)| (*t, *r, *w)).collect();
+    let creds = Arc::new(PgCredentialStore::new(credentials_grants(
+        dir,
+        pg_port,
+        &cred_specs,
+    )));
     let proxy = PgProxy::new(
         PgProxyConfig {
             listen: "127.0.0.1:0".into(),
@@ -285,7 +310,7 @@ async fn start_proxy(
         },
         Some(pool),
         creds,
-        desired_store(dir, tenants),
+        desired_store_grants(dir, &desired_specs),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -544,4 +569,150 @@ async fn a_second_tenant_never_inherits_the_first_tenants_session() {
         "tenant A's session state must not reach tenant B"
     );
     terminate(b).await;
+}
+
+/// Regression for #553 against a real PostgreSQL: three tenants
+/// share one database and one upstream login, separated only by
+/// their grants. team-a is read+write (its writes land), team-b's
+/// binding is read-only, team-c's binding allows writes but its
+/// credential is read-only. Neither read-only tenant can mutate the
+/// shared table — including by turning the transaction mode back
+/// off — while reads keep working for all three.
+#[tokio::test]
+async fn read_only_grants_cannot_write_to_the_shared_database() {
+    let Some(pg) = start_pg() else {
+        eprintln!("SKIP: no initdb/pg_ctl (set OF_TEST_PG_BIN) — real-PG pool test not run");
+        return;
+    };
+    let dir = pg.root.clone();
+    let (addr, _proxy) = start_proxy_grants(
+        &dir,
+        pg.port,
+        &[
+            ("team-a", true, true, false),
+            ("team-b", true, false, false),
+            ("team-c", true, true, true),
+        ],
+        default_pool(4, 2_000),
+    )
+    .await;
+
+    // team-a (read+write) seeds the shared table.
+    let mut a = connect(addr, "team-a").await.expect("writer tenant");
+    let pid_a = backend_pid(&mut a).await;
+    assert!(exec(&mut a, "CREATE TABLE shared_t (x int)")
+        .await
+        .error
+        .is_none());
+    assert!(exec(&mut a, "INSERT INTO shared_t VALUES (1)")
+        .await
+        .error
+        .is_none());
+    terminate(a).await;
+
+    // team-b (binding read-only): reads work, writes fail inside
+    // PostgreSQL's read-only transaction.
+    let mut b = connect(addr, "team-b").await.expect("read-only tenant");
+    let pid_b1 = backend_pid(&mut b).await;
+    assert_ne!(pid_a, pid_b1, "grant is pool-key material");
+    let seen = exec(&mut b, "SELECT count(*) FROM shared_t").await;
+    assert!(
+        seen.error.is_none(),
+        "read-only grant still reads: {:?}",
+        seen.error
+    );
+    assert_eq!(seen.rows.first().map(String::as_str), Some("1"));
+    for sql in [
+        "INSERT INTO shared_t VALUES (2)",
+        "UPDATE shared_t SET x = 9",
+        "DELETE FROM shared_t",
+        "CREATE TABLE evil (x int)",
+    ] {
+        let reply = exec(&mut b, sql).await;
+        let error = reply.error.unwrap_or_default();
+        assert!(
+            error.contains("read-only transaction"),
+            "{sql} must fail in the read-only transaction, got rows={:?} error={error:?}",
+            reply.rows
+        );
+    }
+
+    // Turning the mode back off is an escape attempt: typed error,
+    // the session ends, and the backend connection is discarded.
+    let escape = exec(&mut b, "SET default_transaction_read_only = off").await;
+    let error = escape.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("PG_READ_ONLY_VIOLATION"),
+        "want the typed violation, got {error:?}"
+    );
+    let after = exec(&mut b, "INSERT INTO shared_t VALUES (2)").await;
+    assert!(
+        after.rows.is_empty() && after.error.is_none(),
+        "session must be terminated after the escape attempt: rows={:?} error={:?}",
+        after.rows,
+        after.error
+    );
+    terminate(b).await;
+
+    // A fresh read-only session dials a new backend (the violated
+    // one was discarded) and is still read-only...
+    let mut b = connect(addr, "team-b")
+        .await
+        .expect("read-only tenant again");
+    let pid_b2 = backend_pid(&mut b).await;
+    assert_ne!(
+        pid_b1, pid_b2,
+        "violated backend must not return to the pool"
+    );
+    let reply = exec(&mut b, "INSERT INTO shared_t VALUES (2)").await;
+    let error = reply.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("read-only transaction"),
+        "re-pinned session must still reject writes: {error:?}"
+    );
+    terminate(b).await;
+
+    // ...and so is a pooled reuse of it (checkin's DISCARD ALL
+    // cleared the mode while parked; checkout re-pins it).
+    let mut b = connect(addr, "team-b")
+        .await
+        .expect("read-only tenant pooled");
+    assert_eq!(backend_pid(&mut b).await, pid_b2, "same pooled backend");
+    let reply = exec(&mut b, "INSERT INTO shared_t VALUES (2)").await;
+    assert!(
+        reply
+            .error
+            .unwrap_or_default()
+            .contains("read-only transaction"),
+        "pooled reuse must be re-pinned read-only"
+    );
+    let seen = exec(&mut b, "SELECT count(*) FROM shared_t").await;
+    assert_eq!(seen.rows.first().map(String::as_str), Some("1"));
+    terminate(b).await;
+
+    // team-c: binding allows writes, credential is read-only — the
+    // credential intersection wins.
+    let mut c = connect(addr, "team-c")
+        .await
+        .expect("credential-read-only tenant");
+    let reply = exec(&mut c, "INSERT INTO shared_t VALUES (2)").await;
+    assert!(
+        reply
+            .error
+            .unwrap_or_default()
+            .contains("read-only transaction"),
+        "credential readOnly must reject writes"
+    );
+    terminate(c).await;
+
+    // team-a is unaffected throughout: its writes still land.
+    let mut a = connect(addr, "team-a").await.expect("writer tenant again");
+    assert_eq!(backend_pid(&mut a).await, pid_a, "writer keeps its backend");
+    assert!(exec(&mut a, "INSERT INTO shared_t VALUES (2)")
+        .await
+        .error
+        .is_none());
+    let seen = exec(&mut a, "SELECT count(*) FROM shared_t").await;
+    assert_eq!(seen.rows.first().map(String::as_str), Some("2"));
+    terminate(a).await;
 }

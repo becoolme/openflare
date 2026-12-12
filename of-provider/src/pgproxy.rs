@@ -21,6 +21,22 @@
 //! `(tenant, endpoint, user, database)`; without it every session owns a
 //! fresh connection. A session is only returned to the pool when the
 //! relay stopped on a clean ReadyForQuery boundary.
+//!
+//! Binding grants are enforced on this path (issue #553): the route
+//! carries the signed binding's `permissions` and the session's
+//! effective grant intersects them with the credential's `readOnly`
+//! flag. A binding without the read permission gets no TCP session
+//! at all — a pg-wire session cannot be kept from reading (driver
+//! startup probes, `RETURNING`, subqueries), so write-only is denied
+//! typed instead of silently downgraded. A read-only effective grant
+//! pins the backend with `SET default_transaction_read_only = on`
+//! before the client is admitted, and the relay stops (and discards
+//! the backend) on any client attempt to escape that mode
+//! (`SET`/`RESET`/`DISCARD`/`set_config`/`READ WRITE`/`DO` — see
+//! [`crate::pgwire::read_only_escape_attempt`]); plain writes are
+//! rejected by PostgreSQL's read-only transaction. The grant is part
+//! of the pool key, so a read-write backend socket is never reused
+//! for a read-only session.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -79,6 +95,19 @@ pub enum Deny {
     /// MIG-15 r3: `maxConnections` stayed saturated for the whole
     /// `acquireTimeoutMs` — the queue is bounded, never unbounded.
     PoolExhausted,
+    /// The binding's signed grant carries no read permission (or no
+    /// permission at all). A pg-wire session cannot be kept from
+    /// reading, so it is denied rather than admitted read-write.
+    PermissionDenied,
+    /// Read-only session: the client tried to escape the backend's
+    /// read-only transaction (see
+    /// [`crate::pgwire::read_only_escape_attempt`]). The session is
+    /// terminated and its backend connection discarded.
+    ReadOnlyViolation,
+    /// Read-only session: pinning `default_transaction_read_only`
+    /// on the backend failed. Fail closed — never admit the client
+    /// on an unpinned backend.
+    ReadOnlySetup,
 }
 
 impl Deny {
@@ -99,12 +128,59 @@ impl Deny {
             Self::SessionDeadline => "PG_SESSION_DEADLINE",
             Self::BindingRevoked => "PG_BINDING_REVOKED",
             Self::PoolExhausted => "PG_CONNECTION_LIMIT",
+            Self::PermissionDenied => "PG_PERMISSION_DENIED",
+            Self::ReadOnlyViolation => "PG_READ_ONLY_VIOLATION",
+            Self::ReadOnlySetup => "PG_READ_ONLY_UNAVAILABLE",
         }
     }
 }
 
+/// The writability a session is admitted with, after intersecting
+/// the signed binding grant with the credential payload. The
+/// sweeper compares it against the binding's current grant, so a
+/// mid-session tightening (write revoked, read revoked) kills the
+/// live session within one sweep interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SessionGrant {
+    read_only: bool,
+}
+
+/// Effective grant for a binding+credential pair, or `None` when the
+/// binding carries no read permission. Without `read` there is no
+/// session: every pg-wire driver reads during startup and most
+/// writes (`RETURNING`, `INSERT ... SELECT`) read too, so a
+/// "write-only" flag on this transport could only ever be a lie.
+/// `read_only` is the intersection: either source may take writes
+/// away, neither may grant them back.
+fn effective_grant(read: bool, write: bool, credential_read_only: bool) -> Option<SessionGrant> {
+    if !read {
+        return None;
+    }
+    Some(SessionGrant {
+        read_only: !write || credential_read_only,
+    })
+}
+
+/// One binding's route: tenant + credential ref + the signed
+/// binding permissions, carried into the session so admission,
+/// backend pinning and the pool key all see the same grant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Route {
+    tenant: String,
+    credential_ref: String,
+    permissions: snapshot_protocol::compute_desired::BindingPermissions,
+}
+
+/// One live session for the revoker sweep: its kill channel plus
+/// the grant it was admitted with. The channel is `Option` so the
+/// sweeper can `take()` it out of the retained entry to fire it.
+struct SessionEntry {
+    kill_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    grant: SessionGrant,
+}
+
 /// One binding's live session set for the revoker sweep.
-type SessionMap = Mutex<HashMap<String, HashMap<u64, tokio::sync::oneshot::Sender<()>>>>;
+type SessionMap = Mutex<HashMap<String, HashMap<u64, SessionEntry>>>;
 
 pub struct PgProxy {
     cfg: PgProxyConfig,
@@ -119,7 +195,7 @@ pub struct PgProxy {
     next_id: AtomicU64,
     active: AtomicU64,
     #[cfg(test)]
-    test_routes: Mutex<Option<HashMap<String, (String, String)>>>,
+    test_routes: Mutex<Option<HashMap<String, Route>>>,
     #[cfg(test)]
     allow_private_origin: bool,
 }
@@ -183,13 +259,30 @@ impl PgProxy {
     }
 
     #[cfg(test)]
-    fn set_routes(&self, routes: HashMap<String, (String, String)>) {
+    fn set_routes(&self, routes: HashMap<String, Route>) {
         *self.test_routes.lock().unwrap_or_else(|e| e.into_inner()) = Some(routes);
     }
 
-    /// binding-label -> credential ref from the verified snapshot.
-    /// Snapshot failure returns an empty map — fail closed.
-    fn routes(&self) -> HashMap<String, (String, String)> {
+    /// Current effective grant for a route, credential included —
+    /// `None` when the credential no longer resolves, is blocked,
+    /// or the binding lost its read permission. The sweeper kills
+    /// live sessions whose admitted grant differs.
+    fn effective_grant_for_route(&self, route: &Route) -> Option<SessionGrant> {
+        let cred = self.creds.lookup(&route.tenant, &route.credential_ref)?;
+        if cred.tcp.is_none() || cred.tcp_blocked.is_some() {
+            return None;
+        }
+        effective_grant(
+            route.permissions.read,
+            route.permissions.write,
+            cred.read_only,
+        )
+    }
+
+    /// binding-label -> route (tenant, credential ref, signed
+    /// permissions) from the verified snapshot. Snapshot failure
+    /// returns an empty map — fail closed.
+    fn routes(&self) -> HashMap<String, Route> {
         #[cfg(test)]
         if let Some(r) = self
             .test_routes
@@ -211,7 +304,11 @@ impl PgProxy {
                         if !label.is_empty() {
                             out.insert(
                                 label.to_string(),
-                                (t.tenant_id.clone(), h.credential_ref.clone()),
+                                Route {
+                                    tenant: t.tenant_id.clone(),
+                                    credential_ref: h.credential_ref.clone(),
+                                    permissions: h.permissions.clone(),
+                                },
                             );
                         }
                     }
@@ -222,17 +319,23 @@ impl PgProxy {
         // resolves AND is not migration-blocked. Rotation keeps
         // sessions (credential still resolvable under the same ref);
         // migration-block and revocation kill them within one sweep.
-        out.retain(|_, (tenant, cref)| {
+        // A binding that lost its read permission stays routed so
+        // admission denies it typed (`PG_PERMISSION_DENIED`) and the
+        // sweeper kills its live sessions (grant mismatch below).
+        out.retain(|_, route| {
             self.creds
-                .lookup(tenant, cref)
+                .lookup(&route.tenant, &route.credential_ref)
                 .map(|c| c.tcp.is_some() && c.tcp_blocked.is_none())
                 .unwrap_or(false)
         });
         out
     }
 
-    /// Abort every session whose label is no longer routed. Bound:
-    /// one sweep interval.
+    /// Abort every session whose label is no longer routed, or
+    /// whose route's effective grant no longer matches the grant it
+    /// was admitted with (write revoked mid-session, credential
+    /// turned read-only, read permission removed). Bound: one sweep
+    /// interval.
     pub async fn sweep(self: &Arc<Self>, mut shutdown: tokio::sync::watch::Receiver<bool>) {
         loop {
             tokio::select! {
@@ -244,28 +347,41 @@ impl PgProxy {
             {
                 let mut reg = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
                 reg.retain(|label, sessions| {
-                    if live.contains_key(label) {
-                        return true;
-                    }
-                    for (_, h) in sessions.drain() {
-                        let _ = h.send(());
+                    let live_grant = live
+                        .get(label)
+                        .and_then(|route| self.effective_grant_for_route(route));
+                    let mut label_killed = false;
+                    sessions.retain(|_, entry| {
+                        if live_grant == Some(entry.grant) {
+                            return true;
+                        }
+                        if let Some(tx) = entry.kill_tx.take() {
+                            let _ = tx.send(());
+                        }
                         killed += 1;
+                        label_killed = true;
+                        false
+                    });
+                    if label_killed {
+                        deny_metric("binding_revoked");
                     }
-                    deny_metric("binding_revoked");
-                    false
+                    !sessions.is_empty()
                 });
             }
             // MIG-15 r3: idle pooled sockets follow the same lifecycle —
             // a revoked binding must not keep a backend session alive.
+            // (A grant change alone needs no eviction: the pool key
+            // carries the grant, so parked sockets of the old grant
+            // are simply never handed to a session of the new one.)
             if let Some(pool) = &self.pool {
                 let tenants: HashSet<String> =
-                    live.values().map(|(tenant, _)| tenant.clone()).collect();
+                    live.values().map(|route| route.tenant.clone()).collect();
                 pool.evict_tenants(&tenants);
             }
             if killed > 0 {
                 info!(
                     killed,
-                    "pgproxy: sessions aborted — binding left desired state"
+                    "pgproxy: sessions aborted — binding left desired state or lost its grant"
                 );
             }
         }
@@ -310,6 +426,9 @@ impl PgProxy {
                 Deny::MigrationReadOnly => "migration_read_only",
                 Deny::HandshakeTimeout => "handshake_timeout",
                 Deny::PoolExhausted => "connection_limit",
+                Deny::PermissionDenied => "permission_denied",
+                Deny::ReadOnlyViolation => "read_only_violation",
+                Deny::ReadOnlySetup => "read_only_setup",
             });
             warn!(code = d.code(), label = %label.unwrap_or_default(), "pgproxy session denied");
         }
@@ -367,6 +486,7 @@ impl PgProxy {
             wr: mut client_wr,
             mut conn,
             label,
+            grant,
             mut kill_rx,
             active: _active,
             release: _release,
@@ -376,13 +496,15 @@ impl PgProxy {
         // by the revocation kill channel; all bytes are metered.
         // MIG-15 r2: idle = no bytes in EITHER direction (shared
         // last-activity); any side ending (EOF/IO/idle) ends BOTH.
+        // A read-only grant additionally makes the relay scan client
+        // SQL for escape attempts (see `relay_both`).
         let idle = Duration::from_millis(self.cfg.idle_timeout_ms);
         let deadline = Duration::from_millis(self.cfg.max_session_ms);
         let (up_rd, up_wr) = conn.halves();
         let relay = async {
             tokio::select! {
                 _ = &mut kill_rx => RelayOutcome::killed(),
-                v = relay_both(&mut client_rd, up_wr, up_rd, &mut client_wr, idle) => v,
+                v = relay_both(&mut client_rd, up_wr, up_rd, &mut client_wr, idle, grant.read_only) => v,
             }
         };
         let outcome = match tokio::time::timeout(deadline, relay).await {
@@ -402,6 +524,13 @@ impl PgProxy {
         if kill_rx.is_terminated() {
             // Revoked binding: the socket must not come back to the pool.
             return Err((Deny::BindingRevoked, Some(label)));
+        }
+        if outcome.end == PumpEnd::ReadOnlyViolation {
+            // Escape attempt: the client already got the typed error
+            // frame from the relay; the backend connection is dropped
+            // with `conn` here (never checked in), partial frames and
+            // all.
+            return Err((Deny::ReadOnlyViolation, Some(label.clone())));
         }
         // MIG-15 r3: only a connection that stopped exactly on a
         // ReadyForQuery boundary with no client request outstanding may
@@ -432,10 +561,12 @@ impl PgProxy {
         let label = read_preamble(&mut sock)
             .await
             .map_err(|_| (Deny::BadPreamble, None))?;
-        let Some((team, cref)) = self.routes().get(&label).cloned() else {
+        let Some(route) = self.routes().get(&label).cloned() else {
             send_error(&mut sock, Deny::UnknownBinding.code()).await;
             return Err((Deny::UnknownBinding, Some(label)));
         };
+        let team = route.tenant.clone();
+        let cref = route.credential_ref.clone();
         // Per-binding concurrency cap — checked before any upstream
         // work; the guard is dropped before any await.
         let admitted = {
@@ -453,10 +584,6 @@ impl PgProxy {
             return Err((Deny::SessionLimit, Some(label)));
         }
         let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
-        {
-            let mut reg = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            reg.entry(label.clone()).or_default().insert(id, kill_tx);
-        }
         reg().add(
             "of_provider_pgproxy_sessions_total",
             &[("binding", "bound")],
@@ -490,6 +617,30 @@ impl PgProxy {
             send_error(&mut sock, Deny::CredentialUnavailable.code()).await;
             return Err((Deny::CredentialUnavailable, Some(label)));
         };
+
+        // Effective grant = signed binding permissions intersected
+        // with the credential's read-only flag. A binding without
+        // the read permission (write-only or no-access) gets no TCP
+        // session — see `effective_grant`.
+        let grant = effective_grant(
+            route.permissions.read,
+            route.permissions.write,
+            cred.as_ref().is_some_and(|c| c.read_only),
+        );
+        let Some(grant) = grant else {
+            send_error(&mut sock, Deny::PermissionDenied.code()).await;
+            return Err((Deny::PermissionDenied, Some(label)));
+        };
+        {
+            let mut reg = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            reg.entry(label.clone()).or_default().insert(
+                id,
+                SessionEntry {
+                    kill_tx: Some(kill_tx),
+                    grant,
+                },
+            );
+        }
 
         // Client-side startup handshake first (SSLRequest → 'N'), so a
         // failed upstream doesn't mask a protocol violation.
@@ -536,6 +687,7 @@ impl PgProxy {
             tcp,
             team,
             label,
+            grant,
             kill_rx,
             active,
             release,
@@ -559,15 +711,18 @@ impl PgProxy {
             tcp,
             team,
             label,
+            grant,
             kill_rx,
             active,
             release,
         } = admitted;
         // Upstream connection (provider-held identity): pooled session
-        // reuse, or a per-session connection when pooling is off.
+        // reuse, or a per-session connection when pooling is off. The
+        // effective grant is pool-key material: a read-write socket
+        // is never reused for a read-only session (or the reverse).
         let conn = match &self.pool {
             Some(pool) => {
-                let key = PoolKey::new(&team, &tcp);
+                let key = PoolKey::new_for_grant(&team, &tcp, grant.read_only);
                 match pool.acquire(&key, &tcp).await {
                     Ok(conn) => SessionConn::Pooled {
                         pool: Arc::clone(pool),
@@ -612,6 +767,36 @@ impl PgProxy {
                 }
             }
         };
+        // Read-only grant: pin the backend session before the client
+        // is admitted. `default_transaction_read_only = on` makes
+        // every transaction on this backend read-only in PostgreSQL
+        // itself — writes, DDL, data-modifying CTEs and prepared
+        // inserts all fail there. The relay additionally stops the
+        // client from turning the mode back off (see
+        // `crate::pgwire::read_only_escape_attempt`). Applied on
+        // every checkout, pooled or direct: a parked socket's mode
+        // was reset by the checkin `DISCARD ALL` (when enabled), so
+        // the pin must be re-asserted per session, and a failure to
+        // pin fails the session closed on a dropped connection.
+        let mut conn = conn;
+        if grant.read_only {
+            let pinned = {
+                let (up_rd, up_wr) = conn.halves();
+                match tokio::time::timeout(
+                    Duration::from_millis(self.cfg.connect_timeout_ms),
+                    pgwire::query(up_rd, up_wr, "SET default_transaction_read_only = on"),
+                )
+                .await
+                {
+                    Ok(Ok(ready)) => ready.status == b'I' && !ready.errored,
+                    _ => false,
+                }
+            };
+            if !pinned {
+                send_error_w(&mut wr, Deny::ReadOnlySetup.code()).await;
+                return Err((Deny::ReadOnlySetup, Some(label)));
+            }
+        }
         // Client is admitted on the already-authenticated channel:
         // AuthenticationOk + minimal parameters + ReadyForQuery.
         let _ = wr.write_all(&client_ready(&tcp.user)).await;
@@ -620,6 +805,7 @@ impl PgProxy {
             wr,
             conn,
             label,
+            grant,
             kill_rx,
             active,
             release,
@@ -680,6 +866,7 @@ struct Admitted {
     tcp: crate::pg::PgTcpCredential,
     team: String,
     label: String,
+    grant: SessionGrant,
     kill_rx: tokio::sync::oneshot::Receiver<()>,
     active: ActiveGuard,
     release: ReleaseGuard,
@@ -693,6 +880,7 @@ struct PreRelay {
     wr: OwnedWriteHalf,
     conn: SessionConn,
     label: String,
+    grant: SessionGrant,
     kill_rx: tokio::sync::oneshot::Receiver<()>,
     active: ActiveGuard,
     release: ReleaseGuard,
@@ -846,6 +1034,10 @@ enum PumpEnd {
     Killed,
     Idle,
     Io,
+    /// Read-only session: the client sent an escape frame. The
+    /// typed error was already written to the client; the backend
+    /// connection must be discarded, never reused.
+    ReadOnlyViolation,
 }
 
 /// Relay result: byte counters, how it ended and what it learned about
@@ -871,13 +1063,23 @@ impl RelayOutcome {
 }
 
 /// Bidirectional relay; the idle timeout applies to silence in BOTH
-/// directions, and either side ending closes both.
+/// directions, and either side ending closes both. With
+/// `read_only`, client frames are additionally scanned for
+/// read-only escape attempts: the offending frame is never
+/// forwarded (only the bytes before it in the chunk are), the
+/// client gets the typed violation error, and the relay ends with
+/// [`PumpEnd::ReadOnlyViolation`] so the caller discards the
+/// backend connection. A frame split across chunks may already
+/// have its earlier bytes forwarded by the time it completes —
+/// harmless, because the backend socket is dropped whole and an
+/// incomplete frame is never executed.
 async fn relay_both<R1, W1, R2, W2>(
     rd: &mut R1,
     uwr: &mut W1,
     urd: &mut R2,
     wr: &mut W2,
     idle: Duration,
+    read_only: bool,
 ) -> RelayOutcome
 where
     R1: tokio::io::AsyncRead + Unpin,
@@ -885,7 +1087,11 @@ where
     R2: tokio::io::AsyncRead + Unpin,
     W2: tokio::io::AsyncWrite + Unpin,
 {
-    let mut state = RelayState::new();
+    let mut state = if read_only {
+        RelayState::new_read_only()
+    } else {
+        RelayState::new()
+    };
     let mut c2u = 0u64;
     let mut u2c = 0u64;
     let mut b_c = vec![0u8; 16 * 1024];
@@ -899,10 +1105,15 @@ where
                     c2u += n as u64;
                     // A Terminate frame ends the session and is NOT
                     // forwarded: the backend socket survives the client
-                    // for the next session of the same key.
+                    // for the next session of the same key. A
+                    // read-only escape frame stops forwarding the
+                    // same way and ends the session as a violation.
                     let forwarded = state.feed_client(&b_c[..n]).unwrap_or(n);
                     if uwr.write_all(&b_c[..forwarded]).await.is_err() {
                         Some(PumpEnd::Io)
+                    } else if state.read_only_violation() {
+                        let _ = wr.write_all(&error_frame(Deny::ReadOnlyViolation.code())).await;
+                        Some(PumpEnd::ReadOnlyViolation)
                     } else if forwarded < n {
                         Some(PumpEnd::ClientEof)
                     } else {
@@ -1036,6 +1247,7 @@ mod tests {
             &mut ch.u_rx,
             &mut ch.r2c_tx,
             idle,
+            false,
         );
         tokio::pin!(fut);
         // Traffic in EITHER direction resets the shared timer — total
@@ -1088,6 +1300,7 @@ mod tests {
                 &mut ch.u_rx,
                 &mut ch.r2c_tx,
                 Duration::from_secs(60),
+                false,
             ),
         )
         .await
@@ -1099,6 +1312,85 @@ mod tests {
         // In a real session the OwnedWriteHalf/OwnedReadHalf drops
         // close the sibling socket; here the writer lives in `ch` —
         // assert the relay returned (no per-direction orphan pump).
+    }
+
+    #[tokio::test]
+    async fn relay_read_only_escape_is_stopped_and_typed() {
+        use tokio::io::AsyncWriteExt;
+        let mut ch = chan();
+        // One chunk: a harmless query the relay may forward, then
+        // the escape frame it must stop at.
+        let sql = |s: &str| {
+            let mut f = vec![b'Q'];
+            f.extend_from_slice(&((s.len() + 5) as u32).to_be_bytes());
+            f.extend_from_slice(s.as_bytes());
+            f.push(0);
+            f
+        };
+        let chunk = [
+            sql("SELECT 1"),
+            sql("SET default_transaction_read_only = off"),
+        ]
+        .concat();
+        ch.c_tx.write_all(&chunk).await.unwrap();
+        let outcome = tokio::time::timeout(
+            Duration::from_millis(500),
+            relay_both(
+                &mut ch.c_rx,
+                &mut ch.r2u_tx,
+                &mut ch.u_rx,
+                &mut ch.r2c_tx,
+                Duration::from_secs(60),
+                true,
+            ),
+        )
+        .await
+        .expect("violation must not hang");
+        assert_eq!(outcome.end, PumpEnd::ReadOnlyViolation);
+        // The harmless prefix reached the upstream; the escape did not.
+        let mut got = vec![0u8; 64];
+        let n = tokio::time::timeout(
+            Duration::from_millis(200),
+            tokio::io::AsyncReadExt::read(&mut ch.u_rd, &mut got),
+        )
+        .await
+        .expect("prefix bytes")
+        .unwrap();
+        let forwarded = String::from_utf8_lossy(&got[..n]).to_string();
+        assert!(forwarded.contains("SELECT 1"), "prefix lost: {forwarded:?}");
+        assert!(
+            !forwarded.contains("transaction_read_only"),
+            "escape frame forwarded: {forwarded:?}"
+        );
+        // The client got the typed error instead of a reply.
+        let mut got = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            let n = tokio::time::timeout(
+                Duration::from_millis(200),
+                tokio::io::AsyncReadExt::read(&mut ch.c_rd, &mut buf),
+            )
+            .await;
+            match n {
+                Ok(Ok(0)) | Err(_) => break,
+                Ok(Ok(n)) => {
+                    got.extend_from_slice(&buf[..n]);
+                    if got
+                        .windows(b"PG_READ_ONLY_VIOLATION".len())
+                        .any(|w| w == b"PG_READ_ONLY_VIOLATION")
+                    {
+                        break;
+                    }
+                }
+                Ok(Err(_)) => break,
+            }
+        }
+        assert!(
+            got.windows(b"PG_READ_ONLY_VIOLATION".len())
+                .any(|w| w == b"PG_READ_ONLY_VIOLATION"),
+            "want typed violation, got {:?}",
+            String::from_utf8_lossy(&got)
+        );
     }
 
     fn tmpdir(tag: &str) -> std::path::PathBuf {
@@ -1147,6 +1439,23 @@ mod tests {
         cfg: PgProxyConfig,
         pool: Option<PoolConfig>,
     ) -> Arc<PgProxy> {
+        // Existing fixtures are read+write bindings.
+        let granted: Vec<(&str, &str, &str, bool, bool)> = routes
+            .iter()
+            .map(|(l, t, c)| (*l, *t, *c, true, true))
+            .collect();
+        proxy_pooled_grants(dir, creds_json, &granted, cfg, pool)
+    }
+
+    /// Like `proxy_pooled` but each route carries its signed
+    /// permissions `(label, tenant, credential_ref, read, write)`.
+    fn proxy_pooled_grants(
+        dir: &std::path::Path,
+        creds_json: &str,
+        routes: &[(&str, &str, &str, bool, bool)],
+        cfg: PgProxyConfig,
+        pool: Option<PoolConfig>,
+    ) -> Arc<PgProxy> {
         let creds_path = write_creds(dir, creds_json);
         let creds = Arc::new(crate::pg::PgCredentialStore::new(creds_path));
         let desired = Arc::new(FileDesiredStore::new(
@@ -1159,7 +1468,19 @@ mod tests {
         p.set_routes(
             routes
                 .iter()
-                .map(|(l, t, c)| (l.to_string(), (t.to_string(), c.to_string())))
+                .map(|(l, t, c, read, write)| {
+                    (
+                        l.to_string(),
+                        Route {
+                            tenant: t.to_string(),
+                            credential_ref: c.to_string(),
+                            permissions: snapshot_protocol::compute_desired::BindingPermissions {
+                                read: *read,
+                                write: *write,
+                            },
+                        },
+                    )
+                })
                 .collect(),
         );
         p
@@ -1604,5 +1925,206 @@ mod tests {
         );
         assert_eq!(slots(&proxy).0, 0);
         assert_eq!(slots(&proxy).1, 8);
+    }
+
+    #[tokio::test]
+    async fn read_only_binding_pins_backend_and_escape_ends_the_session() {
+        let dir = tmpdir("grant-ro");
+        let (pg_port, mock) = crate::pgmock::backend().await;
+        let proxy = proxy_pooled_grants(
+            &dir,
+            &creds_json(pg_port),
+            &[("lblro", "team-a", "ref-1", true, false)],
+            cfg(2000),
+            Some(pool_cfg(4, 2_000)),
+        );
+        let addr = serve_proxy(&proxy).await;
+
+        let mut c = open_session(addr, "lblro").await;
+        query(&mut c, "SELECT 42").await;
+        let stmts = mock.statements();
+        let pin = stmts
+            .iter()
+            .position(|s| s == "SET default_transaction_read_only = on")
+            .expect("backend pinned read-only before client_ready");
+        let select = stmts.iter().position(|s| s == "SELECT 42").unwrap();
+        assert!(pin < select, "pin must precede client traffic: {stmts:?}");
+
+        // Escape attempt: typed error, session ends, and the escape
+        // statement never reaches the backend.
+        let frames = query(&mut c, "SET default_transaction_read_only = off").await;
+        let text: Vec<u8> = frames
+            .iter()
+            .filter(|(t, _)| *t == b'E')
+            .flat_map(|(_, body)| body.clone())
+            .collect();
+        assert!(
+            text.windows(b"PG_READ_ONLY_VIOLATION".len())
+                .any(|w| w == b"PG_READ_ONLY_VIOLATION"),
+            "want typed violation, got {frames:?}"
+        );
+        assert!(
+            !mock
+                .statements()
+                .iter()
+                .any(|s| s == "SET default_transaction_read_only = off"),
+            "escape statement must not be forwarded: {:?}",
+            mock.statements()
+        );
+        drop(c);
+
+        // The violated session's backend was discarded, not pooled:
+        // the next read-only session dials a fresh backend.
+        let mut c = open_session(addr, "lblro").await;
+        query(&mut c, "SELECT 43").await;
+        terminate(c).await;
+        assert_eq!(mock.accepted(), 2, "violated backend must not be reused");
+    }
+
+    #[tokio::test]
+    async fn credential_read_only_pins_even_when_the_binding_allows_writes() {
+        let dir = tmpdir("grant-cred-ro");
+        let (pg_port, mock) = crate::pgmock::backend().await;
+        // Binding says read+write; the credential payload says
+        // readOnly. The intersection wins (direct dial, no pool).
+        let creds = format!(
+            r#"{{"tenants":{{"team-a":{{"ref-1":{{"token":"t","endpoint":"http://gw","tenantSlug":"team-a-x","credentialVersion":1,"readOnly":true,"tcp":{{"host":"127.0.0.1","port":{pg_port},"user":"u","password":"p","database":"d"}}}}}}}}}}"#
+        );
+        let proxy = proxy(&dir, &creds, &[("lbl1", "team-a", "ref-1")], cfg(2000));
+        let addr = serve_proxy(&proxy).await;
+
+        let mut c = open_session(addr, "lbl1").await;
+        query(&mut c, "SELECT 1").await;
+        terminate(c).await;
+        assert!(
+            mock.statements()
+                .iter()
+                .any(|s| s == "SET default_transaction_read_only = on"),
+            "credential readOnly must pin the backend: {:?}",
+            mock.statements()
+        );
+    }
+
+    #[tokio::test]
+    async fn write_only_binding_is_denied_typed_and_other_tenant_is_unaffected() {
+        let dir = tmpdir("grant-write-only");
+        let (pg_port, mock) = crate::pgmock::backend().await;
+        // Two dummy tenants sharing one mock upstream endpoint:
+        // team-a read+write, team-b write-only (read=false). The
+        // write-only binding must get no session at all.
+        let creds = format!(
+            r#"{{"tenants":{{"team-a":{{"ref-1":{{"token":"t","endpoint":"http://gw","tenantSlug":"team-a-x","credentialVersion":1,"readOnly":false,"tcp":{{"host":"127.0.0.1","port":{pg_port},"user":"u","password":"p","database":"d"}}}}}},"team-b":{{"ref-1":{{"token":"t","endpoint":"http://gw","tenantSlug":"team-b-x","credentialVersion":1,"readOnly":false,"tcp":{{"host":"127.0.0.1","port":{pg_port},"user":"u","password":"p","database":"d"}}}}}}}}}}"#
+        );
+        let proxy = proxy_pooled_grants(
+            &dir,
+            &creds,
+            &[
+                ("lbla", "team-a", "ref-1", true, true),
+                ("lblb", "team-b", "ref-1", false, true),
+            ],
+            cfg(2000),
+            Some(pool_cfg(4, 2_000)),
+        );
+        let addr = serve_proxy(&proxy).await;
+
+        let mut a = open_session(addr, "lbla").await;
+        query(&mut a, "SELECT 1").await;
+        assert_eq!(mock.accepted(), 1);
+
+        // Team-b's deny arrives right after the preamble.
+        let mut b = TcpStream::connect(addr).await.unwrap();
+        b.write_all(b"OF-PG1 lblb\n").await.unwrap();
+        let mut got = vec![0u8; 128];
+        let mut acc = Vec::new();
+        loop {
+            let n = tokio::time::timeout(
+                Duration::from_millis(500),
+                tokio::io::AsyncReadExt::read(&mut b, &mut got),
+            )
+            .await;
+            match n {
+                Err(_) => break,
+                Ok(Err(_)) | Ok(Ok(0)) => break,
+                Ok(Ok(n)) => acc.extend_from_slice(&got[..n]),
+            }
+            if acc
+                .windows(b"PG_PERMISSION_DENIED".len())
+                .any(|w| w == b"PG_PERMISSION_DENIED")
+            {
+                break;
+            }
+        }
+        assert!(
+            acc.windows(b"PG_PERMISSION_DENIED".len())
+                .any(|w| w == b"PG_PERMISSION_DENIED"),
+            "want typed permission deny, got {:?}",
+            String::from_utf8_lossy(&acc)
+        );
+        assert_eq!(
+            mock.accepted(),
+            1,
+            "denied tenant must never dial the upstream"
+        );
+        terminate(a).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(slots(&proxy), (0, 8));
+    }
+
+    #[tokio::test]
+    async fn read_only_and_read_write_sessions_never_share_a_backend() {
+        let dir = tmpdir("grant-pool-split");
+        let (pg_port, mock) = crate::pgmock::backend().await;
+        // Same tenant, same credential, same upstream user/database —
+        // only the signed permissions differ between the labels.
+        let proxy = proxy_pooled_grants(
+            &dir,
+            &creds_json(pg_port),
+            &[
+                ("lblro", "team-a", "ref-1", true, false),
+                ("lblrw", "team-a", "ref-1", true, true),
+            ],
+            cfg(2000),
+            Some(pool_cfg(4, 2_000)),
+        );
+        let addr = serve_proxy(&proxy).await;
+
+        let mut ro = open_session(addr, "lblro").await;
+        query(&mut ro, "SELECT 1").await;
+        terminate(ro).await;
+
+        let mut rw = open_session(addr, "lblrw").await;
+        query(&mut rw, "SELECT 2").await;
+        terminate(rw).await;
+        assert_eq!(
+            mock.accepted(),
+            2,
+            "read-only grant is pool-key material: separate backends"
+        );
+        assert_eq!(
+            mock.statements()
+                .iter()
+                .filter(|s| *s == "SET default_transaction_read_only = on")
+                .count(),
+            1,
+            "only the read-only checkout is pinned: {:?}",
+            mock.statements()
+        );
+
+        // A second read-only session reuses the read-only backend
+        // (still one dial per grant) and is pinned again, because
+        // checkin's DISCARD ALL cleared the mode while parked.
+        let mut ro = open_session(addr, "lblro").await;
+        query(&mut ro, "SELECT 3").await;
+        terminate(ro).await;
+        assert_eq!(mock.accepted(), 2);
+        assert_eq!(
+            mock.statements()
+                .iter()
+                .filter(|s| *s == "SET default_transaction_read_only = on")
+                .count(),
+            2,
+            "reuse is re-pinned per checkout: {:?}",
+            mock.statements()
+        );
     }
 }

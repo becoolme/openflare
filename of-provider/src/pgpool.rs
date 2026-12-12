@@ -2,9 +2,13 @@
 //!
 //! One pool per `of-provider` process (the pg-wire proxy owns it).
 //! Backend connections are keyed by
-//! `(tenant, origin endpoint, user, database)`, so two sessions of the
-//! same binding continue on the same authenticated backend socket while
-//! a different tenant/database can never inherit it.
+//! `(tenant, origin endpoint, user, database, read-only grant)`, so two
+//! sessions of the same binding continue on the same authenticated
+//! backend socket while a different tenant/database — or a session
+//! whose binding grant differs in writability — can never inherit it.
+//! The grant has to be key material: a read-only session's backend
+//! runs with `default_transaction_read_only` on, and that session
+//! state must never leak into (or be inherited by) a read-write one.
 //!
 //! Semantics — **session pooling only**:
 //!
@@ -60,12 +64,26 @@ pub struct PoolKey {
     /// decision baked into the parked connection).
     sslmode: Option<String>,
     sslrootcert: Option<String>,
+    /// Effective writability of the session grant (`true` = the
+    /// backend session runs read-only). A parked read-write socket
+    /// must never serve a read-only session (its transaction mode
+    /// is off) and vice versa (a read-only socket would silently
+    /// reject a read-write session's writes after `DISCARD ALL`
+    /// resets the mode only on the return path that may be off).
+    read_only: bool,
 }
 
 impl PoolKey {
-    /// `(tenant, origin endpoint, user, database, tls posture)` — the
-    /// granularity at which session state may be shared.
+    /// `(tenant, origin endpoint, user, database, tls posture)` for a
+    /// read-write grant — the granularity at which session state may
+    /// be shared.
     pub fn new(tenant: &str, tcp: &PgTcpCredential) -> Self {
+        Self::new_for_grant(tenant, tcp, false)
+    }
+
+    /// Same key with the session's effective read-only grant as key
+    /// material.
+    pub fn new_for_grant(tenant: &str, tcp: &PgTcpCredential, read_only: bool) -> Self {
         Self {
             tenant: tenant.to_string(),
             endpoint: format!("{}:{}", tcp.host, tcp.port),
@@ -73,6 +91,7 @@ impl PoolKey {
             database: tcp.database.clone(),
             sslmode: tcp.sslmode.map(|m| m.as_str().to_string()),
             sslrootcert: tcp.sslrootcert.clone(),
+            read_only,
         }
     }
 
@@ -883,6 +902,18 @@ mod tests {
         assert_ne!(a, PoolKey::new("team-a", &other_user));
         assert_ne!(a, PoolKey::new("team-a", &tcp(6432)));
         assert_eq!(a.tenant(), "team-a");
+    }
+
+    #[test]
+    fn pool_key_separates_read_only_grants() {
+        // A read-only session's backend (transaction mode forced on)
+        // must never be reused for a read-write session of the same
+        // tenant/endpoint/user/database, and vice versa.
+        let rw = PoolKey::new("team-a", &tcp(5432));
+        let ro = PoolKey::new_for_grant("team-a", &tcp(5432), true);
+        assert_ne!(rw, ro);
+        assert_eq!(rw, PoolKey::new_for_grant("team-a", &tcp(5432), false));
+        assert_eq!(ro, PoolKey::new_for_grant("team-a", &tcp(5432), true));
     }
 
     #[test]

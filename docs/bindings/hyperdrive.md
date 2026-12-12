@@ -154,11 +154,64 @@ already bind the session to the authenticated upstream, but a strict
 `channel_binding` contract is a control-plane validation decision, not
 something the runtime silently drops.
 
+### Binding grants (read-only enforcement)
+
+The signed binding's `permissions` and the credential payload's
+`readOnly` flag bound every TCP session (#553). Neither source can
+grant what the other denied:
+
+- **No read permission, no session.** A binding with
+  `permissions.read=false` (write-only or no-access) is denied typed
+  (`PG_PERMISSION_DENIED`) before any upstream dial. A pg-wire
+  session cannot be kept from reading — drivers probe with `SELECT`
+  during startup and most writes read too (`RETURNING`,
+  `INSERT ... SELECT`) — so write-only is refused rather than
+  silently admitted.
+- **Effective read-only = `!permissions.write || credential.readOnly`.**
+  For such a session the proxy pins the backend with
+  `SET default_transaction_read_only = on` after upstream auth and
+  before the client is admitted, so PostgreSQL itself rejects
+  writes, DDL, data-modifying CTEs and prepared inserts in a
+  read-only transaction (SQLSTATE `25006`). The pin is re-asserted
+  on every checkout, pooled or direct; if it fails, the session is
+  denied (`PG_READ_ONLY_UNAVAILABLE`) instead of running unpinned.
+- **Escape attempts end the session.** A read-only transaction's
+  mode can be turned back off from inside the session
+  (`SET`/`RESET`/`DISCARD` on the transaction-mode GUCs,
+  `set_config`, `BEGIN ... READ WRITE`,
+  `SESSION CHARACTERISTICS ... READ WRITE`, `RESET ALL`,
+  `DISCARD ALL`, anonymous `DO`/`CALL`). The relay scans client
+  Simple Query and extended-protocol Parse bodies for those forms
+  (string-aware, comments stripped) and, on a match, replies
+  `PG_READ_ONLY_VIOLATION`, ends the session and discards the
+  backend connection without forwarding the frame. FunctionCall
+  (`F`) frames carry no SQL text and are rejected in read-only
+  sessions outright. Plain writes are not stopped at the proxy —
+  the backend's read-only transaction rejects them, which also
+  covers COPY, prepared statements and dynamically constructed SQL
+  that never turns writes back on.
+- **The grant is pool-key material.** Read-only and read-write
+  sessions of the same tenant/endpoint/user/database never share a
+  backend socket, so a parked socket's transaction mode can neither
+  leak into nor be inherited by the other grant.
+- **Grant changes kill live sessions.** The sweeper compares each
+  live session's admitted grant with the route's current effective
+  grant (credential included): revoking write, turning the
+  credential read-only, or removing read aborts the session within
+  one sweep interval, like a revoked binding.
+
+Known limit: the pin assumes the upstream honors session-level
+GUCs (direct PostgreSQL, or session-mode pooling in front of it).
+A transaction-mode pooler that resets GUCs per transaction would
+need a read-only upstream role instead; the credential payload has
+no separate read-only login today.
+
 ### Session pooling
 
 `[hyperdrive.pool]` turns on a proxy-side **session pool**: when a
 client session ends, its backend connection is reset and parked, and the
-next session of the same `(tenant, upstream endpoint, user, database)`
+next session of the same `(tenant, upstream endpoint, user, database,
+read-only grant)`
 continues on it. Without the section every session dials its own
 connection (the pre-r3 shape).
 
@@ -324,6 +377,14 @@ error.
 
 ## Changelog
 
+- 2026-12-12: Binding grants enforced on the TCP path (#553): routes
+  carry the signed `permissions`, intersected with the credential
+  `readOnly` flag. No-read bindings are denied typed; read-only
+  sessions are pinned with `default_transaction_read_only` in
+  PostgreSQL (escape attempts end the session with
+  `PG_READ_ONLY_VIOLATION` and discard the backend), the grant is
+  part of the pool key, and mid-session grant tightening is swept
+  like a revocation.
 - 2026-12-02: Upstream TLS honors libpq `sslmode`/`sslrootcert` from the
   provider-held credential (`disable`/`allow`/`prefer`/`require`/
   `verify-ca`/`verify-full`, default `prefer`), with verify-full hostname
