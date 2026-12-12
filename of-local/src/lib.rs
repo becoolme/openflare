@@ -198,6 +198,9 @@ pub fn describe_worker_error(code: &str) -> String {
         "dir read" | "read" | "stat" => "a file in the Worker directory cannot be read",
         "assets dir missing" => "the `assets.directory` folder does not exist — build your site first",
         "assets dir escapes worker dir" => "`assets.directory` must be inside the project directory",
+        "assets dir hidden" => {
+            "`assets.directory` must not point at a hidden directory such as `.git` or `.of`"
+        }
         "assets symlink rejected" => "symlinks are not allowed in the assets directory",
         "asset file too large" => "an asset file is larger than the 25 MiB per-file limit",
         "assets total too large" => "the assets directory is larger than the total size limit",

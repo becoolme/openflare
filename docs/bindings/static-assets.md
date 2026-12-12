@@ -214,8 +214,13 @@ content may have pre-existed or may be shared by another concurrent deploy.
   native `of.toml` defaults to worker-first unless `assetsFirst = true`
   — preserving pre-T31c standalone behavior.
 - Pack-time caps: ≤ 20,000 files and ≤ 25 MiB per file (Cloudflare's free-plan limits). Cloudflare documents no total-size limit; the packer keeps a 512 MiB total guard for memory safety. Override any dimension with `OF_ASSET_MAX_FILES`, `OF_ASSET_MAX_FILE_BYTES`, `OF_ASSET_MAX_TOTAL_BYTES` (invalid or zero values fall back to the default).
-  (`of-local/src/worker_pkg.rs`). Symlinks are rejected; dotfiles are
-  skipped.
+  (`of-local/src/worker_pkg.rs`). Symlinks are rejected; dotfiles and
+  hidden directories are skipped. A configured `directory` must not
+  resolve through a hidden directory: `.git`, `.of` and unrelated dot
+  trees are refused at pack time. The one exception is a framework
+  build root that `main` already lives under (Nitro `.output`, OpenNext
+  `.open-next`), so `directory = ".output/public"` still deploys while
+  `.of/keys/signing.seed` and `.git/config` can never be published.
 - MIME types come from a fixed extension table; unknown extensions map
   to `application/octet-stream`.
 - `_headers`/`_redirects`/`_routes.json` are validated at pack time

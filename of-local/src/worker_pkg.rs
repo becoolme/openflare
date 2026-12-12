@@ -977,7 +977,19 @@ pub fn mime_for_path(path: &str) -> &'static str {
 /// NUL names are impossible under `read_dir`, but symlinks and
 /// over-cap inputs are still rejected. Manifest construction lives
 /// in [`assets_from_entries`] so the upload path shares it.
-fn scan_assets_dir(worker_dir: &Path, assets: &AssetsToml) -> Result<PendingAssets, LocalError> {
+///
+/// Hidden directories (`.git`, `.of`, `.env`-style trees) are never
+/// published: the configured root must not resolve through one unless
+/// `main` already opened that same framework build root via
+/// [`dot_roots`], and nested dot-directories are skipped exactly like
+/// [`scan_dir`] skips them for modules. Publishing `.git`/`.of` would
+/// expose repository history and local deploy keys
+/// (`.of/keys/signing.seed`).
+fn scan_assets_dir(
+    worker_dir: &Path,
+    assets: &AssetsToml,
+    dot_roots: &[String],
+) -> Result<PendingAssets, LocalError> {
     let dir = worker_dir
         .join(&assets.dir)
         .canonicalize()
@@ -987,6 +999,21 @@ fn scan_assets_dir(worker_dir: &Path, assets: &AssetsToml) -> Result<PendingAsse
         .map_err(|_| LocalError::Worker("worker dir"))?;
     if !dir.is_dir() || !dir.starts_with(&base) {
         return Err(LocalError::Worker("assets dir escapes worker dir"));
+    }
+    // The root itself may be a dot-directory only when it is the same
+    // framework build root `main` lives under (Nitro `.output`,
+    // OpenNext `.open-next`). `.git`, `.of` and any unrelated hidden
+    // directory are refused before a single file is read.
+    let root_rel = dir
+        .strip_prefix(&base)
+        .map_err(|_| LocalError::Worker("assets dir escapes worker dir"))?;
+    let root_rel = root_rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    if !assets_root_allowed(&root_rel, dot_roots) {
+        return Err(LocalError::Worker("assets dir hidden"));
     }
     let valid_handling = |v: &Option<String>, allowed: &[&str]| -> Result<String, LocalError> {
         match v.as_deref() {
@@ -1019,12 +1046,18 @@ fn scan_assets_dir(worker_dir: &Path, assets: &AssetsToml) -> Result<PendingAsse
             if ft.is_symlink() {
                 return Err(LocalError::Worker("assets symlink rejected"));
             }
+            let name = entry.file_name();
+            let hidden = name.to_string_lossy().starts_with('.');
             if ft.is_dir() {
-                stack.push(entry.path());
+                // Dot-directories (`.git`, `.of`, `.well-known`, ...)
+                // are never published; recurse only into visible ones
+                // exactly as the module scan does.
+                if !hidden {
+                    stack.push(entry.path());
+                }
                 continue;
             }
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
+            if hidden {
                 continue; // dotfiles skipped, same as module scan
             }
             let entry_path = entry.path();
@@ -1350,7 +1383,7 @@ fn gather_dir_with(
         files = gather_bundled(worker_dir, &mut meta, files, &mut skipped)?;
     }
     let pending_assets = match &meta.assets {
-        Some(decl) => Some(scan_assets_dir(worker_dir, decl)?),
+        Some(decl) => Some(scan_assets_dir(worker_dir, decl, &dot_roots)?),
         None => None,
     };
     Ok(Gathered {
@@ -2615,8 +2648,10 @@ const NEVER_SCANNED_DOT_DIRS: &[&str] = &[".git", ".of", ".of"];
 /// `.open-next/worker.js`, which imports `./.build/…`). The root is
 /// the OUTERMOST dot component of `main`'s directory; inside it,
 /// nested dot-dirs are scanned too (dotfiles still are not). Every
-/// other dot path stays excluded. `[assets] dir` needs no entry:
-/// [`scan_assets_dir`] walks its own root directly.
+/// other dot path stays excluded. [`scan_assets_dir`] also consults
+/// this list: its root may sit under an opened build root
+/// (`.output/public`, `.open-next/assets`) but never under an
+/// unrelated hidden directory such as `.git` or `.of`.
 pub(crate) fn dot_roots(meta: &WorkerToml) -> Vec<String> {
     let comps: Vec<&str> = meta.main_module.split('/').collect();
     let dirs = &comps[..comps.len().saturating_sub(1)];
@@ -2642,6 +2677,35 @@ fn under_dot_root(rel: &str, roots: &[String]) -> bool {
                 .strip_prefix(r.as_str())
                 .is_some_and(|rest| rest.starts_with('/'))
     })
+}
+
+/// Is `rel` (the resolved `[assets] dir` relative to the worker root)
+/// safe to publish as a whole tree? Every `.`-prefixed component must
+/// be inside a [`dot_roots`] subtree opened by `main` (Nitro
+/// `.output/...`, OpenNext `.open-next/...`); `.git`, `.of` and any
+/// other hidden directory stay refused. A clean relative path passes.
+fn assets_root_allowed(rel: &str, dot_roots: &[String]) -> bool {
+    if rel.is_empty() {
+        // `assets.dir = "."` — the project root itself. Its hidden
+        // subtrees are skipped by the scan below.
+        return true;
+    }
+    let mut prefix = String::new();
+    for (i, comp) in rel.split('/').enumerate() {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return false;
+        }
+        if i > 0 {
+            prefix.push('/');
+        }
+        prefix.push_str(comp);
+        if comp.starts_with('.')
+            && (NEVER_SCANNED_DOT_DIRS.contains(&comp) || !under_dot_root(&prefix, dot_roots))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Recursive scan; skips `of.toml`, dotfiles, `node_modules`
@@ -3365,6 +3429,121 @@ mod assets_handling_tests {
         }
     }
 
+    fn assets_in(dir: &str) -> AssetsToml {
+        let mut a = assets(None);
+        a.dir = dir.to_string();
+        a
+    }
+
+    /// A remote visitor must never receive repository metadata or the
+    /// local deploy keys. Hidden directories under the assets root are
+    /// skipped exactly like the module scan skips them.
+    #[test]
+    fn scan_never_publishes_hidden_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let public = root.join("public");
+        for d in [
+            "public/.git/objects",
+            "public/.of/keys",
+            "public/.well-known/acme-challenge",
+            "public/assets",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(public.join(".git/config"), b"[remote] url = secret").unwrap();
+        std::fs::write(public.join(".git/objects/ab"), b"history").unwrap();
+        std::fs::write(public.join(".of/keys/signing.seed"), b"ED25519-SEED").unwrap();
+        std::fs::write(public.join(".well-known/acme-challenge/t"), b"token").unwrap();
+        std::fs::write(public.join(".env"), b"SECRET=1").unwrap();
+        std::fs::write(public.join("index.html"), b"<h1>home</h1>").unwrap();
+        std::fs::write(public.join("assets/app.js"), b"console.log(1)").unwrap();
+
+        let pending = scan_assets_dir(root, &assets(None), &[]).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&pending.manifest_bytes).unwrap();
+        let files = manifest["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "{manifest}");
+        let text = manifest.to_string();
+        for leaked in [
+            ".git",
+            ".of",
+            ".well-known",
+            ".env",
+            "signing.seed",
+            "ED25519-SEED",
+            "history",
+        ] {
+            assert!(!text.contains(leaked), "{leaked} leaked in {text}");
+        }
+        assert!(text.contains("/index.html"), "{text}");
+        assert!(text.contains("/assets/app.js"), "{text}");
+    }
+
+    /// The configured root itself cannot be a hidden directory unless
+    /// `main` opened that same framework build root (Nitro `.output`,
+    /// OpenNext `.open-next`). Symlinks are resolved first, so a link
+    /// into `.git` is refused too.
+    #[test]
+    fn scan_rejects_hidden_assets_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for d in [
+            ".git/objects",
+            ".of/keys",
+            ".output/public",
+            "public/.git",
+            "public/pages",
+        ] {
+            std::fs::create_dir_all(root.join(d)).unwrap();
+        }
+        std::fs::write(root.join(".git/config"), b"secret").unwrap();
+        std::fs::write(root.join(".of/keys/signing.seed"), b"ED25519-SEED").unwrap();
+        std::fs::write(root.join(".output/public/index.html"), b"ok").unwrap();
+        std::fs::write(root.join("public/.git/config"), b"secret").unwrap();
+        std::fs::write(root.join("public/pages/index.html"), b"ok").unwrap();
+
+        for bad in [".git", ".of", "public/.git"] {
+            assert!(
+                scan_assets_dir(root, &assets_in(bad), &[]).is_err(),
+                "{bad} must be refused"
+            );
+        }
+        // A hidden framework build root is allowed only when `main`
+        // already lives under it; an unrelated hidden root is not.
+        assert!(scan_assets_dir(root, &assets_in(".output/public"), &[]).is_err());
+        assert!(scan_assets_dir(root, &assets_in(".output/public"), &[".other".into()]).is_err());
+        let pending =
+            scan_assets_dir(root, &assets_in(".output/public"), &[".output".into()]).unwrap();
+        let manifest: serde_json::Value = serde_json::from_slice(&pending.manifest_bytes).unwrap();
+        assert!(manifest.to_string().contains("/index.html"));
+        assert_eq!(manifest["files"].as_array().unwrap().len(), 1);
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join(".git"), root.join("linked")).unwrap();
+            assert!(
+                scan_assets_dir(root, &assets_in("linked"), &[]).is_err(),
+                "a symlink resolving to .git must be refused"
+            );
+        }
+    }
+
+    /// A visible root containing `..`/dot components is normalized by
+    /// the caller; the resolved relative path must stay clean.
+    #[test]
+    fn assets_root_allowed_only_opens_main_dot_roots() {
+        let roots = vec![".output".to_string(), "app/.gen".to_string()];
+        assert!(assets_root_allowed("public", &roots));
+        assert!(assets_root_allowed("", &roots));
+        assert!(assets_root_allowed(".output/public", &roots));
+        assert!(assets_root_allowed("app/.gen/assets", &roots));
+        assert!(!assets_root_allowed(".git", &roots));
+        assert!(!assets_root_allowed(".of", &roots));
+        assert!(!assets_root_allowed(".env/public", &roots));
+        assert!(!assets_root_allowed("public/../.git", &roots));
+        assert!(!assets_root_allowed(".output/../.git", &roots));
+    }
+
     #[test]
     fn scan_accepts_every_cloudflare_html_handling_mode() {
         let root = std::env::temp_dir().join(format!("of-assets-modes-{}", std::process::id()));
@@ -3378,12 +3557,12 @@ mod assets_handling_tests {
             "drop-trailing-slash",
             "none",
         ] {
-            let pending = scan_assets_dir(&root, &assets(Some(mode)))
+            let pending = scan_assets_dir(&root, &assets(Some(mode)), &[])
                 .unwrap_or_else(|e| panic!("{mode}: {e:?}"));
             let doc: serde_json::Value = serde_json::from_slice(&pending.manifest_bytes).unwrap();
             assert_eq!(doc["htmlHandling"], mode);
         }
-        assert!(scan_assets_dir(&root, &assets(Some("force"))).is_err());
+        assert!(scan_assets_dir(&root, &assets(Some("force")), &[]).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3407,11 +3586,11 @@ mod assets_handling_tests {
             br#"{"version":1,"include":["/api/*"],"exclude":["/api/public/*"]}"#,
         )
         .unwrap();
-        let pending = scan_assets_dir(&root, &assets(None)).expect("valid config assets");
+        let pending = scan_assets_dir(&root, &assets(None), &[]).expect("valid config assets");
 
         // Non-UTF-8 `_headers` would 503 every asset request.
         std::fs::write(dir.join("_headers"), b"/*\n  X-A: \xff\n").unwrap();
-        assert!(scan_assets_dir(&root, &assets(None)).is_err());
+        assert!(scan_assets_dir(&root, &assets(None), &[]).is_err());
         std::fs::write(dir.join("_headers"), b"/*\n  X-Ok: yes\n").unwrap();
         // A `_routes.json` the provider would reject at routing time must
         // not reach the store: no include rules, an unsupported version,
@@ -3422,7 +3601,7 @@ mod assets_handling_tests {
             br#"{"version":1,"include":["/api/*/x"]}"#.as_slice(),
         ] {
             std::fs::write(dir.join("_routes.json"), bad).unwrap();
-            assert!(scan_assets_dir(&root, &assets(None)).is_err());
+            assert!(scan_assets_dir(&root, &assets(None), &[]).is_err());
         }
         std::fs::write(
             dir.join("_routes.json"),
@@ -3436,7 +3615,7 @@ mod assets_handling_tests {
             big.push_str("# padding padding padding padding padding padding\n");
         }
         std::fs::write(dir.join("_headers"), big.as_bytes()).unwrap();
-        assert!(scan_assets_dir(&root, &assets(None)).is_err());
+        assert!(scan_assets_dir(&root, &assets(None), &[]).is_err());
         std::fs::write(dir.join("_headers"), b"/*\n  X-Ok: yes\n").unwrap();
 
         // The upload path applies the same validation.

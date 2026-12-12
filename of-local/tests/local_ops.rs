@@ -704,6 +704,99 @@ fn t21_assets_dir_deploys_and_materializes_manifest() {
     local.deploy(&second, &DeployOverrides::default()).unwrap();
 }
 
+/// Regression for becoolme/openflare#536: a deploy whose assets root is
+/// the project (or a hidden directory) must never publish `.git` or the
+/// local `.of` key material. The request fails closed for an explicitly
+/// hidden root and the visible-file scan skips hidden subtrees.
+#[test]
+fn t21_assets_never_publish_git_or_of_state() {
+    let root = root();
+    let local = init(&root);
+    let dir = worker_dir(&root, "leak");
+    std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(dir.join(".of/keys")).unwrap();
+    std::fs::create_dir_all(dir.join("site")).unwrap();
+    std::fs::write(dir.join(".git/config"), b"[remote] url = secret").unwrap();
+    std::fs::write(dir.join(".of/keys/signing.seed"), b"ED25519-SEED").unwrap();
+    std::fs::write(dir.join("site/index.html"), b"<h1>home</h1>").unwrap();
+    std::fs::write(
+        dir.join("of.toml"),
+        "name = \"leak\"\nmainModule = \"main.js\"\n\
+         compatibilityDate = \"2024-09-25\"\n\
+         [assets]\ndir = \".\"\n",
+    )
+    .unwrap();
+    local.deploy(&dir, &DeployOverrides::default()).unwrap();
+
+    let store = of_provider::assets::AssetStore::open(
+        &of_local::layout::provider_dir(&root)
+            .join("data")
+            .join("assets"),
+    )
+    .unwrap();
+    let raw = std::fs::read(of_local::layout::desired_dir(&root).join("envelope.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let digest = doc["payload"]["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["workers"].as_array().unwrap().iter())
+        .flat_map(|w| w["bindings"].as_array().unwrap().iter())
+        .find_map(|b| {
+            (b["type"].as_str() == Some("assets"))
+                .then(|| b["manifestDigest"].as_str().unwrap().to_string())
+        })
+        .expect("assets binding must be in desired");
+    let manifest = store
+        .manifest("local", &digest)
+        .unwrap()
+        .expect("manifest stored");
+    for file in &manifest.files {
+        assert!(
+            !file.path.split('/').any(|c| c.starts_with('.')),
+            "hidden path published: {}",
+            file.path
+        );
+    }
+    assert!(
+        manifest.files.iter().any(|f| f.path == "/site/index.html"),
+        "visible assets still deploy"
+    );
+    let mut checked = 0;
+    for file in &manifest.files {
+        let Some(object) = store.object("local", file).unwrap() else {
+            continue;
+        };
+        checked += 1;
+        assert!(
+            !object
+                .windows(b"ED25519-SEED".len())
+                .any(|w| w == b"ED25519-SEED"),
+            "deploy signing seed must never be stored as an asset"
+        );
+    }
+    assert!(checked > 0, "asset objects were read back");
+
+    for hidden in [".git", ".of"] {
+        let w = worker_dir(&root, &format!("leak-{hidden}"));
+        std::fs::create_dir_all(w.join(hidden).join("keys")).unwrap();
+        std::fs::write(w.join(hidden).join("keys/signing.seed"), b"ED25519-SEED").unwrap();
+        std::fs::write(
+            w.join("of.toml"),
+            format!(
+                "name = \"leak-{hidden}\"\nmainModule = \"main.js\"\n\
+                 compatibilityDate = \"2024-09-25\"\n\
+                 [assets]\ndir = \"{hidden}\"\n"
+            ),
+        )
+        .unwrap();
+        assert!(
+            local.deploy(&w, &DeployOverrides::default()).is_err(),
+            "assets dir {hidden} must be refused"
+        );
+    }
+}
+
 #[test]
 fn t21_assets_rejects_traversal_outside_dir() {
     let root = root();
