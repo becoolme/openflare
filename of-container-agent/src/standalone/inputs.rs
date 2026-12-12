@@ -149,6 +149,25 @@ impl Inputs {
         self
     }
 
+    #[cfg(test)]
+    pub fn with_registry_credential(
+        mut self,
+        credential_ref: &str,
+        registry: &str,
+        repository_prefix: &str,
+    ) -> Self {
+        self.registry.insert(
+            credential_ref.to_string(),
+            RegistryCredential {
+                registry: registry.to_string(),
+                username: "user".to_string(),
+                password: "password".to_string(),
+                repository_prefix: repository_prefix.to_string(),
+            },
+        );
+        self
+    }
+
     /// Every secret value of `tenant` (log redaction).
     pub fn tenant_secret_values(&self, tenant: &str) -> Vec<String> {
         self.secrets
