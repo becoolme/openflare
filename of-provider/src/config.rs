@@ -475,6 +475,16 @@ pub struct KvrocksConfig {
     /// Disable the single bounded read retry.
     #[serde(default)]
     pub disable_read_retry: bool,
+    /// Background expired-index sweep interval. `0` disables the
+    /// sweeper (expired index members are then only reclaimed when a
+    /// `list` happens to walk over them). Default 60 s.
+    #[serde(default = "default_kv_sweep_interval_ms")]
+    pub sweep_interval_ms: u64,
+    /// Expired index members reclaimed per namespace index per sweep
+    /// pass. Larger values drain a namespace with many expired keys
+    /// faster at the cost of a longer pass. Default 1024.
+    #[serde(default = "default_kv_sweep_batch")]
+    pub sweep_batch: usize,
 }
 
 fn default_kv_timeout_ms() -> u64 {
@@ -811,6 +821,9 @@ impl ProviderConfig {
         if let Some(k) = &self.kvrocks {
             ensure_timeout_ms!(k.timeout_ms, "kvrocks.timeoutMs", err);
             ensure_timeout_ms!(k.connect_timeout_ms, "kvrocks.connectTimeoutMs", err);
+            // A zero batch would make the background sweep a no-op that
+            // still costs a pass per index per interval.
+            ensure_range!(k.sweep_batch, "kvrocks.sweepBatch", 1, 100_000, err);
         }
         if let Some(r2) = &self.r2 {
             ensure_range!(

@@ -45,7 +45,7 @@ startup. With neither configured, KV operations fail closed with
 | Backend | Config | Notes |
 | --- | --- | --- |
 | Filesystem | `[kv] dir = "…"` | Layout `<dir>/<tenant>/<namespace>/<sha256(key)>`; `0700` directories, atomic writes; same keyset ordering and pagination as the in-memory implementation. A per-namespace ordered key index (`.index`) makes `list` an index range scan instead of a full directory scan, and a background sweep removes expired entries. |
-| Kvrocks | `[kvrocks] url` or `urlEnv` | Any Redis-protocol store; per-command and connect timeouts, one bounded read retry. |
+| Kvrocks | `[kvrocks] url` or `urlEnv` | Any Redis-protocol store; per-command and connect timeouts, one bounded read retry. A separate per-namespace expiry index stores each key's expiry as its score, and a background sweep removes expired index members. |
 
 The filesystem backend keeps `<namespace>/.index`, a small SQLite
 database mapping each key to its expiry so `list` can seek to the
@@ -59,8 +59,24 @@ rebuilt. Expired entries are reclaimed by a background sweep
 most `sweepBatch` expired entries per namespace per pass (default
 1024), so a namespace full of expired keys drains over several passes
 instead of blocking one request.
-`of_provider_kv_expiry_swept_total` counts reclaimed entries on the
-internal metrics listener.
+The Kvrocks backend keeps two sorted sets per namespace: a
+lexicographic index for `list` (all members score `0`) and an expiry
+index whose score is the key's absolute expiry in milliseconds.
+Persistent keys have no expiry-index member, and writes update both
+sets in the same transaction as the value hash. A background sweep
+(`[kvrocks] sweepIntervalMs`, default 60000; `0` disables it) walks the
+indexes and removes at most `sweepBatch` expired members per namespace
+index per pass (default 1024). It also advances a bounded migration scan for
+namespaces written by older releases, which had no expiry index: live
+expiring members gain their expiry score and members whose hash is
+already gone are dropped. A single `list` examines at most 4096 index
+members and stops at the binding deadline; if it cannot fill a page
+because the index holds an unusually long run of dead members, it
+returns retryable `KV_BUSY` rather than scanning the whole index. Dead
+members it does see are removed in bounded chunks while the page is
+built.
+`of_provider_kv_expiry_swept_total` counts reclaimed entries (and
+index members) on the internal metrics listener.
 
 An in-memory provider (`of-provider/src/kv/memory.rs`) exists for unit
 and integration tests only — it is not selectable from the daemon
@@ -166,4 +182,6 @@ Any `kv_namespaces[]` key other than `binding`, `id`, `preview_id` and
 - `of-provider/tests/protocol_kv.rs` — provider protocol tests.
 - `of-provider/tests/fs_backends.rs` — filesystem backend tests.
 - `of-provider/tests/kvrocks.rs` — Kvrocks backend tests.
+- `of-provider/tests/kvrocks_list_bound.rs` — bounded `list`/sweep
+  behavior against a fake Redis-protocol server.
 - `of-provider/tests/kv_memory.rs` — shared keyset/pagination semantics tests.

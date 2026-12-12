@@ -64,7 +64,7 @@ pub(crate) fn reg() -> &'static Registry {
         );
         r.declare_counter(
             "of_provider_kv_expiry_swept_total",
-            "Expired filesystem-KV entries reclaimed by the background sweep.",
+            "Expired KV entries or index members reclaimed by the background sweep.",
         );
         r.declare_counter("process_cpu_seconds_total", "Self process CPU seconds.");
         // MIG-15: pg-wire proxy accounting. Fixed labels only —
