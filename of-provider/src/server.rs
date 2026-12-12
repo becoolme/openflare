@@ -2364,8 +2364,8 @@ async fn k2_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body
         }
     };
     // CF K2 `send()` contract → of-sql produce request (record <=1MB,
-    // batch <=5MB, headers shape — 4xx/413 rejections already carry the
-    // typed envelope).
+    // batch <=5MB and <=10k records, headers shape — 4xx/413 rejections
+    // already carry the typed envelope).
     let send_body = match crate::k2::validate_send_body(&body) {
         Ok(v) => v,
         Err((status, err)) => {
