@@ -277,17 +277,37 @@ test("_routes.json include runs the worker even when an asset exists", async () 
   }
 });
 
-test("_routes.json matches the raw request path", async () => {
+test("_routes.json matches the normalized (decoded) request path", async () => {
+  // Regression (#555): matching the raw percent-encoded path let an
+  // encoded spelling evade an include rule while the decoded manifest
+  // lookup still served the gated file as a static asset. The route
+  // decision must use the same normalized path as the lookup.
   const idx = {
     htmlHandling: "none",
     notFoundHandling: "none",
-    paths: [],
+    paths: ["/api/x"],
     routes: { include: ["/api/*"], exclude: [] },
   };
-  const encoded = await hit(env({}, userWorker([]), assetsWorker([], idx)), req("/%61pi/x"));
-  assert.equal(encoded.headers.get(HDR), "assets"); // no decode before match
   const plain = await hit(env({}, userWorker([]), assetsWorker([], idx)), req("/api/x"));
   assert.equal(plain.headers.get(HDR), null);
+  for (const p of ["/%61pi/x", "/api%2Fx", "//api/x"]) {
+    const encoded = await hit(env({}, userWorker([]), assetsWorker([], idx)), req(p));
+    assert.equal(encoded.headers.get(HDR), null, `${p} must run the worker`);
+  }
+});
+
+test("_routes.json exclude matches the normalized request path", async () => {
+  const idx = {
+    htmlHandling: "none",
+    notFoundHandling: "none",
+    paths: ["/api/public/data.txt"],
+    routes: { include: ["/api/*"], exclude: ["/api/public/*"] },
+  };
+  const encoded = await hit(
+    env({}, userWorker([]), assetsWorker([], idx)),
+    req("/api/%70ublic/data.txt"),
+  );
+  assert.equal(encoded.headers.get(HDR), "assets");
 });
 
 test("explicit run_worker_first rules take precedence over _routes.json", async () => {

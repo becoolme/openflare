@@ -551,7 +551,9 @@ function redirectMatches(rules: readonly RedirectRuleWire[], path: string): bool
 
 /// Mirror of the provider's `_routes.json` matcher. `*` is a trailing,
 /// segment-agnostic wildcard (prefix match); everything else is exact.
-/// Provider and router must agree on the raw request path.
+/// Provider and router must agree on the normalized (percent-decoded)
+/// request path — the same path used for the manifest lookup — so an
+/// encoded spelling cannot evade an `include`/`exclude` rule.
 function routeMatches(rules: readonly string[], path: string): boolean {
   for (const rule of rules) {
     if (rule.endsWith("*")) {
@@ -587,7 +589,13 @@ export function intentFetchable(
   // deployment's routing authority and takes precedence over
   // `_routes.json`, mirroring Cloudflare Workers config precedence.
   if (!hasStaticRouting && index.routes !== null) {
-    return !routesWorkerFirst(index.routes, rawPath);
+    // `_routes.json` matches the normalized path (`path` above), the
+    // same input the manifest lookup uses — NOT the raw percent-encoded
+    // spelling. Matching the raw path would let `/ad%6din/x` evade an
+    // `/admin/*` include rule while the decoded lookup still serves
+    // `/admin/x` as a static asset. `_redirects` below intentionally
+    // keeps matching the raw path.
+    return !routesWorkerFirst(index.routes, path);
   }
   const has = (p: string) => index.paths.has(p);
   if (has(assetPath)) return true;
