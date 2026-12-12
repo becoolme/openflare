@@ -472,6 +472,31 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
             // `CreateTable{sqlite_sequence}` arm above).
             Authorization::Allow
         }
+        // Schema rebuilds of internal tables (create-copy-drop-rename, e.g.
+        // the K2 per-subscription coverage migration) run only from engine
+        // code inside this window; the user surface (`authorize` above)
+        // still rejects every Drop/Alter on reserved `_of_` objects.
+        // DROP TABLE also emits DropIndex for the dropped table's indexes.
+        AuthAction::DropTable { table_name }
+        | AuthAction::DropTempTable { table_name }
+        | AuthAction::AlterTable { table_name, .. }
+            if is_internal_table(table_name) =>
+        {
+            Authorization::Allow
+        }
+        AuthAction::DropIndex {
+            index_name,
+            table_name,
+        }
+        | AuthAction::DropTempIndex {
+            index_name,
+            table_name,
+        } if is_internal_table(table_name)
+            || is_internal_table(index_name)
+            || index_name.to_ascii_lowercase().starts_with("_of_") =>
+        {
+            Authorization::Allow
+        }
         AuthAction::Select | AuthAction::Transaction { .. } | AuthAction::Recursive => {
             Authorization::Allow
         }
@@ -494,6 +519,10 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
         | AuthAction::Delete { table_name } => {
             if is_internal_table(table_name)
                 || table_name.eq_ignore_ascii_case("sqlite_master")
+                // ALTER TABLE ... RENAME reads the temp schema master while
+                // checking for referencing temp objects.
+                || table_name.eq_ignore_ascii_case("sqlite_temp_master")
+                || table_name.eq_ignore_ascii_case("sqlite_temp_schema")
                 || table_name.eq_ignore_ascii_case("sqlite_sequence")
                 || table_name.to_ascii_lowercase().starts_with("pragma_")
             {
@@ -504,7 +533,15 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
             }
         }
         AuthAction::Function { function_name } => {
-            if function_allowed(function_name) {
+            // `sqlite_rename_table` / `sqlite_rename_test` are hidden
+            // functions SQLite itself calls to implement ALTER TABLE ...
+            // RENAME (allowed above for internal tables only); neither is
+            // added to FUNCTION_ALLOW, so the user surface still cannot
+            // reach them.
+            if function_allowed(function_name)
+                || function_name.eq_ignore_ascii_case("sqlite_rename_table")
+                || function_name.eq_ignore_ascii_case("sqlite_rename_test")
+            {
                 Authorization::Allow
             } else {
                 Authorization::Deny

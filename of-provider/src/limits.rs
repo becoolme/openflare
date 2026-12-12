@@ -53,6 +53,15 @@ pub const R2_MAX_KEY_BYTES: usize = 1024;
 pub const R2_MAX_DELETE_KEYS: usize = 1000;
 /// Maximum R2 list page size.
 pub const R2_MAX_LIST_LIMIT: u16 = 1000;
+/// Maximum index rows one R2 list call may examine. The ordered key
+/// index normally stops after `limit` rows plus one overlap; this bound
+/// covers stale rows and absurd key distributions so a single list can
+/// never scan an unbounded bucket.
+pub const R2_MAX_LIST_SCAN_KEYS: usize = 100_000;
+/// Maximum object-header bytes one R2 list call may allocate. Only
+/// returned objects are read, so this bounds a page independently of
+/// how many objects the bucket holds.
+pub const R2_MAX_LIST_METADATA_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum canonical custom-metadata JSON bytes.
 pub const R2_MAX_CUSTOM_METADATA_JSON_BYTES: usize = 4 * 1024;
 /// Maximum bytes in an R2 JSON request body / frame header.

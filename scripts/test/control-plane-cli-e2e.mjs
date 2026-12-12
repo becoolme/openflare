@@ -2723,6 +2723,10 @@ new_classes=["KvCounter"]
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'bad', '--branch', 'main', '--profile', 'e2e']), /owner\/name/)
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--build-arg', '1BAD=x', '--profile', 'e2e']), /must match/)
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--target', 'bad target', '--profile', 'e2e']), /--target must match/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', '-main', '--profile', 'e2e']), /--branch is not a valid/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch=--upload-pack=evil', '--profile', 'e2e']), /--branch is not a valid/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'release/topic.', '--profile', 'e2e']), /--branch is not a valid/)
+    assert.equal(containerGitBindingPuts.length, 0, 'invalid branches must not reach the binding API')
 
     const connected = JSON.parse(await run(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--root', 'apps/web', '--dockerfile', 'apps/web/Dockerfile', '--target', 'production', '--build-arg', 'NODE_ENV=production', '--build-arg=PUBLIC_HINT=yes', '--profile', 'e2e']))
     assert.equal(connected.binding.status, 'ACTIVE')

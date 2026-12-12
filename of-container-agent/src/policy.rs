@@ -285,9 +285,14 @@ impl PolicyError {
 
 /// Extract the sha256 digest from a create body's image reference. The body is
 /// already bounded by the caller; malformed input simply yields no identity.
+///
+/// Docker's Go JSON decoder matches object keys case-insensitively, so this
+/// lookup must too: a body that spells the field `image` or `IMAGE` is still a
+/// create of that image, and reading only the exact `Image` key would let such
+/// a body skip the per-application quota that governs the digest.
 pub fn create_body_image_digest(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let image = value.as_object()?.get("Image")?.as_str()?;
+    let image = get_ci(value.as_object()?, "Image")?.as_str()?;
     let digest = image.rsplit_once('@')?.1;
     valid_sha256_digest(digest).then(|| digest.to_string())
 }
@@ -347,7 +352,10 @@ pub fn enforce_create_policy(
     let sidecar_shape = is_workerd_sidecar_shape(host_config, name);
     enforce_dangerous_host_config(host_config, name, config, &image_digest)?;
     enforce_resources(host_config, config, &image_digest)?;
-    if sidecar_shape {
+    let platform_sidecar_image = config
+        .platform_sidecar_image_digests
+        .contains(&image_digest);
+    if sidecar_shape && platform_sidecar_image {
         remove_ci(host_config, "PublishAllPorts");
         let mut binding = Map::new();
         binding.insert("HostIp".to_string(), Value::String("127.0.0.1".to_string()));
@@ -361,10 +369,12 @@ pub fn enforce_create_policy(
         if let Some(network) = &config.tenant_network {
             set_ci(host_config, "NetworkMode", Value::String(network.clone()));
         }
+    } else {
+        // Defense in depth: enforce_dangerous_host_config already rejects
+        // PublishAllPorts=true outside the exact sidecar shape. Strip any
+        // remaining value (false or non-boolean) so it is never forwarded.
+        remove_ci(host_config, "PublishAllPorts");
     }
-    let platform_sidecar_image = config
-        .platform_sidecar_image_digests
-        .contains(&image_digest);
     let runtime = if sidecar_shape && platform_sidecar_image {
         PLATFORM_SIDECAR_RUNTIME
     } else {
@@ -506,6 +516,17 @@ fn enforce_dangerous_host_config(
             "tenant-controlled CapAdd is forbidden",
         ))
     })?;
+    // PublishAllPorts would publish every exposed port on random host
+    // ports, bypassing the PortBindings prohibition above. Only the exact
+    // platform sidecar may request it, and even there it is stripped and
+    // replaced with the loopback-only 39001/tcp binding in
+    // enforce_create_policy. Checked after CapAdd so a NET_ADMIN spoof
+    // still reports the capability violation.
+    if bool_field(host_config, "PublishAllPorts") && !(sidecar_shape && platform_sidecar_image) {
+        return Err(PolicyError::rejected(
+            "tenant-controlled PublishAllPorts is forbidden",
+        ));
+    }
     // Drop all default Linux capabilities; Docker evaluates CapDrop before
     // CapAdd so the platform sidecar still retains its single NET_ADMIN cap.
     set_ci(host_config, "CapDrop", serde_json::json!(["ALL"]));
@@ -855,6 +876,40 @@ mod tests {
     }
 
     #[test]
+    fn create_body_image_digest_reads_image_field_case_insensitively() {
+        let digest = digest('a');
+        // Docker's Go JSON decoder accepts any case for a field name, so the
+        // quota identity must resolve the same reference for every spelling.
+        for field in ["Image", "image", "IMAGE", "iMaGe"] {
+            let body =
+                format!("{{\"{field}\":\"registry.example/image@{digest}\",\"HostConfig\":{{}}}}");
+            assert_eq!(
+                create_body_image_digest(body.as_bytes()).as_deref(),
+                Some(digest.as_str()),
+                "field {field} must yield the image digest"
+            );
+        }
+
+        // Unknown, missing or non-digest references still yield no identity.
+        assert_eq!(
+            create_body_image_digest(
+                format!("{{\"Image\":\"registry.example/image@{digest}\"}}").as_bytes()
+            ),
+            Some(digest.clone())
+        );
+        assert_eq!(
+            create_body_image_digest(b"{\"Image\":\"registry.example/image:latest\"}"),
+            None
+        );
+        assert_eq!(
+            create_body_image_digest(b"{\"image\":\"registry.example/image:latest\"}"),
+            None
+        );
+        assert_eq!(create_body_image_digest(b"{\"HostConfig\":{}}"), None);
+        assert_eq!(create_body_image_digest(b"not json"), None);
+    }
+
+    #[test]
     fn per_image_resource_ceiling_tightens_create_resources() {
         let mut ceilings = BTreeMap::new();
         ceilings.insert(
@@ -924,14 +979,84 @@ mod tests {
         assert_eq!(json["HostConfig"]["Runtime"], "runsc");
 
         // A tenant image can mimic the outer sidecar shape, but without the
-        // exact platform digest it must not receive the host-runtime exception.
+        // exact platform digest it must not receive the host-runtime
+        // exception; its PublishAllPorts=true is rejected outright rather
+        // than forwarded or rewritten into a sidecar binding.
         let spoof = create(
             &digest('a'),
             "{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":true}",
         );
-        let rewritten = enforce_create_policy(&spoof, Some("app-proxy"), &policy()).unwrap();
+        let error = enforce_create_policy(&spoof, Some("app-proxy"), &policy()).unwrap_err();
+        assert!(error.reason.contains("PublishAllPorts"));
+    }
+
+    #[test]
+    fn publish_all_ports_is_rejected_for_tenant_containers() {
+        // The reported path: a tenant application container combining
+        // top-level ExposedPorts with HostConfig.PublishAllPorts=true would
+        // publish every exposed port on random host ports, bypassing the
+        // host port-binding prohibition enforced for PortBindings.
+        let attack = format!(
+            "{{\"Image\":\"registry.example/image@{}\",\"ExposedPorts\":{{\"80/tcp\":{{}}}},\"HostConfig\":{{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":true}}}}",
+            digest('a')
+        )
+        .into_bytes();
+        let error = enforce_create_policy(&attack, Some("app"), &policy()).unwrap_err();
+        assert!(error.reason.contains("PublishAllPorts"));
+
+        // Case-insensitive field names and unnamed creates are not bypasses:
+        // Docker's JSON decoder accepts them.
+        for (host_config, name) in [
+            (r#"{"publishallports":true}"#, Some("app")),
+            (r#"{"PublishAllPorts":true}"#, None),
+        ] {
+            let body = create(&digest('a'), host_config);
+            let error = enforce_create_policy(&body, name, &policy()).unwrap_err();
+            assert!(
+                error.reason.contains("PublishAllPorts"),
+                "expected PublishAllPorts rejection for {host_config}"
+            );
+        }
+
+        // The platform image outside the exact sidecar shape (an unnamed
+        // helper) may not publish ports either.
+        let helper = create(
+            &digest('f'),
+            r#"{"NetworkMode":"bridge","PublishAllPorts":true}"#,
+        );
+        let error = enforce_create_policy(&helper, None, &policy()).unwrap_err();
+        assert!(error.reason.contains("PublishAllPorts"));
+
+        // PublishAllPorts=false is inert, but is stripped so it is never
+        // forwarded; ExposedPorts alone does not publish to the host.
+        let inert = format!(
+            "{{\"Image\":\"registry.example/image@{}\",\"ExposedPorts\":{{\"80/tcp\":{{}}}},\"HostConfig\":{{\"NetworkMode\":\"bridge\",\"PublishAllPorts\":false}}}}",
+            digest('a')
+        )
+        .into_bytes();
+        let rewritten = enforce_create_policy(&inert, Some("app"), &policy()).unwrap();
         let json: Value = serde_json::from_slice(&rewritten).unwrap();
-        assert_eq!(json["HostConfig"]["Runtime"], "runsc");
+        assert!(
+            json["HostConfig"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| !key.eq_ignore_ascii_case("PublishAllPorts"))
+        );
+        assert!(json["ExposedPorts"].get("80/tcp").is_some());
+
+        // A non-boolean PublishAllPorts value is likewise stripped by the
+        // rewrite instead of reaching Docker.
+        let inert_typed = create(&digest('a'), r#"{"PublishAllPorts":"true"}"#);
+        let rewritten = enforce_create_policy(&inert_typed, Some("app"), &policy()).unwrap();
+        let json: Value = serde_json::from_slice(&rewritten).unwrap();
+        assert!(
+            json["HostConfig"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .all(|key| !key.eq_ignore_ascii_case("PublishAllPorts"))
+        );
     }
 
     #[test]

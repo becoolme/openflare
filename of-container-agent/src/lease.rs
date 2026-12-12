@@ -686,6 +686,46 @@ mod tests {
         );
     }
 
+    /// The lease view enumerates `do/` by first-level class and must not read
+    /// the snapshot/WAL objects below each class: a tenant grows those without
+    /// bound, and walking them is what the fs listing now refuses to do.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_lease_projection_does_not_descend_into_class_subtrees() {
+        let root = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(FsStore::new(root.path().to_path_buf()).unwrap());
+        ObjectStore::put(
+            store.as_ref(),
+            "do/worker-class/placement",
+            br#"{"holder":"cell-a","expires_at_ms":1000}"#,
+        )
+        .await
+        .unwrap();
+        ObjectStore::put(store.as_ref(), "do/worker-class/wal/stem/1/1/1.seg", b"x")
+            .await
+            .unwrap();
+        ObjectStore::put(store.as_ref(), "do/worker-class/3/snap-1.json", b"x")
+            .await
+            .unwrap();
+        // The class subtree is unreadable: a walk that descends into it fails,
+        // the delimiter listing never touches it.
+        let nested = root.path().join("do/worker-class/wal");
+        let restore = std::fs::metadata(&nested).unwrap().permissions();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let mut watcher = ObjectLeaseWatcher::new(store);
+        let snapshot = watcher.snapshot().await;
+        std::fs::set_permissions(&nested, restore).unwrap();
+        let snapshot = snapshot.expect("lease view must not read WAL subtrees");
+        assert_eq!(snapshot.records.len(), 1);
+        assert_eq!(
+            snapshot
+                .records
+                .get("worker-class")
+                .map(|r| r.holder.as_str()),
+            Some("cell-a")
+        );
+    }
+
     #[tokio::test]
     async fn object_store_projection_errors_instead_of_partial_view() {
         let store = std::sync::Arc::new(of_objstore::MemoryStore::new());

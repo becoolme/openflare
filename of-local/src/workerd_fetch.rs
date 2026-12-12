@@ -151,9 +151,15 @@ pub fn file_sha256(path: &Path) -> std::io::Result<String> {
     Ok(hex::encode(h.finalize()))
 }
 
-/// True when `path` is a file whose digest is the pin.
+/// True when `path` is a regular file whose digest is the pin. A symlink
+/// is never accepted, even when its target has the pinned bytes: the cached
+/// entry must be the inode we installed, not a link an attacker can repoint
+/// between verification and execution.
 pub fn matches_pin(path: &Path, art: &PinnedArtifact) -> bool {
-    path.is_file() && file_sha256(path).is_ok_and(|d| d == art.binary_sha256)
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    meta.file_type().is_file() && file_sha256(path).is_ok_and(|d| d == art.binary_sha256)
 }
 
 /// `OF_WORKERD_DOWNLOAD=0` turns off every `of dev` download (workerd
@@ -168,7 +174,7 @@ pub(crate) fn download_disabled() -> bool {
 /// Return a verified pinned workerd from the cache, downloading it first
 /// if needed. Progress goes to stderr (one line before, one after).
 pub async fn ensure_cached(art: &PinnedArtifact) -> Result<PathBuf, LocalError> {
-    let dest = cached_path(art).ok_or_else(|| {
+    let root = cache_root().ok_or_else(|| {
         LocalError::Op(
             "workerd",
             "cannot determine a cache directory (HOME unset) — set OF_CACHE_DIR \
@@ -176,6 +182,26 @@ pub async fn ensure_cached(art: &PinnedArtifact) -> Result<PathBuf, LocalError> 
                 .into(),
         )
     })?;
+    let workerd_dir = root.join("workerd");
+    let dest_dir = workerd_dir.join(&art.binary_sha256);
+    let dest = dest_dir.join("workerd");
+    // Create/validate every level before trusting a cached path or
+    // downloading: a symlinked or foreign-owned cache directory is refused,
+    // and a directory an older release left at 0755 is narrowed to 0700.
+    // Each level is checked because a writable intermediate directory would
+    // let another local principal swap the content-addressed leaf.
+    let secure_dirs = || -> Result<(), LocalError> {
+        for dir in [&root, &workerd_dir, &dest_dir] {
+            of_securefs::ensure_private_dir(dir).map_err(|e| {
+                LocalError::Op(
+                    "workerd",
+                    format!("cache directory {} is not private: {e}", dir.display()),
+                )
+            })?;
+        }
+        Ok(())
+    };
+    secure_dirs()?;
     if matches_pin(&dest, art) {
         return Ok(dest);
     }
@@ -241,7 +267,7 @@ pub async fn ensure_cached(art: &PinnedArtifact) -> Result<PathBuf, LocalError> 
             ),
         ));
     }
-    install_atomic(&dest, &binary)?;
+    install_verified(&dest, &binary, art)?;
     eprintln!(
         "dev: workerd {} ready ({:.1}s)",
         art.version,
@@ -386,8 +412,28 @@ fn gunzip_capped(gz: &[u8]) -> Result<Vec<u8>, LocalError> {
     Ok(out)
 }
 
-/// Write to a sibling temp file, chmod 0755, rename into place — a
-/// concurrent `of dev` either sees the old state or the complete binary.
+/// Install `bytes` and re-hash the published path. The download was
+/// verified before this call; the second check closes the window where a
+/// racing writer swaps the renamed entry for a different inode before
+/// `of dev` executes it.
+fn install_verified(dest: &Path, bytes: &[u8], art: &PinnedArtifact) -> Result<(), LocalError> {
+    install_atomic(dest, bytes)?;
+    if matches_pin(dest, art) {
+        return Ok(());
+    }
+    Err(LocalError::Op(
+        "workerd",
+        format!(
+            "installed workerd at {} does not match the pin; nothing was executed — re-run `of dev`",
+            dest.display()
+        ),
+    ))
+}
+
+/// Write to a unique, exclusively created sibling temp file and rename it
+/// into place — a concurrent `of dev` either sees the old state or the
+/// complete binary, and a pre-planted symlink is never followed. The
+/// parent must already be a private cache directory (see [`ensure_cached`]).
 fn install_atomic(dest: &Path, bytes: &[u8]) -> Result<(), LocalError> {
     let dir = dest
         .parent()
@@ -395,20 +441,8 @@ fn install_atomic(dest: &Path, bytes: &[u8]) -> Result<(), LocalError> {
     let io = |what: &str, e: std::io::Error| {
         LocalError::Op("workerd", format!("{what} {}: {e}", dir.display()))
     };
-    std::fs::create_dir_all(dir).map_err(|e| io("create", e))?;
-    let tmp = dir.join(format!(".workerd.{}.tmp", std::process::id()));
-    let cleanup = |e: LocalError| {
-        let _ = std::fs::remove_file(&tmp);
-        e
-    };
-    std::fs::write(&tmp, bytes).map_err(|e| cleanup(io("write into", e)))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| cleanup(io("chmod in", e)))?;
-    }
-    std::fs::rename(&tmp, dest).map_err(|e| cleanup(io("rename in", e)))
+    of_securefs::ensure_private_dir(dir).map_err(|e| io("secure", e))?;
+    of_securefs::atomic_write(dest, bytes, 0o755).map_err(|e| io("write into", e))
 }
 
 #[cfg(test)]
@@ -531,19 +565,106 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn install_atomic_cleans_the_temp_file_when_write_fails() {
+    fn install_atomic_tightens_an_existing_cache_dir() {
         use std::os::unix::fs::PermissionsExt;
 
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("cache");
         std::fs::create_dir(&dir).unwrap();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
-        let err = install_atomic(&dir.join("workerd"), b"x")
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_atomic(&dir.join("workerd"), b"x").unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(std::fs::read(dir.join("workerd")).unwrap(), b"x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_atomic_does_not_follow_a_planted_temp_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("cache");
+        std::fs::create_dir(&dir).unwrap();
+        let victim = root.path().join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        // The pre-fix implementation wrote this exact PID-derived name.
+        let planted = dir.join(format!(".workerd.{}.tmp", std::process::id()));
+        symlink(&victim, &planted).unwrap();
+
+        install_atomic(&dir.join("workerd"), b"new binary").unwrap();
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert_eq!(std::fs::read(dir.join("workerd")).unwrap(), b"new binary");
+        assert!(std::fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_atomic_refuses_a_symlinked_cache_dir() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let real = root.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = root.path().join("cache");
+        symlink(&real, &link).unwrap();
+
+        let err = install_atomic(&link.join("workerd"), b"x")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("write into"), "{err}");
-        assert!(std::fs::read_dir(&dir).unwrap().next().is_none());
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(err.contains("symlink"), "{err}");
+        assert!(!real.join("workerd").exists());
+    }
+
+    #[test]
+    fn install_verified_rejects_a_binary_that_does_not_match_the_pin() {
+        let root = tempfile::tempdir().unwrap();
+        let dest = root.path().join("workerd");
+        let art = PinnedArtifact {
+            platform: "x".into(),
+            version: "v".into(),
+            source: "github-release".into(),
+            url: None,
+            archive_sha256: None,
+            binary_sha256: hex::encode(sha2::Sha256::digest(b"expected")),
+        };
+
+        let err = install_verified(&dest, b"actual", &art)
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("does not match the pin"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn matches_pin_rejects_a_symlink_even_when_the_target_matches() {
+        use std::os::unix::fs::symlink;
+
+        let root = tempfile::tempdir().unwrap();
+        let raw = b"binary";
+        let target = root.path().join("target");
+        std::fs::write(&target, raw).unwrap();
+        let link = root.path().join("link");
+        symlink(&target, &link).unwrap();
+        let art = PinnedArtifact {
+            platform: "x".into(),
+            version: "v".into(),
+            source: "github-release".into(),
+            url: None,
+            archive_sha256: None,
+            binary_sha256: hex::encode(sha2::Sha256::digest(raw)),
+        };
+
+        assert!(matches_pin(&target, &art));
+        assert!(!matches_pin(&link, &art));
     }
 
     #[test]

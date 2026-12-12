@@ -349,6 +349,95 @@ fn verifier_rejects_extra_modified_missing_and_symlinked_files() {
 }
 
 #[test]
+fn verifier_rejects_oversized_files_before_reading_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let good = tmp.path().join("good");
+    let report = build(&worker, &good);
+
+    fn sparse(path: &Path, len: u64) {
+        let file = fs::File::create(path).unwrap();
+        file.set_len(len).unwrap();
+    }
+
+    // A sparse manifest far above the per-file cap must be rejected from its
+    // metadata, not read into memory first.
+    let huge_manifest = tmp.path().join("huge-manifest");
+    copy_dir(&good, &huge_manifest);
+    sparse(&huge_manifest.join("manifest.json"), 2 * 1024 * 1024 * 1024);
+    let err = verify_openflare_artifact(&huge_manifest).unwrap_err();
+    assert!(err.contains("96 MiB"), "{err}");
+
+    // Just over the manifest limit is still rejected by the capped read.
+    let over_manifest = tmp.path().join("over-manifest");
+    copy_dir(&good, &over_manifest);
+    sparse(&over_manifest.join("manifest.json"), 1024 * 1024 + 1);
+    let err = verify_openflare_artifact(&over_manifest).unwrap_err();
+    assert!(
+        err.contains("manifest.json exceeds the 1 MiB format limit"),
+        "{err}"
+    );
+
+    // The bundle has the same metadata-first bound.
+    let huge_bundle = tmp.path().join("huge-bundle");
+    copy_dir(&good, &huge_bundle);
+    sparse(
+        &huge_bundle.join(format!("bundle/{}", report.bundle_digest)),
+        2 * 1024 * 1024 * 1024,
+    );
+    let err = verify_openflare_artifact(&huge_bundle).unwrap_err();
+    assert!(err.contains("96 MiB"), "{err}");
+
+    // Asset manifests carry their own 1 MiB cap, independent of the
+    // attacker-declared size in the artifact manifest.
+    let asset_worker = tmp.path().join("asset-worker");
+    fs::create_dir_all(asset_worker.join("public")).unwrap();
+    fs::write(
+        asset_worker.join("of.toml"),
+        r#"name = "assets-artifact"
+mainModule = "index.js"
+compatibilityDate = "2026-01-01"
+
+[assets]
+dir = "public"
+binding = "SITE"
+"#,
+    )
+    .unwrap();
+    fs::write(asset_worker.join("index.js"), "export default {}\n").unwrap();
+    fs::write(asset_worker.join("public/index.html"), "<h1>hi</h1>\n").unwrap();
+    let assets = tmp.path().join("assets");
+    build(&asset_worker, &assets);
+    let mut asset_manifest: ArtifactManifest =
+        serde_json::from_slice(&fs::read(assets.join("manifest.json")).unwrap()).unwrap();
+    let oversized = 1024 * 1024 + 1;
+    let old_path = asset_manifest
+        .assets
+        .as_ref()
+        .unwrap()
+        .manifest
+        .path
+        .clone();
+    fs::remove_file(assets.join(&old_path)).unwrap();
+    // A sparse file reads back as zeros, so its digest is the digest of
+    // `oversized` zero bytes.
+    let digest = hex::encode(sha2::Sha256::digest(vec![0u8; oversized as usize]));
+    let new_path = format!("assets/manifests/{digest}");
+    sparse(&assets.join(&new_path), oversized);
+    let am = &mut asset_manifest.assets.as_mut().unwrap().manifest;
+    am.path = new_path;
+    am.sha256 = digest;
+    am.size = oversized;
+    reseal_manifest(&assets, &mut asset_manifest);
+    let err = verify_openflare_artifact(&assets).unwrap_err();
+    assert!(
+        err.contains("asset manifest exceeds the plane 1 MiB ingress limit"),
+        "{err}"
+    );
+}
+
+#[test]
 fn publication_rejects_non_empty_output_and_accepts_empty_output_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let worker = tmp.path().join("worker");

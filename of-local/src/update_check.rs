@@ -88,17 +88,15 @@ fn read_cache(path: &Path) -> Option<CacheEntry> {
 
 fn write_cache(path: &Path, entry: &CacheEntry) {
     let Some(dir) = path.parent() else { return };
-    if std::fs::create_dir_all(dir).is_err() {
+    if of_securefs::ensure_private_dir(dir).is_err() {
         return;
     }
     let Ok(body) = serde_json::to_vec(entry) else {
         return;
     };
-    // Write-then-rename so a concurrent `of` never reads a torn file.
-    let tmp = dir.join(format!(".update-check.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, path).is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    // A unique O_EXCL temp file: a pre-planted symlink cannot redirect the
+    // write, and a concurrent `of` never reads a torn file.
+    let _ = of_securefs::atomic_write(path, &body, 0o600);
 }
 
 fn is_stale(entry: Option<&CacheEntry>, now: u64) -> bool {
@@ -329,6 +327,27 @@ fn normalize_requested_tag(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Unpredictable staging name in `dir`. The PID alone is guessable, so a
+/// pre-created symlink or directory at the old fixed name could block or
+/// intercept the upgrade write.
+fn staging_path(dir: &Path) -> PathBuf {
+    use std::hash::{BuildHasher, Hasher};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u32(std::process::id());
+    h.write_u64(seq);
+    h.write_u128(
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+    );
+    dir.join(format!(".of.upgrade.{:016x}", h.finish()))
+}
+
 /// `of upgrade [of-vX.Y.Z] [--check] [--force]` (alias `of update`):
 /// replace the running binary with a release, verified against its
 /// published sha256. `current_tag` is the stamped release tag (`None`
@@ -409,13 +428,16 @@ pub async fn upgrade(current_tag: Option<&str>, args: &[String]) -> Result<(), S
     }
 
     // Stage next to the binary so the final rename stays on one
-    // filesystem (atomic), then make sure it actually runs here.
-    let tmp = dir.join(format!(".of.upgrade.{}", std::process::id()));
+    // filesystem (atomic), then make sure it actually runs here. The
+    // staging name is unpredictable and the write publishes through an
+    // O_EXCL temp file, so a symlink planted in a writable install
+    // directory can neither redirect the write nor clobber its target.
+    let tmp = staging_path(&dir);
     let cleanup = |e: String| {
         let _ = std::fs::remove_file(&tmp);
         e
     };
-    if let Err(e) = std::fs::write(&tmp, &bytes) {
+    if let Err(e) = of_securefs::atomic_write(&tmp, &bytes, 0o755) {
         let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
             format!(
                 "\n    {} is not writable; re-run with: sudo of upgrade",
@@ -425,12 +447,6 @@ pub async fn upgrade(current_tag: Option<&str>, args: &[String]) -> Result<(), S
             String::new()
         };
         return Err(cleanup(format!("write {}: {e}{hint}", tmp.display())));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| cleanup(format!("chmod {}: {e}", tmp.display())))?;
     }
     let out = std::process::Command::new(&tmp)
         .arg("--version")
@@ -528,8 +544,53 @@ mod tests {
         };
         write_cache(&p, &e);
         assert_eq!(read_cache(&p), Some(e));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(p.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o700
+            );
+        }
         std::fs::write(&p, b"not json").unwrap();
         assert_eq!(read_cache(&p), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cache_write_does_not_follow_a_planted_temp_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("update-check.json");
+        let victim = dir.path().join("victim");
+        std::fs::write(&victim, b"keep me").unwrap();
+        // The pre-fix implementation wrote this exact PID-derived name.
+        let planted = dir
+            .path()
+            .join(format!(".update-check.{}.tmp", std::process::id()));
+        symlink(&victim, &planted).unwrap();
+        let e = CacheEntry {
+            checked_at: 7,
+            latest: Some("of-v0.9.0".into()),
+        };
+
+        write_cache(&p, &e);
+
+        assert_eq!(std::fs::read(&victim).unwrap(), b"keep me");
+        assert_eq!(read_cache(&p), Some(e));
+        assert!(std::fs::symlink_metadata(&planted)
+            .unwrap()
+            .file_type()
+            .is_symlink());
     }
 
     #[test]
