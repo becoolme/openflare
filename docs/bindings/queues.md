@@ -233,7 +233,10 @@ These management operations return 202 with an `opId`. Fetch
 result. A pull returns `messages` and `message_backlog_count`.
 Messages carry `id`, `lease_id`, `attempts`, `timestamp_ms`,
 `metadata["CF-Content-Type"]`, and `body`. Text is UTF-8, JSON and
-bytes are base64. V8 messages cannot be decoded by HTTP consumers.
+bytes are base64. V8 messages cannot be decoded by HTTP consumers; a pull
+quarantines them one by one instead of failing the batch, forwarding each to
+the configured dead-letter queue or, without a target, to the local
+dead-message audit table, so a v8 row never blocks later pulls.
 
 Each message has an independent durable receipt. Unsettled messages
 become eligible for redelivery when visibility expires. Acknowledging a

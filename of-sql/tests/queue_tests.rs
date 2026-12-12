@@ -1858,6 +1858,106 @@ async fn http_pull_concurrency_restart_and_retry_budget() {
     assert_eq!(stats.dead_count, 2);
 }
 
+/// A v8 message cannot be decoded by an HTTP pull consumer. It must be
+/// quarantined per message (not abort the whole pull), otherwise the same row
+/// is selected on every later pull and blocks the queue.
+#[tokio::test]
+async fn http_pull_quarantines_v8_without_blocking_the_batch() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let (_, be) = backend(&tmp);
+    let q = qid();
+    be.send(
+        &q,
+        &[msg(b"\x00v8-payload", "v8"), msg(b"healthy", "text")],
+        NOW,
+    )
+    .await
+    .unwrap();
+    be.http_operation(
+        &q,
+        "http-config",
+        json!({"requestId":"enable","enabled":true}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let batch = be
+        .http_operation(&q, "http-pull", json!({"requestId":"pull1"}), NOW)
+        .await
+        .unwrap();
+    let messages = batch["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["body"], hex::encode(b"healthy"));
+    assert_eq!(messages[0]["attempts"], 1);
+    let empty = be
+        .http_operation(&q, "http-pull", json!({"requestId":"pull2"}), NOW + 1)
+        .await
+        .unwrap();
+    assert!(empty["messages"].as_array().unwrap().is_empty());
+    be.http_operation(
+        &q,
+        "http-ack",
+        json!({"requestId":"ack","acks":[{"lease_id":messages[0]["lease_id"]}],"retries":[]}),
+        NOW + 1,
+    )
+    .await
+    .unwrap();
+    let stats = be.metrics(&q, NOW + 1).await.unwrap();
+    assert_eq!(stats.backlog_count, 0);
+    assert_eq!(stats.dead_count, 1);
+    let file = of_sql::paths::derive_db_file(&queue_root_for(&tmp.path().join("dbs")), q.as_str())
+        .unwrap();
+    let conn = rusqlite::Connection::open(file).unwrap();
+    let (ct, reason): (String, String) = conn
+        .query_row("SELECT content_type,reason FROM _of_q_dead", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(ct, "v8");
+    assert!(reason.contains("v8"), "{reason}");
+}
+
+/// With a configured dead-letter queue, a v8 message is staged to the outbox
+/// and forwarded there instead of being dropped or blocking the pull.
+#[tokio::test]
+async fn http_pull_forwards_v8_to_configured_dead_letter_queue() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let (_, be) = backend(&tmp);
+    let source = qid();
+    let target = QueueId::parse(&"v".repeat(26)).unwrap();
+    be.send(&source, &[msg(b"\x00v8-payload", "v8")], NOW)
+        .await
+        .unwrap();
+    be.http_operation(
+        &source,
+        "http-config",
+        json!({"requestId":"config","enabled":true,"deadLetterQueueId":target.as_str()}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let batch = be
+        .http_operation(&source, "http-pull", json!({"requestId":"pull"}), NOW)
+        .await
+        .unwrap();
+    assert!(batch["messages"].as_array().unwrap().is_empty());
+    assert_eq!(be.metrics(&source, NOW).await.unwrap().backlog_count, 0);
+    assert_eq!(be.metrics(&target, NOW).await.unwrap().backlog_count, 1);
+    let file =
+        of_sql::paths::derive_db_file(&queue_root_for(&tmp.path().join("dbs")), target.as_str())
+            .unwrap();
+    let conn = rusqlite::Connection::open(file).unwrap();
+    let (ct, body): (String, Vec<u8>) = conn
+        .query_row("SELECT content_type,body FROM _of_q_messages", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(ct, "v8");
+    assert_eq!(body, b"\x00v8-payload");
+}
+
 #[tokio::test]
 async fn http_dlq_preserves_source_on_failure_then_recovers_and_replays() {
     use serde_json::json;
