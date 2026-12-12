@@ -264,7 +264,10 @@ async fn run() -> ExitCode {
         let creds = std::sync::Arc::new(of_provider::pg::PgCredentialStore::new(
             pg.credentials_file.clone(),
         ));
-        std::sync::Arc::new(of_provider::pg::PgBackend::new(creds))
+        std::sync::Arc::new(of_provider::pg::PgBackend::new_with_pinned_gateway(
+            creds,
+            pg.tenant_gateway_endpoint.clone(),
+        ))
     });
     // MIG-15: pg-wire proxy shares the credential store — the `tcp`
     // payload per credentialRef is its upstream identity source.

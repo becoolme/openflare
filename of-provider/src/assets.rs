@@ -2318,3 +2318,130 @@ mod html_handling_tests {
         assert_eq!(html_wire(HtmlHandling::None), "none");
     }
 }
+
+#[cfg(test)]
+mod header_bounds_tests {
+    //! Regression for the unbounded `_headers` work: a tenant-controlled
+    //! file must be refused at deployment and stay bounded on the request
+    //! path (parsed ops and advertised names), even when it was published
+    //! before validation existed.
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "of-assets-headers-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn manifest_json(files: &[(String, String, u64, &str)]) -> Vec<u8> {
+        let entries: Vec<String> = files
+            .iter()
+            .map(|(path, sha, size, mime)| {
+                format!(r#"{{"path":"{path}","sha256":"{sha}","size":{size},"mime":"{mime}"}}"#)
+            })
+            .collect();
+        format!(
+            r#"{{"schemaVersion":1,"htmlHandling":"none","notFoundHandling":"none","files":[{}]}}"#,
+            entries.join(",")
+        )
+        .into_bytes()
+    }
+
+    /// A near-512 KiB `_headers` made of tens of thousands of `!Name`
+    /// lines: deployment validation refuses it, and a manifest that
+    /// bypassed validation still parses to at most `MAX_OPS` operations
+    /// and advertises at most `MAX_FORWARDED_NAMES` names for one asset
+    /// response.
+    #[test]
+    fn oversized_headers_file_is_refused_and_request_work_is_bounded() {
+        let tmp = TempDir::new("bound");
+        let store = AssetStore::open(&tmp.0).unwrap();
+        let tenant = "dummy-tenant";
+
+        let mut text = String::from("/*\n");
+        for i in 0..48_000 {
+            text.push_str(&format!("  !H{i}\n"));
+        }
+        let headers_bytes = text.as_bytes();
+        assert!(headers_bytes.len() <= assets_headers::MAX_FILE_BYTES);
+
+        // Deployment-time validation rejects the operation overrun.
+        assert!(assets_headers::validate_file(headers_bytes).is_err());
+
+        let html = b"<h1>bounded</h1>";
+        let html_digest = sha256_hex(html);
+        store
+            .put_object_verified(tenant, &html_digest, html)
+            .unwrap();
+        let headers_digest = sha256_hex(headers_bytes);
+        store
+            .put_object_verified(tenant, &headers_digest, headers_bytes)
+            .unwrap();
+
+        let manifest = manifest_json(&[
+            (
+                "/_headers".to_string(),
+                headers_digest.clone(),
+                headers_bytes.len() as u64,
+                "text/plain",
+            ),
+            (
+                "/index.html".to_string(),
+                html_digest.clone(),
+                html.len() as u64,
+                "text/html",
+            ),
+        ]);
+        let manifest_digest = sha256_hex(&manifest);
+        store
+            .put_manifest_verified(tenant, &manifest_digest, &manifest)
+            .unwrap();
+
+        // Parsing is cached per manifest digest, but must itself stop at
+        // the cap rather than retain every tenant-supplied operation.
+        let parsed = store
+            .manifest(tenant, &manifest_digest)
+            .unwrap()
+            .expect("manifest");
+        let rules = store.header_rules(tenant, &parsed).unwrap().expect("rules");
+        let ops: usize = rules.iter().map(|rule| rule.ops.len()).sum();
+        assert_eq!(ops, assets_headers::MAX_OPS);
+
+        // One ordinary asset request performs bounded work and advertises
+        // no more than the forwarding bound.
+        let request = Request::builder()
+            .header("x-open-compute-asset-method", "GET")
+            .header("x-open-compute-asset-url", "/index.html")
+            .body(Body::empty())
+            .unwrap();
+        let response = fetch(&store, tenant, &manifest_digest, "/", &request);
+        assert_eq!(response.status(), StatusCode::OK);
+        let names = response
+            .headers()
+            .get(CUSTOM_HEADER_NAMES)
+            .expect("forwarded names")
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            names.split(',').count(),
+            assets_headers::MAX_FORWARDED_NAMES
+        );
+    }
+}

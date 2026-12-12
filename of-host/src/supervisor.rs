@@ -3263,6 +3263,10 @@ impl Actor {
     /// Every 64-hex class-dir name currently under the worker's
     /// DO dir (empty when the tenant dir is unknown or unreadable).
     fn worker_class_dirs(&self, worker_id: &str) -> Vec<String> {
+        if !crate::wf_delete::is_single_component(worker_id) {
+            tracing::warn!(worker = worker_id, "refusing class scan for a non-component worker id");
+            return Vec::new();
+        }
         let Some(dir) = &self.do_tenant_dir else {
             return Vec::new();
         };
@@ -11321,6 +11325,17 @@ impl SupervisorHost {
 
     /// Host-level purge of one worker's DO dir (tombstone-authorized).
     fn purge_absent_worker(&mut self, tenant_id: &str, worker_id: &str) {
+        // A tombstone is signed but its worker id is still untrusted input:
+        // joining `.`/`..` or a multi-segment id into the tenant dir would
+        // delete outside the worker it names.
+        if !crate::wf_delete::is_single_component(worker_id) {
+            tracing::warn!(
+                tenant = %tenant_id,
+                worker = worker_id,
+                "refusing worker purge for a non-component worker id"
+            );
+            return;
+        }
         // Issue #400: no actor owns this worker (call-site guard) —
         // its log state drops with the tombstone, even when no DO
         // storage root is configured to purge.
@@ -11379,6 +11394,15 @@ impl SupervisorHost {
     /// that key (`.epoch`, `.lease-epoch`, `.final-snap-pending`,
     /// `.xfer-quarantine[.<generation>][.since]`, `-sib-*`).
     fn purge_absent_class(&mut self, tenant_id: &str, worker_id: &str, class_key: &str) {
+        if !crate::wf_delete::is_single_component(worker_id) {
+            tracing::warn!(
+                tenant = %tenant_id,
+                worker = worker_id,
+                class = class_key,
+                "refusing class purge for a non-component worker id"
+            );
+            return;
+        }
         if let Some(purge) = &self.deps.purge {
             purge.queue(tenant_id, worker_id, class_key);
         }
@@ -15812,6 +15836,33 @@ sleep 10
             of_objstore::block_on_store(store.get(&format!("do/{keep}/obj")))
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    /// A signed tombstone is still untrusted input: a worker id of
+    /// `..` must not be joined into the tenant dir and delete it.
+    #[test]
+    fn worker_tombstone_with_path_component_worker_id_is_ignored() {
+        let dir = tmpdir("r53-dotdot");
+        let key = "cd".repeat(32);
+        let root = dir.join("t");
+        std::fs::create_dir_all(root.join("w1").join(&key)).unwrap();
+        std::fs::write(root.join("w1").join(&key).join("sqlite.db"), b"data").unwrap();
+        let (mut host, _store) = purge_host(&dir);
+        let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 1,
+            tenants: vec![],
+            deletions: vec![tombstone("t", Some(".."), None)],
+        };
+        let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
+        host.converge(&desired, &asm);
+        assert!(root.exists(), "the tenant dir survives a `..` worker tombstone");
+        assert!(
+            root.join("w1").join(&key).join("sqlite.db").exists(),
+            "the worker data survives a `..` worker tombstone"
         );
     }
 

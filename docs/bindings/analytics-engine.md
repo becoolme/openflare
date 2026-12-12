@@ -174,7 +174,14 @@ part downloads) and returns rows inline (JSON). Boundaries:
   or table-valued functions. SQL ≤ 16 KiB.
 - Tenant isolation is structural: only the tenant's own dataset prefix
   is ever registered, so cross-tenant table names fail as unknown
-  tables. The table name in SQL is the dataset name.
+  tables. The table name in SQL is the dataset name. Table-valued
+  functions (for example `read_parquet(...)`) are rejected anywhere in
+  the statement, including nested subqueries, CTEs and set-operation
+  arms, because they would resolve against the engine registry instead
+  of the tenant table. The tenant id (`[A-Za-z0-9_-]{1,64}`) and
+  dataset name (`[A-Za-z0-9_]{1,256}`) are strict path-safe segments,
+  and the object-store adapter refuses any read or listing outside the
+  tenant dataset prefix.
 - 30 s wall-clock deadline shared across planning and execution; output
   capped at 10k rows / 1 MiB with an explicit `truncated` flag — never
   silent. Intermediate executor state (aggregation hash tables, sort

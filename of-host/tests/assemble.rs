@@ -531,6 +531,101 @@ fn capnp_cross_worker_workflow_storage_dir_is_the_defining_workers() {
     );
 }
 
+/// Issue #551: a workflow-defining worker with id `..` and no DO
+/// classes must fail assembly closed WITHOUT the host touching the
+/// shared DO storage root. Pre-fix, the render-time `workerId.doPath`
+/// check only covered DO-declaring workers, so `prepare_do_storage`
+/// joined `tenant_dir.join("..")` and `ensure_secure_dir` +
+/// `chown_gen_dir` retitled the shared root (second tenant's storage
+/// becomes unreachable; in production the root is chowned to the
+/// attacking tenant's uid). The root is seeded at the sanctioned
+/// alternate mode `0711` so any secure-dir self-heal chmod to `0700`
+/// is observable.
+#[test]
+fn capnp_dotdot_workflow_worker_never_touches_do_storage_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fixture::new();
+    let source = Arc::new(MemoryBundleSource::default());
+    let cache = Arc::new(BundleCache::new(fx.dir.path().join("cache")));
+    let bundle = of_config::VersionBundle::from_pack(&serde_json::json!({
+        "mainModule": "main.js",
+        "modules": { "main.js": "export default { fetch() { return new Response('ok') } }" },
+        "compatibilityDate": "2024-04-03",
+    }))
+    .unwrap();
+    source.insert_aliased(bundle.digest(), bundle.stored_document());
+    let sys_digest =
+        source.insert(b"export default class { fetch() { return new Response('sys') } }");
+    let params = assemble_test_params(sys_digest);
+    let do_root = fx.dir.path().join("do");
+    mkdir700(&do_root);
+    std::fs::set_permissions(&do_root, std::fs::Permissions::from_mode(0o711)).unwrap();
+    let assembler = Assembler::new(
+        PathBuf::from("/bin/true"), // not launched — materialization only
+        fx.work_root(),
+        cache,
+        source,
+        EmitMode::Capnp { params },
+        Default::default(),
+        Default::default(),
+        vec![],
+        std::sync::Arc::new(of_host::render_inputs::StaticRenderInputs(
+            Default::default(),
+        )),
+    )
+    .with_do_storage(do_root.clone());
+
+    let mut attacker = worker("..", "a.test", bundle.digest());
+    attacker.active_version.compatibility_date = "2024-04-03".to_string();
+    attacker.workflows = vec![workflow_decl(None, "pipe", &"e".repeat(64))];
+    let result = assembler.assemble(&tenant("t1", vec![attacker]), 1, 1);
+    assert!(
+        result.is_err(),
+        "a `..` workflow-defining worker must fail assembly closed"
+    );
+    let mode = std::fs::metadata(&do_root).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o711, "the shared DO storage root must be untouched");
+    assert!(
+        !do_root.join("t1").exists(),
+        "no tenant DO dir may be created for the refused assembly"
+    );
+    assert_eq!(
+        std::fs::read_dir(&do_root).unwrap().count(),
+        0,
+        "nothing may be created inside the shared DO storage root"
+    );
+}
+
+/// Issue #551 (stub mode): the stub spec feeds the same supervisor
+/// placement/stat joins as the capnp spec, so it must refuse a
+/// non-component storage-owner id too (no renderer runs in stub mode
+/// to catch it first).
+#[test]
+fn stub_dotdot_workflow_worker_fails_assembly() {
+    let fx = Fixture::new();
+    let (source, digest) = seeded_bundle();
+    let assembler = Assembler::new(
+        stub_binary(),
+        fx.work_root(),
+        Arc::new(BundleCache::new(fx.dir.path().join("cache"))),
+        source,
+        EmitMode::StubJson,
+        Default::default(),
+        Default::default(),
+        vec![],
+        std::sync::Arc::new(of_host::render_inputs::StaticRenderInputs(
+            Default::default(),
+        )),
+    );
+    let mut attacker = worker("..", "a.test", &digest);
+    attacker.workflows = vec![workflow_decl(None, "pipe", &"e".repeat(64))];
+    let result = assembler.assemble(&tenant("t1", vec![attacker]), 1, 1);
+    assert!(
+        result.is_err(),
+        "a `..` workflow-defining worker must fail stub assembly closed"
+    );
+}
+
 #[test]
 fn capnp_assembly_renders_and_materializes_embeds() {
     let fx = Fixture::new();

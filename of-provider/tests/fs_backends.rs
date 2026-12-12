@@ -193,6 +193,14 @@ fn soak_ops(default: usize) -> usize {
 }
 
 /// Count entry files under the KV root (one file per key, flat layout).
+/// Entry files are named by the 64-hex-char SHA-256 of their key. The
+/// backend's index, journal and temp files never take that shape, so they
+/// are not counted as entries (mirrors `kv::fs::is_entry_file_name`).
+fn is_kv_entry_file_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 fn kv_entry_file_count(root: &std::path::Path) -> usize {
     let mut count = 0;
     let mut stack = vec![root.to_path_buf()];
@@ -204,7 +212,7 @@ fn kv_entry_file_count(root: &std::path::Path) -> usize {
             let path = entry.path();
             if path.is_dir() {
                 stack.push(path);
-            } else {
+            } else if is_kv_entry_file_name(&entry.file_name()) {
                 count += 1;
             }
         }

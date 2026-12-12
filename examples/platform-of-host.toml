@@ -19,7 +19,7 @@ path = "__OF_ROOT__/pods/pod-0/envelope.json"          # written by FileEnvelope
 podId = "pod-0"                                         # bound to assignment.podId
 assignmentFile = "__OF_ROOT__/pods/pod-0/assignment.json"
 trustedKeys = [
-  { keyId = "bf29c9743adb0a97f43ae4bc", publicKey = "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=" },
+  { keyId = "__OF_KEY_ID__", publicKey = "__OF_PUBKEY__" },  # rendered at deploy time
 ]
 reloadMs = 1000
 graceVersions = 1

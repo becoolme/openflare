@@ -349,7 +349,8 @@ async fn rate_limited() {
 /// Tamper surface — every forged byte fails closed server-side.
 /// Versioning MVP: a remote preview with secret values is refused (the
 /// secret store is tenant-level and would change the serving version);
-/// without secrets the upload stores a preview and activates nothing.
+/// a preview that still declares a tenant-secret binding is refused too;
+/// a secret-free upload stores a preview and activates nothing.
 #[test]
 fn preview_upload_is_secret_free_and_does_not_activate() {
     let root = root();
@@ -366,6 +367,31 @@ fn preview_upload_is_secret_free_and_does_not_activate() {
         "typed refusal, got {err:?}"
     );
 
+    // Only the VALUES are gone; the worker still declares `[secrets]`,
+    // and preview admission refuses every tenant-secret binding.
+    body.secrets.clear();
+    let err = local
+        .deploy_upload(&body)
+        .expect_err("preview secret binding");
+    assert!(
+        matches!(err, of_local::LocalError::Preview("secretBindings")),
+        "typed refusal, got {err:?}"
+    );
+
+    // A worker with no tenant-secret binding is a legitimate preview:
+    // stored, not active.
+    let plain = worker_dir(&root, "preview-plain");
+    std::fs::write(
+        plain.join("of.toml"),
+        "name = \"preview-plain\"\nmainModule = \"main.js\"\n\
+         compatibilityDate = \"2024-09-25\"\n\
+         \n[vars]\nLOG_LEVEL = \"info\"\n\
+         \n[bindings]\nkv = { CACHE = \"ns-1\" }\n\
+         \n[assets]\ndir = \"public\"\nbinding = \"SITE\"\n",
+    )
+    .unwrap();
+    let mut body = upload_body(&plain);
+    body.preview = true;
     body.secrets.clear();
     let result = local.deploy_upload(&body).unwrap();
     let st = local.status().unwrap();
