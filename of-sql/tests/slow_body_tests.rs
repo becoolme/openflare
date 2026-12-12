@@ -20,6 +20,8 @@ fn state(tmp: &TempDir) -> AppState {
         // One permit makes it unambiguous whether a request grabbed it.
         .with_permits(1)
         .with_body_read_timeout(BODY_READ_TIMEOUT)
+        // The import route reads under the longer of the two deadlines.
+        .with_transfer(BODY_READ_TIMEOUT, 4 * 1024 * 1024, tmp.path().join("spool"))
 }
 
 /// A request body that delivers one byte and then never finishes (the writer
@@ -83,4 +85,76 @@ async fn stalled_pre_auth_body_is_bounded_and_never_takes_a_writer_permit() {
     }
     // No refused request reached allocation, lookup or deletion.
     assert!(st.registry.diagnostics().is_empty());
+}
+
+#[tokio::test]
+async fn import_body_read_uses_the_transfer_deadline() {
+    // A large import over a slow link must not be cut off at the general
+    // body deadline; it is bounded by the (generous) transfer deadline.
+    let tmp = TempDir::new().unwrap();
+    let st = AppState::new(tmp.path().join("dbs"), [9u8; 32])
+        .with_permits(1)
+        .with_body_read_timeout(Duration::from_millis(100))
+        .with_transfer(
+            Duration::from_millis(800),
+            4 * 1024 * 1024,
+            tmp.path().join("spool"),
+        );
+    let app = wire::app(st.clone());
+    let (req, _writer) = stalled_request(&format!("/internal/dbs/{DBID}/import?jobId=job-1")).await;
+    let task = tokio::spawn(async move { app.oneshot(req).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !task.is_finished(),
+        "import body read was cut off at the general body deadline"
+    );
+    assert_eq!(st.permits.available_permits(), 1);
+    let res = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("import body read was not bounded by the transfer deadline")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT);
+}
+
+#[tokio::test]
+async fn stalled_pre_auth_replica_body_is_bounded_and_never_takes_a_read_permit() {
+    use of_objstore::{MemoryStore, ObjectStore};
+    use of_sql::clock::{Clock, TestClock};
+    use of_sql::follower::Follower;
+    use of_sql::paths::ResourceKind::D1;
+    use of_sql::replica::{self, ReplicaState};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let follower = Arc::new(
+        Follower::new(
+            store,
+            D1,
+            DBID,
+            tmp.path().join("replica"),
+            clock as Arc<dyn Clock>,
+        )
+        .unwrap(),
+    );
+    let st = ReplicaState::new(follower)
+        .with_permits(1)
+        .with_body_read_timeout(BODY_READ_TIMEOUT);
+    let permits = st.permits.clone();
+    let app = replica::app(st);
+    let (req, _writer) = stalled_request(&format!("/dbs/{DBID}/query")).await;
+    let task = tokio::spawn(async move { app.oneshot(req).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        permits.available_permits(),
+        1,
+        "a stalled pre-auth body must not hold a replica read permit"
+    );
+    let res = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("replica body read was not bounded")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(permits.available_permits(), 1);
 }

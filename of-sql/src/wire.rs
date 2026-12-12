@@ -631,7 +631,7 @@ fn endpoint_label(path: &str) -> &'static str {
 }
 
 /// A body read that did not produce a complete body.
-enum BodyReadError {
+pub(crate) enum BodyReadError {
     /// More bytes than the route's cap (or a transport error mid-body).
     TooLarge,
     /// The peer did not finish sending the body before the deadline.
@@ -644,7 +644,7 @@ enum BodyReadError {
 /// can send headers, then stall or drip the body for as long as it likes. The
 /// timeout future owns the body stream, so its cancellation also closes the
 /// stalled connection.
-async fn read_body(
+pub(crate) async fn read_body(
     body: Body,
     limit: usize,
     timeout: Duration,
@@ -2445,7 +2445,12 @@ async fn transfer_import_handler(
             })
         })
         .unwrap_or_default();
-    let body = match read_body(request.into_body(), cap, state.body_read_timeout).await {
+    // An import body may legitimately be up to `transfer_max_bytes` (256 MiB
+    // by default, 1 GiB at most), far more than the general body deadline
+    // allows on a slow link. It gets the transfer deadline instead; the read
+    // still holds no writer permit, and the deadline still bounds a stall.
+    let read_deadline = state.transfer_deadline.max(state.body_read_timeout);
+    let body = match read_body(request.into_body(), cap, read_deadline).await {
         Ok(b) => b,
         Err(BodyReadError::TooLarge) => {
             return tt_json(
