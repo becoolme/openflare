@@ -459,6 +459,51 @@ async fn upstream_message_is_truncated_and_control_stripped() {
     assert!(err.op_error_text().len() < 400);
 }
 
+/// Issue #543 regression: a tenant-controlled S3 endpoint answering a
+/// list with a start tag carrying thousands of attributes (or
+/// namespace declarations) must be refused by the bounded pre-scan
+/// before quick-xml deserializes it — never reaching the quadratic
+/// duplicate-attribute check or the unbounded namespace allocation
+/// of quick-xml 0.38. The refusal surfaces as the same unavailable
+/// outcome any other unparseable list page produces, after exactly
+/// one upstream request.
+#[tokio::test]
+async fn list_rejects_attribute_and_namespace_floods_before_parsing() {
+    let attr_flood = (0..5_000)
+        .map(|i| format!(" a{i}=\"{i}\""))
+        .collect::<Vec<_>>()
+        .join("");
+    let ns_flood = (0..5_000)
+        .map(|i| format!(" xmlns:n{i}=\"urn:example:{i}\""))
+        .collect::<Vec<_>>()
+        .join("");
+    for root_attrs in [attr_flood, ns_flood] {
+        let (addr, state) = mock_s3();
+        let body = format!(
+            "<ListBucketResult{root_attrs}><IsTruncated>false</IsTruncated></ListBucketResult>"
+        );
+        state
+            .lock()
+            .unwrap()
+            .responses
+            .insert("GET".to_string(), ("200 OK".to_string(), body));
+        let p = provider(addr);
+        let err = p
+            .list(&ctx(), "", None, None, 10)
+            .await
+            .expect_err("over-bound list page must be refused");
+        assert!(
+            matches!(err, ProviderError::R2ProviderUnavailable(_)),
+            "expected refusal as unavailable, got {err:?}"
+        );
+        assert_eq!(
+            state.lock().unwrap().counts.get("GET"),
+            Some(&1),
+            "refusal must happen on the first (only) fetched page"
+        );
+    }
+}
+
 #[test]
 fn detail_display_shape() {
     assert_eq!(
