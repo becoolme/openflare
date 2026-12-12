@@ -319,6 +319,7 @@ async fn run() -> ExitCode {
     let tenant_concurrency = config.tenant_concurrency;
     let tenant_qps = config.tenant_qps;
     let tenant_bytes_per_sec = config.tenant_bytes_per_sec;
+    let tenant_inflight_body_bytes = config.tenant_inflight_body_bytes;
     let global_permits = Arc::new(tokio::sync::Semaphore::new(config.global_concurrency));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -624,9 +625,10 @@ async fn run() -> ExitCode {
                 vectorize: vectorize.clone(),
             });
             // RV-R67: one quota per listener (bounded by live tenants).
-            let quota = Arc::new(of_provider::quota::TenantQuota::new(
+            let quota = Arc::new(of_provider::quota::TenantQuota::new_with_inflight(
                 tenant_qps,
                 tenant_bytes_per_sec,
+                tenant_inflight_body_bytes,
                 std::time::Instant::now(),
             ));
             let router = server::tenant_router_with_quota(service, quota);

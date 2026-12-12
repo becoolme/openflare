@@ -4,6 +4,7 @@ listenerDir = "__OF_ROOT__/provider/listeners"          # 0700
 operationTimeoutMs = 30000
 tenantConcurrency = 64
 globalConcurrency = 512
+tenantInflightBodyBytes = 536870912                    # aggregate buffered request bodies per tenant (512 MiB)
 bodyReadTimeoutMs = 30000
 drainTimeoutMs = 30000
 

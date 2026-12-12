@@ -78,6 +78,19 @@ fn concurrency_must_be_positive_and_tenant_not_above_global() {
 }
 
 #[test]
+fn inflight_body_bytes_default_and_validate() {
+    let cfg = parse("", "");
+    assert_eq!(cfg.tenant_inflight_body_bytes, 512 * 1024 * 1024);
+    assert!(err("tenantInflightBodyBytes = 0", "").contains("tenantInflightBodyBytes"));
+    assert!(
+        err("tenantInflightBodyBytes = 1099511627777", "").contains("tenantInflightBodyBytes")
+    );
+    parse("tenantInflightBodyBytes = 1099511627776", "")
+        .validate()
+        .unwrap();
+}
+
+#[test]
 fn vectorize_index_limits_default_and_validate() {
     let cfg = parse("", "[vectorize]\ndir = \"/tmp/vx\"");
     cfg.validate().unwrap();
