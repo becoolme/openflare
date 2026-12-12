@@ -319,7 +319,8 @@ Manage resources with:
 ```sh
 printf '%s
 ' "$PGPASSWORD" | of hyperdrive create edge-db \
-  --origin postgres://db.internal:5432/app --user app_user --profile prod
+  --origin 'postgres://db.internal:5432/app?sslmode=verify-full' \
+  --user app_user --profile prod
 of hyperdrive list --profile prod
 of hyperdrive get edge-db --profile prod
 printf '%s
@@ -327,6 +328,19 @@ printf '%s
   --user app_user --profile prod
 of hyperdrive delete edge-db --profile prod --yes
 ```
+
+The `--origin` URL accepts only two query parameters, `sslmode` and
+`sslrootcert`, matching the runtime's upstream TLS controls. Because
+`of hyperdrive create` is the operator path to the origin database,
+`sslmode` must require encryption: `require`, `verify-ca` or
+`verify-full` (the default when omitted is still the libpq `prefer`
+posture). `disable`, `allow`, `prefer`, an unknown value, a repeated
+parameter or any other query parameter is refused before a request is
+sent, instead of storing a posture that permits plaintext or is silently
+ineffective. `sslrootcert` carries percent-encoded PEM certificate
+content (not a file path) and requires a verifying `sslmode`; it replaces
+the platform root store for that origin. The plane itself still accepts
+the full libpq vocabulary verbatim for direct API clients.
 
 Passwords are read from stdin only and are never printed back. `create`
 requires an initial credential because a credential-less Hyperdrive row is
@@ -377,6 +391,12 @@ error.
 
 ## Changelog
 
+- 2026-12-12: `of hyperdrive create` accepts the upstream TLS query
+  parameters `sslmode` and `sslrootcert` (#669), so an origin can use
+  `require`/`verify-ca`/`verify-full` and pin a CA instead of being stuck on
+  the plaintext-fallback `prefer` default. The CLI refuses
+  `disable`/`allow`/`prefer`, unknown or repeated parameters and a CA pin
+  without a verifying mode before contacting the plane.
 - 2026-12-12: Binding grants enforced on the TCP path (#553): routes
   carry the signed `permissions`, intersected with the credential
   `readOnly` flag. No-read bindings are denied typed; read-only
