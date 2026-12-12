@@ -266,6 +266,18 @@ fn default_drain_timeout_ms() -> u64 {
     30_000
 }
 
+fn valid_pinned_pg_gateway(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|host| !host.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 /// P1: PG backend configuration — the ONLY secret-adjacent input is a
 /// path; tokens themselves live in the 0600 credentials file written
 /// by cell-controller from the render-inputs channel.
@@ -275,6 +287,11 @@ pub struct PgConfig {
     /// `pg-credentials.json` (0600) — `{tenantId: {credentialRef:
     /// {token, endpoint, tenantSlug, credentialVersion, readOnly}}}`.
     pub credentials_file: PathBuf,
+    /// Optional operator-pinned platform tenant-gateway base URL. Only a
+    /// credential endpoint that exactly matches this pin may resolve to a
+    /// non-public address; every tenant-chosen endpoint is public-only.
+    #[serde(default)]
+    pub tenant_gateway_endpoint: Option<String>,
 }
 
 /// MIG-15: pg-wire proxy (Hyperdrive) listener configuration.
@@ -692,6 +709,15 @@ impl ProviderConfig {
         if self.pg_proxy.is_some() && self.pg.is_none() {
             // The proxy resolves upstream credentials from `[pg]`.
             return Err(ConfigError::Invalid("pgProxy requires pg"));
+        }
+        if let Some(pg) = &self.pg {
+            if let Some(gateway) = &pg.tenant_gateway_endpoint {
+                if !valid_pinned_pg_gateway(gateway) {
+                    return Err(ConfigError::Invalid(
+                        "pg.tenantGatewayEndpoint must be an http(s) URL with a host and no credentials, query or fragment",
+                    ));
+                }
+            }
         }
         // T13/M2: same bounds as the host — uid 0 is never a tenant
         // and a zero/overflowing span could never host one.

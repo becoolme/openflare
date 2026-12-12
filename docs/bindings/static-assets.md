@@ -164,10 +164,13 @@ content may have pre-existed or may be shared by another concurrent deploy.
 - `_headers`/`_redirects` are validated at pack time
   (`of-local/src/worker_pkg.rs`, both the directory scan and the
   upload path): ≤ 512 KiB, valid UTF-8, and — for `_headers` — at most
-  256 distinct / 4 KiB of forwarded header names. The provider reads
-  these files with those smaller caps, so shipping an unusable one
-  would otherwise fail closed on every asset request (or silently drop
-  the whole forwarding list) after a successful deploy.
+  1,000 header operations, and at most 256 distinct / 4 KiB of forwarded
+  header names. The provider reads these files with those smaller caps
+  (and re-applies the operation cap when parsing, so a manifest published
+  before validation existed still cannot make asset responses perform
+  unbounded header work), so shipping an unusable one would otherwise
+  fail closed on every asset request (or silently drop the whole
+  forwarding list) after a successful deploy.
 - `_redirects` matching runs on the raw (still percent-encoded) request
   path, like Cloudflare: capture values are substituted into `Location`
   verbatim, so `/en/%2Fevil.com` rewrites to `/%2Fevil.com` instead of a

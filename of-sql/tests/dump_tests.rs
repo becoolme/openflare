@@ -17,8 +17,8 @@
 use std::time::{Duration, Instant};
 
 use of_sql::engine::{
-    EngineError, ResultsFormat, RusqliteEngine, SqlStmt, TxnCtx, D1_RESULT_MAX_BYTES,
-    D1_RESULT_TOO_LARGE,
+    EngineError, ResultsFormat, RusqliteEngine, SqlStmt, TxnCtx, D1_BATCH_RESULT_MAX_BYTES,
+    D1_RESULT_MAX_BYTES, D1_RESULT_TOO_LARGE,
 };
 use tempfile::TempDir;
 
@@ -204,4 +204,34 @@ fn oversized_query_result_is_rejected_with_the_documented_text() {
         .query_batch_sync(&[stmt(sql)], &ctx(), ResultsFormat::ArrayOfObjects)
         .unwrap_err();
     assert_eq!(err.wire_message(), D1_RESULT_TOO_LARGE);
+}
+
+#[test]
+fn batch_result_cap_is_cumulative_across_statements() {
+    // The 50 MB response limit bounds the whole batch response, not
+    // each statement: two statements that each fit under the
+    // per-statement cap must still fail together once their combined
+    // serialized results exceed it, and the batch must roll back.
+    assert_eq!(D1_BATCH_RESULT_MAX_BYTES, D1_RESULT_MAX_BYTES);
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    // 30 rows x 1,000,000 chars ~= 30 MB per statement: under the cap alone.
+    // (`replace` halves the hex text: 1,000,000 zero bytes -> 1,000,000 chars.)
+    let big = "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x<30) \
+               SELECT replace(hex(zeroblob(1000000)), '00', 'a') AS s FROM c";
+    let ok = e
+        .query_batch_sync(&[stmt(big)], &ctx(), ResultsFormat::ArrayOfObjects)
+        .unwrap();
+    assert_eq!(ok[0].results.as_array().unwrap().len(), 30);
+
+    let err = e
+        .query_batch_sync(
+            &[stmt("CREATE TABLE t(a)"), stmt(big), stmt(big)],
+            &ctx(),
+            ResultsFormat::ArrayOfObjects,
+        )
+        .unwrap_err();
+    assert_eq!(err.wire_message(), D1_RESULT_TOO_LARGE);
+    // The whole batch rolled back, including the CREATE TABLE.
+    assert!(batch(&e, &["SELECT * FROM t"]).is_err());
 }

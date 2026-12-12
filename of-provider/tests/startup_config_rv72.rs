@@ -308,6 +308,30 @@ fn hyperdrive_pool_rejects_unknown_keys_and_orphan_sections() {
 }
 
 #[test]
+fn pg_tenant_gateway_endpoint_is_optional_but_validated() {
+    let pg = |gateway: &str| {
+        format!("[pg]\ncredentialsFile = \"/tmp/c.json\"\ntenantGatewayEndpoint = \"{gateway}\"")
+    };
+    for ok in [
+        "http://pg-gateway.ns.svc:8080",
+        "http://127.0.0.1:8080",
+        "https://pg.example.com",
+    ] {
+        parse("", &pg(ok)).validate().unwrap();
+    }
+    for bad in [
+        "pg.example.com",
+        "ftp://pg.example.com",
+        "http://user:pass@pg.example.com",
+        "http://pg.example.com/?q=1",
+        "http://pg.example.com/#fragment",
+    ] {
+        let e = err("", &pg(bad));
+        assert!(e.contains("pg.tenantGatewayEndpoint"), "{bad}: {e}");
+    }
+}
+
+#[test]
 fn hyperdrive_pool_requires_the_proxy_and_its_credentials() {
     let no_proxy =
         "[pg]\ncredentialsFile = \"/tmp/c.json\"\n[hyperdrive.pool]\nmaxConnections = 4\n";
