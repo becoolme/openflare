@@ -738,25 +738,10 @@ impl D1OpsExecutor {
                         // unavailable) means the statement did NOT
                         // apply — never claim it (RV-R68).
                         Ok(v) if v.get("success") == Some(&serde_json::json!(false)) => {
-                            return D1OpAck {
-                                seq: op.seq,
-                                status: "FAILED",
-                                result: Some(serde_json::json!({ "applied": applied })),
-                                error: Some(format!(
-                                    "migration '{name}': {}",
-                                    engine_error_text(&v)
-                                )),
-                            }
+                            return migration_failed(op, name, &applied, &engine_error_text(&v))
                         }
                         Ok(_) => applied.push(name.to_string()),
-                        Err(e) => {
-                            return D1OpAck {
-                                seq: op.seq,
-                                status: "FAILED",
-                                result: Some(serde_json::json!({ "applied": applied })),
-                                error: Some(format!("migration '{name}': {e}")),
-                            }
-                        }
+                        Err(e) => return migration_failed(op, name, &applied, &e),
                     }
                 }
                 done(op, serde_json::json!({ "applied": applied }))
@@ -1124,9 +1109,11 @@ pub fn normalize_execute_body(body: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Bounded human-readable rendering of a `{success:false}` engine body
-/// for an op's `error` field — `error` plus the typed `code` when the
-/// engine provided one (kept so FAILED ops stay diagnosable).
+/// Human-readable rendering of a `{success:false}` engine body for an
+/// op's `error` field — `error` plus the typed `code` when the engine
+/// provided one (kept so FAILED ops stay diagnosable). The result is
+/// NOT bounded: callers must run it through [`fail`] or another
+/// [`crate::execset::truncate_utf16`] wrapper before it becomes an ACK.
 fn engine_error_text(v: &serde_json::Value) -> String {
     let err = v
         .get("error")
@@ -1146,12 +1133,36 @@ fn done(op: &D1Op, result: serde_json::Value) -> D1OpAck {
         error: None,
     }
 }
+
+/// H-009 bound on the free-text `error` carried by a FAILED/EXPIRED ACK.
+const MAX_ACK_ERROR_CHARS: usize = 500;
+
 fn fail(op: &D1Op, error: &str) -> D1OpAck {
     D1OpAck {
         seq: op.seq,
         status: "FAILED",
         result: None,
-        error: Some(crate::execset::truncate_utf16(error, 500).0),
+        error: Some(crate::execset::truncate_utf16(error, MAX_ACK_ERROR_CHARS).0),
+    }
+}
+
+/// FAILED ack for a migration statement, keeping the migrations that DID
+/// apply. The engine's message is tenant-influenced (a SQLite error can
+/// echo an arbitrary table/column name), so the composed error is bounded
+/// exactly like [`fail`] — an oversized error would otherwise fail the
+/// ack POST and leave the op re-delivered every tick.
+fn migration_failed(op: &D1Op, name: &str, applied: &[String], error: &str) -> D1OpAck {
+    D1OpAck {
+        seq: op.seq,
+        status: "FAILED",
+        result: Some(serde_json::json!({ "applied": applied })),
+        error: Some(
+            crate::execset::truncate_utf16(
+                &format!("migration '{name}': {error}"),
+                MAX_ACK_ERROR_CHARS,
+            )
+            .0,
+        ),
     }
 }
 
@@ -1739,6 +1750,93 @@ mod tests {
                 .await;
             assert_eq!(ack.status, "FAILED", "{payload:?}");
         }
+    }
+
+    /// #682: a migration's engine error is tenant-influenced and must be
+    /// bounded before it reaches the ACK; the FAILED branch returns
+    /// `{success:false,error:<huge>}` straight through otherwise.
+    #[tokio::test]
+    async fn migration_failure_error_is_bounded_before_ack() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls2 = calls.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/dbs/{id}/execute",
+                    axum::routing::post(move || {
+                        let calls = calls2.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(serde_json::json!({
+                                    "success": false,
+                                    "code": "SQLITE_ERROR",
+                                    "error": "no such column: ".to_string() + &"x".repeat(20_000),
+                                })),
+                            )
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: format!("http://{addr}"),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 2,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let ack = exec
+            .execute(&op(
+                1,
+                D1OpKind::MigrationsApply,
+                &"a".repeat(26),
+                serde_json::json!({
+                    "migrations": [{"name": "m", "sql": "alter table t add column c"}]
+                }),
+            ))
+            .await;
+        assert_eq!(ack.status, "FAILED");
+        let err = ack.error.as_deref().unwrap();
+        assert!(err.starts_with("migration 'm': SQLITE_ERROR: "), "{err}");
+        assert!(
+            err.encode_utf16().count() <= MAX_ACK_ERROR_CHARS,
+            "ack error must be bounded, got {} UTF-16 units",
+            err.encode_utf16().count()
+        );
+        assert_eq!(
+            ack.result.as_ref().unwrap()["applied"],
+            serde_json::json!([])
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Truncation must not split a multi-byte character (invalid UTF-8
+    /// would make the whole ACK JSON unencodable).
+    #[test]
+    fn migration_failure_truncates_multibyte_error_on_char_boundary() {
+        let o = op(
+            1,
+            D1OpKind::MigrationsApply,
+            &"a".repeat(26),
+            serde_json::json!({}),
+        );
+        let ack = migration_failed(&o, "m", &[], &"\u{8868}".repeat(1000));
+        let err = ack.error.unwrap();
+        assert!(err.encode_utf16().count() <= MAX_ACK_ERROR_CHARS);
+        assert!(err.starts_with("migration 'm': "));
     }
 
     #[test]
