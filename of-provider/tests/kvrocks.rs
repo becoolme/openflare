@@ -67,6 +67,73 @@ async fn kvrocks_round_trip() {
     assert!(provider.get(&ctx, b"it-key").await.unwrap().is_none());
 }
 
+/// #673: purge drains only the namespace's authoritative lex index — it
+/// never scans the shared keyspace — and a sibling namespace under the
+/// same tenant is untouched.
+#[tokio::test]
+#[ignore = "requires OF_TEST_KVROCKS_URL"]
+async fn kvrocks_purge_is_index_bounded_and_scoped() {
+    use of_provider::kv::KvDataBackend;
+
+    let Ok(url) = std::env::var("OF_TEST_KVROCKS_URL") else {
+        eprintln!("skip: OF_TEST_KVROCKS_URL not set");
+        return;
+    };
+    let client = redis::Client::open(url).unwrap();
+    let conn = client.get_multiplexed_tokio_connection().await.unwrap();
+    let provider = KvrocksKvProvider::new(conn);
+
+    let uniq = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
+    let ns = format!("ofkv_purge{uniq}");
+    let sibling = format!("ofkv_purge{uniq}sib");
+    let options = KvPutOptions {
+        expires_at_ms: None,
+        metadata_json: None,
+    };
+    for i in 0..5 {
+        provider
+            .data_put(TENANT, &ns, format!("k{i}").as_bytes(), b"v", &options)
+            .await
+            .unwrap();
+    }
+    provider
+        .data_put(TENANT, &sibling, b"keep", b"v", &options)
+        .await
+        .unwrap();
+
+    // Budget 3 of 5: the first pass drains three index members, the
+    // second drains the rest.
+    let first = provider.purge_namespace(TENANT, &ns, 3).await.unwrap();
+    assert!(!first.complete);
+    assert_eq!(first.deleted, 3);
+    let second = provider.purge_namespace(TENANT, &ns, 3).await.unwrap();
+    assert!(second.complete);
+    assert_eq!(second.deleted, 2);
+
+    for i in 0..5 {
+        assert!(provider
+            .data_get(TENANT, &ns, format!("k{i}").as_bytes())
+            .await
+            .unwrap()
+            .is_none());
+    }
+    assert!(
+        provider
+            .data_get(TENANT, &sibling, b"keep")
+            .await
+            .unwrap()
+            .is_some(),
+        "sibling namespace survived the purge"
+    );
+
+    let sibling_purge = provider
+        .purge_namespace(TENANT, &sibling, 10)
+        .await
+        .unwrap();
+    assert!(sibling_purge.complete);
+    assert_eq!(sibling_purge.deleted, 1);
+}
+
 /// #637: the sweep removes expired expiry-index members together with
 /// their lex-index row, keeps persistent keys out of the expiry index,
 /// and adopts members written by older releases (which kept the expiry
