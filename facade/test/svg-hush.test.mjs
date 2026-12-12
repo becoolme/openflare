@@ -250,3 +250,39 @@ test("DOCTYPE entity declarations work; external entities resolve empty", () => 
   );
   assert.match(ext, /<text\/>|<text><\/text>/);
 });
+
+// ------------------------------------------------- entity expansion bounds
+test("wide entity expansion is refused before it is allocated", () => {
+  // Depth 3 alone does not bound breadth: `wide` repeats a 2 KiB leaf
+  // 2048 times, so `&bomb;` would otherwise build about 8 MiB from a
+  // ~12 KiB source. Character data and attribute values share the same
+  // expandEntity -> expandRefs path.
+  const leaf = "x".repeat(2048);
+  const doc = (body) =>
+    '<?xml version="1.0"?><!DOCTYPE svg [' +
+    `<!ENTITY leaf "${leaf}">` +
+    `<!ENTITY wide "${"&leaf;".repeat(2048)}">` +
+    '<!ENTITY bomb "&wide;&wide;">' +
+    "]>" +
+    '<svg xmlns="http://www.w3.org/2000/svg">' +
+    body +
+    "</svg>";
+  for (const body of ["<text>&bomb;</text>", '<text title="&bomb;"/>']) {
+    assert.throws(
+      () => hush(doc(body)),
+      (e) =>
+        e instanceof HushError && /entity expansion too large/.test(e.message),
+      body,
+    );
+  }
+});
+
+test("entity expansion below the budget is not truncated", () => {
+  const value = "y".repeat(4096);
+  const out = hush(
+    '<?xml version="1.0"?><!DOCTYPE svg [<!ENTITY e "' +
+      value +
+      '">]><svg xmlns="http://www.w3.org/2000/svg"><text>&e;</text></svg>',
+  );
+  assert.ok(out.includes(`<text>${value}</text>`));
+});

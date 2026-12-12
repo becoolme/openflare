@@ -1071,8 +1071,8 @@
           "name": "facade/svg-hush.js",
           "dist": "facade/dist/facade/svg-hush.js",
           "source": "facade/svg-hush.ts",
-          "sourceSha256": "94c48632e1d17b9df70db3379ad25d38b53adabf7564571203988e305d6b2321",
-          "sha256": "2251aaae598975058943d5e3fee903b840de20b2f0c9b9aacb6bd659f67a1161"
+          "sourceSha256": "ff1527db47b70ce581fffc59d8b7b06e4e4b3c9a44295712f94c6ad5166fac1f",
+          "sha256": "1cbea85b97a30249d74963dd68f4033b194c710a720c9bde4fd401c5ed95299e"
         },
         {
           "name": "facade/text-spec.js",
