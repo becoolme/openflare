@@ -932,7 +932,7 @@ impl Assembler {
             // supervisor semantics (old gen dead before the new opens
             // the class dirs) are mode-agnostic and get test coverage
             // here without a real workerd.
-            do_storage: stub_do_storage(tenant),
+            do_storage: stub_do_storage(tenant)?,
         })
     }
 
@@ -1400,6 +1400,16 @@ impl Assembler {
         if worker_classes.is_empty() {
             return Ok(None);
         }
+        // Issue #551: a storage-owner worker id becomes directory
+        // segment(s) under the tenant dir below (and, downstream, in
+        // the supervisor's placement/stat joins and the capnp disk
+        // path). The render-time `workerId.doPath` check is one gate,
+        // not the only one: a desired fragment produced by an older or
+        // different signer must still fail closed HERE, before
+        // `ensure_secure_dir`/`chown_gen_dir` can act on the tenant
+        // dir's parent (a `..` worker would chown the shared storage
+        // root to this tenant's uid).
+        ensure_storage_worker_ids_are_path_components(&worker_classes)?;
         let root = self.do_storage_root.clone().ok_or_else(|| {
             AssembleError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1409,8 +1419,11 @@ impl Assembler {
         let tenant_dir = root.join(of_securefs::segment_encode(&tenant.tenant_id));
         let mut transfer_sources = std::collections::BTreeMap::new();
         for worker_id in worker_classes.keys() {
-            // workerId is validated FS-safe in render (`workerId.doPath`
-            // — not "." / ".." / containing `/`) before this runs.
+            // Validated as one normal path component by
+            // `ensure_storage_worker_ids_are_path_components` above
+            // (render's `workerId.doPath` check is defense in depth
+            // behind it, not a substitute): this join can never name
+            // the tenant dir's parent or anywhere above it.
             let worker_dir = tenant_dir.join(worker_id);
             let created = !worker_dir.exists();
             of_securefs::ensure_secure_dir(&worker_dir).map_err(AssembleError::Io)?;
@@ -1439,6 +1452,30 @@ impl Assembler {
             transfer_sources,
         }))
     }
+}
+
+/// Issue #551: every storage-owner worker id must be owned by the
+/// host as ONE normal path component before any code joins it under a
+/// tenant DO dir. `.`/`..` (parent/current dir), absolute ids,
+/// multi-segment ids (`a/b`), and the empty id would otherwise make
+/// the join escape the worker directory it names — for `..`, the
+/// tenant dir itself, so the secure-dir/chown preparation would
+/// retitle the shared storage root to the attacking tenant's uid.
+/// Same predicate as the `wf_delete`/purge guards (defense in depth
+/// for desired fragments produced by an older or different signer
+/// that bypassed the snapshot and render identifier checks).
+fn ensure_storage_worker_ids_are_path_components(
+    worker_classes: &std::collections::BTreeMap<String, Vec<String>>,
+) -> Result<(), AssembleError> {
+    for worker_id in worker_classes.keys() {
+        if !crate::wf_delete::is_single_component(worker_id) {
+            return Err(AssembleError::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "durable object storage worker id is not a single path component",
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// W1-r4 + issue #452: EVERY DO namespace's storage owner — user
@@ -1527,17 +1564,22 @@ pub(crate) fn workflow_defining_id<'a>(
 /// coverage. `tenant_dir` points under the stub's work root (never
 /// touched by workerd itself).
 #[cfg(feature = "dev-stub")]
-fn stub_do_storage(tenant: &TenantDesired) -> Option<crate::spec::DoStorageSpec> {
+fn stub_do_storage(
+    tenant: &TenantDesired,
+) -> Result<Option<crate::spec::DoStorageSpec>, AssembleError> {
     let worker_classes = tenant_worker_classes(tenant);
     if worker_classes.is_empty() {
-        None
-    } else {
-        Some(crate::spec::DoStorageSpec {
-            tenant_dir: std::path::PathBuf::from("do"),
-            worker_classes,
-            transfer_sources: std::collections::BTreeMap::new(),
-        })
+        return Ok(None);
     }
+    // Same fail-closed guard as capnp `prepare_do_storage`: the stub
+    // spec feeds the supervisor's placement/stat path joins, so a
+    // non-component storage-owner id must never reach it either.
+    ensure_storage_worker_ids_are_path_components(&worker_classes)?;
+    Ok(Some(crate::spec::DoStorageSpec {
+        tenant_dir: std::path::PathBuf::from("do"),
+        worker_classes,
+        transfer_sources: std::collections::BTreeMap::new(),
+    }))
 }
 
 /// P3c-1: `localDisk` Durable Object storage is **EXPERIMENTAL**
@@ -1558,3 +1600,37 @@ fn stub_do_storage(tenant: &TenantDesired) -> Option<crate::spec::DoStorageSpec>
 /// paths call [`of_config::tenant_experimental_extra_args`], which
 /// derives the needs from the tenant so no caller can drift.
 pub use of_config::{experimental_extra_args, ExperimentalNeeds};
+
+#[cfg(test)]
+mod tests {
+    use super::ensure_storage_worker_ids_are_path_components;
+    use std::collections::BTreeMap;
+
+    fn classes(worker_id: &str) -> BTreeMap<String, Vec<String>> {
+        BTreeMap::from([(worker_id.to_string(), vec!["a".repeat(64)])])
+    }
+
+    /// Issue #551: `.`/`..`, empty, absolute and multi-segment
+    /// storage-owner ids must fail closed before any path join can
+    /// retitle the shared storage root (or escape the tenant dir).
+    #[test]
+    fn non_component_storage_worker_ids_are_refused() {
+        for bad in [".", "..", "", "a/b", "/abs", "a/../b", "../escape"] {
+            assert!(
+                ensure_storage_worker_ids_are_path_components(&classes(bad)).is_err(),
+                "worker id {bad:?} must be refused"
+            );
+        }
+        for good in ["w1", "team:worker", "a..b", "..."] {
+            assert!(
+                ensure_storage_worker_ids_are_path_components(&classes(good)).is_ok(),
+                "worker id {good:?} must be accepted"
+            );
+        }
+        // One bad id poisons the whole set — validation precedes any
+        // directory creation/chown for the good workers too.
+        let mut mixed = classes("w1");
+        mixed.insert("..".to_string(), vec!["b".repeat(64)]);
+        assert!(ensure_storage_worker_ids_are_path_components(&mixed).is_err());
+    }
+}
