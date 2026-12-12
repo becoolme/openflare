@@ -64,6 +64,7 @@ pub mod storagepurge;
 pub mod traffic;
 pub mod verify;
 pub mod volume_backup;
+pub mod volume_restore;
 pub mod wfops;
 
 pub use ack::{AckReport, AckSink, AckStatus};

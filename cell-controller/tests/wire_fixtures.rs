@@ -378,6 +378,156 @@ fn volume_backup_fixtures() {
     );
 }
 
+/// CONTAINER_VOLUME_RESTORE: terminal acks and the controller<->runner file
+/// protocol. The op payload itself is control-plane input; these fixtures pin
+/// what the controller writes and what the runner/controller return.
+#[test]
+fn volume_restore_fixtures() {
+    use cell_controller::execset::CellOp;
+    use cell_controller::volume_restore::{
+        done_ack, failed_ack, RestoreDoneResult, RestorePayload, RunnerRequest, RunnerResult,
+        E_CONFLICT, VOLUME_RESTORE_KIND,
+    };
+    let sha = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
+    let recipient = "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p";
+    let payload = |phase: &str| RestorePayload {
+        phase: phase.into(),
+        restore_id: "vres_01".into(),
+        backup_id: "vbk_01".into(),
+        tenant: "tn_01".into(),
+        container_id: "ct_01".into(),
+        volume_id: "vol_01".into(),
+        bytes: 15_728_640,
+        sha256: sha.into(),
+        payload_kind: "volume-tar".into(),
+        validation: "volume-shape".into(),
+        recipient_public_key: recipient.into(),
+        apply_mode: "swap-existing".into(),
+        pre_restore_grace_days: 7,
+        stage_id: (phase == "apply").then(|| "ofrestore-stage-01".into()),
+    };
+    let op = CellOp {
+        id: "op_restore_01".into(),
+        seq: 21,
+        kind: VOLUME_RESTORE_KIND.into(),
+        worker_id: String::new(),
+        resource_key: "vol_01".into(),
+        payload: serde_json::json!({}),
+        expires_at: Some(1_767_225_600),
+    };
+    let prepare_result = RestoreDoneResult {
+        phase: "prepare".into(),
+        restore_id: "vres_01".into(),
+        stage_id: "ofrestore-stage-01".into(),
+        validation: "volume-shape".into(),
+        bytes: 15_204_352,
+        file_count: 1_204,
+        duration_ms: 48_211,
+        pre_restore_volume: None,
+    };
+    check(
+        "volume-restore-ack-prepare-done.json",
+        serde_json::to_value(done_ack(21, &prepare_result)).unwrap(),
+    );
+    let apply_result = RestoreDoneResult {
+        phase: "apply".into(),
+        restore_id: "vres_01".into(),
+        stage_id: "ofrestore-stage-01".into(),
+        validation: "volume-shape".into(),
+        bytes: 15_204_352,
+        file_count: 1_204,
+        duration_ms: 12_204,
+        pre_restore_volume: Some("of-prerestore-vol-01-01".into()),
+    };
+    check(
+        "volume-restore-ack-apply-done.json",
+        serde_json::to_value(done_ack(22, &apply_result)).unwrap(),
+    );
+    check(
+        "volume-restore-ack-failed.json",
+        serde_json::to_value(failed_ack(
+            23,
+            E_CONFLICT,
+            "target volume is in use by a running container",
+        ))
+        .unwrap(),
+    );
+    check(
+        "volume-restore-runner-prepare-request.json",
+        serde_json::to_value(
+            RunnerRequest::from_payload(
+                &payload("prepare"),
+                &op,
+                Some("op_restore_01.tar.zst.age".into()),
+                1_767_225_600_000,
+            )
+            .unwrap(),
+        )
+        .unwrap(),
+    );
+    check(
+        "volume-restore-runner-apply-request.json",
+        serde_json::to_value(
+            RunnerRequest::from_payload(&payload("apply"), &op, None, 1_767_225_600_000).unwrap(),
+        )
+        .unwrap(),
+    );
+    check(
+        "volume-restore-runner-result-prepare-done.json",
+        serde_json::to_value(RunnerResult {
+            op_id: "op_restore_01".into(),
+            status: "DONE".into(),
+            phase: "prepare".into(),
+            restore_id: "vres_01".into(),
+            stage_id: Some("ofrestore-stage-01".into()),
+            validation: Some("volume-shape".into()),
+            bytes: Some(15_204_352),
+            file_count: Some(1_204),
+            pre_restore_volume: None,
+            duration_ms: 48_211,
+            code: None,
+            message: None,
+        })
+        .unwrap(),
+    );
+    check(
+        "volume-restore-runner-result-apply-done.json",
+        serde_json::to_value(RunnerResult {
+            op_id: "op_restore_01".into(),
+            status: "DONE".into(),
+            phase: "apply".into(),
+            restore_id: "vres_01".into(),
+            stage_id: Some("ofrestore-stage-01".into()),
+            validation: Some("volume-shape".into()),
+            bytes: Some(15_204_352),
+            file_count: Some(1_204),
+            pre_restore_volume: Some("of-prerestore-vol-01-01".into()),
+            duration_ms: 12_204,
+            code: None,
+            message: None,
+        })
+        .unwrap(),
+    );
+    check(
+        "volume-restore-runner-result-failed.json",
+        serde_json::to_value(RunnerResult {
+            op_id: "op_restore_01".into(),
+            status: "FAILED".into(),
+            phase: "apply".into(),
+            restore_id: "vres_01".into(),
+            stage_id: Some("ofrestore-stage-01".into()),
+            validation: None,
+            bytes: None,
+            file_count: None,
+            pre_restore_volume: None,
+            duration_ms: 12,
+            code: Some(E_CONFLICT.into()),
+            message: Some("target volume is in use by a running container".into()),
+        })
+        .unwrap(),
+    );
+}
+
 #[test]
 fn desired_ack_fixture() {
     // PARTIAL: real AckReport serialization (reason bounded, capabilities all bits).
@@ -441,6 +591,7 @@ fn desired_ack_fixture() {
             ai: true,
             browser_run: false,
             container_volume_backup: false,
+            container_volume_restore: false,
             container_exec: false,
             container_stopped_state: false,
         }),
@@ -608,6 +759,15 @@ fn kv_capability_wire_shape() {
     })
     .unwrap();
     assert_eq!(vb_on["containerVolumeBackup"], serde_json::json!(true));
+    // Staged container volume restore: protocol capability, still omitted
+    // while false and reported only by a generation with the executor wired.
+    assert!(off.get("containerVolumeRestore").is_none());
+    let vr_on = serde_json::to_value(AckCapabilities {
+        container_volume_restore: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(vr_on["containerVolumeRestore"], serde_json::json!(true));
     // Typed JSON vars: same omit-while-false rolling-upgrade shape.
     assert!(off.get("jsonBindings").is_none());
     let json_on = serde_json::to_value(AckCapabilities {

@@ -1,0 +1,13 @@
+{
+  "result": {
+    "bytes": 15204352,
+    "durationMs": 48211,
+    "fileCount": 1204,
+    "phase": "prepare",
+    "restoreId": "vres_01",
+    "stageId": "ofrestore-stage-01",
+    "validation": "volume-shape"
+  },
+  "seq": 21,
+  "status": "DONE"
+}

@@ -1,0 +1,14 @@
+{
+  "result": {
+    "bytes": 15204352,
+    "durationMs": 12204,
+    "fileCount": 1204,
+    "phase": "apply",
+    "preRestoreVolume": "of-prerestore-vol-01-01",
+    "restoreId": "vres_01",
+    "stageId": "ofrestore-stage-01",
+    "validation": "volume-shape"
+  },
+  "seq": 22,
+  "status": "DONE"
+}
