@@ -246,6 +246,22 @@ pub fn check_socket_path_len(path: &Path) -> io::Result<()> {
 /// the sticky bit (a sticky world-writable dir like `/tmp` still cannot
 /// have its entries renamed by non-owners). The strict 0700+owner rule
 /// applies only to the leaf, which we own.
+///
+/// Public for callers that manage an existing private leaf (for example
+/// `of-local`'s runtime-pack cache): [`ensure_secure_dir`] only validates
+/// ancestors when it creates the leaf, so a leaf that already exists
+/// must check its own parent chain before being trusted.
+pub fn validate_ancestors(dir: &Path) -> io::Result<()> {
+    for ancestor in dir.ancestors() {
+        // Relative paths end at "" — nothing to validate.
+        if ancestor.as_os_str().is_empty() {
+            break;
+        }
+        validate_ancestor(ancestor)?;
+    }
+    Ok(())
+}
+
 fn validate_ancestor(dir: &Path) -> io::Result<()> {
     let meta = std::fs::metadata(dir)?;
     if !meta.is_dir() {
@@ -675,6 +691,27 @@ mod tests {
         std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
         ensure_secure_dir(&leaf).unwrap();
         ensure_socket_dir(&leaf, false).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `validate_ancestors` fails closed on a world-writable,
+    /// non-sticky directory anywhere above the path, and accepts the
+    /// usual owner-controlled chain.
+    #[test]
+    fn validate_ancestors_refuses_world_writable_nonsticky() {
+        let root = unique_test_dir("anc-check");
+        let child = root.join("a/b");
+        std::fs::create_dir_all(&child).unwrap();
+        // Other tests in this process temporarily set umask 000, so pin
+        // the modes instead of relying on the process umask.
+        for p in [&root, &root.join("a"), &child] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        validate_ancestors(&child).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = validate_ancestors(&child).unwrap_err();
+        assert!(err.to_string().contains("world-writable"), "{err}");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
