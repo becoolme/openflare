@@ -367,3 +367,137 @@ async fn two_contenders_exactly_one_leads() {
     assert_eq!(held, 1, "exactly one contender may hold the lease");
     handle.join().unwrap();
 }
+
+#[tokio::test]
+async fn same_shared_holder_peer_lease_is_lost_but_owner_renews() {
+    // Regression: two replicas configured with the same holder string
+    // ("cell-controller"). Replica B never wrote the lease, so the
+    // observed renewTime is not B's last write — B must report Lost
+    // (no PUT, no shared epoch), while replica A, whose last write
+    // matches, renews at the unchanged epoch.
+    let lease = lease_json("2", "cell-controller", "2026-11-08T00:00:00Z", 15, 1);
+    let (base, _h, handle) = mock_api(vec![
+        ("GET", PATH, 404, "{}".into()),
+        (
+            "POST",
+            "/apis/coordination.k8s.io/v1/namespaces/of/leases",
+            201,
+            "{}".into(),
+        ),
+        ("GET", PATH, 200, lease.clone()),
+        ("GET", PATH, 200, lease),
+        ("PUT", PATH, 200, "{}".into()),
+    ]);
+    let a = store(&base);
+    let b = store(&base);
+    let LeaseOutcome::Held(a_claim) = a
+        .claim("cell-controller", Duration::seconds(15), at(0))
+        .await
+        .unwrap()
+    else {
+        panic!("first claim must hold")
+    };
+    assert_eq!(
+        b.claim("cell-controller", Duration::seconds(15), at(5))
+            .await
+            .unwrap(),
+        LeaseOutcome::Lost,
+        "peer under a shared holder string must not renew as leader"
+    );
+    assert!(
+        !b.held(&a_claim, at(5)),
+        "a replica that never won the lease must not report held()"
+    );
+    let LeaseOutcome::Held(a_renewed) = a
+        .claim("cell-controller", Duration::seconds(15), at(5))
+        .await
+        .unwrap()
+    else {
+        panic!("own write must renew")
+    };
+    assert_eq!(a_renewed.epoch, a_claim.epoch, "own renew keeps the epoch");
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn same_shared_holder_expired_peer_lease_taken_with_bumped_epoch() {
+    // Regression: a fresh replica presenting the shared holder string
+    // against an EXPIRED lease must take it through the takeover
+    // branch (leaseTransitions + 1), not renew at the frozen epoch a
+    // partitioned ex-leader could still present to the host fence.
+    let (base, _h, handle) = mock_api(vec![
+        (
+            "GET",
+            PATH,
+            200,
+            lease_json("9", "cell-controller", "2026-11-08T00:00:00Z", 15, 2),
+        ),
+        ("PUT", PATH, 200, "{}".into()),
+    ]);
+    let s = store(&base);
+    let LeaseOutcome::Held(c) = s
+        .claim("cell-controller", Duration::seconds(15), at(20))
+        .await
+        .unwrap()
+    else {
+        panic!("expired lease must be takeable")
+    };
+    assert_eq!(c.epoch, 3, "takeover must bump the fencing epoch 2 -> 3");
+    handle.join().unwrap();
+}
+
+#[tokio::test]
+async fn former_owner_same_holder_cannot_renew_over_peer_takeover() {
+    // Regression: A held the lease under the shared holder string, B
+    // took over after expiry (epoch bumped, new renewTime), then A —
+    // partitioned ex-leader — claims again under the same string
+    // while B's lease is live. A's last write no longer matches, so
+    // A gets Lost instead of renewing at a stale/frozen epoch.
+    let (base, _h, handle) = mock_api(vec![
+        ("GET", PATH, 404, "{}".into()),
+        (
+            "POST",
+            "/apis/coordination.k8s.io/v1/namespaces/of/leases",
+            201,
+            "{}".into(),
+        ),
+        (
+            "GET",
+            PATH,
+            200,
+            lease_json("2", "cell-controller", "2026-11-08T00:00:00Z", 15, 1),
+        ),
+        ("PUT", PATH, 200, "{}".into()),
+        (
+            "GET",
+            PATH,
+            200,
+            lease_json("3", "cell-controller", "2026-11-08T00:00:20Z", 15, 2),
+        ),
+    ]);
+    let a = store(&base);
+    let b = store(&base);
+    let LeaseOutcome::Held(_) = a
+        .claim("cell-controller", Duration::seconds(15), at(0))
+        .await
+        .unwrap()
+    else {
+        panic!("A first claim must hold")
+    };
+    let LeaseOutcome::Held(b_claim) = b
+        .claim("cell-controller", Duration::seconds(15), at(20))
+        .await
+        .unwrap()
+    else {
+        panic!("B takeover after expiry must hold")
+    };
+    assert_eq!(b_claim.epoch, 2);
+    assert_eq!(
+        a.claim("cell-controller", Duration::seconds(15), at(25))
+            .await
+            .unwrap(),
+        LeaseOutcome::Lost,
+        "ex-leader under the same holder string must not renew over B"
+    );
+    handle.join().unwrap();
+}
