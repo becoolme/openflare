@@ -326,7 +326,15 @@ pub struct PgResponse {
 /// is pinned per request to the credential's endpoint host.
 #[derive(Debug)]
 pub struct PgBackend {
+    /// Public-only client for tenant-chosen endpoints.
     client: reqwest::Client,
+    /// Client for the operator-pinned platform tenant gateway, which may
+    /// resolve to a cluster-internal address. `None` unless configured.
+    gateway_client: Option<reqwest::Client>,
+    /// Normalized operator-pinned gateway endpoint. Only an exact match
+    /// bypasses the public-only egress check; every other endpoint stays
+    /// public-only.
+    pinned_gateway: Option<String>,
     creds: std::sync::Arc<PgCredentialStore>,
     enforce_public: bool,
 }
@@ -334,35 +342,55 @@ pub struct PgBackend {
 impl PgBackend {
     /// Build a backend over `creds`. The reqwest client carries no
     /// default headers, follows no redirects, and enforces public-only
-    /// connect-time egress resolution by default.
+    /// connect-time egress resolution for every credential endpoint.
     pub fn new(creds: std::sync::Arc<PgCredentialStore>) -> Self {
-        let enforce_public =
-            std::env::var("OF_ALLOW_PRIVATE_PG_ORIGIN").ok().as_deref() != Some("1");
-        Self::with_egress_policy(creds, enforce_public)
+        Self::with_egress_policy(creds, true, None)
+    }
+
+    /// Build a backend with an optional operator-pinned platform tenant
+    /// gateway. Only a credential endpoint that exactly matches the pin
+    /// may resolve to a non-public address; every tenant-chosen endpoint
+    /// remains public-only.
+    pub fn new_with_pinned_gateway(
+        creds: std::sync::Arc<PgCredentialStore>,
+        pinned_gateway: Option<String>,
+    ) -> Self {
+        Self::with_egress_policy(creds, true, pinned_gateway)
     }
 
     #[cfg(test)]
     fn new_unrestricted_for_test(creds: std::sync::Arc<PgCredentialStore>) -> Self {
-        Self::with_egress_policy(creds, false)
+        Self::with_egress_policy(creds, false, None)
     }
 
-    fn with_egress_policy(creds: std::sync::Arc<PgCredentialStore>, enforce_public: bool) -> Self {
-        let mut builder = reqwest::Client::builder()
-            .timeout(PG_REQUEST_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none());
-        if enforce_public {
-            builder = builder
-                .no_proxy()
-                .dns_resolver(std::sync::Arc::new(
-                    crate::egress_guard::PublicOnlyResolver::system(),
-                ));
-        }
-        let client = builder.build().unwrap_or_else(|_| reqwest::Client::new());
+    fn with_egress_policy(
+        creds: std::sync::Arc<PgCredentialStore>,
+        enforce_public: bool,
+        pinned_gateway: Option<String>,
+    ) -> Self {
+        let pinned_gateway = pinned_gateway.map(|g| g.trim_end_matches('/').to_string());
+        let client = Self::build_client(enforce_public);
+        let gateway_client = pinned_gateway.as_ref().map(|_| Self::build_client(false));
         Self {
             client,
+            gateway_client,
+            pinned_gateway,
             creds,
             enforce_public,
         }
+    }
+
+    fn build_client(public_only: bool) -> reqwest::Client {
+        let mut builder = reqwest::Client::builder()
+            .timeout(PG_REQUEST_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if public_only {
+            builder = builder.dns_resolver(std::sync::Arc::new(
+                crate::egress_guard::PublicOnlyResolver::system(),
+            ));
+        }
+        builder.build().unwrap_or_else(|_| reqwest::Client::new())
     }
 
     /// Authorize + forward one Neon `/sql` request. `body` is the
@@ -402,7 +430,15 @@ impl PgBackend {
         if !endpoint_ok || !slug_ok {
             return Err(ProviderError::PgCredentialUnavailable);
         }
-        if self.enforce_public && crate::egress_guard::check_endpoint_host(endpoint).is_err() {
+        // The endpoint is tenant-chosen credential material (a team sets
+        // it through the control plane), so it is always public-only.
+        // Only an exact match with the operator-pinned platform tenant
+        // gateway may resolve to a non-public address.
+        let pinned = self.pinned_gateway.as_deref() == Some(endpoint);
+        if self.enforce_public
+            && !pinned
+            && crate::egress_guard::check_endpoint_host(endpoint).is_err()
+        {
             return Err(ProviderError::PgCredentialUnavailable);
         }
         let target = format!("{endpoint}/v1/tenants/{}/sql", cred.tenant_slug);
@@ -482,8 +518,12 @@ impl PgBackend {
             })
         };
 
-        let mut request = self
-            .client
+        let client = if pinned {
+            self.gateway_client.as_ref().unwrap_or(&self.client)
+        } else {
+            &self.client
+        };
+        let mut request = client
             .post(target)
             .bearer_auth(&cred.token)
             .header("content-type", "application/json")
@@ -1051,6 +1091,9 @@ mod tests {
 
     #[tokio::test]
     async fn pg_backend_rejects_loopback_imds_and_private_endpoints() {
+        // Regression for #541: the production constructor always enforces
+        // public-only egress for a tenant-chosen credential endpoint; there
+        // is no process-wide environment escape hatch to disable it.
         let canary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = canary.local_addr().unwrap().port();
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -1085,5 +1128,37 @@ mod tests {
             0,
             "loopback canary must receive zero HTTP requests"
         );
+    }
+
+    #[tokio::test]
+    async fn pinned_tenant_gateway_exempts_only_its_exact_endpoint() {
+        let (pinned, pinned_seen) = mock_sql(200, "{}").await;
+        let (other, other_seen) = mock_sql(200, "{}").await;
+
+        // A credential endpoint that exactly matches the operator pin may
+        // use the non-public gateway path.
+        let (_d, path) = creds_file(tenants(&pinned, serde_json::json!({})));
+        let be = PgBackend::new_with_pinned_gateway(
+            Arc::new(PgCredentialStore::new(path)),
+            Some(pinned.clone()),
+        );
+        be.execute(&ctx(true, "ofpgcred:t-1"), br#"{"query":"select 1"}"#, &[])
+            .await
+            .unwrap();
+        assert_eq!(pinned_seen.lock().await.len(), 1);
+
+        // Any other private endpoint under the same backend is still
+        // refused before a request is sent.
+        let (_d2, path2) = creds_file(tenants(&other, serde_json::json!({})));
+        let be = PgBackend::new_with_pinned_gateway(
+            Arc::new(PgCredentialStore::new(path2)),
+            Some(pinned),
+        );
+        let err = be
+            .execute(&ctx(true, "ofpgcred:t-1"), br#"{"query":"select 1"}"#, &[])
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "PG_CREDENTIAL_UNAVAILABLE");
+        assert!(other_seen.lock().await.is_empty());
     }
 }

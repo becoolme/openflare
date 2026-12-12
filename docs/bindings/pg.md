@@ -53,6 +53,23 @@ The provider posts Neon-compatible SQL requests to
 `pg-credentials.json`. `readOnly` is enforced database-side by issuing the
 batch with `neon-batch-read-only: true`; it is not a SQL-text filter.
 
+The endpoint is tenant-chosen credential material, so the provider always
+resolves it under the public-only egress policy: loopback, private,
+link-local (cloud metadata) and other non-public addresses are refused at
+request time and again at connect time. An operator that terminates the
+platform tenant gateway at a cluster-internal address pins that exact base
+URL in provider configuration:
+
+```toml
+[pg]
+credentialsFile = "/run/of/render-inputs/pg-credentials.json"
+tenantGatewayEndpoint = "http://pg-gateway.openflare-data.svc:8080"
+```
+
+Only a credential endpoint that exactly matches the pin may use the
+non-public path; every other endpoint remains public-only. Do not disable
+the guard process-wide for a tenant-chosen endpoint.
+
 ## Backends
 
 The backend is a Neon-compatible tenant HTTP gateway endpoint

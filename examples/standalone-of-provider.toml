@@ -37,6 +37,10 @@ dir = "__OF_ROOT__/provider/data/assets"
 # (PG_CREDENTIAL_UNAVAILABLE), other bindings are unaffected.
 [pg]
 credentialsFile = "__OF_ROOT__/secrets/pg-credentials.json"
+# Optional: operator-pinned platform tenant-gateway base URL. Only a
+# credential endpoint that exactly matches this pin may resolve to a
+# non-public address; every tenant-chosen endpoint is public-only.
+# tenantGatewayEndpoint = "http://pg-gateway.ns.svc:8080"
 
 # MIG-15 r3: Hyperdrive pg-wire proxy + per-process session pool. Optional:
 # without [pgProxy] no Hyperdrive listener exists; without [hyperdrive.pool]
