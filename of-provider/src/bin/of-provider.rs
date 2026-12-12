@@ -163,7 +163,7 @@ async fn run() -> ExitCode {
         );
     }
 
-    let (kv_backend, fs_kv) = match build_kv(&config).await {
+    let (kv_backend, fs_kv, kvrocks_kv) = match build_kv(&config).await {
         Ok(backend) => backend,
         Err(code) => return code,
     };
@@ -319,6 +319,7 @@ async fn run() -> ExitCode {
     let tenant_concurrency = config.tenant_concurrency;
     let tenant_qps = config.tenant_qps;
     let tenant_bytes_per_sec = config.tenant_bytes_per_sec;
+    let tenant_inflight_body_bytes = config.tenant_inflight_body_bytes;
     let global_permits = Arc::new(tokio::sync::Semaphore::new(config.global_concurrency));
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -513,6 +514,45 @@ async fn run() -> ExitCode {
             });
         }
     }
+    // #637: bounded background expiry sweep for the kvrocks KV indexes.
+    // Expiring keys have a member in the per-namespace expiry index; a
+    // pass reaps at most `sweep_batch` dead members per namespace index,
+    // so a tenant that fills the shared index with short-TTL keys cannot
+    // leave it to grow forever once those hashes expire. `0` disables
+    // the sweeper.
+    if let (Some(provider), Some(kvrocks)) = (kvrocks_kv, config.kvrocks.as_ref()) {
+        let interval = std::time::Duration::from_millis(kvrocks.sweep_interval_ms);
+        let batch = kvrocks.sweep_batch;
+        if !interval.is_zero() {
+            let mut gc_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
+                loop {
+                    match provider.sweep_expired(batch).await {
+                        Ok(report) => {
+                            if report.failed > 0 {
+                                tracing::warn!(
+                                    failed = report.failed,
+                                    "kvrocks index sweep skipped failing namespaces"
+                                );
+                            }
+                            if report.reaped > 0 {
+                                of_provider::metrics::registry().inc(
+                                    "of_provider_kv_expiry_swept_total",
+                                    &[],
+                                    report.reaped as f64,
+                                );
+                            }
+                        }
+                        Err(_) => tracing::warn!("kvrocks index sweep failed"),
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = gc_shutdown.changed() => break,
+                    }
+                }
+            });
+        }
+    }
     // T13/M5: listeners follow the desired tenant SET — reload diffs
     // Under `[isolation]` each tenant's peer uid comes from the
     // registry the host allocates into. It is re-read before every
@@ -624,9 +664,10 @@ async fn run() -> ExitCode {
                 vectorize: vectorize.clone(),
             });
             // RV-R67: one quota per listener (bounded by live tenants).
-            let quota = Arc::new(of_provider::quota::TenantQuota::new(
+            let quota = Arc::new(of_provider::quota::TenantQuota::new_with_inflight(
                 tenant_qps,
                 tenant_bytes_per_sec,
+                tenant_inflight_body_bytes,
                 std::time::Instant::now(),
             ));
             let router = server::tenant_router_with_quota(service, quota);
@@ -729,6 +770,7 @@ async fn build_kv(
     (
         Option<Arc<dyn of_provider::kv::KvProvider>>,
         Option<Arc<of_provider::kv::fs::FsKvProvider>>,
+        Option<Arc<KvrocksKvProvider>>,
     ),
     ExitCode,
 > {
@@ -739,11 +781,11 @@ async fn build_kv(
         })?;
         let provider = Arc::new(provider);
         let dyn_provider: Arc<dyn of_provider::kv::KvProvider> = provider.clone();
-        return Ok((Some(dyn_provider), Some(provider)));
+        return Ok((Some(dyn_provider), Some(provider), None));
     }
     let Some(kv) = &config.kvrocks else {
         tracing::warn!("no kv backend configured; KV ops will fail closed");
-        return Ok((None, None));
+        return Ok((None, None, None));
     };
     let url = match kv
         .url_env
@@ -777,7 +819,8 @@ async fn build_kv(
         tracing::warn!("kvrocks not reachable at startup; KV ops fail closed until it recovers");
     }
     KVROCKS_PROBE.get_or_init(|| provider.clone());
-    Ok((Some(provider), None))
+    let dyn_provider: Arc<dyn of_provider::kv::KvProvider> = provider.clone();
+    Ok((Some(dyn_provider), None, Some(provider)))
 }
 
 /// RV-R71: dependency readiness for KV only. `/readyz` stays a liveness-

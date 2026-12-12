@@ -11,8 +11,8 @@
 //! Not "read then write" -- check and commit both happen entirely inside the exclusive lock.
 
 use super::{
-    FileGetOutcome, FilePutOutcome, ListEntry, ListPage, ObjectMeta, ObjectStore, StoreError,
-    StoredObject,
+    FileGetOutcome, FilePutOutcome, ListChildrenPage, ListEntry, ListPage, ObjectMeta, ObjectStore,
+    StoreError, StoredObject,
 };
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -21,8 +21,46 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static NONCE: AtomicU64 = AtomicU64::new(0);
 
+/// Upper bound on the items (entries plus common prefixes) a bounded listing
+/// walk collects before it stops and reports `truncated`. It matches the S3
+/// backend's bounded-listing cap. Callers that need the complete set use
+/// `list_children_complete`, whose bound is the caller's own limit instead of
+/// this one. Either way the walk never materializes a subtree larger than the
+/// bound: the fs layout lets the walk stop at the bound instead of collecting
+/// every key first.
+const LIST_ITEM_BOUND: usize = 65_536;
+
 fn etag_of(body: &[u8]) -> String {
     hex::encode(Sha256::digest(body))
+}
+
+/// Order directory children the way their object keys sort: a directory's keys
+/// continue with its trailing delimiter, so `a-b` sorts before the keys of
+/// directory `a`, which in turn sort before `a0`.
+fn cmp_key_order(
+    a: &(std::ffi::OsString, bool),
+    b: &(std::ffi::OsString, bool),
+) -> std::cmp::Ordering {
+    use std::os::unix::ffi::OsStrExt;
+    let (ab, bb) = (a.0.as_bytes(), b.0.as_bytes());
+    let len = ab.len().max(bb.len()) + 1;
+    for i in 0..len {
+        let x = key_byte(ab, a.1, i);
+        let y = key_byte(bb, b.1, i);
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    std::cmp::Ordering::Equal
+}
+
+/// Byte `i` of a child's key prefix: the file name, plus `/` for a directory.
+fn key_byte(name: &[u8], is_dir: bool, i: usize) -> Option<u8> {
+    match name.get(i) {
+        Some(b) => Some(*b),
+        None if is_dir && i == name.len() => Some(b'/'),
+        None => None,
+    }
 }
 
 /// Filesystem store. The default backend for single-node standalone.
@@ -88,6 +126,179 @@ impl FsStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
             Err(e) => Err(StoreError::unavailable(true, format!("read: {e}"))),
         }
+    }
+
+    /// Object key of a path under the store root.
+    fn key_of(&self, path: &Path) -> Result<String, StoreError> {
+        let rel = path
+            .strip_prefix(&self.root)
+            .map_err(|_| StoreError::unavailable(false, "strip prefix"))?;
+        Ok(rel.to_string_lossy().replace('\\', "/"))
+    }
+
+    /// Decide whether a directory can still hold keys that match `prefix` and
+    /// sort past `start_after`. Every key below the directory starts with
+    /// `dir_prefix`, so a directory whose whole subtree falls outside the
+    /// requested key range is skipped without being read -- that keeps a
+    /// resumed listing from walking the part an earlier page already covered.
+    fn dir_is_relevant(&self, path: &Path, prefix: &str, start_after: Option<&str>) -> bool {
+        let Ok(rel) = path.strip_prefix(&self.root) else {
+            return false;
+        };
+        let rel = rel.to_string_lossy();
+        if rel.is_empty() {
+            return true;
+        }
+        let dir_prefix = format!("{rel}/");
+        // `dir_prefix.starts_with(prefix)` is a directory at or below the
+        // prefix; `prefix.starts_with(dir_prefix)` is an ancestor the prefix
+        // continues into. Anything else cannot match.
+        if !(dir_prefix.starts_with(prefix) || prefix.starts_with(&dir_prefix)) {
+            return false;
+        }
+        match start_after {
+            Some(after) => !(dir_prefix.as_str() < after && !after.starts_with(&dir_prefix)),
+            None => true,
+        }
+    }
+
+    /// Bounded, lexicographic walk over the objects under `prefix`.
+    ///
+    /// The walk keeps at most `item_bound` items (entries plus common
+    /// prefixes) in memory: as soon as another item would cross the bound it
+    /// stops and sets `truncated`, so the caller's limit bounds the work
+    /// instead of being checked after the whole subtree is materialized.
+    ///
+    /// With a `delimiter`, a directory at or below `prefix` that still has the
+    /// delimiter in its remainder is reported as a common prefix and never
+    /// read, so listing `do/` does not descend into per-class WAL/snapshot
+    /// objects.
+    ///
+    /// Directory children are visited in key order (a directory sorts as
+    /// `name/`), so the returned entries are the lexicographic head of the
+    /// matching set and `start_after` can resume without skipping keys. Merging
+    /// children in key order needs each visited directory's own entry names, so
+    /// peak memory is the collected items plus one directory listing per depth
+    /// on the current path, not the whole subtree's entries.
+    fn walk_listing(
+        &self,
+        prefix: &str,
+        delimiter: Option<&str>,
+        start_after: Option<&str>,
+        item_bound: usize,
+    ) -> Result<ListChildrenPage, StoreError> {
+        // T36b: start walking from the longest directory prefix (O(matching subtree) rather than O(whole tree)).
+        // "the prefix may land in the middle of a directory boundary" (`db/ab` must match `db/abc/x`) ->
+        // the walk anchor is the part before the last '/'; no '/' -> whole tree.
+        if prefix.starts_with('/')
+            || prefix.split('/').any(|seg| seg == "..")
+            || prefix.contains('\0')
+        {
+            return Err(StoreError::unavailable(false, "invalid list prefix"));
+        }
+        let walk_base = match prefix.rfind('/') {
+            Some(i) => self.root.join(&prefix[..i + 1]),
+            None => self.root.clone(),
+        };
+        let mut entries: Vec<ListEntry> = Vec::new();
+        let mut common_prefixes: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
+        let mut truncated = false;
+        // (path, is_dir) stack; children are pushed in reverse key order.
+        let mut stack: Vec<(PathBuf, bool)> = vec![(walk_base, true)];
+        'walk: while let Some((path, is_dir)) = stack.pop() {
+            if !is_dir {
+                let key = self.key_of(&path)?;
+                if !key.starts_with(prefix) || key.ends_with(".lock") || key.contains(".tmp-") {
+                    continue;
+                }
+                if start_after.is_some_and(|after| key.as_str() <= after) {
+                    continue;
+                }
+                let collapsed = delimiter.and_then(|d| {
+                    key[prefix.len()..]
+                        .find(d)
+                        .map(|i| prefix.len() + i + d.len())
+                });
+                let items = entries.len() + common_prefixes.len();
+                match collapsed {
+                    Some(end) => {
+                        let cp = key[..end].to_string();
+                        if common_prefixes.contains(&cp) {
+                            continue;
+                        }
+                        if items >= item_bound {
+                            truncated = true;
+                            break 'walk;
+                        }
+                        common_prefixes.insert(cp);
+                    }
+                    None => {
+                        if items >= item_bound {
+                            truncated = true;
+                            break 'walk;
+                        }
+                        entries.push(ListEntry {
+                            key,
+                            size: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                        });
+                    }
+                }
+                continue;
+            }
+            let rd = match std::fs::read_dir(&path) {
+                Ok(r) => r,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(StoreError::unavailable(true, format!("readdir: {e}"))),
+            };
+            let mut children: Vec<(std::ffi::OsString, bool)> = Vec::new();
+            for ent in rd {
+                let ent =
+                    ent.map_err(|e| StoreError::unavailable(true, format!("readdir: {e}")))?;
+                let ft = ent
+                    .file_type()
+                    .map_err(|e| StoreError::unavailable(true, format!("filetype: {e}")))?;
+                let name = ent.file_name();
+                if ft.is_dir() {
+                    let child = ent.path();
+                    if !self.dir_is_relevant(&child, prefix, start_after) {
+                        continue;
+                    }
+                    // Collapse this whole directory at the first delimiter in
+                    // its remainder instead of reading its contents.
+                    if let Some(d) = delimiter {
+                        let rel = self.key_of(&child)?;
+                        if let Some(rest) = rel.strip_prefix(prefix) {
+                            let rest = format!("{rest}/");
+                            if let Some(i) = rest.find(d) {
+                                let cp = format!("{prefix}{}", &rest[..i + d.len()]);
+                                let items = entries.len() + common_prefixes.len();
+                                if !common_prefixes.contains(&cp) {
+                                    if items >= item_bound {
+                                        truncated = true;
+                                        break 'walk;
+                                    }
+                                    common_prefixes.insert(cp);
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    children.push((name, true));
+                } else if ft.is_file() {
+                    children.push((name, false));
+                }
+            }
+            children.sort_by(cmp_key_order);
+            for (name, child_is_dir) in children.into_iter().rev() {
+                stack.push((path.join(name), child_is_dir));
+            }
+        }
+        Ok(ListChildrenPage {
+            entries,
+            common_prefixes: common_prefixes.into_iter().collect(),
+            truncated,
+        })
     }
 
     /// tmp write + fsync + rename + directory fsync (called under the lock).
@@ -342,57 +553,52 @@ impl ObjectStore for FsStore {
     }
 
     async fn list(&self, prefix: &str) -> Result<ListPage, StoreError> {
-        // T36b: start walking from the longest directory prefix (O(matching subtree) rather than O(whole tree)).
-        // "the prefix may land in the middle of a directory boundary" (`db/ab` must match `db/abc/x`) ->
-        // the walk anchor is the part before the last '/'; no '/' -> whole tree.
-        if prefix.starts_with('/')
-            || prefix.split('/').any(|seg| seg == "..")
-            || prefix.contains('\0')
-        {
-            return Err(StoreError::unavailable(false, "invalid list prefix"));
-        }
-        let walk_base = match prefix.rfind('/') {
-            Some(i) => self.root.join(&prefix[..i + 1]),
-            None => self.root.clone(),
-        };
-        let mut out = Vec::new();
-        let mut stack = vec![walk_base];
-        while let Some(dir) = stack.pop() {
-            let rd = match std::fs::read_dir(&dir) {
-                Ok(r) => r,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(StoreError::unavailable(true, format!("readdir: {e}"))),
-            };
-            for ent in rd {
-                let ent =
-                    ent.map_err(|e| StoreError::unavailable(true, format!("readdir: {e}")))?;
-                let p = ent.path();
-                let ft = ent
-                    .file_type()
-                    .map_err(|e| StoreError::unavailable(true, format!("filetype: {e}")))?;
-                if ft.is_dir() {
-                    stack.push(p);
-                } else if ft.is_file() {
-                    let rel = p
-                        .strip_prefix(&self.root)
-                        .map_err(|_| StoreError::unavailable(false, "strip prefix"))?;
-                    let key = rel.to_string_lossy().replace('\\', "/");
-                    if key.starts_with(prefix) && !key.ends_with(".lock") && !key.contains(".tmp-")
-                    {
-                        out.push(ListEntry {
-                            key,
-                            size: ent.metadata().map(|m| m.len()).unwrap_or(0),
-                        });
-                    }
-                }
-            }
-        }
-        out.sort_by(|a, b| a.key.cmp(&b.key));
-        // an fs walk covers the whole subtree in one pass -- no pagination bound, truncated is always false.
+        let page = self.walk_listing(prefix, None, None, LIST_ITEM_BOUND)?;
         Ok(ListPage {
-            entries: out,
-            truncated: false,
+            entries: page.entries,
+            truncated: page.truncated,
         })
+    }
+
+    /// Native cursor listing: the walk skips whole directories that sort at or
+    /// below `start_after`, so resuming a bounded scan costs the remaining
+    /// subtree rather than another full pass from the head.
+    async fn list_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+    ) -> Result<ListPage, StoreError> {
+        let page = self.walk_listing(prefix, None, start_after, LIST_ITEM_BOUND)?;
+        Ok(ListPage {
+            entries: page.entries,
+            truncated: page.truncated,
+        })
+    }
+
+    /// Native delimiter listing: the walk collapses a directory at the first
+    /// delimiter after `prefix` and never reads below it, so listing top-level
+    /// "directories" (for example the DO classes under `do/`) costs the
+    /// immediate children instead of every snapshot and WAL object below them.
+    async fn list_children(
+        &self,
+        prefix: &str,
+        delimiter: &str,
+    ) -> Result<ListChildrenPage, StoreError> {
+        self.walk_listing(prefix, Some(delimiter), None, LIST_ITEM_BOUND)
+    }
+
+    /// Complete delimiter listing with the caller's own item bound: the walk
+    /// stops one item past `max_items` and `ensure_complete_listing` turns
+    /// that into an error instead of materializing the whole subtree.
+    async fn list_children_complete(
+        &self,
+        prefix: &str,
+        delimiter: &str,
+        max_items: usize,
+    ) -> Result<ListChildrenPage, StoreError> {
+        let page = self.walk_listing(prefix, Some(delimiter), None, max_items.saturating_add(1))?;
+        super::ensure_complete_listing(prefix, &page, max_items)?;
+        Ok(page)
     }
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
@@ -402,5 +608,101 @@ impl ObjectStore for FsStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(StoreError::unavailable(true, format!("delete: {e}"))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn store_with(keys: &[&str]) -> (tempfile::TempDir, FsStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = FsStore::new(dir.path().to_path_buf()).unwrap();
+        for k in keys {
+            let p = dir.path().join(k);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"x").unwrap();
+        }
+        (dir, store)
+    }
+
+    /// The walk stops at the caller's item bound instead of collecting the
+    /// whole subtree, reports truncation, and returns the lexicographic head.
+    #[test]
+    fn walk_stops_at_the_item_bound() {
+        let (_d, store) = store_with(&["p/a", "p/b", "p/c", "p/d", "p/e"]);
+        let page = store.walk_listing("p/", None, None, 3).unwrap();
+        let keys: Vec<&str> = page.entries.iter().map(|e| e.key.as_str()).collect();
+        assert_eq!(keys, ["p/a", "p/b", "p/c"]);
+        assert!(page.truncated);
+
+        // Exactly at the bound is complete; one item past it truncates.
+        let page = store.walk_listing("p/", None, None, 5).unwrap();
+        assert_eq!(page.entries.len(), 5);
+        assert!(!page.truncated);
+        let page = store.walk_listing("p/", None, None, 6).unwrap();
+        assert_eq!(page.entries.len(), 5);
+        assert!(!page.truncated);
+    }
+
+    /// A delimiter listing counts top-level directories, never the objects
+    /// below them, so a deep subtree does not consume the item budget.
+    #[test]
+    fn walk_delimiter_counts_directories_not_their_subtrees() {
+        let (_d, store) = store_with(&[
+            "do/c1/placement",
+            "do/c1/wal/s/1/1/1.seg",
+            "do/c1/snap/1.json",
+            "do/c2/placement",
+        ]);
+        let page = store.walk_listing("do/", Some("/"), None, 2).unwrap();
+        assert_eq!(page.common_prefixes, ["do/c1/", "do/c2/"]);
+        assert!(page.entries.is_empty());
+        assert!(!page.truncated, "subtree objects must not count");
+
+        let page = store.walk_listing("do/", Some("/"), None, 1).unwrap();
+        assert_eq!(page.common_prefixes, ["do/c1/"]);
+        assert!(page.truncated);
+    }
+
+    /// In a delimiter listing, a directory at the delimiter is collapsed and
+    /// never read: an unreadable subtree cannot fail the listing.
+    #[cfg(unix)]
+    #[test]
+    fn walk_delimiter_does_not_read_the_collapsed_subtree() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, store) = store_with(&["do/c1/placement", "do/c1/wal/s/1/1/1.seg"]);
+        let nested = dir.path().join("do/c1/wal");
+        let restore = std::fs::metadata(&nested).unwrap().permissions();
+        std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let page = store.walk_listing("do/", Some("/"), None, 10);
+        std::fs::set_permissions(&nested, restore).unwrap();
+        let page = page.expect("collapsed subtrees must not be read");
+        assert_eq!(page.common_prefixes, ["do/c1/"]);
+        assert!(!page.truncated);
+    }
+
+    /// Directory children sort by their key prefix (`name/`), so a resumed
+    /// scan neither repeats nor skips keys when a directory name is a prefix
+    /// of a sibling object name.
+    #[test]
+    fn walk_cursor_matches_full_key_order() {
+        let (_d, store) = store_with(&["d/w-b", "d/w.a", "d/w/x", "d/w/y", "d/w0"]);
+        let all = store.walk_listing("", None, None, 100).unwrap();
+        let keys: Vec<String> = all.entries.iter().map(|e| e.key.clone()).collect();
+        assert_eq!(keys, ["d/w-b", "d/w.a", "d/w/x", "d/w/y", "d/w0"]);
+
+        let mut paged = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = store.walk_listing("", None, cursor.as_deref(), 2).unwrap();
+            if page.entries.is_empty() {
+                break;
+            }
+            cursor = Some(page.entries.last().unwrap().key.clone());
+            paged.extend(page.entries.into_iter().map(|e| e.key));
+            assert!(!page.truncated || paged.len() < keys.len());
+        }
+        assert_eq!(paged, keys);
     }
 }

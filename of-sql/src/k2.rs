@@ -46,6 +46,11 @@ pub const SUBSCRIPTIONS_MAX: usize = 100;
 pub const LEASES_MAX: usize = 128;
 pub const WORKER_ID_MAX: usize = 256;
 pub const MAX_RECORDS_MAX: u32 = 10_000;
+/// Local hardening: CF K2 limits produce by bytes, not record count. A
+/// single transaction still inserts one row per record, so a body full
+/// of empty records would force one insert per element. Cap a produce
+/// batch at the same ceiling as one consume request.
+pub const BATCH_MAX_RECORDS: usize = MAX_RECORDS_MAX as usize;
 /// CF lease period: five minutes.
 pub const LEASE_MS: i64 = 300_000;
 /// Retention bounds: 1h..30d, default 7d.
@@ -125,7 +130,7 @@ pub enum K2Error {
     /// Lease expired/released/reassigned (409, code 10218).
     #[error("k2 lease lost")]
     LeaseLost,
-    /// Batch > 5MB or record > 1MB (413).
+    /// Batch > 5MB, > 10k records, or record > 1MB (413).
     #[error("k2 payload too large")]
     TooLarge,
     #[error("k2 backend unavailable: {reason}")]
@@ -474,6 +479,9 @@ impl SqliteK2Backend {
     pub async fn produce(&self, stream: &StreamId, records: &[K2Record]) -> Result<u32, K2Error> {
         if records.is_empty() {
             return Err(K2Error::InvalidInput("empty record batch".into()));
+        }
+        if records.len() > BATCH_MAX_RECORDS {
+            return Err(K2Error::TooLarge);
         }
         let mut total = 0usize;
         for r in records {
@@ -1022,6 +1030,10 @@ mod tests {
                 .await,
             Err(K2Error::TooLarge)
         ));
+        // A body of empty records must not force one insert per element:
+        // the count is refused before the stream is opened or rows built.
+        let over = vec![rec(b""); BATCH_MAX_RECORDS + 1];
+        assert!(matches!(b.produce(&s, &over).await, Err(K2Error::TooLarge)));
     }
 
     #[tokio::test]

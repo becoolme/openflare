@@ -9,8 +9,9 @@ use of_provider::cursor::CursorSigner;
 use of_provider::desired::MemoryDesiredStore;
 use of_provider::kv::{self, MemoryKvProvider};
 use of_provider::limits::{KV_FRAME_CONTENT_TYPE, R2_FRAME_CONTENT_TYPE, R2_JSON_CONTENT_TYPE};
-use of_provider::r2::MemoryR2Provider;
-use of_provider::server::{tenant_router, TenantService};
+use of_provider::quota::TenantQuota;
+use of_provider::r2::{MemoryR2Provider, R2Provider};
+use of_provider::server::{tenant_router, tenant_router_with_quota, TenantService};
 use of_provider::unixsock;
 use of_provider::vectorize::VectorizeStore;
 use snapshot_protocol::compute_desired::{
@@ -22,6 +23,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
 
 fn service_fixture() -> (Fixture, Arc<TenantService>) {
+    service_fixture_with_r2(Arc::new(MemoryR2Provider::new()))
+}
+
+fn service_fixture_with_r2(
+    r2: Arc<dyn of_provider::r2::R2Provider>,
+) -> (Fixture, Arc<TenantService>) {
     let f = fixture();
     let store = store_with(
         &f,
@@ -44,7 +51,7 @@ fn service_fixture() -> (Fixture, Arc<TenantService>) {
         authorizer: Arc::new(authorizer(store, 30_000)),
         kv: Some(Arc::new(MemoryKvProvider::new())),
         assets: None,
-        r2: Some(Arc::new(MemoryR2Provider::new())),
+        r2: Some(r2),
         signer: Arc::new(CursorSigner::new(b"cursor-secret")),
         r2_max_object_bytes: 1024 * 1024,
         permits: Arc::new(tokio::sync::Semaphore::new(64)),
@@ -114,6 +121,24 @@ async fn spawn_tenant(svc: Arc<TenantService>) -> (std::net::SocketAddr, oneshot
     let (tx, rx) = oneshot::channel::<()>();
     tokio::spawn(async move {
         unixsock::serve(listener, tenant_router(svc), async move {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    (socket, tx)
+}
+
+/// Spawn the quota-wired production router over the same loopback drain path.
+async fn spawn_tenant_with_quota(
+    svc: Arc<TenantService>,
+    quota: Arc<TenantQuota>,
+) -> (std::net::SocketAddr, oneshot::Sender<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        unixsock::serve(listener, tenant_router_with_quota(svc, quota), async move {
             let _ = rx.await;
         })
         .await
@@ -2087,6 +2112,390 @@ async fn kv_body_read_deadline_returns_typed_busy() {
     assert!(
         text.starts_with("HTTP/1.1 503") || text.contains("KV_BUSY"),
         "typed busy expected, got: {text}"
+    );
+    drop(shutdown);
+}
+
+// ------------------------------------------------- RV-R67: byte quota over framed streams
+
+/// Minimal chunked-transfer POST. The internal facade uses a streamed
+/// body for KV put and R2 put/uploadPart, so workerd frames this hop as
+/// chunked rather than carrying a Content-Length.
+async fn http_post_chunked(
+    addr: std::net::SocketAddr,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+    chunk_size: usize,
+) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.expect("connect");
+    let mut request = format!(
+        "POST {path} HTTP/1.1\r\nHost: unix\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n"
+    );
+    for (name, value) in headers {
+        request.push_str(&format!("{name}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .await
+        .expect("write head");
+    for chunk in body.chunks(chunk_size.max(1)) {
+        stream
+            .write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+            .await
+            .expect("write chunk size");
+        stream.write_all(chunk).await.expect("write chunk");
+        stream.write_all(b"\r\n").await.expect("write chunk end");
+    }
+    stream
+        .write_all(b"0\r\n\r\n")
+        .await
+        .expect("write terminator");
+
+    let mut raw = Vec::new();
+    loop {
+        let mut chunk = [0u8; 8192];
+        match stream.read(&mut chunk).await {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(e) => panic!("read: {e}"),
+        }
+    }
+    let sep = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .expect("header/body separator");
+    let head = String::from_utf8_lossy(&raw[..sep]).to_string();
+    let body = raw[sep + 4..].to_vec();
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines
+        .next()
+        .and_then(|l| l.split(' ').nth(1))
+        .and_then(|s| s.parse().ok())
+        .expect("status");
+    let headers = lines
+        .map(|line| {
+            let (name, value) = line.split_once(':').unwrap_or((line, ""));
+            (name.trim().to_lowercase(), value.trim().to_string())
+        })
+        .collect();
+    (status, headers, body)
+}
+
+#[tokio::test]
+async fn chunked_r2_put_is_charged_against_byte_quota_before_write() {
+    let backend = Arc::new(MemoryR2Provider::new());
+    let (_f, svc) = service_fixture_with_r2(backend.clone());
+    // Burst is 2 x 128 = 256 bytes. The framed put below is larger than
+    // that, but declares no Content-Length because it is chunked.
+    let quota = Arc::new(TenantQuota::new(1000, 128, std::time::Instant::now()));
+    let (socket, shutdown) = spawn_tenant_with_quota(svc.clone(), quota).await;
+    let frame = put_frame(
+        &serde_json::json!({"key": "quota/chunked", "options": {}}),
+        &[b'x'; 300],
+    );
+    assert!(frame.len() > 256);
+
+    let (status, _, response) = http_post_chunked(
+        socket,
+        &r2_path("put"),
+        &header_ref(&r2_headers("BUCKET", BUCKET, R2_FRAME_CONTENT_TYPE)),
+        &frame,
+        64,
+    )
+    .await;
+    let envelope: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(status, 429, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "R2_OVERLOADED", "{envelope}");
+
+    // The byte bucket must cut the stream before the object write is
+    // even attempted; the old Content-Length-only gate let this write
+    // through for zero declared bytes.
+    let id = identity(WORKER, "BUCKET", WORKER, VERSION, DIGEST, BUCKET, 7);
+    let ctx = authorize(
+        &svc.authorizer,
+        TENANT,
+        &id,
+        of_provider::context::ResourceKind::R2,
+    )
+    .unwrap();
+    assert!(
+        backend.head(&ctx, "quota/chunked").await.unwrap().is_none(),
+        "quota-refused chunked body must not reach the R2 backend"
+    );
+    drop(shutdown);
+}
+
+/// R2 provider whose first put waits after the request body has been
+/// buffered. It makes the in-flight byte lease observable: while that
+/// backend call is blocked, a second body must not be admitted beyond
+/// the tenant aggregate.
+#[derive(Debug)]
+struct BlockingPutR2 {
+    inner: MemoryR2Provider,
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    put_calls: std::sync::atomic::AtomicUsize,
+}
+
+impl BlockingPutR2 {
+    fn new() -> Self {
+        Self {
+            inner: MemoryR2Provider::new(),
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            put_calls: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl R2Provider for BlockingPutR2 {
+    async fn head(
+        &self,
+        ctx: &of_provider::BindingContext,
+        key: &str,
+    ) -> Result<Option<of_provider::r2::wire::R2ObjectMetadata>, of_provider::ProviderError> {
+        self.inner.head(ctx, key).await
+    }
+
+    async fn get(
+        &self,
+        ctx: &of_provider::BindingContext,
+        key: &str,
+        range: Option<of_provider::r2::wire::R2Range>,
+        only_if: Option<&of_provider::r2::wire::R2Condition>,
+        ssec_key: Option<&of_provider::r2::wire::R2SsecKey>,
+    ) -> Result<of_provider::r2::R2GetResult, of_provider::ProviderError> {
+        self.inner.get(ctx, key, range, only_if, ssec_key).await
+    }
+
+    async fn put(
+        &self,
+        ctx: &of_provider::BindingContext,
+        key: &str,
+        body: &[u8],
+        options: &of_provider::r2::wire::R2PutOptions,
+    ) -> Result<Option<of_provider::r2::wire::R2ObjectMetadata>, of_provider::ProviderError> {
+        if self
+            .put_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            == 0
+        {
+            self.entered.notify_one();
+            self.release.notified().await;
+        }
+        self.inner.put(ctx, key, body, options).await
+    }
+
+    async fn delete(
+        &self,
+        ctx: &of_provider::BindingContext,
+        keys: &[String],
+    ) -> Result<(), of_provider::ProviderError> {
+        self.inner.delete(ctx, keys).await
+    }
+
+    async fn list(
+        &self,
+        ctx: &of_provider::BindingContext,
+        prefix: &str,
+        delimiter: Option<&str>,
+        after: Option<&str>,
+        limit: u16,
+    ) -> Result<of_provider::r2::wire::R2ListPage, of_provider::ProviderError> {
+        self.inner.list(ctx, prefix, delimiter, after, limit).await
+    }
+}
+
+#[tokio::test]
+async fn chunked_r2_upload_part_is_charged_against_byte_quota() {
+    let backend = Arc::new(MemoryR2Provider::new());
+    let (_f, svc) = service_fixture_with_r2(backend);
+    // The small createMultipartUpload JSON fits in this 256-byte burst;
+    // the framed 300-byte part does not.
+    let quota = Arc::new(TenantQuota::new(1000, 128, std::time::Instant::now()));
+    let (socket, shutdown) = spawn_tenant_with_quota(svc, quota).await;
+    let (status, created) = mp_create(socket, "quota/mp").await;
+    assert_eq!(status, 200, "{created}");
+    let upload_id = created["uploadId"].as_str().unwrap();
+    let frame = put_frame(
+        &serde_json::json!({
+            "key": "quota/mp",
+            "uploadId": upload_id,
+            "partNumber": 1,
+        }),
+        &[b'p'; 300],
+    );
+
+    let (status, _, response) = http_post_chunked(
+        socket,
+        &r2_path("uploadPart"),
+        &header_ref(&r2_headers("BUCKET", BUCKET, R2_FRAME_CONTENT_TYPE)),
+        &frame,
+        64,
+    )
+    .await;
+    let envelope: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(status, 429, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "R2_OVERLOADED", "{envelope}");
+    drop(shutdown);
+}
+
+#[tokio::test]
+async fn chunked_kv_put_is_charged_against_byte_quota_before_write() {
+    let (_f, svc) = service_fixture();
+    let frame = put_frame(
+        &serde_json::json!({"key": "quota/kv", "metadataPresent": false}),
+        &[b'k'; 64],
+    );
+    // The frame is chunked and declares no length, so admission charges
+    // zero bytes. Half a frame of burst credit must be overrun while
+    // the body is streaming, before the complete frame can be parsed.
+    let quota = Arc::new(TenantQuota::new(
+        1000,
+        (frame.len() as u64 / 4).max(1),
+        std::time::Instant::now(),
+    ));
+    let (socket, shutdown) = spawn_tenant_with_quota(svc, quota).await;
+
+    let (status, headers, response) = http_post_chunked(
+        socket,
+        &kv_path("put"),
+        &header_ref(&kv_headers(&[])),
+        &frame,
+        7,
+    )
+    .await;
+    assert_eq!(
+        status,
+        429,
+        "streamed KV bytes must hit the byte quota: {}",
+        String::from_utf8_lossy(&response)
+    );
+    assert!(
+        String::from_utf8_lossy(&response).contains("KV_BUSY"),
+        "KV-native overload shape: {}",
+        String::from_utf8_lossy(&response)
+    );
+    assert!(headers
+        .iter()
+        .any(|(name, value)| name == "retry-after" && value == "1"));
+    drop(shutdown);
+}
+
+#[tokio::test]
+async fn content_length_r2_put_is_charged_once_against_byte_quota() {
+    let backend = Arc::new(MemoryR2Provider::new());
+    let (_f, svc) = service_fixture_with_r2(backend);
+    let frame = put_frame(
+        &serde_json::json!({"key": "quota/fixed", "options": {}}),
+        &[b'x'; 64],
+    );
+    // Burst is 2 x rate. A single exact Content-Length charge fits;
+    // charging the same bytes again as the stream is read would not.
+    // The deficit is about one frame, which cannot refill during this
+    // fast loopback request.
+    let rate = (frame.len() as u64 / 2).max(1);
+    assert!(frame.len() as u64 <= rate * 2);
+    assert!((frame.len() as u64) * 2 > rate * 2);
+    let quota = Arc::new(TenantQuota::new(1000, rate, std::time::Instant::now()));
+    let (socket, shutdown) = spawn_tenant_with_quota(svc, quota).await;
+
+    let (status, _, response) = http_post(
+        socket,
+        &r2_path("put"),
+        &header_ref(&r2_headers("BUCKET", BUCKET, R2_FRAME_CONTENT_TYPE)),
+        &frame,
+    )
+    .await;
+    assert_eq!(
+        status,
+        200,
+        "declared bytes must not be charged a second time: {}",
+        String::from_utf8_lossy(&response)
+    );
+    drop(shutdown);
+}
+
+#[tokio::test]
+async fn inflight_body_bytes_bound_concurrent_chunked_r2_puts() {
+    let backend = Arc::new(BlockingPutR2::new());
+    let (_f, svc) = service_fixture_with_r2(backend.clone());
+    let first_frame = put_frame(
+        &serde_json::json!({"key": "quota/first", "options": {}}),
+        &[b'a'; 64],
+    );
+    let second_frame = put_frame(
+        &serde_json::json!({"key": "quota/second", "options": {}}),
+        &[b'b'; 64],
+    );
+    // Each request fits alone, together they are one byte over the
+    // tenant aggregate. The byte-rate bucket itself is intentionally
+    // huge so only the in-flight dimension can refuse the second body.
+    let inflight_cap = (first_frame.len() + second_frame.len() - 1) as u64;
+    let quota = Arc::new(TenantQuota::new_with_inflight(
+        1000,
+        1 << 30,
+        inflight_cap,
+        std::time::Instant::now(),
+    ));
+    let (socket, shutdown) = spawn_tenant_with_quota(svc, quota).await;
+    let headers = r2_headers("BUCKET", BUCKET, R2_FRAME_CONTENT_TYPE);
+    let first_path = r2_path("put");
+    let first = tokio::spawn(async move {
+        let first_headers = header_ref(&headers);
+        http_post_chunked(socket, &first_path, &first_headers, &first_frame, 32).await
+    });
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        backend.entered.notified(),
+    )
+    .await
+    .expect("first put must reach the blocking backend");
+    let (status, _, response) = http_post_chunked(
+        socket,
+        &r2_path("put"),
+        &header_ref(&r2_headers("BUCKET", BUCKET, R2_FRAME_CONTENT_TYPE)),
+        &second_frame,
+        32,
+    )
+    .await;
+    let envelope: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(status, 429, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "R2_OVERLOADED", "{envelope}");
+    assert_eq!(
+        backend.put_calls.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the over-budget body must be refused before the backend write"
+    );
+
+    backend.release.notify_one();
+    let (first_status, _, first_response) = first.await.expect("first request task");
+    assert_eq!(
+        first_status,
+        200,
+        "first put completes after its blocked backend is released: {}",
+        String::from_utf8_lossy(&first_response)
+    );
+
+    // Completion releases the first lease, so the same second body now fits.
+    let (retry_status, _, retry_response) = http_post_chunked(
+        socket,
+        &r2_path("put"),
+        &header_ref(&r2_headers("BUCKET", BUCKET, R2_FRAME_CONTENT_TYPE)),
+        &second_frame,
+        32,
+    )
+    .await;
+    assert_eq!(
+        retry_status,
+        200,
+        "released in-flight bytes admit the retry: {}",
+        String::from_utf8_lossy(&retry_response)
     );
     drop(shutdown);
 }
