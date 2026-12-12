@@ -100,6 +100,18 @@ pub struct HostStatusInner {
     pub blocked_reason: Option<String>,
     /// Assigned `(tenant, worker)` pairs the pod is accountable for.
     pub assigned: Vec<(String, String)>,
+    /// Route-publication gate: tenant id → the expected spec digest
+    /// whose worker routes the ingress has PUBLISHED. A host with an
+    /// ingress sets this to `Some` before its first converge and the
+    /// converge loop refreshes it right after every route publication;
+    /// readyz then counts a worker as serving only once its tenant's
+    /// routes for the expected spec are live. Without it, a tenant
+    /// that turned `Ready` between ticks made readyz report ready
+    /// before the route-republish wake had published its routes, so
+    /// the first request after "ready" could 404 `unknown_host`.
+    /// `None` = no ingress attached to this status (library callers
+    /// that drive the supervisor directly) — the gate is off.
+    pub published_routes: Option<std::collections::BTreeMap<String, String>>,
     /// MIG-10: startup CA trust-store probe (`true` = tenant HTTPS
     /// egress can verify certs). Diagnostics only — never gates
     /// readiness (inbound traffic does not depend on the CA bundle).
@@ -257,7 +269,18 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
                         // previous revision.
                         let loaded = rt.expected_digest().is_some()
                             && rt.serving_digest() == rt.expected_digest();
-                        if matches!(state, TenantState::Ready) && open && loaded {
+                        // Routes for the expected spec are live in the
+                        // ingress (gate off when no ingress tracks it).
+                        let routed = inner.published_routes.as_ref().is_none_or(|p| {
+                            rt.expected_digest()
+                                .is_some_and(|d| p.get(tenant_id) == Some(&d))
+                        });
+                        if matches!(state, TenantState::Ready) && open && loaded && !routed {
+                            // Installed and open, but the converge loop
+                            // has not published its routes yet — still
+                            // converging, never a tenant failure.
+                            Verdict::Converging
+                        } else if matches!(state, TenantState::Ready) && open && loaded {
                             Verdict::Serving
                         } else {
                             // An assemble failure for the expected spec

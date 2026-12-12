@@ -10547,6 +10547,9 @@ pub struct SupervisorHost {
     /// reaped; a tenant that reappears cancels its ids that are
     /// desired again (see `converge`).
     log_cleanup_pending: std::collections::HashMap<String, Vec<String>>,
+    /// Issue #411: route-republish wake handed to every runtime as
+    /// converge creates it (see [`Self::set_route_wake`]).
+    route_wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Outcome of one converge pass.
@@ -10580,7 +10583,29 @@ impl SupervisorHost {
             applied: std::collections::HashMap::new(),
             deletion_presence_rev: std::collections::BTreeMap::new(),
             log_cleanup_pending: std::collections::HashMap::new(),
+            route_wake: None,
         }
+    }
+
+    /// Issue #411: register the converge loop's route-republish wake.
+    /// Every runtime existing now gets it, and so does every runtime a
+    /// later converge creates — attached BEFORE its first launch is
+    /// enqueued, so a cold start that turns Ready inside the converge
+    /// pass that created it cannot miss the wake (the loop would
+    /// otherwise publish its routes only on the next reload tick).
+    pub fn set_route_wake(&mut self, wake: Arc<tokio::sync::Notify>) {
+        self.attach_route_wake(wake.clone());
+        self.route_wake = Some(wake);
+    }
+
+    /// Registry lookup that also wires the route wake into a runtime
+    /// this call creates.
+    fn runtime_for(&self, tenant_id: &str) -> Arc<TenantRuntime> {
+        let runtime = self.registry.get_or_create(tenant_id);
+        if let Some(wake) = &self.route_wake {
+            runtime.set_route_wake(wake.clone());
+        }
+        runtime
     }
 
     /// Issue #400: queue `worker_ids` for log-hub unregister when
@@ -10742,7 +10767,7 @@ impl SupervisorHost {
             // desired itself — computable WITHOUT a successful
             // assemble, so a failed build still leaves
             // `expected != serving` and readyz never lies.
-            let runtime = self.registry.get_or_create(&tenant.tenant_id);
+            let runtime = self.runtime_for(&tenant.tenant_id);
             runtime.set_expected_digest(crate::assemble::spec_fingerprint(tenant, &params_fp));
             if fingerprint.as_ref().is_none_or(|fp| fp.is_err()) {
                 // Fresh vars/secrets could not be loaded — no tenant
@@ -10861,7 +10886,7 @@ impl SupervisorHost {
                             }
                         }
                         None => {
-                            let runtime = self.registry.get_or_create(&tenant.tenant_id);
+                            let runtime = self.runtime_for(&tenant.tenant_id);
                             let handle = spawn_supervisor(
                                 runtime,
                                 spec,
