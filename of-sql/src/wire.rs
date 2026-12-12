@@ -1636,6 +1636,12 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
                 let arr = arr.as_array().ok_or_else(|| {
                     crate::k2::K2Error::InvalidInput("records must be an array".into())
                 })?;
+                // Refuse the count before sizing the record vector or
+                // decoding any element: a small body can hold a very
+                // large number of empty records.
+                if arr.len() > crate::k2::BATCH_MAX_RECORDS {
+                    return Err(crate::k2::K2Error::TooLarge);
+                }
                 let mut records = Vec::with_capacity(arr.len());
                 for r in arr {
                     let content_hex =

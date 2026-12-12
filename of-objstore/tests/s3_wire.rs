@@ -10,6 +10,7 @@ use of_objstore::{ObjectStore, S3Store, S3StoreConfig};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,6 +81,10 @@ struct MockState {
     /// When set, list responses declare this Content-Length instead of the
     /// actual XML body length.
     list_declared_content_length: Option<u64>,
+    /// When set, every request answers this status with this `Location`
+    /// instead of its normal response. The target is a canary server: a store
+    /// that follows the redirect contacts it.
+    redirect: Option<(&'static str, String)>,
 }
 
 /// S3 composite multipart ETag: `hex(md5(concat(raw part md5s)))-N`.
@@ -182,6 +187,13 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
     let mut st = state.lock().unwrap();
     st.requests
         .push((method.clone(), path.clone(), headers.clone(), body.clone()));
+    // The backend chooses the 3xx status and Location; the store must surface
+    // it as a failure rather than follow it.
+    if let Some((status, location)) = st.redirect.clone() {
+        drop(st);
+        respond(&mut stream, status, &[("location", location.as_str())], b"");
+        return;
+    }
     // path-style: /{bucket}/{key}
     let key = path
         .split('?')
@@ -558,6 +570,60 @@ fn spawn_mock_with_timeout(
     let st = state.clone();
     std::thread::spawn(move || serve(st, listener));
     (store_at_with_timeout(addr, timeout), state)
+}
+
+/// A redirect target that records every connection. The S3 client must never
+/// send it a request, whichever status or method the backend used to redirect.
+fn spawn_canary() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let _ = read_request(&mut reader);
+            respond(&mut stream, "200 OK", &[], b"leaked");
+        }
+    });
+    (addr, hits)
+}
+
+/// The backend (or an intermediary that can return its responses) controls
+/// the 3xx status and Location, so following a redirect would let it make the
+/// host issue requests to an internal address, ship a signed PUT body there,
+/// and feed the internal response back as object data. Every operation must
+/// fail on the 3xx and the redirect target must never be contacted.
+#[test]
+fn redirects_are_never_followed() {
+    let (canary, canary_hits) = spawn_canary();
+    for status in [
+        "301 Moved Permanently",
+        "302 Found",
+        "307 Temporary Redirect",
+        "308 Permanent Redirect",
+    ] {
+        let (store, state) = spawn_mock_with(MockState {
+            redirect: Some((status, format!("http://{canary}/b/exfiltrated"))),
+            ..Default::default()
+        });
+        assert!(block(store.head("k")).is_err(), "{status} head");
+        assert!(block(store.get("k")).is_err(), "{status} get");
+        assert!(block(store.put("k", b"payload")).is_err(), "{status} put");
+        assert!(block(store.delete("k")).is_err(), "{status} delete");
+        assert!(block(store.list("k/")).is_err(), "{status} list");
+        assert!(
+            state.lock().unwrap().requests.len() >= 5,
+            "{status}: the configured endpoint saw the requests"
+        );
+    }
+    assert_eq!(
+        canary_hits.load(Ordering::SeqCst),
+        0,
+        "a redirect target was contacted"
+    );
 }
 
 #[test]

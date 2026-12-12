@@ -285,9 +285,14 @@ impl PolicyError {
 
 /// Extract the sha256 digest from a create body's image reference. The body is
 /// already bounded by the caller; malformed input simply yields no identity.
+///
+/// Docker's Go JSON decoder matches object keys case-insensitively, so this
+/// lookup must too: a body that spells the field `image` or `IMAGE` is still a
+/// create of that image, and reading only the exact `Image` key would let such
+/// a body skip the per-application quota that governs the digest.
 pub fn create_body_image_digest(body: &[u8]) -> Option<String> {
     let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let image = value.as_object()?.get("Image")?.as_str()?;
+    let image = get_ci(value.as_object()?, "Image")?.as_str()?;
     let digest = image.rsplit_once('@')?.1;
     valid_sha256_digest(digest).then(|| digest.to_string())
 }
@@ -852,6 +857,40 @@ mod tests {
             "{{\"Image\":\"registry.example/image@{image_digest}\",\"HostConfig\":{host_config}}}"
         )
         .into_bytes()
+    }
+
+    #[test]
+    fn create_body_image_digest_reads_image_field_case_insensitively() {
+        let digest = digest('a');
+        // Docker's Go JSON decoder accepts any case for a field name, so the
+        // quota identity must resolve the same reference for every spelling.
+        for field in ["Image", "image", "IMAGE", "iMaGe"] {
+            let body =
+                format!("{{\"{field}\":\"registry.example/image@{digest}\",\"HostConfig\":{{}}}}");
+            assert_eq!(
+                create_body_image_digest(body.as_bytes()).as_deref(),
+                Some(digest.as_str()),
+                "field {field} must yield the image digest"
+            );
+        }
+
+        // Unknown, missing or non-digest references still yield no identity.
+        assert_eq!(
+            create_body_image_digest(
+                format!("{{\"Image\":\"registry.example/image@{digest}\"}}").as_bytes()
+            ),
+            Some(digest.clone())
+        );
+        assert_eq!(
+            create_body_image_digest(b"{\"Image\":\"registry.example/image:latest\"}"),
+            None
+        );
+        assert_eq!(
+            create_body_image_digest(b"{\"image\":\"registry.example/image:latest\"}"),
+            None
+        );
+        assert_eq!(create_body_image_digest(b"{\"HostConfig\":{}}"), None);
+        assert_eq!(create_body_image_digest(b"not json"), None);
     }
 
     #[test]
