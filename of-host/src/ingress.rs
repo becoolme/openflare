@@ -1804,7 +1804,7 @@ async fn cache_store(
         let body = if head { Body::empty() } else { body };
         Ok(Response::from_parts(parts, body))
     };
-    if policy.bypass {
+    if crate::wc::request_no_store(req_headers) || policy.bypass {
         return bypass(parts, body);
     }
     let Some(len) = parts
