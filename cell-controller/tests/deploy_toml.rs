@@ -4,6 +4,8 @@
 //! trusted-key decode).
 #[path = "../../test-support/deploy_tomls.rs"]
 mod deploy_tomls;
+#[path = "../../test-support/example_trusted_keys.rs"]
+mod example_trusted_keys;
 use std::path::{Path, PathBuf};
 
 struct TmpDir(PathBuf);
@@ -66,18 +68,18 @@ fn deploy_controller_tomls_load() {
             std::fs::set_permissions(&example_token, std::fs::Permissions::from_mode(0o600))
                 .unwrap();
         }
-        let text = std::fs::read_to_string(&toml)
-            .unwrap()
-            .replace("/run/of", &root.0.join("run").to_string_lossy())
-            .replace("/cell-data", &root.0.join("cell-data").to_string_lossy())
-            .replace("__OF_ROOT__", &root.0.to_string_lossy())
-            .replace("REPLACE_ME_CELL_ID", "cell-1")
-            .replace("REPLACE_ME_CP_HOST", "cp.example.com")
-            .replace("REPLACE_ME_KEY_ID", "deploy-key")
-            .replace(
-                "REPLACE_ME_PUBLIC_KEY",
-                "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=",
-            );
+        let text =
+            example_trusted_keys::substitute_operator_key(&std::fs::read_to_string(&toml).unwrap())
+                .replace("/run/of", &root.0.join("run").to_string_lossy())
+                .replace("/cell-data", &root.0.join("cell-data").to_string_lossy())
+                .replace("__OF_ROOT__", &root.0.to_string_lossy())
+                .replace("REPLACE_ME_CELL_ID", "cell-1")
+                .replace("REPLACE_ME_CP_HOST", "cp.example.com")
+                .replace("REPLACE_ME_KEY_ID", "deploy-key")
+                .replace(
+                    "REPLACE_ME_PUBLIC_KEY",
+                    "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=",
+                );
         let cfg_path = root.0.join("cell-controller.toml");
         std::fs::write(&cfg_path, &text).unwrap();
         cell_controller::prod::load_config(cfg_path.to_str().unwrap())

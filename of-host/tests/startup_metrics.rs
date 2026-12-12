@@ -57,8 +57,8 @@ fn metrics_answers_before_the_first_desired_snapshot() {
     let desired = root.join("missing-envelope.json");
     assert!(!desired.exists());
     let port = free_port();
-    // Public key is the fixed example SPKI from examples/platform-of-host.toml;
-    // no envelope is ever verified in this test.
+    // Public key is a syntactically valid test SPKI; no envelope is ever
+    // verified in this test.
     let cfg = format!(
         r#"cellId = "cell-metrics-probe"
 workerdBinary = "{workerd}"
