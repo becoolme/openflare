@@ -166,13 +166,13 @@ fn list_stops_at_the_bounded_cap() {
     const CAP: usize = 65_536;
     let dir = tempfile::tempdir().unwrap();
     let s = FsStore::new(dir.path().to_path_buf()).unwrap();
-    let seed = dir.path().join("seed");
-    std::fs::write(&seed, b"x").unwrap();
-    // One extra key past the cap, spread over subdirectories.
+    // One extra key past the cap, spread over subdirectories. Empty files,
+    // not hard links: one inode cannot hold `cap + 1` links on ext4 (the
+    // per-inode link limit is 65,000).
     for i in 0..=CAP {
         let p = dir.path().join(format!("big/{:03}/k{i:06}", i % 64));
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::hard_link(&seed, &p).unwrap();
+        std::fs::File::create(&p).unwrap();
     }
     let page = block(s.list("big/")).unwrap();
     assert!(
