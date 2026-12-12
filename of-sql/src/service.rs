@@ -541,14 +541,11 @@ impl ServiceAuth {
         ts: i64,
         method: &str,
         path_query: &str,
-        body: &[u8],
+        body_sha256_hex: &str,
         epoch: &str,
         seq: &str,
     ) -> String {
-        format!(
-            "{ts}|{method}|{path_query}|{}|{epoch}|{seq}",
-            body_sha_hex(body)
-        )
+        format!("{ts}|{method}|{path_query}|{body_sha256_hex}|{epoch}|{seq}")
     }
 
     /// Client signing: `v1:<ts>:<mac64>`. `epoch`/`seq` are the header values about to be sent
@@ -569,7 +566,7 @@ impl ServiceAuth {
         let s = seq.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
         let m = mac(
             &self.secret,
-            &Self::message(ts, method, path_query, body, &e, &s),
+            &Self::message(ts, method, path_query, &body_sha_hex(body), &e, &s),
         );
         format!("v1:{ts}:{}", hex::encode(m))
     }
@@ -582,6 +579,20 @@ impl ServiceAuth {
         method: &Method,
         path_query: &str,
         body: &[u8],
+    ) -> bool {
+        self.verify_body_sha256_hex(headers, method, path_query, &body_sha_hex(body))
+    }
+
+    /// Verification for callers that streamed the body to disk instead of
+    /// buffering it: identical to [`Self::verify`] but keyed on the
+    /// pre-computed lowercase hex SHA-256 of the body
+    /// (`hex::encode(sha256(body))`), so the full body is never held in memory.
+    pub fn verify_body_sha256_hex(
+        &self,
+        headers: &HeaderMap,
+        method: &Method,
+        path_query: &str,
+        body_sha256_hex: &str,
     ) -> bool {
         let Some(v) = headers.get(AUTH_HEADER).and_then(|v| v.to_str().ok()) else {
             return false;
@@ -616,7 +627,7 @@ impl ServiceAuth {
             .unwrap_or("-");
         let actual = mac(
             &self.secret,
-            &Self::message(ts, method.as_str(), path_query, body, epoch, seq),
+            &Self::message(ts, method.as_str(), path_query, body_sha256_hex, epoch, seq),
         );
         let mut diff = 0u8;
         for (a, b) in actual.iter().zip(expected.iter()) {
