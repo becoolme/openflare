@@ -381,6 +381,12 @@ pub struct AckCapabilities {
     /// while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_volume_backup: bool,
+    /// `CONTAINER_VOLUME_RESTORE` staged prepare/apply ops are executed here.
+    /// The protocol exists before the executor rollout; cells therefore report
+    /// this bit only once the operator has opted in and the co-located runner
+    /// advertises the restore implementation. Omitted while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_volume_restore: bool,
     /// `CONTAINER_EXEC` mediated read-only ops are executed here: the
     /// operator opted in (`[standalone] exec = true`) and the runner
     /// generation advertises the fixed command templates. Omitted while false.

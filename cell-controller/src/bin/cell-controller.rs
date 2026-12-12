@@ -450,6 +450,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ai: config.ai,
         browser_run: browser_run_exec.is_some(),
         container_volume_backup: volume_backup_exec.is_some(),
+        // Protocol-only in this generation: no executor may claim restore
+        // support until the runner implementation and its opt-in land.
+        container_volume_restore: false,
         container_exec: container_exec_exec.is_some(),
     };
     let mut controller = cell_controller::prod::build_controller(

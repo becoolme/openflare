@@ -1,0 +1,18 @@
+{
+  "applyMode": "swap-existing",
+  "backupId": "vbk_01",
+  "bytes": 15728640,
+  "containerId": "ct_01",
+  "deadlineUnixMs": 1767225600000,
+  "opId": "op_restore_01",
+  "payloadKind": "volume-tar",
+  "phase": "prepare",
+  "preRestoreGraceDays": 7,
+  "recipientPublicKey": "age1ql3z7hjy54pw3hyww5ayyfg7zqgvc7w3j2elw8zmrj2kg5sfn9aqmcac8p",
+  "restoreId": "vres_01",
+  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+  "spoolFile": "op_restore_01.tar.zst.age",
+  "tenant": "tn_01",
+  "validation": "volume-shape",
+  "volumeId": "vol_01"
+}
