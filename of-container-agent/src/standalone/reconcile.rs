@@ -84,6 +84,31 @@ fn image_authority_key(reference: &str) -> Option<String> {
     Some(format!("{identity}@{digest}"))
 }
 
+/// Recorded credential authority for a tenant-owned credential ref. `/` is
+/// not a valid identifier byte, so the split is unambiguous.
+fn tenant_authority(tenant_id: &str, credential_ref: &str) -> String {
+    format!("{tenant_id}/{credential_ref}")
+}
+
+enum RecordedAuthority {
+    TenantScoped,
+    Legacy,
+    Invalid,
+}
+
+fn classify_recorded_authority(value: &str) -> RecordedAuthority {
+    match value.split_once('/') {
+        Some((tenant, credential_ref))
+            if super::model::valid_identifier(tenant)
+                && super::model::valid_identifier(credential_ref) =>
+        {
+            RecordedAuthority::TenantScoped
+        }
+        None if super::model::valid_identifier(value) => RecordedAuthority::Legacy,
+        _ => RecordedAuthority::Invalid,
+    }
+}
+
 /// Within one tenant, the same image must be declared under one credential
 /// authority. This mirrors the supervisor's per-tenant rule; an ambiguous
 /// declaration fails closed for that tenant's affected containers. Across
@@ -709,17 +734,26 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         let mut prepared: BTreeMap<String, BTreeSet<Option<String>>> = BTreeMap::new();
         for (reference, credentials) in file.prepared {
             let key = image_authority_key(&reference);
-            let invalid_credential = credentials.iter().any(|credential| {
-                credential
-                    .as_deref()
-                    .is_some_and(|value| !super::model::valid_identifier(value))
-            });
+            let mut kept = BTreeSet::new();
+            let mut invalid_credential = false;
+            for credential in credentials {
+                match credential.as_deref().map(classify_recorded_authority) {
+                    None | Some(RecordedAuthority::TenantScoped) => {
+                        kept.insert(credential);
+                    }
+                    // A tenant-less credential authority predates tenant
+                    // ownership; it can never match a request again, so it
+                    // is dropped and the next use re-verifies with a pull.
+                    Some(RecordedAuthority::Legacy) => {}
+                    Some(RecordedAuthority::Invalid) => invalid_credential = true,
+                }
+            }
             let Some(key) = key.filter(|_| !invalid_credential) else {
                 self.image_authority_error =
                     Some("image authority state contains invalid entries".into());
                 return;
             };
-            prepared.entry(key).or_default().extend(credentials);
+            prepared.entry(key).or_default().extend(kept);
         }
         self.image_authority = prepared;
     }
@@ -747,7 +781,15 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     /// or the container's own credential), so local presence prepared by
     /// another tenant never substitutes for access. Only after that pull
     /// succeeds is the authority recorded.
-    async fn prepare_image(&mut self, spec: &StandaloneContainerDesired) -> Result<(), String> {
+    ///
+    /// Credential refs are owned by a tenant, so a credentialed authority is
+    /// recorded as `tenant/credentialRef`: the same ref spelled by another
+    /// tenant is a different authority and never reuses this proof.
+    async fn prepare_image(
+        &mut self,
+        tenant_id: &str,
+        spec: &StandaloneContainerDesired,
+    ) -> Result<(), String> {
         if let Some(error) = &self.image_authority_error {
             return Err(error.clone());
         }
@@ -757,11 +799,18 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         let reference = spec.image.as_str();
         let key = image_authority_key(reference)
             .ok_or_else(|| "image must be a digest-pinned reference".to_string())?;
-        let requested = spec.image_credential_ref.clone();
-        let auth = match requested.as_deref() {
-            Some(credential_ref) => Some(self.inputs.registry_auth(credential_ref, reference)?),
+        let auth = match spec.image_credential_ref.as_deref() {
+            Some(credential_ref) => Some(self.inputs.registry_auth(
+                tenant_id,
+                credential_ref,
+                reference,
+            )?),
             None => None,
         };
+        let requested = spec
+            .image_credential_ref
+            .as_deref()
+            .map(|credential_ref| tenant_authority(tenant_id, credential_ref));
         let proven = self
             .image_authority
             .get(&key)
@@ -1799,7 +1848,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         now: Instant,
     ) -> Result<Instance, String> {
         let name = naming::instance_name(&key.0, &key.1, &spec.deployment_id, replica, generation);
-        self.prepare_image(spec).await?;
+        self.prepare_image(&key.0, spec).await?;
         let ip = self.ipam.allocate(&name, &spec.network_id)?;
         let dns = self.container_dns(&spec.network_id);
         let built = create::build(
@@ -3070,8 +3119,12 @@ mod tests {
             .clone()
     }
 
+    /// `t1` and `t2` each own a credential named `reg1`. The refs share a
+    /// name only; ownership keeps them distinct authorities.
     fn registry_inputs() -> Inputs {
-        Inputs::default().with_registry_credential("reg1", "ghcr.io", "acme/")
+        Inputs::default()
+            .with_registry_credential("t1", "reg1", "ghcr.io", "acme/")
+            .with_registry_credential("t2", "reg1", "ghcr.io", "acme/")
     }
 
     #[tokio::test]
@@ -3207,7 +3260,7 @@ mod tests {
         );
         assert_eq!(
             recorded_authority(&h).prepared.get(&image_key(&image)),
-            Some(&BTreeSet::from([Some("reg1".to_string())]))
+            Some(&BTreeSet::from([Some("t1/reg1".to_string())]))
         );
 
         // A restart must not forget which authority proved access.
@@ -3242,7 +3295,8 @@ mod tests {
             .state()
             .private_images
             .insert(image_key(&canonical));
-        let inputs = || Inputs::default().with_registry_credential("reg1", "docker.io", "acme/");
+        let inputs =
+            || Inputs::default().with_registry_credential("t1", "reg1", "docker.io", "acme/");
         let mut credentialed = container("c1", "d1");
         credentialed.image = canonical.clone();
         credentialed.image_credential_ref = Some("reg1".into());
@@ -3276,15 +3330,13 @@ mod tests {
         assert_eq!(count_calls(&calls, "create "), 0, "{calls:?}");
 
         // The same authority under another spelling reuses the recorded proof.
-        let mut alias = second_tenant_container(Some("reg1"));
+        let mut alias = container("c3", "d1");
+        alias.name = "api3".into();
         alias.image = legacy_host.clone();
-        h.runner.set_assignment(
-            multi_tenant_assignment(
-                3,
-                vec![("t1", "env_1", credentialed), ("t2", "env_2", alias)],
-            ),
-            inputs(),
-        );
+        alias.image_credential_ref = Some("reg1".into());
+        let mut desired = multi_tenant_assignment(3, vec![("t1", "env_1", credentialed)]);
+        desired.tenants[0].standalone_containers.push(alias);
+        h.runner.set_assignment(desired, inputs());
         let calls = h.tick(Duration::from_secs(60)).await;
         assert_eq!(count_calls(&calls, "force-pull "), 0, "{calls:?}");
         assert_eq!(count_calls(&calls, "create "), 1, "{calls:?}");
@@ -3353,7 +3405,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shared_credential_authority_across_tenants_is_allowed() {
+    async fn same_named_credential_refs_across_tenants_prepare_independently() {
         let mut h = Harness::new();
         let mut first = container("c1", "d1");
         first.image_credential_ref = Some("reg1".into());
@@ -3370,6 +3422,85 @@ mod tests {
 
         let calls = h.tick(Duration::ZERO).await;
         assert_eq!(count_calls(&calls, "create "), 2, "{calls:?}");
+        let image = digest_image();
+        assert_eq!(
+            count_calls(&calls, &format!("force-pull {image} auth=true")),
+            2,
+            "{calls:?}"
+        );
+        assert_eq!(
+            recorded_authority(&h).prepared.get(&image_key(&image)),
+            Some(&BTreeSet::from([
+                Some("t1/reg1".to_string()),
+                Some("t2/reg1".to_string()),
+            ]))
+        );
+    }
+
+    #[tokio::test]
+    async fn another_tenants_credential_proof_is_not_reused() {
+        let mut h = Harness::new();
+        let image = digest_image();
+        h.docker.state().private_images.insert(image_key(&image));
+        let mut first = container("c1", "d1");
+        first.image_credential_ref = Some("reg1".into());
+        h.runner.set_assignment(
+            multi_tenant_assignment(1, vec![("t1", "env_1", first.clone())]),
+            registry_inputs(),
+        );
+        h.tick(Duration::ZERO).await;
+
+        // t2 spells the same ref but it only owns it by name: it must prove
+        // access itself instead of reusing t1's recorded authority.
+        h.runner.set_assignment(
+            multi_tenant_assignment(
+                2,
+                vec![
+                    ("t1", "env_1", first),
+                    ("t2", "env_2", second_tenant_container(Some("reg1"))),
+                ],
+            ),
+            registry_inputs(),
+        );
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == &format!("force-pull {image} auth=true")),
+            "{calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_tenantless_authority_is_dropped_and_reverified() {
+        let mut h = Harness::new();
+        let image = digest_image();
+        std::fs::write(
+            h.runner.config.standalone_dir.join(IMAGE_AUTHORITY_FILE),
+            serde_json::to_vec(&serde_json::json!({
+                "version": IMAGE_AUTHORITY_VERSION,
+                "prepared": { image_key(&image): ["reg1"] },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut credentialed = container("c1", "d1");
+        credentialed.image_credential_ref = Some("reg1".into());
+        h.runner
+            .set_assignment(assignment(vec![credentialed]), registry_inputs());
+
+        let calls = h.tick(Duration::ZERO).await;
+        assert!(
+            calls
+                .iter()
+                .any(|call| call == &format!("force-pull {image} auth=true")),
+            "{calls:?}"
+        );
+        assert_eq!(count_calls(&calls, "create "), 1, "{calls:?}");
+        assert_eq!(
+            recorded_authority(&h).prepared.get(&image_key(&image)),
+            Some(&BTreeSet::from([Some("t1/reg1".to_string())]))
+        );
     }
 
     #[tokio::test]
@@ -4474,6 +4605,55 @@ mod tests {
         );
         assert!(h.runner.containers.values().next().unwrap().error.is_some());
         assert_eq!(h.backends("c1").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn registry_credentials_are_scoped_to_their_owning_tenant() {
+        let mut h = Harness::new();
+        let mut owner_spec = container("c1", "d1");
+        owner_spec.image_credential_ref = Some("reg1".into());
+        let mut attacker_spec = container("c2", "d1");
+        attacker_spec.name = "api2".into();
+        attacker_spec.network_id = "env_2".into();
+        attacker_spec.image = format!("ghcr.io/acme/victim-api@sha256:{}", "b".repeat(64));
+        attacker_spec.image_credential_ref = Some("reg1".into());
+
+        let mut desired = assignment(vec![owner_spec]);
+        let mut attacker_tenant = assignment(vec![attacker_spec])
+            .tenants
+            .pop()
+            .expect("attacker tenant");
+        attacker_tenant.tenant_id = "t2".into();
+        attacker_tenant.networks[0].network_id = "env_2".into();
+        desired.tenants.push(attacker_tenant);
+
+        h.runner.set_assignment(
+            desired,
+            Inputs::default().with_registry_credential("t1", "reg1", "ghcr.io", "acme/"),
+        );
+        let calls = h.tick(Duration::ZERO).await;
+        let pulls: Vec<&String> = calls
+            .iter()
+            .filter(|call| call.starts_with("force-pull "))
+            .collect();
+        assert_eq!(pulls.len(), 1, "{calls:?}");
+        assert!(pulls[0].contains("ghcr.io/acme/api@"), "{calls:?}");
+        assert!(pulls[0].ends_with("auth=true"), "{calls:?}");
+        assert!(
+            !calls.iter().any(|call| call.contains("victim-api")),
+            "{calls:?}"
+        );
+        assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+        assert_eq!(count_calls(&calls, "start ofc-"), 1, "{calls:?}");
+        let attacker_state = h
+            .runner
+            .containers
+            .get(&("t2".to_string(), "c2".to_string()))
+            .expect("attacker container state");
+        assert!(attacker_state.instances.is_empty());
+        let error = attacker_state.error.as_deref().unwrap_or("");
+        assert!(error.contains("reg1 unavailable"), "{error}");
+        assert!(!error.contains("password"), "{error}");
     }
 
     #[tokio::test]
