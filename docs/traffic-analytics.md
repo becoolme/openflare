@@ -48,12 +48,17 @@ Both containers must read the token from the same secret.
 - Per-minute tables in of-host are bounded: at most 4096 distinct
   hostnames are recorded per window (new hostnames past the cap are not
   recorded and the window is marked `approximate`; hostnames already
-  recorded keep counting), the fixed series a host creates (host state,
-  total, status, method, country) are charged to the window memory
-  budget — total/status/method/country also to the per-host budget —
-  and paths per host are capped at 2000 and visitors per host at 4096
-  (overflow folds paths into `other` or drops the visitor and marks the
-  window `approximate`).
+  recorded keep counting). Each admitted hostname always gets its host
+  state and request/byte totals; those two series are bounded by the
+  host cap alone and are not charged to any byte budget, so one tenant's
+  detail traffic cannot stop another tenant's hostname from being
+  counted. Status, method and country series draw from a separate
+  per-window allowance (4 MiB by default); when it is exhausted the
+  dimension is skipped for that request and the window is marked
+  `approximate`. Paths and visitors draw from the per-host (768 KiB) and
+  per-window (4 MiB) detail budgets, and paths per host are capped at
+  2000 and visitors per host at 4096 (overflow folds paths into `other`
+  or drops the visitor and marks the window `approximate`).
 - Pushes are chunked at 2000 windows / about 6 MiB per request.
 
 ## Limitations
