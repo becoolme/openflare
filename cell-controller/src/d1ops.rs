@@ -279,6 +279,50 @@ const MAX_RESULT_BYTES: usize = 192 * 1024;
 const MAX_ACK_BODY_BYTES: usize = 1024 * 1024;
 const DATABASE_ID_LEN: usize = 26;
 
+/// Outcome of reading a response body under a hard byte cap.
+enum CappedBody {
+    /// The whole body arrived within the cap.
+    Complete(Vec<u8>),
+    /// The body exceeds the cap and the read was aborted (issue #661).
+    /// `observed` is a lower bound on the full size: the bytes seen when
+    /// the cap was crossed. `declared` is the peer's Content-Length when
+    /// it sent one (exact total; the read never starts in that case).
+    Oversized {
+        observed: u64,
+        declared: Option<u64>,
+    },
+}
+
+/// Stream a response body with a hard `cap` and abort as soon as it is
+/// exceeded, instead of buffering the whole body first (issue #661).
+/// A truthful Content-Length over the cap is refused before any body
+/// byte is read; a missing or lying one is still caught by the
+/// streaming bound, so memory stays at `cap` plus one chunk.
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<CappedBody, String> {
+    let declared = resp.content_length();
+    if let Some(len) = declared {
+        if len > cap as u64 {
+            return Ok(CappedBody::Oversized {
+                observed: 0,
+                declared,
+            });
+        }
+    }
+    // Never reserve more than the cap, even for a declared length.
+    let mut bytes = Vec::with_capacity(declared.unwrap_or(0).min(cap as u64) as usize);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read body: {e}"))? {
+        let total = bytes.len().saturating_add(chunk.len());
+        if total > cap {
+            return Ok(CappedBody::Oversized {
+                observed: total as u64,
+                declared,
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(CappedBody::Complete(bytes))
+}
+
 fn valid_database_id(id: &str) -> bool {
     id.len() == DATABASE_ID_LEN
         && id
@@ -489,27 +533,35 @@ impl D1OpsExecutor {
     /// a typed `{success:false,...}` body is an OUTCOME, not a
     /// transport failure — its `code`/`retryable` semantics must reach
     /// the control plane (OF_UNAVAILABLE rides HTTP 503; RV-R68).
-    /// Oversize bodies collapse to a `{truncated,bytes}` marker;
-    /// untyped bodies stay fail-closed.
+    /// Oversize bodies collapse to a `{truncated,bytes}` marker; the
+    /// body is streamed and cut at [`MAX_RESULT_BYTES`], never buffered
+    /// in full (issue #661). Untyped bodies stay fail-closed.
     async fn read_engine_body(resp: reqwest::Response) -> Result<serde_json::Value, String> {
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
+        let body = read_body_capped(resp, MAX_RESULT_BYTES).await?;
         if !status.is_success() {
-            if bytes.len() <= MAX_RESULT_BYTES {
-                if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if body.get("success") == Some(&serde_json::json!(false)) {
-                        return Ok(normalize_execute_body(body));
+            if let CappedBody::Complete(bytes) = &body {
+                if let Ok(typed) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                    if typed.get("success") == Some(&serde_json::json!(false)) {
+                        return Ok(normalize_execute_body(typed));
                     }
                 }
             }
             return Err(format!("of-sql status {status}"));
         }
-        if bytes.len() > MAX_RESULT_BYTES {
-            return Ok(serde_json::json!({ "truncated": true, "bytes": bytes.len() }));
+        match body {
+            CappedBody::Complete(bytes) => {
+                let body: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| "of-sql non-JSON response".to_string())?;
+                Ok(normalize_execute_body(body))
+            }
+            // `bytes` is exact when the peer declared a truthful length and
+            // a lower bound otherwise (the read aborted at the cap).
+            CappedBody::Oversized { observed, declared } => Ok(serde_json::json!({
+                "truncated": true,
+                "bytes": declared.unwrap_or(observed),
+            })),
         }
-        let body: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| "of-sql non-JSON response".to_string())?;
-        Ok(normalize_execute_body(body))
     }
 
     /// K2 stream op: `POST /streams/{id}/{op}` — same signed data
@@ -645,12 +697,16 @@ impl D1OpsExecutor {
         .map_err(|_| "stats request timeout".to_string())?
         .map_err(|e| format!("stats transport: {e}"))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| format!("stats body: {e}"))?;
+        // Stream with the result cap: an oversized stats reply is cut at
+        // the cap and refused, never buffered in full (issue #661).
+        let bytes = match read_body_capped(resp, MAX_RESULT_BYTES).await? {
+            CappedBody::Complete(bytes) => bytes,
+            CappedBody::Oversized { .. } => {
+                return Err("of-sql stats body too large".into());
+            }
+        };
         if !status.is_success() {
             return Err(format!("of-sql stats status {status}"));
-        }
-        if bytes.len() > MAX_RESULT_BYTES {
-            return Err("of-sql stats body too large".into());
         }
         serde_json::from_slice(&bytes).map_err(|_| "of-sql stats non-JSON response".into())
     }
@@ -1000,7 +1056,13 @@ impl D1OpsExecutor {
         .map_err(|_| "request timeout".to_string())?
         .map_err(|e| format!("transport: {e}"))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
+        // The drop reply is a tiny `{success,dropped}` object; a body over
+        // the result cap is aborted at the cap (issue #661) and fails the
+        // op rather than riding through the ACK.
+        let bytes = match read_body_capped(resp, MAX_RESULT_BYTES).await? {
+            CappedBody::Complete(bytes) => bytes,
+            CappedBody::Oversized { .. } => return Err("of-sql drop response too large".into()),
+        };
         if !status.is_success() {
             return Err(format!("of-sql drop status {status}"));
         }
@@ -1971,6 +2033,240 @@ mod tests {
         // DROP ops carry no expiry (cleanup must not be abandoned).
         let o = op(2, D1OpKind::Drop, &"a".repeat(26), serde_json::json!({}));
         assert!(o.expires_at.is_none());
+    }
+
+    /// Executor against a local stub endpoint, with the RV-R72 secret
+    /// fixture. The stub is the only peer; nothing leaves loopback.
+    fn exec_at(endpoint: &str, dir: &tempfile::TempDir, timeout_secs: u64) -> D1OpsExecutor {
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: endpoint.to_string(),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    /// Local of-sql stand-in that answers every request with headers and
+    /// no body, declaring `content_length` bytes and holding the socket
+    /// open. A client that tries to read the body stalls until its
+    /// timeout, so a prompt return proves the read was refused before
+    /// any buffering.
+    async fn declared_length_engine(
+        content_length: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {content_length}\r\ncontent-type: application/json\r\n\r\n"
+                    );
+                    if sock.write_all(head.as_bytes()).await.is_ok() {
+                        // Never send the body: a reader would block here.
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// Issue #661: a reply declaring more than the result cap is refused
+    /// BEFORE the body is read. The stub sends no body at all, so an
+    /// implementation that buffered would stall into the request timeout
+    /// instead of returning the truncation marker.
+    #[tokio::test]
+    async fn execute_refuses_oversized_engine_content_length_before_reading() {
+        let (base, server) = declared_length_engine(MAX_RESULT_BYTES + 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&base, &dir, 2);
+        let ack = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            exec.execute(&op(
+                1,
+                D1OpKind::Execute,
+                &"a".repeat(26),
+                serde_json::json!({"sql": "select 1"}),
+            )),
+        )
+        .await
+        .expect("oversized engine reply must be refused without reading the body");
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        assert_eq!(
+            ack.result,
+            Some(serde_json::json!({
+                "truncated": true,
+                "bytes": MAX_RESULT_BYTES + 1
+            }))
+        );
+        server.abort();
+    }
+
+    /// Issue #661: without a Content-Length (chunked), only the streaming
+    /// cap can stop the read. The stub offers several MiB; the client must
+    /// cut at the cap, return the marker, and drop the connection so the
+    /// writer stops early instead of the body landing in memory.
+    #[tokio::test]
+    async fn execute_aborts_chunked_engine_body_at_the_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        const CHUNK: usize = 8 * 1024;
+        const OFFERED: usize = 8 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let written = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let written2 = written.clone();
+        let closed2 = closed.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-type: application/json\r\n\r\n";
+            if sock.write_all(head).await.is_err() {
+                closed2.notify_one();
+                return;
+            }
+            let frame_header = format!("{CHUNK:x}\r\n");
+            let payload = vec![b'a'; CHUNK];
+            let mut sent = 0usize;
+            while sent < OFFERED {
+                let ok = sock.write_all(frame_header.as_bytes()).await.is_ok()
+                    && sock.write_all(&payload).await.is_ok()
+                    && sock.write_all(b"\r\n").await.is_ok();
+                if !ok {
+                    break; // client aborted at the cap
+                }
+                sent += CHUNK;
+                written2.store(sent, Ordering::SeqCst);
+            }
+            closed2.notify_one();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&format!("http://{addr}"), &dir, 2);
+        let ack = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            exec.execute(&op(
+                1,
+                D1OpKind::Execute,
+                &"a".repeat(26),
+                serde_json::json!({"sql": "select 1"}),
+            )),
+        )
+        .await
+        .expect("chunked engine reply must abort at the cap");
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        let result = ack.result.unwrap();
+        assert_eq!(result["truncated"], serde_json::json!(true));
+        let reported = result["bytes"].as_u64().unwrap();
+        assert!(
+            reported > MAX_RESULT_BYTES as u64 && (reported as usize) < OFFERED,
+            "reported {reported} must be a bound near the cap"
+        );
+        // The writer observes the client drop instead of streaming the rest.
+        tokio::time::timeout(std::time::Duration::from_secs(2), closed.notified())
+            .await
+            .expect("client must drop the oversized connection");
+        let sent = written.load(Ordering::SeqCst);
+        assert!(sent < OFFERED, "client consumed the whole stream: {sent}");
+        server.abort();
+    }
+
+    /// Issue #661: DROP used to read the engine reply with no cap at all.
+    /// An oversized reply now fails the op at the cap, before the body is
+    /// parsed or acked.
+    #[tokio::test]
+    async fn drop_refuses_oversized_engine_reply_without_buffering() {
+        let (base, server) = declared_length_engine(MAX_RESULT_BYTES + 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&base, &dir, 2);
+        let ack = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            exec.execute(&op(
+                2,
+                D1OpKind::Drop,
+                &"a".repeat(26),
+                serde_json::json!({}),
+            )),
+        )
+        .await
+        .expect("oversized drop reply must be refused without reading the body");
+        assert_eq!(ack.status, "FAILED");
+        assert_eq!(ack.error.as_deref(), Some("of-sql drop response too large"));
+        server.abort();
+    }
+
+    /// Issue #661: stats already had a cap, but only after the whole body
+    /// was buffered. It is now refused at read time.
+    #[tokio::test]
+    async fn stats_refuses_oversized_engine_reply_without_buffering() {
+        let (base, server) = declared_length_engine(MAX_RESULT_BYTES + 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&base, &dir, 2);
+        let err =
+            tokio::time::timeout(std::time::Duration::from_secs(1), exec.stats(&[], &[], &[]))
+                .await
+                .expect("oversized stats reply must be refused without reading the body")
+                .unwrap_err();
+        assert_eq!(err, "of-sql stats body too large");
+        server.abort();
+    }
+
+    /// RV-R68 must survive the capped read: a typed `{success:false}`
+    /// body on a 5xx is an OUTCOME the op carries, not a transport error.
+    #[tokio::test]
+    async fn typed_engine_failure_survives_the_capped_read() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/dbs/{id}/execute",
+                    axum::routing::post(|| async {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(serde_json::json!({
+                                "success": false,
+                                "error": "writer unavailable",
+                                "code": "OF_UNAVAILABLE",
+                                "retryable": true
+                            })),
+                        )
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&format!("http://{addr}"), &dir, 2);
+        let ack = exec
+            .execute(&op(
+                1,
+                D1OpKind::Execute,
+                &"a".repeat(26),
+                serde_json::json!({"sql": "select 1"}),
+            ))
+            .await;
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        let result = ack.result.unwrap();
+        assert_eq!(result["success"], serde_json::json!(false));
+        assert_eq!(result["code"], serde_json::json!("OF_UNAVAILABLE"));
+        assert_eq!(result["retryable"], serde_json::json!(true));
+        server.abort();
     }
 
     #[tokio::test]
