@@ -17,6 +17,7 @@ use of_sql::wire;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use tower::ServiceExt;
 
 const DB: &str = "abcdefghijklmnopqrstuvwxyz";
@@ -144,6 +145,25 @@ async fn body_json(resp: axum::response::Response) -> serde_json::Value {
     serde_json::from_slice(&bytes).unwrap()
 }
 
+/// A pre-auth request whose body sends one byte and then stalls with the writer half open, so the
+/// service sees neither more data nor EOF.
+async fn stalled_query(
+    app: axum::Router,
+    path: &str,
+) -> (tokio::task::JoinHandle<StatusCode>, DuplexStream) {
+    let (mut tx, rx) = tokio::io::duplex(64);
+    tx.write_all(b"[").await.unwrap();
+    let body = Body::from_stream(tokio_util::io::ReaderStream::new(rx));
+    let req = Request::builder()
+        .method("POST")
+        .uri(path)
+        .header(header::CONTENT_LENGTH, "128")
+        .body(body)
+        .unwrap();
+    let task = tokio::spawn(async move { app.oneshot(req).await.unwrap().status() });
+    (task, tx)
+}
+
 #[tokio::test]
 async fn serves_query_and_signs_its_watermark() {
     let h = Harness::new();
@@ -176,6 +196,57 @@ async fn newer_commit_is_visible_after_the_next_sync() {
     let resp = h.app().oneshot(h.request(&path, body, None)).await.unwrap();
     let v = body_json(resp).await;
     assert_eq!(v[0]["results"][0]["n"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stalled_pre_auth_bodies_do_not_exhaust_replica_read_permits() {
+    let h = Harness::new();
+    let path = format!("/dbs/{DB}/query");
+    // One read permit makes it unambiguous whether a stalled body took it.
+    let state = ReplicaState::new(h.follower.clone())
+        .with_auth(h.auth.clone())
+        .with_signer(h.signer.clone())
+        .with_permits(1)
+        .with_body_read_timeout(Duration::from_millis(300));
+    let permits = state.permits.clone();
+    let app = replica::app(state);
+
+    // More unauthenticated stalled connections than the default permit pool.
+    let mut writers = Vec::new();
+    let mut stalled = Vec::new();
+    for _ in 0..64 {
+        let (task, writer) = stalled_query(app.clone(), &path).await;
+        stalled.push(task);
+        writers.push(writer);
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        permits.available_permits(),
+        1,
+        "a stalled pre-auth body must not hold a replica read permit"
+    );
+
+    // A legitimate read is still served while every stall is in progress.
+    let body = br#"[{"sql":"SELECT count(*) AS n FROM t"}]"#;
+    let resp = app
+        .clone()
+        .oneshot(h.request(&path, body, None))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v = body_json(resp).await;
+    assert_eq!(v[0]["results"][0]["n"], 1);
+
+    // Every stalled body is bounded and refused without consuming a permit.
+    for task in stalled {
+        let status = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("replica body read was not bounded")
+            .unwrap();
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    }
+    assert_eq!(permits.available_permits(), 1);
+    drop(writers);
 }
 
 #[tokio::test]
