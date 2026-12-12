@@ -229,7 +229,7 @@ const config :Workerd.Config = (
       limits = (cpuMs = 10000, memoryMb = 768, subRequests = 64),
       modules = [
         (name = "facade/facade-images.js", esModule = embed "sys/253f67ec1afe019dd4c0b05ef270578adb79e0f3ecdb0054a294d64d0e960fe5"),
-        (name = "facade/images-decode.js", esModule = embed "sys/9918195eb004ae7d72b86e021f0c79e133b1348e6cd4b1629f3912cc85beaa92"),
+        (name = "facade/images-decode.js", esModule = embed "sys/10ef5fe3a9d765017e086f732e372643c702e552b41a0808d32b113fcb124197"),
         (name = "facade/images-engine.js", esModule = embed "sys/b6cdedbadfca07ddac27b40203c3286a47fc93a8c974e83fb75d05723166ee33"),
         (name = "facade/images-metadata.js", esModule = embed "sys/db3489722d8243fc78ab279c6787e2b916ccb2adc0789b7365d35480f626195b"),
         (name = "facade/images-transform.js", esModule = embed "sys/4e6fb66512dc9ec30e7086708c45d160ed34b2276f887d4c6815df46bc5b0751"),
