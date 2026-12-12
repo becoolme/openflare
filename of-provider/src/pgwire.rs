@@ -839,7 +839,10 @@ impl ScramClient {
 /// Incremental frame scanner for ONE direction of a relayed session.
 /// Bytes are consumed as they are forwarded; only the tag and (for
 /// `Z`) the first body byte are retained, so a 16 MiB row never gets
-/// buffered here.
+/// buffered here. The one exception is a read-only client scan (see
+/// [`RelayState::new_read_only`]): `Q`/`P`/`F` bodies are captured —
+/// bounded by [`PG_MESSAGE_MAX`] like every frame — so the proxy can
+/// reject read-only escape attempts before they reach the backend.
 #[derive(Debug, Default)]
 struct FrameScan {
     header: [u8; 5],
@@ -852,6 +855,9 @@ struct FrameScan {
     frame_start: Option<usize>,
     in_body: bool,
     poisoned: bool,
+    /// Body of the in-progress frame when capture is on for its tag.
+    capture: Option<Vec<u8>>,
+    capture_enabled: bool,
 }
 
 impl FrameScan {
@@ -860,17 +866,16 @@ impl FrameScan {
         !self.poisoned && !self.in_body && self.header_len == 0
     }
 
-    /// Feed one chunk. `on_frame(tag, first_body_byte, start_offset)`
-    /// runs per completed frame; when `stop` names a tag, scanning ends
-    /// at the first completed frame with that tag and the offset at
-    /// which that frame starts inside `bytes` is returned (`0` when the
-    /// frame began in an earlier chunk, i.e. nothing of this chunk may
-    /// be forwarded).
+    /// Feed one chunk. `on_frame(tag, first_body_byte, start_offset,
+    /// captured_body)` runs per completed frame and returns `true`
+    /// to stop at that frame: scanning ends there and the offset at
+    /// which that frame starts inside `bytes` is returned (`0` when
+    /// the frame began in an earlier chunk, i.e. nothing of this
+    /// chunk may be forwarded).
     fn feed(
         &mut self,
         bytes: &[u8],
-        stop: Option<u8>,
-        mut on_frame: impl FnMut(u8, Option<u8>, Option<usize>),
+        mut on_frame: impl FnMut(u8, Option<u8>, Option<usize>, Option<&[u8]>) -> bool,
     ) -> Option<usize> {
         let total = bytes.len();
         if self.header_len > 0 || self.in_body {
@@ -896,6 +901,7 @@ impl FrameScan {
                 let len = u32::from_be_bytes(self.header[1..5].try_into().unwrap());
                 self.header_len = 0;
                 self.first = None;
+                self.capture = None;
                 if !(4..=PG_MESSAGE_MAX).contains(&len) {
                     // Desynchronised stream: never reusable.
                     self.poisoned = true;
@@ -903,12 +909,17 @@ impl FrameScan {
                 }
                 self.body_left = len - 4;
                 self.in_body = true;
+                if self.capture_enabled && matches!(self.tag, b'Q' | b'P' | b'F') {
+                    // Only the initial slice is preallocated; the
+                    // capture grows with bytes actually received.
+                    let prealloc = (self.body_left as usize).min(8192);
+                    self.capture = Some(Vec::with_capacity(prealloc));
+                }
                 if self.body_left == 0 {
                     self.in_body = false;
                     let start = self.frame_start;
                     self.frame_start = None;
-                    on_frame(self.tag, None, start);
-                    if Some(self.tag) == stop {
+                    if on_frame(self.tag, None, start, None) {
                         return Some(start.unwrap_or(0));
                     }
                 }
@@ -917,14 +928,17 @@ impl FrameScan {
                 if self.first.is_none() && n > 0 {
                     self.first = Some(bytes[consumed]);
                 }
+                if let Some(cap) = self.capture.as_mut() {
+                    cap.extend_from_slice(&bytes[consumed..consumed + n]);
+                }
                 self.body_left -= n as u32;
                 consumed += n;
                 if self.body_left == 0 {
                     self.in_body = false;
                     let start = self.frame_start;
                     self.frame_start = None;
-                    on_frame(self.tag, self.first, start);
-                    if Some(self.tag) == stop {
+                    let body = self.capture.take();
+                    if on_frame(self.tag, self.first, start, body.as_deref()) {
                         return Some(start.unwrap_or(0));
                     }
                 }
@@ -942,6 +956,11 @@ pub struct RelayState {
     upstream_at_ready: bool,
     client_idle: bool,
     ready_status: Option<u8>,
+    /// A read-only session's client sent an escape attempt (see
+    /// [`read_only_escape_attempt`]) or a `FunctionCall`. Sticky:
+    /// once set, the relay ends the session and the backend
+    /// connection is discarded, never pooled.
+    read_only_violation: bool,
 }
 
 impl Default for RelayState {
@@ -960,7 +979,26 @@ impl RelayState {
             upstream_at_ready: true,
             client_idle: true,
             ready_status: Some(b'I'),
+            read_only_violation: false,
         }
+    }
+
+    /// Read-only variant: client `Q`/`P` bodies are captured and
+    /// scanned for escape attempts, and client `F` (FunctionCall)
+    /// frames — which carry no SQL text to scan and can invoke
+    /// `set_config` by OID — are violations. The caller pairs this
+    /// with a backend session whose `default_transaction_read_only`
+    /// is on, so plain writes fail in PostgreSQL while every route
+    /// back to a writable transaction is stopped here.
+    pub fn new_read_only() -> Self {
+        let mut state = Self::new();
+        state.client.capture_enabled = true;
+        state
+    }
+
+    /// True when the client attempted to escape read-only mode.
+    pub fn read_only_violation(&self) -> bool {
+        self.read_only_violation
     }
 
     /// Bytes flowing upstream→client.
@@ -968,18 +1006,21 @@ impl RelayState {
         let mut at_ready = self.upstream_at_ready;
         let mut status = self.ready_status;
         let mut idle = self.client_idle;
-        self.up.feed(bytes, None, |tag, first, _| match tag {
-            // ReadyForQuery answers every outstanding client request and
-            // closes the current cycle.
-            b'Z' => {
-                at_ready = true;
-                idle = true;
-                status = first;
+        self.up.feed(bytes, |tag, first, _, _| {
+            match tag {
+                // ReadyForQuery answers every outstanding client request and
+                // closes the current cycle.
+                b'Z' => {
+                    at_ready = true;
+                    idle = true;
+                    status = first;
+                }
+                // Asynchronous frames may arrive at any time and do not
+                // move the session off its boundary.
+                b'N' | b'S' | b'A' => {}
+                _ => at_ready = false,
             }
-            // Asynchronous frames may arrive at any time and do not
-            // move the session off its boundary.
-            b'N' | b'S' | b'A' => {}
-            _ => at_ready = false,
+            false
         });
         self.upstream_at_ready = at_ready;
         self.client_idle = idle;
@@ -990,18 +1031,39 @@ impl RelayState {
     /// `Terminate` frame the number of bytes to forward *before* it is
     /// returned; the frame itself is never forwarded, because
     /// swallowing it is what keeps the backend socket alive for the
-    /// next session of the same key.
+    /// next session of the same key. In a read-only session the same
+    /// stop applies to an escape frame (`Q`/`P` text or `F`): the
+    /// caller must end the session instead of forwarding it.
     pub fn feed_client(&mut self, bytes: &[u8]) -> Option<usize> {
         let mut idle = self.client_idle;
-        let terminated = self.client.feed(bytes, Some(b'X'), |tag, _, _| {
+        let mut violation = self.read_only_violation;
+        let read_only = self.client.capture_enabled;
+        let stopped = self.client.feed(bytes, |tag, _, _, body| {
             // Every frontend message except Terminate starts (or
             // continues) an exchange that only ends at ReadyForQuery.
             if tag != b'X' {
                 idle = false;
             }
+            if tag == b'X' {
+                return true;
+            }
+            if read_only {
+                if tag == b'F' {
+                    violation = true;
+                    return true;
+                }
+                if let Some(body) = body {
+                    if read_only_escape_attempt(body) {
+                        violation = true;
+                        return true;
+                    }
+                }
+            }
+            false
         });
         self.client_idle = idle;
-        terminated
+        self.read_only_violation = violation;
+        stopped
     }
 
     /// True when the upstream sits exactly on a `ReadyForQuery`
@@ -1019,6 +1081,253 @@ impl RelayState {
     pub fn ready_status(&self) -> Option<u8> {
         self.ready_status
     }
+}
+
+/// True when client SQL text (a Simple Query `Q` body or an extended
+/// Parse `P` body) attempts to escape a read-only backend session
+/// (one whose `default_transaction_read_only` the proxy turned on):
+/// re-enabling writes through the transaction-mode GUCs
+/// (`SET`/`SET LOCAL`/`RESET` on `transaction_read_only` or
+/// `default_transaction_read_only`, `set_config` on either name),
+/// `BEGIN`/`START TRANSACTION`/`SET [SESSION] TRANSACTION ...
+/// READ WRITE`, `SESSION CHARACTERISTICS ... READ WRITE`,
+/// `RESET ALL` / `DISCARD` (both restore the boot-value defaults),
+/// `SET SESSION AUTHORIZATION`, or anonymous plpgsql (`DO`) /
+/// procedure calls (`CALL`) as a statement — the one client-side
+/// vehicle for dynamically constructed SQL.
+///
+/// Plain writes (`INSERT`, DDL, data-modifying CTEs, prepared
+/// inserts) are deliberately NOT matched: the backend's read-only
+/// transaction rejects them, which is the enforcement point that
+/// also covers every form the proxy cannot parse. Matching is
+/// over-broad on purpose — the normalized text (lowercase, comments
+/// removed string-aware, whitespace collapsed) is searched anywhere,
+/// string literals included. In a read-only session a false
+/// positive costs one query; a missed escape costs the grant.
+pub(crate) fn read_only_escape_attempt(sql: &[u8]) -> bool {
+    let text = normalize_sql(sql);
+    const ESCAPES: &[&[u8]] = &[
+        b"transaction_read_only",
+        b"session characteristics",
+        b"session authorization",
+        b"read write",
+        b"set_config",
+        b"discard",
+        b"reset all",
+    ];
+    if ESCAPES.iter().any(|needle| contains(&text, needle)) {
+        return true;
+    }
+    // Statement-initial DO/CALL, wherever the statement sits in a
+    // multi-statement text.
+    text.split(|b| *b == b';').any(|segment| {
+        let segment = trim_spaces(segment);
+        starts_word(segment, b"do") || starts_word(segment, b"call")
+    })
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+fn trim_spaces(mut bytes: &[u8]) -> &[u8] {
+    while bytes.first() == Some(&b' ') {
+        bytes = &bytes[1..];
+    }
+    while bytes.last() == Some(&b' ') {
+        bytes = &bytes[..bytes.len() - 1];
+    }
+    bytes
+}
+
+fn starts_word(segment: &[u8], word: &[u8]) -> bool {
+    segment.len() >= word.len()
+        && &segment[..word.len()] == word
+        && segment
+            .get(word.len())
+            .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+}
+
+/// Lowercase SQL with comments removed and whitespace collapsed to
+/// single spaces, string-aware: `--`/`/*` inside `'...'` literals,
+/// `"..."` identifiers, `E'...'` escape strings and `$tag$...$tag$`
+/// dollar-quoted strings do not start comments, and block comments
+/// nest the way PostgreSQL parses them. String contents are kept
+/// (so tokens there still match — over-broad by design, see
+/// [`read_only_escape_attempt`]); comment contents are dropped, so
+/// `READ/*x*/WRITE` normalizes to `read write` while a token that
+/// only appears in a comment does not match.
+fn normalize_sql(sql: &[u8]) -> Vec<u8> {
+    #[derive(PartialEq)]
+    enum Mode {
+        Normal,
+        Str(bool), // escape-string (E'...') when true
+        QuotedIdent,
+        LineComment,
+        BlockComment(u32),
+        // Full delimiter bytes, e.g. b"$$" or b"$tag$".
+        Dollar(Vec<u8>),
+    }
+
+    fn push_byte(out: &mut Vec<u8>, last_space: &mut bool, byte: u8) {
+        let byte = byte.to_ascii_lowercase();
+        if byte.is_ascii_whitespace() {
+            if !*last_space {
+                out.push(b' ');
+                *last_space = true;
+            }
+        } else {
+            out.push(byte);
+            *last_space = false;
+        }
+    }
+
+    fn push_space(out: &mut Vec<u8>, last_space: &mut bool) {
+        if !*last_space {
+            out.push(b' ');
+            *last_space = true;
+        }
+    }
+
+    let mut out: Vec<u8> = Vec::with_capacity(sql.len());
+    let mut last_space = true;
+    let mut mode = Mode::Normal;
+    let mut i = 0usize;
+    while i < sql.len() {
+        // Take the mode out so arms may assign the next one freely;
+        // arms that do nothing reset to Normal by default.
+        let current = std::mem::replace(&mut mode, Mode::Normal);
+        match current {
+            Mode::Normal => {
+                let b = sql[i];
+                if b == b'\'' {
+                    // E'...' escape strings: `e` directly before the
+                    // quote, not as the tail of an identifier.
+                    let escape = i > 0
+                        && sql[i - 1].eq_ignore_ascii_case(&b'e')
+                        && (i < 2 || !(sql[i - 2].is_ascii_alphanumeric() || sql[i - 2] == b'_'));
+                    mode = Mode::Str(escape);
+                    push_byte(&mut out, &mut last_space, b);
+                    i += 1;
+                } else if b == b'"' {
+                    mode = Mode::QuotedIdent;
+                    push_byte(&mut out, &mut last_space, b);
+                    i += 1;
+                } else if b == b'-' && sql.get(i + 1) == Some(&b'-') {
+                    mode = Mode::LineComment;
+                    push_space(&mut out, &mut last_space);
+                    i += 2;
+                } else if b == b'/' && sql.get(i + 1) == Some(&b'*') {
+                    mode = Mode::BlockComment(1);
+                    push_space(&mut out, &mut last_space);
+                    i += 2;
+                } else if b == b'$' {
+                    // Dollar-quote opener: `$`, an identifier-like
+                    // tag not starting with a digit, then `$`.
+                    let mut j = i + 1;
+                    while j < sql.len()
+                        && (sql[j].is_ascii_alphanumeric() || sql[j] == b'_' || sql[j] >= 0x80)
+                    {
+                        j += 1;
+                    }
+                    let tag_starts_with_digit = j > i + 1 && sql[i + 1].is_ascii_digit();
+                    if j < sql.len() && sql[j] == b'$' && !tag_starts_with_digit {
+                        let delimiter = sql[i..=j].to_vec();
+                        for &d in &delimiter {
+                            push_byte(&mut out, &mut last_space, d);
+                        }
+                        mode = Mode::Dollar(delimiter);
+                        i = j + 1;
+                    } else {
+                        push_byte(&mut out, &mut last_space, b);
+                        i += 1;
+                    }
+                } else {
+                    push_byte(&mut out, &mut last_space, b);
+                    i += 1;
+                }
+            }
+            Mode::Str(escape) => {
+                let b = sql[i];
+                if escape && b == b'\\' {
+                    push_byte(&mut out, &mut last_space, b);
+                    if i + 1 < sql.len() {
+                        push_byte(&mut out, &mut last_space, sql[i + 1]);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                    mode = Mode::Str(escape);
+                } else if b == b'\'' && sql.get(i + 1) == Some(&b'\'') {
+                    push_byte(&mut out, &mut last_space, b);
+                    push_byte(&mut out, &mut last_space, b);
+                    i += 2;
+                    mode = Mode::Str(escape);
+                } else if b == b'\'' {
+                    push_byte(&mut out, &mut last_space, b);
+                    i += 1;
+                } else {
+                    push_byte(&mut out, &mut last_space, b);
+                    i += 1;
+                    mode = Mode::Str(escape);
+                }
+            }
+            Mode::QuotedIdent => {
+                let b = sql[i];
+                if b == b'"' && sql.get(i + 1) == Some(&b'"') {
+                    push_byte(&mut out, &mut last_space, b);
+                    push_byte(&mut out, &mut last_space, b);
+                    i += 2;
+                    mode = Mode::QuotedIdent;
+                } else if b == b'"' {
+                    push_byte(&mut out, &mut last_space, b);
+                    i += 1;
+                } else {
+                    push_byte(&mut out, &mut last_space, b);
+                    i += 1;
+                    mode = Mode::QuotedIdent;
+                }
+            }
+            Mode::LineComment => {
+                if sql[i] == b'\n' {
+                    push_byte(&mut out, &mut last_space, b'\n');
+                } else {
+                    mode = Mode::LineComment;
+                }
+                i += 1;
+            }
+            Mode::BlockComment(depth) => {
+                let mut depth = depth;
+                if sql[i] == b'/' && sql.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if sql[i] == b'*' && sql.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+                if depth > 0 {
+                    mode = Mode::BlockComment(depth);
+                }
+            }
+            Mode::Dollar(delimiter) => {
+                if sql[i..].starts_with(delimiter.as_slice()) {
+                    for &d in delimiter.iter() {
+                        push_byte(&mut out, &mut last_space, d);
+                    }
+                    i += delimiter.len();
+                } else {
+                    push_byte(&mut out, &mut last_space, sql[i]);
+                    i += 1;
+                    mode = Mode::Dollar(delimiter);
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1140,6 +1449,149 @@ mod tests {
             }
         }
         assert!(s.reusable());
+    }
+
+    #[test]
+    fn read_only_escape_attempts_are_detected() {
+        // Every route back to a writable transaction in PostgreSQL:
+        // session defaults, transaction-local modes, named-parameter
+        // syntax, set_config, whole-session resets, and anonymous
+        // code blocks a dynamically constructed escape can hide in.
+        for sql in [
+            "SET default_transaction_read_only = off",
+            "SET default_transaction_read_only=off",
+            "set transaction_read_only = 'off'",
+            "SET LOCAL transaction_read_only = off",
+            "SET SESSION transaction_read_only TO DEFAULT",
+            "SET \"transaction_read_only\" = off",
+            "BEGIN READ WRITE",
+            "BEGIN TRANSACTION READ WRITE",
+            "START TRANSACTION READ WRITE",
+            "SET TRANSACTION READ WRITE",
+            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+            "SELECT set_config('transaction_read_only', 'off', false)",
+            "SELECT set_config('default_transaction_' || 'read_only', 'off', false)",
+            "SELECT pg_catalog.set_config('transaction_read_only','off',false)",
+            "RESET ALL",
+            "RESET default_transaction_read_only",
+            "DISCARD ALL",
+            "DISCARD TEMP",
+            "SET SESSION AUTHORIZATION other",
+            "DO $$ BEGIN EXECUTE 'INSERT INTO t VALUES (1)'; END $$",
+            "SELECT 1; DO $$ BEGIN END $$",
+            "CALL some_proc()",
+            // Case, whitespace and comment splits must not matter.
+            "BeGiN\n\tREAD /* mid */ WRITE",
+            "SET/**/default_transaction_read_only=off",
+            "-- lead\nBEGIN READ/**/WRITE",
+            // A string literal must not smuggle the escape past the
+            // comment rules: the `--` here is string content in
+            // PostgreSQL, so the SET after it is real SQL.
+            "SELECT '--'; SET default_transaction_read_only = off",
+            "SELECT '/*'; BEGIN READ/*x*/WRITE",
+            // Doubled quotes stay inside the string; the escape
+            // after the closing quote is still SQL.
+            "SELECT 'it''s -- fine'; SET transaction_read_only=off",
+            // Dollar-quoted content ends at its delimiter; the
+            // statement after it is real SQL again.
+            "SELECT $$--$$; SET transaction_read_only = off",
+            // Escape-string quote handling: \' does not close E'...'.
+            r"SELECT E'\''; SET transaction_read_only = off",
+            // Mode persistence: a `--` inside a string, quoted
+            // identifier or dollar-quote must not swallow the SQL
+            // (and its escape token) that follows it.
+            "SELECT '--', transaction_read_only FROM t",
+            "SELECT \"a--b\", set_config FROM t",
+            "SELECT $$--$$, transaction_read_only FROM t",
+        ] {
+            assert!(
+                read_only_escape_attempt(sql.as_bytes()),
+                "escape not detected: {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_non_escapes_pass() {
+        for sql in [
+            "SELECT 1",
+            "SELECT * FROM t WHERE note = 'read only'",
+            "BEGIN",
+            "BEGIN READ ONLY",
+            "START TRANSACTION READ ONLY",
+            "SET application_name = 'worker'",
+            "SET LOCAL application_name = 'worker'",
+            // Writes are the backend's to reject, not escapes.
+            "INSERT INTO t VALUES (1)",
+            "CREATE TABLE t (x int)",
+            "WITH moved AS (DELETE FROM t RETURNING x) SELECT count(*) FROM moved",
+            // Tokens inside comments are not SQL.
+            "SELECT /* transaction_read_only */ 1",
+            // Block comments nest in PostgreSQL: the token is still
+            // inside the outer comment here.
+            "SELECT /* outer /* inner */ transaction_read_only */ 1",
+            "SELECT 1 -- SET transaction_read_only = off\n",
+            // Identifiers merely containing the trigger words as a
+            // longer word are not the DO/CALL statements.
+            "SELECT * FROM t WHERE doer = 1",
+            "SELECT called_at FROM t",
+        ] {
+            assert!(
+                !read_only_escape_attempt(sql.as_bytes()),
+                "false positive: {sql:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relay_state_read_only_stops_escape_frames() {
+        // Simple-query escape: stop offset is the frame start, the
+        // violation is sticky, and a split frame is still caught
+        // (its earlier chunks were forwarded, but the caller ends
+        // the session and discards the backend connection).
+        let mut s = RelayState::new_read_only();
+        let good = frame(b'Q', b"SELECT 1\0");
+        assert_eq!(s.feed_client(&good), None);
+        assert!(!s.read_only_violation());
+        let evil = frame(b'Q', b"SET default_transaction_read_only = off\0");
+        let mut chunk = good.clone();
+        chunk.extend_from_slice(&evil);
+        chunk.extend_from_slice(&frame(b'Q', b"INSERT INTO t VALUES (1)\0"));
+        let stop = s.feed_client(&chunk).expect("escape frame stops");
+        assert_eq!(stop, good.len(), "forward only the frames before it");
+        assert!(s.read_only_violation());
+
+        // Split across chunks: nothing of the completing chunk may
+        // be forwarded (offset 0), violation still detected.
+        let mut s = RelayState::new_read_only();
+        let evil = frame(b'Q', b"BEGIN READ WRITE\0");
+        let (head, tail) = evil.split_at(evil.len() / 2);
+        assert_eq!(s.feed_client(head), None);
+        assert_eq!(s.feed_client(tail), Some(0));
+        assert!(s.read_only_violation());
+
+        // Extended-protocol Parse bodies are scanned too.
+        let mut s = RelayState::new_read_only();
+        let parse = frame(
+            b'P',
+            b"\0SELECT set_config('transaction_read_only','off',false)\0\0\0",
+        );
+        assert_eq!(s.feed_client(&parse), Some(0));
+        assert!(s.read_only_violation());
+
+        // FunctionCall carries no SQL to scan: violation by tag.
+        let mut s = RelayState::new_read_only();
+        let func = frame(b'F', &[0u8; 10]);
+        assert_eq!(s.feed_client(&func), Some(0));
+        assert!(s.read_only_violation());
+
+        // A read-write session scans nothing.
+        let mut s = RelayState::new();
+        assert_eq!(
+            s.feed_client(&frame(b'Q', b"SET default_transaction_read_only = off\0")),
+            None
+        );
+        assert!(!s.read_only_violation());
     }
 
     #[tokio::test]
