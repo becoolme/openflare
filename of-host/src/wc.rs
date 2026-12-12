@@ -96,6 +96,18 @@ pub struct Entry {
     pub size: usize,
 }
 
+/// Bytes charged against the entry cap and the tenant/global quotas for
+/// one entry: body + stored headers + fixed accounting overhead. Shared
+/// tiers must charge the same size so they cannot admit what the local
+/// store rejects (or charge a different, smaller amount).
+pub fn entry_accounted_size(entry: &Entry) -> usize {
+    entry
+        .body
+        .len()
+        .saturating_add(header_bytes(&entry.headers))
+        .saturating_add(ENTRY_OVERHEAD)
+}
+
 impl Entry {
     pub fn age_seconds(&self, now: SystemTime) -> u64 {
         now.duration_since(self.stored_at)
@@ -638,11 +650,7 @@ impl Store {
 
     /// Store a response variant. Returns true when stored.
     pub fn put(&self, base: &str, entry: Entry) -> bool {
-        let size = entry
-            .body
-            .len()
-            .saturating_add(header_bytes(&entry.headers))
-            .saturating_add(ENTRY_OVERHEAD);
+        let size = entry_accounted_size(&entry);
         if size > MAX_ENTRY_BYTES {
             return false;
         }
@@ -708,10 +716,12 @@ impl Store {
     /// verdict; a shared failure is logged and never fails the response.
     pub async fn put_tiered(&self, base: &str, entry: Entry) -> bool {
         let stored = self.put(base, entry.clone());
-        if let Some(shared) = self.shared.get() {
-            // Upper-tier safety: never replicate an entry the lower tier's
-            // per-entry cap rejects outright.
-            if entry.body.len() <= MAX_ENTRY_BYTES {
+        // Replicate only entries the lower tier admitted. Replicating a
+        // locally rejected entry (oversize, or over the tenant/global
+        // quotas) would let one tenant grow the shared tier past every
+        // per-pod bound.
+        if stored {
+            if let Some(shared) = self.shared.get() {
                 if let Err(error) = shared.put(base, &entry).await {
                     crate::wc_shared::log_shared_failure("put", &error);
                 }
@@ -1862,6 +1872,82 @@ mod tests {
             Lookup::Hit(_)
         ));
         assert_eq!(store.purge_worker_tiered("t", "w").await, 1);
+    }
+
+    #[tokio::test]
+    async fn put_tiered_skips_shared_when_local_rejects() {
+        use crate::wc_shared::{SharedError, SharedTier};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Spy {
+            puts: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SharedTier for Spy {
+            async fn get(
+                &self,
+                _: &str,
+                _: &HeaderMap,
+                _: SystemTime,
+            ) -> Result<Option<Entry>, SharedError> {
+                Ok(None)
+            }
+            async fn put(&self, _: &str, _: &Entry) -> Result<(), SharedError> {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn purge_worker(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Ok(0)
+            }
+            async fn purge_tags(&self, _: &str, _: &[String]) -> Result<usize, SharedError> {
+                Ok(0)
+            }
+            async fn purge_prefix(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Ok(0)
+            }
+            async fn purge_all(&self, _: &str) -> Result<usize, SharedError> {
+                Ok(0)
+            }
+        }
+        let shared = std::sync::Arc::new(Spy {
+            puts: AtomicUsize::new(0),
+        });
+        let store = Store::with_shared(shared.clone());
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/oversize?";
+        // One byte over the per-entry cap: the lower tier rejects it, so
+        // nothing may reach the shared tier.
+        let oversized = Entry {
+            status: StatusCode::OK,
+            version: Version::HTTP_11,
+            headers: vec![],
+            body: Bytes::from(vec![0u8; MAX_ENTRY_BYTES + 1]),
+            stored_at: now(),
+            fresh_for: Duration::from_secs(60),
+            stale_for: Duration::ZERO,
+            swr_for: Duration::ZERO,
+            no_cache: false,
+            vary: vec![],
+            tags: vec![],
+            size: 0,
+        };
+        assert!(!store.put_tiered(base, oversized).await);
+        assert_eq!(shared.puts.load(Ordering::SeqCst), 0);
+        // An admitted entry still replicates exactly once.
+        let small = Entry {
+            status: StatusCode::OK,
+            version: Version::HTTP_11,
+            headers: vec![],
+            body: Bytes::from_static(b"x"),
+            stored_at: now(),
+            fresh_for: Duration::from_secs(60),
+            stale_for: Duration::ZERO,
+            swr_for: Duration::ZERO,
+            no_cache: false,
+            vary: vec![],
+            tags: vec![],
+            size: 0,
+        };
+        assert!(store.put_tiered(base, small).await);
+        assert_eq!(shared.puts.load(Ordering::SeqCst), 1);
     }
 
     #[test]
