@@ -325,6 +325,14 @@ pub struct PgProxyConfig {
     /// Per-binding concurrent session cap.
     #[serde(default = "default_pg_max_sessions_per_binding")]
     pub max_sessions_per_binding: usize,
+    /// Per-tenant concurrent session cap across all of the tenant's
+    /// bindings. Absent -> half of `max_sessions` (rounded up, at
+    /// least 1): one tenant cannot fill the global session semaphore
+    /// and deny every other tenant a session slot (#652). Reusing an
+    /// idle pooled backend connection still counts as a session here;
+    /// this cap bounds proxy sessions, not pool sockets.
+    #[serde(default)]
+    pub max_sessions_per_tenant: Option<usize>,
 }
 
 fn default_pg_connect_timeout_ms() -> u64 {
@@ -364,6 +372,16 @@ pub struct PoolConfig {
     /// Live backend connections this process may hold (idle + in use).
     #[serde(default = "default_pool_max_connections")]
     pub max_connections: usize,
+    /// Live backend connections (idle + in use) one tenant may hold
+    /// across all of its pool keys. Absent -> half of
+    /// `max_connections` (rounded up, at least 1): one binding/tenant
+    /// can then never exhaust the shared pool — with the defaults
+    /// (8 connections, 8 sessions per binding) a single tenant holds
+    /// at most 4 backend sockets and the rest stays available to
+    /// other tenants (#652). Reusing one of the tenant's own idle
+    /// sockets does not need a new slot and is not blocked by this cap.
+    #[serde(default)]
+    pub max_connections_per_tenant: Option<usize>,
     /// How long an acquisition may queue before it is denied.
     #[serde(default = "default_pool_acquire_timeout_ms")]
     pub acquire_timeout_ms: u64,
@@ -427,11 +445,62 @@ impl PoolConfig {
             2_592_000_000,
             err
         );
+        if let Some(per_tenant) = self.max_connections_per_tenant {
+            // A share above the pool itself is a typo (or a request to
+            // re-enable single-tenant exhaustion): fail closed instead
+            // of silently clamping to `max_connections`.
+            if per_tenant == 0
+                || per_tenant > POOL_MAX_CONNECTIONS_CAP
+                || per_tenant > self.max_connections
+            {
+                return Err(ConfigError::Invalid(
+                    "hyperdrive.pool.maxConnectionsPerTenant",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Effective per-tenant pool share: the configured value, or half
+    /// of `max_connections` rounded up (at least 1) when unset.
+    pub fn effective_max_connections_per_tenant(&self) -> usize {
+        self.max_connections_per_tenant
+            .unwrap_or_else(|| (self.max_connections.saturating_add(1)) / 2)
+            .clamp(1, self.max_connections.max(1))
     }
 }
 
 impl PgProxyConfig {
+    /// Effective per-tenant session share: the configured value, or
+    /// half of `max_sessions` rounded up (at least 1) when unset.
+    pub fn effective_max_sessions_per_tenant(&self) -> usize {
+        self.max_sessions_per_tenant
+            .unwrap_or_else(|| (self.max_sessions.saturating_add(1)) / 2)
+            .clamp(1, self.max_sessions.max(1))
+    }
+
+    /// Fail-closed bounds for the session caps. A zero cap would deny
+    /// every session; a per-tenant share above the global cap is a
+    /// typo, not a reservation.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        use of_securefs::ensure_range;
+        let err = |m: &'static str| Err(ConfigError::Invalid(m));
+        ensure_range!(self.max_sessions, "pgProxy.maxSessions", 1, 100_000, err);
+        ensure_range!(
+            self.max_sessions_per_binding,
+            "pgProxy.maxSessionsPerBinding",
+            1,
+            100_000,
+            err
+        );
+        if let Some(per_tenant) = self.max_sessions_per_tenant {
+            if per_tenant == 0 || per_tenant > self.max_sessions {
+                return Err(ConfigError::Invalid("pgProxy.maxSessionsPerTenant"));
+            }
+        }
+        Ok(())
+    }
+
     /// Loopback listen is a hard invariant — the preamble is an
     /// authenticated channel only because it can never face tenants
     /// or other pods directly.
@@ -724,6 +793,9 @@ impl ProviderConfig {
                 return Err(ConfigError::Invalid("hyperdrive requires pgProxy"));
             }
             hd.pool.validate()?;
+        }
+        if let Some(px) = &self.pg_proxy {
+            px.validate()?;
         }
         if self.pg_proxy.is_some() && self.pg.is_none() {
             // The proxy resolves upstream credentials from `[pg]`.

@@ -419,10 +419,11 @@ preview.
 - **Secrets.** Secret values are tenant-scoped, not version-scoped, so a
   preview never receives them: preview admission refuses a version that
   declares a `secret` or `secretsStore` binding, `to_desired` strips
-  both from the preview instance, and the snapshot validator refuses a
-  preview that carries either. Code that requires a secret in preview
-  must handle it being absent. (Tenant secrets are still available to
-  the production version only.)
+  both from the preview instance, the snapshot validator refuses a
+  preview that carries either, and the config renderer refuses to
+  resolve either for a preview instance. Code that requires a secret
+  in preview must handle it being absent. (Tenant secrets are still
+  available to the production version only.)
 - **Data bindings are shared.** KV, R2, D1, Hyperdrive/PG, queues,
   Vectorize and cross-worker Durable Object bindings resolve to the same
   tenant resources for a preview as for production. There is no

@@ -3739,6 +3739,12 @@ pub fn resolve_tenant_env(
     let mut env = std::collections::BTreeMap::new();
     for worker in &tenant.workers {
         for binding in &worker.bindings {
+            // PREVIEW: same boundary as the capnp renderer — the stub
+            // env path must never resolve a tenant secret into a
+            // preview instance, whichever binding variant carries it.
+            if worker.preview.is_some() && binding.delivers_tenant_secret() {
+                return Err(ConfigError::Identifier("previewSecretBinding"));
+            }
             match binding {
                 snapshot_protocol::compute_desired::BindingDesired::Var(var) => {
                     resolve_var(vars, &tenant.tenant_id, &var.var_ref)?;
@@ -3972,6 +3978,15 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
         }
         let mut names = HashSet::new();
         for binding in &worker.bindings {
+            // PREVIEW: tenant secrets are not version-scoped, so a
+            // preview instance must never resolve one — re-checked at
+            // render depth (defense in depth behind compute.desired
+            // validation and of-local preview admission). Both the
+            // direct `secret` binding and the `secretsStore` stub
+            // deliver the tenant secret value.
+            if worker.preview.is_some() && binding.delivers_tenant_secret() {
+                return Err(ConfigError::Identifier("previewSecretBinding"));
+            }
             if !valid_binding_name(binding.name()) || !names.insert(binding.name()) {
                 return Err(ConfigError::Identifier("bindingName"));
             }

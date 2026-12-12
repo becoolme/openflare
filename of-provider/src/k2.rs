@@ -3,8 +3,9 @@
 //! Same responsibilities as D1/queue: authenticate (signed props ->
 //! Authorizer) -> map `bindingId` to `streamId` from the signed desired
 //! state (the Worker cannot choose a stream) -> validate the CF K2
-//! `send()` contract (record <=1MB, batch <=5MB, headers shape) ->
-//! forward to the of-sql internal wire (`/streams/{id}/produce`).
+//! `send()` contract (record <=1MB, batch <=5MB and <=10k records,
+//! headers shape) -> forward to the of-sql internal wire
+//! (`/streams/{id}/produce`).
 //!
 //! The inbound wire is JSON `{records:[{content:<base64>,headers?}]}`
 //! (the shim base64s binary content); the of-sql wire hex-encodes.
@@ -25,6 +26,11 @@ use std::time::Duration;
 /// CF K2 public limits (docs): record <=1MB, batch total <=5MB.
 pub const K2_RECORD_MAX_BYTES: usize = 1_000_000;
 pub const K2_BATCH_MAX_BYTES: usize = 5_000_000;
+/// Local hardening: CF K2 has no record-count limit, but one produce
+/// transaction inserts one row per record. Mirror of-sql's
+/// `k2::BATCH_MAX_RECORDS` (the consume ceiling) so a body of empty
+/// records cannot force an unbounded number of inserts.
+pub const K2_BATCH_MAX_RECORDS: usize = 10_000;
 /// Header bounds mirrored from of-sql (K2_HEADER_*).
 pub const K2_HEADERS_MAX: usize = 64;
 pub const K2_HEADER_KV_MAX_BYTES: usize = 1024;
@@ -88,6 +94,18 @@ pub fn validate_send_body(body: &[u8]) -> Result<serde_json::Value, (u16, serde_
             error_json(
                 "INVALID_BATCH",
                 "send batch must contain at least one record",
+                false,
+            ),
+        ));
+    }
+    // Refuse the count before sizing the wire vector or decoding any
+    // record: a small body can hold a very large number of empty records.
+    if req.records.len() > K2_BATCH_MAX_RECORDS {
+        return Err((
+            413,
+            error_json(
+                "BATCH_TOO_LARGE",
+                &format!("record batch exceeds the {K2_BATCH_MAX_RECORDS}-record limit"),
                 false,
             ),
         ));

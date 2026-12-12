@@ -169,6 +169,12 @@ impl S3Store {
         // download is bounded by progress, not by wall-clock time).
         let client = Client::builder()
             .connect_timeout(cfg.timeout.min(Duration::from_secs(5)))
+            // Redirects are never followed: a backend (or an intermediary that
+            // can return its responses) chooses the Location, and following it
+            // would send the signed request -- including a 307/308 upload body
+            // -- to an address it picked. This also keeps an internal response
+            // from being returned as object data.
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|_| StoreError::unavailable(false, "reqwest client build"))?;
         let signer = Signer {
