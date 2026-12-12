@@ -5,6 +5,8 @@
 //! real paths are redirected into a temp root.
 #[path = "../../test-support/deploy_tomls.rs"]
 mod deploy_tomls;
+#[path = "../../test-support/example_trusted_keys.rs"]
+mod example_trusted_keys;
 use std::path::{Path, PathBuf};
 
 /// Valid Ed25519 public key (base64) — same fixture the deploy TOMLs use.
@@ -45,6 +47,7 @@ fn host_text(raw: &str, root: &Path) -> String {
     // Mixing both passes would rewrite `/data` inside an example's own
     // `__OF_ROOT__/provider/data/...` path.
     if raw.contains("__OF_ROOT__") {
+        let operator_key = example_trusted_keys::operator_key();
         return raw
             // Socket relocation: of init renders workDir / the geoip
             // pin from the sockroot tree — substitute the
@@ -56,8 +59,8 @@ fn host_text(raw: &str, root: &Path) -> String {
             .replace("__OF_ROOT__/provider/listeners", "/of-test/listeners")
             .replace("__OF_BACKEND_SOCK__", "/of-test/listeners")
             .replace("__OF_CELL__", "cell-1")
-            .replace("__OF_KEY_ID__", "deploy-key")
-            .replace("__OF_PUBKEY__", DEPLOY_PUBLIC_KEY)
+            .replace("__OF_KEY_ID__", &operator_key.key_id)
+            .replace("__OF_PUBKEY__", &operator_key.public_key)
             .replace("__OF_LISTEN__", "127.0.0.1:18080")
             .replace("__OF_CONTROL__", "127.0.0.1:19091")
             .replace("__OF_METRICS__", "127.0.0.1:19093")
