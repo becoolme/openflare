@@ -40,3 +40,30 @@ fn s3_endpoint_must_be_https_unless_loopback_or_dev() {
         .validate()
         .is_ok());
 }
+
+#[test]
+fn body_read_timeout_defaults_and_is_bounded() {
+    let default = cfg("backend = \"none\"\nallowDevBackend = true");
+    assert_eq!(default.body_read_timeout_ms, 30_000);
+    assert!(default.validate().is_ok());
+
+    let with = |ms: u64| {
+        toml::from_str::<of_sql::service::ServiceConfig>(&format!(
+            r#"
+dbRoot = "/tmp/of-sql-rv72"
+listenTcp = "127.0.0.1:8090"
+bookmarkSecretFile = "/tmp/b"
+authSecretFile = "/tmp/a"
+bodyReadTimeoutMs = {ms}
+[persistence]
+backend = "none"
+allowDevBackend = true
+"#
+        ))
+        .unwrap()
+    };
+    assert!(with(0).validate().is_err());
+    assert!(with(99).validate().is_err());
+    assert!(with(100).validate().is_ok());
+    assert!(with(300_001).validate().is_err());
+}

@@ -140,6 +140,9 @@ async fn run() -> ExitCode {
         .with_auth(ServiceAuth::new(auth_secret))
         .with_permits(config.global_concurrency)
         .with_body_max(config.body_max_bytes)
+        .with_body_read_timeout(std::time::Duration::from_millis(
+            config.body_read_timeout_ms,
+        ))
         .with_transfer(
             std::time::Duration::from_millis(config.transfer_deadline_ms),
             config.transfer_max_bytes,
