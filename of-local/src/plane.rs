@@ -71,6 +71,31 @@ pub fn validate_token(token: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a URL host names loopback: `localhost` or a `*.localhost`
+/// name, or a loopback IP literal (IPv4 or IPv6).
+fn is_loopback_host(host: &str) -> bool {
+    let host = host.trim_matches(|c| c == '[' || c == ']');
+    let lower = host.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+        || host
+            .parse::<std::net::Ipv6Addr>()
+            .map(|ip| ip.is_loopback())
+            .unwrap_or(false)
+}
+
+/// Whether a plane URL targets a loopback host. Loopback plane traffic
+/// must go direct, never through a proxy (see `plane_http_builder`).
+pub fn plane_url_is_loopback(raw: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .map(|url| url.host_str().is_some_and(is_loopback_host))
+        .unwrap_or(false)
+}
+
 /// Validate and normalize a control-plane base URL. HTTP is loopback-only;
 /// HTTPS is required elsewhere so bearer credentials are never sent in
 /// plaintext across a network boundary.
@@ -90,18 +115,7 @@ pub fn validate_plane_url(raw: &str) -> Result<String, String> {
     }
     if url.scheme() == "http" {
         let host = url.host_str().ok_or("plane url requires a host")?;
-        let loopback = host == "localhost"
-            || host.ends_with(".localhost")
-            || host
-                .parse::<std::net::Ipv4Addr>()
-                .map(|ip| ip.is_loopback())
-                .unwrap_or(false)
-            || host
-                .trim_matches(|c| c == '[' || c == ']')
-                .parse::<std::net::Ipv6Addr>()
-                .map(|ip| ip.is_loopback())
-                .unwrap_or(false);
-        if !loopback {
+        if !is_loopback_host(host) {
             return Err(
                 "plain http plane urls are loopback-only; use https or tunnel to 127.0.0.1".into(),
             );
@@ -406,23 +420,43 @@ pub struct PlaneClient {
     stream_http: reqwest::Client,
 }
 
+/// Shared builder for both plane clients, so the proxy policy below
+/// cannot drift between the REST client and the SSE client.
+///
+/// Loopback targets bypass system proxies entirely. Plaintext HTTP is
+/// accepted for loopback only because that traffic never leaves the
+/// machine; reqwest's default system-proxy selection would otherwise
+/// send it, `Authorization: Bearer <token>` included, to whatever
+/// `HTTP_PROXY`/`ALL_PROXY` selects when `NO_PROXY` does not cover the
+/// loopback host, handing the token to the proxy in plaintext. A
+/// loopback HTTPS endpoint (direct, or an SSH/TLS tunnel exposed on
+/// loopback) likewise has no business traversing a proxy. Remote
+/// HTTPS targets keep the system proxy: the CONNECT tunnel exposes
+/// only the destination to the proxy, and TLS protects the bearer
+/// token end to end.
+fn plane_http_builder(bypass_proxy: bool) -> reqwest::ClientBuilder {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .user_agent(concat!("of/", env!("CARGO_PKG_VERSION")));
+    if bypass_proxy {
+        builder = builder.no_proxy();
+    }
+    builder
+}
+
 impl PlaneClient {
     pub fn new(profile: &PlaneProfile) -> Result<Self, String> {
         let base = validate_plane_url(&profile.url)?;
         validate_token(&profile.token)?;
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
+        let bypass_proxy = plane_url_is_loopback(&base);
+        let http = plane_http_builder(bypass_proxy)
             .timeout(Duration::from_secs(60))
-            .user_agent(concat!("of/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("build http client: {e}"))?;
         // SSE is a long-lived response by design. It must not inherit the
         // 60 second whole-request timeout used for ordinary REST calls.
-        let stream_http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(10))
-            .user_agent(concat!("of/", env!("CARGO_PKG_VERSION")))
+        let stream_http = plane_http_builder(bypass_proxy)
             .build()
             .map_err(|e| format!("build streaming http client: {e}"))?;
         Ok(Self {
@@ -3527,6 +3561,32 @@ mod tests {
         assert!(validate_plane_url("https://user@plane.example.com").is_err());
         assert!(validate_plane_url("https://plane.example.com/api").is_err());
         assert!(validate_plane_url("ftp://127.0.0.1").is_err());
+    }
+
+    #[test]
+    fn plane_url_loopback_classification_covers_proxy_bypass() {
+        // Loopback targets must bypass environment proxies (#552): any
+        // of these shapes routed through HTTP_PROXY would expose the
+        // bearer token to the proxy.
+        for url in [
+            "http://127.0.0.1:8787",
+            "http://127.0.0.2:8787",
+            "http://[::1]:8787",
+            "http://localhost:8787",
+            "http://app.localhost:8787",
+            "https://127.0.0.1:8443",
+            "https://localhost:8443",
+        ] {
+            assert!(plane_url_is_loopback(url), "{url} must bypass proxies");
+        }
+        for url in [
+            "https://plane.example.com",
+            "https://127.0.0.1.example.com",
+            "http://plane.example.com",
+            "not a url",
+        ] {
+            assert!(!plane_url_is_loopback(url), "{url} must keep proxy rules");
+        }
     }
 
     #[test]
