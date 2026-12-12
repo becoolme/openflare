@@ -10,7 +10,7 @@ drainTimeoutMs = 30000
 [desired]
 path = "__OF_ROOT__/pods/pod-0/envelope.json"           # reads the same signed envelope as of-host
 trustedKeys = [
-  { keyId = "bf29c9743adb0a97f43ae4bc", publicKey = "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=" },
+  { keyId = "__OF_KEY_ID__", publicKey = "__OF_PUBKEY__" },  # rendered at deploy time
 ]
 reloadMs = 1000
 graceVersions = 1
