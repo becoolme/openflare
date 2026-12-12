@@ -91,7 +91,10 @@ pub async fn store(
         input.response_headers,
         input.uri.path(),
     );
-    if policy.bypass || input.body.len() > crate::wc::MAX_ENTRY_BYTES {
+    if crate::wc::request_no_store(input.request_headers)
+        || policy.bypass
+        || input.body.len() > crate::wc::MAX_ENTRY_BYTES
+    {
         return false;
     }
     let Some(headers) = crate::wc::storable_headers(input.response_headers) else {
@@ -228,6 +231,54 @@ mod tests {
             )
             .await
         );
+    }
+
+    #[tokio::test]
+    async fn request_no_store_is_not_stored_but_no_cache_is() {
+        let cache = crate::wc::Store::new();
+        let uri: Uri = "/nc".parse().unwrap();
+        let resp = headers(&[("cache-control", "max-age=60")]);
+
+        let no_store = headers(&[("cache-control", "no-store")]);
+        assert!(
+            !store(
+                &cache,
+                &scope("api"),
+                StoreInput {
+                    method: &Method::GET,
+                    uri: &uri,
+                    request_headers: &no_store,
+                    status: StatusCode::OK,
+                    version: Version::HTTP_11,
+                    response_headers: &resp,
+                    body: Bytes::from_static(b"no-store"),
+                },
+                SystemTime::now(),
+            )
+            .await
+        );
+        assert_eq!(cache.stats().0, 0, "request no-store forbids storage");
+
+        let no_cache = headers(&[("cache-control", "no-cache")]);
+        assert!(
+            store(
+                &cache,
+                &scope("api"),
+                StoreInput {
+                    method: &Method::GET,
+                    uri: &uri,
+                    request_headers: &no_cache,
+                    status: StatusCode::OK,
+                    version: Version::HTTP_11,
+                    response_headers: &resp,
+                    body: Bytes::from_static(b"no-cache"),
+                },
+                SystemTime::now(),
+            )
+            .await,
+            "request no-cache bypasses lookup but remains storable"
+        );
+        assert_eq!(cache.stats().0, 1);
     }
 
     #[tokio::test]
