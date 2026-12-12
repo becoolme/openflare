@@ -15,7 +15,7 @@ import avifDecWasmBytes from "../third_party/jsquash/avif/avif_dec.wasm";
 import avifEncFactory from "../third_party/jsquash/avif/avif_enc.js";
 import avifEncWasmBytes from "../third_party/jsquash/avif/avif_enc.wasm";
 import { decodeBmp, decodeGif } from "./images-decode.js";
-import { EngineError } from "./images-wire.js";
+import { EngineError, IMAGES_TRANSFORM_MAX_PIXELS, sniffImage } from "./images-wire.js";
 export { EngineError };
 if (typeof globalThis.ImageData === "undefined") {
     globalThis.ImageData = class {
@@ -79,7 +79,16 @@ function frame(data, width, height) {
         height
     };
 }
-export async function decodeImage(bytes, format) {
+export async function decodeImage(bytes, format, maxPixels = IMAGES_TRANSFORM_MAX_PIXELS) {
+    const declared = sniffImage(bytes);
+    if (declared && declared.format === format) {
+        if (declared.width <= 0 || declared.height <= 0) {
+            throw new EngineError(9420, `images: ${format} header has no usable dimensions`);
+        }
+        if (declared.width * declared.height > maxPixels) {
+            throw new EngineError(9401, `images: ${format} source exceeds the transform pixel cap`);
+        }
+    }
     await ensureEngine();
     let out;
     switch(format){
@@ -96,16 +105,22 @@ export async function decodeImage(bytes, format) {
             out = avifDec.decode(bytes, 8);
             break;
         case "gif":
-            out = decodeGif(bytes);
+            out = decodeGif(bytes, maxPixels);
             break;
         case "bmp":
-            out = decodeBmp(bytes);
+            out = decodeBmp(bytes, maxPixels);
             break;
         default:
             throw new EngineError(9401, `images: ${format} decode is not supported by the vendored engine`);
     }
     if (!out || !(out.data instanceof Uint8ClampedArray)) {
         throw new EngineError(9420, `images: ${format} decode failed (corrupt or unsupported variant)`);
+    }
+    if (!out.width || !out.height) {
+        throw new EngineError(9420, `images: ${format} decode produced an empty frame`);
+    }
+    if (out.width * out.height > maxPixels) {
+        throw new EngineError(9401, `images: ${format} decoded frame exceeds the transform pixel cap`);
     }
     return out;
 }

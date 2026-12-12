@@ -21,6 +21,7 @@ import {
   sniffSvg,
   IMAGES_BODY_MAX_BYTES,
   IMAGES_MAX_PIXELS,
+  IMAGES_TRANSFORM_MAX_PIXELS,
 } from "./images-wire.js";
 import {
   EngineError,
@@ -32,7 +33,6 @@ import {
 } from "./images-engine.js";
 import {
   applyTransforms,
-  IMAGES_TRANSFORM_MAX_PIXELS,
 } from "./images-transform.js";
 import {
   attachMetadata,
@@ -65,7 +65,14 @@ function wireError(e: unknown): Response {
 
 /** Decode a multipart file field into an RGBA frame, or throw a typed
  * EngineError. Returns the sniffed container format alongside — the
- * caller needs it for anim/multi-frame policy. */
+ * caller needs it for anim/multi-frame policy.
+ *
+ * The header dimensions are checked against the transform pixel cap
+ * before `decodeImage` runs: every codec allocates a full
+ * `width*height*4` RGBA frame up front, so a small compressed file
+ * declaring huge dimensions has to be refused before that allocation.
+ * Headers without usable dimensions fail closed — an unbounded decode
+ * is exactly the allocation this guard exists to prevent. */
 async function decodeField(
   file: File,
   what: string,
@@ -84,9 +91,18 @@ async function decodeField(
   if (!DECODE_FORMATS.has(sniffed.format)) {
     throw new EngineError(9401, `images: ${what} format ${sniffed.format} has no vendored decoder`);
   }
+  if (sniffed.width <= 0 || sniffed.height <= 0) {
+    throw new EngineError(9420, `images: ${what} header has no usable dimensions`);
+  }
+  if (sniffed.width * sniffed.height > IMAGES_TRANSFORM_MAX_PIXELS) {
+    throw new EngineError(
+      9401,
+      `images: ${what} exceeds the transform pixel cap before decode`,
+    );
+  }
   let frame: ImageDataLike;
   try {
-    frame = await decodeImage(bytes, sniffed.format);
+    frame = await decodeImage(bytes, sniffed.format, IMAGES_TRANSFORM_MAX_PIXELS);
   } catch (e) {
     // Codec-level failures (corrupt payload on a sniffed format)
     // surface as the same 9420 class upstream publishes.

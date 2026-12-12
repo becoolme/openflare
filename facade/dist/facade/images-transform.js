@@ -1,5 +1,5 @@
+import { IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
 import { EngineError, adjustImage, blurImage, cropImage, drawImage, flipImage, padImage, parseColor, resizeExact, rotateImage, sharpenImage, gaussianSharpenImage } from "./images-engine.js";
-export const IMAGES_TRANSFORM_MAX_PIXELS = 16_000_000;
 const MAX_DRAW_IMAGES = 16;
 const TRANSFORM_KEYS = new Set([
     "imageIndex",
