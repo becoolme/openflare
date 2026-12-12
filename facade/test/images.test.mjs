@@ -85,6 +85,22 @@ function avif({ width = 8, height = 8 } = {}) {
   return buf;
 }
 
+function avifDecoy({ width, height }) {
+  // ftyp "avif", a 1x1 `ispe` (as if inside a `free` box), then the
+  // real `ispe` with the canvas dims.
+  const buf = new Uint8Array(52);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(4, 0x66747970); // ftyp
+  dv.setUint32(8, 0x61766966); // avif
+  dv.setUint32(16, 0x69737065); // decoy "ispe" (off=12)
+  dv.setUint32(24, 1);
+  dv.setUint32(28, 1);
+  dv.setUint32(36, 0x69737065); // real "ispe" (off=32)
+  dv.setUint32(44, width);
+  dv.setUint32(48, height);
+  return buf;
+}
+
 function post(pathname, fields) {
   const form = new FormData();
   for (const [k, v] of Object.entries(fields)) {
@@ -106,6 +122,15 @@ function errCode(resp) {
   const m = /err=(\d+)/.exec(resp.headers.get("cf-images-binding") ?? "");
   return m ? Number(m[1]) : null;
 }
+
+test("sniffImage AVIF takes the largest ispe and tolerates a tail match", () => {
+  assert.deepEqual(sniffImage(avifDecoy({ width: 5000, height: 4000 })), {
+    format: "avif", width: 5000, height: 4000,
+  });
+  // `ispe` whose dims would run past the end: no RangeError, no dims.
+  const cut = avif({ width: 9, height: 9 }).slice(0, 30);
+  assert.deepEqual(sniffImage(cut), { format: "avif", width: 0, height: 0 });
+});
 
 test("sniffImage parses PNG/GIF/JPEG/WebP dimensions", () => {
   assert.deepEqual(sniffImage(png({ width: 640, height: 480 })), {
@@ -280,6 +305,9 @@ test("transform: declared dimensions over the transform cap are rejected before 
     jpeg: jpeg({ width: 60000, height: 40000 }),
     webp: webpVp8x({ width: 16384, height: 16384 }),
     avif: avif({ width: 60000, height: 60000 }),
+    // A decoy 1x1 `ispe` ahead of the real one must not hide the
+    // over-cap canvas from the pre-decode check.
+    avifDecoy: avifDecoy({ width: 16384, height: 16384 }),
     gif: gifBomb,
   };
   for (const [format, bytes] of Object.entries(cases)) {
