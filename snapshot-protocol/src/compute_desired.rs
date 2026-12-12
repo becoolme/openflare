@@ -2066,9 +2066,9 @@ pub enum DesiredError {
     #[error("preview instance must not declare side effects")]
     PreviewSideEffects,
 
-    /// PREVIEW: a preview instance declared a tenant secret binding —
-    /// secrets are not version-scoped, so a preview must never receive
-    /// the serving version's secret values.
+    /// PREVIEW: a preview instance declared a tenant secret or
+    /// secrets-store binding — secrets are not version-scoped, so a
+    /// preview must never receive the serving version's secret values.
     #[error("preview instance must not bind secrets")]
     PreviewSecretBinding,
 
@@ -2312,11 +2312,15 @@ impl ComputeDesired {
                 {
                     return Err(DesiredError::PreviewSideEffects);
                 }
-                if worker
-                    .bindings
-                    .iter()
-                    .any(|b| matches!(b, BindingDesired::Secret(_)))
-                {
+                // Both variants resolve the tenant secret map: `secret`
+                // injects the value directly and `secretsStore` exposes
+                // it through the per-worker `SecretsStoreSecret` stub.
+                if worker.bindings.iter().any(|b| {
+                    matches!(
+                        b,
+                        BindingDesired::Secret(_) | BindingDesired::SecretsStore(_)
+                    )
+                }) {
                     return Err(DesiredError::PreviewSecretBinding);
                 }
                 let count = previews_per_worker
@@ -5923,6 +5927,19 @@ mod tests {
                     v["tenants"][0]["workers"][2]["bindings"] = json!([
                         {"type": "secret", "name": "API_TOKEN", "secretRef": "sec:x:tok"}
                     ])
+                }),
+                "DESIRED_PREVIEW_SECRET_BINDING",
+            ),
+            (
+                "no-secrets-store",
+                Box::new(|v| {
+                    v["tenants"][0]["workers"][2]["bindings"] = json!([{
+                        "type": "secretsStore",
+                        "name": "API_KEY",
+                        "storeId": "default",
+                        "secretName": "api-key",
+                        "secretRef": "secrets-store:default:api-key"
+                    }])
                 }),
                 "DESIRED_PREVIEW_SECRET_BINDING",
             ),

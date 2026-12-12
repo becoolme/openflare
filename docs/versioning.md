@@ -92,7 +92,8 @@ tenant fragment of `compute.desired`:
   a converge never churns sockets; short, because the id ends up in a
   `<gen>-N/sock/<id>.sock` path);
 - `activeVersion` = the preview version id + bundle digest + compat;
-- `bindings` = the version's bindings **minus every `secret` binding**;
+- `bindings` = the version's bindings **minus every `secret` and
+  `secretsStore` binding**;
 - `routes` = empty (the host derives the preview hostname);
 - `crons`, `queueConsumers`, `workflows`, `tails`, `streamingTails`,
   `durableObjectClasses` = empty;
@@ -100,9 +101,9 @@ tenant fragment of `compute.desired`:
 
 The `preview` marker is a typed protocol field (not a naming
 convention). `compute.desired` validation refuses any snapshot where a
-preview instance carries routes, side effects, secret bindings, a
-version id different from its `activeVersion`, a target outside the
-tenant, a chain of previews, or more than
+preview instance carries routes, side effects, secret or secrets-store
+bindings, a version id different from its `activeVersion`, a target
+outside the tenant, a chain of previews, or more than
 `MAX_PREVIEWS_PER_WORKER` (4) instances per producer. Older cells reject
 the new field via `deny_unknown_fields` — fail closed, never served as
 production.
@@ -416,11 +417,12 @@ preview.
 ## Security boundaries (MVP)
 
 - **Secrets.** Secret values are tenant-scoped, not version-scoped, so a
-  preview never receives them: `to_desired` strips every `secret`
-  binding from the preview instance and the snapshot validator refuses a
-  preview that carries one. Code that requires a secret in preview must
-  handle it being absent. (Tenant secrets are still available to the
-  production version only.)
+  preview never receives them: preview admission refuses a version that
+  declares a `secret` or `secretsStore` binding, `to_desired` strips
+  both from the preview instance, and the snapshot validator refuses a
+  preview that carries either. Code that requires a secret in preview
+  must handle it being absent. (Tenant secrets are still available to
+  the production version only.)
 - **Data bindings are shared.** KV, R2, D1, Hyperdrive/PG, queues,
   Vectorize and cross-worker Durable Object bindings resolve to the same
   tenant resources for a preview as for production. There is no
@@ -498,8 +500,10 @@ real browsers needs, in addition:
   currently serving version.
 - Preview refuses versions that declare durable objects or workflows
   (no version-isolated storage yet).
+- Preview refuses versions that declare `secret` or `secretsStore`
+  bindings: both resolve tenant secrets, which are not version-scoped.
 - Preview never receives tenant secrets, and a snapshot whose preview
-  instance carries a secret binding is rejected.
+  instance carries either binding type is rejected.
 - Promote refuses a version whose bundle object was removed.
 - A worker with a dangling `activeVersionId` still fails desired
   validation; it is never silently skipped.
