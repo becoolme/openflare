@@ -236,6 +236,12 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
         // MIG-8: whether the tenant installed ≥1 generation — a
         // converging verdict only gates the pod while this is false.
         let mut ever_served = false;
+        // Route gate: the ingress tracks routes but has never published
+        // any for this tenant. Like a never-served tenant, this gates
+        // the pod — `ever_served` turns true at install, BEFORE the
+        // converge loop publishes routes, so it alone would let the pod
+        // report ready while every request still 404s `unknown_host`.
+        let mut never_routed = false;
         let verdict = match registry.get(tenant_id) {
             Some(rt) => {
                 ever_served = rt.ever_served();
@@ -279,6 +285,10 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
                             // Installed and open, but the converge loop
                             // has not published its routes yet — still
                             // converging, never a tenant failure.
+                            never_routed = inner
+                                .published_routes
+                                .as_ref()
+                                .is_some_and(|p| !p.contains_key(tenant_id));
                             Verdict::Converging
                         } else if matches!(state, TenantState::Ready) && open && loaded {
                             Verdict::Serving
@@ -328,8 +338,9 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
                 // served tenant switching/draining between
                 // generations is a tenant-level gap — the pod stays
                 // ready and the per-worker line still reports
-                // `workers-not-ready` for its own requests.
-                if !ever_served {
+                // `workers-not-ready` for its own requests. A tenant
+                // whose routes were never published gates the pod too.
+                if !ever_served || never_routed {
                     pending = true;
                 }
                 (false, Some("workers-not-ready".to_string()))

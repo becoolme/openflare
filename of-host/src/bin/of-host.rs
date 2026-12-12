@@ -1137,20 +1137,27 @@ fn converge_once(
             // expected spec are published, so `of dev`'s ready line and
             // the controller's EndpointSlice never outrun the ingress.
             // The expected digest is stable here — only converge (this
-            // thread) changes it.
+            // thread) changes it. A tenant whose routes were withheld this
+            // pass keeps its previous entry: the ingress still serves the
+            // table published for that older spec, and readyz uses the
+            // entry's presence to tell a switch (pod stays ready) from a
+            // cold start whose routes were never published (pod pending).
             let registry = host.registry();
+            let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
+            let previous = st.published_routes.take().unwrap_or_default();
             let published = routes_ready
                 .iter()
-                .filter(|(_, ready)| **ready)
-                .filter_map(|(tenant_id, _)| {
-                    let digest = registry.get(tenant_id)?.expected_digest()?;
+                .filter_map(|(tenant_id, ready)| {
+                    let digest = if *ready {
+                        registry.get(tenant_id)?.expected_digest()?
+                    } else {
+                        previous.get(tenant_id)?.clone()
+                    };
                     Some((tenant_id.clone(), digest))
                 })
                 .collect();
-            ctx.status
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .published_routes = Some(published);
+            st.published_routes = Some(published);
+            drop(st);
             if let Some(network_ingress) = &ctx.network_ingress {
                 network_ingress.apply(of_host::network_ingress::NetworkRoutes::from_desired(
                     &effective,

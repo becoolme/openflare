@@ -349,9 +349,14 @@ async fn readyz_waits_for_route_publication() {
     );
     assert!(view.tenant_failures.is_empty(), "{view:?}");
     assert!(!view.workers[0].ready, "{view:?}");
-    // Routes published for an older spec do not count.
+    // Routes published for an older spec do not count for the worker,
+    // but they are live (a switch, not a cold start): the pod stays
+    // ready per MIG-8 while the worker line reports not ready.
     set(&rig, Some(&[("team-a", "stale-digest")]));
-    assert!(!readyz_view(&rig.status, &rig.registry).ready);
+    let view = readyz_view(&rig.status, &rig.registry);
+    assert!(view.ready, "{view:?}");
+    assert!(!view.workers[0].ready, "{view:?}");
+    assert!(view.tenant_failures.is_empty(), "{view:?}");
     // Routes for the expected spec are live: serving.
     set(&rig, Some(&[("team-a", expected.as_str())]));
     let view = readyz_view(&rig.status, &rig.registry);
