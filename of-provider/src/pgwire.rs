@@ -954,7 +954,17 @@ pub struct RelayState {
     up: FrameScan,
     client: FrameScan,
     upstream_at_ready: bool,
-    client_idle: bool,
+    /// Frontend exchanges whose `ReadyForQuery` has not been seen yet.
+    /// Each simple-query (`Q`) or function-call (`F`) message is one
+    /// exchange, and each extended-protocol group (`P`/`B`/`D`/`E`/`C`
+    /// up to its closing `S`) is one exchange. Pipelined exchanges
+    /// each count, so a single `ReadyForQuery` can never mask a
+    /// still-outstanding pipelined query (#688).
+    pending_ready: u32,
+    /// True while an extended-protocol group has been opened by a
+    /// `P`/`B`/`D`/`E`/`C` frame and its closing `S` has not been seen.
+    /// The group was already counted in `pending_ready` when it opened.
+    extended_open: bool,
     ready_status: Option<u8>,
     /// A read-only session's client sent an escape attempt (see
     /// [`read_only_escape_attempt`]) or a `FunctionCall`. Sticky:
@@ -977,7 +987,8 @@ impl RelayState {
             up: FrameScan::default(),
             client: FrameScan::default(),
             upstream_at_ready: true,
-            client_idle: true,
+            pending_ready: 0,
+            extended_open: false,
             ready_status: Some(b'I'),
             read_only_violation: false,
         }
@@ -1005,14 +1016,17 @@ impl RelayState {
     pub fn feed_upstream(&mut self, bytes: &[u8]) {
         let mut at_ready = self.upstream_at_ready;
         let mut status = self.ready_status;
-        let mut idle = self.client_idle;
+        let mut pending = self.pending_ready;
         self.up.feed(bytes, |tag, first, _, _| {
             match tag {
-                // ReadyForQuery answers every outstanding client request and
-                // closes the current cycle.
+                // ReadyForQuery answers exactly one outstanding frontend
+                // exchange and closes that cycle. Saturating keeps an
+                // unsolicited ReadyForQuery (no exchange pending) from
+                // underflowing; the boundary checks in `reusable` still
+                // gate reuse on their own.
                 b'Z' => {
                     at_ready = true;
-                    idle = true;
+                    pending = pending.saturating_sub(1);
                     status = first;
                 }
                 // Asynchronous frames may arrive at any time and do not
@@ -1023,7 +1037,7 @@ impl RelayState {
             false
         });
         self.upstream_at_ready = at_ready;
-        self.client_idle = idle;
+        self.pending_ready = pending;
         self.ready_status = status;
     }
 
@@ -1035,17 +1049,63 @@ impl RelayState {
     /// stop applies to an escape frame (`Q`/`P` text or `F`): the
     /// caller must end the session instead of forwarding it.
     pub fn feed_client(&mut self, bytes: &[u8]) -> Option<usize> {
-        let mut idle = self.client_idle;
+        let mut pending = self.pending_ready;
+        let mut extended_open = self.extended_open;
         let mut violation = self.read_only_violation;
         let read_only = self.client.capture_enabled;
         let stopped = self.client.feed(bytes, |tag, _, _, body| {
-            // Every frontend message except Terminate starts (or
-            // continues) an exchange that only ends at ReadyForQuery.
-            if tag != b'X' {
-                idle = false;
-            }
-            if tag == b'X' {
-                return true;
+            // Count the exchanges this frame opens. A connection may
+            // only be pooled once every counted exchange has been
+            // answered by its own ReadyForQuery, so pipelined queries
+            // must each raise the count — one ReadyForQuery closing
+            // the first must never mask the rest (#688).
+            match tag {
+                // Terminate expects no reply (and is never forwarded).
+                b'X' => return true,
+                // Each simple-query / function-call cycle ends in its
+                // own ReadyForQuery.
+                b'Q' | b'F' => {
+                    pending = pending.saturating_add(1);
+                    extended_open = false;
+                }
+                // The first frame of an extended-protocol group opens
+                // the one exchange that the group's Sync will close
+                // with a ReadyForQuery; later frames in the group are
+                // continuations of that same exchange.
+                b'P' | b'B' | b'D' | b'E' | b'C' => {
+                    if !extended_open {
+                        extended_open = true;
+                        pending = pending.saturating_add(1);
+                    }
+                }
+                // Sync closes an open extended group (already counted
+                // when the group opened); a Sync with no group open is
+                // an exchange of its own, answered by one ReadyForQuery.
+                b'S' => {
+                    if extended_open {
+                        extended_open = false;
+                    } else {
+                        pending = pending.saturating_add(1);
+                    }
+                }
+                // Flush only pushes out bytes already owed by an
+                // exchange counted above; it owns no ReadyForQuery.
+                b'H' => {}
+                // CopyData/CopyDone/CopyFail belong to the exchange
+                // that opened the copy (already counted); a stray one
+                // with nothing outstanding opens a cycle of its own
+                // that must not be pooled past.
+                b'd' | b'c' | b'f' => {
+                    if pending == 0 && !extended_open {
+                        pending = pending.saturating_add(1);
+                    }
+                }
+                // Anything else is treated as opening an exchange:
+                // over-counting only costs a discarded connection,
+                // under-counting would pool a desynchronised socket.
+                _ => {
+                    pending = pending.saturating_add(1);
+                }
             }
             if read_only {
                 if tag == b'F' {
@@ -1061,7 +1121,8 @@ impl RelayState {
             }
             false
         });
-        self.client_idle = idle;
+        self.pending_ready = pending;
+        self.extended_open = extended_open;
         self.read_only_violation = violation;
         stopped
     }
@@ -1071,7 +1132,7 @@ impl RelayState {
     /// which a connection may be reset and pooled.
     pub fn reusable(&self) -> bool {
         self.upstream_at_ready
-            && self.client_idle
+            && self.pending_ready == 0
             && self.up.at_boundary()
             && self.client.at_boundary()
     }
@@ -1429,6 +1490,63 @@ mod tests {
 
         // Terminate expects no reply.
         s.feed_client(&frame(b'X', b""));
+        assert!(s.reusable());
+    }
+
+    /// #688 regression: Q1 and Q2 pipelined back-to-back, then the
+    /// client goes away without answering anything more. The
+    /// `ReadyForQuery` answering Q1 must not mark the connection
+    /// reusable while Q2 is still outstanding, or the pool checkin
+    /// after the client EOF parks a desynchronised socket and the
+    /// next session on it receives Q2's completion out of order.
+    #[test]
+    fn relay_state_pipelined_simple_queries_each_need_their_ready() {
+        let mut s = RelayState::new();
+        let mut chunk = frame(b'Q', b"select 1\0");
+        chunk.extend_from_slice(&frame(b'Q', b"select 2\0"));
+        s.feed_client(&chunk);
+        assert!(!s.reusable());
+
+        // Upstream answers only the first query before the client
+        // goes away: still desynchronised, must not be pooled.
+        s.feed_upstream(&frame(b'C', b"SELECT 1\0"));
+        s.feed_upstream(&frame(b'Z', b"I"));
+        assert!(
+            !s.reusable(),
+            "the first ReadyForQuery must not mask the pipelined second query"
+        );
+
+        // Once the second query is answered too, the boundary is real.
+        s.feed_upstream(&frame(b'C', b"SELECT 2\0"));
+        s.feed_upstream(&frame(b'Z', b"I"));
+        assert!(s.reusable());
+    }
+
+    #[test]
+    fn relay_state_pipelined_extended_cycles_each_need_their_ready() {
+        // Two pipelined extended cycles (P B E S, P B E S) in one
+        // chunk: each Sync earns its own ReadyForQuery.
+        let mut s = RelayState::new();
+        let mut chunk = Vec::new();
+        for tag in [b'P', b'B', b'E', b'S', b'P', b'B', b'E', b'S'] {
+            chunk.extend_from_slice(&frame(tag, b""));
+        }
+        s.feed_client(&chunk);
+        assert!(!s.reusable());
+        s.feed_upstream(&frame(b'Z', b"I"));
+        assert!(!s.reusable(), "second Sync still owes a ReadyForQuery");
+        s.feed_upstream(&frame(b'Z', b"I"));
+        assert!(s.reusable());
+
+        // An extended group with no Sync yet is outstanding even
+        // after a Flush: the Flush carries no ReadyForQuery.
+        let mut s = RelayState::new();
+        for tag in [b'P', b'B', b'E', b'H'] {
+            s.feed_client(&frame(tag, b""));
+        }
+        assert!(!s.reusable(), "un-synced extended group is outstanding");
+        s.feed_client(&frame(b'S', b""));
+        s.feed_upstream(&frame(b'Z', b"I"));
         assert!(s.reusable());
     }
 
