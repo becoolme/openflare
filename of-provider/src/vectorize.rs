@@ -267,14 +267,16 @@ fn vec_err(code: u32, error: impl Into<String>) -> (u16, Value) {
 
 impl VectorizeStore {
     /// `root` must be `0700` — created if absent (service-owned dir),
-    /// matching `FsKvProvider::new`/`FsR2Provider::new` and the
-    /// `[vectorize] dir` config contract. An existing root at any
-    /// other mode fails startup here rather than serving tenant
+    /// matching the `[vectorize] dir` config contract. An existing
+    /// root left looser by an older release (`create_dir_all`, so
+    /// typically `0755`) is narrowed to `0700` when this process owns
+    /// it; a root owned by another uid, a symlink, or one whose mode
+    /// cannot be tightened fails startup rather than serving tenant
     /// index files from a directory other local principals can
     /// traverse and read.
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
         ensure_extension();
-        of_securefs::ensure_secure_dir(&root)?;
+        of_securefs::ensure_private_dir(&root)?;
         Ok(Self {
             root,
             conns: Mutex::new(HashMap::new()),
@@ -314,7 +316,10 @@ impl VectorizeStore {
             }
         }
         let dir = self.root.join(tenant);
-        of_securefs::ensure_secure_dir(&dir)
+        // Tenant dirs written by an older release are narrowed to
+        // `0700` (owned by us, never followed through a symlink) so an
+        // upgrade does not make existing indexes unavailable.
+        of_securefs::ensure_private_dir(&dir)
             .map_err(|_| vec_err(3100, "index store unavailable"))?;
         let path = dir.join(format!("{id}.vec.db"));
         // `0600` from birth for the main file; sqlite would otherwise
@@ -1901,20 +1906,31 @@ mod tests {
     }
 
     #[test]
-    fn loose_existing_root_fails_startup() {
+    fn loose_existing_root_is_narrowed_on_startup() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("vx");
         std::fs::create_dir_all(&root).unwrap();
         set_mode(&root, 0o755);
-        // Fail closed at startup rather than serve tenant data from
-        // a root other local principals can traverse.
-        assert!(VectorizeStore::new(root.clone()).is_err());
-        assert_eq!(mode(&root), 0o755, "loose root is not silently adopted");
-        assert!(!root.join("t1").exists());
+        // An older release created the root with `create_dir_all`; an
+        // upgrade narrows it instead of failing startup.
+        VectorizeStore::new(root.clone()).unwrap();
+        assert_eq!(mode(&root), 0o700, "loose root must be narrowed");
     }
 
     #[test]
-    fn loose_existing_tenant_dir_refused_before_creating_db() {
+    fn symlinked_root_fails_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::create_dir_all(&target).unwrap();
+        set_mode(&target, 0o755);
+        let root = dir.path().join("vx");
+        std::os::unix::fs::symlink(&target, &root).unwrap();
+        assert!(VectorizeStore::new(root).is_err());
+        assert_eq!(mode(&target), 0o755, "symlink target is not chmodded");
+    }
+
+    #[test]
+    fn loose_existing_tenant_dir_is_narrowed_before_creating_db() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("vx");
         let store = VectorizeStore::new(root.clone()).unwrap();
@@ -1923,11 +1939,11 @@ mod tests {
         set_mode(&tenant, 0o755);
 
         let (s, e) = insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}]));
-        assert_eq!(s, 400);
-        assert_eq!(e["code"], 3100);
-        assert!(
-            !tenant.join("abcdefghijklmnopqrstuvwxyz.vec.db").exists(),
-            "no index file may be created inside a loose tenant dir"
+        assert_eq!(s, 200, "{e}");
+        assert_eq!(mode(&tenant), 0o700, "loose tenant dir must be narrowed");
+        assert_eq!(
+            mode(&tenant.join("abcdefghijklmnopqrstuvwxyz.vec.db")),
+            0o600
         );
     }
 
