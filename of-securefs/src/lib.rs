@@ -6,7 +6,8 @@
 //! - [`segment_encode`]/[`segment_decode`]: injective `%XX` escaping for
 //!   embedding identifiers into `:`/`/` separated keys and file names.
 //! - [`validate_secure_dir`]/[`ensure_secure_dir`]: private-directory
-//!   checks (real dir, owned by our euid, mode `0700`).
+//!   checks (real dir, owned by our euid, mode `0700`), walked with
+//!   `openat(2)`/`O_NOFOLLOW` so a planted symlink is never followed.
 //! - [`socket_path`]: `<dir>/<enc(segment)>.sock` helper shared by the
 //!   provider listener layout and of-host's per-tenant socket naming.
 //! - [`UidRegistry`]: persistent, collision-free tenant -> uid allocation
@@ -22,9 +23,11 @@ pub use secret::{
 };
 pub use uid_registry::{UidAllocation, UidRegistry};
 
+use std::ffi::CStr;
 use std::io;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 
 /// Encode one identifier segment for inclusion in a `:`-separated key, a
 /// `/`-separated path, or a file name: `[A-Za-z0-9_-]` literal, anything
@@ -127,32 +130,26 @@ pub fn tenant_uid(base: u32, span: u32, tenant: &str) -> u32 {
 /// `0700`. Anything else fails closed: a loose directory would let
 /// another local principal drop a same-named socket/file and impersonate
 /// a tenant endpoint.
+///
+/// The path is walked one component at a time with `openat(2)` and
+/// `O_NOFOLLOW`, so a symlink planted at the leaf or at an existing
+/// ancestor is refused instead of resolved. The checks run against the
+/// directory `fstat(2)` reports for the opened descriptor, never against a
+/// path lookup that a racing rename could redirect.
 pub fn validate_secure_dir(dir: &Path) -> io::Result<()> {
     validate_dir_mode(dir, 0o700)
 }
 
 /// `validate_secure_dir` parametrized on the required mode — see
 /// [`ensure_socket_dir`] for the one consumer of a non-0700 mode.
-fn validate_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
-    let meta = std::fs::metadata(dir)?;
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "path is not a directory",
-        ));
+fn validate_dir_mode(dir: &Path, mode: libc::mode_t) -> io::Result<()> {
+    let fd = open_dir_chain(dir, None)?;
+    let meta = fd.meta()?;
+    if meta.uid != euid() {
+        return Err(denied("directory is owned by another uid"));
     }
-    // SAFETY: geteuid(2) has no preconditions and cannot fail.
-    if meta.uid() != unsafe { libc::geteuid() } {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "directory is owned by another uid",
-        ));
-    }
-    if meta.permissions().mode() & 0o777 != mode {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "directory has wrong mode",
-        ));
+    if meta.mode & 0o777 != mode {
+        return Err(denied("directory has wrong mode"));
     }
     Ok(())
 }
@@ -282,10 +279,335 @@ fn validate_ancestor(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn euid() -> u32 {
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn denied(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+
+fn invalid_input(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+/// Directory metadata read through an open descriptor (or an `lstat`
+/// equivalent). Every check and chmod runs against this snapshot and the
+/// same descriptor, so a rename or symlink swap on the path cannot redirect
+/// them to another inode.
+struct NodeMeta {
+    uid: u32,
+    /// Permission and special bits (`st_mode & 0o7777`).
+    mode: libc::mode_t,
+    /// `st_mode & S_IFMT`.
+    kind: libc::mode_t,
+}
+
+fn kind_of(mode: libc::mode_t) -> libc::mode_t {
+    mode & libc::S_IFMT
+}
+
+fn is_symlink_kind(meta: &NodeMeta) -> bool {
+    meta.kind == libc::S_IFLNK
+}
+
+/// Owning wrapper around an open directory descriptor used by the
+/// component-by-component walk below.
+struct DirFd(libc::c_int);
+
+impl DirFd {
+    /// Open the walk root: `/` for an absolute path, the current directory
+    /// for a relative one. Neither can be an attacker-planted link.
+    fn open_base(absolute: bool) -> io::Result<Self> {
+        let name: &[u8] = if absolute { b"/\0" } else { b".\0" };
+        // SAFETY: `name` is NUL-terminated, the flags are valid for open(2),
+        // and the call shares no memory with this process.
+        let fd = unsafe {
+            libc::open(
+                name.as_ptr().cast(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(fd))
+    }
+
+    fn open_nofollow(&self, name: &CStr) -> io::Result<Self> {
+        self.open_with(
+            name,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    }
+
+    /// Follow the last component. Only used for a root-owned platform root
+    /// link that [`open_component`] has already vetted.
+    fn open_follow(&self, name: &CStr) -> io::Result<Self> {
+        self.open_with(name, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC)
+    }
+
+    fn open_with(&self, name: &CStr, flags: libc::c_int) -> io::Result<Self> {
+        loop {
+            // SAFETY: `self.0` is an open directory descriptor owned by this
+            // call and `name` is NUL-terminated; openat(2) reads only those.
+            let fd = unsafe { libc::openat(self.0, name.as_ptr(), flags) };
+            if fd >= 0 {
+                return Ok(Self(fd));
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    fn mkdir(&self, name: &CStr, mode: libc::mode_t) -> io::Result<()> {
+        loop {
+            // SAFETY: as in `open_with`; `mode` is a valid mode_t.
+            let rc = unsafe { libc::mkdirat(self.0, name.as_ptr(), mode) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => continue,
+                // Another process won the create race. The caller re-opens
+                // and validates the entry that won instead of trusting it.
+                io::ErrorKind::AlreadyExists => return Ok(()),
+                _ => return Err(error),
+            }
+        }
+    }
+
+    fn meta(&self) -> io::Result<NodeMeta> {
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        loop {
+            // SAFETY: `self.0` is open and `stat` points at writable memory
+            // sized for the platform `struct stat`.
+            let rc = unsafe { libc::fstat(self.0, stat.as_mut_ptr()) };
+            if rc == 0 {
+                break;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        // SAFETY: fstat succeeded, so the kernel initialized the struct.
+        let stat = unsafe { stat.assume_init() };
+        Ok(NodeMeta {
+            uid: stat.st_uid,
+            mode: stat.st_mode & 0o7777,
+            kind: kind_of(stat.st_mode),
+        })
+    }
+
+    fn chmod(&self, mode: libc::mode_t) -> io::Result<()> {
+        loop {
+            // SAFETY: `self.0` is open and `mode` is a valid mode_t;
+            // fchmod(2) has no other preconditions.
+            let rc = unsafe { libc::fchmod(self.0, mode) };
+            if rc == 0 {
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+impl Drop for DirFd {
+    fn drop(&mut self) {
+        // SAFETY: this is the only owner of the descriptor, it is not used
+        // after this point, and close(2) has no other preconditions.
+        unsafe {
+            libc::close(self.0);
+        }
+    }
+}
+
+/// `lstat` equivalent inside `parent`: metadata of `name` itself, without
+/// following it when it is a symlink.
+fn symlink_meta(parent: &DirFd, name: &CStr) -> io::Result<NodeMeta> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    loop {
+        // SAFETY: `parent.0` is open, `name` is NUL-terminated, and `stat`
+        // points at writable memory sized for `struct stat`.
+        let rc = unsafe {
+            libc::fstatat(
+                parent.0,
+                name.as_ptr(),
+                stat.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc == 0 {
+            break;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+    // SAFETY: fstatat succeeded, so the kernel initialized the struct.
+    let stat = unsafe { stat.assume_init() };
+    Ok(NodeMeta {
+        uid: stat.st_uid,
+        mode: stat.st_mode & 0o7777,
+        kind: kind_of(stat.st_mode),
+    })
+}
+
+/// An existing ancestor must be owned by us or root: a directory owned by
+/// another local principal can be renamed by its owner, which would let that
+/// owner swap a component we validated for their own after the fact. Root
+/// (`/`, `/tmp`, `/var`) is outside the threat model; its directories are
+/// writable only by root unless sticky, and a sticky directory does not let
+/// other principals remove or rename entries they do not own.
+fn ensure_ancestor_owner(dir: &DirFd) -> io::Result<()> {
+    let meta = dir.meta()?;
+    if meta.uid != euid() && meta.uid != 0 {
+        return Err(denied("ancestor directory is owned by another uid"));
+    }
+    Ok(())
+}
+
+/// Require `dir` to be safe as the parent of a directory we are about to
+/// create. Another principal must not be able to rename or replace the new
+/// entry, so the parent must be ours or root's and must not be writable by
+/// group/world unless it is sticky (`/tmp`): in a sticky directory only the
+/// entry owner can remove it, and a foreign pre-created entry is rejected
+/// when we re-open and validate it.
+fn ensure_creatable_parent(dir: &DirFd) -> io::Result<()> {
+    let meta = dir.meta()?;
+    if meta.uid != euid() && meta.uid != 0 {
+        return Err(denied("ancestor directory is owned by another uid"));
+    }
+    if meta.mode & 0o022 != 0 && meta.mode & 0o1000 == 0 {
+        return Err(denied(if meta.mode & 0o002 != 0 {
+            "ancestor directory is world-writable"
+        } else {
+            "ancestor directory is group-writable"
+        }));
+    }
+    Ok(())
+}
+
+/// Open the next path component without following a link at the final
+/// position. The only links ever followed are root-owned platform roots such
+/// as macOS `/tmp -> /private/tmp` and `/var -> /private/var`: another local
+/// principal cannot create or replace a root-owned entry in a parent that is
+/// itself not group/world-writable, so those links cannot redirect the walk
+/// to an attacker-chosen directory.
+fn open_component(parent: &DirFd, name: &CStr, leaf: bool) -> io::Result<DirFd> {
+    match parent.open_nofollow(name) {
+        Ok(fd) => Ok(fd),
+        Err(error)
+            if matches!(
+                error.raw_os_error(),
+                Some(libc::ELOOP) | Some(libc::ENOTDIR)
+            ) =>
+        {
+            let meta = match symlink_meta(parent, name) {
+                Ok(meta) => meta,
+                Err(_) => return Err(not_a_directory(leaf)),
+            };
+            if !is_symlink_kind(&meta) {
+                return Err(not_a_directory(leaf));
+            }
+            // The leaf is never a link, not even a root-owned one: adopting
+            // a link as our private root silently shares another directory
+            // (a cross-tenant leak).
+            if leaf {
+                return Err(denied("path is a symlink, which is never followed"));
+            }
+            if meta.uid != 0 {
+                return Err(denied("path component is a symlink owned by another uid"));
+            }
+            ensure_creatable_parent(parent)?;
+            parent.open_follow(name)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn not_a_directory(leaf: bool) -> io::Error {
+    invalid_input(if leaf {
+        "path is not a directory"
+    } else {
+        "path component is not a directory"
+    })
+}
+
+/// Walk `path` from its root, one component at a time, refusing every
+/// symlink except the root-owned platform roots described on
+/// [`open_component`]. With `create_mode`, missing components are created
+/// with that exact mode through `mkdirat(2)` in the already-validated parent
+/// descriptor and then re-opened and re-validated, so an `EEXIST` race never
+/// adopts a foreign directory or follows a raced symlink.
+fn open_dir_chain(path: &Path, create_mode: Option<libc::mode_t>) -> io::Result<DirFd> {
+    if path.as_os_str().is_empty() {
+        return Err(invalid_input("path is empty"));
+    }
+    let mut names: Vec<std::ffi::OsString> = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
+            Component::ParentDir => names.push(std::ffi::OsString::from("..")),
+            Component::Normal(name) => names.push(name.to_os_string()),
+        }
+    }
+    let mut fd = DirFd::open_base(path.is_absolute())?;
+    let last = names.len().saturating_sub(1);
+    for (index, name) in names.iter().enumerate() {
+        let leaf = index == last;
+        let name = std::ffi::CString::new(name.as_bytes())
+            .map_err(|_| invalid_input("path component contains a NUL byte"))?;
+        fd = match fd.open_nofollow(&name) {
+            Ok(child) => child,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => match create_mode {
+                Some(mode) => create_component(&fd, &name, leaf, mode)?,
+                None => return Err(error),
+            },
+            Err(_) => open_component(&fd, &name, leaf)?,
+        };
+        if !leaf {
+            ensure_ancestor_owner(&fd)?;
+        }
+    }
+    Ok(fd)
+}
+
+/// Create one component in the validated parent and re-validate the entry
+/// that ends up at the name — ours, a real directory, with the exact mode.
+/// `mkdirat` reports `EEXIST` when another process won the race; that entry
+/// is then opened without following links and its owner is checked before
+/// any chmod, never assumed to be ours.
+fn create_component(
+    parent: &DirFd,
+    name: &CStr,
+    leaf: bool,
+    mode: libc::mode_t,
+) -> io::Result<DirFd> {
+    ensure_creatable_parent(parent)?;
+    parent.mkdir(name, mode)?;
+    let child = open_component(parent, name, leaf)?;
+    let meta = child.meta()?;
+    if meta.uid != euid() {
+        return Err(denied("path component is owned by another uid"));
+    }
+    child.chmod(mode)?;
+    Ok(child)
+}
+
 /// Validate `dir` via [`validate_secure_dir`]; when missing, create it
 /// (and missing parents) with mode `0700` after checking every existing
-/// ancestor is not attacker-replaceable. Refuses to create anything but
-/// a directory (an existing non-dir path errors).
+/// ancestor cannot be replaced or written by another principal. Refuses to
+/// create anything but a directory (an existing non-dir path errors).
 pub fn ensure_secure_dir(dir: &Path) -> io::Result<()> {
     ensure_dir_mode(dir, 0o700)
 }
@@ -302,80 +624,35 @@ pub fn ensure_socket_dir(dir: &Path, traversable: bool) -> io::Result<()> {
     ensure_dir_mode(dir, if traversable { 0o711 } else { 0o700 })
 }
 
-fn ensure_dir_mode(dir: &Path, mode: u32) -> io::Result<()> {
-    match std::fs::metadata(dir) {
-        Ok(meta) => {
-            // Self-heal between the two sanctioned socket-dir layouts:
-            // an existing dir owned by us at the OTHER sanctioned mode
-            // is chmod'd to the requested one (0700 <-> 0711 when a
-            // deployment toggles uid isolation). Any other mode —
-            // world-listable/writable — still fails closed.
-            if meta.permissions().mode() & 0o777 != mode {
-                let cur = meta.permissions().mode() & 0o777;
-                if (cur == 0o700 || cur == 0o711) && (mode == 0o700 || mode == 0o711) {
-                    // Ownership is checked inside validate_dir_mode's
-                    // sibling path — mirror it before relaxing.
-                    // SAFETY: geteuid(2) has no preconditions and cannot fail.
-                    if meta.uid() != unsafe { libc::geteuid() } {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "directory is owned by another uid",
-                        ));
-                    }
-                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
-                }
-            }
-            validate_dir_mode(dir, mode)?;
-            // setgid/setuid/sticky are NOT part of the 0777 comparison
-            // above. A dir inherits setgid from a setgid parent (k8s
-            // emptyDir / fsGroup / local-path roots) and GNU `chmod 0700`
-            // keeps it on directories. We own this dir (uid checked) and
-            // its permission bits already match exactly, so clearing the
-            // special bits tightens it back to the exact requested mode —
-            // never a relaxation.
-            let special = std::fs::metadata(dir)?.permissions().mode() & 0o7000;
-            if special != 0 {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode))?;
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => create_missing_dirs(dir, mode),
-        Err(error) => Err(error),
+fn ensure_dir_mode(dir: &Path, mode: libc::mode_t) -> io::Result<()> {
+    let fd = open_dir_chain(dir, Some(mode))?;
+    let mut meta = fd.meta()?;
+    if meta.uid != euid() {
+        return Err(denied("directory is owned by another uid"));
     }
-}
-
-/// Create `dir` and every missing parent with exactly `mode` (missing
-/// ancestors are validated first: a world-writable, non-sticky ancestor
-/// would let another principal replace the path we are about to create).
-fn create_missing_dirs(dir: &Path, mode: u32) -> io::Result<()> {
-    // Split into the deepest existing ancestor + missing tail.
-    let mut missing: Vec<PathBuf> = Vec::new();
-    let mut cur = dir.to_path_buf();
-    while !cur.exists() {
-        missing.push(cur.clone());
-        if !cur.pop() {
-            break;
+    // Self-heal between the two sanctioned socket-dir layouts: an existing
+    // dir owned by us at the OTHER sanctioned mode is chmod'd to the
+    // requested one (0700 <-> 0711 when a deployment toggles uid
+    // isolation). Any other mode — world-listable/writable — still fails
+    // closed.
+    if meta.mode & 0o777 != mode {
+        let current = meta.mode & 0o777;
+        if (current == 0o700 || current == 0o711) && (mode == 0o700 || mode == 0o711) {
+            fd.chmod(mode)?;
+            meta = fd.meta()?;
         }
     }
-    for ancestor in cur.ancestors() {
-        // Relative paths end at "" — nothing to validate.
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
-        validate_ancestor(ancestor)?;
+    if meta.mode & 0o777 != mode {
+        return Err(denied("directory has wrong mode"));
     }
-    for path in missing.iter().rev() {
-        // EEXIST here means another process (or a parallel test
-        // creating a sibling under the same new parent) won the race
-        // after our `exists()` probe — the goal state is "a directory
-        // with mode", so fall through to the chmod. Anything that is
-        // not a dir still errors via set_permissions.
-        match std::fs::create_dir(path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e),
-        }
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))?;
+    // setgid/setuid/sticky are NOT part of the 0777 comparison above. A dir
+    // inherits setgid from a setgid parent (k8s emptyDir / fsGroup /
+    // local-path roots) and GNU `chmod 0700` keeps it on directories. We own
+    // this dir (uid checked) and its permission bits already match exactly,
+    // so clearing the special bits tightens it back to the exact requested
+    // mode — never a relaxation.
+    if meta.mode & 0o7000 != 0 {
+        fd.chmod(mode)?;
     }
     Ok(())
 }
@@ -391,31 +668,25 @@ fn create_missing_dirs(dir: &Path, mode: u32) -> io::Result<()> {
 /// be tightened, not rejected (rejecting would make every append fail
 /// after a rollout). Ownership is still enforced and the mode only ever
 /// moves TOWARD 0700 — never away. Special bits (setgid inherited from
-/// a k8s volume root) are cleared the same way.
+/// a k8s volume root) are cleared the same way. As with
+/// [`validate_secure_dir`], the path is walked without following symlinks
+/// and ownership is checked through the opened descriptor before any chmod.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    match std::fs::metadata(dir) {
-        Ok(meta) => {
-            if !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "path is not a directory",
-                ));
-            }
-            // SAFETY: geteuid(2) has no preconditions and cannot fail.
-            if meta.uid() != unsafe { libc::geteuid() } {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "directory is owned by another uid",
-                ));
-            }
-            if meta.permissions().mode() & 0o7777 != 0o700 {
-                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-            }
-            Ok(())
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => create_missing_dirs(dir, 0o700),
-        Err(error) => Err(error),
+    let fd = open_dir_chain(dir, Some(0o700))?;
+    let meta = fd.meta()?;
+    if meta.uid != euid() {
+        return Err(denied("directory is owned by another uid"));
     }
+    if meta.mode & 0o7777 != 0o700 {
+        fd.chmod(0o700)?;
+        // Re-read the descriptor: a chmod the filesystem did not apply must
+        // fail closed instead of reporting a private directory we do not
+        // actually have.
+        if fd.meta()?.mode & 0o7777 != 0o700 {
+            return Err(denied("directory has wrong mode"));
+        }
+    }
+    Ok(())
 }
 
 /// Process-wide temp-name counter for [`atomic_write`]. Combined with
@@ -921,6 +1192,297 @@ mod tests {
         assert_eq!(socket_file_name("w1"), "w1.sock");
         // percent-encoding still applies within the legible shape
         assert_eq!(socket_file_name("a.b:c"), "a%2Eb%3Ac.sock");
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        std::fs::metadata(path).unwrap().permissions().mode() & 0o7777
+    }
+
+    /// Plant a symlink that models another local principal pre-creating a
+    /// path. When the test runs as root the link is re-owned to an unused uid
+    /// so it is not a root-owned platform link (the single exception the walk
+    /// allows). Returns false when that ownership change is not possible.
+    fn plant_foreign_symlink(target: &Path, link: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).unwrap();
+        if super::euid() != 0 {
+            // An unprivileged euid already makes the link foreign to root.
+            return true;
+        }
+        // SAFETY: `path` is a valid NUL-terminated path; lchown(2) only
+        // reads it and the result is checked.
+        let rc = unsafe { libc::lchown(path_cstring(link).as_ptr(), 65_534, 65_534) };
+        rc == 0
+    }
+
+    fn path_cstring(path: &Path) -> std::ffi::CString {
+        std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
+    /// #557: the leaf is never a link. `ensure_private_dir` used to follow a
+    /// planted link and chmod the target to 0700; `validate_secure_dir`
+    /// accepted a link to a private directory; both silently adopted another
+    /// directory as the tenant root.
+    #[test]
+    fn secure_dir_helpers_refuse_symlinked_leaf() {
+        let root = unique_test_dir("symlink-leaf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("tenant");
+        if !plant_foreign_symlink(&outside, &link) {
+            eprintln!("SKIP: cannot re-own the planted symlink on this host");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        let err = ensure_private_dir(&link).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(mode_of(&outside), 0o755, "link target must not be chmod'ed");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the planted link must not be replaced"
+        );
+
+        let err = ensure_secure_dir(&link).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        let err = ensure_socket_dir(&link, true).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert_eq!(mode_of(&outside), 0o755, "link target must not be chmod'ed");
+
+        // A link to a directory that would pass every mode/owner check is
+        // still refused by the read-only validator.
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = validate_secure_dir(&link).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // A path *below* the planted link must not create anything in the
+        // target either.
+        let err = ensure_private_dir(&link.join("spool")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!outside.join("spool").exists(), "wrote through the link");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #557: a planted link in an ancestor component is refused just like a
+    /// leaf link, and creation never lands in the link target.
+    #[test]
+    fn secure_dir_helpers_refuse_symlinked_ancestor() {
+        let root = unique_test_dir("symlink-anc");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let outside = root.join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        std::fs::set_permissions(&outside, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let link = root.join("work");
+        if !plant_foreign_symlink(&outside, &link) {
+            eprintln!("SKIP: cannot re-own the planted symlink on this host");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        let err = ensure_secure_dir(&link.join("tenant")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        let err = ensure_private_dir(&link.join("tenant")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+        assert!(!outside.join("tenant").exists(), "wrote through the link");
+        assert_eq!(mode_of(&outside), 0o755);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #557: a directory that wins the create race but belongs to another uid
+    /// is refused and never chmod'ed into our private root. Needs root to make
+    /// the raced directory foreign-owned; skips otherwise.
+    #[test]
+    fn secure_dir_helpers_refuse_foreign_owned_raced_leaf() {
+        if super::euid() != 0 {
+            eprintln!("SKIP: needs root to create a foreign-owned directory");
+            return;
+        }
+        let root = unique_test_dir("foreign-leaf");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let raced = root.join("tenant");
+        std::fs::create_dir(&raced).unwrap();
+        std::fs::set_permissions(&raced, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated path; chown(2) only reads
+        // it and the result is checked.
+        let rc = unsafe { libc::chown(path_cstring(&raced).as_ptr(), 65_534, 65_534) };
+        if rc != 0 {
+            eprintln!("SKIP: cannot create a foreign-owned directory here");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let err = ensure_secure_dir(&raced).unwrap_err();
+        assert!(err.to_string().contains("another uid"), "{err}");
+        let err = ensure_private_dir(&raced).unwrap_err();
+        assert!(err.to_string().contains("another uid"), "{err}");
+        assert_eq!(mode_of(&raced), 0o700, "foreign dir must not be chmod'ed");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #557: an existing ancestor owned by another principal is refused even
+    /// when the leaf is a valid 0700 directory of ours: its owner can rename
+    /// the leaf and point the path at their own directory after validation.
+    /// Needs root to create a foreign-owned directory; skips otherwise.
+    #[test]
+    fn secure_dir_helpers_refuse_foreign_owned_ancestor() {
+        if super::euid() != 0 {
+            eprintln!("SKIP: needs root to create a foreign-owned directory");
+            return;
+        }
+        let root = unique_test_dir("foreign-anc");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let foreign = root.join("foreign");
+        std::fs::create_dir(&foreign).unwrap();
+        std::fs::set_permissions(&foreign, std::fs::Permissions::from_mode(0o700)).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated path; chown(2) only reads
+        // it and the result is checked.
+        let rc = unsafe { libc::chown(path_cstring(&foreign).as_ptr(), 65_534, 65_534) };
+        if rc != 0 {
+            eprintln!("SKIP: cannot create a foreign-owned directory here");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        // The leaf itself is a real 0700 directory of ours (root can create
+        // below the foreign ancestor), so only the ancestor check can refuse
+        // the path.
+        let leaf = foreign.join("tenant");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for result in [
+            ensure_secure_dir(&leaf),
+            ensure_private_dir(&leaf),
+            validate_secure_dir(&leaf),
+        ] {
+            let err = result.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("ancestor directory is owned by another uid"),
+                "{err}"
+            );
+        }
+        // A missing tail under the foreign ancestor is not created.
+        let err = ensure_private_dir(&foreign.join("tail/tenant")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("ancestor directory is owned by another uid"),
+            "{err}"
+        );
+        assert!(!foreign.join("tail").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #557 validation: two dummy tenants under one root. Another principal
+    /// pre-creates every one of tenant B's resource roots as a link into
+    /// tenant A's matching 0700 root. The securefs helpers must refuse each
+    /// link, so B's setup cannot adopt A's credential, image, queue, file or
+    /// process directory, and A's data and modes stay untouched.
+    #[test]
+    fn planted_symlinks_do_not_share_one_tenants_resources_with_another() {
+        const RESOURCES: [&str; 5] = ["credential", "image", "queue", "file", "process"];
+        let root = unique_test_dir("tenant-isolation");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tenant_a = root.join("tenant-a");
+        ensure_private_dir(&tenant_a).unwrap();
+        for resource in RESOURCES {
+            let dir = tenant_a.join(resource);
+            ensure_private_dir(&dir).unwrap();
+            atomic_write(&dir.join("payload"), resource.as_bytes(), 0o600).unwrap();
+        }
+
+        let tenant_b = root.join("tenant-b");
+        std::fs::create_dir(&tenant_b).unwrap();
+        std::fs::set_permissions(&tenant_b, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut planted = true;
+        for resource in RESOURCES {
+            let link = tenant_b.join(resource);
+            planted &= plant_foreign_symlink(&tenant_a.join(resource), &link);
+        }
+        if !planted {
+            eprintln!("SKIP: cannot re-own the planted symlinks on this host");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+
+        for resource in RESOURCES {
+            let link = tenant_b.join(resource);
+            for result in [
+                ensure_private_dir(&link),
+                ensure_secure_dir(&link),
+                ensure_socket_dir(&link, false),
+            ] {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains("symlink"), "{resource}: {err}");
+            }
+            // A deeper path through the link must not create tenant B's
+            // generation directory inside tenant A.
+            let err = ensure_private_dir(&link.join("gen-1")).unwrap_err();
+            assert!(err.to_string().contains("symlink"), "{resource}: {err}");
+            assert!(
+                !tenant_a.join(resource).join("gen-1").exists(),
+                "{resource}: B's directory was created inside A"
+            );
+            // A's payload is intact and still owner-only.
+            let dir = tenant_a.join(resource);
+            assert_eq!(
+                std::fs::read(dir.join("payload")).unwrap(),
+                resource.as_bytes()
+            );
+            assert_eq!(mode_of(&dir), 0o700, "{resource}");
+            assert_eq!(mode_of(&dir.join("payload")), 0o600, "{resource}");
+        }
+
+        // The same via one link at the tenant root: every resource depth is
+        // refused before anything is created on A's side.
+        let tenant_b_link = root.join("tenant-b-link");
+        if plant_foreign_symlink(&tenant_a, &tenant_b_link) {
+            for resource in RESOURCES {
+                let err = ensure_private_dir(&tenant_b_link.join(resource)).unwrap_err();
+                assert!(err.to_string().contains("symlink"), "{resource}: {err}");
+                assert_eq!(mode_of(&tenant_a.join(resource)), 0o700, "{resource}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The one link the walk follows is a root-owned platform root (macOS
+    /// `/tmp` and `/var`). Creating below it keeps working, so the stricter
+    /// walk does not break hosts whose temporary tree lives behind those
+    /// system links. Non-symlink `/tmp` platforms have nothing to exercise.
+    #[test]
+    fn root_owned_platform_ancestor_link_is_followed() {
+        let is_link = std::fs::symlink_metadata("/tmp")
+            .map(|meta| meta.file_type().is_symlink())
+            .unwrap_or(false);
+        if !is_link {
+            eprintln!("SKIP: /tmp is not a symlink on this platform");
+            return;
+        }
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = PathBuf::from(format!(
+            "/tmp/ofsymanc-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        match ensure_secure_dir(&dir) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("SKIP: /tmp not writable ({error}) — sandboxed run");
+                return;
+            }
+            Err(error) => panic!("ensure_secure_dir under /tmp link: {error}"),
+        }
+        assert_eq!(mode_of(&dir), 0o700);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn unique_test_dir(name: &str) -> PathBuf {
