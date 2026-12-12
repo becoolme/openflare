@@ -39,7 +39,9 @@ digits, `-`/`_`, ≤ 63 chars.
 Postgres upstreams only, through `of-provider`'s `pg_proxy` listener.
 The listener plus per-session limits are configured in `[pgProxy]`
 (`connectTimeoutMs`, `idleTimeoutMs` 90 s, `maxSessionMs` 1 h,
-`maxSessions` 256, `maxSessionsPerBinding` 8 — defaults in
+`maxSessions` 256, `maxSessionsPerBinding` 8, and `maxSessionsPerTenant`
+— unset by default, deriving to half of `maxSessions` so one tenant
+cannot fill the global session semaphore with many bindings; defaults in
 `of-provider/src/config.rs`).
 
 ### Upstream TLS (`sslmode`)
@@ -221,6 +223,7 @@ listen = "127.0.0.1:19543"        # loopback only — enforced at startup
 
 [hyperdrive.pool]
 maxConnections = 8                # live backend sockets, per process
+# maxConnectionsPerTenant = 4     # per-tenant share of the pool (default: half of maxConnections, rounded up)
 acquireTimeoutMs = 5000           # bounded queue, then a typed denial
 idleTimeoutMs = 30000             # reclaim unused sockets
 maxLifetimeMs = 1800000           # retire a socket even under steady use
@@ -228,6 +231,7 @@ resetOnReturn = true              # DISCARD ALL before reuse
 ```
 
 Every value is validated at load: `maxConnections` must be 1..=1024,
+`maxConnectionsPerTenant` (when set) 1..=`maxConnections`,
 `acquireTimeoutMs`/`idleTimeoutMs` 100..=300000 ms, `maxLifetimeMs`
 1000..=2592000000 ms. A zero, negative, out-of-range or unknown key fails
 startup (`OF_CONFIG_INVALID` or a TOML decode error) instead of falling
@@ -244,6 +248,24 @@ Semantics:
   `of-provider`, so there it is the global ceiling. With `N` replicas
   the cluster-wide ceiling is `N x maxConnections`, i.e. PostgreSQL sees
   up to that many backend sessions from the cell.
+- **One tenant cannot exhaust the shared pool (#652).** A tenant may
+  hold at most `maxConnectionsPerTenant` live backend sockets (idle +
+  in use, across all of its pool keys); unset, the share is half of
+  `maxConnections` rounded up — with the defaults, 4 of 8, so a single
+  binding (per-binding session cap 8) can no longer take the whole
+  pool. A new dial over the share queues for `acquireTimeoutMs`
+  without holding a global slot, then gets the same typed `53300`
+  denial; other tenants keep their share throughout. Reusing one of
+  the tenant's own idle sockets needs no new share and is always
+  allowed, and a tenant at its share that has idle sockets parked
+  under another pool key (other binding or database) closes its own
+  oldest one and dials instead of queueing. The same idea bounds proxy sessions:
+  `[pgProxy] maxSessionsPerTenant` (default half of `maxSessions`)
+  caps a tenant's concurrent sessions across all its bindings, so
+  many bindings cannot fill the global `maxSessions` semaphore
+  either; over-share sessions are refused with `PG_SESSION_LIMIT`
+  before any upstream dial. Operators who run a single tenant per
+  process can set either share equal to its global cap explicitly.
 - **Over the cap is queued, then denied.** A session that cannot get a
   connection waits at most `acquireTimeoutMs` — an independent deadline,
   not charged against `connectTimeoutMs` — and is then refused with
@@ -274,6 +296,7 @@ Pool metrics (internal metrics listener):
 `of_provider_pgproxy_pool_in_use`, `of_provider_pgproxy_pool_idle`,
 `of_provider_pgproxy_pool_acquire_wait_ms`,
 `of_provider_pgproxy_pool_acquire_timeout_total`,
+`of_provider_pgproxy_pool_tenant_quota_total`,
 `of_provider_pgproxy_pool_reset_failed_total`,
 `of_provider_pgproxy_pool_reused_total`,
 `of_provider_pgproxy_pool_opened_total`,
@@ -377,6 +400,14 @@ error.
 
 ## Changelog
 
+- 2026-12-12: Per-tenant shares for Hyperdrive sessions and pooled
+  backend connections (#652): `maxConnectionsPerTenant` (default half
+  of `maxConnections`) bounds one tenant's live pool sockets with a
+  bounded queue and the existing typed `53300` denial, and
+  `[pgProxy] maxSessionsPerTenant` (default half of `maxSessions`)
+  bounds one tenant's concurrent proxy sessions across bindings.
+  One binding/tenant can no longer exhaust the shared pool or the
+  global session semaphore for other tenants.
 - 2026-12-12: Binding grants enforced on the TCP path (#553): routes
   carry the signed `permissions`, intersected with the credential
   `readOnly` flag. No-read bindings are denied typed; read-only

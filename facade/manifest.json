@@ -231,8 +231,8 @@
           "name": "facade/facade-pg.js",
           "dist": "facade/dist/facade/facade-pg.js",
           "source": "facade/facade-pg.ts",
-          "sourceSha256": "b941b1283c4f1b900ef300f11a49fc25744bea780cddd1395fe6a8766f54b693",
-          "sha256": "1bf70b59b4bd38dae249dcaa1badb8dcd6c59d73ed6b468cb4f9d8699362f30d"
+          "sourceSha256": "d89e9e988c3a8a1e28e051f98bb09df22d27a8f05ac0c2239a1748a3f21ae460",
+          "sha256": "9a61b25032686068274022e87eec10149a42dfcf6872fbdd417dad4eb34d30b7"
         },
         {
           "name": "facade/props.js",
@@ -240,6 +240,13 @@
           "source": "facade/props.ts",
           "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
           "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "facade/queue-wire.js",
+          "dist": "facade/dist/facade/queue-wire.js",
+          "source": "facade/queue-wire.ts",
+          "sourceSha256": "aba239a7c00fd5028a0beb6ecda0141dd0c67412e4dc70e54b9d7b8250d3c3a4",
+          "sha256": "db902d3459ea30fbeb5296ffcffc096cf9a7447758a3e396da10dc940847abef"
         },
         {
           "name": "third_party/open-compute/facade/bindings/json-body.js",

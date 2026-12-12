@@ -1,14 +1,15 @@
-//! Ordered per-namespace key index for the filesystem KV backend.
+//! Ordered per-directory key index for the filesystem KV and R2
+//! backends.
 //!
-//! Entry files are named by `sha256(key)` (see [`super::fs`]), so their
-//! on-disk order is unrelated to key order and a listing cannot seek by
-//! key. Before this index, `list` read every entry header in the
-//! namespace and sorted the result in memory on every page request, so a
-//! full pagination was O(N^2/L) header reads and expired entries stayed
-//! on disk forever (#399).
+//! Entry files are named by `sha256(key)` (see [`crate::kv::fs`] and
+//! [`crate::r2::fs`]), so their on-disk order is unrelated to key order
+//! and a listing cannot seek by key. Before this index, `list` read
+//! every entry header in the directory and sorted the result in memory
+//! on every page request, so a full pagination was O(N^2/L) header reads
+//! (#399, #649).
 //!
 //! The index is a small SQLite database next to the entries:
-//! `<namespace>/.index` with `(key BLOB PRIMARY KEY, expires_at_ms)` in
+//! `<directory>/.index` with `(key BLOB PRIMARY KEY, expires_at_ms)` in
 //! a clustered (`WITHOUT ROWID`) table, so a page is an ordered B-tree
 //! range scan that seeks to `prefix`/`after` and stops after `limit`
 //! rows.
@@ -18,36 +19,48 @@
 //! - The entry file still carries the value, metadata and expiry; `list`
 //!   reads the header of each returned row (bounded by `limit`), so
 //!   listed metadata can never drift from `get`.
-//! - A missing index (a namespace written by an older release, or an
-//!   index deleted by hand) is rebuilt once from the namespace directory
-//!   and stamped with `user_version`. A build interrupted by a crash
-//!   leaves `user_version` below the schema version, so the next open
-//!   rebuilds instead of trusting a partial index. The one rebuild pass
-//!   may outlast a single request's deadline; it completes once rather
-//!   than aborting and repeating on every retry.
+//! - A missing index (a namespace or bucket written by an older release,
+//!   or an index deleted by hand) is rebuilt once from the directory
+//!   with the backend's scanner and stamped with `user_version`. A build
+//!   interrupted by a crash leaves `user_version` below the schema
+//!   version, so the next open rebuilds instead of trusting a partial
+//!   index. The one rebuild pass may outlast a single request's
+//!   deadline; it completes once rather than aborting and repeating on
+//!   every retry.
 //! - Rows whose entry file vanished are dropped by `list`; expired rows
 //!   are deleted by the sweep and opportunistically by `get`.
 //!
 //! Writes that also touch the entry file (`put`, `delete`, expiry
-//! reclaim) run inside one `BEGIN IMMEDIATE` transaction, so file replacement and
-//! index mutation are serialized per namespace: the sweeper can never
-//! unlink a value a concurrent `put` just renamed into place.
+//! reclaim) run inside one `BEGIN IMMEDIATE` transaction, so file
+//! replacement and index mutation are serialized per directory: the
+//! sweeper can never unlink a value a concurrent `put` just renamed into
+//! place.
 //!
 //! Every call opens its own connection and runs on the blocking
 //! threadpool (`spawn_blocking` at the provider boundary). The rollback
 //! journal is left at SQLite's default (a short-lived `.index-journal`
-//! beside it), so a namespace directory only ever holds the index plus
-//! entry files.
+//! beside it), so a directory only ever holds the index plus entry
+//! files.
 
-use rusqlite::{params, params_from_iter, Connection, OpenFlags, TransactionBehavior};
+use rusqlite::{
+    params, params_from_iter, Connection, OpenFlags, OptionalExtension, TransactionBehavior,
+};
 use std::io;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-/// Index file name inside a namespace directory. Dot-prefixed and not
-/// 64 hex characters, so entry-file scans skip it by name.
+/// Index file name inside a directory. Dot-prefixed and not 64 hex
+/// characters, so entry-file scans skip it by name.
 pub(crate) const INDEX_FILE: &str = ".index";
+
+/// Feeds one indexed row to the sink. Backends pass the key plus their
+/// storage expiry (`None` when the backend has none).
+pub(crate) type IndexRowSink<'a> = &'a mut dyn FnMut(Vec<u8>, Option<i64>) -> io::Result<()>;
+
+/// Scans a directory and feeds every live entry to the sink. Used only
+/// when the index is absent or left incomplete by a crash.
+pub(crate) type IndexScanner = dyn Fn(&Path, IndexRowSink<'_>) -> io::Result<()>;
 
 /// Bumped when the table layout changes; older files are rebuilt.
 const SCHEMA_VERSION: i64 = 1;
@@ -62,36 +75,40 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// failed cleanup is retried by the sweep.
 const RECLAIM_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
 
-/// Whether an absent index should be created.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OpenMode {
-    /// Open only an index that already exists. `delete` and expiry
-    /// reclaim use this: when no index exists, the next `list` builds
-    /// one from the entry files instead of paying a full directory scan
-    /// on that path.
-    Existing,
-    /// Open the index, (re)building it from the namespace directory
-    /// when it is absent or a previous build did not finish. Used by
-    /// `put`, `list` and the expiry sweep.
-    Rebuild,
-}
-
-/// One open namespace index.
+/// One open directory index.
 pub(crate) struct Index {
     conn: Connection,
 }
 
 impl Index {
-    /// Open the index for `dir`. `Ok(None)` means the namespace has no
-    /// directory yet (an absent namespace is empty, not an error).
-    pub(crate) fn open(dir: &Path, mode: OpenMode) -> io::Result<Option<Self>> {
+    /// Open an index only when it already exists. `delete` and expiry
+    /// reclaim use this: when no index exists, the next `list` builds
+    /// one from the entry files instead of paying a full directory scan
+    /// on that path.
+    pub(crate) fn open_existing(dir: &Path) -> io::Result<Option<Self>> {
+        Self::open_inner(dir, true, &|_, _| Ok(()))
+    }
+
+    /// Open the index, (re)building it from the directory when it is
+    /// absent or a previous build did not finish. `Ok(None)` means the
+    /// directory does not exist (an absent namespace or bucket is
+    /// empty, not an error).
+    pub(crate) fn open_with(dir: &Path, scan: &IndexScanner) -> io::Result<Option<Self>> {
+        Self::open_inner(dir, false, scan)
+    }
+
+    fn open_inner(
+        dir: &Path,
+        existing_only: bool,
+        scan: &IndexScanner,
+    ) -> io::Result<Option<Self>> {
         let path = dir.join(INDEX_FILE);
         let exists = match std::fs::metadata(&path) {
             Ok(_) => true,
             Err(e) if e.kind() == io::ErrorKind::NotFound => false,
             Err(e) => return Err(e),
         };
-        if !exists && mode == OpenMode::Existing {
+        if !exists && existing_only {
             return Ok(None);
         }
         match std::fs::metadata(dir) {
@@ -99,7 +116,7 @@ impl Index {
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "namespace path is not a directory",
+                    "index path is not a directory",
                 ))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -143,7 +160,13 @@ impl Index {
             .map_err(sqlite_io)?;
         check_schema(version)?;
         if version < SCHEMA_VERSION {
-            build(&mut conn, dir)?;
+            if existing_only {
+                // An index interrupted before its schema stamp is not
+                // trustworthy for row mutations; treat it as absent and
+                // let the next rebuild-capable caller rescan the files.
+                return Ok(None);
+            }
+            build(&mut conn, dir, scan)?;
         }
         Ok(Some(Self { conn }))
     }
@@ -268,6 +291,49 @@ impl Index {
         rows.collect::<Result<Vec<_>, _>>().map_err(sqlite_io)
     }
 
+    /// Last live key in `[lower, upper)`.
+    fn last_key_in_range(
+        &self,
+        lower: &[u8],
+        upper: &[u8],
+        now_ms: i64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        self.conn
+            .query_row(
+                "SELECT key FROM entries WHERE key >= ?1 AND key < ?2 \
+                 AND (expires_at_ms IS NULL OR expires_at_ms > ?3) \
+                 ORDER BY key DESC LIMIT 1",
+                params![lower, upper, now_ms],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()
+            .map_err(sqlite_io)
+    }
+
+    /// Last live key that starts with `prefix`, used by R2 delimiter
+    /// listing to jump over every raw key that collapses into one common
+    /// prefix instead of scanning them one by one.
+    pub(crate) fn last_key_with_prefix(
+        &self,
+        prefix: &[u8],
+        now_ms: i64,
+    ) -> io::Result<Option<Vec<u8>>> {
+        match prefix_upper_bound(prefix) {
+            Some(upper) => self.last_key_in_range(prefix, &upper, now_ms),
+            None => self
+                .conn
+                .query_row(
+                    "SELECT key FROM entries \
+                     WHERE expires_at_ms IS NULL OR expires_at_ms > ?1 \
+                     ORDER BY key DESC LIMIT 1",
+                    params![now_ms],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .optional()
+                .map_err(sqlite_io),
+        }
+    }
+
     /// Reclaim up to `limit` expired entries. `reclaim` deletes the
     /// entry file and reports whether it actually did; it runs while
     /// this transaction holds the namespace write lock, so a concurrent
@@ -378,10 +444,10 @@ fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(upper)
 }
 
-/// Full rebuild from the namespace directory. Runs inside one IMMEDIATE
+/// Full rebuild from the directory. Runs inside one IMMEDIATE
 /// transaction: either every entry file is indexed and `user_version` is
 /// stamped, or the transaction rolls back and the next open retries.
-fn build(conn: &mut Connection, dir: &Path) -> io::Result<()> {
+fn build(conn: &mut Connection, dir: &Path, scan: &IndexScanner) -> io::Result<()> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_io)?;
@@ -395,26 +461,12 @@ fn build(conn: &mut Connection, dir: &Path) -> io::Result<()> {
             let mut insert = tx
                 .prepare("INSERT OR REPLACE INTO entries (key, expires_at_ms) VALUES (?1, ?2)")
                 .map_err(sqlite_io)?;
-            for entry in std::fs::read_dir(dir)? {
-                let entry = entry?;
-                if !super::fs::is_entry_file_name(&entry.file_name()) {
-                    continue;
-                }
-                // A corrupt entry file must not make the whole
-                // namespace unindexable (and with it every `put` and
-                // `list`): it stays unreadable to `get` as before and
-                // is simply not listed. Other IO errors abort the build
-                // so the next open retries it.
-                let (key, expires_at_ms) = match super::fs::read_entry_key_expiry(&entry.path()) {
-                    Ok(Some(row)) => row,
-                    Ok(None) => continue,
-                    Err(e) if is_corrupt_entry(&e) => continue,
-                    Err(e) => return Err(e),
-                };
+            scan(dir, &mut |key, expires_at_ms| {
                 insert
                     .execute(params![key, expires_at_ms])
                     .map_err(sqlite_io)?;
-            }
+                Ok(())
+            })?;
         }
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)
             .map_err(sqlite_io)?;
@@ -431,14 +483,14 @@ pub(crate) fn is_corrupt_entry(e: &io::Error) -> bool {
     )
 }
 
-/// A namespace index written by a newer build has a layout this build
-/// does not know; fail closed instead of misreading it (the entry files
-/// remain readable by `get`, so a rollback is recoverable).
+/// An index written by a newer build has a layout this build does not
+/// know; fail closed instead of misreading it (the entry files remain
+/// readable by `get`, so a rollback is recoverable).
 fn check_schema(version: i64) -> io::Result<()> {
     if version > SCHEMA_VERSION {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "KV index schema is newer than this build",
+            "key index schema is newer than this build",
         ));
     }
     Ok(())

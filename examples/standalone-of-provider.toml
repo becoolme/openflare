@@ -53,6 +53,7 @@ credentialsFile = "__OF_ROOT__/secrets/pg-credentials.json"
 #
 # [hyperdrive.pool]
 # maxConnections = 8          # 1..=1024 live backend sockets
+# maxConnectionsPerTenant = 4 # optional: one tenant's share (default: half of maxConnections, rounded up)
 # acquireTimeoutMs = 5000     # bounded queue, then a typed 53300 denial
 # idleTimeoutMs = 30000       # reclaim unused sockets
 # maxLifetimeMs = 1800000     # retire a socket even under steady use

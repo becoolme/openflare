@@ -950,6 +950,14 @@ fn perm_service_with_vectorize(
     bindings: Vec<BindingDesired>,
     vectorize: Option<Arc<VectorizeStore>>,
 ) -> Arc<TenantService> {
+    perm_service_with_vectorize_and_timeout(bindings, vectorize, 30_000)
+}
+
+fn perm_service_with_vectorize_and_timeout(
+    bindings: Vec<BindingDesired>,
+    vectorize: Option<Arc<VectorizeStore>>,
+    operation_timeout_ms: u64,
+) -> Arc<TenantService> {
     let f = fixture();
     let store = store_with(
         &f,
@@ -964,7 +972,7 @@ fn perm_service_with_vectorize(
     );
     Arc::new(TenantService {
         tenant_id: TENANT.to_string(),
-        authorizer: Arc::new(authorizer(store, 30_000)),
+        authorizer: Arc::new(authorizer(store, operation_timeout_ms)),
         kv: Some(Arc::new(MemoryKvProvider::new())),
         assets: None,
         r2: Some(Arc::new(MemoryR2Provider::new())),
@@ -1040,6 +1048,95 @@ async fn vectorize_describe_info_get_reaches_dispatch() {
     let (status, _, _) =
         http_request(socket, "GET", &path("query"), &header_ref(&headers), &[]).await;
     assert_eq!(status, 405);
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
+async fn vectorize_expired_operation_deadline_refuses_before_dispatch() {
+    const INDEX_ID: &str = "abcdefghijklmnopqrstuvwxyz";
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(VectorizeStore::new(dir.path().join("vx")).unwrap());
+    // Seed directly with a live budget; the HTTP service below grants
+    // a zero-length operation budget, so every dispatch runs with an
+    // already-spent deadline.
+    let (s, e) = store.op(
+        TENANT,
+        INDEX_ID,
+        3,
+        "cosine",
+        "insert",
+        &serde_json::to_vec(&serde_json::json!({
+            "vectors": [{"id": "a", "values": [1.0, 0.0, 0.0]}]
+        }))
+        .unwrap(),
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    assert_eq!(s, 200, "{e}");
+
+    let svc = perm_service_with_vectorize_and_timeout(
+        vec![BindingDesired::Vectorize(VectorizeBinding {
+            name: "VECTOR".to_string(),
+            index_id: INDEX_ID.to_string(),
+            index_name: "test-index".to_string(),
+            dimensions: 3,
+            metric: "cosine".to_string(),
+            permissions: BindingPermissions {
+                read: true,
+                write: true,
+            },
+        })],
+        Some(store.clone()),
+        0,
+    );
+    let (socket, shutdown) = spawn_tenant(svc).await;
+
+    let binding = of_provider::identity::binding_id(WORKER, "VECTOR");
+    let headers = standard_headers(&binding, WORKER, VERSION, DIGEST, INDEX_ID, 7);
+    let path = |op: &str| format!("/internal/bindings/v1/vectorize/{WORKER}~VECTOR/{op}");
+
+    // A filtered query (exact scan) is refused with the timeout shape
+    // before the blocking scan starts.
+    let started = std::time::Instant::now();
+    let query = serde_json::to_vec(&serde_json::json!({
+        "vector": [1.0, 0.0, 0.0],
+        "topK": 5,
+        "filter": {"g": {"$eq": "x"}},
+    }))
+    .unwrap();
+    let (status, _, body) = http_post(socket, &path("query"), &header_ref(&headers), &query).await;
+    assert_eq!(status, 504, "query: {}", String::from_utf8_lossy(&body));
+    let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(err["code"], 3059);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "expired-deadline query was not refused promptly"
+    );
+
+    // A write is refused the same way, before any mutation.
+    let insert = serde_json::to_vec(&serde_json::json!({
+        "vectors": [{"id": "b", "values": [0.0, 1.0, 0.0]}]
+    }))
+    .unwrap();
+    let (status, _, body) =
+        http_post(socket, &path("insert"), &header_ref(&headers), &insert).await;
+    assert_eq!(status, 504, "insert: {}", String::from_utf8_lossy(&body));
+    let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(err["code"], 3059);
+
+    // The seeded vector is untouched and no new vector landed.
+    let (s, info) = store.op(
+        TENANT,
+        INDEX_ID,
+        3,
+        "cosine",
+        "info",
+        b"",
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    assert_eq!(s, 200, "{info}");
+    assert_eq!(info["vectorCount"], 1);
 
     let _ = shutdown.send(());
 }

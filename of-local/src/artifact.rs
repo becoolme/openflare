@@ -52,6 +52,33 @@ pub const DIGEST_ALGORITHM: &str = "openflare-artifact-sha256-v1";
 pub const CANONICALIZATION: &str = "openflare-canonical-json-v1";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+/// Largest legitimate payload file: the runtime bundle stored document. The
+/// bundle validator bound (`of_config::manifest::MAX_STORED_BYTES`, 96 MiB)
+/// covers the base64-encoded module bytes plus JSON framing.
+const MAX_BUNDLE_DOCUMENT_BYTES: u64 = of_config::manifest::MAX_STORED_BYTES as u64;
+/// Asset manifest cap; the same limit the provider enforces on ingress.
+const MAX_ASSET_MANIFEST_BYTES: u64 = 1024 * 1024;
+/// Single asset object cap; the same bound as the platform upload.
+const MAX_ASSET_OBJECT_BYTES: u64 = 8 * 1024 * 1024;
+/// Platform hard ceiling for asset files in one manifest.
+const MAX_ASSET_FILES: usize = 8192;
+/// Plane team quota for total asset bytes.
+const MAX_ASSET_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+/// No single artifact payload can legitimately exceed the largest file the
+/// format allows, the bundle stored document.
+const MAX_ARTIFACT_FILE_BYTES: u64 = MAX_BUNDLE_DOCUMENT_BYTES;
+/// `manifest.json` plus one bundle, one asset manifest and at most 8192
+/// asset objects.
+const MAX_ARTIFACT_FILES: usize = MAX_ASSET_FILES + 3;
+/// The exact layout has five directories. The bound only stops a hostile tree
+/// from forcing an unbounded directory walk before the layout check runs.
+const MAX_ARTIFACT_DIRECTORIES: usize = 16;
+/// The largest legitimate artifact: the bundle stored document, both
+/// manifests and the 512 MiB asset quota.
+const MAX_ARTIFACT_TOTAL_BYTES: u64 = MAX_BUNDLE_DOCUMENT_BYTES
+    + MAX_ASSET_MANIFEST_BYTES
+    + MAX_MANIFEST_BYTES as u64
+    + MAX_ASSET_TOTAL_BYTES;
 const ZERO_DIGEST: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 const PLANE_API: &str = "v1";
 const BUNDLE_FORMAT: &str = "of-version-bundle";
@@ -995,14 +1022,46 @@ struct ScannedFile {
     size: u64,
 }
 
-fn scan_file(path: &Path) -> Result<ScannedFile, String> {
-    let mut file = std::fs::File::open(path)
+/// Resource bounds applied while walking an untrusted artifact tree. Every
+/// file is checked against `max_file_bytes` before it is opened and again
+/// while it is hashed, so a large or sparse file cannot force an unbounded
+/// `read`/allocation even if it grows between stat and open.
+#[derive(Debug, Clone, Copy)]
+struct ScanLimits {
+    max_file_bytes: u64,
+    max_files: usize,
+    max_directories: usize,
+    max_total_bytes: u64,
+}
+
+const ARTIFACT_SCAN_LIMITS: ScanLimits = ScanLimits {
+    max_file_bytes: MAX_ARTIFACT_FILE_BYTES,
+    max_files: MAX_ARTIFACT_FILES,
+    max_directories: MAX_ARTIFACT_DIRECTORIES,
+    max_total_bytes: MAX_ARTIFACT_TOTAL_BYTES,
+};
+
+fn scan_file(path: &Path, max_bytes: u64) -> Result<ScannedFile, String> {
+    let file = std::fs::File::open(path)
         .map_err(|e| artifact_error(format!("open {}: {e}", path.display())))?;
+    let declared = file
+        .metadata()
+        .map_err(|e| artifact_error(format!("stat {}: {e}", path.display())))?
+        .len();
+    if declared > max_bytes {
+        return Err(artifact_error(format!(
+            "{} exceeds the {} MiB limit",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        )));
+    }
+    // Bound the read as well: the file can grow after the metadata check.
+    let mut reader = file.take(max_bytes.saturating_add(1));
     let mut hasher = sha2::Sha256::new();
     let mut size = 0u64;
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file
+        let n = reader
             .read(&mut buf)
             .map_err(|e| artifact_error(format!("read {}: {e}", path.display())))?;
         if n == 0 {
@@ -1011,6 +1070,13 @@ fn scan_file(path: &Path) -> Result<ScannedFile, String> {
         hasher.update(&buf[..n]);
         size += n as u64;
     }
+    if size > max_bytes {
+        return Err(artifact_error(format!(
+            "{} exceeds the {} MiB limit",
+            path.display(),
+            max_bytes / (1024 * 1024)
+        )));
+    }
     Ok(ScannedFile {
         sha256: hex::encode(hasher.finalize()),
         size,
@@ -1018,6 +1084,13 @@ fn scan_file(path: &Path) -> Result<ScannedFile, String> {
 }
 
 fn scan_tree(root: &Path) -> Result<(BTreeMap<String, ScannedFile>, BTreeSet<String>), String> {
+    scan_tree_with_limits(root, ARTIFACT_SCAN_LIMITS)
+}
+
+fn scan_tree_with_limits(
+    root: &Path,
+    limits: ScanLimits,
+) -> Result<(BTreeMap<String, ScannedFile>, BTreeSet<String>), String> {
     let root_meta = std::fs::symlink_metadata(root)
         .map_err(|e| artifact_error(format!("stat artifact root {}: {e}", root.display())))?;
     if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
@@ -1025,6 +1098,7 @@ fn scan_tree(root: &Path) -> Result<(BTreeMap<String, ScannedFile>, BTreeSet<Str
     }
     let mut files = BTreeMap::new();
     let mut dirs = BTreeSet::from([String::new()]);
+    let mut total_bytes = 0u64;
     let mut stack = vec![(root.to_path_buf(), String::new())];
     while let Some((dir, prefix)) = stack.pop() {
         let entries = std::fs::read_dir(&dir)
@@ -1049,6 +1123,12 @@ fn scan_tree(root: &Path) -> Result<(BTreeMap<String, ScannedFile>, BTreeSet<Str
                 return Err(artifact_error(format!("artifact path {rel} is a symlink")));
             }
             if meta.is_dir() {
+                if dirs.len() >= limits.max_directories {
+                    return Err(artifact_error(format!(
+                        "artifact contains more than {} directories",
+                        limits.max_directories
+                    )));
+                }
                 if !dirs.insert(rel.clone()) {
                     return Err(artifact_error(format!(
                         "duplicate artifact directory {rel}"
@@ -1056,7 +1136,28 @@ fn scan_tree(root: &Path) -> Result<(BTreeMap<String, ScannedFile>, BTreeSet<Str
                 }
                 stack.push((entry.path(), rel));
             } else if meta.is_file() {
-                let scanned = scan_file(&entry.path())?;
+                if files.len() >= limits.max_files {
+                    return Err(artifact_error(format!(
+                        "artifact contains more than {} files",
+                        limits.max_files
+                    )));
+                }
+                if meta.len() > limits.max_file_bytes {
+                    return Err(artifact_error(format!(
+                        "artifact file {rel} exceeds the {} MiB format limit",
+                        limits.max_file_bytes / (1024 * 1024)
+                    )));
+                }
+                let scanned = scan_file(&entry.path(), limits.max_file_bytes)?;
+                total_bytes = total_bytes
+                    .checked_add(scanned.size)
+                    .ok_or_else(|| artifact_error("artifact size overflow"))?;
+                if total_bytes > limits.max_total_bytes {
+                    return Err(artifact_error(format!(
+                        "artifact payloads exceed the {} MiB total limit",
+                        limits.max_total_bytes / (1024 * 1024)
+                    )));
+                }
                 if files.insert(rel.clone(), scanned).is_some() {
                     return Err(artifact_error(format!("duplicate artifact file {rel}")));
                 }
@@ -1068,6 +1169,33 @@ fn scan_tree(root: &Path) -> Result<(BTreeMap<String, ScannedFile>, BTreeSet<Str
         }
     }
     Ok((files, dirs))
+}
+
+/// Read at most `max_bytes` from `path`, rejecting oversized files from their
+/// metadata before allocating and again if the file grows while reading.
+fn read_file_capped(
+    path: &Path,
+    max_bytes: u64,
+    label: &str,
+    too_large: &str,
+) -> Result<Vec<u8>, String> {
+    let file =
+        std::fs::File::open(path).map_err(|e| artifact_error(format!("read {label}: {e}")))?;
+    let declared = file
+        .metadata()
+        .map_err(|e| artifact_error(format!("stat {label}: {e}")))?
+        .len();
+    if declared > max_bytes {
+        return Err(artifact_error(too_large));
+    }
+    let mut bytes = Vec::with_capacity(declared.min(max_bytes) as usize);
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|e| artifact_error(format!("read {label}: {e}")))?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(artifact_error(too_large));
+    }
+    Ok(bytes)
 }
 
 fn expect_spec(spec: &ArtifactIntegritySpec) -> Result<(), String> {
@@ -1749,8 +1877,21 @@ fn verify_bundle(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
     if bundle.path != format!("bundle/{}", bundle.digest) {
         return Err(artifact_error("bundle path does not match its digest"));
     }
-    let bytes = std::fs::read(dir.join(&bundle.path))
-        .map_err(|e| artifact_error(format!("read bundle: {e}")))?;
+    if bundle.size > MAX_BUNDLE_DOCUMENT_BYTES {
+        return Err(artifact_error(format!(
+            "bundle exceeds the {} MiB format limit",
+            MAX_BUNDLE_DOCUMENT_BYTES / (1024 * 1024)
+        )));
+    }
+    let bytes = read_file_capped(
+        &dir.join(&bundle.path),
+        MAX_BUNDLE_DOCUMENT_BYTES,
+        "bundle",
+        &format!(
+            "bundle exceeds the {} MiB format limit",
+            MAX_BUNDLE_DOCUMENT_BYTES / (1024 * 1024)
+        ),
+    )?;
     if bytes.len() as u64 != bundle.size || sha256_hex(&bytes) != bundle.sha256 {
         return Err(artifact_error("bundle payload digest/size mismatch"));
     }
@@ -1819,13 +1960,17 @@ fn verify_assets(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
     if !lower_hex64(&am.sha256) || am.path != format!("assets/manifests/{}", am.sha256) {
         return Err(artifact_error("asset manifest path/digest is invalid"));
     }
-    if am.size > 1024 * 1024 {
+    if am.size > MAX_ASSET_MANIFEST_BYTES {
         return Err(artifact_error(
             "asset manifest exceeds the plane 1 MiB ingress limit",
         ));
     }
-    let bytes = std::fs::read(dir.join(&am.path))
-        .map_err(|e| artifact_error(format!("read asset manifest: {e}")))?;
+    let bytes = read_file_capped(
+        &dir.join(&am.path),
+        MAX_ASSET_MANIFEST_BYTES,
+        "asset manifest",
+        "asset manifest exceeds the plane 1 MiB ingress limit",
+    )?;
     if bytes.len() as u64 != am.size || sha256_hex(&bytes) != am.sha256 {
         return Err(artifact_error("asset manifest digest/size mismatch"));
     }
@@ -1852,7 +1997,7 @@ fn verify_assets(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
     if files.len() as u64 != am.files {
         return Err(artifact_error("asset manifest file count mismatch"));
     }
-    if files.len() > 8192 {
+    if files.len() > MAX_ASSET_FILES {
         return Err(artifact_error(
             "asset manifest exceeds the plane 8192-file limit",
         ));
@@ -1889,7 +2034,7 @@ fn verify_assets(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
                 "asset manifest file path is invalid for the plane",
             ));
         }
-        if size > 8 * 1024 * 1024 {
+        if size > MAX_ASSET_OBJECT_BYTES {
             return Err(artifact_error(
                 "asset file exceeds the plane 8 MiB object limit",
             ));
@@ -1914,7 +2059,7 @@ fn verify_assets(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
         previous = Some(path.to_string());
         referenced.insert(digest.to_string());
     }
-    if total_asset_bytes > 512 * 1024 * 1024 {
+    if total_asset_bytes > MAX_ASSET_TOTAL_BYTES {
         return Err(artifact_error("assets exceed the plane 512 MiB team quota"));
     }
     if !sorted {
@@ -1936,7 +2081,7 @@ fn verify_assets(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
                 "asset object list is not canonically ordered",
             ));
         }
-        if object.size > 8 * 1024 * 1024 {
+        if object.size > MAX_ASSET_OBJECT_BYTES {
             return Err(artifact_error(
                 "asset object exceeds the plane 8 MiB object limit",
             ));
@@ -1975,13 +2120,12 @@ fn verify_assets(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
 pub fn verify_openflare_artifact(dir: &Path) -> Result<ArtifactManifest, String> {
     let (files, dirs) = scan_tree(dir)?;
     let manifest_path = dir.join(MANIFEST_FILE);
-    let manifest_bytes = std::fs::read(&manifest_path)
-        .map_err(|e| artifact_error(format!("read manifest.json: {e}")))?;
-    if manifest_bytes.len() > MAX_MANIFEST_BYTES {
-        return Err(artifact_error(
-            "manifest.json exceeds the 1 MiB format limit",
-        ));
-    }
+    let manifest_bytes = read_file_capped(
+        &manifest_path,
+        MAX_MANIFEST_BYTES as u64,
+        "manifest.json",
+        "manifest.json exceeds the 1 MiB format limit",
+    )?;
     let manifest: ArtifactManifest = serde_json::from_slice(&manifest_bytes)
         .map_err(|e| artifact_error(format!("parse manifest.json: {e}")))?;
     let manifest_value = serde_json::to_value(&manifest)
@@ -2046,4 +2190,57 @@ pub fn verify_openflare_artifact(dir: &Path) -> Result<ArtifactManifest, String>
     verify_bundle(dir, &manifest)?;
     verify_assets(dir, &manifest)?;
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn limits(
+        max_file_bytes: u64,
+        max_files: usize,
+        max_directories: usize,
+        max_total_bytes: u64,
+    ) -> ScanLimits {
+        ScanLimits {
+            max_file_bytes,
+            max_files,
+            max_directories,
+            max_total_bytes,
+        }
+    }
+
+    #[test]
+    fn scan_tree_rejects_files_above_the_per_file_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("large"), b"0123456789").unwrap();
+        let err = scan_tree_with_limits(tmp.path(), limits(9, 10, 10, 100)).unwrap_err();
+        assert!(err.contains("exceeds the"), "{err}");
+    }
+
+    #[test]
+    fn scan_tree_rejects_more_files_than_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("one"), b"1").unwrap();
+        std::fs::write(tmp.path().join("two"), b"2").unwrap();
+        let err = scan_tree_with_limits(tmp.path(), limits(10, 1, 10, 100)).unwrap_err();
+        assert!(err.contains("more than 1 files"), "{err}");
+    }
+
+    #[test]
+    fn scan_tree_rejects_more_total_bytes_than_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("one"), b"0123456789").unwrap();
+        std::fs::write(tmp.path().join("two"), b"0123456789").unwrap();
+        let err = scan_tree_with_limits(tmp.path(), limits(10, 10, 10, 19)).unwrap_err();
+        assert!(err.contains("total limit"), "{err}");
+    }
+
+    #[test]
+    fn scan_tree_rejects_more_directories_than_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(tmp.path().join("nested")).unwrap();
+        let err = scan_tree_with_limits(tmp.path(), limits(10, 10, 1, 100)).unwrap_err();
+        assert!(err.contains("more than 1 directories"), "{err}");
+    }
 }

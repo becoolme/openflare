@@ -11,7 +11,7 @@
 //! applies the SAME keyset ordering as `MemoryKvProvider`.
 //!
 //! Each namespace also holds an ordered key index (`.index`, see
-//! [`super::fs_index`]) so `list` seeks to `prefix`/`after` instead of
+//! [`crate::key_index`]) so `list` seeks to `prefix`/`after` instead of
 //! reading every entry header per page. The index is derived from the
 //! entry files and rebuilt when absent, so a namespace written by an
 //! older release keeps working.
@@ -31,8 +31,8 @@ use std::ffi::OsStr;
 use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
-use super::fs_index::{Index, OpenMode};
 use super::{KvEntry, KvListPage, KvListRow, KvProvider, KvPutOptions};
+use crate::key_index::{Index, IndexRowSink, IndexScanner};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
@@ -149,6 +149,33 @@ pub(crate) fn read_entry_key_expiry(
     path: &std::path::Path,
 ) -> std::io::Result<Option<(Vec<u8>, Option<i64>)>> {
     Ok(read_entry(path, false)?.map(|(key, _, expires, _)| (key, expires)))
+}
+
+/// Feed every entry header into the shared key index during a rebuild.
+/// A corrupt entry file must not make the whole namespace unindexable
+/// (and with it every `put` and `list`): it stays unreadable to `get`
+/// as before and is simply not listed. Other IO errors abort the build
+/// so the next open retries it.
+fn scan_index_rows(dir: &Path, sink: IndexRowSink<'_>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !is_entry_file_name(&entry.file_name()) {
+            continue;
+        }
+        let (key, expires_at_ms) = match read_entry_key_expiry(&entry.path()) {
+            Ok(Some(row)) => row,
+            Ok(None) => continue,
+            Err(e) if crate::key_index::is_corrupt_entry(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        sink(key, expires_at_ms)?;
+    }
+    Ok(())
+}
+
+fn open_index(dir: &Path) -> std::io::Result<Option<Index>> {
+    let scan: &IndexScanner = &scan_index_rows;
+    Index::open_with(dir, scan)
 }
 
 /// RV-R8 #4: open an entry for the `get_many` two-phase read — parses
@@ -335,7 +362,7 @@ fn put_blocking(
     // lock before unlinking) can never delete a value this put just
     // wrote. The index is created here when absent, so every namespace
     // that took a write is indexed from then on.
-    let mut index = Index::open(dir, OpenMode::Rebuild)
+    let mut index = open_index(dir)
         .map_err(|_| ProviderError::KvUnavailable)?
         .ok_or(ProviderError::KvUnavailable)?;
     index
@@ -356,7 +383,7 @@ fn delete_blocking(dir: &Path, key: &[u8]) -> Result<(), ProviderError> {
     // (see `Index::remove_with`) so a concurrent put of the same key is
     // either fully before or fully after this delete. Without one there
     // is no row to keep consistent: the first index build scans files.
-    match Index::open(dir, OpenMode::Existing) {
+    match Index::open_existing(dir) {
         Ok(Some(mut index)) => index.remove_with(key, unlink),
         Ok(None) => unlink(),
         Err(e) => Err(e),
@@ -384,9 +411,7 @@ fn list_blocking(
     }
     let now = now_ms();
     let wanted = usize::from(limit) + 1;
-    let Some(index) =
-        Index::open(dir, OpenMode::Rebuild).map_err(|_| ProviderError::KvUnavailable)?
-    else {
+    let Some(index) = open_index(dir).map_err(|_| ProviderError::KvUnavailable)? else {
         // No namespace directory yet: an empty page is complete.
         return Ok(KvListPage {
             rows: Vec::new(),
@@ -456,7 +481,7 @@ fn list_blocking(
 /// expiry re-check and the unlink. Without an index the entry is left
 /// for the sweep.
 fn discard_expired(dir: &Path, key: &[u8], now: i64) {
-    let Ok(Some(mut index)) = Index::open(dir, OpenMode::Existing) else {
+    let Ok(Some(mut index)) = Index::open_existing(dir) else {
         return;
     };
     let _ = index.expire_one(key, now, || unlink_if_expired(dir, key, now));
@@ -485,7 +510,7 @@ fn sweep_namespace(dir: &Path, max_entries: usize) -> std::io::Result<u64> {
     if max_entries == 0 {
         return Ok(0);
     }
-    let Some(mut index) = Index::open(dir, OpenMode::Rebuild)? else {
+    let Some(mut index) = open_index(dir)? else {
         return Ok(0);
     };
     let now = now_ms();

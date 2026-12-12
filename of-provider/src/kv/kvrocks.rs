@@ -401,19 +401,38 @@ impl KvrocksKvProvider {
 
     /// RV-R70: bounded purge of EVERY key under the namespace's physical
     /// prefix — `of:kv:{enc(t)}:{enc(ns)}:*` plus the `of:kx:{t}:{ns}`
-    /// index.
+    /// and `of:ke:{t}:{ns}` indexes.
     ///
-    /// Drain order is index-first: `ZPOPMIN` pops bounded batches (the
-    /// index doubles as a resumable work queue — no cursor state needed
-    /// across ops), then one `SCAN MATCH` pass deletes orphan entries
-    /// never indexed (drift / restore artifacts). `complete` is true
-    /// ONLY when both the index and the entry pattern are fully drained
-    /// — a budget cut always reports `complete:false`.
+    /// Work queue: one atomic script pops a bounded batch off the lex
+    /// index and deletes each member's entry hash (the index doubles as a
+    /// resumable work queue — no cursor state needed across ops).
+    ///
+    /// Completeness witness: `put` writes the entry hash and its index
+    /// member in one `MULTI`, `delete` removes both in one `MULTI`, and
+    /// the drain below removes them in one script, so a live entry hash
+    /// written through this provider always has its index member. An
+    /// empty drain therefore proves the namespace holds no live key, and
+    /// `complete` is true only after that clean drain; a budget cut
+    /// always reports `complete:false`.
+    ///
+    /// #673: the old phase 2 ran `SCAN MATCH of:kv:{t}:{n}:*` to look
+    /// for entry hashes that had lost their index member. `SCAN MATCH`
+    /// filters server-side, so the pass walked the whole shared keyspace
+    /// and could not be bounded by `max_keys`: purging an empty
+    /// namespace cost O(all keys) round trips. Nothing short of that
+    /// full traversal can prove that no unindexed hash exists, so the
+    /// scan is gone; a purge never enumerates the shared keyspace. An
+    /// entry hash whose index member was removed out of band (manual
+    /// administration or a restore that carried entry keys without their
+    /// index) is not visible to the drain, so it survives the purge; a
+    /// bounded background sweep, not a per-op keyspace walk, is the right
+    /// place to reclaim it.
     ///
     /// Boundary safety: `segment_encode` cannot emit `:`, so
     /// `of:kv:{t}:{ns}:` never prefixes a sibling namespace's keys
-    /// (`…:a:` ≠ `…:ab:`). `ZPOPMIN`/`DEL`/`SCAN` are each bounded by
-    /// `max_keys`; every command goes through the per-command timeout
+    /// (`…:a:` ≠ `…:ab:`). One drain script call covers at most
+    /// `min(max_keys, PURGE_CHUNK)` members, so the whole pass is bounded
+    /// by `max_keys`; every command goes through the per-command timeout
     /// in `run`.
     pub async fn purge_namespace(
         &self,
@@ -430,9 +449,13 @@ impl KvrocksKvProvider {
         let t = segment_encode(tenant_id);
         let n = segment_encode(namespace_id);
         let ikey = index_key(&t, &n);
+        let prefix = format!("of:kv:{t}:{n}:");
         let mut deleted = 0u64;
-        // Phase 1 — index-driven drain. Each popped member's entry hash
-        // is deleted in the same bounded chunk.
+        // Index-driven drain: one atomic script pops a bounded batch off
+        // the lex index and deletes each member's entry hash. Pop and
+        // delete must not be split across round trips — the drained index
+        // is now the only completeness witness (#673), so a failure
+        // between the two would leave an unindexed hash behind forever.
         loop {
             if deleted as usize >= max_keys {
                 return Ok(crate::purge::PurgeOutcome {
@@ -440,86 +463,48 @@ impl KvrocksKvProvider {
                     complete: false,
                 });
             }
-            let want = (max_keys - deleted as usize).min(PURGE_CHUNK) as isize;
-            let popped: Vec<(Vec<u8>, f64)> = self
+            let want = (max_keys - deleted as usize).min(PURGE_CHUNK);
+            let drained: i64 = self
                 .run(true, {
                     let ikey = ikey.clone();
+                    let prefix = prefix.clone();
                     move |mut conn| {
                         let ikey = ikey.clone();
-                        async move { conn.zpopmin(&ikey, want).await }
+                        let prefix = prefix.clone();
+                        async move {
+                            redis::cmd("EVAL")
+                                .arg(PURGE_DRAIN_SCRIPT)
+                                .arg(1)
+                                .arg(&ikey)
+                                .arg(&prefix)
+                                .arg(want)
+                                .query_async::<i64>(&mut conn)
+                                .await
+                        }
                     }
                 })
                 .await?;
-            if popped.is_empty() {
+            let drained = usize::try_from(drained.max(0)).unwrap_or(0);
+            if drained == 0 {
                 break;
             }
-            let ekeys: Vec<Vec<u8>> = popped
-                .iter()
-                .map(|(member, _)| entry_key(&t, &n, member))
-                .collect();
-            deleted += popped.len() as u64;
-            self.run(true, move |mut conn| {
-                let ekeys = ekeys.clone();
-                async move { conn.del::<_, usize>(ekeys).await }
-            })
-            .await?;
+            deleted += drained as u64;
         }
-        // The expiry index is derived from the hashes; once the lex
-        // index is drained nothing under the namespace is live, so drop
-        // it instead of leaving scores behind after a completed purge.
+        // After the drain — the expiry index is derived from the hashes;
+        // nothing under the namespace is live, so drop it instead of
+        // leaving scores behind after a completed purge. No `SCAN`
+        // follows (#673): the drained index is the completeness witness,
+        // and a shared-keyspace scan would be unbounded.
         let eikey = expiry_index_key(&t, &n);
         self.run(true, move |mut conn| {
             let eikey = eikey.clone();
             async move { conn.del::<_, usize>(&eikey).await }
         })
         .await?;
-        // Phase 2 — index drained; verify no orphan entry keys remain
-        // via a bounded SCAN MATCH pass (deleting any found).
-        let pattern = format!("of:kv:{t}:{n}:*");
-        let mut cursor = 0u64;
-        loop {
-            let pattern = pattern.clone();
-            let (next, keys): (u64, Vec<Vec<u8>>) = self
-                .run(true, move |mut conn| {
-                    let pattern = pattern.clone();
-                    async move {
-                        redis::cmd("SCAN")
-                            .arg(cursor)
-                            .arg("MATCH")
-                            .arg(&pattern)
-                            .arg("COUNT")
-                            .arg(PURGE_CHUNK)
-                            .query_async(&mut conn)
-                            .await
-                    }
-                })
-                .await?;
-            if !keys.is_empty() {
-                let batch: Vec<String> = keys
-                    .iter()
-                    .map(|k| String::from_utf8_lossy(k).into_owned())
-                    .collect();
-                deleted += batch.len() as u64;
-                self.run(true, move |mut conn| {
-                    let batch = batch.clone();
-                    async move { conn.del::<_, usize>(batch).await }
-                })
-                .await?;
-            }
-            if next == 0 {
-                return Ok(crate::purge::PurgeOutcome {
-                    deleted,
-                    complete: true,
-                });
-            }
-            if deleted as usize >= max_keys {
-                return Ok(crate::purge::PurgeOutcome {
-                    deleted,
-                    complete: false,
-                });
-            }
-            cursor = next;
-        }
+        Ok(crate::purge::PurgeOutcome {
+            deleted,
+            complete: true,
+        })
     }
 
     /// #637: bounded reclaim of expired index members.
@@ -740,8 +725,30 @@ end
 return {removed, last}
 "#;
 
-/// Purge chunk — ZPOPMIN members / SCAN COUNT / DEL batch size.
+/// Purge chunk — members drained per script call.
 const PURGE_CHUNK: usize = 256;
+
+/// RV-R70/#673: one atomic purge chunk. Pops up to `want` members off
+/// the lex index and deletes each member's entry hash in the same script,
+/// so an interrupted pass can never pop index rows while leaving their
+/// hashes behind (the drained index is the completeness witness, and no
+/// keyspace scan follows it up anymore). `ZRANGEBYLEX`/`ZREM`/`DEL` are
+/// the same commands the sweep scripts use; the lex index has score 0 for
+/// every member, so the lex range covers it exactly.
+const PURGE_DRAIN_SCRIPT: &str = r#"
+local ikey = KEYS[1]
+local prefix = ARGV[1]
+local want = tonumber(ARGV[2])
+local members = redis.call('ZRANGEBYLEX', ikey, '-', '+', 'LIMIT', 0, want)
+if #members == 0 then
+  return 0
+end
+for _, member in ipairs(members) do
+  redis.call('ZREM', ikey, member)
+  redis.call('DEL', prefix .. member)
+end
+return #members
+"#;
 
 #[async_trait]
 impl KvProvider for KvrocksKvProvider {

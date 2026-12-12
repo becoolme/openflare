@@ -22,6 +22,13 @@
 //! fresh connection. A session is only returned to the pool when the
 //! relay stopped on a clean ReadyForQuery boundary.
 //!
+//! #652: admission is also capped per tenant — across all of the
+//! tenant's bindings — for proxy sessions (`maxSessionsPerTenant`,
+//! default half of `maxSessions`) and, in the pool, for live backend
+//! sockets (`maxConnectionsPerTenant`, default half of
+//! `maxConnections`). One tenant therefore cannot exhaust the global
+//! session semaphore or the shared backend pool.
+//!
 //! Binding grants are enforced on this path (issue #553): the route
 //! carries the signed binding's `permissions` and the session's
 //! effective grant intersects them with the credential's `readOnly`
@@ -191,6 +198,8 @@ pub struct PgProxy {
     desired: Arc<FileDesiredStore>,
     sessions: SessionMap,
     per_binding: Mutex<HashMap<String, usize>>,
+    /// Live sessions per tenant across all of its bindings (#652).
+    per_tenant: Mutex<HashMap<String, usize>>,
     global: Arc<Semaphore>,
     next_id: AtomicU64,
     active: AtomicU64,
@@ -216,6 +225,7 @@ impl PgProxy {
             desired,
             sessions: Mutex::new(HashMap::new()),
             per_binding: Mutex::new(HashMap::new()),
+            per_tenant: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             active: AtomicU64::new(0),
             #[cfg(test)]
@@ -241,6 +251,7 @@ impl PgProxy {
             desired,
             sessions: Mutex::new(HashMap::new()),
             per_binding: Mutex::new(HashMap::new()),
+            per_tenant: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             active: AtomicU64::new(0),
             test_routes: Mutex::new(None),
@@ -434,14 +445,23 @@ impl PgProxy {
         }
     }
 
-    /// Release a per-binding session slot + registry entry.
-    fn release(&self, label: &str, id: u64) {
+    /// Release a per-binding + per-tenant session slot + registry entry.
+    fn release(&self, label: &str, tenant: &str, id: u64) {
         {
             let mut pb = self.per_binding.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(n) = pb.get_mut(label) {
                 *n = n.saturating_sub(1);
                 if *n == 0 {
                     pb.remove(label);
+                }
+            }
+        }
+        {
+            let mut pt = self.per_tenant.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(n) = pt.get_mut(tenant) {
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    pt.remove(tenant);
                 }
             }
         }
@@ -583,6 +603,37 @@ impl PgProxy {
             send_error(&mut sock, Deny::SessionLimit.code()).await;
             return Err((Deny::SessionLimit, Some(label)));
         }
+        // Per-tenant concurrency cap across all of the tenant's
+        // bindings (#652): with several bindings a tenant could
+        // otherwise fill the global `max_sessions` semaphore (taken
+        // in `serve`) and deny every other tenant a session. Checked
+        // before any upstream dial or pool acquisition; on denial the
+        // per-binding slot above is rolled back. No await happens
+        // between this increment and the `ReleaseGuard` below, so a
+        // cancelled handshake cannot leak either slot.
+        let tenant_admitted = {
+            let mut pt = self.per_tenant.lock().unwrap_or_else(|e| e.into_inner());
+            let n = pt.entry(team.clone()).or_insert(0);
+            if *n >= self.cfg.effective_max_sessions_per_tenant() {
+                false
+            } else {
+                *n += 1;
+                true
+            }
+        };
+        if !tenant_admitted {
+            {
+                let mut pb = self.per_binding.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(n) = pb.get_mut(&label) {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        pb.remove(&label);
+                    }
+                }
+            }
+            send_error(&mut sock, Deny::SessionLimit.code()).await;
+            return Err((Deny::SessionLimit, Some(label)));
+        }
         let (kill_tx, kill_rx) = tokio::sync::oneshot::channel::<()>();
         reg().add(
             "of_provider_pgproxy_sessions_total",
@@ -597,6 +648,7 @@ impl PgProxy {
         let release = ReleaseGuard {
             proxy: Arc::clone(self),
             label: label.clone(),
+            tenant: team.clone(),
             id,
         };
 
@@ -899,11 +951,12 @@ impl Drop for ActiveGuard {
 struct ReleaseGuard {
     proxy: Arc<PgProxy>,
     label: String,
+    tenant: String,
     id: u64,
 }
 impl Drop for ReleaseGuard {
     fn drop(&mut self) {
-        self.proxy.release(&self.label, self.id);
+        self.proxy.release(&self.label, &self.tenant, self.id);
     }
 }
 
@@ -1420,6 +1473,7 @@ mod tests {
             max_session_ms: 300_000,
             max_sessions: 8,
             max_sessions_per_binding: 4,
+            max_sessions_per_tenant: None,
         }
     }
 
@@ -1509,6 +1563,7 @@ mod tests {
     fn pool_cfg(max: usize, acquire: u64) -> PoolConfig {
         PoolConfig {
             max_connections: max,
+            max_connections_per_tenant: None,
             acquire_timeout_ms: acquire,
             idle_timeout_ms: 60_000,
             max_lifetime_ms: 300_000,
@@ -2126,5 +2181,137 @@ mod tests {
             "reuse is re-pinned per checkout: {:?}",
             mock.statements()
         );
+    }
+
+    /// #652 regression (pool half): one tenant holding its whole
+    /// per-tenant pool share must not deny a second tenant a backend
+    /// connection, and its own over-share session is refused with the
+    /// typed pool error before any further upstream dial.
+    #[tokio::test]
+    async fn one_tenant_cannot_exhaust_the_pool_for_another_tenant() {
+        let dir = tmpdir("pool-tenant-quota");
+        let (pg_port, mock) = crate::pgmock::backend().await;
+        let creds = format!(
+            r#"{{"tenants":{{"team-a":{{"ref-1":{{"token":"t","endpoint":"http://gw","tenantSlug":"team-a-x","credentialVersion":1,"readOnly":false,"tcp":{{"host":"127.0.0.1","port":{pg_port},"user":"u","password":"p","database":"d"}}}}}},"team-b":{{"ref-1":{{"token":"t","endpoint":"http://gw","tenantSlug":"team-b-x","credentialVersion":1,"readOnly":false,"tcp":{{"host":"127.0.0.1","port":{pg_port},"user":"u","password":"p","database":"d"}}}}}}}}}}"#
+        );
+        let mut pool = pool_cfg(4, 250);
+        pool.max_connections_per_tenant = Some(2);
+        let proxy = proxy_pooled(
+            &dir,
+            &creds,
+            &[("lbla", "team-a", "ref-1"), ("lblb", "team-b", "ref-1")],
+            cfg(2000),
+            Some(pool),
+        );
+        let addr = serve_proxy(&proxy).await;
+
+        // The hog tenant holds its entire pool share concurrently.
+        let mut a1 = open_session(addr, "lbla").await;
+        query(&mut a1, "SELECT 1").await;
+        let mut a2 = open_session(addr, "lbla").await;
+        query(&mut a2, "SELECT 2").await;
+        assert_eq!(mock.accepted(), 2);
+
+        // The victim tenant is admitted while the hog is at its cap.
+        let mut b = open_session(addr, "lblb").await;
+        query(&mut b, "SELECT 3").await;
+        assert_eq!(mock.accepted(), 3, "victim must get its own backend");
+
+        // The hog's over-share session gets the typed pool denial and
+        // never reaches the upstream.
+        let mut hog = TcpStream::connect(addr).await.unwrap();
+        hog.write_all(b"OF-PG1 lbla\n").await.unwrap();
+        let mut body = Vec::new();
+        for kv in ["user", "of-hd", "database", "of"] {
+            body.extend_from_slice(kv.as_bytes());
+            body.push(0);
+        }
+        body.push(0);
+        let mut startup = Vec::new();
+        startup.extend_from_slice(&((body.len() + 8) as u32).to_be_bytes());
+        startup.extend_from_slice(&PROTO_V3.to_be_bytes());
+        startup.extend_from_slice(&body);
+        hog.write_all(&startup).await.unwrap();
+        let frames = read_to_ready(&mut hog).await;
+        let text: Vec<u8> = frames
+            .iter()
+            .filter(|(t, _)| *t == b'E')
+            .flat_map(|(_, body)| body.clone())
+            .collect();
+        let text = String::from_utf8_lossy(&text);
+        assert!(
+            text.contains("hyperdrive: connection limit reached") && text.contains("53300"),
+            "want the typed pool denial, got {text:?}"
+        );
+        assert_eq!(mock.accepted(), 3, "over-share session must not dial");
+
+        terminate(a1).await;
+        terminate(a2).await;
+        terminate(b).await;
+    }
+
+    /// #652 regression (session half): a tenant with several bindings
+    /// must not fill the global session semaphore. Its over-share
+    /// session is refused typed before any upstream dial, the victim
+    /// tenant is admitted, and ending the hog's sessions frees the
+    /// per-tenant slots again.
+    #[tokio::test]
+    async fn one_tenant_cannot_fill_global_sessions_with_many_bindings() {
+        let dir = tmpdir("session-tenant-quota");
+        let (pg_port, mock) = crate::pgmock::backend().await;
+        let creds = format!(
+            r#"{{"tenants":{{"team-a":{{"ref-1":{{"token":"t","endpoint":"http://gw","tenantSlug":"team-a-x","credentialVersion":1,"readOnly":false,"tcp":{{"host":"127.0.0.1","port":{pg_port},"user":"u","password":"p","database":"d"}}}}}},"team-b":{{"ref-1":{{"token":"t","endpoint":"http://gw","tenantSlug":"team-b-x","credentialVersion":1,"readOnly":false,"tcp":{{"host":"127.0.0.1","port":{pg_port},"user":"u","password":"p","database":"d"}}}}}}}}}}"#
+        );
+        let mut proxy_cfg = cfg(2000);
+        proxy_cfg.max_sessions = 4;
+        proxy_cfg.max_sessions_per_binding = 4;
+        proxy_cfg.max_sessions_per_tenant = Some(2);
+        let proxy = proxy_pooled(
+            &dir,
+            &creds,
+            &[
+                ("lbla1", "team-a", "ref-1"),
+                ("lbla2", "team-a", "ref-1"),
+                ("lblb", "team-b", "ref-1"),
+            ],
+            proxy_cfg,
+            None,
+        );
+        let addr = serve_proxy(&proxy).await;
+
+        // The hog tenant fills its per-tenant share via two bindings.
+        let mut a1 = open_session(addr, "lbla1").await;
+        query(&mut a1, "SELECT 1").await;
+        let mut a2 = open_session(addr, "lbla2").await;
+        query(&mut a2, "SELECT 2").await;
+        assert_eq!(mock.accepted(), 2);
+
+        // A third hog session (either binding) is refused typed at
+        // admission, before its startup is even read.
+        let mut hog = TcpStream::connect(addr).await.unwrap();
+        hog.write_all(b"OF-PG1 lbla1\n").await.unwrap();
+        let frames = read_to_ready(&mut hog).await;
+        let text: Vec<u8> = frames
+            .iter()
+            .filter(|(t, _)| *t == b'E')
+            .flat_map(|(_, body)| body.clone())
+            .collect();
+        let text = String::from_utf8_lossy(&text);
+        assert!(
+            text.contains("PG_SESSION_LIMIT"),
+            "want the typed session-limit denial, got {text:?}"
+        );
+        assert_eq!(mock.accepted(), 2, "over-share session must not dial");
+
+        // The victim tenant still gets a session and a backend.
+        let mut b = open_session(addr, "lblb").await;
+        query(&mut b, "SELECT 3").await;
+        assert_eq!(mock.accepted(), 3);
+
+        terminate(a1).await;
+        terminate(a2).await;
+        terminate(b).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(slots(&proxy), (0, 4), "all slots freed at session end");
     }
 }

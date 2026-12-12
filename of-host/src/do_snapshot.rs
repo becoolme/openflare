@@ -117,15 +117,8 @@ fn upload_staged(
         h();
     }
     // Upload payload objects first, manifest LAST — a manifest is
-    // only valid once every listed object exists. Stream from the
-    // staged file instead of reading it whole: a capped snapshot can
-    // still be up to the per-file bound, which must never be buffered
-    // in the host process just to be uploaded.
-    for f in &meta.files {
-        let src = stage.join(&f.path);
-        let key = snap_file_key(&scope.class_key, epoch.0, seq, &f.path);
-        of_objstore::block_on_store(store.put_file(&key, &src, false)).map_err(serr)?;
-    }
+    // only valid once every listed object exists.
+    upload_staged_files(store, &scope.class_key, epoch.0, seq, &meta, stage)?;
     let mkey = snap_manifest_key(&scope.class_key, epoch.0, seq);
     let mbody = serde_json::to_vec(&meta)
         .map_err(|e| DoSnapOp::Io(std::io::Error::new(std::io::ErrorKind::Other, e)))?;
@@ -147,6 +140,36 @@ fn upload_staged(
             _ => DoSnapOp::Store(e.to_string()),
         })?;
     Ok(snap)
+}
+
+/// Upload the payload files listed in `meta` from their staged copies
+/// under `stage`, manifest excluded. Each file is streamed straight from
+/// disk into the store (`put_file`), never read whole: the snapshot caps
+/// allow a single file at the per-file bound, and buffering that in the
+/// host process just to upload it is a resource-exhaustion vector
+/// (issue #681). The staged copy is a private, freshly written directory,
+/// so an uploaded length that differs from the manifest means local
+/// corruption rather than a concurrent writer.
+pub(crate) fn upload_staged_files(
+    store: &Arc<dyn ObjectStore>,
+    class_key: &str,
+    epoch: u64,
+    seq: u64,
+    meta: &SnapshotMeta,
+    stage: &Path,
+) -> Result<(), DoSnapOp> {
+    for f in &meta.files {
+        let src = stage.join(&f.path);
+        let key = snap_file_key(class_key, epoch, seq, &f.path);
+        let out = of_objstore::block_on_store(store.put_file(&key, &src, false)).map_err(serr)?;
+        if out.len != f.size {
+            return Err(DoSnapOp::Corrupt(format!(
+                "staged {} is {} bytes, manifest says {}",
+                f.path, out.len, f.size
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Restore the manifest-referenced snapshot into `class_dir` — ONLY
