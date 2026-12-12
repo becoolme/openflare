@@ -72,11 +72,14 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    // PREVIEW ACCESS: resolve the domain + verification key ONCE at
-    // startup (after the subscriber, so the "domain without a secret"
-    // warning is actually emitted). A configured-but-broken secret fails
+    // PREVIEW ACCESS: resolve the domain + verification key at startup
+    // (after the subscriber, so the "domain without a secret" warning
+    // is actually emitted). A configured-but-broken secret fails
     // startup (fail closed); a domain without a token secret leaves
-    // preview serving off. The key is never logged.
+    // preview serving off. The key file path travels with the routing
+    // so the running host re-loads it when it rotates -- a rotated key
+    // revokes outstanding preview tokens without a restart (issue
+    // #685). The key is never logged.
     let preview_routing = match config.preview.routing() {
         Ok(routing) => routing,
         Err(e) => {
@@ -662,7 +665,11 @@ async fn run_async(
         ws.max_sessions,
         ws.max_sessions_per_tenant,
     );
-    ingress_state.set_preview_auth(preview_routing.as_ref().map(|r| r.key.clone()));
+    match &preview_routing {
+        Some(routing) => ingress_state
+            .set_preview_auth_file(routing.token_secret_file.clone(), routing.key.clone()),
+        None => ingress_state.set_preview_auth(None),
+    }
     ingress_state.set_container_runtime_dir(
         config
             .render

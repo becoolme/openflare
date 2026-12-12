@@ -158,6 +158,10 @@ maxBodyBytes = 1048576
 # 0600 key written by `of init` (<root>/keys/preview-token.secret). A
 # domain without it leaves previews closed (every preview host is 404);
 # a configured-but-unreadable/world-readable key fails host startup.
+# The running host re-loads the file when it changes, so rotating the
+# signing key (which rewrites it) revokes outstanding preview tokens
+# without a host restart; a deleted/invalid file closes previews (403)
+# until a valid file is restored.
 # Requests need `?__of_preview_token=…` (or the bootstrap cookie);
 # missing/expired/wrong tokens are 403 and never fall back to production.
 # `of-local` reads this same file to report a signed `previewUrl` in

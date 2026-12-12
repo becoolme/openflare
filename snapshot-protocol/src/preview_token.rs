@@ -25,7 +25,8 @@
 //! `of-host` can verify without holding the seed). Rotating the signing
 //! key therefore invalidates every outstanding preview token, which is
 //! the intended revocation story: tokens are stateless and cannot be
-//! revoked individually before expiry.
+//! revoked individually before expiry. The host re-loads the key file
+//! when it changes, so the rotation takes effect on a running host.
 
 use std::fmt;
 
