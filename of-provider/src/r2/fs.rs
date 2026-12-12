@@ -119,6 +119,12 @@ struct FsUploadMeta {
 /// read). `.multipart` never collides with object names (sha256 hex).
 const MULTIPART_DIR: &str = ".multipart";
 
+/// Process-wide ceiling for per-upload lock entries. Entries are
+/// removed by their last user, so this is defense-in-depth against
+/// leaks and racing terminal operations rather than a throughput
+/// target; new distinct uploads past the ceiling fail as overloaded.
+const MAX_UPLOAD_LOCKS: usize = 1024;
+
 /// Internal upload ids are uuid v7 — strict shape check before ANY
 /// path join keeps the staging namespace traversal-proof.
 fn valid_upload_id(id: &str) -> bool {
@@ -196,17 +202,72 @@ struct FsR2Inner {
 }
 
 impl FsR2Inner {
-    /// Lock serialising ops on one upload; removed on terminal ops.
-    fn upload_lock(&self, bucket: &std::path::Path, id: &str) -> Arc<Mutex<()>> {
+    /// Lock serialising ops on one existing upload. `Ok(None)` means
+    /// the staging directory is already gone, so terminal or unknown
+    /// upload ids are refused before a map entry is allocated.
+    fn upload_lock(
+        &self,
+        bucket: &std::path::Path,
+        id: &str,
+    ) -> Result<Option<Arc<Mutex<()>>>, ProviderError> {
+        if !upload_dir(bucket, id).is_dir() {
+            return Ok(None);
+        }
+        let key = format!("{}/{}", bucket.display(), id);
         let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-        map.entry(format!("{}/{}", bucket.display(), id))
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        if let Some(lock) = map.get(&key) {
+            return Ok(Some(lock.clone()));
+        }
+        if map.len() >= MAX_UPLOAD_LOCKS {
+            // Idle entries are only cache state: strong_count == 1 means
+            // no operation can still use them, so they can be reclaimed
+            // before the hard ceiling is enforced.
+            map.retain(|_, held| Arc::strong_count(held) > 1);
+            if map.len() >= MAX_UPLOAD_LOCKS {
+                return Err(ProviderError::R2Overloaded);
+            }
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(key, lock.clone());
+        Ok(Some(lock))
     }
 
-    fn drop_upload_lock(&self, bucket: &std::path::Path, id: &str) {
+    /// Drop the map entry iff the caller is its last user: the map's
+    /// `Arc` plus the caller's clone are the only two references
+    /// (`strong_count == 2`), checked under the map lock so no clone can
+    /// slip in between check and removal. A concurrent waiter keeps the
+    /// entry alive and the last finisher removes it.
+    fn drop_upload_lock_if_last(&self, bucket: &std::path::Path, id: &str, lock: &Arc<Mutex<()>>) {
+        let key = format!("{}/{}", bucket.display(), id);
         let mut map = self.locks.lock().unwrap_or_else(|e| e.into_inner());
-        map.remove(&format!("{}/{}", bucket.display(), id));
+        if map
+            .get(&key)
+            .is_some_and(|held| Arc::ptr_eq(held, lock) && Arc::strong_count(lock) == 2)
+        {
+            map.remove(&key);
+        }
+    }
+
+    /// Run `f` under an existing upload's lock, or run `missing` without
+    /// allocating a lock when the upload staging directory is gone. The
+    /// lock entry is dropped after `f` finishes on every result path, so
+    /// validation failures cannot accumulate entries.
+    fn with_staged_upload_lock<T>(
+        &self,
+        bucket: &std::path::Path,
+        id: &str,
+        missing: impl FnOnce() -> Result<T, ProviderError>,
+        f: impl FnOnce() -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        let Some(lock) = self.upload_lock(bucket, id)? else {
+            return missing();
+        };
+        let result = {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            f()
+        };
+        self.drop_upload_lock_if_last(bucket, id, &lock);
+        result
     }
 
     /// Lock serialising per-tenant quota decisions (create count and
@@ -400,8 +461,11 @@ impl FsR2Inner {
                     let Some(stale) = stale else {
                         continue;
                     };
-                    let lock = self.upload_lock(&bucket.path(), &name);
-                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let lock = match self.upload_lock(&bucket.path(), &name) {
+                        Ok(Some(lock)) => lock,
+                        _ => continue,
+                    };
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                     let bytes = parts_bytes(&dir);
                     // Re-check under the lock — a concurrent op may have
                     // completed or refreshed the upload since listing.
@@ -415,8 +479,9 @@ impl FsR2Inner {
                             Stale::Orphan => report.orphans += 1,
                         }
                         report.bytes_freed += bytes;
-                        self.drop_upload_lock(&bucket.path(), &name);
                     }
+                    drop(guard);
+                    self.drop_upload_lock_if_last(&bucket.path(), &name, &lock);
                 }
             }
         }
@@ -930,6 +995,30 @@ impl R2Provider for FsR2Provider {
     }
 }
 
+/// Retry/idempotency decision for a complete whose staging directory is
+/// already gone. The committed object decides: a stored etag matching the
+/// composite derived from THIS request's part list means the exact
+/// requested content is what was committed; otherwise the typed invalid
+/// stands.
+fn complete_multipart_missing(
+    bdir: &std::path::Path,
+    key: &str,
+    parts: &[R2UploadedPart],
+) -> Result<Option<R2ObjectMetadata>, ProviderError> {
+    let expected = multipart_etag(
+        &parts
+            .iter()
+            .map(|p| p.etag.trim_matches('"').to_string())
+            .collect::<Vec<_>>(),
+    )?;
+    let committed = read_object(&object_path(bdir, key), false)
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+    match committed {
+        Some((m, _)) if etag_matches(&m.etag, &expected) => Ok(Some(m.completed_multipart())),
+        _ => Err(ProviderError::R2MultipartInvalid),
+    }
+}
+
 /// Blocking multipart bodies — every fs IO and both lock domains run
 /// on the blocking threadpool inside `spawn_blocking`.
 impl FsR2Inner {
@@ -972,22 +1061,24 @@ impl FsR2Inner {
                         // never blocks — a busy upload is skipped here
                         // and reaped by the periodic sweep instead.
                         let name = entry.file_name().to_string_lossy().into_owned();
-                        let lock = self.upload_lock(&bucket.path(), &name);
-                        let Ok(guard) = lock.try_lock() else {
-                            continue;
+                        let lock = match self.upload_lock(&bucket.path(), &name) {
+                            Ok(Some(lock)) => lock,
+                            _ => continue,
                         };
-                        // Re-check under the upload lock — the entry
-                        // may have been removed or refreshed since the
-                        // directory listing.
-                        let still_expired = matches!(
-                            read_meta(&entry.path()),
-                            Ok(Some(m)) if m.expires_ms <= now_ms()
-                        );
-                        if still_expired {
-                            let _ = std::fs::remove_dir_all(entry.path());
+                        if let Ok(guard) = lock.try_lock() {
+                            // Re-check under the upload lock — the entry
+                            // may have been removed or refreshed since the
+                            // directory listing.
+                            let still_expired = matches!(
+                                read_meta(&entry.path()),
+                                Ok(Some(m)) if m.expires_ms <= now_ms()
+                            );
+                            if still_expired {
+                                let _ = std::fs::remove_dir_all(entry.path());
+                            }
+                            drop(guard);
                         }
-                        drop(guard);
-                        self.drop_upload_lock(&bucket.path(), &name);
+                        self.drop_upload_lock_if_last(&bucket.path(), &name, &lock);
                     }
                     Ok(Some(_)) => active += 1,
                     _ => {}
@@ -1035,43 +1126,49 @@ impl FsR2Inner {
         let tlock = self.tenant_lock(tdir);
         let _tguard = tlock.lock().unwrap_or_else(|e| e.into_inner());
         let dir = upload_dir(bdir, upload_id);
-        let lock = self.upload_lock(bdir, upload_id);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(mut meta) =
-            read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-        else {
-            return Err(ProviderError::R2MultipartInvalid);
-        };
-        if meta.key != key || meta.expires_ms <= now_ms() {
-            return Err(ProviderError::R2MultipartInvalid);
-        }
-        let part_path = dir.join("parts").join(format!("{part_number:08}"));
-        let replaced = part_path.metadata().map(|m| m.len()).unwrap_or(0);
-        // P1-1: both ledgers read DISK truth under the locks — a part
-        // file written but whose meta write failed can never make
-        // `replaced > total` (u64 underflow) or desynchronise the cap.
-        let staged = parts_bytes(&dir);
-        let total = staged - replaced + body.len() as u64;
-        if total > self.max_object_bytes {
-            return Err(ProviderError::R2ObjectTooLarge);
-        }
-        let tenant_staged = self.tenant_staging_bytes(tdir);
-        if tenant_staged - replaced + body.len() as u64 > self.staging_max_bytes_per_tenant {
-            return Err(ProviderError::R2Overloaded);
-        }
-        // tmp write + fsync + rename via atomic_write; re-uploading a
-        // partNumber replaces the previous part file.
-        of_securefs::atomic_write(&part_path, body, 0o600)
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-        // meta.total_bytes is kept as a gauge hint only — the ledger
-        // above is always disk-derived, so this write-back also
-        // self-heals any drift left by an earlier partial failure.
-        meta.total_bytes = total;
-        write_meta(&dir, &meta).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-        Ok(R2UploadedPart {
-            part_number,
-            etag: part_md5_hex(body),
-        })
+        self.with_staged_upload_lock(
+            bdir,
+            upload_id,
+            || -> Result<R2UploadedPart, ProviderError> { Err(ProviderError::R2MultipartInvalid) },
+            || {
+                let Some(mut meta) =
+                    read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                else {
+                    return Err(ProviderError::R2MultipartInvalid);
+                };
+                if meta.key != key || meta.expires_ms <= now_ms() {
+                    return Err(ProviderError::R2MultipartInvalid);
+                }
+                let part_path = dir.join("parts").join(format!("{part_number:08}"));
+                let replaced = part_path.metadata().map(|m| m.len()).unwrap_or(0);
+                // P1-1: both ledgers read DISK truth under the locks — a part
+                // file written but whose meta write failed can never make
+                // `replaced > total` (u64 underflow) or desynchronise the cap.
+                let staged = parts_bytes(&dir);
+                let total = staged - replaced + body.len() as u64;
+                if total > self.max_object_bytes {
+                    return Err(ProviderError::R2ObjectTooLarge);
+                }
+                let tenant_staged = self.tenant_staging_bytes(tdir);
+                if tenant_staged - replaced + body.len() as u64 > self.staging_max_bytes_per_tenant
+                {
+                    return Err(ProviderError::R2Overloaded);
+                }
+                // tmp write + fsync + rename via atomic_write; re-uploading a
+                // partNumber replaces the previous part file.
+                of_securefs::atomic_write(&part_path, body, 0o600)
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+                // meta.total_bytes is kept as a gauge hint only — the ledger
+                // above is always disk-derived, so this write-back also
+                // self-heals any drift left by an earlier partial failure.
+                meta.total_bytes = total;
+                write_meta(&dir, &meta).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+                Ok(R2UploadedPart {
+                    part_number,
+                    etag: part_md5_hex(body),
+                })
+            },
+        )
     }
 
     fn complete_multipart_block(
@@ -1082,69 +1179,55 @@ impl FsR2Inner {
         parts: &[R2UploadedPart],
     ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
         let dir = upload_dir(bdir, upload_id);
-        let lock = self.upload_lock(bdir, upload_id);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(meta) = read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-        else {
-            // W5-r4 retry idempotency: staging gone means a previous
-            // complete already committed atomically (or an abort/GC
-            // ran) — the committed object decides. Its stored etag
-            // matching the composite derived from THIS request's part
-            // list ⇒ the exact requested content is what was
-            // committed → idempotent success; otherwise the typed
-            // invalid stands.
-            let expected = multipart_etag(
-                &parts
-                    .iter()
-                    .map(|p| p.etag.trim_matches('"').to_string())
-                    .collect::<Vec<_>>(),
-            )?;
-            let committed = read_object(&object_path(bdir, key), false)
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-            return match committed {
-                Some((m, _)) if etag_matches(&m.etag, &expected) => {
-                    Ok(Some(m.completed_multipart()))
+        self.with_staged_upload_lock(
+            bdir,
+            upload_id,
+            || complete_multipart_missing(bdir, key, parts),
+            || {
+                let Some(meta) =
+                    read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                else {
+                    return complete_multipart_missing(bdir, key, parts);
+                };
+                if meta.key != key || meta.expires_ms <= now_ms() {
+                    return Err(ProviderError::R2MultipartInvalid);
                 }
-                _ => Err(ProviderError::R2MultipartInvalid),
-            };
-        };
-        if meta.key != key || meta.expires_ms <= now_ms() {
-            return Err(ProviderError::R2MultipartInvalid);
-        }
-        // Stream-concat inside the staging dir: per-part md5 + object
-        // checksums computed on the fly; memory stays O(64KiB), never
-        // O(2×object).
-        // Unique tmp name per attempt — a crash between concat and
-        // cleanup must not wedge the upload: the stale file rides out
-        // with the staging dir on the next complete/abort/GC.
-        let tmp_body = dir.join(format!(".concat-{}.tmp", uuid::Uuid::now_v7().simple()));
-        let (md5s, sizes, checksums) = concat_parts(&dir, &tmp_body, parts, self.max_object_bytes)?;
-        check_min_part_sizes(&sizes)?;
-        let size = sizes.iter().sum::<u64>();
-        let etag = multipart_etag(&md5s)?;
-        let version = uuid::Uuid::now_v7().hyphenated().to_string();
-        let metadata = R2ObjectMetadata {
-            key: key.to_string(),
-            version,
-            size,
-            etag: etag.clone(),
-            http_etag: format!("\"{etag}\""),
-            uploaded: now_ms(),
-            http_metadata: Some(meta.http_metadata.clone()),
-            custom_metadata: Some(meta.custom_metadata.clone()),
-            range: None,
-            checksums: checksums.exposed(None),
-            storage_class: meta.storage_class.clone(),
-            ssec_key_md5: None,
-        };
-        // Header + streamed body into a tmp object then atomic rename —
-        // the final file appears whole or not at all.
-        write_object_streaming(&object_path(bdir, key), &metadata, &tmp_body)
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-        let _ = std::fs::remove_file(&tmp_body);
-        let _ = std::fs::remove_dir_all(&dir);
-        self.drop_upload_lock(bdir, upload_id);
-        Ok(Some(metadata.completed_multipart()))
+                // Stream-concat inside the staging dir: per-part md5 + object
+                // checksums computed on the fly; memory stays O(64KiB), never
+                // O(2×object).
+                // Unique tmp name per attempt — a crash between concat and
+                // cleanup must not wedge the upload: the stale file rides out
+                // with the staging dir on the next complete/abort/GC.
+                let tmp_body = dir.join(format!(".concat-{}.tmp", uuid::Uuid::now_v7().simple()));
+                let (md5s, sizes, checksums) =
+                    concat_parts(&dir, &tmp_body, parts, self.max_object_bytes)?;
+                check_min_part_sizes(&sizes)?;
+                let size = sizes.iter().sum::<u64>();
+                let etag = multipart_etag(&md5s)?;
+                let version = uuid::Uuid::now_v7().hyphenated().to_string();
+                let metadata = R2ObjectMetadata {
+                    key: key.to_string(),
+                    version,
+                    size,
+                    etag: etag.clone(),
+                    http_etag: format!("\"{etag}\""),
+                    uploaded: now_ms(),
+                    http_metadata: Some(meta.http_metadata.clone()),
+                    custom_metadata: Some(meta.custom_metadata.clone()),
+                    range: None,
+                    checksums: checksums.exposed(None),
+                    storage_class: meta.storage_class.clone(),
+                    ssec_key_md5: None,
+                };
+                // Header + streamed body into a tmp object then atomic rename —
+                // the final file appears whole or not at all.
+                write_object_streaming(&object_path(bdir, key), &metadata, &tmp_body)
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+                let _ = std::fs::remove_file(&tmp_body);
+                let _ = std::fs::remove_dir_all(&dir);
+                Ok(Some(metadata.completed_multipart()))
+            },
+        )
     }
 
     fn abort_multipart_block(
@@ -1154,24 +1237,142 @@ impl FsR2Inner {
         upload_id: &str,
     ) -> Result<(), ProviderError> {
         let dir = upload_dir(bdir, upload_id);
-        let lock = self.upload_lock(bdir, upload_id);
-        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(meta) = read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-        else {
-            return Err(ProviderError::R2MultipartInvalid);
-        };
-        if meta.key != key {
-            return Err(ProviderError::R2MultipartInvalid);
-        }
-        std::fs::remove_dir_all(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-        self.drop_upload_lock(bdir, upload_id);
-        Ok(())
+        self.with_staged_upload_lock(
+            bdir,
+            upload_id,
+            || -> Result<(), ProviderError> { Err(ProviderError::R2MultipartInvalid) },
+            || {
+                let Some(meta) =
+                    read_meta(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                else {
+                    return Err(ProviderError::R2MultipartInvalid);
+                };
+                if meta.key != key {
+                    return Err(ProviderError::R2MultipartInvalid);
+                }
+                std::fs::remove_dir_all(&dir)
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+                Ok(())
+            },
+        )
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Issue #667: replaying a terminal or otherwise unknown upload id
+    /// must fail before an upload-lock map entry is allocated.
+    #[test]
+    fn unknown_multipart_uploads_do_not_allocate_upload_locks() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue667-unknown-upload-lock")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let inner = &provider.inner;
+        let tdir = root.join(of_securefs::segment_encode("t1"));
+        let bdir = tdir.join(of_securefs::segment_encode("b1"));
+        std::fs::create_dir_all(staging_dir(&bdir)).unwrap();
+        let part = R2UploadedPart {
+            part_number: 1,
+            etag: "0123456789abcdef0123456789abcdef".to_string(),
+        };
+
+        for op in 0..3 {
+            let upload_id = uuid::Uuid::now_v7().hyphenated().to_string();
+            let result = match op {
+                0 => inner
+                    .upload_part_block(&tdir, &bdir, "k", &upload_id, 1, b"part")
+                    .map(|_| ()),
+                1 => inner
+                    .complete_multipart_block(&bdir, "k", &upload_id, std::slice::from_ref(&part))
+                    .map(|_| ()),
+                _ => inner.abort_multipart_block(&bdir, "k", &upload_id),
+            };
+            assert!(
+                matches!(result, Err(ProviderError::R2MultipartInvalid)),
+                "unknown upload id must be refused"
+            );
+            assert!(
+                inner.locks.lock().unwrap().is_empty(),
+                "refused upload id must not allocate a lock entry"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An existing upload refused after lock acquisition (here expired)
+    /// also drops the entry once the operation finishes.
+    #[test]
+    fn refused_existing_upload_drops_upload_lock() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue667-expired-upload-lock")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let inner = &provider.inner;
+        let tdir = root.join(of_securefs::segment_encode("t1"));
+        let bdir = tdir.join(of_securefs::segment_encode("b1"));
+        let upload_id = inner
+            .create_multipart_block(&tdir, &bdir, "k", &Default::default())
+            .unwrap()
+            .upload_id;
+        let dir = upload_dir(&bdir, &upload_id);
+        let mut meta = read_meta(&dir).unwrap().unwrap();
+        meta.expires_ms = now_ms() - 1;
+        write_meta(&dir, &meta).unwrap();
+
+        let result = inner.upload_part_block(&tdir, &bdir, "k", &upload_id, 1, b"part");
+        assert!(matches!(result, Err(ProviderError::R2MultipartInvalid)));
+        assert!(
+            inner.locks.lock().unwrap().is_empty(),
+            "refused existing upload must not leave a lock entry"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The process-wide lock map has a hard ceiling even when every
+    /// existing entry is still referenced by an in-flight operation.
+    #[test]
+    fn upload_lock_map_is_capped() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue667-upload-lock-cap")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let inner = &provider.inner;
+        let tdir = root.join(of_securefs::segment_encode("t1"));
+        let bdir = tdir.join(of_securefs::segment_encode("b1"));
+        let upload_id = inner
+            .create_multipart_block(&tdir, &bdir, "k", &Default::default())
+            .unwrap()
+            .upload_id;
+        let mut held = Vec::new();
+        for _ in 0..MAX_UPLOAD_LOCKS {
+            let held_id = uuid::Uuid::now_v7().hyphenated().to_string();
+            std::fs::create_dir_all(upload_dir(&bdir, &held_id)).unwrap();
+            held.push(
+                inner
+                    .upload_lock(&bdir, &held_id)
+                    .unwrap()
+                    .expect("staged upload has a lock"),
+            );
+        }
+
+        let result = inner.upload_part_block(&tdir, &bdir, "k", &upload_id, 1, b"part");
+        assert!(matches!(result, Err(ProviderError::R2Overloaded)));
+        let key = format!("{}/{}", bdir.display(), upload_id);
+        assert!(
+            !inner.locks.lock().unwrap().contains_key(&key),
+            "saturated lock map must not admit another key"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// W5-r3/P1-1: `create`'s inline reap holds only the tenant lock —
     /// it must skip (not delete) an expired upload whose per-upload
@@ -1203,7 +1404,10 @@ mod tests {
 
         // Hold the upload's lock (as an in-flight complete would) —
         // create must not delete the directory.
-        let lock = inner.upload_lock(&bdir, &upload_id);
+        let lock = inner
+            .upload_lock(&bdir, &upload_id)
+            .unwrap()
+            .expect("staged upload has a lock");
         let guard = lock.lock().unwrap();
         inner
             .create_multipart_block(&tdir, &bdir, "new", &Default::default())
@@ -1213,6 +1417,7 @@ mod tests {
             "locked expired upload must survive inline reap"
         );
         drop(guard);
+        drop(lock);
 
         // Freed: the next create reaps it and drops the lock entry.
         inner
