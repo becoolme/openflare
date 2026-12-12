@@ -328,6 +328,80 @@ async fn wfops_facade_typed_error_no_retry() {
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
+/// Regression for the upstream-response memory bound: the facade
+/// promises a 1MiB body, writes enough bytes to cross the 256KiB cap,
+/// and then keeps the remainder open. An unbounded `collect()` would
+/// wait for body completion; the streaming cap must fail the response
+/// immediately and return the existing oversize marker instead.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wfops_oversize_upstream_body_is_cut_before_completion() {
+    use http_body_util::BodyExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tower::ServiceExt;
+
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = l.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = l.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut request = Vec::new();
+                let mut buf = [0u8; 4096];
+                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => request.extend_from_slice(&buf[..n]),
+                    }
+                }
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1048576\r\n\r\n";
+                if sock.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                // 19 * 16KiB = 304KiB, past the 256KiB wfops cap but
+                // short of the promised 1MiB content length.
+                let chunk = [b'x'; 16 * 1024];
+                for _ in 0..19 {
+                    if sock.write_all(&chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = sock.flush().await;
+                // Hold the incomplete body open until the client drops it.
+                let mut byte = [0u8; 1];
+                let _ = sock.read(&mut byte).await;
+            });
+        }
+    });
+
+    let registry = host_with_wfops(WorkerEndpoint::Tcp(addr));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri("/v1/wfops")
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(
+            json!({
+                "tenantId": "t1",
+                "workerId": "w1",
+                "op": {"op": "get", "workflow": "order-pipe", "instanceId": "i-oversize"}
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        of_host::wfops::router(registry).oneshot(req),
+    )
+    .await
+    .expect("oversize upstream body must be rejected before completion")
+    .unwrap();
+    assert_eq!(res.status().as_u16(), 200);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(
+        &bytes[..],
+        &br#"{"error":"upstream body too large","oversize":true}"#[..]
+    );
+}
+
 // ---------------- MIG-11: serialized-switch window ----------------
 
 /// MIG-11: a wfops op inside the serialized-switch window HOLDS
