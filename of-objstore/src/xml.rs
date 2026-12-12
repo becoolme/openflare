@@ -138,8 +138,12 @@ pub fn check_s3_xml_bounds(xml: &str) -> Result<(), BoundedXmlError> {
             continue;
         }
         if rest.starts_with(b"<!") {
-            i = skip_doctype(bytes, i + 2)?;
-            continue;
+            // S3 responses never carry a DOCTYPE or other `<!...>`
+            // declaration. Refuse them instead of guessing where one
+            // ends: a scanner that disagrees with quick-xml's DTD
+            // parser (for example on a quote inside a comment in the
+            // internal subset) would skip real tags the parser keeps.
+            return Err(BoundedXmlError::Malformed);
         }
         if rest.starts_with(b"</") {
             i = skip_until(bytes, i + 2, b">").ok_or(BoundedXmlError::Malformed)? + 1;
@@ -352,33 +356,6 @@ fn scan_xml_decl(bytes: &[u8], mut i: usize) -> Result<usize, BoundedXmlError> {
     }
 }
 
-/// Skip a `<!...>` declaration (DOCTYPE and friends), honouring quoted
-/// strings and an internal `[ ... ]` subset that may contain `>`.
-/// Returns the index just past the closing `>`.
-fn skip_doctype(bytes: &[u8], mut i: usize) -> Result<usize, BoundedXmlError> {
-    let mut bracket_depth = 0usize;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match quote {
-            Some(q) => {
-                if b == q {
-                    quote = None;
-                }
-            }
-            None => match b {
-                b'"' | b'\'' => quote = Some(b),
-                b'[' => bracket_depth += 1,
-                b']' => bracket_depth = bracket_depth.saturating_sub(1),
-                b'>' if bracket_depth == 0 => return Ok(i + 1),
-                _ => {}
-            },
-        }
-        i += 1;
-    }
-    Err(BoundedXmlError::Malformed)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,6 +539,24 @@ mod tests {
 
         let bad = format!("<R>{fake}<Ok/></R>");
         assert!(check_s3_xml_bounds(&bad).is_err(), "{bad}");
+    }
+
+    #[test]
+    fn doctype_and_other_declarations_are_refused() {
+        // A quote inside a comment in the internal subset used to
+        // desynchronise the scanner from quick-xml's DTD parser, so
+        // the real over-bound tag after it went uncounted.
+        let flood = format!("<R{}/>", attrs(500));
+        for xml in [
+            format!("<!DOCTYPE a [<!-- ' -->]>{flood}"),
+            "<!DOCTYPE ListBucketResult><ListBucketResult/>".to_string(),
+            "<!ENTITY x \"y\"><A/>".to_string(),
+        ] {
+            assert!(
+                matches!(check_s3_xml_bounds(&xml), Err(BoundedXmlError::Malformed)),
+                "{xml:?} must be refused"
+            );
+        }
     }
 
     #[test]
