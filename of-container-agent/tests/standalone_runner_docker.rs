@@ -286,7 +286,7 @@ async fn runtime_rollout_preserves_volume_marker() {
     // the authority check does not depend on whether Docker had to pull.
     let authority = serde_json::json!({
         "version": 1,
-        "prepared": { (IMAGE): null },
+        "prepared": { (IMAGE): [null] },
     });
     std::fs::write(
         initial.standalone_dir.join("image-authority.json"),

@@ -370,7 +370,32 @@ impl DockerControl {
         ))
     }
 
-    pub(crate) async fn image_present(&mut self, reference: &str) -> io::Result<bool> {
+    /// Pull `reference` from the registry unconditionally (no local-presence
+    /// short-circuit) and require the exact digest afterwards. Used where the
+    /// pull is the proof that the given registry authority can read the image.
+    pub(crate) async fn pull_exact_image(
+        &mut self,
+        reference: &str,
+        pull_timeout: Duration,
+        registry_auth: Option<&str>,
+    ) -> io::Result<()> {
+        if !of_config::valid_digest_image_reference(reference) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container image reference must be immutable digest form",
+            ));
+        }
+        self.pull_image(reference, pull_timeout, registry_auth)
+            .await?;
+        if self.image_present(reference).await? {
+            return Ok(());
+        }
+        Err(io::Error::other(
+            "Docker image pull completed without the exact digest reference",
+        ))
+    }
+
+    async fn image_present(&mut self, reference: &str) -> io::Result<bool> {
         let Some(image) = self.inspect_image(reference).await? else {
             return Ok(false);
         };

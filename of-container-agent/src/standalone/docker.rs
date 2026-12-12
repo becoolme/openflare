@@ -97,8 +97,10 @@ pub struct ExecOutput {
 #[async_trait]
 pub trait DockerApi: Send {
     async fn ensure_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()>;
-    /// Whether the exact immutable reference is already present locally.
-    async fn image_present(&mut self, reference: &str) -> io::Result<bool>;
+    /// Pull from the registry even when the reference is already present
+    /// locally, so the pull itself proves `auth` (or anonymous access) can
+    /// read the image. Succeeds only if the exact digest is then present.
+    async fn pull_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()>;
     /// `Config.User` of the image (empty = root).
     async fn image_user(&mut self, reference: &str) -> io::Result<String>;
     async fn list_instances(&mut self) -> io::Result<Vec<Listed>>;
@@ -321,8 +323,10 @@ impl DockerApi for RealDocker {
             .await
     }
 
-    async fn image_present(&mut self, reference: &str) -> io::Result<bool> {
-        self.control.image_present(reference).await
+    async fn pull_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()> {
+        self.control
+            .pull_exact_image(reference, self.pull_timeout, auth)
+            .await
     }
 
     async fn image_user(&mut self, reference: &str) -> io::Result<String> {
@@ -840,8 +844,11 @@ pub mod mock {
         pub networks: BTreeMap<String, String>,
         pub volumes: BTreeMap<String, BTreeMap<String, String>>,
         pub image_user: String,
-        /// Locally present immutable references.
+        /// Locally present images, by Docker-normalized `identity@digest`.
         pub images: BTreeSet<String>,
+        /// Normalized `identity@digest` images whose registry refuses
+        /// anonymous pulls (private images).
+        pub private_images: BTreeSet<String>,
         pub fail_create: bool,
         pub stats: BTreeMap<String, RawStats>,
         pub fail_stats: Vec<String>,
@@ -887,15 +894,37 @@ pub mod mock {
         }
     }
 
+    fn mock_image_key(reference: &str) -> String {
+        of_config::normalized_image_identity(reference)
+            .map(|(identity, digest)| format!("{identity}@{digest}"))
+            .unwrap_or_else(|| reference.to_string())
+    }
+
+    impl MockDocker {
+        fn registry_pull(&self, key: &str, auth: Option<&str>) -> io::Result<()> {
+            let mut state = self.state();
+            if auth.is_none() && state.private_images.contains(key) {
+                return Err(io::Error::other("registry denied anonymous pull"));
+            }
+            state.images.insert(key.to_string());
+            Ok(())
+        }
+    }
+
     #[async_trait]
     impl DockerApi for MockDocker {
         async fn ensure_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()> {
             self.log(format!("pull {reference} auth={}", auth.is_some()));
-            self.state().images.insert(reference.to_string());
-            Ok(())
+            let key = mock_image_key(reference);
+            if self.state().images.contains(&key) {
+                return Ok(());
+            }
+            self.registry_pull(&key, auth)
         }
-        async fn image_present(&mut self, reference: &str) -> io::Result<bool> {
-            Ok(self.state().images.contains(reference))
+        async fn pull_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()> {
+            self.log(format!("force-pull {reference} auth={}", auth.is_some()));
+            let key = mock_image_key(reference);
+            self.registry_pull(&key, auth)
         }
         async fn image_user(&mut self, _reference: &str) -> io::Result<String> {
             Ok(self.state().image_user.clone())
