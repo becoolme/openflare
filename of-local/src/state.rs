@@ -246,7 +246,8 @@ pub fn preview_instance_name(name: &str, version_id: &str) -> String {
 ///
 /// - no routes (the preview hostname is host-derived),
 /// - no crons / queue consumers / workflows / tail consumers,
-/// - no secret bindings (tenant secrets are not version-scoped),
+/// - no secret or secrets-store bindings (tenant secrets are not
+///   version-scoped),
 /// - no durable-object classes (previews may not share or fork DO
 ///   storage; a version declaring DOs is refused at preview time).
 fn preview_worker_desired(
@@ -271,7 +272,12 @@ fn preview_worker_desired(
         bindings: version
             .bindings
             .iter()
-            .filter(|b| !matches!(b, BindingDesired::Secret(_)))
+            .filter(|b| {
+                !matches!(
+                    b,
+                    BindingDesired::Secret(_) | BindingDesired::SecretsStore(_)
+                )
+            })
             .cloned()
             .collect(),
         routes: Vec::new(),
@@ -1132,12 +1138,18 @@ mod tests {
             schedule_id: "c1".into(),
             expression: "*/5 * * * *".into(),
         }];
-        active.bindings = vec![BindingDesired::Secret(
-            snapshot_protocol::compute_desired::SecretBinding {
+        active.bindings = vec![
+            BindingDesired::Secret(snapshot_protocol::compute_desired::SecretBinding {
                 name: "API_TOKEN".into(),
                 secret_ref: "sec:tok".into(),
-            },
-        )];
+            }),
+            BindingDesired::SecretsStore(snapshot_protocol::compute_desired::SecretsStoreBinding {
+                name: "STORE_TOKEN".into(),
+                store_id: "default".into(),
+                secret_name: "store-token".into(),
+                secret_ref: "secrets-store:default:store-token".into(),
+            }),
+        ];
         let active_id = LocalState::version_id(&active);
         st.apply_deploy(&active, 1).unwrap();
         // Same behavior but a different version identity.
@@ -1157,7 +1169,7 @@ mod tests {
         assert_eq!(prod.active_version.version_id, active_id);
         assert_eq!(prod.routes[0].hostname, "api.example.com");
         assert_eq!(prod.crons.len(), 1);
-        assert_eq!(prod.bindings.len(), 1);
+        assert_eq!(prod.bindings.len(), 2, "production keeps both secrets");
 
         let pv = workers.iter().find(|w| w.preview.is_some()).unwrap();
         let marker = pv.preview.as_ref().unwrap();
@@ -1172,7 +1184,7 @@ mod tests {
         assert_ne!(pv.worker_id, prod.worker_id);
         assert_ne!(pv.name, prod.name);
         // No route (the host derives the preview hostname), no crons,
-        // no secret bindings.
+        // no secret or secrets-store bindings.
         assert!(pv.routes.is_empty());
         assert!(pv.crons.is_empty());
         assert!(pv.bindings.is_empty());

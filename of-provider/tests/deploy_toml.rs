@@ -3,6 +3,8 @@
 //! substituted with valid values; real paths go to a temp root.
 #[path = "../../test-support/deploy_tomls.rs"]
 mod deploy_tomls;
+#[path = "../../test-support/example_trusted_keys.rs"]
+mod example_trusted_keys;
 use std::path::{Path, PathBuf};
 
 struct TmpDir(PathBuf);
@@ -29,6 +31,7 @@ fn provider_text(raw: &str, root: &Path) -> String {
     // absolute paths — substitute one dialect, never both (`/data` would
     // rewrite an example's own `.../provider/data/...`).
     if raw.contains("__OF_ROOT__") {
+        let operator_key = example_trusted_keys::operator_key();
         return raw
             // sun_path bound: keep the listener dir short. of init
             // renders listenerDir from the sockroot tree (relocation
@@ -37,11 +40,8 @@ fn provider_text(raw: &str, root: &Path) -> String {
             .replace("__OF_LISTENERDIR__", "/of-test/listeners")
             .replace("__OF_ROOT__/provider/listeners", "/of-test/listeners")
             .replace("__OF_CELL__", "cell-1")
-            .replace("__OF_KEY_ID__", "deploy-key")
-            .replace(
-                "__OF_PUBKEY__",
-                "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=",
-            )
+            .replace("__OF_KEY_ID__", &operator_key.key_id)
+            .replace("__OF_PUBKEY__", &operator_key.public_key)
             .replace("__OF_PROVIDER_METRICS__", "127.0.0.1:19094")
             .replace("__OF_SQL_ADDR__", "http://127.0.0.1:19432")
             .replace("__OF_ROOT__", &root.to_string_lossy());
