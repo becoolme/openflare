@@ -231,6 +231,9 @@ fn map_engine_error(e: EngineError) -> QueueError {
         EngineError::Message(m) if m == KIND_MISMATCH => {
             QueueError::InvalidInput("database is not a queue (kind mismatch)".into())
         }
+        EngineError::Message(m) if m == OWNER_MISMATCH => {
+            QueueError::InvalidInput("queue owner tenant mismatch".into())
+        }
         EngineError::Message(m) if m == LEASE_LOST => QueueError::LeaseLost,
         EngineError::Message(m) if m.starts_with(DISPATCH_LOST) => {
             let payload = &m[DISPATCH_LOST.len()..];
@@ -323,6 +326,10 @@ where
 const KIND_MISMATCH: &str = "OF_QUEUE_KIND_MISMATCH";
 const LEASE_LOST: &str = "OF_QUEUE_LEASE_LOST";
 const DISPATCH_LOST: &str = "OF_QUEUE_DISPATCH_LOST|";
+const OWNER_MISMATCH: &str = "OF_QUEUE_OWNER_MISMATCH";
+/// Upper bound for an owner tenant label (same identifier scale as the
+/// snapshot's tenant id).
+const OWNER_MAX: usize = 128;
 /// T37b: upper bound for dispatch lease holder/ttl (charset [a-zA-Z0-9_.:-]).
 pub const DISPATCH_HOLDER_MAX: usize = 64;
 /// Dispatch lease duration cap: 5 minutes -- far above the polling period, far below the message lease cap.
@@ -420,6 +427,58 @@ CREATE TABLE IF NOT EXISTS _of_q_dispatch(\
     }
 }
 
+/// Tenant labels are the snapshot's bounded identifier charset. Empty or
+/// malformed labels are rejected before they reach the owner metadata.
+fn valid_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= OWNER_MAX
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
+/// Bind a queue to its first authenticated tenant, or reject a different
+/// tenant on an already-owned queue. `owner = None` is the legacy no-op used
+/// by callers without tenant identity (tests and old internal paths).
+fn enforce_owner(
+    tx: &rusqlite::Transaction<'_>,
+    owner: Option<&str>,
+) -> Result<(), EngineError> {
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    let current: Option<String> = tx
+        .query_row(
+            "SELECT v FROM _of_q_meta WHERE k='owner_tenant'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(EngineError::Sqlite)?;
+    match current {
+        Some(current) if current != owner => Err(EngineError::Message(OWNER_MISMATCH.into())),
+        Some(_) => Ok(()),
+        None => {
+            tx.execute(
+                "INSERT INTO _of_q_meta(k,v) VALUES('owner_tenant',?1)",
+                params![owner],
+            )
+            .map_err(EngineError::Sqlite)?;
+            Ok(())
+        }
+    }
+}
+
+fn read_owner(tx: &rusqlite::Transaction<'_>) -> Result<Option<String>, EngineError> {
+    tx.query_row(
+        "SELECT v FROM _of_q_meta WHERE k='owner_tenant'",
+        [],
+        |r| r.get(0),
+    )
+    .optional()
+    .map_err(EngineError::Sqlite)
+}
+
 /// lease/msg id generation: nanos + pid + monotonic counter (32-hex, same shape as miniflare's
 /// `randomness.toString("hex")`; no rand dependency).
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -448,6 +507,19 @@ pub trait QueueBackend: Send + Sync {
         msgs: &[IncomingMsg],
         now_ms: i64,
     ) -> Result<SendResult, QueueError>;
+    /// Send with a tenant identity: bind an unowned queue to `owner_tenant`
+    /// and reject a send whose owner differs. Callers without tenant identity
+    /// keep using [`send`](QueueBackend::send).
+    async fn send_for_tenant(
+        &self,
+        queue: &QueueId,
+        msgs: &[IncomingMsg],
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<SendResult, QueueError> {
+        let _ = owner_tenant;
+        self.send(queue, msgs, now_ms).await
+    }
     /// Atomically claim a batch (T37b dispatch lease embedded): in the same transaction first CAS
     /// `_of_q_dispatch` (holder=me renews / expired takeover epoch++ /
     /// held unexpired by someone else -> DispatchLeaseLost), then
@@ -466,6 +538,32 @@ pub trait QueueBackend: Send + Sync {
         lease_ttl_ms: i64,
         now_ms: i64,
     ) -> Result<ClaimedBatch, QueueError>;
+    /// Claim with a tenant identity: bind an unowned queue to `owner_tenant`
+    /// and reject a claim whose owner differs. The binding is a separate
+    /// transaction from the claim itself; the first tenant to bind owns it.
+    async fn claim_for_tenant(
+        &self,
+        queue: &QueueId,
+        holder: &str,
+        holder_ttl_ms: i64,
+        max: u32,
+        max_bytes: Option<u64>,
+        lease_ttl_ms: i64,
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ClaimedBatch, QueueError> {
+        let _ = owner_tenant;
+        self.claim(
+            queue,
+            holder,
+            holder_ttl_ms,
+            max,
+            max_bytes,
+            lease_ttl_ms,
+            now_ms,
+        )
+        .await
+    }
     /// Settlement ack: delete only rows whose `lease_id` matches and is unexpired; any mismatch ->
     /// LeaseLost rejects everything (must not delete messages that someone else has re-claimed).
     async fn ack(
@@ -533,6 +631,106 @@ impl SqliteQueueBackend {
     pub fn with_op_budget_ms(mut self, ms: u64) -> Self {
         self.op_budget_ms = ms;
         self
+    }
+
+    async fn send_with_owner(
+        &self,
+        queue: &QueueId,
+        msgs: &[IncomingMsg],
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<SendResult, QueueError> {
+        if let Some(owner) = owner_tenant {
+            if !valid_owner(owner) {
+                return Err(QueueError::InvalidInput("invalid owner tenant".into()));
+            }
+        }
+        validate_msgs(msgs, now_ms)?;
+        let engine = self.engine(queue).await?;
+        let ctx = self.ctx(&engine);
+        let owner = owner_tenant.map(str::to_owned);
+        // (id, body, content_type, visible_at, created_at, client_ts)——
+        // visible_at/created_at always use the server clock; client_ts is stored separately only as an untrusted
+        // message attribute and never participates in scheduling or metrics.
+        let msgs: Vec<(String, Vec<u8>, String, i64, i64, Option<i64>)> = msgs
+            .iter()
+            .map(|m| {
+                (
+                    m.id.clone().unwrap_or_else(gen_id),
+                    m.body.clone(),
+                    m.content_type.clone(),
+                    now_ms.saturating_add(m.delay_secs as i64 * 1000),
+                    now_ms,
+                    m.timestamp_ms,
+                )
+            })
+            .collect();
+        run_internal(engine, ctx, move |tx| {
+            ensure_queue_db(tx)?;
+            enforce_owner(tx, owner.as_deref())?;
+            purge_expired(tx, now_ms)?;
+            let mut inserted = 0u32;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO _of_q_messages\
+                         (id,body,content_type,visible_at,created_at,client_ts,attempts)\
+                         VALUES(?1,?2,?3,?4,?5,?6,0)",
+                )?;
+                for (id, body, ct, vis, created, cts) in &msgs {
+                    inserted += ins
+                        .execute(params![id, body, ct, vis, created, cts])
+                        .map_err(EngineError::Sqlite)? as u32;
+                }
+            }
+            let duplicates = msgs.len() as u32 - inserted;
+            metrics_of(tx, now_ms).map(|m| SendResult {
+                inserted,
+                duplicates,
+                metrics: m,
+            })
+        })
+        .await
+    }
+
+    async fn bind_owner(&self, queue: &QueueId, owner: &str) -> Result<(), QueueError> {
+        if !valid_owner(owner) {
+            return Err(QueueError::InvalidInput("invalid owner tenant".into()));
+        }
+        let engine = self.engine(queue).await?;
+        let ctx = self.ctx(&engine);
+        let owner = owner.to_string();
+        run_internal(engine, ctx, move |tx| {
+            ensure_queue_db(tx)?;
+            enforce_owner(tx, Some(&owner))
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn claim_with_owner(
+        &self,
+        queue: &QueueId,
+        holder: &str,
+        holder_ttl_ms: i64,
+        max: u32,
+        max_bytes: Option<u64>,
+        lease_ttl_ms: i64,
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ClaimedBatch, QueueError> {
+        if let Some(owner) = owner_tenant {
+            self.bind_owner(queue, owner).await?;
+        }
+        self.claim(
+            queue,
+            holder,
+            holder_ttl_ms,
+            max,
+            max_bytes,
+            lease_ttl_ms,
+            now_ms,
+        )
+        .await
     }
 
     async fn engine(&self, queue: &QueueId) -> Result<Arc<RusqliteEngine>, QueueError> {
@@ -639,6 +837,18 @@ impl SqliteQueueBackend {
             )))?.collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }).await?;
+        // The source lane's tenant is the only owner allowed to receive the
+        // forwarded messages. An unowned target is bound on first use; a
+        // target already owned by another tenant rejects the transfer.
+        let source_owner = {
+            let engine = self.engine(source).await?;
+            let ctx = self.ctx(&engine);
+            run_internal(engine, ctx, |tx| {
+                ensure_queue_db(tx)?;
+                read_owner(tx)
+            })
+            .await?
+        };
         for (id, target, body, content_type, timestamp) in pending {
             let target_id = QueueId::parse(&target)?;
             if target == source.as_str() {
@@ -653,8 +863,10 @@ impl SqliteQueueBackend {
             let engine = self.engine(&target_id).await?;
             let ctx = self.ctx(&engine);
             let transfer_id = receipt.clone();
+            let owner = source_owner.clone();
             run_internal(engine, ctx, move |tx| {
                 ensure_queue_db(tx)?;
+                enforce_owner(tx, owner.as_deref())?;
                 let saved: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM _of_q_http_results WHERE id=?1)",
                     params![transfer_id],
@@ -1177,48 +1389,41 @@ impl QueueBackend for SqliteQueueBackend {
         msgs: &[IncomingMsg],
         now_ms: i64,
     ) -> Result<SendResult, QueueError> {
-        validate_msgs(msgs, now_ms)?;
-        let engine = self.engine(queue).await?;
-        let ctx = self.ctx(&engine);
-        // (id, body, content_type, visible_at, created_at, client_ts)——
-        // visible_at/created_at always use the server clock; client_ts is stored separately only as an untrusted
-        // message attribute and never participates in scheduling or metrics.
-        let msgs: Vec<(String, Vec<u8>, String, i64, i64, Option<i64>)> = msgs
-            .iter()
-            .map(|m| {
-                (
-                    m.id.clone().unwrap_or_else(gen_id),
-                    m.body.clone(),
-                    m.content_type.clone(),
-                    now_ms.saturating_add(m.delay_secs as i64 * 1000),
-                    now_ms,
-                    m.timestamp_ms,
-                )
-            })
-            .collect();
-        run_internal(engine, ctx, move |tx| {
-            ensure_queue_db(tx)?;
-            purge_expired(tx, now_ms)?;
-            let mut inserted = 0u32;
-            {
-                let mut ins = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO _of_q_messages\
-                         (id,body,content_type,visible_at,created_at,client_ts,attempts)\
-                         VALUES(?1,?2,?3,?4,?5,?6,0)",
-                )?;
-                for (id, body, ct, vis, created, cts) in &msgs {
-                    inserted += ins
-                        .execute(params![id, body, ct, vis, created, cts])
-                        .map_err(EngineError::Sqlite)? as u32;
-                }
-            }
-            let duplicates = msgs.len() as u32 - inserted;
-            metrics_of(tx, now_ms).map(|m| SendResult {
-                inserted,
-                duplicates,
-                metrics: m,
-            })
-        })
+        self.send_with_owner(queue, msgs, None, now_ms).await
+    }
+
+    async fn send_for_tenant(
+        &self,
+        queue: &QueueId,
+        msgs: &[IncomingMsg],
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<SendResult, QueueError> {
+        self.send_with_owner(queue, msgs, owner_tenant, now_ms)
+            .await
+    }
+
+    async fn claim_for_tenant(
+        &self,
+        queue: &QueueId,
+        holder: &str,
+        holder_ttl_ms: i64,
+        max: u32,
+        max_bytes: Option<u64>,
+        lease_ttl_ms: i64,
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ClaimedBatch, QueueError> {
+        self.claim_with_owner(
+            queue,
+            holder,
+            holder_ttl_ms,
+            max,
+            max_bytes,
+            lease_ttl_ms,
+            owner_tenant,
+            now_ms,
+        )
         .await
     }
 
@@ -1616,6 +1821,8 @@ impl QueueBackend for SqliteQueueBackend {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendRequest {
+    #[serde(default)]
+    pub owner_tenant: Option<String>,
     pub messages: Vec<SendMsg>,
 }
 
@@ -1638,6 +1845,10 @@ pub struct SendMsg {
 pub struct ClaimRequest {
     /// T37b: dispatch lease holder (required -- the claim and the lease CAS share one transaction).
     pub holder_id: String,
+    /// Owner tenant of the consumer lane. Binds an unowned queue and rejects
+    /// a claim by a different tenant.
+    #[serde(default)]
+    pub owner_tenant: Option<String>,
     pub holder_ttl_ms: i64,
     /// 0 = pure renewal (claims no messages; the renewal path during a backpressure wait).
     pub max: u32,

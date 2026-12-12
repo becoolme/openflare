@@ -2176,7 +2176,7 @@ async fn queue_dispatch(svc: Arc<TenantService>, request: Request) -> Response<B
             } else {
                 crate::queue::producer_batch(&headers, &body)
             };
-            let send_body = match parsed {
+            let mut send_body = match parsed {
                 Ok(v) => v,
                 Err((status, msg)) => {
                     crate::metrics::queue_rejected(
@@ -2190,6 +2190,12 @@ async fn queue_dispatch(svc: Arc<TenantService>, request: Request) -> Response<B
                     );
                 }
             };
+            if let Some(object) = send_body.as_object_mut() {
+                object.insert(
+                    "ownerTenant".into(),
+                    serde_json::Value::String(ctx.tenant_id().to_string()),
+                );
+            }
             match client
                 .forward(
                     &ctx,

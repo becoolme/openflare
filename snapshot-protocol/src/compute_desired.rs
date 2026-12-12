@@ -22,7 +22,7 @@ use crate::strict::MAX_SAFE_INTEGER;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Snapshot kind this payload is carried under.
 pub const KIND: &str = "compute.desired";
@@ -1691,8 +1691,10 @@ pub struct QueueConsumerDesired {
     pub queue_id: String,
     /// Queue display name -- the first argument of `.queue(queueName)` and `batch.queue`.
     pub queue_name: String,
-    /// Dead-letter queue id after consumption failures exceed the limit (another queue, same team -- already
-    /// validated by the upstream control plane; here we check id shape and self-reference).
+    /// Dead-letter queue id after consumption failures exceed the limit.
+    /// The target must be a queue the same tenant binds or consumes in
+    /// this snapshot; the cell rejects a cross-tenant or unknown target so
+    /// exhausted messages can never be injected into another team's queue.
     pub dead_letter_queue_id: Option<String>,
     /// Batch size 1..=100 (miniflare allows 0 -- 0 never dispatches and is a config error,
     /// rejected fail closed). Default 5.
@@ -2019,6 +2021,18 @@ pub enum DesiredError {
     #[error("flagship binding's appId is not in the same tenant")]
     FlagshipApp,
 
+    /// A queue id is bound or consumed by two different tenants. Queue ids
+    /// are a platform-wide namespace, so dual ownership can only be a
+    /// cross-tenant reference; reject it before any lane is created.
+    #[error("queue id is claimed by more than one tenant")]
+    QueueScope,
+
+    /// A queue consumer's `deadLetterQueueId` is not a queue the same tenant
+    /// binds or consumes. Without this check an exhausted batch could be
+    /// forwarded into another tenant's queue by id alone.
+    #[error("dead-letter queue is not owned by the consumer's tenant")]
+    QueueDeadLetterScope,
+
     /// A `flagshipApps[].config` payload is malformed — the flag model
     /// is proven at the wire so a bad config cannot reach an isolate.
     #[error("flagship app config is malformed: {0}")]
@@ -2118,6 +2132,8 @@ impl DesiredError {
             Self::ObservabilityBounds => "DESIRED_OBSERVABILITY_BOUNDS",
             Self::FlagshipApp => "DESIRED_FLAGSHIP_APP_SCOPE",
             Self::FlagshipConfig(_) => "DESIRED_FLAGSHIP_CONFIG",
+            Self::QueueScope => "DESIRED_QUEUE_SCOPE",
+            Self::QueueDeadLetterScope => "DESIRED_QUEUE_DLQ_SCOPE",
             Self::PreviewTarget => "DESIRED_PREVIEW_TARGET",
             Self::PreviewVersion => "DESIRED_PREVIEW_VERSION",
             Self::PreviewRoutes => "DESIRED_PREVIEW_ROUTES",
@@ -2217,6 +2233,9 @@ impl ComputeDesired {
         // too: queueId is a platform-wide unique namespace, so two teams' consumer
         // relations pointing at the same queueId must be a config error).
         let mut consumed_queues = HashSet::new();
+        // Queue id -> owning tenant, built from producer bindings and consumer
+        // targets. A queue id may never appear under two tenants.
+        let mut queue_tenant: HashMap<&str, &str> = HashMap::new();
         let mut container_ids = HashSet::new();
         for tenant in &self.tenants {
             if !tenant_ids.insert(&tenant.tenant_id) {
@@ -2258,6 +2277,41 @@ impl ComputeDesired {
                 worker.validate_routes(&mut hostnames)?;
                 worker.validate_crons()?;
                 worker.quotas.validate()?;
+            }
+
+            // Queue ownership: a tenant owns every queue it binds as a
+            // producer or consumes. Consumers may only dead-letter into a
+            // queue from this set, so an id alone cannot redirect exhausted
+            // messages into another tenant's queue.
+            let mut tenant_queues: HashSet<&str> = HashSet::new();
+            for worker in &tenant.workers {
+                for binding in &worker.bindings {
+                    if let BindingDesired::Queue(queue) = binding {
+                        let owner = queue_tenant
+                            .insert(queue.queue_id.as_str(), tenant.tenant_id.as_str());
+                        if owner.is_some_and(|owner| owner != tenant.tenant_id.as_str()) {
+                            return Err(DesiredError::QueueScope);
+                        }
+                        tenant_queues.insert(queue.queue_id.as_str());
+                    }
+                }
+                for consumer in &worker.queue_consumers {
+                    let owner = queue_tenant
+                        .insert(consumer.queue_id.as_str(), tenant.tenant_id.as_str());
+                    if owner.is_some_and(|owner| owner != tenant.tenant_id.as_str()) {
+                        return Err(DesiredError::QueueScope);
+                    }
+                    tenant_queues.insert(consumer.queue_id.as_str());
+                }
+            }
+            for worker in &tenant.workers {
+                for consumer in &worker.queue_consumers {
+                    if let Some(dlq) = consumer.dead_letter_queue_id.as_deref() {
+                        if !tenant_queues.contains(dlq) {
+                            return Err(DesiredError::QueueDeadLetterScope);
+                        }
+                    }
+                }
             }
 
             // Standalone containers: networks, containers, their routes
@@ -6003,6 +6057,107 @@ mod tests {
             Err(DesiredError::Capacity("previews"))
         );
     }
+    fn queue_binding(name: &str, queue_id: &str) -> serde_json::Value {
+        json!({
+            "type": "queue",
+            "name": name,
+            "queueId": queue_id,
+            "queueName": name.to_ascii_lowercase(),
+            "permissions": {"read": true, "write": true}
+        })
+    }
+
+    fn queue_consumer(queue_id: &str, dlq: Option<&str>) -> serde_json::Value {
+        json!({
+            "queueId": queue_id,
+            "queueName": "jobs",
+            "deadLetterQueueId": dlq,
+            "maxBatchSize": 10,
+            "maxBatchTimeoutSecs": 5,
+            "maxRetries": 3,
+            "retryDelaySecs": 0,
+            "maxConcurrency": 10
+        })
+    }
+
+    fn add_second_tenant(value: &mut serde_json::Value, worker_id: &str) {
+        value["tenants"].as_array_mut().unwrap().push(json!({
+            "tenantId": "team-beta",
+            "workers": [{
+                "workerId": worker_id,
+                "name": "beta",
+                "activeVersion": {
+                    "versionId": "v-beta-1",
+                    "artifactDigest": "d".repeat(64),
+                    "compatibilityDate": "2026-11-01",
+                    "compatibilityFlags": []
+                },
+                "bindings": [],
+                "routes": [],
+                "crons": [],
+                "quotas": {
+                    "cpuMs": 10, "memoryMb": 64,
+                    "subrequests": 0, "outboundConnections": 0
+                }
+            }]
+        }));
+    }
+
+    #[test]
+    fn queue_dead_letter_must_be_owned_by_the_same_tenant() {
+        let victim = "v".repeat(26);
+        let source = "s".repeat(26);
+        let beta_dlq = "d".repeat(26);
+
+        // Cross-tenant target: tenant alpha owns `victim`, tenant beta's
+        // consumer points its dead-letter queue at it by id alone.
+        let mut cross = valid_payload();
+        cross["tenants"][0]["workers"][0]["bindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(queue_binding("VICTIM", &victim));
+        add_second_tenant(&mut cross, "w-beta-1");
+        cross["tenants"][1]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&victim))]);
+        let err = desired(&cross).unwrap().validate().unwrap_err();
+        assert_eq!(err, DesiredError::QueueDeadLetterScope);
+        assert_eq!(err.code(), "DESIRED_QUEUE_DLQ_SCOPE");
+
+        // Unknown target: beta consumes `source` but nothing in its own
+        // tenant binds or consumes `victim`, so it is not owned.
+        let mut unknown = valid_payload();
+        add_second_tenant(&mut unknown, "w-beta-1");
+        unknown["tenants"][1]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&victim))]);
+        assert_eq!(
+            desired(&unknown).unwrap().validate(),
+            Err(DesiredError::QueueDeadLetterScope)
+        );
+
+        // Same-tenant target: beta binds `beta_dlq`, so its consumer may
+        // dead-letter into it.
+        let mut same = valid_payload();
+        add_second_tenant(&mut same, "w-beta-1");
+        same["tenants"][1]["workers"][0]["bindings"] = json!([queue_binding("FAILED", &beta_dlq)]);
+        same["tenants"][1]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&beta_dlq))]);
+        desired(&same).unwrap().validate().expect("same-tenant DLQ");
+
+        // A queue id claimed by two tenants is rejected even without a
+        // consumer referencing it.
+        let mut shared = valid_payload();
+        shared["tenants"][0]["workers"][0]["bindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(queue_binding("VICTIM", &victim));
+        add_second_tenant(&mut shared, "w-beta-1");
+        shared["tenants"][1]["workers"][0]["bindings"] = json!([queue_binding("STOLEN", &victim)]);
+        assert_eq!(
+            desired(&shared).unwrap().validate(),
+            Err(DesiredError::QueueScope)
+        );
+    }
+
     #[test]
     fn containers_validation_accepts_digest_and_rejects_unsafe_shapes() {
         let key64 = "a".repeat(64);
