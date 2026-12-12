@@ -72,6 +72,24 @@ function unsupported(msg: string): never {
   throw new EngineError(9401, `images: ${msg}`);
 }
 
+/** Fail before a geometry op allocates a frame over the transform cap.
+ * The end-of-op check stays as a backstop, but resize/pad otherwise get
+ * to allocate the oversized bitmap before it can run. */
+function checkTransformPixels(width: number, height: number): void {
+  if (width * height > IMAGES_TRANSFORM_MAX_PIXELS) {
+    throw new EngineError(9401, "images: transform result exceeds the pixel cap");
+  }
+}
+
+/** `resizeExact` rounds its output dims internally; mirror that here so
+ * the cap decision always matches the allocation the engine performs. */
+async function resizeWithinCap(img: ImageDataLike, w: number, h: number): Promise<ImageDataLike> {
+  const outW = Math.max(1, Math.round(w));
+  const outH = Math.max(1, Math.round(h));
+  checkTransformPixels(outW, outH);
+  return resizeExact(img, outW, outH);
+}
+
 function num(v: unknown, key: string, { min = 0, max = Number.MAX_SAFE_INTEGER, int = false } = {}): number | undefined {
   if (v === undefined) return undefined;
   if (typeof v !== "number" || !Number.isFinite(v) || v < min || v > max || (int && !Number.isInteger(v))) {
@@ -333,6 +351,70 @@ function borderLen(v: unknown, total: number, key: string): number | undefined {
   return num(v, key, { min: 0, max: 4096 });
 }
 
+type BorderSpec = {
+  color: [number, number, number, number];
+  left: unknown;
+  top: unknown;
+  right: unknown;
+  bottom: unknown;
+};
+
+/** Validate the border object once so both the preflight and the paint
+ * resolve the same side lengths. */
+function parseBorderSpec(border: unknown): BorderSpec | undefined {
+  if (border === undefined) return undefined;
+  const b = border as Record<string, unknown> | null;
+  if (typeof b !== "object" || b === null) bad("border");
+  for (const k of Object.keys(b)) {
+    if (!["color", "width", "top", "bottom", "left", "right"].includes(k)) bad(`border.${k}`);
+  }
+  const color = b.color !== undefined
+    ? (typeof b.color === "string" ? parseColor(b.color) : null) ?? bad("border.color")
+    : ([0, 0, 0, 255] as [number, number, number, number]);
+  return {
+    color,
+    left: b.left ?? b.width,
+    top: b.top ?? b.width,
+    right: b.right ?? b.width,
+    bottom: b.bottom ?? b.width,
+  };
+}
+
+function borderLengths(spec: BorderSpec, width: number, height: number): { l: number; t: number; r: number; bo: number } {
+  // Widths are px ints or `"Np"` percents resolved against each
+  // side's own axis (upstream `border=(width=10p)`); `width` is the
+  // uniform fallback resolved per-side.
+  return {
+    l: borderLen(spec.left, width, "border.left") ?? 0,
+    t: borderLen(spec.top, height, "border.top") ?? 0,
+    r: borderLen(spec.right, width, "border.right") ?? 0,
+    bo: borderLen(spec.bottom, height, "border.bottom") ?? 0,
+  };
+}
+
+/** Preflight the post-rotate, post-border result. Rotation preserves
+ * the pixel count but swaps the axes percent border widths resolve
+ * against, so it matters here even though it does not allocate. */
+function checkBorderedResultPixels(
+  width: number,
+  height: number,
+  rotate: unknown,
+  border: BorderSpec | undefined,
+): void {
+  let bw = width;
+  let bh = height;
+  if (rotate === 90 || rotate === 270) {
+    bw = height;
+    bh = width;
+  }
+  if (border === undefined) {
+    checkTransformPixels(bw, bh);
+    return;
+  }
+  const { l, t, r, bo } = borderLengths(border, bw, bh);
+  checkTransformPixels(bw + l + r, bh + t + bo);
+}
+
 /** `sharpen` — scalar means the legacy box filter; the structured
  * form picks `box` or `gaussian` by `mode` (upstream 2026-11-19
  * "Gaussian sharpening"). `amount` is always required in the object
@@ -399,6 +481,7 @@ async function applyTransform(img: ImageDataLike, op: Record<string, unknown>): 
   const bgColor = op.background !== undefined
     ? (typeof op.background === "string" ? parseColor(op.background) : null) ?? bad("background color")
     : ([0, 0, 0, 0] as [number, number, number, number]);
+  const border = parseBorderSpec(op.border);
 
   if (tw !== undefined || th !== undefined) {
     const sw = img.width;
@@ -413,34 +496,50 @@ async function applyTransform(img: ImageDataLike, op: Record<string, unknown>): 
       }
       case "cover": {
         // Crop the largest aspect-matched window at the anchor, then resize.
+        const outW = Math.max(1, Math.round(w));
+        const outH = Math.max(1, Math.round(h));
+        checkBorderedResultPixels(outW, outH, op.rotate, border);
         const scale = Math.max(w / sw, h / sh);
         const cw = Math.min(sw, Math.round(w / scale));
         const ch = Math.min(sh, Math.round(h / scale));
         const r = cropRectFor(img, cw, ch, anchor);
-        img = await resizeExact(cropImage(img, r.x, r.y, r.w, r.h), w, h);
+        img = await resizeWithinCap(cropImage(img, r.x, r.y, r.w, r.h), w, h);
         break;
       }
       case "pad": {
+        // The letterbox target is the frame padImage allocates; a wide
+        // source can resize small and only then explode through padding.
+        checkBorderedResultPixels(w, h, op.rotate, border);
         const scale = Math.min(w / sw, h / sh);
         const rw = Math.max(1, Math.round(sw * scale));
         const rh = Math.max(1, Math.round(sh * scale));
-        img = await resizeExact(img, rw, rh);
+        img = await resizeWithinCap(img, rw, rh);
         const l = Math.floor((w - rw) * anchor.ax);
         const t = Math.floor((h - rh) * anchor.ay);
         img = padImage(img, l, t, w - rw - l, h - rh - t, bgColor);
         break;
       }
-      case "squeeze":
-        img = await resizeExact(img, w, h);
+      case "squeeze": {
+        const outW = Math.max(1, Math.round(w));
+        const outH = Math.max(1, Math.round(h));
+        checkBorderedResultPixels(outW, outH, op.rotate, border);
+        img = await resizeWithinCap(img, w, h);
         break;
+      }
       case "contain": {
         const scale = Math.min(w / sw, h / sh);
-        img = await resizeExact(img, Math.max(1, Math.round(sw * scale)), Math.max(1, Math.round(sh * scale)));
+        const rw = Math.max(1, Math.round(sw * scale));
+        const rh = Math.max(1, Math.round(sh * scale));
+        checkBorderedResultPixels(rw, rh, op.rotate, border);
+        img = await resizeWithinCap(img, rw, rh);
         break;
       }
       case "scale-down": {
         const scale = Math.min(1, Math.min(w / sw, h / sh));
-        img = await resizeExact(img, Math.max(1, Math.round(sw * scale)), Math.max(1, Math.round(sh * scale)));
+        const rw = Math.max(1, Math.round(sw * scale));
+        const rh = Math.max(1, Math.round(sh * scale));
+        checkBorderedResultPixels(rw, rh, op.rotate, border);
+        img = await resizeWithinCap(img, rw, rh);
         break;
       }
       case "scale-up": {
@@ -448,7 +547,10 @@ async function applyTransform(img: ImageDataLike, op: Record<string, unknown>): 
         // downscales (a larger source is returned at its own size).
         const scale = Math.min(w / sw, h / sh);
         if (scale > 1) {
-          img = await resizeExact(img, Math.max(1, Math.round(sw * scale)), Math.max(1, Math.round(sh * scale)));
+          const rw = Math.max(1, Math.round(sw * scale));
+          const rh = Math.max(1, Math.round(sh * scale));
+          checkBorderedResultPixels(rw, rh, op.rotate, border);
+          img = await resizeWithinCap(img, rw, rh);
         }
         break;
       }
@@ -459,7 +561,7 @@ async function applyTransform(img: ImageDataLike, op: Record<string, unknown>): 
         // NOT resized to the requested box (upstream semantics).
         const scale = Math.min(1, Math.max(w / sw, h / sh));
         if (scale < 1) {
-          img = await resizeExact(img, Math.max(1, Math.round(sw * scale)), Math.max(1, Math.round(sh * scale)));
+          img = await resizeWithinCap(img, Math.max(1, Math.round(sw * scale)), Math.max(1, Math.round(sh * scale)));
         }
         const aspect = w / h;
         let cw = img.width;
@@ -505,28 +607,13 @@ async function applyTransform(img: ImageDataLike, op: Record<string, unknown>): 
   if (op.sharpen !== undefined) img = applySharpen(img, op.sharpen);
 
   // 6. border paint (after resize/effects, CF semantics)
-  if (op.border !== undefined) {
-    const b = op.border as Record<string, unknown> | null;
-    if (typeof b !== "object" || b === null) bad("border");
-    for (const k of Object.keys(b)) {
-      if (!["color", "width", "top", "bottom", "left", "right"].includes(k)) bad(`border.${k}`);
-    }
-    const color = b.color !== undefined
-      ? (typeof b.color === "string" ? parseColor(b.color) : null) ?? bad("border.color")
-      : ([0, 0, 0, 255] as [number, number, number, number]);
-    // Widths are px ints or `"Np"` percents resolved against each
-    // side's own axis (upstream `border=(width=10p)`); `width` is the
-    // uniform fallback resolved per-side.
-    const l = borderLen(b.left ?? b.width, img.width, "border.left") ?? 0;
-    const t = borderLen(b.top ?? b.width, img.height, "border.top") ?? 0;
-    const r = borderLen(b.right ?? b.width, img.width, "border.right") ?? 0;
-    const bo = borderLen(b.bottom ?? b.width, img.height, "border.bottom") ?? 0;
-    img = padImage(img, l, t, r, bo, color);
+  if (border !== undefined) {
+    const { l, t, r, bo } = borderLengths(border, img.width, img.height);
+    checkTransformPixels(img.width + l + r, img.height + t + bo);
+    img = padImage(img, l, t, r, bo, border.color);
   }
 
-  if (img.width * img.height > IMAGES_TRANSFORM_MAX_PIXELS) {
-    throw new EngineError(9401, "images: transform result exceeds the pixel cap");
-  }
+  checkTransformPixels(img.width, img.height);
   return img;
 }
 

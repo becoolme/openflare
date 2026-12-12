@@ -9,6 +9,7 @@ import { facadeModule } from "./helpers.mjs";
 
 const { ImagesFacade } = await import(facadeModule("facade-images.js"));
 const eng = await import(facadeModule("images-engine.js"));
+const { applyTransforms } = await import(facadeModule("images-transform.js"));
 
 const facade = new ImagesFacade({}, {});
 
@@ -254,4 +255,73 @@ test("border accepts percent widths resolved per axis", async () => {
   assert.deepEqual([img.width, img.height], [24, 12]);
   assert.deepEqual(px(img, 0, 0).slice(0, 3), [255, 0, 0]);
   assert.deepEqual(px(img, 2, 1).slice(0, 3), [0, 0, 255]);
+});
+
+test("wire transform rejects an over-cap squeeze target", async () => {
+  const resp = await transform(solid(1, 1, [10, 20, 30, 255]), [
+    { imageIndex: 0, width: 4000, height: 4001, fit: "squeeze" },
+  ]);
+  assert.equal(resp.status, 415);
+  assert.equal(errCode(resp), 9401);
+});
+
+/** Large-dimension frame without its pixel payload. Geometry must not
+ * read `data` at all when the cap rejects it before resize/pad; the one
+ * allowed read is applyTransforms' initial Uint8ClampedArray check. */
+function sparseFrame(width, height) {
+  const backing = new Uint8ClampedArray(4);
+  let reads = 0;
+  return {
+    reads: () => reads,
+    frame: {
+      width,
+      height,
+      get data() {
+        reads++;
+        return backing;
+      },
+    },
+  };
+}
+
+async function assertRejectedBeforeGeometry(frame, ops, reads) {
+  await assert.rejects(
+    applyTransforms([frame], ops),
+    (error) => error?.code === 9401 && /transform result exceeds the pixel cap/.test(error.message),
+  );
+  assert.equal(reads(), 1);
+}
+
+test("pixel cap preflights resize targets before reading frame pixels", async () => {
+  for (const fit of ["squeeze", "cover", "contain"]) {
+    const { frame: src, reads } = sparseFrame(1, 1);
+    await assertRejectedBeforeGeometry(src, [
+      { imageIndex: 0, width: 4001, height: 4001, fit },
+    ], reads);
+  }
+});
+
+test("pixel cap includes border growth before an otherwise in-cap resize", async () => {
+  const { frame: src, reads } = sparseFrame(1, 1);
+  await assertRejectedBeforeGeometry(src, [
+    { imageIndex: 0, width: 4000, height: 4000, fit: "squeeze", border: { width: 1 } },
+  ], reads);
+});
+
+test("pixel cap preflights fit=pad's letterbox target before padding", async () => {
+  // 4000x1 scales into 4000x4001 as a 4000x1 resize (a no-op); only the
+  // final letterbox allocation is over the cap.
+  const { frame: src, reads } = sparseFrame(4000, 1);
+  await assertRejectedBeforeGeometry(src, [
+    { imageIndex: 0, width: 4000, height: 4001, fit: "pad" },
+  ], reads);
+});
+
+test("pixel cap preflights border expansion before padding", async () => {
+  // Exactly at the cap, so even a 1px border must be rejected before
+  // padImage allocates the expanded frame.
+  const { frame: src, reads } = sparseFrame(4000, 4000);
+  await assertRejectedBeforeGeometry(src, [
+    { imageIndex: 0, border: { width: 1 } },
+  ], reads);
 });
