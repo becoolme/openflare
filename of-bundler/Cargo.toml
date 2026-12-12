@@ -21,6 +21,7 @@ rust-version = "1.97"
 
 [dependencies]
 anyhow = "1"
+libc = "0.2"
 rolldown = "1.3.2"
 rolldown_common = "1.3.2"
 nodejs-built-in-modules = "1.0"
