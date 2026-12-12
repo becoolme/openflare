@@ -307,6 +307,7 @@ async fn start_proxy_grants(
             max_session_ms: 120_000,
             max_sessions: 16,
             max_sessions_per_binding: 8,
+            max_sessions_per_tenant: None,
         },
         Some(pool),
         creds,
@@ -322,6 +323,7 @@ async fn start_proxy_grants(
 fn default_pool(max_connections: usize, acquire_timeout_ms: u64) -> PoolConfig {
     PoolConfig {
         max_connections,
+        max_connections_per_tenant: None,
         acquire_timeout_ms,
         idle_timeout_ms: 60_000,
         max_lifetime_ms: 600_000,

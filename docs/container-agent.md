@@ -163,7 +163,11 @@ Legend for the injection column:
   image or tenant input. The agent removes workerd's `PublishAllPorts` and
   replaces it with an explicit `39001/tcp` binding on `127.0.0.1` with an empty
   `HostPort`; Docker therefore allocates an ephemeral loopback-only host port
-  whose inspect shape remains exactly what workerd parses. The supervisor also
+  whose inspect shape remains exactly what workerd parses. For every other
+  container, `PublishAllPorts=true` is rejected like non-empty `PortBindings`
+  and any remaining `PublishAllPorts` value is stripped before forwarding, so
+  a tenant cannot publish its exposed ports on host interfaces by combining
+  top-level `ExposedPorts` with `PublishAllPorts`. The supervisor also
   pre-creates a session-scoped bridge network labelled with the exact workerd
   session and agent ownership. The agent rewrites the sidecar onto that network
   and maps workerd's hard-coded `GET /networks/bridge` probe to it, preserving
@@ -1183,6 +1187,13 @@ invalid state file disables image preparation entirely rather than forgetting
 recorded authority.
 
 ## Changelog
+- 2026-12-12: reject tenant `PublishAllPorts=true` at container create. The
+  default-policy create path now rejects any `PublishAllPorts=true` outside
+  the exact platform sidecar shape and platform image digest, and strips any
+  remaining `PublishAllPorts` value before forwarding, closing the bypass of
+  the host port-binding prohibition via top-level `ExposedPorts`. The exact
+  sidecar keeps its stripped `PublishAllPorts` plus explicit loopback-only
+  `39001/tcp` binding rewrite.
 - 2026-12-12: enforce standalone image credential authority. The runner
   records which registry authorities proved access to each locally present
   image in `image-authority.json` and forces a pull with the requested

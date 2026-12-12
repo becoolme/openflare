@@ -3,7 +3,7 @@
 //! lease-expiry recovery — mirroring queue_tests.rs coverage.
 
 use of_sql::engine::EngineRegistry;
-use of_sql::k2::{K2Error, SqliteK2Backend, StreamId, LEASE_MS};
+use of_sql::k2::{K2Error, SqliteK2Backend, StreamId, BATCH_MAX_RECORDS, LEASE_MS};
 use of_sql::wire::{self, AppState};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -282,6 +282,28 @@ async fn wire_id_and_body_validation() {
     )
     .await;
     assert!(c == 400 || c == 404);
+}
+
+#[tokio::test]
+async fn wire_produce_rejects_record_count_before_record_validation() {
+    let tmp = TempDir::new().unwrap();
+    let app = wire::app(AppState::new(tmp.path().join("dbs"), [7u8; 32]));
+    let s = "ac".repeat(16);
+
+    // Every element is invalid on its own (no content field). The count
+    // check must win, proving the batch is refused before the parser
+    // sizes the record vector or decodes any element.
+    let records = vec![serde_json::json!({}); BATCH_MAX_RECORDS + 1];
+    let (code, body) = oneshot(
+        app,
+        "POST",
+        &format!("/streams/{s}/produce"),
+        serde_json::json!({"records": records}),
+    )
+    .await;
+    assert_eq!(code, 413, "{body}");
+    assert_eq!(body["success"].as_bool(), Some(false), "{body}");
+    assert_eq!(body["code"].as_str(), Some("OF_K2_TOO_LARGE"), "{body}");
 }
 
 #[tokio::test]
@@ -662,6 +684,69 @@ async fn retention_reap_removes_expired_records() {
 
     let (records, _coverage) = be.reap(&s).await.unwrap();
     assert_eq!(records, 1);
+}
+
+#[tokio::test]
+async fn coverage_is_per_subscription() {
+    let tmp = TempDir::new().unwrap();
+    let (_r, be) = backend(&tmp);
+    let s = sid();
+    let rec = |content: &[u8]| of_sql::k2::K2Record {
+        content: content.to_vec(),
+        headers: "{}".into(),
+    };
+    be.produce(&s, &[rec(b"r1"), rec(b"r2")]).await.unwrap();
+    let sub_a = be.create_subscription(&s, "a", "earliest").await.unwrap();
+    let sub_b = be.create_subscription(&s, "b", "earliest").await.unwrap();
+
+    // A leases both records (does not ack) — B must still receive them:
+    // delivery coverage is per subscription, not global to the stream.
+    let a1 = be.consume(&s, &sub_a.id, "wa", 10).await.unwrap();
+    assert_eq!(a1.records.len(), 2);
+    let batch_a = a1.batch_id.clone().unwrap();
+    let b1 = be.consume(&s, &sub_b.id, "wb", 10).await.unwrap();
+    assert_eq!(b1.records.len(), 2, "B hidden by A's leased coverage");
+    let batch_b = b1.batch_id.clone().unwrap();
+    assert_ne!(batch_a, batch_b);
+
+    // Cross-subscription ack/nack of A's batch under B are no-ops: A's
+    // lease and coverage stay intact (holder replay returns the same batch).
+    be.ack(&s, &sub_b.id, &batch_a).await.unwrap();
+    be.nack(&s, &sub_b.id, &batch_a).await.unwrap();
+    let replay_a = be.consume(&s, &sub_a.id, "wa", 10).await.unwrap();
+    assert_eq!(replay_a.batch_id.as_deref(), Some(batch_a.as_str()));
+
+    // B acks its own batch — B drains, A is unaffected.
+    be.ack(&s, &sub_b.id, &batch_b).await.unwrap();
+    let b_empty = be.consume(&s, &sub_b.id, "wb2", 10).await.unwrap();
+    assert!(b_empty.records.is_empty());
+    let replay_a = be.consume(&s, &sub_a.id, "wa", 10).await.unwrap();
+    assert_eq!(replay_a.batch_id.as_deref(), Some(batch_a.as_str()));
+    assert_eq!(replay_a.records.len(), 2);
+
+    // A acks its own batch — A drains too.
+    be.ack(&s, &sub_a.id, &batch_a).await.unwrap();
+    let a_empty = be.consume(&s, &sub_a.id, "wa2", 10).await.unwrap();
+    assert!(a_empty.records.is_empty());
+
+    // Unsubscribe isolation: deleting B must not remove A's leased
+    // coverage (which would cause duplicate delivery to A).
+    be.produce(&s, &[rec(b"r3")]).await.unwrap();
+    let a2 = be.consume(&s, &sub_a.id, "wa3", 10).await.unwrap();
+    let batch_a2 = a2.batch_id.clone().unwrap();
+    let b2 = be.consume(&s, &sub_b.id, "wb3", 10).await.unwrap();
+    assert_eq!(b2.records.len(), 1);
+    assert!(be.delete_subscription(&s, &sub_b.id).await.unwrap());
+    let replay_a2 = be.consume(&s, &sub_a.id, "wa3", 10).await.unwrap();
+    assert_eq!(replay_a2.batch_id.as_deref(), Some(batch_a2.as_str()));
+    assert_eq!(replay_a2.records.len(), 1);
+    assert_eq!(replay_a2.records[0].content, b"r3");
+
+    // Nack releases only A's coverage: the record redelivers to A.
+    be.nack(&s, &sub_a.id, &batch_a2).await.unwrap();
+    let a3 = be.consume(&s, &sub_a.id, "wa4", 10).await.unwrap();
+    assert_eq!(a3.records.len(), 1);
+    assert_eq!(a3.records[0].content, b"r3");
 }
 
 #[tokio::test]

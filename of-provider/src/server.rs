@@ -131,7 +131,191 @@ async fn quota_dispatch(State(st): State<Arc<QuotaState>>, request: Request) -> 
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         return resp;
     }
-    dispatch(State(st.svc.clone()), request).await
+    // Bytes with a Content-Length were charged at admission. Anything
+    // beyond that declaration - in practice a chunked R2 frame, which
+    // declares zero - is charged as the stream yields it. The lease is
+    // held across the whole dispatch because `to_bytes` keeps the
+    // contiguous request buffer alive until the backend operation has
+    // returned; releasing at end-of-stream would undercount exactly the
+    // memory this guard exists to bound.
+    let lease = st.quota.body_lease();
+    let (parts, body) = request.into_parts();
+    let metered = QuotaMeteredBody::new(
+        body,
+        st.quota.clone(),
+        lease.clone(),
+        declared,
+        st.svc.tenant_id.clone(),
+    );
+    let request = Request::from_parts(parts, Body::new(metered));
+    let response = dispatch(State(st.svc.clone()), request).await;
+    drop(lease);
+    response
+}
+
+/// Request body wrapper enforcing the two byte dimensions that cannot
+/// be decided from headers: the sustained byte quota for bodies framed
+/// without a Content-Length, and the tenant's aggregate in-flight
+/// buffered-byte ceiling. Frames are charged before they reach the
+/// binding parser, so a denied stream never reaches key lookup, delete,
+/// object allocation, or a backend write.
+struct QuotaMeteredBody {
+    inner: Body,
+    quota: Arc<crate::quota::TenantQuota>,
+    lease: Arc<crate::quota::InflightBodyLease>,
+    /// Content-Length bytes already charged by the admission check.
+    declared_remaining: u64,
+    tenant_id: String,
+    failed: bool,
+}
+
+impl QuotaMeteredBody {
+    fn new(
+        inner: Body,
+        quota: Arc<crate::quota::TenantQuota>,
+        lease: Arc<crate::quota::InflightBodyLease>,
+        declared_bytes: u64,
+        tenant_id: String,
+    ) -> Self {
+        Self {
+            inner,
+            quota,
+            lease,
+            declared_remaining: declared_bytes,
+            tenant_id,
+            failed: false,
+        }
+    }
+
+    fn reject(&mut self, reason: QuotaBodyError) -> axum::Error {
+        self.failed = true;
+        tracing::warn!(
+            tenant = %self.tenant_id,
+            reason = reason.as_str(),
+            "tenant request body exceeded byte quota - aborting stream"
+        );
+        crate::metrics::quota_exceeded(&self.tenant_id, reason.as_str());
+        axum::Error::new(reason)
+    }
+}
+
+/// Why a metered request body was cut. Both variants map to the same
+/// family-native overload surface; the distinction stays in logs and metrics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QuotaBodyError {
+    /// Sustained byte-rate bucket went into debt.
+    Rate,
+    /// Aggregate in-flight buffered-byte ceiling is full.
+    Inflight,
+}
+
+impl QuotaBodyError {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Rate => "bytes",
+            Self::Inflight => "inflight_bytes",
+        }
+    }
+}
+
+impl std::fmt::Display for QuotaBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Rate => "tenant byte quota exhausted",
+            Self::Inflight => "tenant in-flight body byte quota exhausted",
+        })
+    }
+}
+impl std::error::Error for QuotaBodyError {}
+
+impl http_body::Body for QuotaMeteredBody {
+    type Data = bytes::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if this.failed {
+            return std::task::Poll::Ready(None);
+        }
+        match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            std::task::Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    let n = data.len() as u64;
+                    if n != 0 {
+                        if !this.lease.charge(n) {
+                            let err = this.reject(QuotaBodyError::Inflight);
+                            return std::task::Poll::Ready(Some(Err(err)));
+                        }
+                        let prepaid = this.declared_remaining.min(n);
+                        this.declared_remaining -= prepaid;
+                        let unpaid = n - prepaid;
+                        if unpaid != 0
+                            && this
+                                .quota
+                                .charge_body_bytes(std::time::Instant::now(), unpaid)
+                                .is_err()
+                        {
+                            let err = this.reject(QuotaBodyError::Rate);
+                            return std::task::Poll::Ready(Some(Err(err)));
+                        }
+                    }
+                }
+                std::task::Poll::Ready(Some(Ok(frame)))
+            }
+            other => other,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+/// True when `err`'s source chain contains the metered-body quota cut.
+/// `axum::to_bytes` wraps body errors once, so a direct downcast is not
+/// sufficient.
+fn is_quota_body_error(err: &axum::Error) -> bool {
+    let mut source = std::error::Error::source(err);
+    while let Some(error) = source {
+        if error.is::<QuotaBodyError>() {
+            return true;
+        }
+        source = error.source();
+    }
+    false
+}
+
+/// Family-native refusal used when the metered stream is cut after
+/// admission. Keep it identical to the quota gate's KV shape, and close
+/// the connection because the upstream frame was not drained.
+fn kv_quota_denied_response() -> Response<Body> {
+    let mut response = error_response("KV_BUSY", StatusCode::TOO_MANY_REQUESTS, true, false);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
+}
+
+/// R2 form of the same post-admission byte-quota refusal.
+fn r2_quota_denied_response() -> Response<Body> {
+    let mut response = error_response("R2_OVERLOADED", StatusCode::TOO_MANY_REQUESTS, true, false);
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
 /// Binding protocols are POST-only on this internal hop except for the
@@ -962,6 +1146,7 @@ async fn kv_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body
             .await
             {
                 Ok(Ok(bytes)) => bytes,
+                Ok(Err(err)) if is_quota_body_error(&err) => return kv_quota_denied_response(),
                 Ok(Err(_)) => return kv_err(ProviderError::KvValueTooLarge),
                 Err(_) => return kv_err(ProviderError::KvBusy),
             };
@@ -1050,6 +1235,9 @@ async fn kv_put(
     .await
     {
         Ok(Ok(bytes)) => bytes,
+        Ok(Err(err)) if is_quota_body_error(&err) => {
+            return kv_quota_denied_response();
+        }
         Ok(Err(_)) => {
             let mut response = kv_err(ProviderError::KvValueTooLarge);
             response
@@ -1446,6 +1634,7 @@ async fn r2_put(
             .await
         {
             Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) if is_quota_body_error(&err) => return r2_quota_denied_response(),
             Ok(Err(_)) => return r2_err(ProviderError::R2ObjectTooLarge),
             Err(_) => return r2_err(ProviderError::R2Overloaded),
         };
@@ -2477,8 +2666,8 @@ async fn k2_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body
         }
     };
     // CF K2 `send()` contract → of-sql produce request (record <=1MB,
-    // batch <=5MB, headers shape — 4xx/413 rejections already carry the
-    // typed envelope).
+    // batch <=5MB and <=10k records, headers shape — 4xx/413 rejections
+    // already carry the typed envelope).
     let send_body = match crate::k2::validate_send_body(&body) {
         Ok(v) => v,
         Err((status, err)) => {
@@ -3119,6 +3308,10 @@ async fn r2_upload_part(
             .await
         {
             Ok(Ok(bytes)) => bytes,
+            Ok(Err(err)) if is_quota_body_error(&err) => {
+                mp_metric(&svc.tenant_id, "part", false);
+                return r2_quota_denied_response();
+            }
             Ok(Err(_)) => return fail(ProviderError::R2ObjectTooLarge),
             Err(_) => return fail(ProviderError::R2Overloaded),
         };

@@ -33,6 +33,7 @@ pub mod error;
 pub mod identity;
 pub mod initial_snapshot;
 pub mod k2;
+mod key_index;
 pub mod kv;
 pub mod limits;
 pub mod listeners;

@@ -252,6 +252,24 @@ test("transform: real gif decodes (first frame); truncated gif → err=9420", as
   assert.equal(errCode(bad), 9420);
 });
 
+test("transform: gif over the 70MP decode cap is rejected before canvas allocation", async () => {
+  const bomb = Uint8Array.from(
+    atob("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="),
+    (c) => c.charCodeAt(0),
+  );
+  const dv = new DataView(bomb.buffer);
+  dv.setUint16(6, 16384, true);
+  dv.setUint16(8, 4273, true);
+  const resp = await post("/transform", {
+    image: imageField(bomb),
+    transforms: "[]",
+    output_format: "image/png",
+  });
+  assert.equal(resp.status, 415);
+  assert.equal(errCode(resp), 9420);
+  assert.match(await resp.text(), /gif bad dimensions/);
+});
+
 test("transform: bmp input decodes", async () => {
   const b = new Uint8Array(70);
   const dv = new DataView(b.buffer);

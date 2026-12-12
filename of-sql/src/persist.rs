@@ -2284,16 +2284,29 @@ impl Persister {
 
     /// List and delete one page of `db/{id}/` (or `q/{id}/`). A truncated listing reports a retryable error,
     /// never pretending it is all deleted.
+    ///
+    /// A failed delete also reports a retryable error instead of being counted as freed: the caller
+    /// must not write the `.gc-done` sentinel while tenant objects may still exist, otherwise the
+    /// prefix is never rescanned and the remaining snapshots/segments stay readable past retention.
     fn gc_tombstoned_prefix(
         &self,
         database_id: &str,
         manifest_absent: bool,
     ) -> Result<GcTombstonedOutcome, PersistError> {
         let mut freed = 0u64;
+        let mut failed = 0u64;
         let page = self.store_list(&format!("{}/{database_id}/", self.kind.object_prefix()))?;
         for e in page.entries {
-            let _ = self.store_delete(&e.key);
-            freed += 1;
+            match self.store_delete(&e.key) {
+                Ok(()) => freed += 1,
+                Err(err) => {
+                    // Keep trying the rest of the page: partial progress is still reclaimed,
+                    // and the next round only walks what is left.
+                    failed += 1;
+                    tracing::warn!(db = %database_id, key = %e.key, error = %err,
+                        "tombstoned gc delete failed; retry next round");
+                }
+            }
         }
         if page.truncated {
             // RV-R8 #7: one page cannot delete everything -- report progress and let the caller retry to converge,
@@ -2301,6 +2314,16 @@ impl Persister {
             return Err(PersistError::Store(StoreError::unavailable(
                 true,
                 "tombstoned gc: listing truncated — retry to converge",
+            )));
+        }
+        if failed > 0 {
+            // Not terminal: the caller retries and the object prefix keeps its id in the scan set.
+            return Err(PersistError::Store(StoreError::unavailable(
+                true,
+                format!(
+                    "tombstoned gc: {failed} of {} delete(s) failed — retry to converge",
+                    freed + failed
+                ),
             )));
         }
         if freed == 0 && manifest_absent {

@@ -1,8 +1,10 @@
 //! QueueBackend (T37, section 8/10 landed): one independent of-sql database per queue,
 //! reusing all SqlEngine invariants (lease/fencing/tombstone/pre-ack persistence;
 //! mutating ops commit as a single transaction via `exec_internal`, **never bypassing
-//! persistence**). The dispatcher's read-only backlog hint is the deliberate
-//! exception: it uses `read_internal` and commits nothing.
+//! persistence**). The dispatcher's read-only backlog hint and the DLQ
+//! sweeper's need check are the deliberate exceptions: they use
+//! `read_internal` and commit nothing, so idle polling/sweeping a queue
+//! never pays a durable commit.
 //!
 //! Limit values follow section 8 + miniflare broker measurements -- **decimal** bytes:
 //! single message <=128_000B, batch <=100 messages, batch total <=288_000B, delay 0..=86_400s.
@@ -803,6 +805,18 @@ impl SqliteQueueBackend {
         queue: &QueueId,
         now: i64,
     ) -> Result<(), QueueError> {
+        // Read-only gate first: the sweeper runs every second over every
+        // open queue, and a durable commit (WAL upload, snapshot load) for
+        // each idle queue would scale storage/CPU linearly with the number
+        // of queues a tenant creates. Only a queue with a staged outbox row
+        // or an exhausted message awaiting staging takes the write path.
+        let engine = self.engine(queue).await?;
+        let ctx = self.ctx(&engine);
+        let needed =
+            run_internal_read(engine, ctx, move |tx| http_dlq_sweep_needed_of(tx, now)).await?;
+        if !needed {
+            return Ok(());
+        }
         let engine = self.engine(queue).await?;
         let ctx = self.ctx(&engine);
         run_internal(engine, ctx, move |tx| {
@@ -831,10 +845,18 @@ impl SqliteQueueBackend {
         source: &QueueId,
         now: i64,
     ) -> Result<(), QueueError> {
+        // Both reads below are pure probes: they must not commit (an empty
+        // outbox is the common case, including after every pull). Missing
+        // tables mean the queue schema was never initialized, so there is
+        // nothing staged to forward.
         let engine = self.engine(source).await?;
         let ctx = self.ctx(&engine);
-        let pending = run_internal(engine, ctx, move |tx| {
-            ensure_queue_db(tx)?;
+        let pending = run_internal_read(engine, ctx, move |tx| {
+            if !queue_table_exists(tx, "_of_q_http_outbox")?
+                || !queue_table_exists(tx, "_of_q_messages")?
+            {
+                return Ok(Vec::new());
+            }
             let mut st = tx.prepare("SELECT o.message_id,o.target,m.body,m.content_type,COALESCE(m.client_ts,m.created_at) \
                     FROM _of_q_http_outbox o JOIN _of_q_messages m ON m.id=o.message_id LIMIT 100")?;
             let rows = st.query_map([], |row| Ok((
@@ -846,13 +868,18 @@ impl SqliteQueueBackend {
             )))?.collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }).await?;
+        if pending.is_empty() {
+            return Ok(());
+        }
         // The source queue's owner is the only tenant allowed to receive the
         // forwarded messages (see `enforce_forward_owner`).
         let source_owner = {
             let engine = self.engine(source).await?;
             let ctx = self.ctx(&engine);
-            run_internal(engine, ctx, |tx| {
-                ensure_queue_db(tx)?;
+            run_internal_read(engine, ctx, |tx| {
+                if !queue_table_exists(tx, "_of_q_meta")? {
+                    return Ok(None);
+                }
                 read_owner(tx)
             })
             .await?
@@ -1356,25 +1383,92 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
     })
 }
 
+/// Whether a queue schema table exists yet. The schema is created lazily by
+/// the first write, so a read-only probe on a brand-new queue must treat
+/// missing tables as "nothing there", not an error.
+fn queue_table_exists(tx: &rusqlite::Transaction<'_>, name: &str) -> Result<bool, EngineError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )
+    .map_err(EngineError::Sqlite)
+}
+
+/// Read-only gate for the DLQ sweeper: true only when the write path has
+/// real work -- a staged outbox row whose message is still present (it must
+/// drain even if HTTP pull was disabled after staging), or HTTP pull enabled
+/// with a DLQ target and at least one exhausted message whose lease is
+/// free/expired (the exact predicate the staging insert uses). Missing
+/// tables mean the schema was never initialized, so there is nothing to do.
+/// Anything else must not pay a durable commit on every sweep tick.
+fn http_dlq_sweep_needed_of(
+    tx: &rusqlite::Transaction<'_>,
+    now_ms: i64,
+) -> Result<bool, EngineError> {
+    if queue_table_exists(tx, "_of_q_http_outbox")? && queue_table_exists(tx, "_of_q_messages")? {
+        let pending: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM _of_q_http_outbox o \
+                 JOIN _of_q_messages m ON m.id=o.message_id)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(EngineError::Sqlite)?;
+        if pending {
+            return Ok(true);
+        }
+    }
+    if !queue_table_exists(tx, "_of_q_meta")? || !queue_table_exists(tx, "_of_q_messages")? {
+        return Ok(false);
+    }
+    let enabled: bool = tx
+        .query_row(
+            "SELECT v='true' FROM _of_q_meta WHERE k='http_pull'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !enabled {
+        return Ok(false);
+    }
+    let target: String = tx
+        .query_row("SELECT v FROM _of_q_meta WHERE k='http_dlq'", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or_default();
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let limit: i64 = tx
+        .query_row(
+            "SELECT CAST(v AS INTEGER) FROM _of_q_meta WHERE k='http_max_retries'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(3);
+    let candidate: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM _of_q_messages WHERE \
+             attempts>?1 AND (lease_id IS NULL OR lease_expiry<=?2) AND created_at>?3)",
+            params![limit, now_ms, retention_cutoff(now_ms)],
+            |r| r.get(0),
+        )
+        .map_err(EngineError::Sqlite)?;
+    Ok(candidate)
+}
+
 /// Read-only counterpart to the claim selection: exactly the rows a `claim`
 /// with a positive `max` could lease right now. Missing tables mean "queue has
 /// no messages yet" (the schema is created lazily by the first write), not an
 /// error -- a brand-new idle queue should poll as zero.
 fn backlog_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<u64, EngineError> {
-    let table_exists = |name: &str| -> Result<bool, EngineError> {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [name],
-            |r| r.get(0),
-        )
-        .map_err(EngineError::Sqlite)
-    };
-    if !table_exists("_of_q_messages")? {
+    if !queue_table_exists(tx, "_of_q_messages")? {
         return Ok(0);
     }
     // HTTP pull consumers drain through /http-pull; claim rejects such a queue,
     // so the dispatch hint must stay at zero.
-    let http_pull: bool = if table_exists("_of_q_meta")? {
+    let http_pull: bool = if queue_table_exists(tx, "_of_q_meta")? {
         tx.query_row(
             "SELECT v='true' FROM _of_q_meta WHERE k='http_pull'",
             [],
@@ -1389,7 +1483,7 @@ fn backlog_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<u64, Engine
     }
     // Keep the predicate aligned with claim: retention cutoff, visibility,
     // expired lease allowed, HTTP outbox rows excluded.
-    let sql = if table_exists("_of_q_http_outbox")? {
+    let sql = if queue_table_exists(tx, "_of_q_http_outbox")? {
         "SELECT COUNT(*) FROM _of_q_messages \
          WHERE id NOT IN (SELECT message_id FROM _of_q_http_outbox) \
            AND visible_at<=?1 AND created_at>?2 \
@@ -2169,6 +2263,207 @@ mod backlog_tests {
         .unwrap();
         // The HTTP-pull outbox owns the row; the dispatcher must not be told to claim it.
         assert_eq!(be.backlog(&q, now).await.unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod http_dlq_sweeper_tests {
+    use super::*;
+    use crate::engine::EngineRegistry;
+
+    fn msg(id: &str) -> IncomingMsg {
+        IncomingMsg {
+            id: Some(id.into()),
+            body: b"data".to_vec(),
+            content_type: "bytes".into(),
+            delay_secs: 0,
+            timestamp_ms: None,
+        }
+    }
+
+    /// Regression for the per-second sweeper committing a write transaction
+    /// (WAL upload + snapshot load behind it) for every idle queue: the
+    /// commit LSN must not move for a fresh queue, a plain non-HTTP queue,
+    /// or an HTTP-pull queue with a DLQ target but nothing exhausted.
+    #[tokio::test]
+    async fn sweep_of_idle_queues_does_not_commit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg.clone());
+        let q = QueueId::parse(&"s".repeat(26)).unwrap();
+        let target = QueueId::parse(&"t".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+        let engine = reg
+            .get(crate::paths::ResourceKind::Queue, q.as_str())
+            .unwrap();
+
+        // Brand-new queue: no schema yet, sweep is a no-op without a commit.
+        let before = engine.commit_lsn();
+        be.sweep_http_dead_letters(&q, now).await.unwrap();
+        assert_eq!(
+            engine.commit_lsn(),
+            before,
+            "fresh queue sweep must not commit"
+        );
+
+        // Plain queue with a message: HTTP pull never enabled.
+        be.send(&q, &[msg("m1")], now).await.unwrap();
+        let before = engine.commit_lsn();
+        for _ in 0..3 {
+            be.sweep_http_dead_letters(&q, now + 1).await.unwrap();
+        }
+        assert_eq!(
+            engine.commit_lsn(),
+            before,
+            "non-HTTP queue sweep must not commit"
+        );
+
+        // HTTP pull enabled with a DLQ target, but no message is exhausted
+        // (max_retries=3, first pull only reaches attempts=1) -- still idle
+        // for the sweeper, leased or expired.
+        be.http_operation(
+            &q,
+            "http-config",
+            serde_json::json!({"requestId":"config","enabled":true,"max_retries":3,"deadLetterQueueId":target.as_str()}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &q,
+            "http-pull",
+            serde_json::json!({"requestId":"pull","visibility_timeout_ms":1000}),
+            now,
+        )
+        .await
+        .unwrap();
+        let before = engine.commit_lsn();
+        be.sweep_http_dead_letters(&q, now + 1).await.unwrap();
+        be.sweep_http_dead_letters(&q, now + 60_000).await.unwrap();
+        assert_eq!(
+            engine.commit_lsn(),
+            before,
+            "HTTP queue with nothing exhausted must not commit"
+        );
+        assert_eq!(be.backlog(&q, now + 60_000).await.unwrap(), 0);
+        assert_eq!(be.metrics(&q, now + 60_000).await.unwrap().backlog_count, 1);
+    }
+
+    /// The positive path still works: once the lease expires past
+    /// max_retries=0, the sweep stages and forwards the message exactly
+    /// once, and a follow-up sweep is again commit-free.
+    #[tokio::test]
+    async fn sweep_forwards_exhausted_message_after_lease_expiry() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg.clone());
+        let source = QueueId::parse(&"s".repeat(26)).unwrap();
+        let target = QueueId::parse(&"t".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+
+        be.send(&source, &[msg("m1")], now).await.unwrap();
+        be.http_operation(
+            &source,
+            "http-config",
+            serde_json::json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            serde_json::json!({"requestId":"pull","visibility_timeout_ms":1}),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let engine = reg
+            .get(crate::paths::ResourceKind::Queue, source.as_str())
+            .unwrap();
+        let before = engine.commit_lsn();
+        be.sweep_http_dead_letters(&source, now + 1000)
+            .await
+            .unwrap();
+        assert!(
+            engine.commit_lsn() > before,
+            "a sweep with real DLQ work must commit"
+        );
+        assert_eq!(
+            be.metrics(&source, now + 1000).await.unwrap().backlog_count,
+            0
+        );
+        assert_eq!(
+            be.metrics(&target, now + 1000).await.unwrap().backlog_count,
+            1
+        );
+
+        let before = engine.commit_lsn();
+        be.sweep_http_dead_letters(&source, now + 1001)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.commit_lsn(),
+            before,
+            "drained queue must not commit again"
+        );
+        assert_eq!(
+            be.metrics(&target, now + 1001).await.unwrap().backlog_count,
+            1
+        );
+    }
+
+    /// A staged outbox row must drain even when HTTP pull has since been
+    /// disabled: the gate checks pending forwards independently of the
+    /// `http_pull` flag, matching the pre-gate sweeper, which always ran
+    /// the forwarding step.
+    #[tokio::test]
+    async fn sweep_drains_staged_outbox_even_when_http_pull_disabled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg.clone());
+        let source = QueueId::parse(&"s".repeat(26)).unwrap();
+        let target = QueueId::parse(&"t".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+
+        be.send(&source, &[msg("m1")], now).await.unwrap();
+        be.http_operation(
+            &source,
+            "http-config",
+            serde_json::json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            serde_json::json!({"requestId":"pull","visibility_timeout_ms":60_000}),
+            now,
+        )
+        .await
+        .unwrap();
+        // Simulate the crash window / staged state: an outbox row exists
+        // while pull is then disabled directly (config changes are refused
+        // while transfers are pending).
+        let engine = be.engine(&source).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let target_id = target.as_str().to_string();
+        run_internal(engine, ctx, move |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO _of_q_http_outbox VALUES('m1',?1)",
+                params![target_id],
+            )?;
+            tx.execute("UPDATE _of_q_meta SET v='false' WHERE k='http_pull'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        be.sweep_http_dead_letters(&source, now + 1).await.unwrap();
+        assert_eq!(be.metrics(&source, now + 1).await.unwrap().backlog_count, 0);
+        assert_eq!(be.metrics(&target, now + 1).await.unwrap().backlog_count, 1);
     }
 }
 

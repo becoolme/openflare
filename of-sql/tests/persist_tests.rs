@@ -1693,6 +1693,49 @@ fn gc_round_reclaims_expired_tombstones() {
     assert!(reg.get(D1, DB).is_err(), "dropped db still refuses open");
 }
 
+/// A failed object delete must not be reported as reclaimed: the round fails retryably, the
+/// `.gc-done` sentinel is not written, and the next round retries until the prefix is empty.
+#[test]
+fn gc_round_retries_failed_deletes_instead_of_reclaiming() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let p = persister(store.clone(), "A", clock.clone(), tmp.path().join("r"));
+    let reg = registry(tmp.path().join("r"), p);
+
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)").unwrap();
+    reg.drop_db(D1, DB).unwrap();
+    let keys = db_keys(&mem, DB);
+    assert!(!keys.is_empty());
+
+    // lease + retention + eps
+    clock.advance(10_000 + 60_000 + 1);
+    // Every delete of the first round fails: nothing may be reported as reclaimed.
+    mem.inject_delete_failures(
+        (0..keys.len())
+            .map(|_| StoreError::unavailable(true, "delete boom"))
+            .collect(),
+    );
+    let rep = reg.gc_tombstoned_round();
+    assert_eq!(rep.reclaimed, 0, "failed deletes are not reclaimed");
+    assert_eq!(rep.failures, 1);
+    assert_eq!(db_keys(&mem, DB).len(), keys.len(), "objects still present");
+    assert!(
+        !of_sql::paths::is_gc_done(&tmp.path().join("r"), DB),
+        "no .gc-done while tenant objects remain"
+    );
+
+    // Retry converges: the remaining prefix is deleted and only then is the sentinel written.
+    let rep = reg.gc_tombstoned_round();
+    assert_eq!(rep.reclaimed, 1);
+    assert_eq!(rep.failures, 0);
+    assert!(db_keys(&mem, DB).is_empty(), "objects gone after retry");
+    assert!(of_sql::paths::is_gc_done(&tmp.path().join("r"), DB));
+    assert!(reg.get(D1, DB).is_err(), "dropped db still refuses open");
+}
+
 /// Per-round cap: with more than GC_TOMBSTONED_MAX_PER_ROUND tombstones, one round only scans
 /// up to the cap; the rest continue next round (bounded, not wedged).
 #[test]
