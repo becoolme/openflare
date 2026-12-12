@@ -245,10 +245,12 @@ A released `of` needs no source checkout and no Rust toolchain. On first
 run it downloads, verifies (sha256) and caches the pinned `workerd` and
 the local runtime pack for its own release (`of-runtime-<platform>.tar.gz`:
 of-host, of-provider, of-sql and the facade bundle). Later runs work
-offline. `of doctor` shows what is cached; `OF_WORKERD_DOWNLOAD=0`
-turns downloads off (then supply binaries via `--workerd`, `OF_WORKERD`,
-`OF_<NAME>_BIN` or `PATH`). Builds from source use the sibling binaries
-from the same `cargo build`.
+offline: every run re-verifies the cached pack (owner, mode and a digest
+manifest written at install) before using it, and a tampered or legacy
+pack is downloaded again. `of doctor` shows what is cached;
+`OF_WORKERD_DOWNLOAD=0` turns downloads off (then supply binaries via
+`--workerd`, `OF_WORKERD`, `OF_<NAME>_BIN` or `PATH`). Builds from source
+use the sibling binaries from the same `cargo build`.
 
 A real `workerd` is verified against `deploy/docker/workerd.lock`;
 platforms without a pinned digest need the explicit
