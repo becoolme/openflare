@@ -376,6 +376,98 @@ async fn r2_put_head_get_range_list_and_isolation() {
     assert!(p.head(&a, "dir/../obj").await.unwrap().is_none());
 }
 
+/// #649: `list(limit=1)` must return after the first entry instead of
+/// reading every object header in the bucket. Corrupt every header past
+/// the first key: the previous full-bucket scan failed on the first
+/// corrupt file, while the ordered index seek never touches them.
+#[tokio::test]
+async fn r2_list_limit_does_not_read_every_object_header() {
+    use sha2::Digest;
+    let dir = root();
+    let r2_root = dir.path().join("r2");
+    let p = FsR2Provider::new(r2_root.clone(), 8 * 1024).unwrap();
+    let c = r2_ctx(TENANT, "bucket-1");
+    let opt = R2PutOptions::default();
+    for i in 0..64 {
+        p.put(&c, &format!("obj/{i:03}"), b"v", &opt).await.unwrap();
+    }
+    let bdir = r2_root
+        .join(of_securefs::segment_encode(TENANT))
+        .join(of_securefs::segment_encode("bucket-1"));
+    for i in 1..64 {
+        let key = format!("obj/{i:03}");
+        let path = bdir.join(hex::encode(sha2::Sha256::digest(key.as_bytes())));
+        std::fs::write(&path, b"").unwrap();
+    }
+
+    let page = p.list(&c, "obj/", None, None, 1).await.unwrap();
+    assert_eq!(page.objects.len(), 1);
+    assert_eq!(page.objects[0].key, "obj/000");
+    assert!(page.next_after.is_some(), "more keys remain");
+}
+
+/// A bucket written before the index existed (or whose index was
+/// deleted) is rebuilt once and then listed in keyset order.
+#[tokio::test]
+async fn r2_list_rebuilds_missing_index() {
+    let dir = root();
+    let r2_root = dir.path().join("r2");
+    let p = FsR2Provider::new(r2_root.clone(), 8 * 1024).unwrap();
+    let c = r2_ctx(TENANT, "bucket-1");
+    let opt = R2PutOptions::default();
+    for key in ["a", "b", "c"] {
+        p.put(&c, key, b"v", &opt).await.unwrap();
+    }
+    let bdir = r2_root
+        .join(of_securefs::segment_encode(TENANT))
+        .join(of_securefs::segment_encode("bucket-1"));
+    std::fs::remove_file(bdir.join(".index")).unwrap();
+
+    let page = p.list(&c, "", None, None, 10).await.unwrap();
+    let keys: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+    assert_eq!(keys, ["a", "b", "c"]);
+    assert!(bdir.join(".index").exists(), "list must rebuild the index");
+}
+
+/// Delimiter pages jump over a whole common-prefix group: the cursor
+/// resumes after the group's last raw key, so a prefix is never
+/// returned twice across pages.
+#[tokio::test]
+async fn r2_list_delimiter_pages_skip_whole_groups() {
+    let dir = root();
+    let p = FsR2Provider::new(dir.path().join("r2"), 8 * 1024).unwrap();
+    let c = r2_ctx(TENANT, "bucket-1");
+    let opt = R2PutOptions::default();
+    for key in ["a/1", "a/2", "a/3", "b/1", "c/1"] {
+        p.put(&c, key, b"v", &opt).await.unwrap();
+    }
+
+    let first = p.list(&c, "", Some("/"), None, 2).await.unwrap();
+    assert_eq!(first.delimited_prefixes, ["a/", "b/"]);
+    let after = first.next_after.expect("more groups remain");
+
+    let second = p.list(&c, "", Some("/"), Some(&after), 2).await.unwrap();
+    assert_eq!(second.delimited_prefixes, ["c/"]);
+    assert!(second.next_after.is_none());
+}
+
+/// The per-call scan ceiling refuses a list that would otherwise walk
+/// an unbounded index range.
+#[tokio::test]
+async fn r2_list_scan_budget_refuses_unbounded_scan() {
+    let dir = root();
+    let p = FsR2Provider::new(dir.path().join("r2"), 8 * 1024)
+        .unwrap()
+        .with_max_list_scan_keys(2);
+    let c = r2_ctx(TENANT, "bucket-1");
+    let opt = R2PutOptions::default();
+    for i in 0..5 {
+        p.put(&c, &format!("k{i}"), b"v", &opt).await.unwrap();
+    }
+    let err = p.list(&c, "", None, None, 100).await.unwrap_err();
+    assert!(matches!(err, ProviderError::R2Overloaded), "{err:?}");
+}
+
 /// RV-R8 #4: an entry whose DECLARED on-disk size already overflows the
 /// aggregate budget must abort the whole `get_many` — the budget trips
 /// on the header stage, before value bytes are pulled.

@@ -7,13 +7,23 @@
 //! is the full `R2ObjectMetadata` document — `head`/`list` never
 //! touch body bytes. Writes are `atomic_write` (0600); conditional
 //! (`onlyIf`) and checksum semantics mirror `MemoryR2Provider`.
+//!
+//! Each bucket also holds an ordered key index (`.index`, see
+//! [`crate::key_index`]) so `list` seeks to `prefix`/`after` instead of
+//! reading every object header per page (#649). The index is derived
+//! from the object files and rebuilt when absent, so a bucket written by
+//! an older release keeps working. List IO runs on the blocking
+//! threadpool, and a page reads at most `limit` headers.
 
 use crate::context::BindingContext;
 use crate::error::ProviderError;
-use crate::limits::{R2_MAX_KEY_BYTES, R2_MAX_LIST_LIMIT};
+use crate::key_index::{Index, IndexRowSink, IndexScanner};
+use crate::limits::{
+    R2_MAX_KEY_BYTES, R2_MAX_LIST_LIMIT, R2_MAX_LIST_METADATA_BYTES, R2_MAX_LIST_SCAN_KEYS,
+};
 use async_trait::async_trait;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use super::wire::{
     canonical_custom_metadata, check_min_part_sizes, etag_matches, hash_bytes, multipart_etag,
@@ -28,6 +38,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 const MAX_HEADER_BYTES: u64 = 128 * 1024;
+
+/// One index range-scan chunk. A page needs at most `limit + 1` live
+/// entries, so this keeps the usual single-page case to one query.
+const LIST_CHUNK: usize = 128;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -60,11 +74,11 @@ fn write_object(
     of_securefs::atomic_write(path, &out, 0o600)
 }
 
-/// `(metadata, body)` — `body=None` reads the header only.
-fn read_object(
+/// `(metadata, body, header_bytes)` — `body=None` reads the header only.
+fn read_object_with_header_len(
     path: &std::path::Path,
     body: bool,
-) -> std::io::Result<Option<(R2ObjectMetadata, Option<Vec<u8>>)>> {
+) -> std::io::Result<Option<(R2ObjectMetadata, Option<Vec<u8>>, usize)>> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -90,14 +104,205 @@ fn read_object(
     } else {
         None
     };
-    Ok(Some((metadata, body)))
+    Ok(Some((metadata, body, header_len as usize)))
 }
 
-fn list_entry_key(entry: &R2ListEntry) -> &str {
-    match entry {
-        R2ListEntry::Object(meta) => &meta.key,
-        R2ListEntry::DelimitedPrefix(prefix) => prefix,
+/// `(metadata, body)` — `body=None` reads the header only.
+fn read_object(
+    path: &std::path::Path,
+    body: bool,
+) -> std::io::Result<Option<(R2ObjectMetadata, Option<Vec<u8>>)>> {
+    read_object_with_header_len(path, body).map(|object| object.map(|(m, b, _)| (m, b)))
+}
+
+/// Object files are named by the 64-character hex sha256 of the key.
+/// The index, its journal and atomic-write temp files never collide
+/// with that shape, so header scans skip them by name alone.
+fn is_object_file_name(name: &std::ffi::OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.len() == 64)
+}
+
+/// Feed every object header into the shared key index during a rebuild.
+/// A corrupt file must not make the whole bucket unindexable (and with
+/// it every `put` and `list`): `get` keeps failing on it as before and
+/// it is simply not listed. Other IO errors abort the build so the next
+/// open retries it.
+fn scan_object_keys(dir: &Path, sink: IndexRowSink<'_>) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !is_object_file_name(&entry.file_name()) {
+            continue;
+        }
+        let metadata = match read_object(&entry.path(), false) {
+            Ok(Some((metadata, _))) => metadata,
+            Ok(None) => continue,
+            Err(e) if crate::key_index::is_corrupt_entry(&e) => continue,
+            Err(e) => return Err(e),
+        };
+        sink(metadata.key.into_bytes(), None)?;
     }
+    Ok(())
+}
+
+fn open_index(dir: &Path) -> std::io::Result<Option<Index>> {
+    let scan: &IndexScanner = &scan_object_keys;
+    Index::open_with(dir, scan)
+}
+
+fn empty_page() -> R2ListPage {
+    R2ListPage {
+        objects: Vec::new(),
+        delimited_prefixes: Vec::new(),
+        next_after: None,
+    }
+}
+
+/// Ordered listing over the bucket's key index. Only the objects that
+/// end up on the page get their header read (at most `limit`), and the
+/// scan stops at the first entry past the page instead of enumerating
+/// the whole bucket (#649).
+fn list_blocking(
+    dir: &Path,
+    prefix: &str,
+    delimiter: Option<&str>,
+    after: Option<&str>,
+    limit: u16,
+    max_scan_keys: usize,
+    deadline: tokio::time::Instant,
+) -> Result<R2ListPage, ProviderError> {
+    let Some(index) = open_index(dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+    else {
+        // No bucket directory yet: an empty page is complete.
+        return Ok(empty_page());
+    };
+    let wanted = usize::from(limit);
+    let mut selected: Vec<(R2ListEntry, String)> = Vec::with_capacity(wanted);
+    let mut cursor: Option<String> = after.map(str::to_owned);
+    let mut truncated = false;
+    let mut scanned = 0usize;
+    let mut metadata_bytes = 0usize;
+
+    'scan: loop {
+        let chunk = index
+            .range_keys(
+                prefix.as_bytes(),
+                cursor.as_deref().map(str::as_bytes),
+                0,
+                LIST_CHUNK,
+            )
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+        let exhausted = chunk.len() < LIST_CHUNK;
+        for (raw_bytes, _) in chunk {
+            // Keys already covered by a delimiter group jump.
+            if cursor
+                .as_deref()
+                .is_some_and(|current| raw_bytes.as_slice() <= current.as_bytes())
+            {
+                continue;
+            }
+            scanned = scanned.saturating_add(1);
+            if scanned > max_scan_keys {
+                return Err(ProviderError::R2Overloaded);
+            }
+            let raw = String::from_utf8(raw_bytes)
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            cursor = Some(raw.clone());
+
+            let group = delimiter.and_then(|separator| {
+                raw[prefix.len()..]
+                    .find(separator)
+                    .map(|position| raw[..prefix.len() + position + separator.len()].to_owned())
+            });
+
+            // The group jump below normally makes this unreachable, but
+            // a concurrent write can add a key to the last selected
+            // group after its end was read. Collapse it into the same
+            // page entry instead of returning a duplicate prefix.
+            let same_entry = match (selected.last(), &group) {
+                (Some((R2ListEntry::DelimitedPrefix(previous), _)), Some(group)) => {
+                    previous == group
+                }
+                (Some((R2ListEntry::Object(previous), _)), None) => previous.key == raw,
+                _ => false,
+            };
+            if same_entry {
+                if let Some((_, last_raw)) = selected.last_mut() {
+                    *last_raw = raw;
+                }
+                continue;
+            }
+
+            // A distinct entry past `limit` proves the page is
+            // truncated; stop before reading its header.
+            if selected.len() == wanted {
+                truncated = true;
+                break 'scan;
+            }
+
+            match group {
+                Some(group) => {
+                    // The whole group collapses into one common prefix.
+                    // Jump to its last raw key so a page costs one index
+                    // seek per prefix, never one per member.
+                    if let Some(end) = index
+                        .last_key_with_prefix(group.as_bytes(), 0)
+                        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                    {
+                        cursor = Some(
+                            String::from_utf8(end)
+                                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
+                        );
+                    }
+                    let end = cursor.clone().unwrap_or(raw);
+                    selected.push((R2ListEntry::DelimitedPrefix(group), end));
+                }
+                None => {
+                    let path = object_path(dir, &raw);
+                    match read_object_with_header_len(&path, false) {
+                        Ok(Some((meta, _, header_len))) => {
+                            if metadata_bytes.saturating_add(header_len)
+                                > R2_MAX_LIST_METADATA_BYTES
+                            {
+                                truncated = true;
+                                break 'scan;
+                            }
+                            metadata_bytes = metadata_bytes.saturating_add(header_len);
+                            selected.push((R2ListEntry::Object(meta), raw));
+                        }
+                        // The file vanished under a live index row: hide
+                        // it. The index is a derived cache and `delete`
+                        // removes the row, so this is a crash/external
+                        // removal path rather than a normal state.
+                        Ok(None) => continue,
+                        Err(_) => return Err(ProviderError::R2ProviderUnavailable(None)),
+                    }
+                }
+            }
+            if deadline <= tokio::time::Instant::now() {
+                return Err(ProviderError::R2Overloaded);
+            }
+        }
+        if exhausted {
+            break;
+        }
+    }
+
+    let next_after = truncated
+        .then(|| selected.last().map(|(_, raw)| raw.clone()))
+        .flatten();
+    let mut objects = Vec::new();
+    let mut delimited_prefixes = Vec::new();
+    for (entry, _) in selected {
+        match entry {
+            R2ListEntry::Object(meta) => objects.push(meta),
+            R2ListEntry::DelimitedPrefix(prefix) => delimited_prefixes.push(prefix),
+        }
+    }
+    Ok(R2ListPage {
+        objects,
+        delimited_prefixes,
+        next_after,
+    })
 }
 
 /// Persisted staging metadata — survives provider restarts; ops
@@ -187,6 +392,10 @@ struct FsR2Inner {
     /// Per-tenant (cross-bucket) active-upload ceiling enforced at
     /// `create` (default 64).
     max_active_uploads: usize,
+    /// Per-list-call index-row scan ceiling (default
+    /// [`R2_MAX_LIST_SCAN_KEYS`]); tests lower it to exercise the
+    /// refusal path.
+    max_list_scan_keys: usize,
     /// Per-upload serialisation for complete/abort/part ops.
     locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Per-tenant serialisation for quota accounting (create count +
@@ -279,6 +488,7 @@ impl FsR2Provider {
                 upload_ttl_ms: R2_MULTIPART_DEFAULT_TTL_MS,
                 staging_max_bytes_per_tenant: max_object_bytes.saturating_mul(4),
                 max_active_uploads: R2_MULTIPART_MAX_ACTIVE_UPLOADS,
+                max_list_scan_keys: R2_MAX_LIST_SCAN_KEYS,
                 locks: Mutex::new(HashMap::new()),
                 tenant_locks: Mutex::new(HashMap::new()),
             }),
@@ -311,6 +521,14 @@ impl FsR2Provider {
         Arc::get_mut(&mut self.inner)
             .expect("builder runs before sharing")
             .max_active_uploads = max;
+        self
+    }
+
+    /// Override the per-list-call index scan ceiling (tests).
+    pub fn with_max_list_scan_keys(mut self, max: usize) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("builder runs before sharing")
+            .max_list_scan_keys = max;
         self
     }
 
@@ -730,19 +948,39 @@ impl R2Provider for FsR2Provider {
             storage_class: options.storage_class.as_str().to_string(),
             ssec_key_md5: None,
         };
-        write_object(&path, &metadata, body)
+        // The object file and its ordered key row commit under one
+        // index write transaction, so `list` can seek to the key
+        // instead of reading every header in the bucket (#649).
+        let mut index = open_index(&dir)
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+            .ok_or(ProviderError::R2ProviderUnavailable(None))?;
+        index
+            .upsert_with(key.as_bytes(), None, || {
+                write_object(&path, &metadata, body)
+            })
             .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         Ok(Some(metadata))
     }
 
     async fn delete(&self, ctx: &BindingContext, keys: &[String]) -> Result<(), ProviderError> {
         let dir = bucket_dir(&self.inner.root, ctx);
+        let mut index =
+            Index::open_existing(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         for key in keys {
-            match std::fs::remove_file(object_path(&dir, key)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(ProviderError::R2ProviderUnavailable(None)),
+            let path = object_path(&dir, key);
+            let unlink = || match std::fs::remove_file(&path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            };
+            // With an index, the unlink and the row delete share its
+            // write lock so a concurrent listing cannot observe a file
+            // removed before its row (or the reverse).
+            match index.as_mut() {
+                Some(index) => index.remove_with(key.as_bytes(), unlink),
+                None => unlink(),
             }
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         }
         Ok(())
     }
@@ -762,76 +1000,26 @@ impl R2Provider for FsR2Provider {
             return Err(ProviderError::R2KeyTooLarge);
         }
         let dir = bucket_dir(&self.inner.root, ctx);
-        // Enumerate headers, sort raw keys, then apply the same
-        // delimiter-collapse + next_after semantics as the memory
-        // backend.
-        let mut metas: Vec<R2ObjectMetadata> = Vec::new();
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                if e.file_name().to_str().is_some_and(|n| n.len() != 64) {
-                    continue;
-                }
-                if let Some((meta, _)) = read_object(&e.path(), false)
-                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                {
-                    metas.push(meta);
-                }
-                if ctx.deadline() <= tokio::time::Instant::now() {
-                    return Err(ProviderError::R2Overloaded);
-                }
-            }
-        }
-        metas.sort_by(|a, b| a.key.cmp(&b.key));
-        let start = after.map(|a| a.to_string());
-        let mut selected: Vec<(R2ListEntry, String)> = Vec::with_capacity(limit.into());
-        let mut truncated = false;
-        for meta in metas {
-            let raw_key = meta.key.clone();
-            if !raw_key.starts_with(prefix) {
-                continue;
-            }
-            if let Some(after) = &start {
-                if raw_key.as_str() <= after.as_str() {
-                    continue;
-                }
-            }
-            let entry = delimiter
-                .and_then(|separator| {
-                    raw_key[prefix.len()..].find(separator).map(|position| {
-                        R2ListEntry::DelimitedPrefix(
-                            raw_key[..prefix.len() + position + separator.len()].to_owned(),
-                        )
-                    })
-                })
-                .unwrap_or_else(|| R2ListEntry::Object(meta));
-            if let Some((last_entry, last_raw)) = selected.last_mut() {
-                if list_entry_key(last_entry) == list_entry_key(&entry) {
-                    *last_raw = raw_key;
-                    continue;
-                }
-            }
-            if selected.len() == usize::from(limit) {
-                truncated = true;
-                break;
-            }
-            selected.push((entry, raw_key));
-        }
-        let next_after = truncated
-            .then(|| selected.last().map(|(_, raw)| raw.clone()))
-            .flatten();
-        let mut objects = Vec::new();
-        let mut delimited_prefixes = Vec::new();
-        for (entry, _) in selected {
-            match entry {
-                R2ListEntry::Object(meta) => objects.push(meta),
-                R2ListEntry::DelimitedPrefix(prefix) => delimited_prefixes.push(prefix),
-            }
-        }
-        Ok(R2ListPage {
-            objects,
-            delimited_prefixes,
-            next_after,
+        let prefix = prefix.to_owned();
+        let delimiter = delimiter.map(str::to_owned);
+        let after = after.map(str::to_owned);
+        let deadline = ctx.deadline();
+        let max_scan_keys = self.inner.max_list_scan_keys;
+        // All index and header IO runs on the blocking threadpool so a
+        // slow disk or a large bucket cannot stall tokio workers.
+        tokio::task::spawn_blocking(move || {
+            list_blocking(
+                &dir,
+                &prefix,
+                delimiter.as_deref(),
+                after.as_deref(),
+                limit,
+                max_scan_keys,
+                deadline,
+            )
         })
+        .await
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
     }
 
     async fn create_multipart(
@@ -1138,8 +1326,16 @@ impl FsR2Inner {
             ssec_key_md5: None,
         };
         // Header + streamed body into a tmp object then atomic rename —
-        // the final file appears whole or not at all.
-        write_object_streaming(&object_path(bdir, key), &metadata, &tmp_body)
+        // the final file appears whole or not at all. The key row
+        // commits in the same index transaction as the rename, so a
+        // completed upload is immediately listable.
+        let mut index = open_index(bdir)
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+            .ok_or(ProviderError::R2ProviderUnavailable(None))?;
+        index
+            .upsert_with(key.as_bytes(), None, || {
+                write_object_streaming(&object_path(bdir, key), &metadata, &tmp_body)
+            })
             .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         let _ = std::fs::remove_file(&tmp_body);
         let _ = std::fs::remove_dir_all(&dir);
