@@ -20,6 +20,7 @@ const USAGE: &str = "usage: of-container-runner --assignment-dir DIR --render-in
   [--dns IPV4]... [--gateway-map-dir DIR]
   [--public-tcp-dir DIR] [--public-tcp-status-file PATH] [--enforce-disk-quota] [--reconcile-interval-secs N]
   [--host-rollout-concurrency N (default 4)] [--volume-stop-grace-secs N (default 60)]
+  [--stop-grace-secs N (default 60)]
   [--no-firewall (development only)]";
 
 enum Parsed {
@@ -45,6 +46,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut reconcile_interval = Duration::from_secs(2);
     let mut host_rollout_concurrency = 4usize;
     let mut volume_stop_grace = Duration::from_secs(60);
+    let mut stop_grace = Duration::from_secs(60);
 
     let mut iter = args.iter().skip(1);
     while let Some(flag) = iter.next() {
@@ -102,6 +104,14 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
                     .ok_or("--volume-stop-grace-secs must be 1..=3600")?;
                 volume_stop_grace = Duration::from_secs(secs);
             }
+            "--stop-grace-secs" => {
+                let secs = value()?
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|s| (1..=3600).contains(s))
+                    .ok_or("--stop-grace-secs must be 1..=3600")?;
+                stop_grace = Duration::from_secs(secs);
+            }
             other => return Err(format!("unknown argument {other}")),
         }
     }
@@ -125,7 +135,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         enforce_disk_quota,
         reconcile_interval,
         pull_timeout: Duration::from_secs(600),
-        stop_grace: Duration::from_secs(10),
+        stop_grace,
         volume_stop_grace,
         host_rollout_concurrency,
         manage_firewall,
@@ -248,21 +258,27 @@ mod tests {
         };
         assert_eq!(config.host_rollout_concurrency, 4);
         assert_eq!(config.volume_stop_grace, Duration::from_secs(60));
+        assert_eq!(config.stop_grace, Duration::from_secs(60));
 
         let Ok(Parsed::Run(config)) = parse_args(&args(&[
             "--host-rollout-concurrency",
             "2",
             "--volume-stop-grace-secs",
             "90",
+            "--stop-grace-secs",
+            "120",
         ])) else {
             panic!("parse failed");
         };
         assert_eq!(config.host_rollout_concurrency, 2);
         assert_eq!(config.volume_stop_grace, Duration::from_secs(90));
+        assert_eq!(config.stop_grace, Duration::from_secs(120));
         assert!(parse_args(&args(&["--host-rollout-concurrency", "0"])).is_err());
         assert!(parse_args(&args(&["--host-rollout-concurrency", "65"])).is_err());
         assert!(parse_args(&args(&["--volume-stop-grace-secs", "0"])).is_err());
         assert!(parse_args(&args(&["--volume-stop-grace-secs", "3601"])).is_err());
+        assert!(parse_args(&args(&["--stop-grace-secs", "0"])).is_err());
+        assert!(parse_args(&args(&["--stop-grace-secs", "3601"])).is_err());
     }
 
     #[test]

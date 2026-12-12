@@ -2413,6 +2413,25 @@ where
     Ok(token)
 }
 
+/// One-off client for a validated plane URL. Loopback targets bypass
+/// system proxies, exactly as in `PlaneClient`: the login exchange
+/// below posts a one-time code and PKCE verifier to this URL, and a
+/// plaintext loopback profile routed through `HTTP_PROXY`/`ALL_PROXY`
+/// would hand both to the proxy, where they can be redeemed for a
+/// bearer token. Remote HTTPS targets keep the system proxy.
+fn plane_one_off_client(
+    plane_url: &str,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    if of_local::plane::plane_url_is_loopback(plane_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
 /// Redeem the browser login's one-time code. Redirects are never
 /// followed: a 307/308 would otherwise replay the code and PKCE
 /// verifier to a different origin.
@@ -2421,11 +2440,7 @@ async fn cli_auth_exchange(
     code: &str,
     verifier: &str,
 ) -> Result<serde_json::Value, String> {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http = plane_one_off_client(plane_url, std::time::Duration::from_secs(30))?;
     let resp = http
         .post(format!("{plane_url}/api/v1/cli-auth/exchange"))
         .json(&serde_json::json!({"code": code, "verifier": verifier}))
@@ -2453,11 +2468,7 @@ async fn cli_auth_exchange(
 
 /// Reachability probe for the plane before a browser login starts.
 async fn plane_preflight(plane_url: &str) -> Result<(), String> {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http = plane_one_off_client(plane_url, std::time::Duration::from_secs(10))?;
     let resp = http
         .get(format!("{plane_url}/healthz"))
         .send()

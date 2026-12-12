@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "a7516597c9c3c70f5ee3b331c401292e889d0fa35c2d844858843e156462c6d2",
+  "sourceSha256": "d96fbe9d448c4c9d726631da89ca479204158ff341689e1190cae9127a693f91",
   "structs": [
     {
       "name": "AiBinding",
@@ -3553,6 +3553,8 @@
         "TailConsumer",
         "ObservabilityBounds",
         "FlagshipApp",
+        "QueueScope",
+        "QueueDeadLetterScope",
         "FlagshipConfig",
         "CronExpression",
         "QuotaBounds",

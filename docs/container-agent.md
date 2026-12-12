@@ -1154,7 +1154,39 @@ agent socket runtime triple is provisioned. A false/absent bit makes
 control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
+## Standalone runner image authority
+
+The standalone runner (`of-container-runner`) shares one node-local Docker
+image store across tenants. Local presence of an image is therefore never
+treated as permission to run it.
+
+Docker does not report which credential pulled a local image, so the runner
+keeps `<standalone.dir>/image-authority.json` (owner-only `0600`, atomic). It
+maps each image, keyed by its Docker-normalized `registry/repository@digest`
+identity so alias spellings share one entry, to the set of credential
+authorities whose own registry pull succeeded (`null` = an anonymous pull).
+A container reuses a local copy only when its declared authority (its
+`imageCredentialRef`, or anonymous) is already in that set. Otherwise the
+runner forces a registry pull with exactly that authority before the first
+start, and records it only when the pull succeeds. A tenant that cannot pull
+the image itself gets a status error; other tenants' running containers are
+not affected.
+
+Within one tenant, declaring the same image under different authorities is
+ambiguous and fails closed for that tenant's affected containers, mirroring
+the supervisor's per-tenant rule.
+
+A missing state file (a runner upgraded from an older generation) starts empty:
+existing containers keep running, and each new instance start re-verifies
+access with a fresh pull, so public images keep working. An unreadable or
+invalid state file disables image preparation entirely rather than forgetting
+recorded authority.
+
 ## Changelog
+- 2026-12-12: enforce standalone image credential authority. The runner
+  records which registry authorities proved access to each locally present
+  image in `image-authority.json` and forces a pull with the requested
+  authority before any other authority may use a local copy.
 - 2026-12-10: paginate object listings and make placement-lease reaping require
   a complete lease view. `ObjectStore::list_children_complete` pages through S3
   continuation tokens (bounded by an explicit item limit that errors instead of

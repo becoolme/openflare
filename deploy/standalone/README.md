@@ -159,6 +159,15 @@ rollout. Only the runner-owned per-instance secret volume is replaced. Store
 persistent application state in declared data volumes, never in the writable
 container filesystem.
 
+Replica count, routes, health checks, restart policy and public TCP
+exposures are applied in place and never recreate an instance: exposures only
+rewrite the `of-tcp-ingress` map. When a recreate does happen, the runner
+stops the old instance with the image's own stop signal and a grace of
+`--stop-grace-secs` (default 60, host migrations of volume containers use
+`--volume-stop-grace-secs`) before Docker escalates to SIGKILL, so a slow
+shutdown — a database flushing its volume, an entrypoint still in first-boot
+initialization — is not cut off at ten seconds.
+
 ## Third-party image pins
 
 The optional TLS and monitoring profiles pin third-party images as
