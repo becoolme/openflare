@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "730a11c288d338fcbca4e8cd807d55d0fe7d298da1e533ae79ddc2e499b7fe2f",
+  "sourceSha256": "209807cbfff26ac9c70592a79871381297000802f197c3cc11327d68668a09bf",
   "structs": [
     {
       "name": "AiBinding",

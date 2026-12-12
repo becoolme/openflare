@@ -6,7 +6,7 @@ use cell_controller::pod::MemoryPodChannel;
 use cell_controller::retry::RetryPlan;
 use cell_controller::source::MemoryDesiredSource;
 use cell_controller::standalone::MemoryStandaloneSink;
-use cell_controller::verify::CellVerifier;
+use cell_controller::verify::{CellVerifier, RejectReason};
 use chrono::{DateTime, Duration, Utc};
 use serde_json::json;
 use snapshot_protocol::envelope::{sign, SignParams, SignedSnapshot, SigningKey};
@@ -146,6 +146,47 @@ async fn verified_snapshot_is_projected_to_the_runner_and_acks_applied() {
         ReconcileOutcome::AlreadyApplied { revision: 7 }
     );
     assert_eq!(rig.sink.delivered().len(), 1);
+}
+
+#[tokio::test]
+async fn cross_tenant_network_id_reuse_is_rejected_before_delivery() {
+    // Both tenants declare `env_a` (with no containers), so the runner would
+    // key one bridge by that id and refuse the whole assignment. The
+    // controller must reject the snapshot and keep the previous assignment.
+    let mut rig = rig(true);
+    let payload = json!({
+        "schemaVersion": 1,
+        "cellId": "cell-1",
+        "revision": 7,
+        "tenants": [
+            {"tenantId": "team-a", "workers": [], "networks": [{"networkId": "env_a", "egress": "internet"}]},
+            {"tenantId": "team-b", "workers": [], "networks": [{"networkId": "env_a", "egress": "none"}]}
+        ]
+    });
+    let snapshot = sign(
+        &SignParams {
+            kind: "compute.desired",
+            scope: "cell:cell-1",
+            revision: 7,
+            issued_at: now(),
+            expires_at: now() + Duration::seconds(3600),
+            payload: &payload,
+        },
+        &key(),
+    )
+    .unwrap();
+    rig.source.push(Ok(Some(snapshot.bytes)));
+    let outcome = rig.controller.reconcile_once(now()).await;
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::Rejected {
+            reason: RejectReason::PayloadInvalid,
+            acked: true
+        }
+    );
+    assert!(rig.sink.delivered().is_empty());
+    assert_eq!(rig.ack.sent()[0].status, AckStatus::Rejected);
+    assert_eq!(rig.ack.sent()[0].reason.as_deref(), Some("payload-invalid"));
 }
 
 #[tokio::test]
