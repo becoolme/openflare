@@ -465,10 +465,12 @@ fn do_storage_view_resolves_only_declared() {
 
 /// `resolve_scope` rejects `..`/shape violations (400), unknown
 /// tenants (404), and classes absent from desired (404) — the
-/// request is a lookup key only.
+/// request is a lookup key only. Team-prefixed worker ids are the
+/// control plane's real shape and must resolve through the same
+/// desired-view lookup.
 #[test]
 fn resolve_scope_is_lookup_only() {
-    use of_host::do_migration::admin::{resolve_scope, valid_id, AdminState};
+    use of_host::do_migration::admin::{resolve_scope, valid_id, valid_worker_id, AdminState};
     use of_host::supervisor::{DoStorageView, TenantRegistry};
 
     let tmp = tmpdir("scope");
@@ -484,10 +486,10 @@ fn resolve_scope_is_lookup_only() {
     let key = "a".repeat(64);
     rt.set_do_storage_view(Some(DoStorageView {
         tenant_dir: tmp.join("ten"),
-        worker_classes: std::collections::BTreeMap::from([(
-            "w_abc".to_string(),
-            vec![key.clone()],
-        )]),
+        worker_classes: std::collections::BTreeMap::from([
+            ("w_abc".to_string(), vec![key.clone()]),
+            ("team:worker".to_string(), vec![key.clone()]),
+        ]),
     }));
     let st = AdminState {
         migrator: Arc::new(of_host::do_migration::Migrator {
@@ -509,6 +511,12 @@ fn resolve_scope_is_lookup_only() {
     assert!(!valid_id(""));
     assert!(!valid_id(&"x".repeat(65)));
     assert!(valid_id("w_abc-1"));
+    assert!(valid_worker_id("team:worker"));
+    for bad in ["a/b", "../x", ":x", "x:", "a:b:c", "a::b"] {
+        assert!(!valid_worker_id(bad), "worker id {bad:?} must be invalid");
+        let (code, _) = resolve_scope(&st, "ten-1", bad, &key).unwrap_err();
+        assert_eq!(code, axum::http::StatusCode::BAD_REQUEST);
+    }
     let (code, _) = resolve_scope(&st, "..", "w_abc", &key).unwrap_err();
     assert_eq!(code, axum::http::StatusCode::BAD_REQUEST);
     let (code, _) = resolve_scope(&st, "ten-1", "../etc", &key).unwrap_err();
@@ -522,7 +530,97 @@ fn resolve_scope_is_lookup_only() {
     let (code, _) = resolve_scope(&st, "ten-1", "w_abc", &"c".repeat(64)).unwrap_err();
     assert_eq!(code, axum::http::StatusCode::NOT_FOUND);
 
-    // Declared triple → trusted dir from the view, not the request.
+    // Declared triples → trusted dirs from the view, not the request.
     let scope = resolve_scope(&st, "ten-1", "w_abc", &key).unwrap();
     assert_eq!(scope.class_dir, tmp.join("ten").join("w_abc").join(&key));
+    let scope = resolve_scope(&st, "ten-1", "team:worker", &key).unwrap();
+    assert_eq!(
+        scope.class_dir,
+        tmp.join("ten").join("team:worker").join(&key)
+    );
+}
+
+/// `POST /v1/do/snapshot` accepts the control plane's team-prefixed
+/// worker id and commits a fresh snapshot manifest into the placement
+/// object store.
+#[tokio::test]
+async fn snapshot_route_accepts_team_prefixed_worker_id() {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use of_host::do_migration::admin::{router, AdminState};
+    use of_host::supervisor::{DoStorageView, TenantRegistry};
+    use tower::ServiceExt;
+
+    let tmp = tmpdir("snapshot-team");
+    let key = "a".repeat(64);
+    let tenant_dir = tmp.join("ten");
+    let class_dir = tenant_dir.join("team:worker").join(&key);
+    mk_sqlite(&class_dir, 11);
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let plc = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-a",
+        60_000,
+        5_000,
+    ));
+    let scope = PlacementScope {
+        tenant: "ten-1".into(),
+        worker: "team:worker".into(),
+        class_key: key.clone(),
+        class_dir,
+    };
+    let lease = plc.acquire(&scope).unwrap();
+    assert_eq!(lease.epoch.0, 1);
+
+    let registry = TenantRegistry::new();
+    registry
+        .get_or_create("ten-1")
+        .set_do_storage_view(Some(DoStorageView {
+            tenant_dir,
+            worker_classes: std::collections::BTreeMap::from([(
+                "team:worker".to_string(),
+                vec![key.clone()],
+            )]),
+        }));
+    let app = router(AdminState {
+        migrator: Arc::new(of_host::do_migration::Migrator {
+            store: store.clone(),
+            placement: plc,
+            tmp_root: tmp.join("mig"),
+            stage_timeout: Duration::from_secs(5),
+            reserve_ms: 60_000,
+            poll: Duration::from_millis(5),
+        }),
+        registry,
+        seen: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+    });
+    let body = serde_json::json!({
+        "tenantId": "ten-1",
+        "workerId": "team:worker",
+        "uniqueKey": key,
+    });
+    let resp = app
+        .oneshot(
+            Request::post("/v1/do/snapshot")
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let code = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert_eq!(
+        code,
+        StatusCode::OK,
+        "snapshot response body: {}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let manifest = json["manifest"].as_str().unwrap();
+    assert!(manifest.starts_with(&format!("do/{key}/1/snap-")));
+    assert!(manifest.ends_with(".json"));
+    assert!(store.get(manifest).await.unwrap().is_some());
 }
