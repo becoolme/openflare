@@ -342,9 +342,12 @@ resource-identifying keys besides `binding`.
   `cf.image` egress path (the `/cdn-cgi/` path uses the crate itself):
   allowlisted elements/attributes, xlink→href, same-origin URL
   relativization, `data:` limited to image/{jpeg,png,gif}, CSS `url()`
-  filtering. `facade/test/svg-hush.test.mjs` replays upstream's own
-  unit-test vectors (urlfunc/css/url_filter/data:/VULN-144180) plus
-  byte-exact filter outputs diffed against the crate's CLI.
+  filtering. DOCTYPE entity expansion is capped at 1 MiB per document,
+  because the depth limit alone does not stop a wide billion-laughs
+  document from expanding without bound.
+  `facade/test/svg-hush.test.mjs` replays upstream's own unit-test
+  vectors (urlfunc/css/url_filter/data:/VULN-144180) plus byte-exact
+  filter outputs diffed against the crate's CLI.
 - `of-config/tests/render.rs` — `images_binding_renders_wrapped_images_api`
   (wrapped module + inner fetcher service name).
 - `facade/test/images.test.mjs` — `/info` shape cases plus end-to-end
