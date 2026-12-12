@@ -195,6 +195,7 @@ fn assignment(names: &Names) -> Assignment {
                 }],
                 restart_policy: RestartPolicy::Always,
                 readonly_rootfs: false,
+                stopped: false,
             }],
         }],
         container_deletions: vec![],

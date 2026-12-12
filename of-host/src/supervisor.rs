@@ -2988,6 +2988,13 @@ impl Actor {
                     }
                 }
             }
+            // #446: workflow delete tombstones are this tenant's
+            // local state under `wf-del/<tenant>` — undeploy is the
+            // terminal delete lifecycle, so they go with the tenant
+            // (a plain `Stop` above keeps them for restart reclaim).
+            // If the DO dir removal failed, the host-level signed
+            // tenant purge retries it on a later converge.
+            crate::wf_delete::remove_tenant_tombstones(&self.deps.wf_tomb_dir, &self.tenant_id);
         }
         tracing::info!(tenant = %self.tenant_id, "tenant supervisor stopped");
     }
@@ -5119,6 +5126,21 @@ impl Actor {
                     );
                     continue;
                 }
+                // #446: remember the class dirs so their workflow
+                // tombstone dirs are removed with the worker dir.
+                let mut wf_keys: Vec<String> = Vec::new();
+                if let Ok(entries) = std::fs::read_dir(&worker_dir) {
+                    for e in entries.flatten() {
+                        if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        if let Some(k) = e.file_name().to_str() {
+                            if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                wf_keys.push(k.to_string());
+                            }
+                        }
+                    }
+                }
                 match std::fs::remove_dir_all(&worker_dir) {
                     Ok(()) => {
                         crate::metrics::registry().inc(
@@ -5131,6 +5153,13 @@ impl Actor {
                             worker = worker_id,
                             "do storage worker dir removed (worker undeployed)"
                         );
+                        for k in &wf_keys {
+                            crate::wf_delete::remove_class_tombstones(
+                                &self.deps.wf_tomb_dir,
+                                &self.tenant_id,
+                                k,
+                            );
+                        }
                     }
                     Err(e) => {
                         crate::metrics::registry().inc("of_host_do_sweep_failures_total", &[], 1.0);
@@ -5314,6 +5343,16 @@ impl Actor {
                             entry = cname,
                             "do storage stale class entry removed"
                         );
+                        // #446: the class dir itself (not a sibling
+                        // marker) takes its workflow tombstone dir
+                        // with it.
+                        if cname == key {
+                            crate::wf_delete::remove_class_tombstones(
+                                &self.deps.wf_tomb_dir,
+                                &self.tenant_id,
+                                key,
+                            );
+                        }
                     }
                     Err(e) => {
                         crate::metrics::registry().inc("of_host_do_sweep_failures_total", &[], 1.0);
@@ -7228,8 +7267,9 @@ impl Actor {
                 //    still holds — the serialized gate above ran in the
                 //    same synchronous pass; `retire_db` inside reclaim
                 //    drops the WalPin before each unlink.
-                // Unleased classes' tombstones stay untouched; a spec
-                // without do_storage reclaims nothing.
+                // Unleased classes are never unlinked — only their
+                // already-gone tombstones drop (#446); a spec without
+                // do_storage reclaims nothing.
                 if self.active.is_none() && self.draining.is_empty() {
                     let leased: std::collections::BTreeSet<String> =
                         leases.iter().map(|l| l.scope.class_key.clone()).collect();
@@ -11230,6 +11270,9 @@ impl SupervisorHost {
     /// Tombstone-authorized only — call sites verify `deletions` first.
     fn purge_absent_tenant(&mut self, tenant_id: &str) {
         let Some(dir) = self.do_tenant_dir(tenant_id) else {
+            // #446: no DO storage root to purge, but the tenant's
+            // workflow tombstones are independent local state.
+            crate::wf_delete::remove_tenant_tombstones(&self.deps.wf_tomb_dir, tenant_id);
             return;
         };
         let mut worker_ids: Vec<String> = Vec::new();
@@ -11268,6 +11311,12 @@ impl SupervisorHost {
                 }
             }
         }
+        // #446: only once the DO tenant dir is actually gone (a
+        // failed removal retries on the next converge and keeps its
+        // tombstone evidence with the data).
+        if !dir.exists() {
+            crate::wf_delete::remove_tenant_tombstones(&self.deps.wf_tomb_dir, tenant_id);
+        }
     }
 
     /// Host-level purge of one worker's DO dir (tombstone-authorized).
@@ -11281,6 +11330,22 @@ impl SupervisorHost {
         };
         let wdir = tdir.join(worker_id);
         self.queue_class_dirs(tenant_id, worker_id, &wdir);
+        // #446: class keys whose workflow tombstone dirs go with the
+        // worker dir (collected before removal; the gone-check below
+        // decides).
+        let mut wf_keys: Vec<String> = Vec::new();
+        if let Ok(entries) = std::fs::read_dir(&wdir) {
+            for e in entries.flatten() {
+                if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                    continue;
+                }
+                if let Some(k) = e.file_name().to_str() {
+                    if k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        wf_keys.push(k.to_string());
+                    }
+                }
+            }
+        }
         if wdir.exists() {
             match std::fs::remove_dir_all(&wdir) {
                 Ok(()) => {
@@ -11302,6 +11367,11 @@ impl SupervisorHost {
                 }
             }
         }
+        if !wdir.exists() {
+            for k in &wf_keys {
+                crate::wf_delete::remove_class_tombstones(&self.deps.wf_tomb_dir, tenant_id, k);
+            }
+        }
     }
 
     /// Host-level purge of one class — object prefix via the ledger,
@@ -11313,6 +11383,7 @@ impl SupervisorHost {
             purge.queue(tenant_id, worker_id, class_key);
         }
         let Some(tdir) = self.do_tenant_dir(tenant_id) else {
+            crate::wf_delete::remove_class_tombstones(&self.deps.wf_tomb_dir, tenant_id, class_key);
             return;
         };
         let wdir = tdir.join(worker_id);
@@ -11362,6 +11433,11 @@ impl SupervisorHost {
                     }
                 }
             }
+        }
+        // #446: once the local class dir is actually gone, its
+        // workflow tombstone dir goes too.
+        if !wdir.join(class_key).exists() {
+            crate::wf_delete::remove_class_tombstones(&self.deps.wf_tomb_dir, tenant_id, class_key);
         }
     }
 
@@ -15697,7 +15773,15 @@ sleep 10
         std::fs::create_dir_all(wdir.join(&key)).unwrap();
         std::fs::create_dir_all(dir.join("t").join("w2").join(&keep)).unwrap();
         std::fs::write(wdir.join(&key).join("sqlite.db"), b"data").unwrap();
+        // #446: the deleted worker's class wf tombstones go with it;
+        // the sibling worker's stay.
+        for k in [&key, &keep] {
+            let wf_dir = dir.join("wf-del").join("t").join(k);
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
+        }
         let (mut host, store) = purge_host(&dir);
+        host.deps.wf_tomb_dir = dir.join("wf-del");
         for k in [&key, &keep] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
         }
@@ -15712,6 +15796,14 @@ sleep 10
         let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
         host.converge(&desired, &asm);
         assert!(!wdir.exists(), "worker tombstone removes the worker dir");
+        assert!(
+            !dir.join("wf-del").join("t").join(&key).exists(),
+            "deleted worker's class wf dir removed (#446)"
+        );
+        assert!(
+            dir.join("wf-del").join("t").join(&keep).exists(),
+            "sibling worker's class wf dir retained"
+        );
         // The tombstoned class prefix is drained; the other worker's
         // (not-tombstoned) class is untouched.
         assert_eq!(store.len(), 1);
@@ -15810,6 +15902,13 @@ sleep 10
         // transfer-quarantine generation with its marker and sibling.
         std::fs::write(wdir.join(format!("{key}.lease-epoch")), b"1").unwrap();
         std::fs::create_dir_all(wdir.join(format!("{key}.replaced-bak.1-1700000000000"))).unwrap();
+        // #446: the tombstoned class's wf dir goes with the class;
+        // the sibling's stays.
+        for k in [&key, &keep] {
+            let wf_dir = dir.join("wf-del").join("t").join(k);
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
+        }
         let qgen = wdir.join(format!("{key}.xfer-quarantine.1"));
         std::fs::create_dir_all(&qgen).unwrap();
         std::fs::write(qgen.join("sqlite.db"), b"fenced").unwrap();
@@ -15820,6 +15919,7 @@ sleep 10
         )
         .unwrap();
         let (mut host, store) = purge_host(&dir);
+        host.deps.wf_tomb_dir = dir.join("wf-del");
         for k in [&key, &keep] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
         }
@@ -15850,6 +15950,14 @@ sleep 10
             "every transfer-quarantine generation purges with its class"
         );
         assert!(wdir.join(&keep).exists(), "sibling class retained");
+        assert!(
+            !dir.join("wf-del").join("t").join(&key).exists(),
+            "tombstoned class wf dir removed (#446)"
+        );
+        assert!(
+            dir.join("wf-del").join("t").join(&keep).exists(),
+            "sibling class wf dir retained"
+        );
         assert_eq!(store.len(), 1);
     }
 
@@ -15862,7 +15970,12 @@ sleep 10
         let k2 = "bb".repeat(32);
         std::fs::create_dir_all(dir.join("t").join("w1").join(&k1)).unwrap();
         std::fs::create_dir_all(dir.join("t").join("w2").join(&k2)).unwrap();
+        // #446: the tenant's whole wf tombstone tree goes with it.
+        let wf_dir = dir.join("wf-del").join("t").join(&k1);
+        std::fs::create_dir_all(&wf_dir).unwrap();
+        std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
         let (mut host, store) = purge_host(&dir);
+        host.deps.wf_tomb_dir = dir.join("wf-del");
         for k in [&k1, &k2] {
             of_objstore::block_on_store(store.put(&format!("do/{k}/obj"), b"x")).unwrap();
         }
@@ -15877,7 +15990,82 @@ sleep 10
         let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
         host.converge(&desired, &asm);
         assert!(!dir.join("t").exists(), "tenant dir removed");
+        assert!(
+            !dir.join("wf-del").join("t").exists(),
+            "tenant wf tombstone tree removed (#446)"
+        );
         assert_eq!(store.len(), 0, "all class prefixes drained");
+    }
+
+    /// #446: when the sweep reaps a tombstoned class (or a whole
+    /// tombstoned worker), the class's workflow tombstone dir
+    /// `wf-del/<tenant>/<key>` is removed with it — otherwise the
+    /// unleased reclaim gate skips it forever. A retained class's
+    /// tombstone dir stays.
+    #[tokio::test]
+    async fn sweep_removes_wf_tombstones_with_tombstoned_class_and_worker() {
+        let dir = tmpdir("446-sweep-wf");
+        let tenant_dir = dir.join("do-t");
+        let tomb_root = dir.join("wf-del");
+        let keep_key = "56".repeat(32);
+        let dead_key = "78".repeat(32);
+        let gone_key = "9a".repeat(32);
+        std::fs::create_dir_all(tenant_dir.join("w-live").join(&keep_key)).unwrap();
+        std::fs::create_dir_all(tenant_dir.join("w-live").join(&dead_key)).unwrap();
+        std::fs::create_dir_all(tenant_dir.join("w-gone").join(&gone_key)).unwrap();
+        for k in [&keep_key, &dead_key, &gone_key] {
+            let wf_dir = tomb_root.join("t").join(k);
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
+        }
+
+        let mut deps = SupervisorDeps::default();
+        deps.wf_tomb_dir = tomb_root.clone();
+        let mut actor = test_actor(deps);
+        let mut live = fake_live_gen(&dir, u64::MAX / 2).await;
+        live.spec.worker_endpoints.insert(
+            "w-live".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
+        );
+        live.spec.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: tenant_dir.clone(),
+            worker_classes: std::collections::BTreeMap::from([(
+                "w-live".to_string(),
+                vec![keep_key.clone()],
+            )]),
+            transfer_sources: Default::default(),
+        });
+        actor.active = Some(live);
+        actor.do_tenant_dir = Some(tenant_dir.clone());
+        actor
+            .do_deletions
+            .entry("w-live".to_string())
+            .or_default()
+            .insert(dead_key.clone());
+        actor
+            .do_deletions
+            .entry("w-gone".to_string())
+            .or_default()
+            .insert(String::new());
+
+        actor.maybe_sweep_do_dirs();
+
+        assert!(!tenant_dir.join("w-live").join(&dead_key).exists());
+        assert!(!tenant_dir.join("w-gone").exists());
+        assert!(
+            !tomb_root.join("t").join(&dead_key).exists(),
+            "tombstoned class wf dir removed with the class (#446)"
+        );
+        assert!(
+            !tomb_root.join("t").join(&gone_key).exists(),
+            "removed worker's class wf dir removed with the worker (#446)"
+        );
+        assert!(
+            tomb_root.join("t").join(&keep_key).exists(),
+            "retained class wf dir untouched"
+        );
+        assert!(tenant_dir.join("w-live").join(&keep_key).exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Actor sweep: worker gone from the serving spec is retained
@@ -19969,6 +20157,14 @@ sleep 10
         let class_dir = tenant_dir.join("w").join(&key);
         std::fs::create_dir_all(&class_dir).unwrap();
         std::fs::write(class_dir.join("obj1.sqlite"), b"committed").unwrap();
+        // #446: workflow tombstones for this tenant (one leased class,
+        // one other) — undeploy must remove `wf-del/<tenant>`
+        // wholesale; a plain stop must retain it.
+        for k in [&key, &"9e".repeat(32)] {
+            let wf_dir = tomb_dir.join("t").join(k);
+            std::fs::create_dir_all(&wf_dir).unwrap();
+            std::fs::write(wf_dir.join(format!("{}.json", "c".repeat(64))), b"{}").unwrap();
+        }
         let spy = Arc::new(PipeSpy::default());
         let (mut actor, _wal) = launch_actor(spy.clone(), &dir, &tenant_dir, &tomb_dir, &key);
         actor.do_tenant_dir = Some(tenant_dir.clone());
@@ -20042,7 +20238,15 @@ sleep 10
                 "undeploy purges the class object prefix"
             );
             assert_eq!(purge.pending(), 0, "purge ledger drained");
+            assert!(
+                !tomb_dir.join("t").exists(),
+                "undeploy removes wf-del/<tenant> (#446)"
+            );
         } else {
+            assert!(
+                tomb_dir.join("t").exists(),
+                "tenant stop retains wf tombstones (#446)"
+            );
             assert!(
                 class_dir.join("obj1.sqlite").exists(),
                 "tenant stop retains DO storage"

@@ -58,7 +58,19 @@
 //! tombstone; present → drop tombstone, KEEP the file (a same-id
 //! recreate must never be unlinked — this is the only gate that
 //! prevents it); missing file → drop tombstone; I/O error → keep
-//! tombstone + `reclaim_failed_total` + structured log.
+//! tombstone + `reclaim_failed_total` + structured log. Empty
+//! per-class and per-tenant tombstone dirs left by a pass are removed.
+//!
+//! The placement-lease ownership gate splits in two (#446): a LEASED
+//! class gets the full reclaim above; an UNLEASED class (deleted from
+//! the spec, or owned by another cell) is never opened or unlinked —
+//! its tombstones are dropped only when the instance file is gone
+//! everywhere locally (the deleted-class case, where the class-delete
+//! lifecycle already swept the DO dir) and kept while any local copy
+//! remains. Without this, a deleted class's tombstones were skipped
+//! forever. The supervisor's undeploy/purge paths additionally remove
+//! `wf-del/<tenant>` (and per-class dirs) directly via
+//! [`remove_tenant_tombstones`] / [`remove_class_tombstones`].
 //!
 //! Class transfer (`#420`): the recorded `class_dir` is the path at
 //! delete time (`<tenant_dir>/<src_worker>/<classKey>`). A same-cell
@@ -445,6 +457,88 @@ async fn del_namespace() -> Response {
     err(StatusCode::NOT_IMPLEMENTED, "workflow.namespace_delete")
 }
 
+/// Remove a tenant's whole tombstone tree `<tomb_dir>/<tenant>`
+/// (#446 undeploy / host-level tenant purge). No-op when the tombstone
+/// root is unconfigured, the tenant segment is not a single path
+/// component, or the tree is already gone. Failures are logged and
+/// counted, never propagated — callers are already on a delete path.
+pub fn remove_tenant_tombstones(tomb_dir: &FsPath, tenant: &str) {
+    if tomb_dir.as_os_str().is_empty() || !is_single_component(tenant) {
+        return;
+    }
+    let dir = tomb_dir.join(tenant);
+    if !dir.exists() {
+        return;
+    }
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => {
+            tracing::info!(
+                tenant = %tenant,
+                "workflow tombstone dir removed"
+            );
+        }
+        Err(e) => {
+            crate::metrics::registry().inc(
+                "of_host_wf_storage_reclaim_failed_total",
+                &[("tenant", tenant)],
+                1.0,
+            );
+            tracing::warn!(
+                tenant = %tenant,
+                error = %e,
+                "workflow tombstone dir removal failed"
+            );
+        }
+    }
+    set_tomb_gauge(tomb_dir, tenant);
+}
+
+/// Remove one class's tombstone dir `<tomb_dir>/<tenant>/<class_key>`
+/// (#446 class/worker delete purges), then the tenant dir if it became
+/// empty. Same no-op/failure contract as
+/// [`remove_tenant_tombstones`].
+pub fn remove_class_tombstones(tomb_dir: &FsPath, tenant: &str, class_key: &str) {
+    if tomb_dir.as_os_str().is_empty()
+        || !is_single_component(tenant)
+        || !is_single_component(class_key)
+    {
+        return;
+    }
+    let dir = tomb_dir.join(tenant).join(class_key);
+    if dir.exists() {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                tracing::info!(
+                    tenant = %tenant,
+                    class = %class_key,
+                    "workflow class tombstone dir removed"
+                );
+            }
+            Err(e) => {
+                crate::metrics::registry().inc(
+                    "of_host_wf_storage_reclaim_failed_total",
+                    &[("tenant", tenant)],
+                    1.0,
+                );
+                tracing::warn!(
+                    tenant = %tenant,
+                    class = %class_key,
+                    error = %e,
+                    "workflow class tombstone dir removal failed"
+                );
+            }
+        }
+    }
+    // Only succeeds when the tenant dir is now empty.
+    let _ = std::fs::remove_dir(tomb_dir.join(tenant));
+    set_tomb_gauge(tomb_dir, tenant);
+}
+
+fn remove_dir_if_empty(dir: &FsPath) {
+    // `remove_dir` fails on a non-empty dir — the authoritative check.
+    let _ = std::fs::remove_dir(dir);
+}
+
 // ---- safe-point reclaim ----
 
 #[derive(Default, Debug)]
@@ -470,6 +564,13 @@ pub struct ReclaimStats {
 /// BEFORE each unlink to drop the replicator's own open read
 /// connection (WalPin holds `-wal` fds in-process) and seal the dead
 /// incarnation's label.
+///
+/// `leased` ownership gate (#446): leased classes get the full
+/// reclaim; unleased classes are never opened or unlinked — their
+/// tombstones are dropped only when the instance file is already gone
+/// everywhere locally (deleted class), kept while a local copy
+/// remains (another cell's class). Leased classes are processed first
+/// so the per-pass cap cannot starve them behind unleased keeps.
 pub fn reclaim_tenant(
     tenant: &str,
     tomb_dir: &FsPath,
@@ -484,17 +585,18 @@ pub fn reclaim_tenant(
     let Ok(classes) = std::fs::read_dir(&tdir) else {
         return stats;
     };
-    'outer: for class in classes.flatten() {
-        // W6-r3: ownership gate — only classes whose placement lease
-        // THIS host holds may be reclaimed. An unleased class dir
-        // belongs to another cell (authoritative acquire failure) or
-        // to no live spec; its tombstones and files stay untouched.
-        if let Some(set) = leased {
-            let key = class.file_name().to_string_lossy().to_string();
-            if !set.contains(&key) {
-                continue;
-            }
-        }
+    let mut class_entries: Vec<_> = classes.flatten().collect();
+    // W6-r3 ownership gate, split by #446: leased classes are FULLY
+    // reclaimed first (so the per-pass cap is spent on them before
+    // unleased keeps); unleased classes are handled read-only below.
+    if let Some(set) = leased {
+        class_entries.sort_by_key(|c| {
+            std::cmp::Reverse(set.contains(&c.file_name().to_string_lossy().to_string()))
+        });
+    }
+    'outer: for class in class_entries {
+        let key = class.file_name().to_string_lossy().to_string();
+        let class_leased = leased.is_none_or(|set| set.contains(&key));
         let Ok(rd) = std::fs::read_dir(class.path()) else {
             continue;
         };
@@ -544,9 +646,17 @@ pub fn reclaim_tenant(
                     continue;
                 }
             };
-            reclaim_one(&tomb, &tpath, wal, &mut stats);
+            if class_leased {
+                reclaim_one(&tomb, &tpath, wal, &mut stats);
+            } else {
+                reclaim_unleased(&tomb, &tpath, &mut stats);
+            }
         }
+        // #446: a class whose tombstones all dropped leaves an empty
+        // dir behind — remove it (no-op while anything remains).
+        remove_dir_if_empty(&class.path());
     }
+    remove_dir_if_empty(&tdir);
     set_tomb_gauge(tomb_dir, tenant);
     if stats.reclaimed + stats.skipped_nonempty + stats.failed > 0 {
         tracing::info!(
@@ -709,6 +819,29 @@ fn rewrite_tombstone(
         &instance_path,
     );
     atomic_write_tombstone(tpath, &body, &tomb.tenant, &tomb.class_key, &tomb.hex_id)
+}
+
+/// #446 unleased-class handling: NEVER open or unlink an instance
+/// file this host does not lease. The tombstone is dropped only when
+/// no local class dir holds the instance any more (`Gone` — the
+/// deleted-class case, where the DO dir was already swept by the
+/// signed-delete lifecycle); while a local copy remains — another
+/// cell's class, a retained dir — the tombstone is KEPT so a later
+/// proof of ownership can still reclaim it.
+fn reclaim_unleased(tomb: &Tombstone, tpath: &FsPath, stats: &mut ReclaimStats) {
+    match resolve_effective_class_dir(tomb) {
+        EffectiveDir::Gone => {
+            let _ = std::fs::remove_file(tpath);
+            stats.missing += 1;
+            tracing::info!(
+                tenant = %tomb.tenant,
+                class = %tomb.class_key,
+                instance = %tomb.hex_id,
+                "wf reclaim: unleased tombstone dropped — instance file gone (class deleted)"
+            );
+        }
+        EffectiveDir::Recorded(_) | EffectiveDir::Moved(..) | EffectiveDir::Ambiguous => {}
+    }
 }
 
 fn reclaim_one(
@@ -1366,6 +1499,123 @@ mod tests {
         assert_eq!(stats.missing, 1, "{stats:?}");
         assert_eq!(stats.failed, 0, "{stats:?}");
         assert!(!tomb_path(&dir).exists());
+    }
+
+    /// #446: a class delete removes the DO class dir (the supervisor
+    /// sweep / host purge), but the class is then no longer leased,
+    /// so the `leased` gate used to skip its tombstones forever and
+    /// leak `<tomb_dir>/<tenant>/<key>`. With the instance file gone
+    /// everywhere, the tombstone has nothing left to reclaim: it is
+    /// dropped (`missing`) and the empty tombstone dirs are cleaned.
+    #[test]
+    fn reclaim_drops_tombstone_for_deleted_class_and_cleans_dir() {
+        let dir = tmpdir("recl-deleted-class");
+        let (_app, _r) = setup(&dir);
+        write_empty_instance(&dir);
+        write_tombstone_w1(&dir);
+        // The class-delete lifecycle removes the whole DO class dir.
+        std::fs::remove_dir_all(class_dir(&dir)).unwrap();
+
+        let empty = std::collections::BTreeSet::new();
+        let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, Some(&empty));
+        assert_eq!(stats.missing, 1, "{stats:?}");
+        assert_eq!(stats.reclaimed, 0, "{stats:?}");
+        assert!(!tomb_path(&dir).exists(), "deleted-class tombstone dropped");
+        assert!(
+            !dir.join("wf-del").join("t1").join(UK).exists(),
+            "deleted class tombstone dir must be cleaned"
+        );
+        assert!(
+            !dir.join("wf-del").join("t1").exists(),
+            "empty tenant tombstone dir must be cleaned"
+        );
+    }
+
+    /// #446 guard for the fix above: an UNLEASED class whose instance
+    /// file still exists locally may belong to another cell — its
+    /// tombstone and file stay untouched (no unlink, no open), exactly
+    /// as the W6-r3 ownership gate requires. Only the gone case drops.
+    #[test]
+    fn reclaim_keeps_unleased_tombstone_when_instance_file_remains() {
+        let dir = tmpdir("recl-unleased-keeps");
+        let (_app, _r) = setup(&dir);
+        let db = write_empty_instance(&dir);
+        write_tombstone_w1(&dir);
+
+        let empty = std::collections::BTreeSet::new();
+        let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, Some(&empty));
+        assert_eq!(stats.reclaimed, 0, "{stats:?}");
+        assert_eq!(stats.missing, 0, "{stats:?}");
+        assert_eq!(stats.skipped_nonempty, 0, "{stats:?}");
+        assert_eq!(stats.failed, 0, "{stats:?}");
+        assert!(db.exists(), "unleased instance file must survive");
+        assert!(tomb_path(&dir).exists(), "unleased tombstone must survive");
+    }
+
+    /// #446 pin (suspected resurrection): a stale restore that rolls
+    /// back `deleteAll` brings `INSTANCE_METADATA` back, so the
+    /// reclaim gate sees a live instance, drops the tombstone and
+    /// KEEPS the file. At this gate a resurrected pre-delete db is
+    /// indistinguishable from a genuine same-id recreate (both carry
+    /// the marker), and keeping the file is the fail-safe choice for
+    /// live data — resurrection prevention belongs to restore/WAL
+    /// ordering, not to reclaim. This test pins that behavior so a
+    /// future change here is deliberate.
+    #[test]
+    fn reclaim_after_stale_restore_resurrection_drops_tombstone_and_keeps_file() {
+        let dir = tmpdir("recl-stale-restore");
+        let (_app, _r) = setup(&dir);
+        // Restored (rolled-back) db: INSTANCE_METADATA present again.
+        let db = write_live_instance(&dir);
+        write_tombstone_w1(&dir);
+
+        let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, Some(&leased_uk()));
+        assert_eq!(stats.skipped_nonempty, 1, "{stats:?}");
+        assert_eq!(stats.reclaimed, 0, "{stats:?}");
+        assert!(db.exists(), "resurrected file is kept by the nonempty gate");
+        assert!(
+            !tomb_path(&dir).exists(),
+            "tombstone dropped on nonempty gate"
+        );
+    }
+
+    /// #446: the purge helpers remove exactly their scope — a class
+    /// dir (plus the tenant dir once its last class goes) or a whole
+    /// tenant tree — and no-op on an unconfigured root.
+    #[test]
+    fn remove_tombstone_dirs_scoped_and_noop_on_empty_root() {
+        let dir = tmpdir("446-remove-dirs");
+        let other_key = "d".repeat(64);
+        for k in [UK, other_key.as_str()] {
+            let d = dir.join("wf-del").join("t1").join(k);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(format!("{HEX}.json")), b"{}").unwrap();
+        }
+        let other_tenant = dir.join("wf-del").join("t2").join(UK);
+        std::fs::create_dir_all(&other_tenant).unwrap();
+        std::fs::write(other_tenant.join(format!("{HEX}.json")), b"{}").unwrap();
+
+        remove_class_tombstones(&dir.join("wf-del"), "t1", UK);
+        assert!(!dir.join("wf-del").join("t1").join(UK).exists());
+        assert!(
+            dir.join("wf-del").join("t1").join(&other_key).exists(),
+            "sibling class untouched"
+        );
+        remove_class_tombstones(&dir.join("wf-del"), "t1", &other_key);
+        assert!(
+            !dir.join("wf-del").join("t1").exists(),
+            "tenant dir removed once its last class dir goes"
+        );
+        assert!(other_tenant.exists(), "other tenant untouched");
+
+        remove_tenant_tombstones(&dir.join("wf-del"), "t2");
+        assert!(!dir.join("wf-del").join("t2").exists());
+
+        // Unconfigured root and traversal-ish segments are no-ops.
+        remove_tenant_tombstones(FsPath::new(""), "t1");
+        remove_tenant_tombstones(&dir.join("wf-del"), "..");
+        remove_class_tombstones(&dir.join("wf-del"), "t1", "../t2");
+        assert!(dir.exists());
     }
 
     #[test]

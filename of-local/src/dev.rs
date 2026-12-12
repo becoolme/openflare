@@ -114,6 +114,104 @@ pub struct DevOptions {
     /// the terminal carries `of dev` status and the worker's own logs;
     /// runtime internals only surface at error level.
     pub verbose: bool,
+    /// Non-interactive test mode (`--test`): ephemeral loopback port
+    /// (unless `listen` is set), no file watching, worker logs as
+    /// JSON lines on stdout, and — when `state_root` is `None` — a
+    /// fresh temporary state root that is removed on shutdown. The
+    /// caller prints [`ready_line`] as the first machine-readable
+    /// stdout line; human status stays on stderr.
+    pub test_mode: bool,
+    /// Explicit state root (test mode only, `--root`). Reused when
+    /// already initialized, never deleted by the session — the
+    /// caller owns its lifecycle (the JS test server wipes it for
+    /// `reset()` and removes it on `close()`).
+    pub state_root: Option<PathBuf>,
+    /// Extra vars (`--var K=V`) applied after `.dev.vars`, so an
+    /// explicit caller value wins over the file and the config.
+    pub vars: BTreeMap<String, String>,
+}
+
+/// The single machine-readable stdout line of a test-mode session:
+/// `{"ready":true,"url":...,"mgmt":...,"root":...,"worker":...}`.
+/// `mgmt` is the host control listener (readyz / log tail), kept
+/// under the name the test-server contract uses.
+pub fn ready_line(summary: &DevSummary) -> String {
+    serde_json::json!({
+        "ready": true,
+        "url": summary.url,
+        "mgmt": summary.control_base,
+        "root": summary.root.display().to_string(),
+        "worker": summary.worker_name,
+    })
+    .to_string()
+}
+
+/// Parse one `--var` flag value: `K=V` (split at the first `=`), or
+/// the deploy-style `K:V` when no `=` is present. Values may contain
+/// either separator after the first one.
+pub fn parse_var_flag(value: &str) -> Result<(String, String), LocalError> {
+    let err = || LocalError::Op("dev", format!("--var must be K=V, got {value:?}"));
+    let (key, val) = match value.find('=') {
+        Some(i) => (&value[..i], &value[i + 1..]),
+        None => match value.find(':') {
+            Some(i) => (&value[..i], &value[i + 1..]),
+            None => return Err(err()),
+        },
+    };
+    if key.is_empty() {
+        return Err(err());
+    }
+    Ok((key.to_string(), val.to_string()))
+}
+
+/// Owns an auto-created test-mode state root: dropping the guard
+/// removes the whole tree. The guard lives in `start` until the
+/// session task spawns, then moves into that task — so a startup
+/// failure and a graceful shutdown both clean up, and a root the
+/// caller supplied explicitly (no guard) is never touched.
+struct OwnedTestRoot(Option<PathBuf>);
+
+impl Drop for OwnedTestRoot {
+    fn drop(&mut self) {
+        if let Some(root) = &self.0 {
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+}
+
+/// Fresh short temp root for a test-mode session. `/tmp` (not
+/// `TMPDIR`) keeps the path far inside the AF_UNIX budget so test
+/// roots never trigger socket relocation — every socket then lives
+/// under the root and the guard's removal really leaves nothing.
+fn create_test_root() -> Result<PathBuf, LocalError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let base = std::fs::canonicalize("/tmp").unwrap_or_else(|_| std::env::temp_dir());
+    for _ in 0..100 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let root = base.join(format!("of-test-{}-{seq}", std::process::id()));
+        match std::fs::create_dir(&root) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
+                }
+                return Ok(root);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                return Err(LocalError::Op(
+                    "dev",
+                    format!("cannot create test state root under {}", base.display()),
+                ))
+            }
+        }
+    }
+    Err(LocalError::Op(
+        "dev",
+        "cannot create a unique test state root".into(),
+    ))
 }
 
 /// Runtime binary resolved for this dev session.
@@ -228,7 +326,18 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     clock.mark("resolve workerd");
     let pack = ensure_runtime_pack(&opts).await?;
     clock.mark("runtime pack");
-    let root = state_root(&worker_dir)?;
+    // State root: an explicit `--root` always wins (caller-owned,
+    // test mode); otherwise a test session gets a fresh temp root
+    // the guard removes on shutdown/failure, and an interactive
+    // session keeps the project-local `.of/`.
+    let (root, owned_root) = match &opts.state_root {
+        Some(p) => (p.clone(), OwnedTestRoot(None)),
+        None if opts.test_mode => {
+            let r = create_test_root()?;
+            (r.clone(), OwnedTestRoot(Some(r)))
+        }
+        None => (state_root(&worker_dir)?, OwnedTestRoot(None)),
+    };
     let local = ensure_root(&root, &opts, &runtime, pack.as_ref())?;
     let key = local.trusted_key()?;
     clock.mark("init state");
@@ -277,6 +386,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         // `.dev.vars` always resolves at the project root even when the
         // pack scans a vite build's dist/ output.
         &worker_dir,
+        &opts.vars,
     )?;
     clock.mark("first deploy");
     // Watch integration for build-orchestrated projects: source edits
@@ -387,12 +497,18 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     clock.mark("children ready");
 
     // Live worker logs on the terminal (`--no-logs` disables) —
-    // starts only after ready so the control listener exists.
-    let log_guard = if opts.print_logs {
-        local
-            .resolve_worker_id(&worker_name)
-            .ok()
-            .map(|wid| start_log_tail(ports.control.clone(), wid, !opts.no_color))
+    // starts only after ready so the control listener exists. Test
+    // mode always tails, as JSON lines on stdout for the JS side to
+    // capture (human lines would corrupt the ready-line contract).
+    let log_guard = if opts.print_logs || opts.test_mode {
+        local.resolve_worker_id(&worker_name).ok().map(|wid| {
+            start_log_tail(
+                ports.control.clone(),
+                wid,
+                !opts.no_color && !opts.test_mode,
+                opts.test_mode,
+            )
+        })
     } else {
         None
     };
@@ -412,19 +528,27 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         },
     };
 
-    // Watch + redeploy loop owns the rest of the session.
+    // Watch + redeploy loop owns the rest of the session. The owned
+    // test root moves into the task: it survives exactly as long as
+    // the session and drops (removing the tree) when the loop ends.
     let loop_stop = stop_rx.clone();
-    let task = tokio::spawn(run_loop(
-        root,
-        worker_dir,
-        watch_build,
-        serve_task,
-        loop_stop,
-        opts.no_watch,
-        opts.env_name,
-        log_guard,
-        opts.verbose,
-    ));
+    let extra_vars = opts.vars.clone();
+    let task = tokio::spawn(async move {
+        let _owned_root = owned_root;
+        run_loop(
+            root,
+            worker_dir,
+            watch_build,
+            serve_task,
+            loop_stop,
+            opts.no_watch || opts.test_mode,
+            opts.env_name,
+            log_guard,
+            opts.verbose,
+            &extra_vars,
+        )
+        .await
+    });
 
     Ok(DevSession {
         summary,
@@ -453,13 +577,14 @@ impl Drop for LogTailGuard {
 /// Stream the deployed worker's hub records (console.log, exceptions,
 /// platform codes) to stdout — read-only `/v1/logs/tail` polling, so
 /// the cell-controller drain keeps its own cursor.
-fn start_log_tail(base: String, worker_id: String, color: bool) -> LogTailGuard {
+fn start_log_tail(base: String, worker_id: String, color: bool, json: bool) -> LogTailGuard {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let stop2 = stop.clone();
     let handle = std::thread::spawn(move || {
         let opts = crate::logtail::LogsOpts {
             follow: true,
             color,
+            json,
             poll: Duration::from_millis(500),
             stop: Some(stop2),
             ..Default::default()
@@ -500,6 +625,7 @@ async fn run_loop(
     env_name: Option<String>,
     _log_guard: Option<LogTailGuard>,
     verbose: bool,
+    extra_vars: &BTreeMap<String, String>,
 ) -> Result<(), LocalError> {
     // Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`) are
     // watched too, so a framework rebuild redeploys. Re-derived only
@@ -598,7 +724,14 @@ async fn run_loop(
                             worker_dir.clone()
                         };
                         needs_rebuild = false;
-                        redeploy(&root, &scan_dir, env_name.as_deref(), &worker_dir, clock);
+                        redeploy(
+                            &root,
+                            &scan_dir,
+                            env_name.as_deref(),
+                            &worker_dir,
+                            clock,
+                            extra_vars,
+                        );
                     }
                 }
             }
@@ -676,6 +809,7 @@ fn redeploy(
     env_name: Option<&str>,
     devvars_dir: &Path,
     mut clock: PhaseClock,
+    extra_vars: &BTreeMap<String, String>,
 ) {
     let local = match crate::OfLocal::open(root) {
         Ok(l) => l,
@@ -708,6 +842,7 @@ fn redeploy(
         dev_cfg.as_ref(),
         env_name,
         devvars_dir,
+        extra_vars,
     ) {
         Ok(_) => {
             clock.mark("deploy write");
@@ -754,6 +889,7 @@ fn deploy_once(
     dev: Option<&crate::worker_pkg::DevToml>,
     env_name: Option<&str>,
     devvars_dir: &Path,
+    extra_vars: &BTreeMap<String, String>,
 ) -> Result<crate::DeployResult, LocalError> {
     let mut overrides = crate::worker_pkg::DeployOverrides {
         env_name: env_name.map(str::to_owned),
@@ -787,6 +923,11 @@ fn deploy_once(
                 }
             }
         }
+    }
+    // Explicit `--var` values land last: a test/callers pin beats
+    // both the config and `.dev.vars`.
+    for (k, v) in extra_vars {
+        overrides.vars.insert(k.clone(), v.clone());
     }
     local.deploy(worker_dir, &overrides)
 }
@@ -1246,15 +1387,26 @@ impl DevPorts {
         // An explicit `--listen` / `[dev]` port is a contract: fail fast
         // when it is busy. The default port is a convenience: when it is
         // taken (another `of dev`, wrangler, …) move to the next free one.
-        let explicit = opts.listen.is_some() || dev_listen.is_some();
-        let requested = opts
-            .listen
-            .clone()
-            .or(dev_listen)
-            .unwrap_or_else(default_listen);
-        let listen_addr: std::net::SocketAddr = requested
+        // Test mode has no port contract of its own: without an explicit
+        // `--listen` it takes an ephemeral port (a `[dev]` port would
+        // collide between parallel test servers).
+        let explicit = opts.listen.is_some() || (!opts.test_mode && dev_listen.is_some());
+        let requested = match (&opts.listen, opts.test_mode) {
+            (Some(l), _) => l.clone(),
+            (None, true) => ephemeral_addr_for(DEFAULT_IP)?,
+            (None, false) => dev_listen.unwrap_or_else(default_listen),
+        };
+        let mut listen_addr: std::net::SocketAddr = requested
             .parse()
             .map_err(|_| LocalError::Op("dev", "--listen must be ip:port".into()))?;
+        // Port 0 means "any free port" — resolve it now so the
+        // summary URL names the port the host will actually bind.
+        if listen_addr.port() == 0 {
+            listen_addr = ephemeral_addr_for(listen_addr.ip())?
+                .parse()
+                .map_err(|_| LocalError::Op("dev", "--listen must be ip:port".into()))?;
+        }
+        let requested = listen_addr.to_string();
         if !listen_addr.ip().is_loopback() {
             return Err(LocalError::Op(
                 "dev",
@@ -1308,7 +1460,12 @@ fn next_free_port(addr: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
 /// `127.0.0.1:0` → bound → released. The tiny bind window is a
 /// loopback-only risk accepted for dev ergonomics.
 fn ephemeral_addr() -> Result<String, LocalError> {
-    let l = std::net::TcpListener::bind("127.0.0.1:0")
+    ephemeral_addr_for(DEFAULT_IP)
+}
+
+/// The same bind-and-release on a caller-chosen loopback IP.
+fn ephemeral_addr_for(ip: std::net::IpAddr) -> Result<String, LocalError> {
+    let l = std::net::TcpListener::bind((ip, 0))
         .map_err(|_| LocalError::Op("dev", "ephemeral port".into()))?;
     Ok(l.local_addr()
         .map_err(|_| LocalError::Op("dev", "addr".into()))?
@@ -1863,6 +2020,96 @@ mod tests {
     }
 
     #[test]
+    fn ready_line_is_one_machine_readable_json_object() {
+        let summary = DevSummary {
+            url: "http://127.0.0.1:51234".into(),
+            root: PathBuf::from("/tmp/of-test-1-0"),
+            worker_name: "svc".into(),
+            environment: None,
+            control_base: "http://127.0.0.1:51235".into(),
+            bindings: Vec::new(),
+            ready_after: Duration::from_millis(1),
+            runtime: "of-stub-workerd".into(),
+        };
+        let line = ready_line(&summary);
+        assert!(!line.contains('\n'), "ready line must be a single line");
+        let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(v["ready"], serde_json::json!(true));
+        assert_eq!(v["url"], "http://127.0.0.1:51234");
+        assert_eq!(v["mgmt"], "http://127.0.0.1:51235");
+        assert_eq!(v["root"], "/tmp/of-test-1-0");
+        assert_eq!(v["worker"], "svc");
+    }
+
+    #[test]
+    fn parse_var_flag_splits_on_first_separator() {
+        assert_eq!(
+            parse_var_flag("K=V").unwrap(),
+            ("K".to_string(), "V".to_string())
+        );
+        assert_eq!(
+            parse_var_flag("K=a=b:c").unwrap(),
+            ("K".to_string(), "a=b:c".to_string())
+        );
+        assert_eq!(
+            parse_var_flag("K:V").unwrap(),
+            ("K".to_string(), "V".to_string())
+        );
+        assert_eq!(
+            parse_var_flag("K=").unwrap(),
+            ("K".to_string(), String::new())
+        );
+        assert!(parse_var_flag("K").is_err());
+        assert!(parse_var_flag("=V").is_err());
+        assert!(parse_var_flag("").is_err());
+    }
+
+    #[test]
+    fn test_mode_allocates_ephemeral_listen_port() {
+        let opts = DevOptions {
+            test_mode: true,
+            ..DevOptions::default()
+        };
+        let ports = DevPorts::alloc(&opts, None).expect("test-mode alloc");
+        let addr: std::net::SocketAddr = ports.listen.parse().unwrap();
+        assert!(addr.ip().is_loopback(), "{}", ports.listen);
+        assert_ne!(addr.port(), 0, "ephemeral must resolve to a real port");
+        // A `[dev]` port must not leak into test mode (parallel
+        // servers would collide on it).
+        use crate::worker_pkg::DevToml;
+        let dev = DevToml {
+            ip: None,
+            port: Some(8787),
+            host: None,
+        };
+        let ports = DevPorts::alloc(&opts, Some(&dev)).expect("test-mode alloc with [dev]");
+        let addr: std::net::SocketAddr = ports.listen.parse().unwrap();
+        assert_ne!(addr.port(), 8787, "[dev] port must not pin a test server");
+        assert_ne!(addr.port(), 0);
+        // An explicit `:0` listen resolves to a real port too.
+        let opts = DevOptions {
+            test_mode: true,
+            listen: Some("127.0.0.1:0".into()),
+            ..DevOptions::default()
+        };
+        let ports = DevPorts::alloc(&opts, None).expect("explicit :0 alloc");
+        let addr: std::net::SocketAddr = ports.listen.parse().unwrap();
+        assert_ne!(addr.port(), 0);
+    }
+
+    #[test]
+    fn test_roots_are_unique_and_guard_removes_them() {
+        let a = create_test_root().unwrap();
+        let b = create_test_root().unwrap();
+        assert_ne!(a, b, "parallel test servers need distinct roots");
+        assert!(a.is_dir() && b.is_dir());
+        let guard = OwnedTestRoot(Some(a.clone()));
+        drop(guard);
+        assert!(!a.exists(), "owned test root must be removed on drop");
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
     fn next_free_port_skips_busy_ports() {
         let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let busy = held.local_addr().unwrap();
@@ -1938,7 +2185,16 @@ mod tests {
         std::fs::write(wdir.join("main.js"), "export default {}\n").unwrap();
         let (meta, src) = crate::project_cfg::load_worker_meta_for_env(&wdir, None).unwrap();
         let dev_cfg = session_dev_table(&wdir, None, &src, &meta).unwrap();
-        deploy_once(&local, &wdir, &meta, dev_cfg.as_ref(), None, &wdir).unwrap();
+        deploy_once(
+            &local,
+            &wdir,
+            &meta,
+            dev_cfg.as_ref(),
+            None,
+            &wdir,
+            &BTreeMap::new(),
+        )
+        .unwrap();
         let st = local.status().unwrap();
         let w = st.workers.iter().find(|w| w.name == "svc").unwrap();
         assert!(

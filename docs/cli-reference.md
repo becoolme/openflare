@@ -82,7 +82,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of d1 time-travel` (destructive) | `--at <value>` `--bookmark <value>` `--database-id <value>` `--dry-run` `--profile <value>` `--timestamp <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
 | `of delete` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` |
 | `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` |
-| `of dev` | `--allow-unpinned-workerd` `--env <value>` `--facade-dist <value>` `--listen <value>` `--no-color` `--no-logs` `--no-watch` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--stub` `--verbose` `--workerd <value>` |
+| `of dev` | `--allow-unpinned-workerd` `--env <value>` `--facade-dist <value>` `--listen <value>` `--no-color` `--no-logs` `--no-watch` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--stub` `--test` `--var <value>` `--verbose` `--workerd <value>` |
 | `of do-failover-fence` | `--class <value>` `--expect-epoch <value>` `--reserved-for <value>` `--root <value>` `--tenant <value>` `--worker <value>` |
 | `of do-key` | `--root <value>` |
 | `of do-migrate` | `--class <value>` `--root <value>` `--target-epoch <value>` `--tenant <value>` `--worker <value>` |

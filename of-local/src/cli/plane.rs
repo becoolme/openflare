@@ -40,6 +40,28 @@ pub async fn plane_context(
     Ok((client, cell, team))
 }
 
+pub fn plane_worker_name(args: &[String]) -> Result<String, String> {
+    let worker = arg(args, "--worker")
+        .or_else(|| arg(args, "--name"))
+        .ok_or("control-plane secret commands require --worker <name> (or --name <name>)")?;
+    crate::plane::valid_plane_id("worker name", worker)?;
+    Ok(worker.to_string())
+}
+
+pub async fn plane_worker_base(
+    args: &[String],
+) -> Result<(crate::plane::PlaneClient, String), String> {
+    let worker = plane_worker_name(args)?;
+    let (client, cell, team) = plane_context(args).await?;
+    Ok((
+        client,
+        format!(
+            "/api/v1/cells/{cell}/teams/{team}/workers/{}",
+            crate::plane::id_segment(&worker)?
+        ),
+    ))
+}
+
 pub async fn resource_list(
     client: &crate::plane::PlaneClient,
     path: &str,

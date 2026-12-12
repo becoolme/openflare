@@ -315,6 +315,15 @@ jobs:
           scripts/ci-real-workerd.sh \
             "$GITHUB_WORKSPACE/.ci/workerd/workerd" \
             "$GITHUB_WORKSPACE/.ci/workerd/workerd.capnp"
+      # @openflare/test-server against the pinned workerd: the
+      # examples/test-server suite drives `of dev --test` through the
+      # JS package (fetch, KV persistence, reset, captured logs).
+      - name: Test-server example (real workerd)
+        timeout-minutes: 10
+        env:
+          OF_BIN: ${{ github.workspace }}/target/debug/of
+          OF_WORKERD_BIN: ${{ github.workspace }}/.ci/workerd/workerd
+        run: node --test examples/test-server/worker.test.mjs
       # Published workerd/V8/Brotli vulnerability reproductions. Each case is
       # its own workerd process under the tenant sandbox policy (egress deny
       # private/local, quota limits) with CPU-time/wall-clock/fd bounds; a
@@ -447,5 +456,7 @@ jobs:
         run: npm run test:docs
       - name: Conformance runner tests
         run: npm run test:conformance
+      - name: Test-server package tests
+        run: npm run test:test-server
       - name: Compat flag list is up to date
         run: python3 of-config/compat/gen_compat_flags.py --check

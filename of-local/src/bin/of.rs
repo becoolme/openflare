@@ -14,12 +14,14 @@ use of_local::cli::k2::cmd_k2;
 use of_local::cli::output::print_json;
 use of_local::cli::pg::cmd_pg;
 use of_local::cli::plane::{
-    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, resource_list,
-    selected_plane_profile, wait_plane_op, INVALID_CREDENTIAL_HINT,
+    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, plane_worker_base,
+    plane_worker_name, resource_list, selected_plane_profile, wait_plane_op,
+    INVALID_CREDENTIAL_HINT,
 };
 use of_local::cli::secrets_store::cmd_secrets_store;
 use of_local::cli::vectorize::cmd_vectorize;
 use of_local::cli::wfop::cmd_wfop_plane;
+use of_local::cli::worker_lifecycle::{cmd_rollback_plane, cmd_versions_plane};
 use of_local::cli::workflows::cmd_workflows_plane;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
@@ -51,7 +53,7 @@ USAGE:
   of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs] [--verbose]
            [--workerd <p>] [--stub] [--allow-unpinned-workerd]
            [--of-host-bin <p>] [--of-provider-bin <p>] [--of-sql-bin <p>]
-           [--facade-dist <dir>]
+           [--facade-dist <dir>] [--var K:V]... [--test [--root <dir>]]
   of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] [<worker_dir>]
   of deploy --url <http://host:port> --token-file <p> [same options] [<worker_dir>]
   of deploy [--profile <name>] [--site <plane-api>] [--token-file <p>]
@@ -8090,6 +8092,33 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
         .first()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
+    let test_mode = args.iter().any(|a| a == "--test");
+    let state_root = arg(args, "--root").map(PathBuf::from);
+    if state_root.is_some() && !test_mode {
+        return Err(
+            "--root requires --test (interactive `of dev` keeps state in <worker_dir>/.of)".into(),
+        );
+    }
+    // `--var K=V` / `--var=K:V` / `--var K:V`, repeatable.
+    let mut vars = std::collections::BTreeMap::new();
+    {
+        let mut i = 0;
+        while i < args.len() {
+            let value: Option<String> = if args[i] == "--var" {
+                args.get(i + 1).cloned()
+            } else {
+                args[i].strip_prefix("--var=").map(str::to_string)
+            };
+            if let Some(v) = value {
+                let (k, val) = of_local::dev::parse_var_flag(&v).map_err(|e| e.to_string())?;
+                vars.insert(k, val);
+                if args[i] == "--var" {
+                    i += 1;
+                }
+            }
+            i += 1;
+        }
+    }
     let opts = of_local::dev::DevOptions {
         worker_dir,
         env_name: arg(args, "--env").map(String::from),
@@ -8103,9 +8132,13 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
         of_sql_bin: arg(args, "--of-sql-bin").map(PathBuf::from),
         facade_dist: arg(args, "--facade-dist").map(PathBuf::from),
         stop: None,
-        print_logs: !args.iter().any(|a| a == "--no-logs"),
+        // Test mode always streams JSON logs (see dev::start).
+        print_logs: test_mode || !args.iter().any(|a| a == "--no-logs"),
         no_color: args.iter().any(|a| a == "--no-color"),
         verbose: args.iter().any(|a| a == "--verbose" || a == "-v"),
+        test_mode,
+        state_root,
+        vars,
     };
     let gitignored = std::fs::read_to_string(opts.worker_dir.join(".gitignore")).is_ok_and(|g| {
         g.lines()
@@ -8113,6 +8146,14 @@ async fn cmd_dev(args: &[String]) -> Result<(), String> {
     });
     let session = of_local::dev::run(opts).await.map_err(|e| e.to_string())?;
     let s = &session.summary;
+    if test_mode {
+        // The one machine-readable stdout line; everything after it
+        // on stdout is a JSON worker-log record. Human status is on
+        // stderr (the dev banner below is skipped entirely).
+        println!("{}", of_local::dev::ready_line(s));
+        let _ = std::io::stdout().flush();
+        return session.wait().await.map_err(|e| e.to_string());
+    }
     println!("dev server ready in {:.1}s", s.ready_after.as_secs_f64());
     println!("  url:    {}", s.url);
     println!("  worker: {}", s.worker_name);
@@ -8235,48 +8276,6 @@ async fn cmd_logs_plane(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-async fn plane_worker_base(
-    args: &[String],
-) -> Result<(of_local::plane::PlaneClient, String), String> {
-    let worker = plane_worker_name(args)?;
-    let (client, cell, team) = plane_context(args).await?;
-    Ok((
-        client,
-        format!(
-            "/api/v1/cells/{cell}/teams/{team}/workers/{}",
-            of_local::plane::id_segment(&worker)?
-        ),
-    ))
-}
-
-async fn cmd_versions_plane(args: &[String]) -> Result<(), String> {
-    let (client, base) = plane_worker_base(args).await?;
-    print_json(&client.get(&format!("{base}/versions")).await?);
-    Ok(())
-}
-
-async fn cmd_rollback_plane(args: &[String]) -> Result<(), String> {
-    let pos = positional(args);
-    if pos.len() != 1 {
-        return Err(
-            "control-plane rollback requires exactly one version_id positional argument".into(),
-        );
-    }
-    let version = &pos[0];
-    let (client, base) = plane_worker_base(args).await?;
-    let out = client
-        .post(
-            &format!(
-                "{base}/versions/{}/activate",
-                of_local::plane::id_segment(version)?
-            ),
-            serde_json::json!({}),
-        )
-        .await?;
-    print_json(&out);
-    Ok(())
-}
-
 async fn cmd_hostnames_plane(args: &[String], sub: &str) -> Result<(), String> {
     let (client, base) = plane_worker_base(args).await?;
     let pos = positional(args);
@@ -8356,14 +8355,6 @@ async fn cmd_hostnames(args: &[String]) -> Result<(), String> {
         }
         _ => Err("hostnames add|rm|ls".into()),
     }
-}
-
-fn plane_worker_name(args: &[String]) -> Result<String, String> {
-    let worker = arg(args, "--worker")
-        .or_else(|| arg(args, "--name"))
-        .ok_or("control-plane secret commands require --worker <name> (or --name <name>)")?;
-    of_local::plane::valid_plane_id("worker name", worker)?;
-    Ok(worker.to_string())
 }
 
 fn plane_secret_key(args: &[String]) -> Result<String, String> {

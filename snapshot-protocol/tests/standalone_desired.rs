@@ -442,6 +442,31 @@ fn public_tcp_roundtrips_and_is_omitted_when_empty() {
 }
 
 #[test]
+fn stopped_roundtrips_and_is_omitted_when_false() {
+    let mut p = payload();
+    ctr(&mut p)["stopped"] = json!(true);
+    let d = check(&p).unwrap();
+    assert!(d.tenants[0].standalone_containers[0].stopped);
+    assert_eq!(serde_json::to_value(&d).unwrap(), p);
+
+    let plain = serde_json::to_value(check(&payload()).unwrap()).unwrap();
+    assert!(plain["tenants"][0]["standaloneContainers"][0]
+        .get("stopped")
+        .is_none());
+
+    // An explicit false is accepted and omitted again on the wire.
+    let mut p = payload();
+    ctr(&mut p)["stopped"] = json!(false);
+    let d = check(&p).unwrap();
+    assert!(!d.tenants[0].standalone_containers[0].stopped);
+    assert!(
+        serde_json::to_value(&d).unwrap()["tenants"][0]["standaloneContainers"][0]
+            .get("stopped")
+            .is_none()
+    );
+}
+
+#[test]
 fn tcp_ports_are_never_routed_bound_or_http_probed() {
     let cases: Vec<(&str, Mutation)> = vec![
         (
