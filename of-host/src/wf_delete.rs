@@ -794,7 +794,7 @@ fn find_moved_class_dir(tomb: &Tombstone) -> MovedClassDir {
     }
 }
 
-fn is_single_component(s: &str) -> bool {
+pub(crate) fn is_single_component(s: &str) -> bool {
     let p = FsPath::new(s);
     let mut comps = p.components();
     matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()

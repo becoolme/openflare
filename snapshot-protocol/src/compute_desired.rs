@@ -3598,6 +3598,11 @@ impl WorkerQuotas {
 /// `[A-Za-z0-9_.:-]`, non-empty, bounded length.
 fn valid_identifier(value: &str, max_len: usize) -> bool {
     !value.is_empty()
+        // `.` and `..` pass the charset check but are path components, not
+        // identifiers: joined into a storage path they escape the tenant or
+        // worker directory they name.
+        && value != "."
+        && value != ".."
         && value.len() <= max_len
         && value
             .bytes()
@@ -4200,6 +4205,16 @@ mod tests {
             network_ingress_socket_name("ab", "c"),
             network_ingress_socket_name("a", "bc")
         );
+    }
+
+    #[test]
+    fn path_components_are_not_identifiers() {
+        // `.`/`..` pass the charset rule but name a path component, not an
+        // identifier; joined into a storage path they escape the directory.
+        assert!(!valid_identifier(".", MAX_IDENTIFIER_LEN));
+        assert!(!valid_identifier("..", MAX_IDENTIFIER_LEN));
+        assert!(valid_identifier("a..b", MAX_IDENTIFIER_LEN));
+        assert!(valid_identifier("team:worker", MAX_IDENTIFIER_LEN));
     }
 
     fn now() -> DateTime<Utc> {
