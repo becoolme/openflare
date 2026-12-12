@@ -257,7 +257,9 @@ Semantics:
   without holding a global slot, then gets the same typed `53300`
   denial; other tenants keep their share throughout. Reusing one of
   the tenant's own idle sockets needs no new share and is always
-  allowed. The same idea bounds proxy sessions:
+  allowed, and a tenant at its share that has idle sockets parked
+  under another pool key (other binding or database) closes its own
+  oldest one and dials instead of queueing. The same idea bounds proxy sessions:
   `[pgProxy] maxSessionsPerTenant` (default half of `maxSessions`)
   caps a tenant's concurrent sessions across all its bindings, so
   many bindings cannot fill the global `maxSessions` semaphore

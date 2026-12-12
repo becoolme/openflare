@@ -23,7 +23,10 @@
 //!   without holding a global slot and is denied after
 //!   `acquire_timeout_ms`, so a single binding can never exhaust the
 //!   shared pool for other tenants (#652). Reusing one of the tenant's
-//!   own idle sockets needs no new share and is always allowed.
+//!   own idle sockets needs no new share and is always allowed; a
+//!   tenant at its share that parks idle sockets under another key
+//!   (other binding or database) closes its own oldest one instead of
+//!   queueing.
 //! - Acquisition beyond the cap is queued for at most
 //!   `acquire_timeout_ms`, then denied (`AcquireError::Timeout`) — never
 //!   unbounded waiting.
@@ -244,6 +247,9 @@ pub struct ConnectionPool {
     tenant_live: Mutex<HashMap<String, usize>>,
     #[cfg(test)]
     allow_private_origin: bool,
+    /// Rounds of the `acquire` loop, so tests can detect wakeup storms.
+    #[cfg(test)]
+    acquire_rounds: std::sync::atomic::AtomicUsize,
 }
 
 impl ConnectionPool {
@@ -260,6 +266,8 @@ impl ConnectionPool {
             tenant_live: Mutex::new(HashMap::new()),
             #[cfg(test)]
             allow_private_origin: false,
+            #[cfg(test)]
+            acquire_rounds: std::sync::atomic::AtomicUsize::new(0),
         });
         pool.publish();
         pool
@@ -276,6 +284,7 @@ impl ConnectionPool {
             state: Mutex::new(PoolState::default()),
             tenant_live: Mutex::new(HashMap::new()),
             allow_private_origin: true,
+            acquire_rounds: std::sync::atomic::AtomicUsize::new(0),
         });
         pool.publish();
         pool
@@ -296,6 +305,17 @@ impl ConnectionPool {
         let started = Instant::now();
         let mut evicted = false;
         loop {
+            #[cfg(test)]
+            self.acquire_rounds
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Register for wakeups before looking at any pool state:
+            // `notify_waiters` stores no permit, so a return, close or
+            // share release landing between a check below and the wait
+            // would otherwise be lost and the round would sleep until
+            // the deadline.
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             // 1. Reuse an idle socket of this key (LIFO, expiry-checked).
             // Reuse needs no new tenant share: the parked socket already
             // counts against its tenant.
@@ -304,33 +324,41 @@ impl ConnectionPool {
                     return Ok(conn);
                 }
             }
-            // 2. A fresh dial needs a tenant-share slot first, reserved
-            // atomically so concurrent acquisitions of one tenant cannot
-            // race past the cap. A tenant at its share queues below
-            // without holding a global permit — other tenants keep
-            // theirs (#652).
-            let reserved = if self.tenant_at_cap(key.tenant()) {
-                None
-            } else {
-                self.try_reserve_tenant_slot(key.tenant())
-            };
-            let tenant_capped = reserved.is_none();
-            if let Some(slot) = reserved {
+            // 2. A fresh dial needs a global permit and a tenant-share
+            // slot. The permit is taken first and the share reserved
+            // atomically under it, so a share is only ever reserved for
+            // a dial that happens: an unused reservation never has to be
+            // rolled back (and never wakes every queued acquisition). A
+            // tenant at its share queues below without holding a global
+            // permit, so other tenants keep theirs (#652).
+            let tenant_capped = self.tenant_at_cap(key.tenant());
+            if !tenant_capped {
                 if let Ok(permit) = self.sem.clone().try_acquire_owned() {
-                    return self.dial(key, tcp, permit, slot, started).await;
+                    match self.try_reserve_tenant_slot(key.tenant()) {
+                        Some(slot) => return self.dial(key, tcp, permit, slot, started).await,
+                        // The last share was taken since the check: give
+                        // the permit back and queue on the tenant cap.
+                        None => {
+                            drop(permit);
+                            continue;
+                        }
+                    }
                 }
-                // Global pool full: release the reservation while
-                // queueing/evicting, then re-reserve next round.
-                drop(slot);
                 // 3. Full of idle sockets for other keys: reclaim the
                 // oldest so a different tenant/database cannot starve a
                 // new key until `idle_timeout_ms` elapses.
                 if !evicted {
                     evicted = true;
-                    if self.evict_oldest_idle() {
+                    if self.evict_oldest_idle(None) {
                         continue;
                     }
                 }
+            } else if self.evict_oldest_idle(Some(key)) {
+                // 3b. At its share but parking idle sockets under other
+                // keys (another binding or database): the tenant may
+                // reclaim its own share instead of queueing. Every round
+                // here closes a socket, so this cannot spin.
+                continue;
             }
             // 4. Bounded queue: wake on a return (idle reuse), a
             // capacity free (close/expiry) or a tenant share freeing,
@@ -341,9 +369,6 @@ impl ConnectionPool {
             if wait_left.is_zero() {
                 return Err(self.acquire_timeout(started, tenant_capped));
             }
-            let notified = self.notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
             if tenant_capped {
                 tokio::select! {
                     _ = tokio::time::sleep(wait_left) => {
@@ -703,14 +728,19 @@ impl ConnectionPool {
         taken
     }
 
-    /// Close the oldest idle connection of any key; `false` when the
-    /// pool holds no idle socket.
-    fn evict_oldest_idle(&self) -> bool {
+    /// Close the oldest idle connection of any key or, given `own`,
+    /// only among the other keys of `own`'s tenant (a socket parked
+    /// under `own` itself is reused, not evicted); `false` when there
+    /// is no such idle socket.
+    fn evict_oldest_idle(&self, own: Option<&PoolKey>) -> bool {
         let now = Instant::now();
         let victim = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let mut oldest: Option<(PoolKey, Instant)> = None;
             for (key, conns) in st.idle.iter() {
+                if own.is_some_and(|own| key.tenant() != own.tenant() || key == own) {
+                    continue;
+                }
                 let first_is_oldest = match conns.first() {
                     Some(c) => match &oldest {
                         Some((_, t)) => c.idle_since < *t,
@@ -852,7 +882,10 @@ mod tests {
     async fn reuses_the_backend_socket_of_the_same_key() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(4, 1_000, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
         let key = PoolKey::new("team-a", &cred);
 
         let conn = pool.acquire(&key, &cred).await.expect("first dial");
@@ -870,7 +903,10 @@ mod tests {
     async fn a_different_tenant_never_reuses_the_socket() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(4, 1_000, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
         let a = PoolKey::new("team-a", &cred);
         let b = PoolKey::new("team-b", &cred);
         let conn = pool.acquire(&a, &cred).await.expect("dial");
@@ -884,7 +920,10 @@ mod tests {
     async fn capacity_denies_after_the_acquire_timeout() {
         let (port, _mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new_unrestricted_for_test(cfg(1, 150, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(1, 150, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
         let key = PoolKey::new("team-a", &cred);
         let held = pool.acquire(&key, &cred).await.expect("first");
 
@@ -913,8 +952,7 @@ mod tests {
         let cred = tcp(port);
         let mut pool_cfg = cfg(4, 200, 30_000, 60_000);
         pool_cfg.max_connections_per_tenant = Some(2);
-        let pool =
-            ConnectionPool::new_unrestricted_for_test(pool_cfg, Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(pool_cfg, Duration::from_secs(2));
         let hog = PoolKey::new("team-a", &cred);
         let victim_key = PoolKey::new("team-b", &cred);
 
@@ -956,8 +994,7 @@ mod tests {
         let cred = tcp(port);
         let mut pool_cfg = cfg(4, 200, 30_000, 60_000);
         pool_cfg.max_connections_per_tenant = Some(2);
-        let pool =
-            ConnectionPool::new_unrestricted_for_test(pool_cfg, Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(pool_cfg, Duration::from_secs(2));
         let key = PoolKey::new("team-a", &cred);
 
         // Park both share sockets idle (held concurrently first, so
@@ -974,47 +1011,177 @@ mod tests {
         pool.checkin(reused, CLEAN).await;
 
         // A new pool key (other database) of the same tenant is a new
-        // socket: the parked idle sockets count against the share.
+        // socket. The parked idle sockets count against the share, so
+        // the tenant reclaims its own oldest idle socket instead of
+        // queueing until `acquire_timeout_ms`.
         let mut other_db = cred.clone();
         other_db.database = "other".into();
         let other_key = PoolKey::new("team-a", &other_db);
+        let started = Instant::now();
+        let other1 = pool
+            .acquire(&other_key, &other_db)
+            .await
+            .expect("own idle socket under another key is reclaimed");
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "reclaiming an own idle socket must not wait for the deadline"
+        );
+        assert_eq!(mock.accepted(), 3);
+        assert_eq!(pool.tenant_live_count("team-a"), 2, "the share still holds");
+        let other2 = pool
+            .acquire(&other_key, &other_db)
+            .await
+            .expect("second own idle socket is reclaimed too");
+        assert_eq!(mock.accepted(), 4);
+        assert_eq!(pool.tenant_live_count("team-a"), 2);
+
+        // With nothing left idle the share is exhausted by in-use
+        // sockets: the next acquisition is denied without a dial.
         match pool.acquire(&other_key, &other_db).await {
             Err(AcquireError::Timeout) => {}
             Err(other) => panic!("want tenant-quota timeout, got {:?}", other),
-            Ok(_) => panic!("parked sockets must count toward the tenant share"),
+            Ok(_) => panic!("a tenant must never exceed its share"),
         }
-        assert_eq!(mock.accepted(), 2, "denied acquisition must not dial");
+        assert_eq!(mock.accepted(), 4, "denied acquisition must not dial");
 
         // Another tenant still dials freely.
         let victim_key = PoolKey::new("team-b", &cred);
         pool.acquire(&victim_key, &cred).await.expect("victim dial");
-        assert_eq!(mock.accepted(), 3);
+        assert_eq!(mock.accepted(), 5);
+        drop(other1);
+        drop(other2);
+    }
+
+    /// Reclaiming a capped tenant's idle socket must only ever close
+    /// that tenant's sockets, never another tenant's parked ones.
+    #[tokio::test]
+    async fn a_capped_tenant_never_evicts_another_tenants_idle_socket() {
+        let (port, mock) = mock_backend().await;
+        let cred = tcp(port);
+        let mut pool_cfg = cfg(4, 150, 30_000, 60_000);
+        pool_cfg.max_connections_per_tenant = Some(1);
+        let pool = ConnectionPool::new_unrestricted_for_test(pool_cfg, Duration::from_secs(2));
+        let a = PoolKey::new("team-a", &cred);
+        let b = PoolKey::new("team-b", &cred);
+        let held = pool.acquire(&a, &cred).await.expect("a dial");
+        pool.checkin(pool.acquire(&b, &cred).await.expect("b dial"), CLEAN)
+            .await;
+        assert_eq!(mock.accepted(), 2);
+
+        let mut other_db = cred.clone();
+        other_db.database = "other".into();
+        let a_other = PoolKey::new("team-a", &other_db);
+        match pool.acquire(&a_other, &other_db).await {
+            Err(AcquireError::Timeout) => {}
+            Err(other) => panic!("want tenant-quota timeout, got {:?}", other),
+            Ok(_) => panic!("team-a holds its whole share in use"),
+        }
+        assert_eq!(mock.accepted(), 2, "denied acquisition must not dial");
+        assert_eq!(
+            pool.tenant_live_count("team-b"),
+            1,
+            "team-b's idle socket survives"
+        );
+        pool.acquire(&b, &cred)
+            .await
+            .expect("team-b reuses its parked socket");
+        assert_eq!(mock.accepted(), 2);
+        drop(held);
+    }
+
+    /// A tenant under its share that finds the global pool full must
+    /// queue quietly. Rolling back its unused tenant reservation used
+    /// to notify every queued acquisition, each of which did the same,
+    /// so two or more waiters spun in a hot loop until the deadline.
+    #[tokio::test]
+    async fn waiters_on_a_full_pool_do_not_wake_each_other() {
+        let (port, _mock) = mock_backend().await;
+        let cred = tcp(port);
+        let mut pool_cfg = cfg(2, 300, 30_000, 60_000);
+        pool_cfg.max_connections_per_tenant = Some(2);
+        let pool = ConnectionPool::new_unrestricted_for_test(pool_cfg, Duration::from_secs(2));
+        let hog = PoolKey::new("team-a", &cred);
+        let held1 = pool.acquire(&hog, &cred).await.expect("hog 1");
+        let held2 = pool.acquire(&hog, &cred).await.expect("hog 2");
+        let before = pool
+            .acquire_rounds
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        // Three tenants, each far under its share, queue on the full pool.
+        let waiters: Vec<_> = ["team-b", "team-c", "team-d"]
+            .into_iter()
+            .map(|tenant| {
+                let pool = Arc::clone(&pool);
+                let key = PoolKey::new(tenant, &cred);
+                let cred = cred.clone();
+                tokio::spawn(async move { pool.acquire(&key, &cred).await.map(|_| ()) })
+            })
+            .collect();
+        for waiter in waiters {
+            assert_eq!(waiter.await.unwrap(), Err(AcquireError::Timeout));
+        }
+        let rounds = pool
+            .acquire_rounds
+            .load(std::sync::atomic::Ordering::Relaxed)
+            - before;
+        assert!(
+            rounds <= 9,
+            "queued acquisitions must sleep until a real release, not spin: {rounds} rounds"
+        );
+        drop(held1);
+        drop(held2);
     }
 
     #[test]
     fn per_tenant_share_defaults_to_half_the_pool() {
-        assert_eq!(cfg(8, 100, 100, 1_000).effective_max_connections_per_tenant(), 4);
-        assert_eq!(cfg(4, 100, 100, 1_000).effective_max_connections_per_tenant(), 2);
-        assert_eq!(cfg(3, 100, 100, 1_000).effective_max_connections_per_tenant(), 2);
-        assert_eq!(cfg(2, 100, 100, 1_000).effective_max_connections_per_tenant(), 1);
-        assert_eq!(cfg(1, 100, 100, 1_000).effective_max_connections_per_tenant(), 1);
+        assert_eq!(
+            cfg(8, 100, 100, 1_000).effective_max_connections_per_tenant(),
+            4
+        );
+        assert_eq!(
+            cfg(4, 100, 100, 1_000).effective_max_connections_per_tenant(),
+            2
+        );
+        assert_eq!(
+            cfg(3, 100, 100, 1_000).effective_max_connections_per_tenant(),
+            2
+        );
+        assert_eq!(
+            cfg(2, 100, 100, 1_000).effective_max_connections_per_tenant(),
+            1
+        );
+        assert_eq!(
+            cfg(1, 100, 100, 1_000).effective_max_connections_per_tenant(),
+            1
+        );
 
         let mut explicit = cfg(8, 100, 100, 1_000);
         explicit.max_connections_per_tenant = Some(3);
         assert_eq!(explicit.effective_max_connections_per_tenant(), 3);
         explicit.max_connections_per_tenant = Some(8);
-        explicit.validate().expect("share equal to the pool validates");
+        explicit
+            .validate()
+            .expect("share equal to the pool validates");
         explicit.max_connections_per_tenant = Some(9);
-        assert!(explicit.validate().is_err(), "share above the pool is a typo");
+        assert!(
+            explicit.validate().is_err(),
+            "share above the pool is a typo"
+        );
         explicit.max_connections_per_tenant = Some(0);
-        assert!(explicit.validate().is_err(), "zero share would deny everyone");
+        assert!(
+            explicit.validate().is_err(),
+            "zero share would deny everyone"
+        );
     }
 
     #[tokio::test]
     async fn a_queued_acquire_is_served_when_the_socket_returns() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new_unrestricted_for_test(cfg(1, 2_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(1, 2_000, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
         let key = PoolKey::new("team-a", &cred);
         let held = pool.acquire(&key, &cred).await.expect("first");
 
@@ -1034,7 +1201,10 @@ mod tests {
     async fn a_socket_that_dies_while_idle_is_replaced() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(4, 1_000, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
         let key = PoolKey::new("team-a", &cred);
         pool.checkin(pool.acquire(&key, &cred).await.expect("dial"), CLEAN)
             .await;
@@ -1062,7 +1232,8 @@ mod tests {
         idle_pool.acquire(&key, &cred).await.expect("redial");
         assert_eq!(mock.accepted(), 2, "idle_timeout_ms reclaimed the socket");
 
-        let lifetime_pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 60_000, 120), io);
+        let lifetime_pool =
+            ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 60_000, 120), io);
         lifetime_pool
             .checkin(
                 lifetime_pool.acquire(&key, &cred).await.expect("dial"),
@@ -1079,7 +1250,10 @@ mod tests {
     async fn a_failed_reset_discards_the_socket() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(4, 1_000, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
         let key = PoolKey::new("team-a", &cred);
         let conn = pool.acquire(&key, &cred).await.expect("dial");
         mock.fail_reset(true);
@@ -1096,7 +1270,10 @@ mod tests {
     async fn a_dirty_boundary_is_never_pooled() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(4, 1_000, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
         let key = PoolKey::new("team-a", &cred);
         let conn = pool.acquire(&key, &cred).await.expect("dial");
         pool.checkin(conn, Checkin::discard()).await;
@@ -1109,7 +1286,10 @@ mod tests {
     async fn another_keys_idle_socket_is_evicted_for_capacity() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new_unrestricted_for_test(cfg(1, 200, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(1, 200, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
         let a = PoolKey::new("team-a", &cred);
         let b = PoolKey::new("team-b", &cred);
         pool.checkin(pool.acquire(&a, &cred).await.expect("dial a"), CLEAN)
@@ -1123,7 +1303,10 @@ mod tests {
     async fn revoked_tenants_lose_their_idle_sockets() {
         let (port, mock) = mock_backend().await;
         let cred = tcp(port);
-        let pool = ConnectionPool::new_unrestricted_for_test(cfg(4, 1_000, 30_000, 60_000), Duration::from_secs(2));
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(4, 1_000, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
         let key = PoolKey::new("team-a", &cred);
         pool.checkin(pool.acquire(&key, &cred).await.expect("dial"), CLEAN)
             .await;
