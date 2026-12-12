@@ -16,7 +16,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::dns::{self, Decision, ParseError, Query};
@@ -35,10 +35,47 @@ pub struct Config {
 }
 
 const MAX_FORWARDS: usize = 256;
+/// Process-wide connection budget shared by every network's listeners.
 const MAX_CONNECTIONS: usize = 4096;
+/// Per-network share of the process budget. Reserving a quarter of the total
+/// per network means one tenant's containers can saturate their own gateway
+/// without taking the permits the other networks need, so four networks can
+/// still be served in full at the same time.
+const MAX_CONNECTIONS_PER_NETWORK: usize = MAX_CONNECTIONS / 4;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
 const TCP_DNS_IDLE: Duration = Duration::from_secs(10);
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// A network's share of the process-wide connection budget.
+///
+/// `serve_http` and `serve_dns_tcp` admit an accepted connection only when
+/// both this network's semaphore and the process semaphore have a free
+/// permit. A network that exhausts its own share is refused, and its
+/// refused connections never consume process permits, so it cannot stop the
+/// other networks' listeners.
+pub struct ConnectionBudget {
+    process: Arc<Semaphore>,
+    network: Arc<Semaphore>,
+}
+
+/// Held for the life of one accepted connection; releases both permits.
+struct ConnectionPermit {
+    _process: OwnedSemaphorePermit,
+    _network: OwnedSemaphorePermit,
+}
+
+impl ConnectionBudget {
+    /// Take the network share first: a network at its own limit must not
+    /// spend process permits that other networks draw from.
+    fn try_acquire(&self) -> Option<ConnectionPermit> {
+        let network = Arc::clone(&self.network).try_acquire_owned().ok()?;
+        let process = Arc::clone(&self.process).try_acquire_owned().ok()?;
+        Some(ConnectionPermit {
+            _process: process,
+            _network: network,
+        })
+    }
+}
 
 pub struct Shared {
     index: RwLock<Arc<Index>>,
@@ -56,6 +93,19 @@ impl Shared {
             upstreams,
             forwards: Arc::new(Semaphore::new(MAX_FORWARDS)),
             connections: Arc::new(Semaphore::new(MAX_CONNECTIONS)),
+        }
+    }
+
+    /// A fresh budget for one network, layered on the shared process budget.
+    /// The budget lives as long as that network's listeners.
+    pub fn budget(&self) -> ConnectionBudget {
+        self.budget_with(MAX_CONNECTIONS_PER_NETWORK)
+    }
+
+    fn budget_with(&self, per_network: usize) -> ConnectionBudget {
+        ConnectionBudget {
+            process: Arc::clone(&self.connections),
+            network: Arc::new(Semaphore::new(per_network)),
         }
     }
 
@@ -224,7 +274,12 @@ async fn dns_tcp_connection(
     }
 }
 
-pub async fn serve_dns_tcp(listener: TcpListener, gateway: Ipv4Addr, shared: Arc<Shared>) {
+pub async fn serve_dns_tcp(
+    listener: TcpListener,
+    gateway: Ipv4Addr,
+    shared: Arc<Shared>,
+    budget: Arc<ConnectionBudget>,
+) {
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             continue;
@@ -232,7 +287,8 @@ pub async fn serve_dns_tcp(listener: TcpListener, gateway: Ipv4Addr, shared: Arc
         let Some(peer) = peer_v4(peer) else {
             continue;
         };
-        let Ok(permit) = shared.connections.clone().try_acquire_owned() else {
+        let Some(permit) = budget.try_acquire() else {
+            tracing::debug!(%gateway, "network connection limit reached, dropping dns tcp");
             continue;
         };
         let shared = shared.clone();
@@ -243,7 +299,12 @@ pub async fn serve_dns_tcp(listener: TcpListener, gateway: Ipv4Addr, shared: Arc
     }
 }
 
-pub async fn serve_http(listener: TcpListener, gateway: Ipv4Addr, shared: Arc<Shared>) {
+pub async fn serve_http(
+    listener: TcpListener,
+    gateway: Ipv4Addr,
+    shared: Arc<Shared>,
+    budget: Arc<ConnectionBudget>,
+) {
     loop {
         let Ok((stream, peer)) = listener.accept().await else {
             continue;
@@ -251,7 +312,8 @@ pub async fn serve_http(listener: TcpListener, gateway: Ipv4Addr, shared: Arc<Sh
         let Some(peer) = peer_v4(peer) else {
             continue;
         };
-        let Ok(permit) = shared.connections.clone().try_acquire_owned() else {
+        let Some(permit) = budget.try_acquire() else {
+            tracing::debug!(%gateway, "network connection limit reached, dropping http");
             continue;
         };
         let shared = shared.clone();
@@ -277,6 +339,8 @@ pub async fn serve_http(listener: TcpListener, gateway: Ipv4Addr, shared: Arc<Sh
 struct Listeners {
     dns: Vec<JoinHandle<()>>,
     http: Option<JoinHandle<()>>,
+    /// Shared by this network's DNS-TCP and HTTP listeners.
+    budget: Arc<ConnectionBudget>,
     /// Last distinct HTTP bind error already logged for this network.
     http_error: Option<String>,
 }
@@ -298,23 +362,38 @@ async fn bind_dns(
     gateway: Ipv4Addr,
     config: &Config,
     shared: &Arc<Shared>,
-) -> std::io::Result<Vec<JoinHandle<()>>> {
+) -> std::io::Result<(Vec<JoinHandle<()>>, Arc<ConnectionBudget>)> {
     let dns_addr = SocketAddrV4::new(gateway, config.dns_port);
     let udp = UdpSocket::bind(dns_addr).await?;
     let tcp = TcpListener::bind(dns_addr).await?;
-    Ok(vec![
-        tokio::spawn(serve_dns_udp(udp, gateway, shared.clone())),
-        tokio::spawn(serve_dns_tcp(tcp, gateway, shared.clone())),
-    ])
+    let budget = Arc::new(shared.budget());
+    Ok((
+        vec![
+            tokio::spawn(serve_dns_udp(udp, gateway, shared.clone())),
+            tokio::spawn(serve_dns_tcp(
+                tcp,
+                gateway,
+                shared.clone(),
+                Arc::clone(&budget),
+            )),
+        ],
+        budget,
+    ))
 }
 
 async fn bind_http(
     gateway: Ipv4Addr,
     config: &Config,
     shared: &Arc<Shared>,
+    budget: Arc<ConnectionBudget>,
 ) -> std::io::Result<JoinHandle<()>> {
     let http = TcpListener::bind(SocketAddrV4::new(gateway, config.http_port)).await?;
-    Ok(tokio::spawn(serve_http(http, gateway, shared.clone())))
+    Ok(tokio::spawn(serve_http(
+        http,
+        gateway,
+        shared.clone(),
+        budget,
+    )))
 }
 
 fn read_map(path: &std::path::Path) -> Result<Option<Vec<u8>>, String> {
@@ -367,7 +446,7 @@ pub async fn run(config: Config, shutdown: impl std::future::Future<Output = ()>
         for gateway in index.by_gateway.keys() {
             if !listeners.contains_key(gateway) {
                 match bind_dns(*gateway, &config, &shared).await {
-                    Ok(dns) => {
+                    Ok((dns, budget)) => {
                         tracing::info!(%gateway, port = config.dns_port, "gateway dns listening");
                         dns_errors.remove(gateway);
                         listeners.insert(
@@ -375,6 +454,7 @@ pub async fn run(config: Config, shutdown: impl std::future::Future<Output = ()>
                             Listeners {
                                 dns,
                                 http: None,
+                                budget,
                                 http_error: None,
                             },
                         );
@@ -404,7 +484,7 @@ pub async fn run(config: Config, shutdown: impl std::future::Future<Output = ()>
             if set.http.is_some() {
                 continue;
             }
-            match bind_http(*gateway, &config, &shared).await {
+            match bind_http(*gateway, &config, &shared, Arc::clone(&set.budget)).await {
                 Ok(http) => {
                     tracing::info!(%gateway, port = config.http_port, "gateway http listening");
                     set.http = Some(http);
@@ -703,7 +783,12 @@ mod tests {
         let shared = loopback_shared(dir.path().to_path_buf(), vec![]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_http(listener, Ipv4Addr::LOCALHOST, shared));
+        tokio::spawn(serve_http(
+            listener,
+            Ipv4Addr::LOCALHOST,
+            Arc::clone(&shared),
+            Arc::new(shared.budget()),
+        ));
 
         let send = |host: &'static str| async move {
             let stream = TcpStream::connect(addr).await.unwrap();
@@ -742,7 +827,12 @@ mod tests {
         let shared = loopback_shared(dir.path().to_path_buf(), vec![]);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(serve_http(listener, Ipv4Addr::LOCALHOST, shared.clone()));
+        tokio::spawn(serve_http(
+            listener,
+            Ipv4Addr::LOCALHOST,
+            Arc::clone(&shared),
+            Arc::new(shared.budget()),
+        ));
 
         let send = || async move {
             let stream = TcpStream::connect(addr).await.unwrap();
@@ -768,5 +858,153 @@ mod tests {
             .clear();
         shared.set_index(index);
         assert_eq!(send().await, 403);
+    }
+
+    /// First four bytes of the first DNS answer over TCP, or `None` when the
+    /// gateway closes the connection without replying (refused).
+    async fn dns_tcp_answer(addr: SocketAddr) -> Option<Vec<u8>> {
+        let packet = query("redis.internal", dns::TYPE_A);
+        let attempt = async {
+            let mut stream = TcpStream::connect(addr).await.ok()?;
+            stream
+                .write_all(&(packet.len() as u16).to_be_bytes())
+                .await
+                .ok()?;
+            stream.write_all(&packet).await.ok()?;
+            let len = stream.read_u16().await.ok()? as usize;
+            let mut reply = vec![0u8; len];
+            stream.read_exact(&mut reply).await.ok()?;
+            Some(reply[len - 4..].to_vec())
+        };
+        tokio::time::timeout(Duration::from_secs(2), attempt)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// Status code of one HTTP/1.1 exchange, or `None` when the gateway
+    /// closes the connection without answering (refused).
+    async fn http_status(addr: SocketAddr) -> Option<u16> {
+        let mut stream = TcpStream::connect(addr).await.ok()?;
+        stream
+            .write_all(b"GET / HTTP/1.1\r\nHost: web.internal\r\nConnection: close\r\n\r\n")
+            .await
+            .ok()?;
+        let mut head = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut head))
+            .await
+            .ok()?
+            .ok()?;
+        std::str::from_utf8(&head[9..12]).ok()?.parse().ok()
+    }
+
+    /// A network's share of the process budget is bounded, so the permits it
+    /// leaves behind are enough for the other networks.
+    #[test]
+    fn one_network_cannot_spend_the_whole_process_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(dir.path().to_path_buf(), vec![]);
+
+        let attacker = shared.budget();
+        let mut held = Vec::new();
+        while let Some(permit) = attacker.try_acquire() {
+            held.push(permit);
+        }
+        assert_eq!(held.len(), MAX_CONNECTIONS_PER_NETWORK);
+        assert!(
+            attacker.try_acquire().is_none(),
+            "the network share is capped"
+        );
+
+        let victim = shared.budget();
+        let mut victim_held = Vec::new();
+        while let Some(permit) = victim.try_acquire() {
+            victim_held.push(permit);
+        }
+        assert_eq!(victim_held.len(), MAX_CONNECTIONS_PER_NETWORK);
+
+        // The process budget still bounds the cell: the two remaining shares
+        // are handed out in full, then a fifth network is refused.
+        let mut more = Vec::new();
+        for _ in 0..(MAX_CONNECTIONS / MAX_CONNECTIONS_PER_NETWORK) {
+            let budget = shared.budget();
+            let mut network_held = Vec::new();
+            while let Some(permit) = budget.try_acquire() {
+                network_held.push(permit);
+            }
+            more.push(network_held);
+        }
+        let total: usize = held.len()
+            + victim_held.len()
+            + more.iter().map(|network| network.len()).sum::<usize>();
+        assert_eq!(total, MAX_CONNECTIONS);
+        assert!(
+            shared.budget().try_acquire().is_none(),
+            "the process budget is bounded"
+        );
+    }
+
+    /// The dummy tenant's containers fill their network's budget. That
+    /// network's listeners then drop new connections before serving them,
+    /// while a second network sharing the process budget keeps answering on
+    /// both transports.
+    #[tokio::test]
+    async fn saturated_network_budget_only_stops_its_own_listeners() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = loopback_shared(dir.path().to_path_buf(), vec![]);
+
+        // One permit per network keeps the reproduction cheap; production
+        // uses `MAX_CONNECTIONS_PER_NETWORK`.
+        let attacker = Arc::new(shared.budget_with(1));
+        let _held = attacker
+            .try_acquire()
+            .expect("the first connection fits the network share");
+        let victim = Arc::new(shared.budget_with(1));
+
+        let attacker_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_http_addr = attacker_http.local_addr().unwrap();
+        tokio::spawn(serve_http(
+            attacker_http,
+            Ipv4Addr::LOCALHOST,
+            Arc::clone(&shared),
+            Arc::clone(&attacker),
+        ));
+        let attacker_dns = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let attacker_dns_addr = attacker_dns.local_addr().unwrap();
+        tokio::spawn(serve_dns_tcp(
+            attacker_dns,
+            Ipv4Addr::LOCALHOST,
+            Arc::clone(&shared),
+            Arc::clone(&attacker),
+        ));
+
+        let victim_http = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let victim_http_addr = victim_http.local_addr().unwrap();
+        tokio::spawn(serve_http(
+            victim_http,
+            Ipv4Addr::LOCALHOST,
+            Arc::clone(&shared),
+            Arc::clone(&victim),
+        ));
+        let victim_dns = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let victim_dns_addr = victim_dns.local_addr().unwrap();
+        tokio::spawn(serve_dns_tcp(
+            victim_dns,
+            Ipv4Addr::LOCALHOST,
+            Arc::clone(&shared),
+            Arc::clone(&victim),
+        ));
+
+        // Saturated tenant: refused before the request is handled.
+        assert_eq!(http_status(attacker_http_addr).await, None);
+        assert_eq!(dns_tcp_answer(attacker_dns_addr).await, None);
+
+        // Other tenant: still admitted through the shared process budget
+        // (502 = this fixture has no of-host ingress socket).
+        assert_eq!(http_status(victim_http_addr).await, Some(502));
+        assert_eq!(
+            dns_tcp_answer(victim_dns_addr).await,
+            Some(vec![10, 200, 0, 4])
+        );
     }
 }
