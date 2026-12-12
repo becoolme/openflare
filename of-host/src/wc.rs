@@ -655,18 +655,12 @@ impl Store {
             }
             let age = now.duration_since(entry.stored_at).unwrap_or_default();
             let has_swr = entry.swr_for > Duration::ZERO;
-            if age >= entry.fresh_for && has_swr {
-                if age < entry.fresh_for + entry.swr_for {
-                    return Lookup::Updating(entry.clone());
-                }
-                if entry.no_cache {
-                    inner.remove(&key);
-                    return Lookup::Expired;
-                }
-            }
             if entry.no_cache {
                 inner.remove(&key);
                 return Lookup::Expired;
+            }
+            if age >= entry.fresh_for && has_swr && age < entry.fresh_for + entry.swr_for {
+                return Lookup::Updating(entry.clone());
             }
             if age >= entry.fresh_for {
                 if age < entry.fresh_for + entry.stale_for {
@@ -1773,7 +1767,7 @@ mod tests {
     }
 
     #[test]
-    fn no_cache_with_swr_serves_stale_while_updating() {
+    fn no_cache_with_swr_is_never_served_stale() {
         let store = Store::new();
         let base = "swr-nc\u{1f}w\u{1f}v\u{1f}default\u{1f}/x?";
         let entry = Entry {
@@ -1793,12 +1787,13 @@ mod tests {
         assert!(store.put(base, entry));
         assert!(matches!(
             store.get(base, &HeaderMap::new(), now()),
-            Lookup::Updating(_)
-        ));
-        assert!(matches!(
-            store.get(base, &HeaderMap::new(), now() + Duration::from_secs(10)),
             Lookup::Expired
         ));
+        assert_eq!(
+            store.stats().0,
+            0,
+            "no-cache entry dropped before stale serving"
+        );
     }
 
     #[tokio::test]

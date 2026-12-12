@@ -125,6 +125,75 @@ test("fetch() non-POST / bad JSON / oversized fail typed, no backend hit", async
   assert.equal(requests.length, 0);
 });
 
+test("fetch() pathological stream is bounded: drain cap cancels it, no backend hit", async () => {
+  // Regression (#679): the old path buffered the whole body via
+  // request.text() and only then checked the 256 KiB cap, so a body
+  // that never ends exhausted the shared facade instead of being
+  // refused. The bounded drain must cancel at its drain cap
+  // (4 * 256 KiB) and return LIMIT_EXCEEDED long before EOF.
+  const { transport, requests } = pg();
+  let cancelled = false;
+  let sent = 0;
+  const stream = new ReadableStream({
+    pull(controller) {
+      const chunk = new Uint8Array(64 * 1024).fill(120);
+      sent += chunk.byteLength;
+      controller.enqueue(chunk);
+      // never closes - a garbage producer
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  const resp = await transport.fetch(
+    new Request("https://x/sql", { method: "POST", body: stream, duplex: "half" }),
+  );
+  assert.equal(resp.status, 422);
+  assert.equal((await resp.json()).error.code, "BINDING_LIMIT_EXCEEDED");
+  assert.equal(cancelled, true, "drain cap must cancel the remainder");
+  assert.ok(
+    sent <= 4 * 256 * 1024 + 64 * 1024,
+    `stream produced ${sent} bytes before refusal, expected a bounded drain`,
+  );
+  assert.equal(requests.length, 0);
+});
+
+test("fetch() oversized streaming body is drained then refused, no backend hit", async () => {
+  const { transport, requests } = pg();
+  let closed = false;
+  let sent = 0;
+  const total = 256 * 1024 + 4096;
+  const stream = new ReadableStream({
+    pull(controller) {
+      const n = Math.min(4096, total - sent);
+      sent += n;
+      controller.enqueue(new Uint8Array(n).fill(120));
+      if (sent >= total) {
+        closed = true;
+        controller.close();
+      }
+    },
+  });
+  const resp = await transport.fetch(
+    new Request("https://x/sql", { method: "POST", body: stream, duplex: "half" }),
+  );
+  assert.equal(resp.status, 422);
+  assert.equal((await resp.json()).error.code, "BINDING_LIMIT_EXCEEDED");
+  assert.equal(closed, true, "stream must be drained to EOF before the refusal");
+  assert.equal(requests.length, 0);
+});
+
+test("fetch() body exactly at the 256 KiB cap is accepted", async () => {
+  const { transport, requests } = pg();
+  const json = JSON.stringify({ query: "select 1", params: [] });
+  const body = json + " ".repeat(256 * 1024 - json.length);
+  const resp = await transport.fetch(
+    new Request("https://x/sql", { method: "POST", body }),
+  );
+  assert.equal(resp.status, 200);
+  assert.equal(requests.length, 1);
+});
+
 test("query param bounds are enforced (protocol errors)", async () => {
   const { transport, requests } = pg();
   await assertBindingError(

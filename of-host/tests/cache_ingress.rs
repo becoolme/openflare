@@ -366,3 +366,28 @@ async fn swr_serves_updating_then_background_refreshes() {
 
     h.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_cache_swr_refreshes_instead_of_serving_stale() {
+    let h = CacheHarness::new("v1", false).await;
+    let emit = (
+        "x-stub-emit-raw",
+        "cache-control: no-cache, max-age=1, stale-while-revalidate=60",
+    );
+
+    let (status, headers, cold) = http_get(h.addr(), "app.example.com", "/", &[emit]).await;
+    assert_eq!(status, 200);
+    assert_eq!(status_of(&headers), "MISS", "{headers:?}");
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+    let (status, headers, refreshed) = http_get(h.addr(), "app.example.com", "/", &[emit]).await;
+    assert_eq!(status, 200);
+    assert_eq!(status_of(&headers), "MISS", "{headers:?}");
+    assert_ne!(
+        refreshed, cold,
+        "no-cache must not replay the stored response from the SWR window"
+    );
+
+    h.stop().await;
+}
