@@ -2797,6 +2797,19 @@ new_classes=["KvCounter"]
   assert.equal(hyperdriveCredentialPuts.at(-1).user, 'app_user2')
   JSON.parse(await run(['hyperdrive', 'create', 'scratch-db', '--origin', 'postgres://db.internal:5432/scratch', '--user', 'scratch_user', '--profile', 'e2e'], 'scratch-pass\n'))
   assert.equal(JSON.parse(await run(['hyperdrive', 'delete', 'scratch-db', '--profile', 'e2e'])).deleted, true)
+  // A TLS-requiring sslmode survives validation and is forwarded verbatim;
+  // the old CLI rejected every query parameter, which left `prefer` (the
+  // plaintext-fallback default) as the only reachable upstream posture.
+  const tlsOrigin = 'postgres://db.example.com:5432/app?sslmode=verify-full'
+  const createdTls = JSON.parse(await run(['hyperdrive', 'create', 'tls-db', '--origin', tlsOrigin, '--user', 'app_user', '--profile', 'e2e'], 'tls-secret\n')).hyperdrive
+  assert.equal(createdTls.origin, tlsOrigin)
+  assert.equal(JSON.stringify(createdTls).includes('tls-secret'), false)
+  const requestsBeforeInvalidOrigins = requests.length
+  assert.match(await runErr(['hyperdrive', 'create', 'plain-db', '--origin', 'postgres://db.internal:5432/app?sslmode=disable', '--user', 'app_user', '--profile', 'e2e'], 'x'), /requires upstream TLS/)
+  assert.match(await runErr(['hyperdrive', 'create', 'unknown-db', '--origin', 'postgres://db.internal:5432/app?connect_timeout=10', '--user', 'app_user', '--profile', 'e2e'], 'x'), /query parameter "connect_timeout" is not supported/)
+  assert.match(await runErr(['hyperdrive', 'create', 'dup-db', '--origin', 'postgres://db.internal:5432/app?sslmode=disable&sslmode=verify-full', '--user', 'app_user', '--profile', 'e2e'], 'x'), /sslmode twice/)
+  assert.match(await runErr(['hyperdrive', 'create', 'pin-db', '--origin', 'postgres://db.internal:5432/app?sslmode=verify-full&sslrootcert=/etc/ssl/ca.crt', '--user', 'app_user', '--profile', 'e2e'], 'x'), /PEM certificate content/)
+  assert.equal(requests.length, requestsBeforeInvalidOrigins, 'a rejected origin must not reach the plane')
   const noCredentialResponse = await fetch(`http://127.0.0.1:${port}/api/v1/cells/local/hyperdrive`, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -2804,7 +2817,6 @@ new_classes=["KvCounter"]
   })
   assert.equal(noCredentialResponse.status, 201)
   assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://db.internal:5432/app', '--user', 'app_user', '--profile', 'e2e'], 'another-pass'), /Hyperdrive already exists/)
-  assert.match(await runErr(['hyperdrive', 'create', 'query-db', '--origin', 'postgres://db.internal:5432/app?sslmode=require', '--user', 'app_user', '--profile', 'e2e'], 'x'), /without query or fragment/)
   assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://user:pw@db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /must not embed credentials/)
   assert.match(await runErr(['hyperdrive', 'create', 'Bad', '--origin', 'postgres://db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /plane id shape/)
 
