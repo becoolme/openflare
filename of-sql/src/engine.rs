@@ -1510,8 +1510,16 @@ impl RusqliteEngine {
                 let mut rows: Vec<serde_json::Value> = Vec::new();
                 while let Some(row) = rows_cur.next().map_err(EngineError::Sqlite)? {
                     let mut r = Vec::with_capacity(cols.len());
+                    // Serialized headroom left for this row. BLOBs are
+                    // charged their worst-case expanded width below
+                    // before `value_to_json` builds the per-byte array,
+                    // so a large BLOB can never be amplified past the
+                    // statement budget on its way to the same check.
+                    let mut remaining = stmt_limit.saturating_sub(result_bytes);
                     for i in 0..cols.len() {
-                        r.push(value_to_json(row.get_ref(i)?)?);
+                        let (value, charged) = value_to_json(row.get_ref(i)?, remaining)?;
+                        remaining = remaining.saturating_sub(charged);
+                        r.push(value);
                     }
                     let row_value = format_row(format, &cols, r);
                     result_bytes = result_bytes.saturating_add(
@@ -2872,15 +2880,43 @@ fn dump_quote(text: &str) -> String {
     segments.join("||")
 }
 
-fn value_to_json(v: rusqlite::types::ValueRef) -> Result<serde_json::Value, EngineError> {
+/// Strict upper bound on the serialized width of a BLOB rendered in the
+/// D1/miniflare byte-array shape. Each byte is at most three decimal
+/// digits plus one separating comma, with the two array brackets, so
+/// `len * 4 + 2` covers every input (including the empty array `[]`).
+fn blob_json_max_bytes(len: usize) -> usize {
+    len.saturating_mul(4).saturating_add(2)
+}
+
+/// Convert one SQLite value into its wire JSON shape.
+///
+/// `budget` is the serialized headroom left for the rest of the row.
+/// A BLOB expands to one JSON number per byte, so its raw length is
+/// checked against `budget` *before* the array is materialized: a
+/// 32 MiB BLOB would otherwise build ~33.5 million `serde_json::Value`
+/// numbers (hundreds of megabytes of heap) only to be rejected by the
+/// serialized-size check afterwards. The returned `usize` is the width
+/// already charged against `budget` (zero for non-BLOB values, whose
+/// exact serialized length is counted after the row is built).
+fn value_to_json(
+    v: rusqlite::types::ValueRef,
+    budget: usize,
+) -> Result<(serde_json::Value, usize), EngineError> {
     Ok(match v {
-        rusqlite::types::ValueRef::Null => serde_json::Value::Null,
-        rusqlite::types::ValueRef::Integer(i) => serde_json::json!(i),
-        rusqlite::types::ValueRef::Real(f) => serde_json::json!(f),
-        rusqlite::types::ValueRef::Text(t) => serde_json::json!(String::from_utf8_lossy(t)),
+        rusqlite::types::ValueRef::Null => (serde_json::Value::Null, 0),
+        rusqlite::types::ValueRef::Integer(i) => (serde_json::json!(i), 0),
+        rusqlite::types::ValueRef::Real(f) => (serde_json::json!(f), 0),
+        rusqlite::types::ValueRef::Text(t) => (serde_json::json!(String::from_utf8_lossy(t)), 0),
         rusqlite::types::ValueRef::Blob(b) => {
             // miniflare convertRows: BLOB -> byte array
-            serde_json::json!(b.iter().map(|x| *x).collect::<Vec<u8>>())
+            let width = blob_json_max_bytes(b.len());
+            if width > budget {
+                return Err(EngineError::Message(D1_RESULT_TOO_LARGE.into()));
+            }
+            (
+                serde_json::json!(b.iter().map(|x| *x).collect::<Vec<u8>>()),
+                width,
+            )
         }
     })
 }
@@ -3861,5 +3897,44 @@ mod memory_pragma_tests {
         }
         let e = RusqliteEngine::open_immutable(&path, "db", 1, 1).unwrap();
         assert_memory_pragmas(&e);
+    }
+}
+
+#[cfg(test)]
+mod blob_budget_tests {
+    use super::*;
+
+    #[test]
+    fn blob_width_projection_is_a_strict_upper_bound() {
+        assert_eq!(blob_json_max_bytes(0), 2);
+        for len in [1usize, 2, 9, 255, 1024] {
+            let blob = vec![255u8; len];
+            let actual = serde_json::to_vec(&serde_json::json!(blob)).unwrap().len();
+            assert!(
+                blob_json_max_bytes(len) >= actual,
+                "projected {} < actual {actual} for {len} bytes",
+                blob_json_max_bytes(len)
+            );
+        }
+        // The issue's worst case: a maximum-length (32 MiB) BLOB cannot
+        // fit the 50 MB result cap once expanded, so the raw length is
+        // enough to reject it without building the number array.
+        assert!(blob_json_max_bytes(32 * 1024 * 1024) > D1_RESULT_MAX_BYTES);
+    }
+
+    #[test]
+    fn blob_over_budget_is_rejected_before_expansion() {
+        let blob = vec![0u8; 1024];
+        let err = value_to_json(rusqlite::types::ValueRef::Blob(&blob), 10).unwrap_err();
+        assert_eq!(err.wire_message(), D1_RESULT_TOO_LARGE);
+    }
+
+    #[test]
+    fn blob_within_budget_is_charged_its_projected_width() {
+        let blob = vec![0u8, 1, 2, 255];
+        let (value, charged) =
+            value_to_json(rusqlite::types::ValueRef::Blob(&blob), usize::MAX).unwrap();
+        assert_eq!(value, serde_json::json!([0, 1, 2, 255]));
+        assert_eq!(charged, blob_json_max_bytes(blob.len()));
     }
 }

@@ -207,6 +207,21 @@ fn oversized_query_result_is_rejected_with_the_documented_text() {
 }
 
 #[test]
+fn oversized_blob_result_is_rejected_from_its_raw_length() {
+    // A BLOB is rendered as one JSON number per byte. The old path built
+    // that array first and only then compared the serialized row with the
+    // 50 MB cap, so a just-under-SQLITE_LIMIT_LENGTH BLOB expanded to
+    // ~33.5 million numbers (hundreds of MB of heap) before failing here.
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    let sql = format!("SELECT zeroblob({}) AS b", 32 * 1024 * 1024 - 1);
+    let err = e
+        .query_batch_sync(&[stmt(&sql)], &ctx(), ResultsFormat::ArrayOfObjects)
+        .unwrap_err();
+    assert_eq!(err.wire_message(), D1_RESULT_TOO_LARGE);
+}
+
+#[test]
 fn batch_result_cap_is_cumulative_across_statements() {
     // The 50 MB response limit bounds the whole batch response, not
     // each statement: two statements that each fit under the
