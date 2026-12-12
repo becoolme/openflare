@@ -20,11 +20,14 @@ use crate::purge::PurgeOutcome;
 /// CF caps: vectors per insert/upsert batch, vector id, metadata blob.
 pub const MAX_VECTORS_PER_BATCH: usize = 1000;
 /// Default per-index vector-count cap. Operators may tune it in the
-/// provider config; every exact scan and mutation enforces the bound.
+/// provider config; insert/upsert enforce it (growth only).
 pub const DEFAULT_MAX_VECTORS_PER_INDEX: u64 = 100_000;
 /// Default per-index logical byte cap (id + namespace + metadata +
-/// vector bytes). This bounds both disk growth and exact-scan work.
-pub const DEFAULT_MAX_VECTOR_BYTES_PER_INDEX: u64 = 64 * 1024 * 1024;
+/// vector bytes), enforced on insert/upsert. Sized so a full default-count
+/// index at Cloudflare's largest dimension (1536) with maximal ids,
+/// namespaces and metadata still fits: the count cap, not the byte cap, is
+/// the binding limit for realistic indexes.
+pub const DEFAULT_MAX_VECTOR_BYTES_PER_INDEX: u64 = 1024 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 64;
 const MAX_META_BYTES: usize = 1024;
 const MAX_NAMESPACE_BYTES: usize = 63;
@@ -803,12 +806,6 @@ impl Index {
             && ns.is_none()
             && filter.is_none()
             && top_k <= MAX_VEC0_K;
-        if !use_vec0 {
-            // Refuse legacy/oversized indexes before vectorId lookup or
-            // candidate scanning. The usage probe itself scans at most
-            // max_vectors + 1 rows.
-            enforce_index_limits(&self.conn, self.max_vectors, self.max_bytes)?;
-        }
         // Resolve the query vector: raw `vector` or `vectorId` lookup.
         let qvec = if let Some(q) = parsed.get("vector") {
             parse_vec(q, self.dims)?
@@ -1648,7 +1645,17 @@ mod tests {
     }
 
     #[test]
-    fn exact_scan_rejects_existing_index_above_count_or_byte_cap() {
+    fn default_byte_cap_admits_a_full_index_at_max_dimensions() {
+        // Cloudflare's largest index dimension, with every per-row field at
+        // its cap. The byte default must not be stricter than the count cap.
+        const CF_MAX_DIMS: u64 = 1536;
+        let max_row =
+            CF_MAX_DIMS * 4 + (MAX_ID_BYTES + MAX_NAMESPACE_BYTES + MAX_META_BYTES) as u64;
+        assert!(DEFAULT_MAX_VECTORS_PER_INDEX * max_row <= DEFAULT_MAX_VECTOR_BYTES_PER_INDEX);
+    }
+
+    #[test]
+    fn oversized_existing_index_stays_queryable_but_cannot_grow() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("vx");
         {
@@ -1657,8 +1664,8 @@ mod tests {
                 insert(
                     &store,
                     json!([
-                        {"id":"a","values":[1.0,0.0,0.0]},
-                        {"id":"b","values":[0.0,1.0,0.0]}
+                        {"id":"a","values":[1.0,0.0,0.0],"metadata":{"g":"x"}},
+                        {"id":"b","values":[0.0,1.0,0.0],"metadata":{"g":"x"}}
                     ]),
                 )
                 .0,
@@ -1670,21 +1677,61 @@ mod tests {
             let store = VectorizeStore::new(root.clone())
                 .unwrap()
                 .with_index_limits(max_vectors, max_bytes);
-            let (s, e) = store.op(
+            // Exact (filtered, dot-free) queries still answer: the scan is
+            // streamed into a bounded top-k heap.
+            let (s, out) = store.op(
                 "t1",
                 "abcdefghijklmnopqrstuvwxyz",
                 3,
                 "cosine",
                 "query",
                 &body(json!({
-                    "vectorId":"missing",
+                    "vector":[1.0,0.0,0.0],
                     "topK":1,
-                    "filter":{},
+                    "filter":{"g":{"$eq":"x"}},
                 })),
+            );
+            assert_eq!(s, 200, "{out}");
+            assert_eq!(out["matches"][0]["id"], "a");
+
+            // Growth is refused, including an upsert while still over cap.
+            let (s, e) = insert(&store, json!([{"id":"c","values":[0.0,0.0,1.0]}]));
+            assert_eq!(s, 400);
+            assert_eq!(e["code"], 3014);
+            let (s, e) = store.op(
+                "t1",
+                "abcdefghijklmnopqrstuvwxyz",
+                3,
+                "cosine",
+                "upsert",
+                &body(json!({"vectors":[{"id":"a","values":[0.5,0.0,0.0]}]})),
             );
             assert_eq!(s, 400);
             assert_eq!(e["code"], 3014);
         }
+
+        // Deletes always work, so the tenant can shrink back under the cap.
+        let store = VectorizeStore::new(root.clone())
+            .unwrap()
+            .with_index_limits(1, 1024 * 1024);
+        let (s, _) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "deleteByIds",
+            &body(json!({"ids":["b"]})),
+        );
+        assert_eq!(s, 200);
+        let (s, _) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "upsert",
+            &body(json!({"vectors":[{"id":"a","values":[0.5,0.0,0.0]}]})),
+        );
+        assert_eq!(s, 200);
     }
 
     #[test]

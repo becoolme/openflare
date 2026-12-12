@@ -115,7 +115,7 @@ export default {
 |---|---|
 | Vectors per `insert`/`upsert` batch | 1000 |
 | Vectors per index | 100,000 by default; operator-tunable with `[vectorize] maxVectorsPerIndex` (`1..=10,000,000`) |
-| Logical bytes per index | 64 MiB by default; operator-tunable with `[vectorize] maxBytesPerIndex` (`1..=1 TiB`) |
+| Logical bytes per index | 1 GiB by default; operator-tunable with `[vectorize] maxBytesPerIndex` (`1..=1 TiB`) |
 | Vector id | 1–64 bytes |
 | Metadata per vector | ≤ ~1 KB; values: string, number, boolean, `string[]` |
 | Namespace | ≤ 63 bytes |
@@ -123,10 +123,14 @@ export default {
 
 Logical index bytes are the stored id, namespace, metadata JSON and f32
 vector payload bytes. SQLite pages, indexes and WAL overhead are additional,
-but the row content that drives exact-scan work is strictly capped. A
-mutation that would cross either per-index ceiling is rejected atomically;
-an exact query against an older oversized index fails closed instead of
-scanning it in full.
+and the `vec0` table keeps a second copy of each embedding, so disk use is
+roughly twice the logical figure. An `insert` or `upsert` that would leave
+the index above either per-index ceiling is rejected atomically with `3014`.
+An index created before these ceilings that is already above them keeps
+serving queries and deletes; it accepts new writes again once deletes bring
+it back under the ceilings. The 1 GiB byte default fits a full
+100,000-vector index at 1536 dimensions, so the count ceiling is the
+binding limit for realistic indexes.
 
 ## Where it runs
 
@@ -194,8 +198,9 @@ on the provider config enables the backend; absent → ops fail closed
 - `of-provider/src/vectorize.rs` — backend unit tests: cosine/euclidean
   ordering, negative-dot-product scores, namespace + metadata filters,
   bounded exact top-k selection, insert/upsert/delete/getByIds
-  round-trips, per-index count/byte capacity enforcement, exact-scan
-  rejection of oversized legacy indexes, and dims/spec-drift fail-closed.
+  round-trips, per-index count/byte capacity enforcement, oversized
+  legacy indexes staying queryable while growth is refused, and
+  dims/spec-drift fail-closed.
 
 ## Known differences from Cloudflare
 

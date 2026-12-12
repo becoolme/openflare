@@ -517,13 +517,13 @@ fn default_kv_sweep_batch() -> usize {
 pub struct FsVectorizeConfig {
     /// Data root (`0700`, created if absent).
     pub dir: PathBuf,
-    /// Per-index vector-count ceiling enforced on insert/upsert and
-    /// before every exact scan (default 100_000).
+    /// Per-index vector-count ceiling enforced on insert/upsert
+    /// (default 100_000).
     #[serde(default = "default_vectorize_max_vectors_per_index")]
     pub max_vectors_per_index: u64,
     /// Per-index logical byte ceiling over id + namespace + metadata +
-    /// vector payload bytes (default 64 MiB). Together with the count
-    /// ceiling this bounds exact-scan work and per-index disk growth.
+    /// vector payload bytes, enforced on insert/upsert (default 1 GiB).
+    /// Together with the count ceiling this bounds per-index growth.
     #[serde(default = "default_vectorize_max_bytes_per_index")]
     pub max_bytes_per_index: u64,
 }

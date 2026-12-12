@@ -83,7 +83,7 @@ fn vectorize_index_limits_default_and_validate() {
     cfg.validate().unwrap();
     let vx = cfg.vectorize.as_ref().unwrap();
     assert_eq!(vx.max_vectors_per_index, 100_000);
-    assert_eq!(vx.max_bytes_per_index, 64 * 1024 * 1024);
+    assert_eq!(vx.max_bytes_per_index, 1024 * 1024 * 1024);
 
     for (body, field) in [
         ("maxVectorsPerIndex = 0", "vectorize.maxVectorsPerIndex"),
