@@ -1692,9 +1692,10 @@ pub struct QueueConsumerDesired {
     /// Queue display name -- the first argument of `.queue(queueName)` and `batch.queue`.
     pub queue_name: String,
     /// Dead-letter queue id after consumption failures exceed the limit.
-    /// The target must be a queue the same tenant binds or consumes in
-    /// this snapshot; the cell rejects a cross-tenant or unknown target so
-    /// exhausted messages can never be injected into another team's queue.
+    /// The upstream control plane resolves it within the consumer's team.
+    /// The cell additionally rejects a target that this snapshot shows is
+    /// bound, consumed or dead-lettered by another tenant, and the queue
+    /// store rejects a target owned by another tenant at write time.
     pub dead_letter_queue_id: Option<String>,
     /// Batch size 1..=100 (miniflare allows 0 -- 0 never dispatches and is a config error,
     /// rejected fail closed). Default 5.
@@ -2027,10 +2028,11 @@ pub enum DesiredError {
     #[error("queue id is claimed by more than one tenant")]
     QueueScope,
 
-    /// A queue consumer's `deadLetterQueueId` is not a queue the same tenant
-    /// binds or consumes. Without this check an exhausted batch could be
-    /// forwarded into another tenant's queue by id alone.
-    #[error("dead-letter queue is not owned by the consumer's tenant")]
+    /// A queue consumer's `deadLetterQueueId` names a queue that another
+    /// tenant binds, consumes or dead-letters into in the same snapshot.
+    /// Without this check an exhausted batch could be forwarded into
+    /// another tenant's queue by id alone.
+    #[error("dead-letter queue is owned by another tenant")]
     QueueDeadLetterScope,
 
     /// A `flagshipApps[].config` payload is malformed — the flag model
@@ -2236,6 +2238,9 @@ impl ComputeDesired {
         // Queue id -> owning tenant, built from producer bindings and consumer
         // targets. A queue id may never appear under two tenants.
         let mut queue_tenant: HashMap<&str, &str> = HashMap::new();
+        // Dead-letter targets, checked against `queue_tenant` once every
+        // tenant has been seen (the owner may be listed later).
+        let mut dead_letters: Vec<(&str, &str)> = Vec::new();
         let mut container_ids = HashSet::new();
         for tenant in &self.tenants {
             if !tenant_ids.insert(&tenant.tenant_id) {
@@ -2280,36 +2285,27 @@ impl ComputeDesired {
             }
 
             // Queue ownership: a tenant owns every queue it binds as a
-            // producer or consumes. Consumers may only dead-letter into a
-            // queue from this set, so an id alone cannot redirect exhausted
-            // messages into another tenant's queue.
-            let mut tenant_queues: HashSet<&str> = HashSet::new();
+            // producer or consumes. A dead-letter target may be any queue of
+            // the same team (it need not be bound anywhere), but never one
+            // this snapshot attributes to another tenant.
             for worker in &tenant.workers {
                 for binding in &worker.bindings {
                     if let BindingDesired::Queue(queue) = binding {
-                        let owner = queue_tenant
-                            .insert(queue.queue_id.as_str(), tenant.tenant_id.as_str());
+                        let owner =
+                            queue_tenant.insert(queue.queue_id.as_str(), tenant.tenant_id.as_str());
                         if owner.is_some_and(|owner| owner != tenant.tenant_id.as_str()) {
                             return Err(DesiredError::QueueScope);
                         }
-                        tenant_queues.insert(queue.queue_id.as_str());
                     }
                 }
                 for consumer in &worker.queue_consumers {
-                    let owner = queue_tenant
-                        .insert(consumer.queue_id.as_str(), tenant.tenant_id.as_str());
+                    let owner =
+                        queue_tenant.insert(consumer.queue_id.as_str(), tenant.tenant_id.as_str());
                     if owner.is_some_and(|owner| owner != tenant.tenant_id.as_str()) {
                         return Err(DesiredError::QueueScope);
                     }
-                    tenant_queues.insert(consumer.queue_id.as_str());
-                }
-            }
-            for worker in &tenant.workers {
-                for consumer in &worker.queue_consumers {
                     if let Some(dlq) = consumer.dead_letter_queue_id.as_deref() {
-                        if !tenant_queues.contains(dlq) {
-                            return Err(DesiredError::QueueDeadLetterScope);
-                        }
+                        dead_letters.push((tenant.tenant_id.as_str(), dlq));
                     }
                 }
             }
@@ -2614,6 +2610,20 @@ impl ComputeDesired {
             }
             if !seen_container_deletions.insert((&d.tenant_id, &d.container_id, &d.volume_id)) {
                 return Err(DesiredError::Duplicate("containerDeletions"));
+            }
+        }
+        // Dead-letter targets: reject one bound or consumed by another tenant,
+        // and one that two tenants both dead-letter into.
+        let mut dead_letter_tenant: HashMap<&str, &str> = HashMap::new();
+        for (tenant, dlq) in dead_letters {
+            if queue_tenant.get(dlq).is_some_and(|owner| *owner != tenant) {
+                return Err(DesiredError::QueueDeadLetterScope);
+            }
+            if dead_letter_tenant
+                .insert(dlq, tenant)
+                .is_some_and(|owner| owner != tenant)
+            {
+                return Err(DesiredError::QueueDeadLetterScope);
             }
         }
         Ok(())
@@ -6140,14 +6150,40 @@ mod tests {
         assert_eq!(err, DesiredError::QueueDeadLetterScope);
         assert_eq!(err.code(), "DESIRED_QUEUE_DLQ_SCOPE");
 
-        // Unknown target: beta consumes `source` but nothing in its own
-        // tenant binds or consumes `victim`, so it is not owned.
-        let mut unknown = valid_payload();
-        add_second_tenant(&mut unknown, "w-beta-1");
-        unknown["tenants"][1]["workers"][0]["queueConsumers"] =
+        // Cross-tenant target listed after the consumer: ownership is
+        // resolved over the whole snapshot, not tenant by tenant.
+        let mut later = valid_payload();
+        later["tenants"][0]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&victim))]);
+        add_second_tenant(&mut later, "w-beta-1");
+        later["tenants"][1]["workers"][0]["bindings"] = json!([queue_binding("VICTIM", &victim)]);
+        assert_eq!(
+            desired(&later).unwrap().validate(),
+            Err(DesiredError::QueueDeadLetterScope)
+        );
+
+        // Unbound target: a team's dead-letter queue need not be bound or
+        // consumed anywhere (the control plane resolved it in the team), so
+        // one tenant's otherwise-unknown target is accepted.
+        let mut unbound = valid_payload();
+        add_second_tenant(&mut unbound, "w-beta-1");
+        unbound["tenants"][1]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&victim))]);
+        desired(&unbound)
+            .unwrap()
+            .validate()
+            .expect("unbound same-team DLQ");
+
+        // Two tenants dead-lettering into the same id is a cross-tenant
+        // reference even when nobody binds it.
+        let mut both = valid_payload();
+        both["tenants"][0]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&"a".repeat(26), Some(&victim))]);
+        add_second_tenant(&mut both, "w-beta-1");
+        both["tenants"][1]["workers"][0]["queueConsumers"] =
             json!([queue_consumer(&source, Some(&victim))]);
         assert_eq!(
-            desired(&unknown).unwrap().validate(),
+            desired(&both).unwrap().validate(),
             Err(DesiredError::QueueDeadLetterScope)
         );
 

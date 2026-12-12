@@ -440,19 +440,14 @@ fn valid_owner(owner: &str) -> bool {
 /// Bind a queue to its first authenticated tenant, or reject a different
 /// tenant on an already-owned queue. `owner = None` is the legacy no-op used
 /// by callers without tenant identity (tests and old internal paths).
-fn enforce_owner(
-    tx: &rusqlite::Transaction<'_>,
-    owner: Option<&str>,
-) -> Result<(), EngineError> {
+fn enforce_owner(tx: &rusqlite::Transaction<'_>, owner: Option<&str>) -> Result<(), EngineError> {
     let Some(owner) = owner else {
         return Ok(());
     };
     let current: Option<String> = tx
-        .query_row(
-            "SELECT v FROM _of_q_meta WHERE k='owner_tenant'",
-            [],
-            |r| r.get(0),
-        )
+        .query_row("SELECT v FROM _of_q_meta WHERE k='owner_tenant'", [], |r| {
+            r.get(0)
+        })
         .optional()
         .map_err(EngineError::Sqlite)?;
     match current {
@@ -469,12 +464,26 @@ fn enforce_owner(
     }
 }
 
+/// Owner check for a dead-letter transfer into the target open in `tx`.
+/// An owned source binds an unowned target to its own tenant and is refused
+/// by a target owned by another tenant. An unowned (pre-ownership) source
+/// cannot prove which tenant it belongs to, so it may only forward into a
+/// target that is unowned too; it never binds one.
+fn enforce_forward_owner(
+    tx: &rusqlite::Transaction<'_>,
+    source_owner: Option<&str>,
+) -> Result<(), EngineError> {
+    match source_owner {
+        Some(owner) => enforce_owner(tx, Some(owner)),
+        None if read_owner(tx)?.is_some() => Err(EngineError::Message(OWNER_MISMATCH.into())),
+        None => Ok(()),
+    }
+}
+
 fn read_owner(tx: &rusqlite::Transaction<'_>) -> Result<Option<String>, EngineError> {
-    tx.query_row(
-        "SELECT v FROM _of_q_meta WHERE k='owner_tenant'",
-        [],
-        |r| r.get(0),
-    )
+    tx.query_row("SELECT v FROM _of_q_meta WHERE k='owner_tenant'", [], |r| {
+        r.get(0)
+    })
     .optional()
     .map_err(EngineError::Sqlite)
 }
@@ -837,9 +846,8 @@ impl SqliteQueueBackend {
             )))?.collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }).await?;
-        // The source lane's tenant is the only owner allowed to receive the
-        // forwarded messages. An unowned target is bound on first use; a
-        // target already owned by another tenant rejects the transfer.
+        // The source queue's owner is the only tenant allowed to receive the
+        // forwarded messages (see `enforce_forward_owner`).
         let source_owner = {
             let engine = self.engine(source).await?;
             let ctx = self.ctx(&engine);
@@ -866,7 +874,7 @@ impl SqliteQueueBackend {
             let owner = source_owner.clone();
             run_internal(engine, ctx, move |tx| {
                 ensure_queue_db(tx)?;
-                enforce_owner(tx, owner.as_deref())?;
+                enforce_forward_owner(tx, owner.as_deref())?;
                 let saved: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM _of_q_http_results WHERE id=?1)",
                     params![transfer_id],

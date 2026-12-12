@@ -2184,6 +2184,112 @@ async fn cross_tenant_http_dead_letter_forward_is_refused() {
     );
 }
 
+/// Configure `source` to dead-letter into `target` after one failed HTTP
+/// pull, then expire the pull so the next one stages and forwards it.
+async fn http_dead_letter_once(be: &SqliteQueueBackend, source: &QueueId, target: &QueueId) {
+    use serde_json::json;
+    be.http_operation(
+        source,
+        "http-config",
+        json!({
+            "requestId": "config",
+            "enabled": true,
+            "max_retries": 0,
+            "deadLetterQueueId": target.as_str()
+        }),
+        NOW,
+    )
+    .await
+    .unwrap();
+    be.http_operation(
+        source,
+        "http-pull",
+        json!({"requestId": "first", "visibility_timeout_ms": 1}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    be.http_operation(
+        source,
+        "http-pull",
+        json!({"requestId": "second"}),
+        NOW + 10,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unowned_source_cannot_dead_letter_into_an_owned_queue() {
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let source = qid();
+    let target = QueueId::parse(&"c".repeat(26)).unwrap();
+    // A pre-ownership source (no tenant identity on its writes).
+    be.send(&source, &[msg(b"failed", "text")], NOW)
+        .await
+        .unwrap();
+    be.send_for_tenant(&target, &[msg(b"owned", "text")], Some("tenant-b"), NOW)
+        .await
+        .unwrap();
+    http_dead_letter_once(&be, &source, &target).await;
+    assert_eq!(
+        be.metrics(&target, NOW + 10).await.unwrap().backlog_count,
+        1,
+        "an unowned source must not inject into an owned queue"
+    );
+    assert_eq!(
+        be.metrics(&source, NOW + 10).await.unwrap().backlog_count,
+        1,
+        "the exhausted source message stays pending"
+    );
+}
+
+#[tokio::test]
+async fn unowned_source_forwards_into_unowned_target_without_binding_it() {
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let source = qid();
+    let target = QueueId::parse(&"c".repeat(26)).unwrap();
+    be.send(&source, &[msg(b"failed", "text")], NOW)
+        .await
+        .unwrap();
+    http_dead_letter_once(&be, &source, &target).await;
+    assert_eq!(
+        be.metrics(&target, NOW + 10).await.unwrap().backlog_count,
+        1,
+        "legacy forwarding between unowned queues keeps working"
+    );
+    // The transfer did not claim the target: its real tenant still can.
+    be.send_for_tenant(&target, &[msg(b"own", "text")], Some("tenant-b"), NOW + 20)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn owned_source_binds_unowned_dead_letter_target_to_its_tenant() {
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let source = qid();
+    let target = QueueId::parse(&"c".repeat(26)).unwrap();
+    be.send_for_tenant(&source, &[msg(b"failed", "text")], Some("tenant-a"), NOW)
+        .await
+        .unwrap();
+    http_dead_letter_once(&be, &source, &target).await;
+    assert_eq!(
+        be.metrics(&target, NOW + 10).await.unwrap().backlog_count,
+        1
+    );
+    let err = be
+        .send_for_tenant(&target, &[msg(b"x", "text")], Some("tenant-b"), NOW + 20)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, QueueError::InvalidInput(m) if m.contains("owner tenant mismatch")),
+        "{err:?}"
+    );
+}
+
 #[tokio::test]
 async fn malformed_owner_tenant_is_rejected() {
     let tmp = TempDir::new().unwrap();

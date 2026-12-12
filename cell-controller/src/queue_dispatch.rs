@@ -932,33 +932,35 @@ impl QueueDispatcher {
                 pod_of.insert((w.tenant_id.as_str(), w.worker_id.as_str()), pod.as_str());
             }
         }
-        // Queue ownership per tenant. A dead-letter target must be a queue the
-        // same tenant binds or consumes; snapshot validation enforces this,
-        // and the dispatcher re-checks it so a legacy or hand-built document
-        // cannot make a lane forward into another tenant's queue.
-        let mut tenant_queues: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        // Queue id -> tenants that bind or consume it. A dead-letter target
+        // attributed to another tenant is refused; snapshot validation
+        // enforces this, and the dispatcher re-checks it so a legacy or
+        // hand-built document cannot make a lane forward into another
+        // tenant's queue. An unbound target is the team's own DLQ (resolved
+        // by the control plane) and the queue store checks its owner on write.
+        let mut queue_tenants: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for tenant in &desired.tenants {
-            let mut owned = BTreeSet::new();
             for worker in &tenant.workers {
                 for binding in &worker.bindings {
                     if let BindingDesired::Queue(queue) = binding {
-                        owned.insert(queue.queue_id.as_str());
+                        queue_tenants
+                            .entry(queue.queue_id.as_str())
+                            .or_default()
+                            .insert(tenant.tenant_id.as_str());
                     }
                 }
                 for consumer in &worker.queue_consumers {
-                    owned.insert(consumer.queue_id.as_str());
+                    queue_tenants
+                        .entry(consumer.queue_id.as_str())
+                        .or_default()
+                        .insert(tenant.tenant_id.as_str());
                 }
             }
-            tenant_queues.insert(tenant.tenant_id.as_str(), owned);
         }
         // queue_id -> lane spec (snapshot-level uniqueness is already enforced by validate).
         let mut wanted: BTreeMap<String, (String, String, String, ResolvedConsumer)> =
             BTreeMap::new();
         for tenant in &desired.tenants {
-            let owned = tenant_queues
-                .get(tenant.tenant_id.as_str())
-                .cloned()
-                .unwrap_or_default();
             for worker in &tenant.workers {
                 for consumer in &worker.queue_consumers {
                     let Some(pod) =
@@ -967,12 +969,15 @@ impl QueueDispatcher {
                         continue; // consumer worker not assigned -- this cell does not dispatch
                     };
                     if let Some(dlq) = consumer.dead_letter_queue_id.as_deref() {
-                        if !owned.contains(dlq) {
+                        let foreign = queue_tenants
+                            .get(dlq)
+                            .is_some_and(|owners| owners.iter().any(|t| *t != tenant.tenant_id));
+                        if foreign {
                             tracing::warn!(
                                 tenant = %tenant.tenant_id,
                                 worker = %worker.worker_id,
                                 queue = %consumer.queue_id,
-                                "queue consumer dead-letter target is not tenant-owned; lane skipped"
+                                "queue consumer dead-letter target belongs to another tenant; lane skipped"
                             );
                             continue;
                         }

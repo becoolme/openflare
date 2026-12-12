@@ -130,13 +130,16 @@ standalone `of serve` loop (1 s cadence).
   snapshot): `max_batch_size` 1–100, `max_batch_timeout` 0–60 s,
   `max_retries` 0–100, `retry_delay` 0–86,400 s, `max_concurrency`
   1–1000. `dead_letter_queue` must differ from `queue` and must belong to
-  the same tenant. The signed `compute.desired` validation only accepts a
-  target the tenant binds as a producer or consumes in that snapshot, so a
-  consumer cannot name another team's queue id. The dispatcher re-checks
-  the tenant set before creating a lane, and `of-sql` binds each queue to
-  its first authenticated tenant: a producer send, consumer claim, or
+  the same tenant. The control plane resolves it within the consumer's
+  team; it does not have to be bound or consumed anywhere. The signed
+  `compute.desired` validation rejects a target that the snapshot shows is
+  bound, consumed or dead-lettered by another tenant, and the dispatcher
+  re-checks this before creating a lane. `of-sql` binds each queue to its
+  first authenticated tenant: a producer send, consumer claim, or
   dead-letter forward from a different tenant is rejected instead of
-  written.
+  written. A queue written before ownership existed stays unowned until its
+  first authenticated write, and an unowned source may only forward
+  dead letters into an unowned target.
 - An unset `max_concurrency` defaults to 10 in-flight batches on this
   platform (Cloudflare documents "scale to the currently supported
   maximum" instead); the standalone dispatcher runs on a fixed 1 s tick
