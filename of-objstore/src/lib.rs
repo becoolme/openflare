@@ -19,6 +19,7 @@ pub mod memory;
 pub mod s3;
 pub mod self_check;
 pub mod sigv4;
+pub mod xml;
 
 pub use deadline::{retry_until, Deadline, RetryPlan};
 pub use drive::block_on_store;
