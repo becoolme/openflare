@@ -17,12 +17,20 @@
 //! support them either), more than one splat, and setting headers on
 //! Worker-generated responses (only asset responses, like Cloudflare).
 //!
-//! Limits: 100 rules, 2,000 characters per line. Overlong lines are
-//! ignored without opening or closing a block, exactly like Cloudflare's
-//! `parseHeaders`.
+//! Limits: 100 rules, 1,000 header operations across the file, 2,000
+//! characters per line. Overlong lines are ignored without opening or
+//! closing a block, exactly like Cloudflare's `parseHeaders`.
 
 pub const MAX_RULES: usize = 100;
 pub const MAX_LINE_BYTES: usize = 2_000;
+/// Bound on the total number of parsed `HeaderOp`s per file.
+///
+/// Every asset response (including `HEAD` and `304`) applies the whole
+/// parsed rule set, so an unbounded tenant-controlled `_headers` would
+/// let one published file turn every request into tens of thousands of
+/// header-map writes. The parser stops adding operations at this bound
+/// and deployment validation rejects a file that overruns it.
+pub const MAX_OPS: usize = 1_000;
 /// Bound on the parsed file read from the store.
 pub const MAX_FILE_BYTES: usize = 512 * 1024;
 /// Bound on the names a response may advertise as `_headers`-touched —
@@ -44,7 +52,10 @@ pub fn validate_file(bytes: &[u8]) -> Result<(), String> {
         return Err("_headers exceeds the 512 KiB cap".into());
     }
     let text = std::str::from_utf8(bytes).map_err(|_| "_headers is not valid UTF-8")?;
-    let rules = parse_headers(text);
+    let (rules, total_ops) = parse_headers_bounded(text);
+    if total_ops > MAX_OPS {
+        return Err("_headers exceeds the header-operation cap".into());
+    }
     let mut names: Vec<&str> = Vec::new();
     for rule in &rules {
         for op in &rule.ops {
@@ -80,10 +91,22 @@ pub struct HeaderRule {
 }
 
 /// Parse a `_headers` file. Malformed lines/blocks are ignored (the
-/// documented behaviour: the file is parsed leniently).
+/// documented behaviour: the file is parsed leniently). At most
+/// [`MAX_OPS`] operations are retained so request-time application is
+/// bounded even for a file published before deployment validation
+/// rejected over-limit operation counts.
 pub fn parse_headers(text: &str) -> Vec<HeaderRule> {
+    parse_headers_bounded(text).0
+}
+
+/// Parse and also report the total number of operation lines, so
+/// [`validate_file`] can reject a file the parser truncated. Counting
+/// stops one past [`MAX_OPS`]: that is enough to detect an overrun and
+/// keeps parsing/allocation bounded for a hostile file.
+fn parse_headers_bounded(text: &str) -> (Vec<HeaderRule>, usize) {
     let mut rules: Vec<HeaderRule> = Vec::new();
     let mut current: Option<HeaderRule> = None;
+    let mut total_ops = 0usize;
     for line in text.lines() {
         let trimmed = line.trim();
         // Blank lines and comments never affect the active block.
@@ -118,8 +141,15 @@ pub fn parse_headers(text: &str) -> Vec<HeaderRule> {
         let Some(rule) = current.as_mut() else {
             continue;
         };
+        if total_ops > MAX_OPS {
+            // Already over the cap: stop parsing (and allocating) ops.
+            continue;
+        }
         if let Some(op) = parse_op(trimmed) {
-            rule.ops.push(op);
+            total_ops += 1;
+            if total_ops <= MAX_OPS {
+                rule.ops.push(op);
+            }
         }
     }
     if let Some(rule) = current.take() {
@@ -127,7 +157,7 @@ pub fn parse_headers(text: &str) -> Vec<HeaderRule> {
             rules.push(rule);
         }
     }
-    rules
+    (rules, total_ops)
 }
 
 /// Absolute URLs are reduced to their path; matching ignores protocol
@@ -230,12 +260,18 @@ fn parse_op(line: &str) -> Option<HeaderOp> {
 /// Returns the header names touched (set or detached). The facade only
 /// forwards those names, so arbitrary provider headers can never leak
 /// into a tenant response.
-pub fn apply_headers(
-    rules: &[HeaderRule],
+///
+/// Distinct touched names are capped at [`MAX_FORWARDED_NAMES`]; an
+/// operation for a name beyond the forwarding bound is skipped rather
+/// than applied without being advertised. Membership is tracked in a
+/// set, so repeated names never trigger a linear scan.
+pub fn apply_headers<'a>(
+    rules: &'a [HeaderRule],
     path: &str,
     headers: &mut axum::http::HeaderMap,
 ) -> Vec<String> {
-    let mut touched: Vec<String> = Vec::new();
+    let mut touched: Vec<&'a str> = Vec::new();
+    let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
     for rule in rules {
         let Some(captures) = match_pattern(&rule.source, path) else {
             continue;
@@ -243,27 +279,27 @@ pub fn apply_headers(
         for op in &rule.ops {
             match op {
                 HeaderOp::Detach { name } => {
-                    headers.remove(name.as_str());
-                    if !touched.contains(name) {
-                        touched.push(name.clone());
+                    if touch(name, &mut touched, &mut seen).is_none() {
+                        continue;
                     }
+                    headers.remove(name.as_str());
                 }
                 HeaderOp::Set { name, value } => {
-                    let value = crate::assets::substitute_placeholders(value, &captures);
                     let Ok(header_name) = axum::http::HeaderName::from_bytes(name.as_bytes())
                     else {
                         continue;
                     };
+                    let Some(first) = touch(name, &mut touched, &mut seen) else {
+                        continue;
+                    };
+                    let already = !first;
+                    let value = crate::assets::substitute_placeholders(value, &captures);
                     // First `_headers` write replaces the default value
                     // ("headers defined in `_headers` override what
                     // Cloudflare ordinarily sends"); later writes join.
-                    let already = touched.contains(name);
                     if name == "set-cookie" {
                         if let Ok(v) = axum::http::HeaderValue::from_str(&value) {
                             headers.append(header_name, v);
-                        }
-                        if !already {
-                            touched.push(name.clone());
                         }
                         continue;
                     }
@@ -286,14 +322,32 @@ pub fn apply_headers(
                     if let Ok(v) = axum::http::HeaderValue::from_bytes(&joined) {
                         headers.insert(header_name, v);
                     }
-                    if !already {
-                        touched.push(name.clone());
-                    }
                 }
             }
         }
     }
-    touched
+    touched.into_iter().map(str::to_string).collect()
+}
+
+/// Record a touched header name.
+///
+/// `Some(true)` on first touch, `Some(false)` when already recorded, and
+/// `None` when the forwarding list is full (the caller must skip the
+/// operation: the facade would not forward the header anyway).
+fn touch<'a>(
+    name: &'a str,
+    touched: &mut Vec<&'a str>,
+    seen: &mut std::collections::HashSet<&'a str>,
+) -> Option<bool> {
+    if seen.contains(name) {
+        return Some(false);
+    }
+    if touched.len() >= MAX_FORWARDED_NAMES {
+        return None;
+    }
+    seen.insert(name);
+    touched.push(name);
+    Some(true)
 }
 
 /// One pattern match; returns `(:name|splat, captured value)` pairs.
@@ -569,5 +623,48 @@ mod tests {
             text.push_str(&format!("/r{i}\n  X-N: {i}\n"));
         }
         assert_eq!(parse_headers(&text).len(), MAX_RULES);
+    }
+
+    #[test]
+    fn parsing_stops_at_the_operation_cap() {
+        let mut text = String::from("/*\n");
+        for i in 0..(MAX_OPS + 50) {
+            text.push_str(&format!("  !H{i}\n"));
+        }
+        let rules = parse_headers(&text);
+        let ops: usize = rules.iter().map(|r| r.ops.len()).sum();
+        assert_eq!(ops, MAX_OPS);
+        // The retained ops all target distinct names, but applying them
+        // must never advertise more than the forwarding bound.
+        let names = apply_headers(&rules, "/index.html", &mut HeaderMap::new());
+        assert_eq!(names.len(), MAX_FORWARDED_NAMES);
+    }
+
+    #[test]
+    fn operations_beyond_the_forwarding_cap_are_skipped() {
+        let mut text = String::from("/*\n");
+        for i in 0..(MAX_FORWARDED_NAMES + 10) {
+            text.push_str(&format!("  X-H{i}: v\n"));
+        }
+        let rules = parse_headers(&text);
+        let mut h = HeaderMap::new();
+        let names = apply_headers(&rules, "/x", &mut h);
+        assert_eq!(names.len(), MAX_FORWARDED_NAMES);
+        assert_eq!(h.get("x-h0").unwrap(), "v");
+        let over = format!("x-h{MAX_FORWARDED_NAMES}");
+        assert!(h.get(over.as_str()).is_none());
+    }
+
+    #[test]
+    fn deployment_validation_rejects_operation_overrun() {
+        let mut ok = String::from("/*\n");
+        for i in 0..MAX_OPS {
+            ok.push_str(&format!("  X-H{}: v\n", i % 200));
+        }
+        assert!(validate_file(ok.as_bytes()).is_ok());
+        let mut over = ok;
+        over.push_str("  X-Over: v\n");
+        let err = validate_file(over.as_bytes()).unwrap_err();
+        assert!(err.contains("operation cap"), "{err}");
     }
 }
