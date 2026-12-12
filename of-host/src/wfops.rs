@@ -297,24 +297,33 @@ async fn dispatch(State(state): State<Arc<WfopsState>>, body: Bytes) -> Response
         sender.ready().await.map_err(|_| ())?;
         let resp = sender.send_request(req).await.map_err(|_| ())?;
         let status = resp.status();
-        let body = resp.into_body().collect().await.map_err(|_| ())?.to_bytes();
+        // Bound the facade answer while streaming it - Err(true) = over cap.
+        let body = match http_body_util::Limited::new(resp.into_body(), MAX_UPSTREAM_BODY)
+            .collect()
+            .await
+        {
+            Ok(c) => Ok(c.to_bytes()),
+            Err(e) => Err(e
+                .downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some()),
+        };
         Ok::<_, ()>((status, body))
     })
     .await;
 
     match upstream {
-        Ok(Ok((status, bytes))) => {
-            let truncated = bytes.len() > MAX_UPSTREAM_BODY;
-            let bytes = if truncated {
-                // Facade exceeded the cap — never proxy an unbounded
-                // body downstream; the executor marks `truncated`.
-                Bytes::from_static(br#"{"error":"upstream body too large","oversize":true}"#)
-            } else {
-                bytes
-            };
+        Ok(Ok((status, Err(true)))) => (
+            status,
+            [(header::CONTENT_TYPE, "application/json")],
+            // Facade exceeded the cap — never proxy an unbounded
+            // body downstream; the executor marks `truncated`.
+            Bytes::from_static(br#"{"error":"upstream body too large","oversize":true}"#),
+        )
+            .into_response(),
+        Ok(Ok((status, Ok(bytes)))) => {
             (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         }
-        Ok(Err(())) => err(
+        Ok(Ok((_, Err(false)))) | Ok(Err(())) => err(
             StatusCode::BAD_GATEWAY,
             "OF_WFOPS_DELIVERY_FAILED",
             "wfops facade did not accept the call",
