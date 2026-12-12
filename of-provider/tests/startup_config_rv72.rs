@@ -78,6 +78,32 @@ fn concurrency_must_be_positive_and_tenant_not_above_global() {
 }
 
 #[test]
+fn vectorize_index_limits_default_and_validate() {
+    let cfg = parse("", "[vectorize]\ndir = \"/tmp/vx\"");
+    cfg.validate().unwrap();
+    let vx = cfg.vectorize.as_ref().unwrap();
+    assert_eq!(vx.max_vectors_per_index, 100_000);
+    assert_eq!(vx.max_bytes_per_index, 1024 * 1024 * 1024);
+
+    for (body, field) in [
+        ("maxVectorsPerIndex = 0", "vectorize.maxVectorsPerIndex"),
+        (
+            "maxVectorsPerIndex = 10000001",
+            "vectorize.maxVectorsPerIndex",
+        ),
+        ("maxBytesPerIndex = 0", "vectorize.maxBytesPerIndex"),
+        (
+            "maxBytesPerIndex = 1099511627777",
+            "vectorize.maxBytesPerIndex",
+        ),
+    ] {
+        let tables = format!("[vectorize]\ndir = \"/tmp/vx\"\n{body}");
+        let e = err("", &tables);
+        assert!(e.contains(field), "{body}: {e}");
+    }
+}
+
+#[test]
 fn ttls_must_be_positive_and_bounded() {
     let s3 = |ttl: i64| {
         format!("[s3]\nendpoint = \"https://s3.example.com\"\n{S3}multipartTtlMs = {ttl}")

@@ -13,7 +13,7 @@ use super::{
     sigv4::{sha256_hex, uri_escape, SecretString, SignedRequest, Signer},
     FileGetOutcome, ListEntry, ListPage, ObjectMeta, ObjectStore, StoreError, StoredObject,
 };
-use quick_xml::de::from_str as xml_from_str;
+use crate::xml::from_str_bounded as xml_from_str;
 use reqwest::Client;
 use serde::Deserialize;
 use std::time::Duration;

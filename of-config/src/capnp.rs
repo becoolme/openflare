@@ -3993,11 +3993,23 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
         }
         // P3c-1: DO class declarations — format + uniqueness at emit
         // depth (defense-in-depth behind compute.desired validation).
-        // A DO worker's id also becomes a DIRECTORY segment
-        // (`<doStorageDir>/<workerId>`): a pure-dot id (`"."`, `".."`,
-        // or a `:`-carrying name that encodes oddly on some
-        // filesystems) must never reach the join — fail closed.
-        if !worker.durable_object_classes.is_empty()
+        // A storage-owning worker's id also becomes a DIRECTORY
+        // segment (`<doStorageDir>/<workerId>`): a pure-dot id
+        // (`"."`, `".."`, or a `:`-carrying name that encodes oddly on
+        // some filesystems) must never reach the join — fail closed.
+        // Issue #551: storage ownership is not only "declares DO
+        // classes" — a workflow's DEFINING worker (`service_worker_id`,
+        // else the declarer) owns the Engine's storage dir and disk
+        // service while declaring nothing itself, so the check must
+        // cover workflow-defining workers too, or a `.`/`..` defining
+        // worker slips past validate_tenant into the emitted disk path
+        // and of-host's prepare/chown step.
+        let is_workflow_defining = tenant.workers.iter().any(|w| {
+            w.workflows
+                .iter()
+                .any(|wf| wf_defining_id(w, wf) == worker.worker_id)
+        });
+        if (!worker.durable_object_classes.is_empty() || is_workflow_defining)
             && (worker.worker_id.bytes().all(|b| b == b'.')
                 || worker.worker_id.contains('/')
                 || worker.worker_id.contains('\0'))
@@ -4271,6 +4283,12 @@ fn validate_params(params: &RuntimeParams) -> Result<(), ConfigError> {
 /// `[A-Za-z0-9_.:-]` identifier — same charset as `compute_desired`.
 fn valid_identifier(value: &str, max_len: usize) -> bool {
     !value.is_empty()
+        // `.` and `..` pass the charset check but are path components,
+        // not identifiers: a worker id is joined under the tenant DO
+        // dir (`<doStorageDir>/<workerId>`), where `..` escapes it.
+        // Mirrors `compute_desired::valid_identifier` (issue #551).
+        && value != "."
+        && value != ".."
         && value.len() <= max_len
         && value
             .bytes()

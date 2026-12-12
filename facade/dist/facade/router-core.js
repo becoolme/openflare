@@ -439,7 +439,7 @@ export function intentFetchable(index, path, navigate, hasStaticRouting, rawPath
     const assetPath = stripBase(path, basePath);
     if (assetPath === null) return false;
     if (!hasStaticRouting && index.routes !== null) {
-        return !routesWorkerFirst(index.routes, rawPath);
+        return !routesWorkerFirst(index.routes, path);
     }
     const has = (p)=>index.paths.has(p);
     if (has(assetPath)) return true;

@@ -41,9 +41,13 @@ pub struct RoutesConfig {
 }
 
 impl RoutesConfig {
-    /// Pages invocation decision for one raw request path: `true` when
-    /// the path invokes the Worker. `exclude` has priority over
-    /// `include`; a path matching neither list is served by assets.
+    /// Pages invocation decision for one normalized (percent-decoded)
+    /// request path: `true` when the path invokes the Worker. Callers
+    /// must pass the same normalized path used for the manifest lookup
+    /// (`normalize_asset_path`), never the raw percent-encoded spelling,
+    /// or an encoded path could evade an `include` rule. `exclude` has
+    /// priority over `include`; a path matching neither list is served
+    /// by assets.
     pub fn worker_first(&self, path: &str) -> bool {
         if self.exclude.iter().any(|rule| rule_matches(rule, path)) {
             return false;

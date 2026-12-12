@@ -389,14 +389,35 @@ pub mod admin {
         pub seen: Arc<Mutex<HashMap<String, ()>>>,
     }
 
-    /// Strict id shapes — request ids are lookup keys into the
-    /// trusted desired view, never path segments. Same whitelist as
-    /// the config-side id rules (alnum/`-`/`_`, ≤64).
+    /// Strict tenant/reservation id shapes — request ids are lookup
+    /// keys into trusted state, never path segments (alnum/`-`/`_`, ≤64).
     pub fn valid_id(s: &str) -> bool {
         !s.is_empty()
             && s.len() <= 64
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    /// Worker ids are either legacy opaque ids or the control plane's
+    /// `<teamId>:<workerName>` form. Keep the admin whitelist narrow
+    /// (no `.` or path separators), allow at most one team separator,
+    /// and reject the empty segments `:x` / `x:`. The overall bound is
+    /// the desired-document identifier bound rather than the shorter
+    /// single-id admin bound above.
+    pub fn valid_worker_id(s: &str) -> bool {
+        if s.is_empty()
+            || s.len() > snapshot_protocol::compute_desired::MAX_IDENTIFIER_LEN
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':')
+        {
+            return false;
+        }
+        match s.bytes().filter(|b| *b == b':').count() {
+            0 => true,
+            1 => !s.starts_with(':') && !s.ends_with(':'),
+            _ => false,
+        }
     }
 
     /// Resolve the trusted `PlacementScope` for a request triple.
@@ -409,7 +430,7 @@ pub mod admin {
         worker_id: &str,
         unique_key: &str,
     ) -> Result<PlacementScope, (StatusCode, serde_json::Value)> {
-        if !valid_id(tenant_id) || !valid_id(worker_id) {
+        if !valid_id(tenant_id) || !valid_worker_id(worker_id) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({"error":"id shape"}),

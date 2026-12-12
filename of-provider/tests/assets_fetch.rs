@@ -635,6 +635,58 @@ async fn can_fetch_respects_routes_policy() {
     assert!(can_fetch_body(&e.app, &e.digest, "https://w.test/index.html", true).await);
 }
 
+/// Regression for the encoded-path bypass (#555): `_routes.json` must be
+/// matched against the normalized (percent-decoded) path used for the
+/// manifest lookup, not the raw spelling. `/ad%6din/secret.txt` decodes
+/// to the Worker-gated `/admin/secret.txt`; matching the raw path would
+/// miss the `/admin/*` include rule and report the static file under it
+/// as asset-fetchable, bypassing the Worker. The same applies to an
+/// encoded separator (`%2F`) and to repeated slashes, while an encoded
+/// spelling of an *excluded* prefix must still reach assets.
+#[tokio::test]
+async fn can_fetch_matches_routes_against_normalized_path() {
+    let e = env(
+        &[
+            ("/index.html", b"i"),
+            ("/admin/secret.txt", b"secret"),
+            (
+                "/_routes.json",
+                br#"{"version":1,"include":["/admin/*","/api/*"],"exclude":["/api/public/*"]}"#,
+            ),
+        ],
+        "none",
+        TENANT,
+    );
+    // Plain spelling: the include rule invokes the Worker.
+    assert!(!can_fetch_body(&e.app, &e.digest, "https://w.test/admin/secret.txt", false).await);
+    // Percent-encoded spellings of the gated prefix decode to the same
+    // normalized path and must get the same Worker-first decision.
+    for url in [
+        "https://w.test/ad%6din/secret.txt",
+        "https://w.test/%61dmin/secret.txt",
+        "https://w.test/admin%2Fsecret.txt",
+        "https://w.test//admin/secret.txt",
+    ] {
+        assert!(
+            !can_fetch_body(&e.app, &e.digest, url, false).await,
+            "{url} must not be served as a static asset"
+        );
+    }
+    // An encoded spelling of an excluded prefix matches the exclude rule
+    // after decoding, so it stays on the assets side.
+    assert!(
+        can_fetch_body(
+            &e.app,
+            &e.digest,
+            "https://w.test/api/%70ublic/data.txt",
+            false
+        )
+        .await
+    );
+    // A path matching neither list is unaffected by encoding.
+    assert!(can_fetch_body(&e.app, &e.digest, "https://w.test/%69ndex.html", false).await);
+}
+
 /// `_routes.json` only decides which side answers a path; the asset side
 /// still applies `html_handling`. `/` and `/index.html` both match
 /// neither list, so both are served by assets — but only `/` is the

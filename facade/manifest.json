@@ -998,8 +998,8 @@
           "name": "facade/router-core.js",
           "dist": "facade/dist/facade/router-core.js",
           "source": "facade/router-core.ts",
-          "sourceSha256": "e2c3ccb03b54a366199826ac50e07f40ba2aa8763a8405b6cde4feb436de03f9",
-          "sha256": "652f1a4d841dbb3b82223baeed033f8382fbc5575dd7fff0b00163e113bd74bb"
+          "sourceSha256": "0fed0275655341ba975cce98ce503bb11415f71f8de301db446a44c095b5b7f5",
+          "sha256": "54dbd29f4817f0ef4a794104744a164562f5d767ce3aed8ba754674692dfb57a"
         },
         {
           "name": "facade/router-wire.js",
@@ -1071,8 +1071,8 @@
           "name": "facade/svg-hush.js",
           "dist": "facade/dist/facade/svg-hush.js",
           "source": "facade/svg-hush.ts",
-          "sourceSha256": "94c48632e1d17b9df70db3379ad25d38b53adabf7564571203988e305d6b2321",
-          "sha256": "2251aaae598975058943d5e3fee903b840de20b2f0c9b9aacb6bd659f67a1161"
+          "sourceSha256": "ff1527db47b70ce581fffc59d8b7b06e4e4b3c9a44295712f94c6ad5166fac1f",
+          "sha256": "1cbea85b97a30249d74963dd68f4033b194c710a720c9bde4fd401c5ed95299e"
         },
         {
           "name": "facade/text-spec.js",

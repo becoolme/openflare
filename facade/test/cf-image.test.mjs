@@ -361,6 +361,34 @@ test("cf.image malformed SVG → ERROR 9420 + cf-resized", async () => {
   );
 });
 
+test("cf.image SVG entity bomb → ERROR 9420, OF_IMAGES untouched", async () => {
+  // A DOCTYPE entity bomb must be refused by the sanitizer, not expanded
+  // and not forwarded to the image service.
+  const leaf = "x".repeat(2048);
+  const bomb =
+    '<?xml version="1.0"?><!DOCTYPE svg [' +
+    `<!ENTITY leaf "${leaf}">` +
+    `<!ENTITY wide "${"&leaf;".repeat(2048)}">` +
+    '<!ENTITY bomb "&wide;&wide;">' +
+    "]>" +
+    '<svg xmlns="http://www.w3.org/2000/svg"><text>&bomb;</text></svg>';
+  let called = 0;
+  const countingFetcher = {
+    fetch: (input, init) => {
+      called++;
+      return realImagesFetcher.fetch(input, init);
+    },
+  };
+  const proxy = makeProxy(egressEnv(countingFetcher));
+  await withStubbedUpstream(enc.encode(bomb), async () => {
+    const resp = await proxy.fetch(pngReq({ width: 2 }));
+    assert.equal(resp.status, 415);
+    assert.equal(resp.headers.get("cf-resized"), "err=9420");
+    assert.match(await resp.text(), /ERROR 9420/);
+  });
+  assert.equal(called, 0);
+});
+
 test("cf.image malformed SVG + onerror:\"redirect\" → 302 like transform errors", async () => {
   const proxy = makeProxy(egressEnv(realImagesFetcher));
   await withStubbedUpstream(
