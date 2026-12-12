@@ -12,6 +12,10 @@
 //! - RFC 9111 freshness: `Cache-Control`/`Expires` + heuristic TTL table,
 //!   `no-store`/`private`/`Authorization`/`Set-Cookie` bypass, `no-cache`
 //!   store-but-expire, `Vary` variants, `Cache-Tag` + purge, `Cf-Cache-Status`.
+//! - Cache Deception Armor: under heuristic freshness, a text or application
+//!   response is only stored when the URL's extension is a known static
+//!   extension with a matching MIME; unknown extensions and extensionless
+//!   segments (including `/` and a trailing slash) bypass.
 //! - Bounded per-pod store with per-tenant/global byte quotas and LRU.
 //!
 //! Not yet wired here: shared upper tier (entries are pod-local by design)
@@ -339,6 +343,7 @@ pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &st
 
     // Cache Deception Armor: only for heuristic freshness (no explicit
     // Cache-Control/Expires), text/* or application/*, extension mismatch.
+    // Unknown extensions and extensionless segments fail closed.
     if !explicit
         && policy.ttl.is_some()
         && extension_mismatch(
@@ -430,6 +435,13 @@ fn parse_tags(raw: Option<&str>) -> Vec<String> {
 
 /// Cache Deception Armor: a static-looking extension whose response MIME
 /// does not match must not be cached under heuristic freshness.
+///
+/// The check fails closed. An unknown extension is just as dangerous as a
+/// known one with the wrong MIME: the victim's browser renders the private
+/// document while the cache stores it under an asset URL. A final segment
+/// without an extension (including `/` and a trailing slash) has the same
+/// problem, so it is a mismatch too. Only the static table below may be
+/// stored under heuristic freshness for text/* and application/* responses.
 fn extension_mismatch(path: &str, content_type: Option<&str>) -> bool {
     let Some(ct) = content_type else {
         return false;
@@ -443,31 +455,65 @@ fn extension_mismatch(path: &str, content_type: Option<&str>) -> bool {
     if !(ct.starts_with("text/") || ct.starts_with("application/")) {
         return false;
     }
-    let Some(ext) = path
-        .rsplit('/')
-        .next()
-        .and_then(|f| f.rsplit_once('.').map(|(_, e)| e))
-    else {
-        return false;
+    let Some(ext) = requested_extension(path) else {
+        return true;
     };
-    let expected = match ext.to_ascii_lowercase().as_str() {
-        "css" => "text/css",
-        "js" | "mjs" => "text/javascript",
-        "html" | "htm" => "text/html",
-        "json" => "application/json",
-        "xml" => "application/xml",
-        "txt" => "text/plain",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        _ => return false,
-    };
-    // svg/png/jpg/gif/webp/pdf are outside text/*|application/*, so the
-    // check does not apply; the remaining mapping is exact.
-    expected != ct
+    match static_extension_mimes(&ext.to_ascii_lowercase()) {
+        Some(allowed) => !allowed.contains(&ct.as_str()),
+        None => true,
+    }
+}
+
+/// Extension of the final path segment, if it has one. Dotfiles such as
+/// `.well-known` are names, not extensions.
+fn requested_extension(path: &str) -> Option<&str> {
+    let segment = path.rsplit('/').next().unwrap_or("");
+    let (name, ext) = segment.rsplit_once('.')?;
+    if name.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some(ext)
+}
+
+/// Static extensions that may use heuristic freshness, mapped to the MIME
+/// types a text/* or application/* response for that extension may declare.
+/// Extensions outside this table are mismatches (fail closed).
+fn static_extension_mimes(ext: &str) -> Option<&'static [&'static str]> {
+    const JS: &[&str] = &[
+        "text/javascript",
+        "application/javascript",
+        "application/x-javascript",
+    ];
+    const HTML: &[&str] = &["text/html", "application/xhtml+xml"];
+    const JSON: &[&str] = &["application/json", "text/json"];
+    const XML: &[&str] = &["application/xml", "text/xml"];
+    const PLAIN: &[&str] = &["text/plain"];
+    Some(match ext {
+        "css" => &["text/css"],
+        "js" | "mjs" => JS,
+        "html" | "htm" => HTML,
+        "json" => JSON,
+        "xml" => XML,
+        "txt" => PLAIN,
+        "md" | "markdown" => &["text/markdown"],
+        "csv" => &["text/csv"],
+        "svg" => &["image/svg+xml"],
+        "png" => &["image/png"],
+        "jpg" | "jpeg" => &["image/jpeg"],
+        "gif" => &["image/gif"],
+        "webp" => &["image/webp"],
+        "avif" => &["image/avif"],
+        "ico" => &["image/x-icon", "image/vnd.microsoft.icon"],
+        "pdf" => &["application/pdf"],
+        "wasm" => &["application/wasm"],
+        "map" => &["application/json", "text/plain"],
+        "webmanifest" => &["application/manifest+json"],
+        "woff" => &["font/woff", "application/font-woff"],
+        "woff2" => &["font/woff2", "application/font-woff2"],
+        "ttf" => &["font/ttf", "application/x-font-ttf"],
+        "otf" => &["font/otf", "application/x-font-opentype"],
+        _ => return None,
+    })
 }
 
 /// Minimal IMF-fixdate parser (Expires). Returns UNIX seconds.
@@ -1435,6 +1481,49 @@ mod tests {
 
         let tags = parse_tags(Some("ok, bad tag,  \u{00e9}, ok"));
         assert_eq!(tags, vec!["ok".to_string()]);
+    }
+
+    #[test]
+    fn deception_armor_fails_closed_for_unknown_or_missing_extension() {
+        let html = req(&[("content-type", "text/html; charset=utf-8")]);
+        // The reported path: a private HTML page fetched through an
+        // attacker-chosen extension that is not in the static table.
+        for path in [
+            "/account/avatar.woff",
+            "/account/avatar.bin",
+            "/account/avatar.unknown-ext",
+        ] {
+            let p = evaluate(&HeaderMap::new(), StatusCode::OK, &html, path);
+            assert!(p.bypass, "{path} must not be stored under heuristics");
+        }
+        // Extensionless final segments (including `/` and a trailing slash)
+        // are the same ambiguity, so they fail closed too.
+        for path in ["/account/avatar", "/account/", "/"] {
+            let p = evaluate(&HeaderMap::new(), StatusCode::OK, &html, path);
+            assert!(p.bypass, "{path} must not be stored under heuristics");
+        }
+        // JSON is no safer than HTML under a static-looking URL.
+        let json = req(&[("content-type", "application/json")]);
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &json, "/api/state.woff");
+        assert!(p.bypass);
+
+        // Known static extensions with a matching MIME still use heuristics.
+        let css = req(&[("content-type", "text/css")]);
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &css, "/style.css");
+        assert!(!p.bypass);
+        assert_eq!(p.ttl, Some(Duration::from_secs(7_200)));
+        let js = req(&[("content-type", "application/javascript")]);
+        assert!(!evaluate(&HeaderMap::new(), StatusCode::OK, &js, "/app.js").bypass);
+        let font = req(&[("content-type", "font/woff2")]);
+        // Non-text MIME is outside the armor's scope.
+        assert!(!evaluate(&HeaderMap::new(), StatusCode::OK, &font, "/f.woff2").bypass);
+
+        // An explicit Cache-Control remains the tenant's own decision.
+        let explicit = req(&[
+            ("content-type", "text/html"),
+            ("cache-control", "max-age=60"),
+        ]);
+        assert!(!evaluate(&HeaderMap::new(), StatusCode::OK, &explicit, "/avatar.woff").bypass);
     }
 
     #[test]

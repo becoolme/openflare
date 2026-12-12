@@ -8,7 +8,9 @@
 //!   the `*` key;
 //! - `stale-if-error` serves the stored copy on an upstream 5xx (`STALE`);
 //! - `stale-while-revalidate` serves the stored copy immediately
-//!   (`UPDATING`) and refreshes it in the background.
+//!   (`UPDATING`) and refreshes it in the background;
+//! - Cache Deception Armor refuses heuristic storage for unknown or missing
+//!   extensions while still caching genuine static assets.
 
 mod common;
 
@@ -173,6 +175,41 @@ async fn vary_variants_are_isolated_and_purged() {
         .contains("\"purged\":2"));
     let (_, headers, _) = http_get(h.addr(), "app.example.com", "/", &req("a")).await;
     assert_eq!(status_of(&headers), "MISS", "purge must drop both variants");
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deception_armor_refuses_unknown_or_missing_extension() {
+    let h = CacheHarness::new("v1", false).await;
+    let html = ("x-stub-emit-header", "content-type=text/html");
+
+    // A private page requested through an attacker-chosen static-looking
+    // extension is never stored: no Cache-Control, so heuristics would
+    // otherwise admit it and serve the copy to the attacker later.
+    for _ in 0..2 {
+        let (status, headers, body) =
+            http_get(h.addr(), "app.example.com", "/account/avatar.woff", &[html]).await;
+        assert_eq!(status, 200);
+        assert_eq!(status_of(&headers), "BYPASS", "{headers:?}");
+        assert!(body.contains("stub ok"), "{body}");
+    }
+    // Extensionless private paths (a trailing slash) are refused too.
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/account/", &[html]).await;
+    assert_eq!(status_of(&headers), "BYPASS", "{headers:?}");
+    assert!(
+        purge(&h, r#"{"tenantId":"t1","workerId":"w1"}"#)
+            .await
+            .contains("\"purged\":0"),
+        "a deception mismatch must never be stored"
+    );
+
+    // A genuine static asset with a matching MIME still uses heuristics.
+    let css = ("x-stub-emit-header", "content-type=text/css");
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/style.css", &[css]).await;
+    assert_eq!(status_of(&headers), "MISS", "{headers:?}");
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/style.css", &[css]).await;
+    assert_eq!(status_of(&headers), "HIT", "{headers:?}");
 
     h.stop().await;
 }
