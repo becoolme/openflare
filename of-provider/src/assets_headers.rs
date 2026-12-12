@@ -39,6 +39,13 @@ pub const MAX_FILE_BYTES: usize = 512 * 1024;
 pub const MAX_FORWARDED_NAMES: usize = 256;
 /// Byte bound on the joined name list (same forward contract).
 pub const MAX_FORWARDED_NAME_BYTES: usize = 4096;
+/// Byte bound on a header value built by joining repeated `_headers`
+/// writes to the same name. Without it, many same-name lines (each
+/// under [`MAX_LINE_BYTES`]) would copy a growing value on every
+/// request: about 1,000 x 500-byte lines copy ~250 MB per response.
+/// A write that would push the joined value past this bound is
+/// skipped and the value built so far is kept.
+pub const MAX_JOINED_VALUE_BYTES: usize = 8 * 1024;
 
 /// Deployment-time validation for `/_headers`.
 ///
@@ -309,6 +316,9 @@ pub fn apply_headers<'a>(
                     let joined: Vec<u8> = if already {
                         match headers.get(header_name.clone()) {
                             Some(existing) => {
+                                if existing.len() + 2 + value.len() > MAX_JOINED_VALUE_BYTES {
+                                    continue;
+                                }
                                 let mut buf = existing.as_bytes().to_vec();
                                 buf.extend_from_slice(b", ");
                                 buf.extend_from_slice(value.as_bytes());
@@ -653,6 +663,26 @@ mod tests {
         assert_eq!(h.get("x-h0").unwrap(), "v");
         let over = format!("x-h{MAX_FORWARDED_NAMES}");
         assert!(h.get(over.as_str()).is_none());
+    }
+
+    #[test]
+    fn joined_values_stop_growing_at_the_byte_cap() {
+        // Within the op and line caps, but each write would copy the
+        // whole accumulated value again on every request.
+        let chunk = "a".repeat(500);
+        let mut text = String::from("/*\n");
+        for _ in 0..MAX_OPS {
+            text.push_str(&format!("  X-Big: {chunk}\n"));
+        }
+        assert!(validate_file(text.as_bytes()).is_ok());
+        let rules = parse_headers(&text);
+        let mut h = HeaderMap::new();
+        let names = apply_headers(&rules, "/x", &mut h);
+        assert_eq!(names, vec!["x-big".to_string()]);
+        let v = h.get("x-big").unwrap().as_bytes();
+        assert!(v.len() <= MAX_JOINED_VALUE_BYTES, "{}", v.len());
+        assert!(v.len() > MAX_JOINED_VALUE_BYTES - 502, "{}", v.len());
+        assert!(v.starts_with(chunk.as_bytes()));
     }
 
     #[test]
