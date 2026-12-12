@@ -343,6 +343,184 @@ async fn startup_sweep_removes_orphaned_spool() {
     assert!(spool.exists());
 }
 
+/// Count regular files anywhere under `root` (missing root = 0).
+fn spool_file_count(root: &std::path::Path) -> usize {
+    let mut count = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+/// A body that delivers bytes and then stays open (no EOF), the shape a
+/// slow-drip peer produces. Returns the request and the writer half.
+async fn open_ended_request(
+    uri: &str,
+    first_chunk: &[u8],
+) -> (axum::http::Request<axum::body::Body>, tokio::io::DuplexStream) {
+    use tokio::io::AsyncWriteExt as _;
+    let (mut tx, rx) = tokio::io::duplex(8192);
+    tx.write_all(first_chunk).await.unwrap();
+    let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(rx));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(uri)
+        .body(body)
+        .unwrap();
+    (req, tx)
+}
+
+#[tokio::test]
+async fn import_ingress_permit_bounds_streams_before_the_body_is_read() {
+    // Issue #672: concurrent import ingress must be bounded before any
+    // body bytes are consumed, in a pool that is not the writer pool.
+    let tmp = TempDir::new().unwrap();
+    let (st, registry) = state(tmp.path());
+    write(&registry, &["CREATE TABLE t (id INTEGER PRIMARY KEY)"]);
+    let st = st.with_transfer_permits(1);
+    let spool = tmp.path().join("spool");
+    // Occupy the only ingress slot (shares the semaphore with the app).
+    let _held = st.transfer_permits.clone().try_acquire_owned().unwrap();
+    let app = wire::app(st.clone());
+    let (req, _writer) = open_ended_request(
+        &format!("/internal/dbs/{DB}/import?jobId=held-1"),
+        b"INSERT INTO t VALUES (1);",
+    )
+    .await;
+    use tower::ServiceExt as _;
+    // The request is refused on the permit alone: it must not wait for the
+    // (never-ending) body or the transfer deadline.
+    let res = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(req))
+        .await
+        .expect("ingress-permit refusal waited on the body")
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 429);
+    assert_eq!(spool_file_count(&spool), 0, "refused stream must not spool");
+    // The writer pool is untouched by import ingress.
+    assert_eq!(st.permits.available_permits(), 64);
+    assert!(registry.diagnostics().is_empty());
+}
+
+#[tokio::test]
+async fn import_streaming_past_the_cap_without_content_length_fails_closed() {
+    // No Content-Length precheck can save a chunked body: the streamed cap
+    // must abort it mid-stream, before EOF, and leave no spool behind.
+    let tmp = TempDir::new().unwrap();
+    let (st0, registry) = state(tmp.path());
+    write(&registry, &["CREATE TABLE t (id INTEGER PRIMARY KEY)"]);
+    let spool = tmp.path().join("spool");
+    let mut st = st0;
+    st.registry = Arc::new(registry.clone());
+    st = st.with_transfer(Duration::from_secs(60), 128, spool.clone());
+    let app = wire::app(st);
+    let (req, _writer) = open_ended_request(
+        &format!("/internal/dbs/{DB}/import?jobId=chunked-big"),
+        b"INSERT INTO t VALUES (1);INSERT INTO t VALUES (2);INSERT INTO t VALUES (3);INSERT INTO t VALUES (4);INSERT INTO t VALUES (5);INSERT INTO t VALUES (6);",
+    )
+    .await;
+    use tower::ServiceExt as _;
+    let res = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(req))
+        .await
+        .expect("streamed cap did not abort before EOF")
+        .unwrap();
+    assert_eq!(res.status().as_u16(), 413);
+    assert_eq!(spool_file_count(&spool), 0, "over-cap temp spool must be removed");
+    let (status, _) = get(&app, &format!("/internal/dbs/{DB}/import/chunked-big")).await;
+    assert_eq!(status, 404, "refused import must not register a job");
+}
+
+#[tokio::test]
+async fn import_authenticates_the_streamed_digest_and_cleans_up_on_refusal() {
+    // Issue #672: auth runs over the streamed sha256, so an unauthenticated
+    // script is spooled-then-refused (never executed, spool removed) and a
+    // correctly signed script executes exactly as before.
+    let tmp = TempDir::new().unwrap();
+    let (st0, registry) = state(tmp.path());
+    write(&registry, &["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"]);
+    let spool = tmp.path().join("spool");
+    let auth = of_sql::service::ServiceAuth::new(b"import-test-secret".to_vec());
+    let mut st = st0;
+    st.registry = Arc::new(registry.clone());
+    st = st.with_auth(auth.clone());
+    let app = wire::app(st);
+    let script = "INSERT INTO t VALUES (1, 'one');";
+    let uri = format!("/internal/dbs/{DB}/import?jobId=imp-auth");
+    use tower::ServiceExt as _;
+    // Unsigned: refused after streaming, spool temp removed, nothing run.
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(&uri)
+        .header("x-of-epoch", "1")
+        .header("x-of-seq", "99")
+        .body(axum::body::Body::from(script.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 401);
+    assert_eq!(spool_file_count(&spool), 0, "unauthenticated spool must be removed");
+    let engine = registry.get_until(D1, DB, Instant::now() + Duration::from_secs(10)).unwrap();
+    let out = engine
+        .query_batch_sync(
+            &[SqlStmt {
+                sql: "SELECT COUNT(*) AS c FROM t".into(),
+                params: None,
+            }],
+            &ctx(),
+            ResultsFormat::ArrayOfObjects,
+        )
+        .unwrap();
+    assert_eq!(out[0].results[0]["c"], 0, "unauthenticated import must not execute");
+
+    // Signed for this exact body: digest verification accepts and the job runs.
+    let token = auth.sign("POST", &uri, script.as_bytes(), Some(1), Some(99));
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(&uri)
+        .header("x-of-epoch", "1")
+        .header("x-of-seq", "99")
+        .header(of_sql::service::AUTH_HEADER, token)
+        .body(axum::body::Body::from(script.to_string()))
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status().as_u16(), 202);
+    // The status endpoint verifies auth too (over the empty GET body), so
+    // poll it with signed requests instead of the unsigned helper.
+    let status_uri = format!("/internal/dbs/{DB}/import/imp-auth");
+    let mut done = serde_json::Value::Null;
+    for _ in 0..200 {
+        let token = auth.sign("GET", &status_uri, b"", None, None);
+        let req = axum::http::Request::builder()
+            .method("GET")
+            .uri(&status_uri)
+            .header(of_sql::service::AUTH_HEADER, token)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        done = serde_json::from_slice(&bytes).unwrap_or_default();
+        match done.get("status").and_then(|s| s.as_str()) {
+            Some("done") | Some("failed") => break,
+            _ => tokio::time::sleep(Duration::from_millis(15)).await,
+        }
+    }
+    assert_eq!(done["status"], "done", "{done}");
+    use sha2::Digest as _;
+    assert_eq!(
+        done["outcome"]["sha256"],
+        hex::encode(sha2::Sha256::digest(script.as_bytes()))
+    );
+}
+
 #[tokio::test]
 async fn import_cap_fails_closed() {
     let tmp = TempDir::new().unwrap();
