@@ -874,8 +874,6 @@ impl SqliteQueueBackend {
             })
             .await?
         };
-        let mut settled: std::collections::BTreeMap<String, (QueueId, Vec<String>)> =
-            std::collections::BTreeMap::new();
         for (id, target, body, content_type, timestamp) in pending {
             let target_id = QueueId::parse(&target)?;
             if target == source.as_str() {
@@ -925,7 +923,6 @@ impl SqliteQueueBackend {
                 Ok(())
             })
             .await?;
-            let target_key = target.clone();
             let engine = self.engine(source).await?;
             let ctx = self.ctx(&engine);
             run_internal(engine,ctx,move |tx| {
@@ -937,34 +934,15 @@ impl SqliteQueueBackend {
                 tx.execute("DELETE FROM _of_q_http_outbox WHERE message_id=?1 AND target=?2",params![id,target])?;
                 Ok(())
             }).await?;
-            settled
-                .entry(target_key)
-                .or_insert_with(|| (target_id.clone(), Vec::new()))
-                .1
-                .push(transfer_id);
         }
-        // Once source settlement is durable, the target insert cannot be
-        // replayed by that transfer. Retire dedup receipts in one bounded
-        // batch per target instead of one durable commit per message. If this
-        // cleanup is lost to a crash or a later transfer error, the receipt
-        // remains as a conservative dedup marker and time retention removes it.
-        for (_, (target_id, transfer_ids)) in settled {
-            for chunk in transfer_ids.chunks(BATCH_MAX_MSGS) {
-                let transfer_ids = chunk.to_vec();
-                let sql = format!(
-                    "DELETE FROM _of_q_http_transfers WHERE id IN ({})",
-                    vec!["?"; transfer_ids.len()].join(",")
-                );
-                let engine = self.engine(&target_id).await?;
-                let ctx = self.ctx(&engine);
-                run_internal(engine, ctx, move |tx| {
-                    let mut st = tx.prepare(&sql)?;
-                    st.execute(rusqlite::params_from_iter(transfer_ids.iter()))?;
-                    Ok(())
-                })
-                .await?;
-            }
-        }
+        // Transfer receipts are deliberately NOT retired after source
+        // settlement. Forwarding is not serialized: the periodic sweeper and
+        // an HTTP operation can both read the same outbox row before either
+        // settles it. If the first forwarder retired the receipt after
+        // settling, a consumer could ack the forwarded message and the second
+        // forwarder would find neither the message nor the receipt and enqueue
+        // it again. Receipts expire with the message retention window through
+        // the bounded `purge_http_retention` batches instead.
         Ok(())
     }
 
@@ -2890,11 +2868,16 @@ mod http_dlq_crash_tests {
         })
         .await
         .unwrap();
-        assert_eq!(transfer_count, 0, "settled transfers retire their receipt");
+        assert_eq!(
+            transfer_count, 1,
+            "settled transfers keep their receipt until retention expiry so a \
+             concurrent forwarder cannot re-enqueue a consumed message"
+        );
 
         // Restore exactly the state from the crash window after target commit
         // but before source removal, while keeping target durable. The target
-        // transfer receipt still exists at that point in the real flow.
+        // transfer receipt still exists at that point in the real flow (and is
+        // still present here because settlement no longer retires it).
         let engine = be.engine(&source).await.unwrap();
         let ctx = be.ctx(&engine);
         let target_id = target.as_str().to_string();
@@ -2908,7 +2891,7 @@ mod http_dlq_crash_tests {
         let marker_id = transfer_id.clone();
         run_internal(engine, ctx, move |tx| {
             tx.execute(
-                "INSERT INTO _of_q_http_transfers VALUES(?1,?2)",
+                "INSERT OR IGNORE INTO _of_q_http_transfers VALUES(?1,?2)",
                 params![marker_id, now],
             )?;
             Ok(())
