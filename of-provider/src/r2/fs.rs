@@ -12,8 +12,8 @@
 //! [`crate::key_index`]) so `list` seeks to `prefix`/`after` instead of
 //! reading every object header per page (#649). The index is derived
 //! from the object files and rebuilt when absent, so a bucket written by
-//! an older release keeps working. List IO runs on the blocking
-//! threadpool, and a page reads at most `limit` headers.
+//! an older release keeps working. Index IO (list, put, delete) runs
+//! on the blocking threadpool, and a page reads at most `limit` headers.
 
 use crate::context::BindingContext;
 use crate::error::ProviderError;
@@ -950,39 +950,55 @@ impl R2Provider for FsR2Provider {
         };
         // The object file and its ordered key row commit under one
         // index write transaction, so `list` can seek to the key
-        // instead of reading every header in the bucket (#649).
-        let mut index = open_index(&dir)
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-            .ok_or(ProviderError::R2ProviderUnavailable(None))?;
-        index
-            .upsert_with(key.as_bytes(), None, || {
-                write_object(&path, &metadata, body)
-            })
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-        Ok(Some(metadata))
+        // instead of reading every header in the bucket (#649). Opening
+        // the index may rebuild it from every object header (a bucket
+        // written by an older release) and the write waits on the
+        // bucket's SQLite lock, so both run on the blocking threadpool.
+        let key = key.to_owned();
+        let body = body.to_vec();
+        tokio::task::spawn_blocking(move || {
+            let mut index = open_index(&dir)
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                .ok_or(ProviderError::R2ProviderUnavailable(None))?;
+            index
+                .upsert_with(key.as_bytes(), None, || {
+                    write_object(&path, &metadata, &body)
+                })
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            Ok(Some(metadata))
+        })
+        .await
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
     }
 
     async fn delete(&self, ctx: &BindingContext, keys: &[String]) -> Result<(), ProviderError> {
         let dir = bucket_dir(&self.inner.root, ctx);
-        let mut index =
-            Index::open_existing(&dir).map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-        for key in keys {
-            let path = object_path(&dir, key);
-            let unlink = || match std::fs::remove_file(&path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
-            };
-            // With an index, the unlink and the row delete share its
-            // write lock so a concurrent listing cannot observe a file
-            // removed before its row (or the reverse).
-            match index.as_mut() {
-                Some(index) => index.remove_with(key.as_bytes(), unlink),
-                None => unlink(),
+        let keys = keys.to_vec();
+        // One locked index transaction per key: keep the whole loop on
+        // the blocking threadpool, off the tokio workers.
+        tokio::task::spawn_blocking(move || {
+            let mut index = Index::open_existing(&dir)
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            for key in &keys {
+                let path = object_path(&dir, key);
+                let unlink = || match std::fs::remove_file(&path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                };
+                // With an index, the unlink and the row delete share its
+                // write lock so a concurrent listing cannot observe a file
+                // removed before its row (or the reverse).
+                match index.as_mut() {
+                    Some(index) => index.remove_with(key.as_bytes(), unlink),
+                    None => unlink(),
+                }
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             }
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-        }
-        Ok(())
+            Ok(())
+        })
+        .await
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
     }
 
     async fn list(

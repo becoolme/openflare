@@ -429,6 +429,49 @@ async fn r2_list_rebuilds_missing_index() {
     assert!(bdir.join(".index").exists(), "list must rebuild the index");
 }
 
+/// Concurrent first writes to a bucket written before the index existed
+/// all race to rebuild it (off the async runtime); exactly one rebuild
+/// wins and every legacy and new key ends up listed once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r2_concurrent_first_put_on_legacy_bucket_converges() {
+    let dir = root();
+    let r2_root = dir.path().join("r2");
+    let p = std::sync::Arc::new(FsR2Provider::new(r2_root.clone(), 8 * 1024).unwrap());
+    let c = r2_ctx(TENANT, "bucket-1");
+    let opt = R2PutOptions::default();
+    for i in 0..32 {
+        p.put(&c, &format!("old/{i:02}"), b"v", &opt).await.unwrap();
+    }
+    let bdir = r2_root
+        .join(of_securefs::segment_encode(TENANT))
+        .join(of_securefs::segment_encode("bucket-1"));
+    std::fs::remove_file(bdir.join(".index")).unwrap();
+
+    let mut tasks = Vec::new();
+    for i in 0..8 {
+        let p = p.clone();
+        tasks.push(tokio::spawn(async move {
+            let c = r2_ctx(TENANT, "bucket-1");
+            p.put(&c, &format!("new/{i}"), b"v", &R2PutOptions::default())
+                .await
+                .unwrap()
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    p.delete(&c, &["old/00".to_string(), "new/0".to_string()])
+        .await
+        .unwrap();
+
+    let page = p.list(&c, "", None, None, 100).await.unwrap();
+    let keys: Vec<&str> = page.objects.iter().map(|o| o.key.as_str()).collect();
+    let mut expected: Vec<String> = (1..8).map(|i| format!("new/{i}")).collect();
+    expected.extend((1..32).map(|i| format!("old/{i:02}")));
+    assert_eq!(keys, expected);
+    assert!(page.next_after.is_none());
+}
+
 /// Delimiter pages jump over a whole common-prefix group: the cursor
 /// resumes after the group's last raw key, so a prefix is never
 /// returned twice across pages.
