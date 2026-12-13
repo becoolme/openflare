@@ -4,7 +4,7 @@
 //! framing logic pure and testable; network reconnects use the standard
 //! `Last-Event-ID` cursor when the server provides event ids.
 
-use crate::logtail::{format_record, TailRecord};
+use crate::logtail::{escape_terminal_text, format_record, TailRecord};
 use crate::plane::PlaneClient;
 use std::io::Write;
 use std::time::Duration;
@@ -154,6 +154,11 @@ fn record_value(data: &str) -> Option<serde_json::Value> {
 /// one line; pretty mode uses the shared local-log line shape whenever
 /// the payload is a log record, and falls back to compact JSON for
 /// control events whose exact schema belongs to the plane.
+///
+/// Pretty-mode fallbacks escape control characters: the plane relays
+/// worker-derived text, and raw ESC/C0/C1 must not reach the terminal
+/// (see `logtail::escape_terminal_text`). JSON mode stays byte-exact
+/// for consumers; JSON string encoding already escapes C0.
 pub fn render_event(event: &SseEvent, format: TailFormat) -> String {
     if format == TailFormat::Json {
         return event.data.clone();
@@ -167,7 +172,7 @@ pub fn render_event(event: &SseEvent, format: TailFormat) -> String {
                     .and_then(|n| n.as_u64())
             })
             .map(|n| n.to_string())
-            .unwrap_or_else(|| event.data.clone());
+            .unwrap_or_else(|| escape_terminal_text(&event.data));
         return format!("[tail] server dropped {count} events (rate limited)");
     }
     if let Some(value) = record_value(&event.data) {
@@ -178,7 +183,7 @@ pub fn render_event(event: &SseEvent, format: TailFormat) -> String {
             return compact;
         }
     }
-    event.data.clone()
+    escape_terminal_text(&event.data)
 }
 
 /// Run the live tail until the stream/process ends. Reconnects are
@@ -351,5 +356,29 @@ mod tests {
         };
         assert!(render_event(&dropped, TailFormat::Pretty).contains("dropped 3"));
         assert_eq!(render_event(&event, TailFormat::Json), data);
+    }
+
+    #[test]
+    fn pretty_fallback_escapes_control_text_json_stays_exact() {
+        let raw = "x\u{1b}]0;title\u{7}y\u{9b}2Jz\nw".to_string();
+        let event = SseEvent {
+            event: Some("control".into()),
+            id: None,
+            data: raw.clone(),
+        };
+        assert_eq!(
+            render_event(&event, TailFormat::Pretty),
+            "x\\u{1b}]0;title\\u{7}y\\u{9b}2Jz\\nw"
+        );
+        // JSON mode is a byte-exact passthrough for machine consumers.
+        assert_eq!(render_event(&event, TailFormat::Json), raw);
+
+        let dropped = SseEvent {
+            event: Some("dropped".into()),
+            id: None,
+            data: "not-a-count\u{1b}[2J".into(),
+        };
+        let line = render_event(&dropped, TailFormat::Pretty);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
     }
 }
