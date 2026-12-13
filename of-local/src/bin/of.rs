@@ -6408,6 +6408,13 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
     if action == "build-env" {
         return cmd_containers_build_env(args).await;
     }
+    // Refuse secret values in argv before any other parsing, including the
+    // arity check, so every `create` invocation gets the same actionable
+    // error and no request can be attempted with a value typed on the
+    // command line.
+    if action == "create" {
+        reject_container_create_argv_secret(args)?;
+    }
     let arity_ok = match action {
         "list" | "ls" | "templates" => pos.len() == 1,
         "info" | "delete" | "rm" | "restart" | "deployments" | "logs" => pos.len() == 2,
@@ -6426,9 +6433,6 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
     };
     if !arity_ok {
         return Err(CONTAINERS_USAGE.into());
-    }
-    if action == "create" {
-        reject_container_create_argv_secret(args)?;
     }
     // Strict option syntax per action; everything else fails closed.
     let (value_options, bare_options): (&[&str], &[&str]) = match action {
@@ -10138,6 +10142,40 @@ mod tests {
             "-",
         ]))
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn container_create_refuses_argv_secret_before_plane_context() {
+        for args in [
+            argv(&[
+                "create",
+                "web",
+                "--image",
+                "nginx:latest",
+                "--port",
+                "http:80",
+                "--secret",
+                "TOKEN=dispatch-secret",
+            ]),
+            argv(&[
+                "create",
+                "web",
+                "--image",
+                "nginx:latest",
+                "--port",
+                "http:80",
+                "--secret=TOKEN=dispatch-secret",
+            ]),
+            // Malformed arity must not fall back to a usage error that hides
+            // the argv exposure.
+            argv(&["create", "--secret", "TOKEN=dispatch-secret"]),
+        ] {
+            let err = cmd_containers(&args)
+                .await
+                .expect_err("secret values in argv must be refused");
+            assert!(err.contains("must not be passed in argv"), "{err}");
+            assert!(!err.contains("dispatch-secret"), "{err}");
+        }
     }
 
     #[test]

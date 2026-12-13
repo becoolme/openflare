@@ -28,12 +28,12 @@ fn require_stack() -> Option<(PathBuf, PathBuf, PathBuf, PathBuf)> {
     Some((host, provider, sql, stub))
 }
 
-fn ephemeral() -> String {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string()
+/// Let `of dev` pick the ingress port itself: it holds every probe
+/// listener until the child handoff, so parallel sessions cannot draw
+/// the same number (issue #694). A port picked here, before `start`,
+/// would bypass that reservation.
+fn ephemeral_listen() -> String {
+    "127.0.0.1:0".to_string()
 }
 
 /// Blocking GET with a fixed Host header → (status, body).
@@ -119,7 +119,7 @@ async fn dev_start_request_redeploy_cleanup() {
     // resolve_workerd(--stub) checks OF_STUB_WORKERD first — the
     // test binary's exe dir is target/debug/deps, not target/debug.
     std::env::set_var("OF_STUB_WORKERD", &stub);
-    let listen = ephemeral();
+    let listen = ephemeral_listen();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let session = of_local::dev::start(of_local::dev::DevOptions {
         worker_dir: worker_dir.clone(),
@@ -256,7 +256,7 @@ async fn dev_no_watch_never_redeploys() {
     let session = of_local::dev::start(of_local::dev::DevOptions {
         worker_dir: worker_dir.clone(),
         env_name: None,
-        listen: Some(ephemeral()),
+        listen: Some(ephemeral_listen()),
         no_watch: true,
         workerd: None,
         stub: true,
@@ -336,7 +336,7 @@ async fn dev_real_workerd_runs_new_code_after_redeploy() {
     let worker_dir = base.path().join("proj");
     worker_fixture(&worker_dir, 1);
 
-    let listen = ephemeral();
+    let listen = ephemeral_listen();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let session = of_local::dev::start(of_local::dev::DevOptions {
         worker_dir: worker_dir.clone(),
@@ -452,9 +452,14 @@ async fn dev_test_mode_temp_roots_parallel_and_cleanup() {
         }
     };
 
-    let first = start_test_session(host.clone(), provider.clone(), sql.clone())
-        .await
-        .expect("first test-mode session");
+    // Both sessions start concurrently: the port allocator must hand
+    // out disjoint listener addresses even when the two boots overlap.
+    let (first, second) = tokio::join!(
+        start_test_session(host.clone(), provider.clone(), sql.clone()),
+        start_test_session(host, provider, sql)
+    );
+    let first = first.expect("first test-mode session");
+    let second = second.expect("second test-mode session");
     let first_root = first.summary.root.clone();
     let first_url = first.summary.url.clone();
     assert!(
@@ -474,11 +479,10 @@ async fn dev_test_mode_temp_roots_parallel_and_cleanup() {
     let (st, body) = http_get(&first_addr, "localhost", "/").expect("ingress request");
     assert_eq!(st, 200, "test-mode session must serve: {body}");
 
-    // A second server in parallel: distinct port and root.
-    let second = start_test_session(host, provider, sql)
-        .await
-        .expect("second test-mode session");
+    // The two sessions must not share the ingress or the host control
+    // listener (the #694 collision showed up on control).
     assert_ne!(second.summary.url, first_url);
+    assert_ne!(second.summary.control_base, first.summary.control_base);
     assert_ne!(second.summary.root, first_root);
 
     // Shutting the first down removes only its root.

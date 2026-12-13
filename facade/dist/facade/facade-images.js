@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { imagesError, sniffImage, sniffSvg, IMAGES_BODY_MAX_BYTES, IMAGES_MAX_PIXELS } from "./images-wire.js";
+import { imagesError, sniffImage, sniffSvg, IMAGES_BODY_MAX_BYTES, IMAGES_MAX_PIXELS, IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
 import { EngineError, decodeImage, encodeImage, parseColor, composite } from "./images-engine.js";
-import { applyTransforms, IMAGES_TRANSFORM_MAX_PIXELS } from "./images-transform.js";
+import { applyTransforms } from "./images-transform.js";
 import { attachMetadata, extractMetadata, METADATA_MODES } from "./images-metadata.js";
 import { parseTextSpec } from "./text-spec.js";
 import { rasterizeText } from "./text-rasterize.js";
@@ -42,9 +42,15 @@ async function decodeField(file, what) {
     if (!DECODE_FORMATS.has(sniffed.format)) {
         throw new EngineError(9401, `images: ${what} format ${sniffed.format} has no vendored decoder`);
     }
+    if (sniffed.width <= 0 || sniffed.height <= 0) {
+        throw new EngineError(9420, `images: ${what} header has no usable dimensions`);
+    }
+    if (sniffed.width * sniffed.height > IMAGES_TRANSFORM_MAX_PIXELS) {
+        throw new EngineError(9401, `images: ${what} exceeds the transform pixel cap before decode`);
+    }
     let frame;
     try {
-        frame = await decodeImage(bytes, sniffed.format);
+        frame = await decodeImage(bytes, sniffed.format, IMAGES_TRANSFORM_MAX_PIXELS);
     } catch (e) {
         if (e instanceof EngineError) throw e;
         throw new EngineError(9420, `images: ${what} decode failed`);

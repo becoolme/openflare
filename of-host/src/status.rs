@@ -100,6 +100,18 @@ pub struct HostStatusInner {
     pub blocked_reason: Option<String>,
     /// Assigned `(tenant, worker)` pairs the pod is accountable for.
     pub assigned: Vec<(String, String)>,
+    /// Route-publication gate: tenant id → the expected spec digest
+    /// whose worker routes the ingress has PUBLISHED. A host with an
+    /// ingress sets this to `Some` before its first converge and the
+    /// converge loop refreshes it right after every route publication;
+    /// readyz then counts a worker as serving only once its tenant's
+    /// routes for the expected spec are live. Without it, a tenant
+    /// that turned `Ready` between ticks made readyz report ready
+    /// before the route-republish wake had published its routes, so
+    /// the first request after "ready" could 404 `unknown_host`.
+    /// `None` = no ingress attached to this status (library callers
+    /// that drive the supervisor directly) — the gate is off.
+    pub published_routes: Option<std::collections::BTreeMap<String, String>>,
     /// MIG-10: startup CA trust-store probe (`true` = tenant HTTPS
     /// egress can verify certs). Diagnostics only — never gates
     /// readiness (inbound traffic does not depend on the CA bundle).
@@ -224,6 +236,12 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
         // MIG-8: whether the tenant installed ≥1 generation — a
         // converging verdict only gates the pod while this is false.
         let mut ever_served = false;
+        // Route gate: the ingress tracks routes but has never published
+        // any for this tenant. Like a never-served tenant, this gates
+        // the pod — `ever_served` turns true at install, BEFORE the
+        // converge loop publishes routes, so it alone would let the pod
+        // report ready while every request still 404s `unknown_host`.
+        let mut never_routed = false;
         let verdict = match registry.get(tenant_id) {
             Some(rt) => {
                 ever_served = rt.ever_served();
@@ -257,7 +275,22 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
                         // previous revision.
                         let loaded = rt.expected_digest().is_some()
                             && rt.serving_digest() == rt.expected_digest();
-                        if matches!(state, TenantState::Ready) && open && loaded {
+                        // Routes for the expected spec are live in the
+                        // ingress (gate off when no ingress tracks it).
+                        let routed = inner.published_routes.as_ref().is_none_or(|p| {
+                            rt.expected_digest()
+                                .is_some_and(|d| p.get(tenant_id) == Some(&d))
+                        });
+                        if matches!(state, TenantState::Ready) && open && loaded && !routed {
+                            // Installed and open, but the converge loop
+                            // has not published its routes yet — still
+                            // converging, never a tenant failure.
+                            never_routed = inner
+                                .published_routes
+                                .as_ref()
+                                .is_some_and(|p| !p.contains_key(tenant_id));
+                            Verdict::Converging
+                        } else if matches!(state, TenantState::Ready) && open && loaded {
                             Verdict::Serving
                         } else {
                             // An assemble failure for the expected spec
@@ -305,8 +338,9 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
                 // served tenant switching/draining between
                 // generations is a tenant-level gap — the pod stays
                 // ready and the per-worker line still reports
-                // `workers-not-ready` for its own requests.
-                if !ever_served {
+                // `workers-not-ready` for its own requests. A tenant
+                // whose routes were never published gates the pod too.
+                if !ever_served || never_routed {
                     pending = true;
                 }
                 (false, Some("workers-not-ready".to_string()))

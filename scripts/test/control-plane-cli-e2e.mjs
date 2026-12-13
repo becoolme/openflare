@@ -2502,6 +2502,20 @@ new_classes=["KvCounter"]
   assert.equal(containerCreatePostCount(), createPostsBeforeInlineSecret)
   assert.equal(containerCreateSecrets.length, createSecretsBeforeInlineSecret)
 
+  const inlineEqualsSecret = 'inline-equals-secret-b7d2'
+  const inlineEqualsSecretError = await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', `--secret=TOKEN=${inlineEqualsSecret}`, '--profile', 'e2e'])
+  assert.match(inlineEqualsSecretError, /must not be passed in argv/)
+  assert.equal(inlineEqualsSecretError.includes(inlineEqualsSecret), false)
+  assert.equal(containerCreatePostCount(), createPostsBeforeInlineSecret)
+  assert.equal(containerCreateSecrets.length, createSecretsBeforeInlineSecret)
+
+  const malformedInlineSecret = 'malformed-inline-secret-4c6a'
+  const malformedInlineSecretError = await runErr(['containers', 'create', '--secret', `TOKEN=${malformedInlineSecret}`, '--profile', 'e2e'])
+  assert.match(malformedInlineSecretError, /must not be passed in argv/)
+  assert.equal(malformedInlineSecretError.includes(malformedInlineSecret), false)
+  assert.equal(containerCreatePostCount(), createPostsBeforeInlineSecret)
+  assert.equal(containerCreateSecrets.length, createSecretsBeforeInlineSecret)
+
   {
     const containerCreateSecret = 'create-secret-value-7c1d'
     const createOutput = await run(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--port', 'metrics:9090:tcp', '--env', 'MODE=prod', '--secret-file', '-', '--instance', 'basic', '--replicas', '2', '--volume', 'data:/data:10:ro', '--project', 'site', '--environment', 'prod', '--restart-policy', 'onFailure', '--auto-domain', '--profile', 'e2e'], `TOKEN=${containerCreateSecret}\n`)
@@ -3337,6 +3351,8 @@ deleted_classes=["OldDO"]
   assert(!allCliOutput.includes('build-secret-value-9f3e'), 'CLI output must not echo build secret values')
   assert(!allCliOutput.includes('create-secret-value-7c1d'), 'CLI output must not echo container create secret values')
   assert(!allCliOutput.includes('inline-create-secret-9f3e'), 'CLI output must not echo rejected argv secret values')
+  assert(!allCliOutput.includes('inline-equals-secret-b7d2'), 'CLI output must not echo rejected inline argv secret values')
+  assert(!allCliOutput.includes('malformed-inline-secret-4c6a'), 'CLI output must not echo rejected malformed argv secret values')
   console.log(`control-plane CLI contract e2e ok (${requests.length} requests)`)
 } finally {
   server.close()

@@ -1009,8 +1009,14 @@ repository prefix to cover each signed reference, writes only the narrow
 runtime schema into the supervisor's dedicated credential directory, emits
 descriptor `imageCredentials` solely from signed provenance, and prunes stale
 credentialRef files only after descriptor reconciliation succeeds. Missing,
-malformed, out-of-scope, or unsigned credential use blocks provisioning before
-snapshot adoption; the previous generation keeps serving.
+malformed, out-of-scope, or unsigned credential use rejects provisioning for
+that tenant only: its existing descriptor, secret, and runtime credential files
+are retained, so the container agent keeps the previously provisioned image,
+while every other tenant still adopts the new snapshot. The refused tenant's
+workers still converge to the new snapshot; if they depend on a container
+change from that snapshot, that tenant's containers stay on the old descriptor
+(fail-closed, scoped to that tenant) until a valid declaration is published. Host-local failures such as an unwritable
+descriptor directory still block the whole reconcile.
 
 `deploy/standalone/e2e-private-registry-pull.sh` is the live preparation
 acceptance for this contract. It uses a digest-pinned local registry with
@@ -1187,6 +1193,13 @@ invalid state file disables image preparation entirely rather than forgetting
 recorded authority.
 
 ## Changelog
+- 2026-12-12: isolate container provisioning failures per tenant. A tenant
+  whose signed image reference or registry credential provenance cannot be
+  validated is now reported and skipped by itself; its previously written
+  descriptor, secret, and required runtime credential files are retained. Other
+  tenants adopt the same snapshot, so one malformed tenant declaration no
+  longer blocks the pod-wide control plane. Host-local I/O failures still fail
+  the whole reconcile.
 - 2026-12-12: reject tenant `PublishAllPorts=true` at container create. The
   default-policy create path now rejects any `PublishAllPorts=true` outside
   the exact platform sidecar shape and platform image digest, and strips any

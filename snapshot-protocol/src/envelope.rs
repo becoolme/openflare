@@ -196,8 +196,9 @@ pub struct SignedSnapshot {
 /// Sign `params.payload` into a canonical signed envelope.
 ///
 /// Fails (rather than emitting an unusable document) when the revision or
-/// lifetime bounds are violated, kind/scope are malformed, or the payload
-/// cannot be represented under strict JSON rules.
+/// lifetime bounds are violated, kind/scope are malformed, the payload
+/// cannot be represented under strict JSON rules, or the payload or final
+/// canonical envelope exceeds [`MAX_SNAPSHOT_BYTES`].
 pub fn sign<T: Serialize>(
     params: &SignParams<'_, T>,
     key: &SigningKey,
@@ -216,7 +217,11 @@ pub fn sign<T: Serialize>(
     }
     let payload_strict =
         StrictValue::from_serializable(params.payload).map_err(|_| SnapshotError::Serialization)?;
-    let payload_digest = hex::encode(Sha256::digest(payload_strict.canonical().as_bytes()));
+    let payload_canonical = payload_strict.canonical();
+    if payload_canonical.len() > MAX_SNAPSHOT_BYTES {
+        return Err(SnapshotError::TooLarge);
+    }
+    let payload_digest = hex::encode(Sha256::digest(payload_canonical.as_bytes()));
 
     let mut envelope = BTreeMap::new();
     let mut insert = |k: &str, v: StrictValue| {
@@ -243,7 +248,8 @@ pub fn sign<T: Serialize>(
     insert("payload", payload_strict);
 
     let unsigned = StrictValue::Object(envelope.clone());
-    let signature = key.pair.sign(unsigned.canonical().as_bytes());
+    let unsigned_canonical = unsigned.canonical();
+    let signature = key.pair.sign(unsigned_canonical.as_bytes());
     let signature_b64 = STANDARD.encode(signature.as_ref());
     envelope.insert(
         "signature".to_string(),
@@ -251,6 +257,9 @@ pub fn sign<T: Serialize>(
     );
 
     let bytes = StrictValue::Object(envelope).canonical().into_bytes();
+    if bytes.len() > MAX_SNAPSHOT_BYTES {
+        return Err(SnapshotError::TooLarge);
+    }
     Ok(SignedSnapshot {
         bytes,
         payload_digest,
@@ -682,6 +691,59 @@ mod tests {
         // sign emits canonical bytes: re-parsing must be a fixed point.
         let strict = StrictValue::parse(&signed.bytes).unwrap();
         assert_eq!(strict.canonical().as_bytes(), signed.bytes);
+    }
+
+    #[test]
+    fn sign_refuses_payload_larger_than_wire_cap() {
+        let payload = json!({"d": "x".repeat(MAX_SNAPSHOT_BYTES)});
+        let payload_len = StrictValue::from_serializable(&payload)
+            .unwrap()
+            .canonical()
+            .len();
+        assert!(payload_len > MAX_SNAPSHOT_BYTES);
+        assert_eq!(
+            sign(&sign_params(&payload), &fixed_key()).err(),
+            Some(SnapshotError::TooLarge)
+        );
+    }
+
+    #[test]
+    fn sign_enforces_final_envelope_size_boundary() {
+        let empty_payload = json!({"d": ""});
+        let empty_signed = sign(&sign_params(&empty_payload), &fixed_key()).unwrap();
+        let empty_payload_len = StrictValue::from_serializable(&empty_payload)
+            .unwrap()
+            .canonical()
+            .len();
+        let envelope_overhead = empty_signed.bytes.len() - empty_payload_len;
+        assert!(envelope_overhead > 1);
+
+        let exact_payload_len = MAX_SNAPSHOT_BYTES - envelope_overhead;
+        let exact_payload = json!({"d": "x".repeat(exact_payload_len - empty_payload_len)});
+        assert_eq!(
+            StrictValue::from_serializable(&exact_payload)
+                .unwrap()
+                .canonical()
+                .len(),
+            exact_payload_len
+        );
+        let exact_signed = sign(&sign_params(&exact_payload), &fixed_key()).unwrap();
+        assert_eq!(exact_signed.bytes.len(), MAX_SNAPSHOT_BYTES);
+        let keys = [fixed_key().trusted_key()];
+        verify::<serde_json::Value>(&exact_signed.bytes, &expected(), &keys, now()).unwrap();
+
+        let oversized_payload = json!({"d": "x".repeat(exact_payload_len - empty_payload_len + 1)});
+        assert!(
+            StrictValue::from_serializable(&oversized_payload)
+                .unwrap()
+                .canonical()
+                .len()
+                < MAX_SNAPSHOT_BYTES
+        );
+        assert_eq!(
+            sign(&sign_params(&oversized_payload), &fixed_key()).err(),
+            Some(SnapshotError::TooLarge)
+        );
     }
 
     #[test]

@@ -256,7 +256,12 @@ resource-identifying keys besides `binding`.
   Cloudflare's documented source bound — enforced in `info()` and the
   transform gate.
 - Transform input and output frames ≤ **16 MP**
-  (`IMAGES_TRANSFORM_MAX_PIXELS`). Geometry preflights resize,
+  (`IMAGES_TRANSFORM_MAX_PIXELS`). The container header parsed by the
+  sniffer is checked before decode, so a small compressed file that
+  declares huge dimensions is rejected (`err=9401`) before a codec
+  allocates the `width*height*4` RGBA frame; a header without usable
+  dimensions fails closed (`err=9420`). Decoded frames are checked
+  again before the op chain, and geometry preflights resize,
   letterbox and border dimensions so an over-cap frame is rejected
   (`err=9401`) before the frame is allocated.
 - `output_quality` is validated in `1–100`; out of range →
