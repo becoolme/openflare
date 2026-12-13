@@ -58,8 +58,13 @@ pub type Assignment = StandaloneAssignment;
 pub type TenantAssignment = StandaloneTenant;
 
 /// Identifier charset shared with the protocol: `[A-Za-z0-9_.:-]`, 1..=128.
+/// `.` and `..` pass the charset rule but are path components, not
+/// identifiers; joined into a socket or volume path they escape the
+/// directory they name.
 pub fn valid_identifier(value: &str) -> bool {
     !value.is_empty()
+        && value != "."
+        && value != ".."
         && value.len() <= 128
         && value
             .bytes()
@@ -497,6 +502,29 @@ pub(crate) mod tests {
             }],
             container_deletions: vec![],
         }
+    }
+
+    #[test]
+    fn dot_path_components_are_not_identifiers() {
+        for bad in [".", ".."] {
+            assert!(!valid_identifier(bad), "{bad}");
+
+            let mut tenant = assignment(vec![container("c1", "d1")]);
+            tenant.tenants[0].tenant_id = bad.into();
+            assert!(
+                tenant.validate().is_err(),
+                "tenantId {bad} must reject the assignment"
+            );
+
+            let mut container_assignment = assignment(vec![container("c1", "d1")]);
+            container_assignment.tenants[0].standalone_containers[0].container_id = bad.into();
+            assert!(
+                container_assignment.validate().is_err(),
+                "containerId {bad} must reject the assignment"
+            );
+        }
+        assert!(valid_identifier("team.v1"));
+        assert!(valid_identifier("ctr:v1"));
     }
 
     #[test]

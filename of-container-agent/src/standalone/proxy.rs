@@ -22,6 +22,8 @@ use tokio::net::{TcpStream, UnixListener};
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+use super::model::{valid_dns_label, valid_identifier};
+
 pub const DIR_MODE: u32 = 0o750;
 pub const SOCKET_MODE: u32 = 0o660;
 const MAX_CONNECTIONS_PER_PORT: usize = 1024;
@@ -142,6 +144,15 @@ impl ProxyRegistry {
     pub fn ensure(&mut self, key: &PortKey) -> io::Result<()> {
         if self.proxies.contains_key(key) {
             return Ok(());
+        }
+        if !valid_identifier(&key.tenant_id)
+            || !valid_identifier(&key.container_id)
+            || !valid_dns_label(&key.port_name)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "container socket key outside the identifier contract",
+            ));
         }
         let path = self.socket_path(key);
         of_securefs::check_socket_path_len(&path)?;
@@ -298,6 +309,21 @@ mod tests {
         let mut out = Vec::new();
         stream.read_to_end(&mut out).await.unwrap();
         out
+    }
+
+    #[test]
+    fn ensure_rejects_path_component_keys_before_binding() {
+        let root = of_securefs::ShortRoot::new("ofrp").unwrap();
+        for (tenant, container) in [(".", "c1"), ("..", "c1"), ("t1", "."), ("t1", "..")] {
+            let mut registry = ProxyRegistry::new(root.join("rt"), None);
+            let key = PortKey {
+                tenant_id: tenant.into(),
+                container_id: container.into(),
+                port_name: "http".into(),
+            };
+            let err = registry.ensure(&key).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        }
     }
 
     #[tokio::test]

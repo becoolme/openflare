@@ -201,3 +201,23 @@ fn socket_path_over_sun_len_fails_closed() {
     p.container_runtime_dir = format!("/{}", "d".repeat(90));
     assert_excluded(&t, &p, "CONFIG_INVALID_IDENTIFIER", "socketPathSUNLEN");
 }
+
+#[test]
+fn dot_container_ids_are_excluded_before_the_socket_join() {
+    for bad in [".", ".."] {
+        let mut t = tenant_with(Some("env_a"), binding(Some("http")));
+        t.standalone_containers[0].container_id = bad.into();
+        for binding in &mut t.workers[0].bindings {
+            if let snapshot_protocol::compute_desired::BindingDesired::ContainerService(b) = binding
+            {
+                b.container_id = bad.into();
+            }
+        }
+        assert_excluded(
+            &t,
+            &params(),
+            "CONFIG_INVALID_IDENTIFIER",
+            "containerSocket.containerId",
+        );
+    }
+}
