@@ -1371,17 +1371,11 @@ pub fn plane_assets_config(
     for (key, allowed) in [
         (
             "htmlHandling",
-            [
-                "auto-trailing-slash",
-                "force-trailing-slash",
-                "drop-trailing-slash",
-                "none",
-            ]
-            .as_slice(),
+            crate::worker_pkg::ALLOWED_HTML_HANDLING.as_slice(),
         ),
         (
             "notFoundHandling",
-            ["none", "404-page", "single-page-application"].as_slice(),
+            crate::worker_pkg::ALLOWED_NOT_FOUND_HANDLING.as_slice(),
         ),
     ] {
         match object.get(key) {
@@ -1522,17 +1516,11 @@ pub fn validate_plane_assets_payload(
     for (key, allowed) in [
         (
             "htmlHandling",
-            [
-                "auto-trailing-slash",
-                "force-trailing-slash",
-                "drop-trailing-slash",
-                "none",
-            ]
-            .as_slice(),
+            crate::worker_pkg::ALLOWED_HTML_HANDLING.as_slice(),
         ),
         (
             "notFoundHandling",
-            ["none", "404-page", "single-page-application"].as_slice(),
+            crate::worker_pkg::ALLOWED_NOT_FOUND_HANDLING.as_slice(),
         ),
     ] {
         match object.get(key) {
