@@ -131,7 +131,7 @@ async fn quota_dispatch(State(st): State<Arc<QuotaState>>, request: Request) -> 
             .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
         return resp;
     }
-    // Bytes with a Content-Length were charged at admission. Anything
+    // Content-Length bytes were charged in full at admission. Anything
     // beyond that declaration - in practice a chunked R2 frame, which
     // declares zero - is charged as the stream yields it. The lease is
     // held across the whole dispatch because `to_bytes` keeps the

@@ -2518,6 +2518,76 @@ async fn content_length_r2_put_is_charged_once_against_byte_quota() {
 }
 
 #[tokio::test]
+async fn oversized_content_length_charges_full_body_and_carries_debt() {
+    let backend = Arc::new(MemoryR2Provider::new());
+    let (_f, svc) = service_fixture_with_r2(backend.clone());
+    // The frame below declares (and carries) far more than the 256-byte
+    // burst. Admission must charge every declared byte and leave the
+    // bucket in debt; clamping the charge to the burst would let the
+    // over-read refill and admit a second request one second later.
+    let quota = Arc::new(TenantQuota::new(1000, 128, std::time::Instant::now()));
+    let (socket, shutdown) = spawn_tenant_with_quota(svc.clone(), quota).await;
+    let frame = put_frame(
+        &serde_json::json!({"key": "quota/debt-first", "options": {}}),
+        &[b'x'; 20_000],
+    );
+    assert!(frame.len() > 256);
+
+    let (status, _, response) = http_post(
+        socket,
+        &r2_path("put"),
+        &header_ref(&r2_headers("BUCKET", BUCKET, R2_FRAME_CONTENT_TYPE)),
+        &frame,
+    )
+    .await;
+    assert_eq!(
+        status,
+        200,
+        "an oversized body is admitted while the bucket is in credit: {}",
+        String::from_utf8_lossy(&response)
+    );
+
+    // A second of refill adds 128 bytes, far less than the over-read
+    // still owed, so the next request is refused before any backend
+    // write. The follow-up frame is smaller than the burst so a clamped
+    // charge would have fit in the refilled balance.
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let follow_up = put_frame(
+        &serde_json::json!({"key": "quota/debt-second", "options": {}}),
+        b"y",
+    );
+    assert!((follow_up.len() as u64) < 128);
+    let (status, _, response) = http_post(
+        socket,
+        &r2_path("put"),
+        &header_ref(&r2_headers("BUCKET", BUCKET, R2_FRAME_CONTENT_TYPE)),
+        &follow_up,
+    )
+    .await;
+    let envelope: serde_json::Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(status, 429, "{envelope}");
+    assert_eq!(envelope["error"]["code"], "R2_OVERLOADED", "{envelope}");
+
+    let id = identity(WORKER, "BUCKET", WORKER, VERSION, DIGEST, BUCKET, 7);
+    let ctx = authorize(
+        &svc.authorizer,
+        TENANT,
+        &id,
+        of_provider::context::ResourceKind::R2,
+    )
+    .unwrap();
+    assert!(
+        backend
+            .head(&ctx, "quota/debt-second")
+            .await
+            .unwrap()
+            .is_none(),
+        "debt-refused request must not reach the R2 backend"
+    );
+    drop(shutdown);
+}
+
+#[tokio::test]
 async fn inflight_body_bytes_bound_concurrent_chunked_r2_puts() {
     let backend = Arc::new(BlockingPutR2::new());
     let (_f, svc) = service_fixture_with_r2(backend.clone());
