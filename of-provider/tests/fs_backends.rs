@@ -21,6 +21,10 @@ fn root() -> support::TestDir {
 /// ctx for `tenant` — both tenants share the desired doc so the
 /// backend sees distinct directory namespaces.
 fn ctx(tid: &str, ns: &str) -> of_provider::BindingContext {
+    ctx_with_timeout(tid, ns, 30_000)
+}
+
+fn ctx_with_timeout(tid: &str, ns: &str, timeout_ms: u64) -> of_provider::BindingContext {
     let f = fixture();
     let store = store_with(
         &f,
@@ -44,7 +48,7 @@ fn ctx(tid: &str, ns: &str) -> of_provider::BindingContext {
         ),
         7,
     );
-    let auth = authorizer(store, 30_000);
+    let auth = authorizer(store, timeout_ms);
     let id = identity(
         if tid == TENANT { WORKER } else { "w-other" },
         "KV",
@@ -195,7 +199,7 @@ fn soak_ops(default: usize) -> usize {
 /// Count entry files under the KV root (one file per key, flat layout).
 /// Entry files are named by the 64-hex-char SHA-256 of their key. The
 /// backend's index, journal and temp files never take that shape, so they
-/// are not counted as entries (mirrors `kv::fs::is_entry_file_name`).
+/// are not counted as entries (mirrors `key_index::is_entry_file_name`).
 fn is_kv_entry_file_name(name: &std::ffi::OsStr) -> bool {
     name.to_str()
         .is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -664,7 +668,10 @@ async fn kv_list_keyset_pages_and_completeness() {
 async fn kv_list_pagination_across_scan_chunks() {
     let dir = root();
     let p = FsKvProvider::new(dir.path().join("kv")).unwrap();
-    let c = ctx(TENANT, NS_ID);
+    // Hundreds of backend calls share this test request context; use a
+    // longer budget so a heavily loaded CI machine cannot expire the
+    // fixture before the behavior under test runs.
+    let c = ctx_with_timeout(TENANT, NS_ID, 120_000);
     for i in 0..300u32 {
         let key = format!("k/{i:04}");
         p.put(&c, key.as_bytes(), b"v", &KvPutOptions::default())
@@ -842,7 +849,8 @@ async fn kv_list_rebuilds_missing_index_and_drops_dead_rows() {
 async fn kv_delete_racing_put_keeps_get_and_list_consistent() {
     let dir = root();
     let p = std::sync::Arc::new(FsKvProvider::new(dir.path().join("kv")).unwrap());
-    let c = ctx(TENANT, NS_ID);
+    // The repeated race iterations share this test request context too.
+    let c = ctx_with_timeout(TENANT, NS_ID, 120_000);
     // Create the index first so every delete takes the indexed path.
     p.put(&c, b"seed", b"v", &KvPutOptions::default())
         .await
@@ -1091,6 +1099,57 @@ async fn kv_sweep_reclaims_entry_files_without_an_index_row() {
             .map(|r| String::from_utf8(r.key.clone()).unwrap())
             .collect::<Vec<_>>(),
         ["live"]
+    );
+    assert!(page.complete);
+}
+
+/// #623: a missing index must not let a list or put scan the whole
+/// legacy namespace after the binding deadline is already spent. The
+/// refused put must not write its entry, and the rebuild must stay
+/// incomplete so a later in-deadline request can finish it.
+#[tokio::test]
+async fn kv_index_rebuild_honors_the_binding_deadline() {
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    for key in ["k1", "k2", "k3"] {
+        p.put(&c, key.as_bytes(), b"v", &KvPutOptions::default())
+            .await
+            .unwrap();
+    }
+    let ns_dir = kv_ns_dir(&kv_root);
+    let index_path = ns_dir.join(".index");
+    std::fs::remove_file(&index_path).unwrap();
+
+    let expired = ctx_with_timeout(TENANT, NS_ID, 0);
+    let err = p
+        .put(&expired, b"late", b"v", &KvPutOptions::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ProviderError::KvBusy), "got {err:?}");
+    assert!(
+        p.get(&c, b"late").await.unwrap().is_none(),
+        "an out-of-deadline put must be refused before writing the entry"
+    );
+
+    let err = p.list(&expired, "", None, 10).await.unwrap_err();
+    assert!(matches!(err, ProviderError::KvBusy), "got {err:?}");
+    if index_path.exists() {
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "the rebuild must not complete out of deadline");
+    }
+
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|r| String::from_utf8(r.key.clone()).unwrap())
+            .collect::<Vec<_>>(),
+        ["k1", "k2", "k3"]
     );
     assert!(page.complete);
 }

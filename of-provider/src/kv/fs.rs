@@ -34,7 +34,7 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use super::{KvEntry, KvListPage, KvListRow, KvProvider, KvPutOptions};
-use crate::key_index::{is_entry_file_name, Index, IndexRowSink, IndexScanner};
+use crate::key_index::{Index, IndexEntryParser};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
@@ -146,31 +146,36 @@ pub(crate) fn read_entry_key_expiry(
     Ok(read_entry(path, false)?.map(|(key, _, expires, _)| (key, expires)))
 }
 
-/// Feed every entry header into the shared key index during a rebuild.
+/// Parse one entry header for the shared key index during a rebuild.
 /// A corrupt entry file must not make the whole namespace unindexable
 /// (and with it every `put` and `list`): it stays unreadable to `get`
 /// as before and is simply not listed. Other IO errors abort the build
-/// so the next open retries it.
-fn scan_index_rows(dir: &Path, sink: IndexRowSink<'_>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if !is_entry_file_name(&entry.file_name()) {
-            continue;
-        }
-        let (key, expires_at_ms) = match read_entry_key_expiry(&entry.path()) {
-            Ok(Some(row)) => row,
-            Ok(None) => continue,
-            Err(e) if crate::key_index::is_corrupt_entry(&e) => continue,
-            Err(e) => return Err(e),
-        };
-        sink(key, expires_at_ms)?;
+/// so the next open resumes it.
+fn parse_index_entry(path: &Path) -> std::io::Result<Option<(Vec<u8>, Option<i64>)>> {
+    match read_entry_key_expiry(path) {
+        Ok(row) => Ok(row),
+        Err(e) if crate::key_index::is_corrupt_entry(&e) => Ok(None),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
-fn open_index(dir: &Path) -> std::io::Result<Option<Index>> {
-    let scan: &IndexScanner = &scan_index_rows;
-    Index::open_with(dir, scan)
+fn open_index(
+    dir: &Path,
+    deadline: Option<tokio::time::Instant>,
+) -> std::io::Result<Option<Index>> {
+    let parse: &IndexEntryParser = &parse_index_entry;
+    Index::open_with(dir, parse, deadline)
+}
+
+fn index_error(e: std::io::Error) -> ProviderError {
+    if matches!(
+        e.kind(),
+        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+    ) {
+        ProviderError::KvBusy
+    } else {
+        ProviderError::KvUnavailable
+    }
 }
 
 /// RV-R8 #4: open an entry for the `get_many` two-phase read — parses
@@ -248,11 +253,15 @@ impl KvProvider for FsKvProvider {
         value: &[u8],
         options: &KvPutOptions,
     ) -> Result<(), ProviderError> {
+        let deadline = ctx.deadline();
+        if deadline <= tokio::time::Instant::now() {
+            return Err(ProviderError::KvBusy);
+        }
         let dir = ns_dir(&self.root, ctx);
         let key = key.to_vec();
         let value = value.to_vec();
         let options = options.clone();
-        blocking(move || put_blocking(&dir, &key, &value, &options)).await
+        blocking(move || put_blocking(&dir, &key, &value, &options, Some(deadline))).await
     }
 
     async fn delete(&self, ctx: &BindingContext, key: &[u8]) -> Result<(), ProviderError> {
@@ -272,6 +281,9 @@ impl KvProvider for FsKvProvider {
         let prefix = prefix.as_bytes().to_vec();
         let after = after.map(<[u8]>::to_vec);
         let deadline = ctx.deadline();
+        if deadline <= tokio::time::Instant::now() {
+            return Err(ProviderError::KvBusy);
+        }
         blocking(move || list_blocking(&dir, &prefix, after.as_deref(), limit, deadline)).await
     }
 }
@@ -341,9 +353,13 @@ fn put_blocking(
     key: &[u8],
     value: &[u8],
     options: &KvPutOptions,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<(), ProviderError> {
     if value.len() > KV_MAX_VALUE_BYTES {
         return Err(ProviderError::KvValueTooLarge);
+    }
+    if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
+        return Err(ProviderError::KvBusy);
     }
     of_securefs::ensure_secure_dir(dir).map_err(|_| ProviderError::KvUnavailable)?;
     let path = entry_path(dir, key);
@@ -357,8 +373,8 @@ fn put_blocking(
     // lock before unlinking) can never delete a value this put just
     // wrote. The index is created here when absent, so every namespace
     // that took a write is indexed from then on.
-    let mut index = open_index(dir)
-        .map_err(|_| ProviderError::KvUnavailable)?
+    let mut index = open_index(dir, deadline)
+        .map_err(index_error)?
         .ok_or(ProviderError::KvUnavailable)?;
     index
         .upsert_with(key, entry.expires_at_ms, || {
@@ -404,9 +420,12 @@ fn list_blocking(
             return Err(ProviderError::KvCursorInvalid);
         }
     }
+    if deadline <= tokio::time::Instant::now() {
+        return Err(ProviderError::KvBusy);
+    }
     let now = now_ms();
     let wanted = usize::from(limit) + 1;
-    let Some(mut index) = open_index(dir).map_err(|_| ProviderError::KvUnavailable)? else {
+    let Some(mut index) = open_index(dir, Some(deadline)).map_err(index_error)? else {
         // No namespace directory yet: an empty page is complete.
         return Ok(KvListPage {
             rows: Vec::new(),
@@ -563,7 +582,7 @@ fn sweep_namespace(dir: &Path, max_entries: usize) -> std::io::Result<NamespaceS
             orphans: 0,
         });
     }
-    let Some(mut index) = open_index(dir)? else {
+    let Some(mut index) = open_index(dir, None)? else {
         return Ok(NamespaceSweep {
             expired: 0,
             orphans: 0,
@@ -682,7 +701,7 @@ impl super::KvDataBackend for FsKvProvider {
         let key = key.to_vec();
         let value = value.to_vec();
         let options = options.clone();
-        blocking(move || put_blocking(&dir, &key, &value, &options)).await
+        blocking(move || put_blocking(&dir, &key, &value, &options, None)).await
     }
 
     async fn data_delete(
@@ -758,7 +777,7 @@ mod tests {
     /// absent expiry), used to prove a cleanup dropped or kept a row
     /// rather than merely hiding it.
     fn indexed_keys(dir: &Path, prefix: &[u8], now: i64) -> Vec<Vec<u8>> {
-        let index = open_index(dir).unwrap().unwrap();
+        let index = open_index(dir, None).unwrap().unwrap();
         index
             .range_keys(prefix, None, now, 10)
             .unwrap()
@@ -779,14 +798,14 @@ mod tests {
         let dir = tmp.path().join("ns");
         let persistent = KvPutOptions::default();
 
-        put_blocking(&dir, b"race", b"old", &persistent).unwrap();
+        put_blocking(&dir, b"race", b"old", &persistent, None).unwrap();
         // The entry file vanishes under a live index row, as the
         // scan in `list_blocking` observes it.
         std::fs::remove_file(entry_path(&dir, b"race")).unwrap();
         // The concurrent rewrite completes before the cleanup.
-        put_blocking(&dir, b"race", b"new", &persistent).unwrap();
+        put_blocking(&dir, b"race", b"new", &persistent, None).unwrap();
 
-        let mut index = open_index(&dir).unwrap().unwrap();
+        let mut index = open_index(&dir, None).unwrap().unwrap();
         drop_stale_rows(&mut index, &dir, vec![b"race".to_vec()], now_ms());
         drop(index);
 
@@ -816,11 +835,11 @@ mod tests {
             metadata_json: None,
         };
 
-        put_blocking(&dir, b"gone", b"v", &persistent).unwrap();
+        put_blocking(&dir, b"gone", b"v", &persistent, None).unwrap();
         std::fs::remove_file(entry_path(&dir, b"gone")).unwrap();
-        put_blocking(&dir, b"stale", b"v", &expired).unwrap();
+        put_blocking(&dir, b"stale", b"v", &expired, None).unwrap();
 
-        let mut index = open_index(&dir).unwrap().unwrap();
+        let mut index = open_index(&dir, None).unwrap().unwrap();
         drop_stale_rows(
             &mut index,
             &dir,

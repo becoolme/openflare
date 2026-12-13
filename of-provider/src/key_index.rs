@@ -20,13 +20,12 @@
 //!   reads the header of each returned row (bounded by `limit`), so
 //!   listed metadata can never drift from `get`.
 //! - A missing index (a namespace or bucket written by an older release,
-//!   or an index deleted by hand) is rebuilt once from the directory
-//!   with the backend's scanner and stamped with `user_version`. A build
-//!   interrupted by a crash leaves `user_version` below the schema
-//!   version, so the next open rebuilds instead of trusting a partial
-//!   index. The one rebuild pass may outlast a single request's
-//!   deadline; it completes once rather than aborting and repeating on
-//!   every retry.
+//!   or an index deleted by hand) is rebuilt from the directory in
+//!   bounded batches and stamped with `user_version` only after the full
+//!   scan. Each committed batch records the entry filenames it processed,
+//!   so a build interrupted by a crash or cut short by a caller-supplied
+//!   deadline resumes its remaining work instead of pinning one blocking
+//!   thread on the whole directory or repeating completed rows.
 //! - Rows whose entry file vanished are dropped by `list`; expired rows
 //!   are deleted by the sweep and opportunistically by `get`. The
 //!   converse — entry files with no row, left by a put whose row commit
@@ -72,16 +71,19 @@ pub(crate) fn is_entry_file_name(name: &OsStr) -> bool {
 /// examined, as raw bytes.
 const ORPHAN_CURSOR: &str = "orphan_scan_after";
 
-/// Feeds one indexed row to the sink. Backends pass the key plus their
-/// storage expiry (`None` when the backend has none).
-pub(crate) type IndexRowSink<'a> = &'a mut dyn FnMut(Vec<u8>, Option<i64>) -> io::Result<()>;
-
-/// Scans a directory and feeds every live entry to the sink. Used only
-/// when the index is absent or left incomplete by a crash.
-pub(crate) type IndexScanner = dyn Fn(&Path, IndexRowSink<'_>) -> io::Result<()>;
+/// Parses one entry file into the key plus the backend's storage expiry
+/// (`None` when the backend has none). `Ok(None)` means the file vanished
+/// or is corrupt and therefore cannot be indexed; transient IO errors
+/// abort the rebuild so the next open resumes it.
+pub(crate) type IndexEntryParser = dyn Fn(&Path) -> io::Result<Option<(Vec<u8>, Option<i64>)>>;
 
 /// Bumped when the table layout changes; older files are rebuilt.
 const SCHEMA_VERSION: i64 = 1;
+
+/// Newly parsed entries committed per rebuild transaction. Committing in
+/// bounded batches caps the time the namespace write lock is held and
+/// preserves completed work when the caller's deadline stops the scan.
+const REBUILD_BATCH: usize = 128;
 
 /// A concurrent writer (another provider thread, or a rebuild) may hold
 /// the write lock briefly; wait instead of failing the operation.
@@ -92,6 +94,15 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 /// has its answer, so it must not stall seconds behind a writer — a
 /// failed cleanup is retried by the sweep.
 const RECLAIM_BUSY_TIMEOUT: Duration = Duration::from_millis(50);
+
+fn busy_timeout_for(deadline: Option<tokio::time::Instant>) -> Duration {
+    match deadline {
+        Some(deadline) => deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(BUSY_TIMEOUT),
+        None => BUSY_TIMEOUT,
+    }
+}
 
 /// One open directory index.
 pub(crate) struct Index {
@@ -104,21 +115,27 @@ impl Index {
     /// one from the entry files instead of paying a full directory scan
     /// on that path.
     pub(crate) fn open_existing(dir: &Path) -> io::Result<Option<Self>> {
-        Self::open_inner(dir, true, &|_, _| Ok(()))
+        Self::open_inner(dir, true, &|_| Ok(None), None)
     }
 
     /// Open the index, (re)building it from the directory when it is
-    /// absent or a previous build did not finish. `Ok(None)` means the
-    /// directory does not exist (an absent namespace or bucket is
-    /// empty, not an error).
-    pub(crate) fn open_with(dir: &Path, scan: &IndexScanner) -> io::Result<Option<Self>> {
-        Self::open_inner(dir, false, scan)
+    /// absent or a previous build did not finish. `deadline` bounds the
+    /// rebuild scan when present; completed batches stay committed so the
+    /// next open resumes them. `Ok(None)` means the directory does not
+    /// exist (an absent namespace or bucket is empty, not an error).
+    pub(crate) fn open_with(
+        dir: &Path,
+        parse: &IndexEntryParser,
+        deadline: Option<tokio::time::Instant>,
+    ) -> io::Result<Option<Self>> {
+        Self::open_inner(dir, false, parse, deadline)
     }
 
     fn open_inner(
         dir: &Path,
         existing_only: bool,
-        scan: &IndexScanner,
+        parse: &IndexEntryParser,
+        deadline: Option<tokio::time::Instant>,
     ) -> io::Result<Option<Self>> {
         let path = dir.join(INDEX_FILE);
         let exists = match std::fs::metadata(&path) {
@@ -159,7 +176,8 @@ impl Index {
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(sqlite_io)?;
-        conn.busy_timeout(BUSY_TIMEOUT).map_err(sqlite_io)?;
+        conn.busy_timeout(busy_timeout_for(deadline))
+            .map_err(sqlite_io)?;
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS entries (
                  key BLOB PRIMARY KEY,
@@ -191,7 +209,7 @@ impl Index {
                 // let the next rebuild-capable caller rescan the files.
                 return Ok(None);
             }
-            build(&mut conn, dir, scan)?;
+            build(&mut conn, dir, parse, deadline)?;
         }
         Ok(Some(Self { conn }))
     }
@@ -611,34 +629,128 @@ fn prefix_upper_bound(prefix: &[u8]) -> Option<Vec<u8>> {
     Some(upper)
 }
 
-/// Full rebuild from the directory. Runs inside one IMMEDIATE
-/// transaction: either every entry file is indexed and `user_version` is
-/// stamped, or the transaction rolls back and the next open retries.
-fn build(conn: &mut Connection, dir: &Path, scan: &IndexScanner) -> io::Result<()> {
-    let tx = conn
-        .transaction_with_behavior(TransactionBehavior::Immediate)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RebuildStep {
+    /// The current transaction has its bounded share of new entries.
+    BatchFull,
+    /// The caller's deadline is spent. The batch read so far commits
+    /// before this is returned to the caller.
+    Deadline,
+    /// The directory iterator is exhausted.
+    Complete,
+}
+
+fn rebuild_deadline() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "key index rebuild deadline")
+}
+
+fn deadline_reached(deadline: Option<tokio::time::Instant>) -> bool {
+    deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+}
+
+/// Scan at most one bounded batch of previously unseen entries inside
+/// the transaction the caller already started. `rebuild_seen` is
+/// rebuild-local bookkeeping, never part of the served index: because a
+/// row and its seen marker commit together, the next open can skip the
+/// file without reading its header again.
+fn scan_rebuild_batch(
+    tx: &Connection,
+    entries: &mut std::fs::ReadDir,
+    parse: &IndexEntryParser,
+    deadline: Option<tokio::time::Instant>,
+) -> io::Result<RebuildStep> {
+    tx.execute(
+        "CREATE TABLE IF NOT EXISTS rebuild_seen (
+             name BLOB PRIMARY KEY
+         ) WITHOUT ROWID",
+        [],
+    )
+    .map_err(sqlite_io)?;
+    let mut insert_entry = tx
+        .prepare("INSERT OR REPLACE INTO entries (key, expires_at_ms) VALUES (?1, ?2)")
         .map_err(sqlite_io)?;
-    let version: i64 = tx
-        .pragma_query_value(None, "user_version", |row| row.get(0))
+    let mut insert_seen = tx
+        .prepare("INSERT OR IGNORE INTO rebuild_seen (name) VALUES (?1)")
         .map_err(sqlite_io)?;
-    check_schema(version)?;
-    if version < SCHEMA_VERSION {
-        tx.execute("DELETE FROM entries", []).map_err(sqlite_io)?;
-        {
-            let mut insert = tx
-                .prepare("INSERT OR REPLACE INTO entries (key, expires_at_ms) VALUES (?1, ?2)")
-                .map_err(sqlite_io)?;
-            scan(dir, &mut |key, expires_at_ms| {
-                insert
-                    .execute(params![key, expires_at_ms])
-                    .map_err(sqlite_io)?;
-                Ok(())
-            })?;
+
+    let mut parsed = 0usize;
+    loop {
+        if parsed >= REBUILD_BATCH {
+            return Ok(RebuildStep::BatchFull);
         }
-        tx.pragma_update(None, "user_version", SCHEMA_VERSION)
-            .map_err(sqlite_io)?;
+        if deadline_reached(deadline) {
+            return Ok(RebuildStep::Deadline);
+        }
+        let Some(entry) = entries.next() else {
+            return Ok(RebuildStep::Complete);
+        };
+        let entry = entry?;
+        let name = entry.file_name();
+        if !is_entry_file_name(&name) {
+            continue;
+        }
+        let name = name.as_os_str().as_bytes();
+        let new_marker = insert_seen.execute(params![name]).map_err(sqlite_io)?;
+        if new_marker == 0 {
+            continue;
+        }
+        if let Some((key, expires_at_ms)) = parse(&entry.path())? {
+            insert_entry
+                .execute(params![key, expires_at_ms])
+                .map_err(sqlite_io)?;
+        }
+        parsed += 1;
     }
-    tx.commit().map_err(sqlite_io)
+}
+
+/// Full rebuild from the directory. Every batch runs inside one
+/// IMMEDIATE transaction, so parsed rows and their seen markers commit
+/// atomically. A commit between batches releases the namespace write
+/// lock and preserves progress across a deadline or crash.
+/// `user_version` is stamped only after the directory iterator is
+/// exhausted.
+fn build(
+    conn: &mut Connection,
+    dir: &Path,
+    parse: &IndexEntryParser,
+    deadline: Option<tokio::time::Instant>,
+) -> io::Result<()> {
+    let mut entries = std::fs::read_dir(dir)?;
+    loop {
+        let step = {
+            conn.busy_timeout(busy_timeout_for(deadline))
+                .map_err(sqlite_io)?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sqlite_io)?;
+            // BEGIN IMMEDIATE returns only after the write lock is won;
+            // another rebuilder may have finished while this thread was
+            // waiting for it. Re-check under the lock instead of
+            // rebuilding an already-complete index.
+            let version: i64 = tx
+                .pragma_query_value(None, "user_version", |row| row.get(0))
+                .map_err(sqlite_io)?;
+            check_schema(version)?;
+            if version >= SCHEMA_VERSION {
+                tx.commit().map_err(sqlite_io)?;
+                return Ok(());
+            }
+            let step = scan_rebuild_batch(&tx, &mut entries, parse, deadline)?;
+            if step == RebuildStep::Complete {
+                tx.execute("DROP TABLE IF EXISTS rebuild_seen", [])
+                    .map_err(sqlite_io)?;
+                tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                    .map_err(sqlite_io)?;
+            }
+            tx.commit().map_err(sqlite_io)?;
+            step
+        };
+        match step {
+            RebuildStep::Complete => return Ok(()),
+            RebuildStep::Deadline => return Err(rebuild_deadline()),
+            RebuildStep::BatchFull => {}
+        }
+    }
 }
 
 /// An entry file whose header cannot be parsed (truncated, or not the
@@ -664,12 +776,103 @@ fn check_schema(version: i64) -> io::Result<()> {
 }
 
 fn sqlite_io(e: rusqlite::Error) -> io::Error {
-    io::Error::other(e)
+    let busy = matches!(
+        &e,
+        rusqlite::Error::SqliteFailure(err, _)
+            if matches!(
+                err.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    );
+    let kind = if busy {
+        io::ErrorKind::WouldBlock
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(kind, e)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::prefix_upper_bound;
+    use super::{prefix_upper_bound, Index, INDEX_FILE};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    #[test]
+    fn rebuild_deadline_preserves_committed_batches() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..300u32 {
+            std::fs::write(dir.path().join(format!("{i:064x}")), b"").unwrap();
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let parse_calls = calls.clone();
+        let parse = move |path: &std::path::Path| {
+            let call = parse_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 130 {
+                // Force the scan across its deadline after the first
+                // bounded batch had time to commit.
+                std::thread::sleep(std::time::Duration::from_millis(700));
+            }
+            Ok(Some((path.file_name().unwrap().as_bytes().to_vec(), None)))
+        };
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+        let err = match Index::open_with(dir.path(), &parse, Some(deadline)) {
+            Ok(_) => panic!("rebuild must stop at its deadline"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let index_path = dir.path().join(INDEX_FILE);
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert!(rows > 0, "committed batches survive the deadline");
+        assert!(rows < 300, "the scan stopped before the whole directory");
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 0, "a partial rebuild stays unstamped");
+        drop(conn);
+
+        let reparsed = Arc::new(AtomicUsize::new(0));
+        let parse_calls = reparsed.clone();
+        let parse = move |path: &std::path::Path| {
+            parse_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Some((path.file_name().unwrap().as_bytes().to_vec(), None)))
+        };
+        assert!(
+            Index::open_with(dir.path(), &parse, None)
+                .unwrap()
+                .is_some(),
+            "the next open completes the rebuild"
+        );
+        assert_eq!(
+            reparsed.load(Ordering::SeqCst),
+            300 - rows as usize,
+            "rows committed before the deadline are not parsed again"
+        );
+
+        let conn = rusqlite::Connection::open(&index_path).unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM entries", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 300);
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        let seen_tables: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'rebuild_seen'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(seen_tables, 0, "rebuild bookkeeping is dropped");
+    }
 
     #[test]
     fn prefix_upper_bound_is_exact_for_utf8_keys() {
