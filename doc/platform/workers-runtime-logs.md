@@ -281,7 +281,8 @@ GET /api/v1/observability/tail?workers=<team:worker>&level=&status=&q=
 Flags:
 
 - `--format pretty|json` (default `pretty`): human lines or the exact SSE
-  JSON payload per line;
+  JSON payload per line (a safe JSON payload stays byte-exact; ESC/C0/C1
+  control bytes are escaped so a relayed record cannot drive the terminal);
 - `--status <status>`: server-side status filter such as `5xx`;
 - `--search <text>`: server-side text filter (`q`);
 - `--level <level>`: server-side level filter.

@@ -150,18 +150,79 @@ fn record_value(data: &str) -> Option<serde_json::Value> {
     }
 }
 
-/// Render one event. JSON mode forwards the SSE JSON payload exactly as
-/// one line; pretty mode uses the shared local-log line shape whenever
-/// the payload is a log record, and falls back to compact JSON for
-/// control events whose exact schema belongs to the plane.
+/// Escape terminal-active control characters in one line of JSON text
+/// while leaving an already-safe payload byte-for-byte unchanged.
 ///
-/// Pretty-mode fallbacks escape control characters: the plane relays
-/// worker-derived text, and raw ESC/C0/C1 must not reach the terminal
-/// (see `logtail::escape_terminal_text`). JSON mode stays byte-exact
-/// for consumers; JSON string encoding already escapes C0.
+/// The plane relays worker-derived text, so a peer or an end user whose
+/// request a Worker logs can put ESC/C0/C1 bytes in a payload. JSON
+/// requires C0 controls inside strings to be escaped, but a hostile peer
+/// can still send them raw (making the payload invalid), and DEL/C1
+/// (U+007F..U+009F) are legal in JSON strings while a terminal still
+/// interprets them. Escape such characters as JSON `\uXXXX` inside
+/// strings and replace control whitespace between tokens with a space,
+/// so the result stays one line with no control bytes. It has to remain
+/// valid JSON: a JSON consumer parses the line, and a backslash-escaped
+/// control character is rewritten rather than passed through.
+fn sanitize_json_line(data: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut out = String::with_capacity(data.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    for ch in data.chars() {
+        if in_string {
+            if escaped {
+                escaped = false;
+                // The backslash is already in `out`; complete the escape.
+                // A control character cannot legally follow a backslash,
+                // so replace the pair with a proper JSON escape.
+                if ch.is_control() {
+                    let _ = write!(out, "u{:04x}", ch as u32);
+                } else {
+                    out.push(ch);
+                }
+                continue;
+            }
+            match ch {
+                '\\' => {
+                    out.push('\\');
+                    escaped = true;
+                }
+                '"' => {
+                    out.push('"');
+                    in_string = false;
+                }
+                c if c.is_control() => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        } else {
+            match ch {
+                '"' => {
+                    out.push('"');
+                    in_string = true;
+                }
+                c if c.is_control() => out.push(' '),
+                c => out.push(c),
+            }
+        }
+    }
+    out
+}
+
+/// Render one event. JSON mode forwards the SSE JSON payload as one line;
+/// safe payloads stay byte-exact, and terminal control bytes are escaped
+/// (see [`sanitize_json_line`]). Pretty mode uses the shared local-log
+/// line shape whenever the payload is a log record, and falls back to
+/// compact JSON for control events whose exact schema belongs to the
+/// plane.
+///
+/// Both modes must keep ESC/C0/C1 out of the terminal: the plane relays
+/// worker-derived text (see `logtail::escape_terminal_text`).
 pub fn render_event(event: &SseEvent, format: TailFormat) -> String {
     if format == TailFormat::Json {
-        return event.data.clone();
+        return sanitize_json_line(&event.data);
     }
     if event.event.as_deref() == Some("dropped") {
         let count = serde_json::from_str::<serde_json::Value>(&event.data)
@@ -180,7 +241,7 @@ pub fn render_event(event: &SseEvent, format: TailFormat) -> String {
             return format_record(&record, false);
         }
         if let Ok(compact) = serde_json::to_string(&value) {
-            return compact;
+            return sanitize_json_line(&compact);
         }
     }
     escape_terminal_text(&event.data)
@@ -359,19 +420,17 @@ mod tests {
     }
 
     #[test]
-    fn pretty_fallback_escapes_control_text_json_stays_exact() {
+    fn pretty_fallback_escapes_control_text() {
         let raw = "x\u{1b}]0;title\u{7}y\u{9b}2Jz\nw".to_string();
         let event = SseEvent {
             event: Some("control".into()),
             id: None,
-            data: raw.clone(),
+            data: raw,
         };
         assert_eq!(
             render_event(&event, TailFormat::Pretty),
             "x\\u{1b}]0;title\\u{7}y\\u{9b}2Jz\\nw"
         );
-        // JSON mode is a byte-exact passthrough for machine consumers.
-        assert_eq!(render_event(&event, TailFormat::Json), raw);
 
         let dropped = SseEvent {
             event: Some("dropped".into()),
@@ -380,5 +439,70 @@ mod tests {
         };
         let line = render_event(&dropped, TailFormat::Pretty);
         assert!(!line.chars().any(char::is_control), "{line:?}");
+    }
+
+    #[test]
+    fn json_mode_keeps_safe_payload_byte_exact() {
+        let data = r#"{"seq":1,"level":"info","message":"hello"}"#;
+        let event = SseEvent {
+            event: Some("log".into()),
+            id: None,
+            data: data.into(),
+        };
+        assert_eq!(render_event(&event, TailFormat::Json), data);
+    }
+
+    #[test]
+    fn json_mode_escapes_control_text_without_breaking_json() {
+        // ESC/BEL are raw inside a JSON string (invalid JSON), C1 CSI is
+        // legal in a string but still terminal-active. The output must be
+        // one control-free line that parses back to the same text.
+        let raw = "hi\u{1b}]0;owned\u{7}\u{9b}2J\nend".to_string();
+        let data = format!(r#"{{"message":"{raw}"}}"#);
+        let event = SseEvent {
+            event: Some("log".into()),
+            id: None,
+            data,
+        };
+        let line = render_event(&event, TailFormat::Json);
+        assert!(
+            !line.chars().any(char::is_control),
+            "control bytes reached the terminal: {line:?}"
+        );
+        assert_eq!(line.lines().count(), 1);
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["message"], raw);
+    }
+
+    #[test]
+    fn json_mode_escapes_control_after_backslash() {
+        // A raw control immediately after a backslash must not hide
+        // behind the escaped state.
+        let data = "{\"m\":\"x\\\u{1b}[2J\"}".to_string();
+        let event = SseEvent {
+            event: Some("log".into()),
+            id: None,
+            data,
+        };
+        let line = render_event(&event, TailFormat::Json);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["m"], "x\u{1b}[2J");
+    }
+
+    #[test]
+    fn pretty_compact_fallback_escapes_control_text() {
+        // An unknown record shape keeps the compact JSON fallback; a C1
+        // byte in the peer's string must still be escaped for the terminal.
+        let data = "{\"unknown\":\"\u{9b}2J\"}";
+        let event = SseEvent {
+            event: Some("control".into()),
+            id: None,
+            data: data.into(),
+        };
+        let line = render_event(&event, TailFormat::Pretty);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(value["unknown"], "\u{9b}2J");
     }
 }
