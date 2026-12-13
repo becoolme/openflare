@@ -57,10 +57,29 @@ pub struct RenewalView {
 /// (every `of` op) at once, with no coordination state. Only the
 /// socket moves; the management token is persistent secret material
 /// and always stays at `<root>/mgmt/token`.
+///
+/// This is the *pure* derivation: use it on the bind side after
+/// [`crate::sockroot::SockTree::resolve`] has validated/created the
+/// base (and in tests). A caller about to connect — above all one
+/// that sends the bearer token — must use [`socket_path_checked`]
+/// instead, so a squatted runtime base in the shared `/tmp` is
+/// refused before any credential reaches it.
 pub fn socket_path(root: &std::path::Path) -> PathBuf {
     crate::sockroot::SockTree::paths(root)
         .mgmt_sock_dir(root)
         .join("of.sock")
+}
+
+/// Management API socket path for dialers: [`socket_path`], plus
+/// validation of an existing relocated runtime base (euid-owned,
+/// `0700`, correct `.of-root` marker — see
+/// [`crate::sockroot::SockTree::paths_checked`]). Errors when the
+/// relocated base is absent or untrusted; callers must not connect
+/// (and must not send the management token) in that case.
+pub fn socket_path_checked(root: &std::path::Path) -> Result<PathBuf, LocalError> {
+    Ok(crate::sockroot::SockTree::paths_checked(root)?
+        .mgmt_sock_dir(root)
+        .join("of.sock"))
 }
 
 /// Max body on `/v1/deploy/upload` — the wire cap, not a content

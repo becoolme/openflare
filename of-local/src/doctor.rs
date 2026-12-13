@@ -623,10 +623,33 @@ fn service_check(id: &str, what: &str, status: u16, not_running_hint: &str) -> C
 }
 
 fn check_service_mgmt(root: &Path) -> Check {
-    let sock = crate::mgmt::socket_path(root);
     if !root.is_dir() {
         return Check::action("service.mgmt", "root missing", "run of init first");
     }
+    // Validate a relocated runtime base before dialling it: its
+    // deterministic name in the shared /tmp can be squatted by
+    // another local user, whose planted listener must not be able
+    // to forge a healthy /healthz here (#599). A missing base is
+    // the ordinary "serve is down" case; a present-but-unvalidated
+    // one is a failure the operator must look at.
+    let sock = match crate::mgmt::socket_path_checked(root) {
+        Ok(sock) => sock,
+        Err(LocalError::Op("socket runtime dir missing", _)) => {
+            return Check::action(
+                "service.mgmt",
+                "mgmt socket not reachable",
+                "start the control plane: of serve --root <dir>",
+            );
+        }
+        Err(e) => {
+            return Check::fail(
+                "service.mgmt",
+                format!("mgmt socket runtime dir untrusted: {e}"),
+                "another local user may occupy the runtime socket dir -- do not \
+                 trust it; report it, and restart `of serve` for this root",
+            );
+        }
+    };
     service_check(
         "service.mgmt",
         "mgmt socket /healthz",
@@ -856,6 +879,44 @@ mod tests {
         std::fs::write(dir.path().join("wrangler.toml"), "not = [valid\n").unwrap();
         let c = check_project_for_env(dir.path(), None);
         assert_eq!(c.status, "fail", "broken toml → fail, got {c:?}");
+    }
+
+    /// #599 regression: a squatted relocated runtime base (loose
+    /// mode, no marker) must fail the mgmt check instead of being
+    /// dialled and believed; an absent base stays the ordinary
+    /// "not running" action.
+    #[test]
+    fn mgmt_check_refuses_unvalidated_relocated_base() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = match of_securefs::ShortRoot::new("of599doc") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(&root).unwrap();
+        let base = crate::sockroot::SockTree::paths(&root)
+            .runtime_base()
+            .expect("deep root relocates")
+            .to_path_buf();
+        if base.exists() {
+            eprintln!("SKIP: runtime base already exists");
+            return;
+        }
+        // Absent base (serve never ran): action, not a failure.
+        let check = check_service_mgmt(&root);
+        assert_eq!(check.status, "action", "{check:?}");
+        // Squatted base with a loose mode: fail, and the detail
+        // names the untrusted runtime dir rather than a health
+        // answer from whatever is planted there.
+        std::fs::create_dir_all(base.join("m")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let check = check_service_mgmt(&root);
+        assert_eq!(check.status, "fail", "{check:?}");
+        assert!(check.detail.contains("untrusted"), "{}", check.detail);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
