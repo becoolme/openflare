@@ -572,6 +572,11 @@ async fn a_second_tenant_never_inherits_the_first_tenants_session() {
     terminate(b).await;
 }
 
+/// A write the read-only gate lets through (a data-modifying CTE starts
+/// with `WITH`): only PostgreSQL's read-only transaction stops it.
+const CTE_WRITE: &str =
+    "WITH w AS (INSERT INTO shared_t VALUES (2) RETURNING x) SELECT count(*) FROM w";
+
 /// Regression for #553 against a real PostgreSQL: three tenants
 /// share one database and one upstream login, separated only by
 /// their grants. team-a is read+write (its writes land), team-b's
@@ -611,8 +616,9 @@ async fn read_only_grants_cannot_write_to_the_shared_database() {
         .is_none());
     terminate(a).await;
 
-    // team-b (binding read-only): reads work, writes fail inside
-    // PostgreSQL's read-only transaction.
+    // team-b (binding read-only): reads work; plain writes are
+    // rejected by the read-only gate, and a write the gate lets through
+    // (inside a CTE) fails in PostgreSQL's read-only transaction.
     let mut b = connect(addr, "team-b").await.expect("read-only tenant");
     let pid_b1 = backend_pid(&mut b).await;
     assert_ne!(pid_a, pid_b1, "grant is pool-key material");
@@ -632,40 +638,49 @@ async fn read_only_grants_cannot_write_to_the_shared_database() {
         let reply = exec(&mut b, sql).await;
         let error = reply.error.unwrap_or_default();
         assert!(
-            error.contains("read-only transaction"),
-            "{sql} must fail in the read-only transaction, got rows={:?} error={error:?}",
+            error.contains("PG_READ_ONLY_VIOLATION"),
+            "{sql} must be rejected, got rows={:?} error={error:?}",
             reply.rows
         );
     }
+    let reply = exec(&mut b, CTE_WRITE).await;
+    let error = reply.error.unwrap_or_default();
+    assert!(
+        error.contains("read-only transaction"),
+        "a CTE write must fail in the read-only transaction, got rows={:?} error={error:?}",
+        reply.rows
+    );
 
-    // Turning the mode back off is an escape attempt: typed error,
-    // the session ends, and the backend connection is discarded.
-    let escape = exec(&mut b, "SET default_transaction_read_only = off").await;
-    let error = escape.error.clone().unwrap_or_default();
+    // A statement outside the allowlist is answered with the typed
+    // error; the session and its backend continue, still read-only.
+    let rejected = exec(&mut b, "SET default_transaction_read_only = off").await;
+    let error = rejected.error.clone().unwrap_or_default();
     assert!(
         error.contains("PG_READ_ONLY_VIOLATION"),
         "want the typed violation, got {error:?}"
     );
-    let after = exec(&mut b, "INSERT INTO shared_t VALUES (2)").await;
+    assert_eq!(show(&mut b, "transaction_read_only").await, "on");
+    let after = exec(&mut b, CTE_WRITE).await;
     assert!(
-        after.rows.is_empty() && after.error.is_none(),
-        "session must be terminated after the escape attempt: rows={:?} error={:?}",
-        after.rows,
-        after.error
+        after
+            .error
+            .unwrap_or_default()
+            .contains("read-only transaction"),
+        "session continues read-only after a rejected statement"
     );
+    assert_eq!(backend_pid(&mut b).await, pid_b1, "same backend");
     terminate(b).await;
 
-    // A fresh read-only session dials a new backend (the violated
-    // one was discarded) and is still read-only...
+    // A fresh read-only session reuses that backend and is re-pinned...
     let mut b = connect(addr, "team-b")
         .await
         .expect("read-only tenant again");
     let pid_b2 = backend_pid(&mut b).await;
-    assert_ne!(
+    assert_eq!(
         pid_b1, pid_b2,
-        "violated backend must not return to the pool"
+        "a rejected statement does not discard the backend"
     );
-    let reply = exec(&mut b, "INSERT INTO shared_t VALUES (2)").await;
+    let reply = exec(&mut b, CTE_WRITE).await;
     let error = reply.error.clone().unwrap_or_default();
     assert!(
         error.contains("read-only transaction"),
@@ -679,7 +694,7 @@ async fn read_only_grants_cannot_write_to_the_shared_database() {
         .await
         .expect("read-only tenant pooled");
     assert_eq!(backend_pid(&mut b).await, pid_b2, "same pooled backend");
-    let reply = exec(&mut b, "INSERT INTO shared_t VALUES (2)").await;
+    let reply = exec(&mut b, CTE_WRITE).await;
     assert!(
         reply
             .error
@@ -696,7 +711,7 @@ async fn read_only_grants_cannot_write_to_the_shared_database() {
     let mut c = connect(addr, "team-c")
         .await
         .expect("credential-read-only tenant");
-    let reply = exec(&mut c, "INSERT INTO shared_t VALUES (2)").await;
+    let reply = exec(&mut c, CTE_WRITE).await;
     assert!(
         reply
             .error
@@ -716,4 +731,399 @@ async fn read_only_grants_cannot_write_to_the_shared_database() {
     let seen = exec(&mut a, "SELECT count(*) FROM shared_t").await;
     assert_eq!(seen.rows.first().map(String::as_str), Some("2"));
     terminate(a).await;
+}
+
+// ------------------------------------------------ read-only gate (real PG)
+
+async fn show(c: &mut TcpStream, setting: &str) -> String {
+    let reply = exec(c, &format!("SHOW {setting}")).await;
+    assert!(reply.error.is_none(), "SHOW {setting}: {:?}", reply.error);
+    reply.rows.first().cloned().expect("SHOW row")
+}
+
+fn msg(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut f = vec![tag];
+    f.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+    f.extend_from_slice(body);
+    f
+}
+
+fn cstr(s: &str) -> Vec<u8> {
+    let mut v = s.as_bytes().to_vec();
+    v.push(0);
+    v
+}
+
+/// Parse(+Bind+Execute) of one unnamed statement, text parameters.
+fn extended(sql: &str, params: &[&str]) -> Vec<u8> {
+    let mut parse = cstr("");
+    parse.extend(cstr(sql));
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    let mut bind = cstr("");
+    bind.extend(cstr(""));
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    bind.extend_from_slice(&(params.len() as i16).to_be_bytes());
+    for p in params {
+        bind.extend_from_slice(&(p.len() as i32).to_be_bytes());
+        bind.extend_from_slice(p.as_bytes());
+    }
+    bind.extend_from_slice(&0i16.to_be_bytes());
+    let mut execute = cstr("");
+    execute.extend_from_slice(&0i32.to_be_bytes());
+    [msg(b'P', &parse), msg(b'B', &bind), msg(b'E', &execute)].concat()
+}
+
+const SYNC: [u8; 5] = [b'S', 0, 0, 0, 4];
+
+/// Send raw frontend bytes and collect the reply up to ReadyForQuery.
+async fn raw(c: &mut TcpStream, bytes: &[u8]) -> Reply {
+    c.write_all(bytes).await.unwrap();
+    let mut rows = Vec::new();
+    let mut error = None;
+    for (tag, body) in read_to_ready(c).await.expect("reply") {
+        match tag {
+            b'D' => rows.extend(first_row_text(&body)),
+            b'E' if error.is_none() => error = Some(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+    Reply { rows, error }
+}
+
+/// Read until the proxy closes the socket; return every complete frame.
+/// A proxy kill shows as a final typed FATAL frame followed by EOF; a
+/// dead socket shows as EOF alone (or a reset).
+async fn frames_until_eof(c: &mut TcpStream) -> Vec<(u8, Vec<u8>)> {
+    let mut acc = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), c.read(&mut buf)).await {
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => acc.extend_from_slice(&buf[..n]),
+            Ok(Err(e)) => panic!("socket error instead of a clean close: {e}"),
+            Err(_) => panic!("the proxy did not close the session"),
+        }
+    }
+    let mut frames = Vec::new();
+    let mut at = 0;
+    while acc.len() >= at + 5 {
+        let len = u32::from_be_bytes(acc[at + 1..at + 5].try_into().unwrap()) as usize;
+        assert!(
+            acc.len() >= at + 1 + len,
+            "truncated frame before EOF: {acc:?}"
+        );
+        frames.push((acc[at], acc[at + 5..at + 1 + len].to_vec()));
+        at += 1 + len;
+    }
+    assert_eq!(at, acc.len(), "trailing partial frame before EOF");
+    frames
+}
+
+fn assert_typed_kill(frames: &[(u8, Vec<u8>)], code: &str) {
+    let (tag, body) = frames.last().expect("a typed FATAL frame before EOF");
+    let text = String::from_utf8_lossy(body);
+    assert_eq!(
+        *tag, b'E',
+        "last frame must be an ErrorResponse: {frames:?}"
+    );
+    assert!(
+        text.contains("VFATAL"),
+        "kill frame must be FATAL: {text:?}"
+    );
+    assert!(
+        text.contains(code),
+        "kill frame must carry {code}: {text:?}"
+    );
+}
+
+fn assert_rejected(reply: &Reply, what: &str) {
+    let error = reply.error.clone().unwrap_or_default();
+    assert!(
+        error.contains("PG_READ_ONLY_VIOLATION"),
+        "{what} must be rejected with the typed code, got rows={:?} error={error:?}",
+        reply.rows
+    );
+}
+
+async fn assert_still_read_only(c: &mut TcpStream, after: &str) {
+    assert_eq!(
+        show(c, "default_transaction_read_only").await,
+        "on",
+        "after {after}"
+    );
+    assert_eq!(
+        show(c, "transaction_read_only").await,
+        "on",
+        "after {after}"
+    );
+}
+
+async fn read_only_fixture() -> Option<(TempPg, SocketAddr)> {
+    let pg = start_pg()?;
+    let dir = pg.root.clone();
+    let (addr, _proxy) = start_proxy_grants(
+        &dir,
+        pg.port,
+        &[
+            ("team-a", true, true, false),
+            ("team-b", true, false, false),
+        ],
+        default_pool(4, 2_000),
+    )
+    .await;
+    let mut a = connect(addr, "team-a").await.expect("writer tenant");
+    for sql in [
+        "CREATE TABLE ro_t (x int, note text)",
+        "INSERT INTO ro_t VALUES (1, 'set_config(''default_transaction_read_only'',''off'',false)')",
+    ] {
+        let reply = exec(&mut a, sql).await;
+        assert!(reply.error.is_none(), "{sql}: {:?}", reply.error);
+    }
+    terminate(a).await;
+    Some((pg, addr))
+}
+
+/// Simple-protocol statements that could leave the read-only mode, run
+/// SQL dynamically or write data are rejected with the typed error;
+/// the session continues and PostgreSQL still reports read-only.
+#[tokio::test]
+async fn read_only_gate_rejects_mode_changes_in_simple_queries() {
+    let Some((_pg, addr)) = read_only_fixture().await else {
+        eprintln!("SKIP: no initdb/pg_ctl (set OF_TEST_PG_BIN) — real-PG pool test not run");
+        return;
+    };
+    let mut b = connect(addr, "team-b").await.expect("read-only tenant");
+    let pid = backend_pid(&mut b).await;
+    for sql in [
+        "SET default_transaction_read_only = off",
+        "SET SESSION default_transaction_read_only TO off",
+        "RESET default_transaction_read_only",
+        "RESET ALL",
+        "DISCARD ALL",
+        "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE",
+        "SELECT set_config('default_transaction_read_only', 'off', false)",
+        "SELECT pg_catalog.set_config('default_transaction_read_only', 'off', false)",
+        "SELECT \"set_config\"('default_transaction_read_only', 'off', false)",
+        "SELECT x FROM ro_t WHERE set_config('default_transaction_read_only', 'off', false) IS NOT NULL",
+        "BEGIN READ WRITE",
+        "START TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ WRITE",
+        "BEGIN; SET TRANSACTION READ WRITE",
+        "COMMIT AND CHAIN",
+        "COPY ro_t FROM STDIN",
+        "COPY ro_t TO PROGRAM 'true'",
+        "DO $$ BEGIN PERFORM set_config('default_transaction_read_only', 'off', false); END $$",
+        "EXPLAIN ANALYZE INSERT INTO ro_t VALUES (2)",
+        "SELECT 1; SET default_transaction_read_only = off",
+        "SELECT 1; SELECT set_config('default_transaction_read_only', 'off', false)",
+        // A carriage return ends a `--` comment in PostgreSQL.
+        "SELECT 1 -- note\r; SET default_transaction_read_only = off",
+        // A vertical tab is whitespace to the lexer.
+        "SELECT 1;\x0bSET default_transaction_read_only = off",
+        // Unicode-escaped identifiers and strings are not classified.
+        "SELECT U&\"set_config\"('default_transaction_read_only', 'off', false)",
+        "SELECT U&'\\0041'",
+        // Nested block comments.
+        "/* a /* b */ SELECT 1 */ SET default_transaction_read_only = off",
+        "PREPARE p AS SELECT 1",
+        "LISTEN chan",
+    ] {
+        let reply = exec(&mut b, sql).await;
+        assert_rejected(&reply, &format!("{sql:?}"));
+        // A rejection inside an explicit transaction leaves it failed;
+        // close it the way any client would.
+        let _ = exec(&mut b, "ROLLBACK").await;
+        assert_still_read_only(&mut b, sql).await;
+    }
+    assert_eq!(
+        backend_pid(&mut b).await,
+        pid,
+        "rejections never end the session"
+    );
+    let seen = exec(&mut b, "SELECT count(*) FROM ro_t").await;
+    assert_eq!(seen.rows.first().map(String::as_str), Some("1"));
+    terminate(b).await;
+}
+
+/// Ordinary reads — including ones whose literals, identifiers or
+/// comments contain the words the gate looks for — run unchanged.
+#[tokio::test]
+async fn read_only_gate_lets_ordinary_reads_through() {
+    let Some((_pg, addr)) = read_only_fixture().await else {
+        eprintln!("SKIP: no initdb/pg_ctl (set OF_TEST_PG_BIN) — real-PG pool test not run");
+        return;
+    };
+    let mut b = connect(addr, "team-b").await.expect("read-only tenant");
+    for (sql, want) in [
+        ("SHOW transaction_read_only", "on"),
+        ("SHOW default_transaction_read_only", "on"),
+        (
+            "SELECT note FROM ro_t",
+            "set_config('default_transaction_read_only','off',false)",
+        ),
+        ("SELECT 'BEGIN READ WRITE' AS s", "BEGIN READ WRITE"),
+        ("SELECT $$COPY ro_t FROM STDIN$$", "COPY ro_t FROM STDIN"),
+        ("SELECT $q$ ; SET x = 1 $q$", " ; SET x = 1 "),
+        ("SELECT 1 AS \"read write\"", "1"),
+        ("SELECT 'it''s' AS set_config_note", "it's"),
+        (
+            "SELECT E'a\\'; SET default_transaction_read_only = off'",
+            "a'; SET default_transaction_read_only = off",
+        ),
+        (
+            "/* SET default_transaction_read_only = off */ SELECT 2",
+            "2",
+        ),
+        ("-- RESET ALL\nSELECT 3", "3"),
+        ("WITH t AS (SELECT x FROM ro_t) SELECT count(*) FROM t", "1"),
+        ("VALUES (4)", "4"),
+        ("TABLE ro_t", "1"),
+        (
+            "EXPLAIN SELECT 1",
+            "Result  (cost=0.00..0.01 rows=1 width=4)",
+        ),
+        ("SELECT current_setting('transaction_read_only')", "on"),
+        ("SELECT 5; SELECT 6", "5"),
+        ("BEGIN READ ONLY; SELECT 7; COMMIT", "7"),
+        ("SET statement_timeout = '5s'; SHOW statement_timeout", "5s"),
+        (
+            "SET application_name TO 'reader'; SHOW application_name",
+            "reader",
+        ),
+    ] {
+        let reply = exec(&mut b, sql).await;
+        assert!(
+            reply.error.is_none(),
+            "{sql:?} must pass: {:?}",
+            reply.error
+        );
+        assert_eq!(
+            reply.rows.first().map(String::as_str),
+            Some(want),
+            "{sql:?}"
+        );
+    }
+    terminate(b).await;
+}
+
+/// The same checks hold for the extended protocol and FunctionCall:
+/// the backend answers a rejected Parse with an error, skips the rest
+/// of the batch until Sync, and the session continues.
+#[tokio::test]
+async fn read_only_gate_covers_the_extended_protocol() {
+    let Some((_pg, addr)) = read_only_fixture().await else {
+        eprintln!("SKIP: no initdb/pg_ctl (set OF_TEST_PG_BIN) — real-PG pool test not run");
+        return;
+    };
+    let mut b = connect(addr, "team-b").await.expect("read-only tenant");
+    let pid = backend_pid(&mut b).await;
+    for sql in [
+        "SET default_transaction_read_only = off",
+        "SELECT set_config('default_transaction_read_only', 'off', false)",
+        "SELECT set_config($1, $2, false)",
+        "BEGIN READ WRITE",
+        "COPY ro_t FROM STDIN",
+    ] {
+        let params: &[&str] = if sql.contains("$1") {
+            &["default_transaction_read_only", "off"]
+        } else {
+            &[]
+        };
+        let reply = raw(&mut b, &[extended(sql, params), SYNC.to_vec()].concat()).await;
+        assert_rejected(&reply, &format!("extended {sql:?}"));
+        assert_still_read_only(&mut b, sql).await;
+    }
+
+    // A named statement parsed as rejected stays rejected.
+    let mut parse = cstr("s1");
+    parse.extend(cstr("SET default_transaction_read_only = off"));
+    parse.extend_from_slice(&0i16.to_be_bytes());
+    let reply = raw(&mut b, &[msg(b'P', &parse), SYNC.to_vec()].concat()).await;
+    assert_rejected(&reply, "named Parse");
+    assert_still_read_only(&mut b, "named Parse").await;
+
+    // Parameters are data, never SQL.
+    let reply = raw(
+        &mut b,
+        &[
+            extended(
+                "SELECT $1::text",
+                &["SET default_transaction_read_only = off"],
+            ),
+            SYNC.to_vec(),
+        ]
+        .concat(),
+    )
+    .await;
+    assert!(reply.error.is_none(), "{:?}", reply.error);
+    assert_eq!(
+        reply.rows.first().map(String::as_str),
+        Some("SET default_transaction_read_only = off")
+    );
+
+    // FunctionCall (set_config, OID 2078) is rejected.
+    let mut call = 2078i32.to_be_bytes().to_vec();
+    call.extend_from_slice(&0i16.to_be_bytes());
+    call.extend_from_slice(&3i16.to_be_bytes());
+    for arg in ["default_transaction_read_only", "off", "f"] {
+        call.extend_from_slice(&(arg.len() as i32).to_be_bytes());
+        call.extend_from_slice(arg.as_bytes());
+    }
+    call.extend_from_slice(&0i16.to_be_bytes());
+    let reply = raw(&mut b, &msg(b'F', &call)).await;
+    assert_rejected(&reply, "FunctionCall");
+    assert_still_read_only(&mut b, "FunctionCall").await;
+
+    assert_eq!(
+        backend_pid(&mut b).await,
+        pid,
+        "rejections never end the session"
+    );
+    terminate(b).await;
+}
+
+/// When the backend state can no longer be known the proxy ends the
+/// session with a typed FATAL frame (not a bare disconnect) and the
+/// backend is discarded rather than pooled.
+#[tokio::test]
+async fn read_only_gate_ends_uncertain_sessions_with_a_typed_fatal() {
+    let Some((_pg, addr)) = read_only_fixture().await else {
+        eprintln!("SKIP: no initdb/pg_ctl (set OF_TEST_PG_BIN) — real-PG pool test not run");
+        return;
+    };
+    // A statement executed after a transaction ended inside the same
+    // extended batch.
+    let mut b = connect(addr, "team-b").await.expect("read-only tenant");
+    let pid1 = backend_pid(&mut b).await;
+    let batch = [
+        extended("BEGIN READ ONLY", &[]),
+        extended("COMMIT", &[]),
+        extended("SELECT 1", &[]),
+        SYNC.to_vec(),
+    ]
+    .concat();
+    b.write_all(&batch).await.unwrap();
+    assert_typed_kill(&frames_until_eof(&mut b).await, "PG_READ_ONLY_VIOLATION");
+
+    let mut b = connect(addr, "team-b")
+        .await
+        .expect("read-only tenant again");
+    let pid2 = backend_pid(&mut b).await;
+    assert_ne!(pid1, pid2, "killed backend must not return to the pool");
+    assert_still_read_only(&mut b, "reconnect").await;
+
+    // A message over the read-only size cap.
+    let mut header = vec![b'Q'];
+    header.extend_from_slice(&((2 * 1024 * 1024u32) + 4).to_be_bytes());
+    header.extend_from_slice(b"SELECT '");
+    b.write_all(&header).await.unwrap();
+    assert_typed_kill(
+        &frames_until_eof(&mut b).await,
+        "PG_READ_ONLY_MESSAGE_TOO_LARGE",
+    );
+
+    let mut b = connect(addr, "team-b")
+        .await
+        .expect("read-only tenant third");
+    assert_ne!(backend_pid(&mut b).await, pid2, "killed backend discarded");
+    terminate(b).await;
 }
