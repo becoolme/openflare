@@ -914,7 +914,8 @@ fn pack_wrangler_hyperdrive_and_ratelimits_into_bindings() {
             _ => None,
         })
         .expect("hyperdrive binding");
-    let binding_id = "ofhd:tenant-a:DB";
+    let worker_id = of_local::worker_pkg::worker_id_for_name("hd-rl-worker");
+    let binding_id = format!("ofhd:tenant-a:{worker_id}:DB");
     let digest = hex::encode(sha2::Sha256::digest(binding_id.as_bytes()));
     assert_eq!(hyperdrive.binding_id, binding_id);
     assert_eq!(
@@ -924,6 +925,28 @@ fn pack_wrangler_hyperdrive_and_ratelimits_into_bindings() {
     assert_eq!(hyperdrive.credential_ref, "ofpgcred:tenant-prod");
     assert_eq!(hyperdrive.permissions.read, true);
     assert_eq!(hyperdrive.permissions.write, true);
+
+    let other_overrides = DeployOverrides {
+        name: Some("hd-rl-other".into()),
+        ..Default::default()
+    };
+    let other_pkg =
+        of_local::pack_with_resolver(&dir, &other_overrides, "tenant-a", &|_| None).unwrap();
+    let other_hyperdrive = other_pkg
+        .bindings
+        .iter()
+        .find_map(|binding| match binding {
+            BindingDesired::Hyperdrive(value) => Some(value),
+            _ => None,
+        })
+        .expect("other hyperdrive binding");
+    let other_worker_id = of_local::worker_pkg::worker_id_for_name("hd-rl-other");
+    assert_eq!(
+        other_hyperdrive.binding_id,
+        format!("ofhd:tenant-a:{other_worker_id}:DB")
+    );
+    assert_ne!(hyperdrive.binding_id, other_hyperdrive.binding_id);
+    assert_ne!(hyperdrive.synthetic_host, other_hyperdrive.synthetic_host);
 
     let limiter = pkg
         .bindings

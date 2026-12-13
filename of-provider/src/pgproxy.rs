@@ -304,6 +304,7 @@ impl PgProxy {
             return r;
         }
         let mut out = HashMap::new();
+        let mut duplicate_labels = HashSet::new();
         let Ok(desired) = self.desired.snapshot(chrono::Utc::now()) else {
             return out;
         };
@@ -313,18 +314,32 @@ impl PgProxy {
                     if let snapshot_protocol::compute_desired::BindingDesired::Hyperdrive(h) = b {
                         let label = h.synthetic_host.split('.').next().unwrap_or_default();
                         if !label.is_empty() {
-                            out.insert(
-                                label.to_string(),
-                                Route {
-                                    tenant: t.tenant_id.clone(),
-                                    credential_ref: h.credential_ref.clone(),
-                                    permissions: h.permissions.clone(),
-                                },
-                            );
+                            let route = Route {
+                                tenant: t.tenant_id.clone(),
+                                credential_ref: h.credential_ref.clone(),
+                                permissions: h.permissions.clone(),
+                            };
+                            // Control mints one binding id (and so one
+                            // label) per tenant database and binding
+                            // name, so several workers can legitimately
+                            // carry the same route. Only a label that
+                            // maps to DIFFERENT routes is ambiguous.
+                            match out.get(label) {
+                                Some(existing) if *existing != route => {
+                                    duplicate_labels.insert(label.to_string());
+                                }
+                                Some(_) => {}
+                                None => {
+                                    out.insert(label.to_string(), route);
+                                }
+                            }
                         }
                     }
                 }
             }
+        }
+        for label in duplicate_labels {
+            out.remove(&label);
         }
         // MIG-15 r2: a route is live only while its credential still
         // resolves AND is not migration-blocked. Rotation keeps
@@ -1542,6 +1557,111 @@ mod tests {
 
     const TCP_CREDS: &str = r#"{"tenants":{"team-a":{"ref-1":{"token":"t","endpoint":"http://gw","tenantSlug":"team-a-x","credentialVersion":1,"readOnly":false,"tcp":{"host":"127.0.0.1","port":1,"user":"u","password":"p","database":"d"}}}}}"#;
 
+    fn desired_store_duplicate_hyperdrive_label(dir: &std::path::Path) -> Arc<FileDesiredStore> {
+        let worker = |id: &str, binding_id: &str, credential_ref: &str, synthetic_host: &str| {
+            serde_json::json!({
+                "workerId": id,
+                "name": id,
+                "activeVersion": {
+                    "versionId": format!("v-{id}-1"),
+                    "artifactDigest": "0000000000000000000000000000000000000000000000000000000000000000",
+                    "compatibilityDate": "2026-09-08",
+                    "compatibilityFlags": [],
+                },
+                "bindings": [{
+                    "type": "hyperdrive",
+                    "name": "DB",
+                    "bindingId": binding_id,
+                    "syntheticHost": synthetic_host,
+                    "credentialRef": credential_ref,
+                    "permissions": {"read": true, "write": true},
+                }],
+                "routes": [],
+                "crons": [],
+                "quotas": {
+                    "cpuMs": 50,
+                    "memoryMb": 128,
+                    "subrequests": 100,
+                    "outboundConnections": 16,
+                },
+            })
+        };
+        let workers = [
+            (
+                "w-a",
+                "ofhd:team-a:w-a:DB",
+                "ref-1",
+                "hdduplicate.hyperdrive.of.internal",
+            ),
+            (
+                "w-b",
+                "ofhd:team-a:w-b:DB",
+                "ref-2",
+                "hdduplicate.hyperdrive.of.internal",
+            ),
+            (
+                "w-c",
+                "ofhd:team-a:w-c:DB",
+                "ref-3",
+                "hdunique.hyperdrive.of.internal",
+            ),
+            // Two workers sharing one control-minted binding (same
+            // label, same credential, same grant): one route, kept.
+            (
+                "w-d",
+                "ofhd:team-a:DB",
+                "ref-3",
+                "hdshared.hyperdrive.of.internal",
+            ),
+            (
+                "w-e",
+                "ofhd:team-a:DB",
+                "ref-3",
+                "hdshared.hyperdrive.of.internal",
+            ),
+        ]
+        .map(|(id, binding_id, credential_ref, synthetic_host)| {
+            worker(id, binding_id, credential_ref, synthetic_host)
+        });
+        let payload: snapshot_protocol::compute_desired::ComputeDesired =
+            serde_json::from_value(serde_json::json!({
+                "schemaVersion": 1,
+                "cellId": "cell-test",
+                "revision": 1,
+                "tenants": [{
+                    "tenantId": "team-a",
+                    "workers": workers,
+                }],
+            }))
+            .expect("desired payload decodes");
+        let key =
+            snapshot_protocol::envelope::SigningKey::from_seed(&[41u8; 32]).expect("seeded key");
+        let now = chrono::Utc::now();
+        let scope = snapshot_protocol::compute_desired::cell_scope("cell-test");
+        let signed = snapshot_protocol::envelope::sign(
+            &snapshot_protocol::envelope::SignParams {
+                kind: snapshot_protocol::compute_desired::KIND,
+                scope: &scope,
+                revision: 1,
+                issued_at: now,
+                expires_at: now + chrono::Duration::minutes(30),
+                payload: &payload,
+            },
+            &key,
+        )
+        .expect("sign desired");
+        let store = Arc::new(FileDesiredStore::new(
+            dir.join("desired.json"),
+            "cell-test",
+            vec![key.trusted_key()],
+            1,
+        ));
+        store
+            .load_bytes(&signed.bytes, now)
+            .expect("verify and load desired");
+        store
+    }
+
     async fn connect_preamble(proxy: &Arc<PgProxy>, preamble: &str) -> tokio::net::TcpStream {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -1648,6 +1768,63 @@ mod tests {
         let mut c = c;
         let _ = c.write_all(&[b'X', 0, 0, 0, 4]).await;
         let _ = c.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn duplicate_hyperdrive_labels_are_refused() {
+        let dir = tmpdir("duplicate-label");
+        let tcp = serde_json::json!({
+            "host": "127.0.0.1",
+            "port": 1,
+            "user": "u",
+            "password": "p",
+            "database": "d",
+        });
+        let credential = |tcp: serde_json::Value| {
+            serde_json::json!({
+                "token": "t",
+                "endpoint": "http://gw",
+                "tenantSlug": "team-a-x",
+                "credentialVersion": 1,
+                "readOnly": false,
+                "tcp": tcp,
+            })
+        };
+        let creds_json = serde_json::json!({
+            "tenants": {
+                "team-a": {
+                    "ref-1": credential(tcp.clone()),
+                    "ref-2": credential(tcp.clone()),
+                    "ref-3": credential(tcp),
+                },
+            },
+        })
+        .to_string();
+        let creds_path = write_creds(&dir, &creds_json);
+        let creds = Arc::new(crate::pg::PgCredentialStore::new(creds_path));
+        let desired = desired_store_duplicate_hyperdrive_label(&dir);
+        let proxy = PgProxy::new(cfg(2_000), None, creds, desired);
+        assert!(!proxy.routes().contains_key("hdduplicate"));
+        assert!(proxy.routes().contains_key("hdunique"));
+        assert!(
+            proxy.routes().contains_key("hdshared"),
+            "identical routes under one label must stay routed"
+        );
+
+        let addr = serve_proxy(&proxy).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(b"OF-PG1 hdduplicate\n").await.unwrap();
+        let frames = read_to_ready(&mut c).await;
+        let text: String = frames
+            .iter()
+            .filter(|(tag, _)| *tag == b'E')
+            .flat_map(|(_, body)| body.clone())
+            .map(char::from)
+            .collect();
+        assert!(
+            text.contains("PG_BINDING_UNKNOWN"),
+            "duplicate label must be refused as unknown, got {text:?}"
+        );
     }
 
     #[tokio::test]

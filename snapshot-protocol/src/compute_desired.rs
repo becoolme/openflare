@@ -1195,7 +1195,8 @@ pub struct PgBinding {
 pub struct HyperdriveBinding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
-    /// Server-minted binding identity (`ofhd:<tenantId>:<name>`).
+    /// Server-minted binding identity: `ofhd:<tenantId>:<name>` from control,
+    /// `ofhd:<tenantId>:<workerId>:<name>` from standalone `of-local`.
     pub binding_id: String,
     /// Synthetic internal hostname (`hd<hex24>.hyperdrive.of.internal`)
     /// the egress policy routes to the internal TCP provider.

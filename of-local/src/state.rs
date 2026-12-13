@@ -253,13 +253,15 @@ pub fn preview_instance_name(name: &str, version_id: &str) -> String {
 fn preview_worker_desired(
     worker: &WorkerRecord,
     name: &str,
+    tenant_id: &str,
     version: &VersionRecord,
 ) -> WorkerDesired {
     let (tag, created_at) = version_metadata_fields(version);
+    let instance_id = preview_instance_id(&worker.worker_id, &version.version_id);
     WorkerDesired {
         network_id: None,
         cache: None,
-        worker_id: preview_instance_id(&worker.worker_id, &version.version_id),
+        worker_id: instance_id.clone(),
         name: preview_instance_name(name, &version.version_id),
         active_version: VersionDesired {
             version_id: version.version_id.clone(),
@@ -273,7 +275,21 @@ fn preview_worker_desired(
             .bindings
             .iter()
             .filter(|b| !b.delivers_tenant_secret())
-            .cloned()
+            .map(|binding| match binding {
+                BindingDesired::Hyperdrive(hyperdrive) => {
+                    let mut scoped = hyperdrive.clone();
+                    let (binding_id, synthetic_host) =
+                        crate::worker_pkg::hyperdrive_binding_identity(
+                            tenant_id,
+                            &instance_id,
+                            &scoped.name,
+                        );
+                    scoped.binding_id = binding_id;
+                    scoped.synthetic_host = synthetic_host;
+                    BindingDesired::Hyperdrive(scoped)
+                }
+                other => other.clone(),
+            })
             .collect(),
         routes: Vec::new(),
         crons: Vec::new(),
@@ -770,7 +786,7 @@ impl LocalState {
                 .into_iter()
                 .take(snapshot_protocol::compute_desired::MAX_PREVIEWS_PER_WORKER)
             {
-                workers.push(preview_worker_desired(w, name, version));
+                workers.push(preview_worker_desired(w, name, &self.tenant_id, version));
             }
         }
         // #416: project accumulated DO deletion tombstones. A
@@ -1133,6 +1149,9 @@ mod tests {
             schedule_id: "c1".into(),
             expression: "*/5 * * * *".into(),
         }];
+        let production_worker_id = format!("w_{}", active.first_deploy_id);
+        let (production_binding_id, production_host) =
+            crate::worker_pkg::hyperdrive_binding_identity("local", &production_worker_id, "DB");
         active.bindings = vec![
             BindingDesired::Secret(snapshot_protocol::compute_desired::SecretBinding {
                 name: "API_TOKEN".into(),
@@ -1143,6 +1162,16 @@ mod tests {
                 store_id: "default".into(),
                 secret_name: "store-token".into(),
                 secret_ref: "secrets-store:default:store-token".into(),
+            }),
+            BindingDesired::Hyperdrive(snapshot_protocol::compute_desired::HyperdriveBinding {
+                name: "DB".into(),
+                binding_id: production_binding_id.clone(),
+                synthetic_host: production_host.clone(),
+                credential_ref: "ofpgcred:db".into(),
+                permissions: snapshot_protocol::compute_desired::BindingPermissions {
+                    read: true,
+                    write: true,
+                },
             }),
         ];
         let active_id = LocalState::version_id(&active);
@@ -1164,7 +1193,11 @@ mod tests {
         assert_eq!(prod.active_version.version_id, active_id);
         assert_eq!(prod.routes[0].hostname, "api.example.com");
         assert_eq!(prod.crons.len(), 1);
-        assert_eq!(prod.bindings.len(), 2, "production keeps both secrets");
+        assert_eq!(
+            prod.bindings.len(),
+            3,
+            "production keeps both secrets and Hyperdrive"
+        );
 
         let pv = workers.iter().find(|w| w.preview.is_some()).unwrap();
         let marker = pv.preview.as_ref().unwrap();
@@ -1182,7 +1215,38 @@ mod tests {
         // no secret or secrets-store bindings.
         assert!(pv.routes.is_empty());
         assert!(pv.crons.is_empty());
-        assert!(pv.bindings.is_empty());
+        assert_eq!(pv.bindings.len(), 1);
+        let Some(BindingDesired::Hyperdrive(preview_hyperdrive)) = pv.bindings.first() else {
+            panic!("preview keeps only the Hyperdrive data binding")
+        };
+        let Some(production_hyperdrive) = prod.bindings.iter().find_map(|binding| match binding {
+            BindingDesired::Hyperdrive(value) => Some(value),
+            _ => None,
+        }) else {
+            panic!("production keeps its Hyperdrive binding")
+        };
+        assert_eq!(production_hyperdrive.binding_id, production_binding_id);
+        assert_eq!(production_hyperdrive.synthetic_host, production_host);
+        assert_ne!(
+            preview_hyperdrive.binding_id,
+            production_hyperdrive.binding_id
+        );
+        assert_ne!(
+            preview_hyperdrive.synthetic_host,
+            production_hyperdrive.synthetic_host
+        );
+        let (expected_binding_id, expected_host) =
+            crate::worker_pkg::hyperdrive_binding_identity("local", &pv.worker_id, "DB");
+        assert_eq!(preview_hyperdrive.binding_id, expected_binding_id);
+        assert_eq!(preview_hyperdrive.synthetic_host, expected_host);
+        assert_eq!(
+            preview_hyperdrive.credential_ref,
+            production_hyperdrive.credential_ref
+        );
+        assert_eq!(
+            preview_hyperdrive.permissions,
+            production_hyperdrive.permissions
+        );
         assert!(pv.durable_object_classes.is_empty());
         // The signed document must validate (protocol invariants).
         desired.validate().unwrap();
