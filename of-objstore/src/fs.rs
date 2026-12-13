@@ -389,15 +389,39 @@ impl ObjectStore for FsStore {
         len: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
         use std::io::{Read, Seek, SeekFrom};
+        // The returned slice is buffered in memory, so a request wider than
+        // the single-object bound is refused before the file is opened. The
+        // allocation itself is then capped by the object's remaining bytes:
+        // a caller-controlled length must never materialize memory past what
+        // this object can actually return.
+        if len > super::MAX_BUFFERED_OBJECT_BYTES {
+            return Err(StoreError::unavailable(
+                false,
+                format!(
+                    "range too large: requested {len} bytes exceeds {} bytes",
+                    super::MAX_BUFFERED_OBJECT_BYTES
+                ),
+            ));
+        }
         let path = self.path_of(key)?;
         let mut f = match std::fs::File::open(&path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(StoreError::unavailable(true, format!("open: {e}"))),
         };
+        let object_size = f
+            .metadata()
+            .map_err(|e| StoreError::unavailable(true, format!("stat: {e}")))?
+            .len();
+        let read_len = len.min(object_size.saturating_sub(start));
+        if read_len == 0 {
+            return Ok(Some(Vec::new()));
+        }
         f.seek(SeekFrom::Start(start))
             .map_err(|e| StoreError::unavailable(true, format!("seek: {e}")))?;
-        let mut buf = vec![0u8; len as usize];
+        let read_len = usize::try_from(read_len)
+            .map_err(|_| StoreError::unavailable(false, "range does not fit in memory"))?;
+        let mut buf = vec![0u8; read_len];
         let mut filled = 0usize;
         loop {
             match f.read(&mut buf[filled..]) {

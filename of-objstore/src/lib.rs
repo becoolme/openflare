@@ -72,11 +72,17 @@ pub struct ListChildrenPage {
     pub truncated: bool,
 }
 
+/// Upper bound for one object's bytes held in memory by a buffered read or
+/// write. Ranged reads return a `Vec`, so implementations reject a requested
+/// length past this bound even when the object itself is smaller; streaming
+/// paths (`get_to_file`, multipart `put_file`) are not subject to it.
+pub const MAX_BUFFERED_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Upper bound of the default `put_file` implementation (whole-file buffering) -- larger files must first be
 /// rejected by the caller's own `snapshot_max_bytes` limit; this fails closed here
 /// as a backstop, to avoid reading a whole file into memory (RV-R8 #7). Streaming backends (fs, S3
 /// multipart) override that method and are not subject to this bound.
-pub const MAX_PUT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PUT_FILE_BYTES: u64 = MAX_BUFFERED_OBJECT_BYTES;
 
 /// Storage error classification (the basis for section 4 decisions).
 #[derive(Debug, thiserror::Error)]
@@ -131,16 +137,26 @@ pub trait ObjectStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<StoredObject>, StoreError>;
     /// Read `[start, start+len)` of an object; returns `Ok(None)` if the key
     /// does not exist. A range reaching past the end returns the short tail
-    /// (HTTP Range semantics) — never an error, never zero-fill. The default
-    /// reads the whole object and slices; backends override with native range
-    /// reads (S3 `Range` header, fs seek) — parquet query execution depends on
-    /// the override being real, the default is a correctness floor only.
+    /// (HTTP Range semantics) -- never an error, never zero-fill. Because the
+    /// result is buffered in memory, implementations reject a requested length
+    /// past [`MAX_BUFFERED_OBJECT_BYTES`] before reading. The default reads
+    /// the whole object and slices; backends override with native range reads
+    /// (S3 `Range` header, fs seek) -- parquet query execution depends on the
+    /// override being real, the default is a correctness floor only.
     async fn get_range(
         &self,
         key: &str,
         start: u64,
         len: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        if len > MAX_BUFFERED_OBJECT_BYTES {
+            return Err(StoreError::unavailable(
+                false,
+                format!(
+                    "range too large: requested {len} bytes exceeds {MAX_BUFFERED_OBJECT_BYTES} bytes"
+                ),
+            ));
+        }
         let Some(obj) = self.get(key).await? else {
             return Ok(None);
         };
@@ -398,6 +414,29 @@ mod tests {
             assert_eq!(page.entries.len(), 1);
             assert_eq!(page.entries[0].key, "w/top");
             assert!(!page.truncated);
+            Ok::<(), StoreError>(())
+        })
+        .unwrap();
+    }
+
+    /// The default ranged read applies the same buffered-object bound as the
+    /// native backends, even though its slicing does not allocate by length.
+    #[test]
+    fn default_get_range_enforces_the_buffered_object_bound() {
+        let store = mem();
+        block_on_store(async {
+            store.put("w/small", b"abc").await?;
+            assert_eq!(
+                store
+                    .get_range("w/small", 1, MAX_BUFFERED_OBJECT_BYTES)
+                    .await?,
+                Some(b"bc".to_vec())
+            );
+            let err = store
+                .get_range("w/small", 1, MAX_BUFFERED_OBJECT_BYTES + 1)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("range too large"), "{err}");
             Ok::<(), StoreError>(())
         })
         .unwrap();
