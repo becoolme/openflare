@@ -34,7 +34,7 @@
 //! session continues. Only situations where the backend state cannot
 //! be known end the session ([`GateKill`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use crate::pgwire::PG_MESSAGE_MAX;
 
@@ -56,9 +56,12 @@ pub const VIOLATION_CODE: &str = "PG_READ_ONLY_VIOLATION";
 /// typed code.
 const REJECTION_SQL: &str = "SELECT 'of pgproxy PG_READ_ONLY_VIOLATION: statement is not allowed on a read-only Hyperdrive binding'::int";
 
-/// Functions rejected wherever they appear: they change settings or
-/// run SQL text inside the server, which would put statements beyond
-/// the reach of the lexical check.
+/// Functions rejected wherever they appear: they change settings, run
+/// SQL text inside the server (beyond the reach of the lexical check),
+/// signal or lock against other sessions, or change server state that
+/// a read-only transaction does not protect (sequences, transaction
+/// ids, statistics, replication slots). The list is not exhaustive;
+/// database privileges remain the real boundary.
 const DENIED_FUNCTIONS: &[&str] = &[
     "set_config",
     "query_to_xml",
@@ -94,6 +97,12 @@ const DENIED_FUNCTIONS: &[&str] = &[
     "pg_terminate_backend",
     "pg_cancel_backend",
     "pg_replication_slot_advance",
+    "nextval",
+    "setval",
+    "pg_current_xact_id",
+    "pg_current_xact_id_if_assigned",
+    "txid_current",
+    "txid_current_if_assigned",
 ];
 
 /// Prefix-matched function families (`dblink`, `dblink_exec`, ...;
@@ -107,6 +116,9 @@ const DENIED_FUNCTION_PREFIXES: &[&str] = &[
     "pg_logical_slot_",
     "pg_copy_",
     "pg_background",
+    "pg_advisory_",
+    "pg_try_advisory_",
+    "pg_stat_reset",
 ];
 
 /// Settings a read-only session may `SET`/`RESET`: client-side
@@ -675,6 +687,21 @@ pub struct ClientOutput {
     pub terminated: bool,
 }
 
+/// A forwarded message that changes the statement/portal tables once
+/// the backend confirms it.
+#[derive(Debug, Clone)]
+enum Effect {
+    /// `Parse` → `ParseComplete`.
+    Parse { name: Vec<u8>, ends: bool },
+    /// A substituted `Parse`: it always fails, so a `ParseComplete`
+    /// for it means the backend state is unknown.
+    RejectedParse,
+    /// `Bind` → `BindComplete`.
+    Bind { portal: Vec<u8>, ends: bool },
+    /// `Close` → `CloseComplete`.
+    Close { kind: u8, name: Vec<u8> },
+}
+
 /// Client→backend gate for a read-only session. Client bytes are
 /// buffered (bounded by [`READ_ONLY_BUFFER_MAX`]) until whole messages
 /// are available; messages are processed only while no cycle
@@ -693,10 +720,23 @@ pub struct ReadOnlyGate {
     /// batch: the backend skips every later message until `Sync`, so
     /// they neither change the statement/portal tables nor execute.
     skip_to_sync: bool,
-    /// Prepared statement name → ends a transaction.
+    /// Prepared statement name → ends a transaction, as the backend
+    /// will see it if every message forwarded in the open batch
+    /// succeeds (a message only runs when all earlier ones in its
+    /// batch did, so this view is exact for the message being judged).
     statements: HashMap<Vec<u8>, bool>,
-    /// Portal name → ends a transaction.
+    /// Portal name → ends a transaction (same view).
     portals: HashMap<Vec<u8>, bool>,
+    /// The same tables, changed only by the backend's completion
+    /// replies. When a batch ends the views above are reset to these,
+    /// so a message the backend skipped or failed never counts.
+    confirmed_statements: HashMap<Vec<u8>, bool>,
+    confirmed_portals: HashMap<Vec<u8>, bool>,
+    /// Forwarded table changes still waiting for their completion
+    /// reply, in order.
+    pending: VecDeque<Effect>,
+    /// A `Sync` was forwarded and its `ReadyForQuery` has not arrived.
+    sync_outstanding: bool,
     /// Incremental backend frame parser.
     up_header: Vec<u8>,
     up_tag: u8,
@@ -781,6 +821,7 @@ impl ReadOnlyGate {
                 } else {
                     out.forward.extend_from_slice(&query_frame(REJECTION_SQL));
                 }
+                self.drop_unnamed();
                 self.awaiting_ready = true;
             }
             b'F' => {
@@ -790,6 +831,7 @@ impl ReadOnlyGate {
                     return Err(GateKill::Uncertain);
                 }
                 out.forward.extend_from_slice(&query_frame(REJECTION_SQL));
+                self.drop_unnamed();
                 self.awaiting_ready = true;
             }
             b'P' => {
@@ -818,6 +860,10 @@ impl ReadOnlyGate {
                         } else {
                             *entry || ends_transaction
                         };
+                        self.pending.push_back(Effect::Parse {
+                            name: name.to_vec(),
+                            ends: ends_transaction,
+                        });
                         out.forward.extend_from_slice(frame);
                     }
                     Verdict::Rejected => {
@@ -828,6 +874,7 @@ impl ReadOnlyGate {
                         }
                         out.forward
                             .extend_from_slice(&parse_frame(name, REJECTION_SQL));
+                        self.pending.push_back(Effect::RejectedParse);
                         self.skip_to_sync = true;
                     }
                 }
@@ -848,6 +895,10 @@ impl ReadOnlyGate {
                 } else {
                     *entry || ends
                 };
+                self.pending.push_back(Effect::Bind {
+                    portal: portal.to_vec(),
+                    ends,
+                });
                 out.forward.extend_from_slice(frame);
                 self.batch_open = true;
             }
@@ -865,19 +916,21 @@ impl ReadOnlyGate {
                 self.batch_open = true;
             }
             b'C' => {
-                if let Some((&kind, rest)) = body.split_first() {
-                    if let Some(name) = cstr(rest) {
-                        match kind {
-                            b'S' => {
-                                self.statements.remove(name);
-                            }
-                            b'P' => {
-                                self.portals.remove(name);
-                            }
-                            _ => {}
-                        }
+                let (&kind, rest) = body.split_first().ok_or(GateKill::Uncertain)?;
+                let name = cstr(rest).ok_or(GateKill::Uncertain)?;
+                match kind {
+                    b'S' => {
+                        self.statements.remove(name);
                     }
+                    b'P' => {
+                        self.portals.remove(name);
+                    }
+                    _ => return Err(GateKill::Uncertain),
                 }
+                self.pending.push_back(Effect::Close {
+                    kind,
+                    name: name.to_vec(),
+                });
                 out.forward.extend_from_slice(frame);
                 self.batch_open = true;
             }
@@ -886,6 +939,7 @@ impl ReadOnlyGate {
                 self.batch_open = false;
                 self.ended_in_batch = false;
                 self.skip_to_sync = false;
+                self.sync_outstanding = true;
                 self.awaiting_ready = true;
             }
             // Describe, Flush, and copy-data messages (COPY itself is
@@ -898,9 +952,49 @@ impl ReadOnlyGate {
         Ok(())
     }
 
+    /// A simple Query (or the one substituted for a FunctionCall)
+    /// replaces the unnamed statement and portal; until one is
+    /// confirmed again, `Bind`/`Execute` of the unnamed name count as
+    /// possibly ending a transaction.
+    fn drop_unnamed(&mut self) {
+        for table in [
+            &mut self.statements,
+            &mut self.portals,
+            &mut self.confirmed_statements,
+            &mut self.confirmed_portals,
+        ] {
+            table.remove(&b""[..]);
+        }
+    }
+
+    /// Apply the oldest pending table change on its completion reply.
+    fn confirm(&mut self, reply: u8) -> Result<(), GateKill> {
+        match (reply, self.pending.pop_front()) {
+            (b'1', Some(Effect::Parse { name, ends })) => {
+                merge(&mut self.confirmed_statements, name, ends);
+            }
+            (b'2', Some(Effect::Bind { portal, ends })) => {
+                merge(&mut self.confirmed_portals, portal, ends);
+            }
+            (b'3', Some(Effect::Close { kind, name })) => {
+                if kind == b'S' {
+                    self.confirmed_statements.remove(&name);
+                } else {
+                    self.confirmed_portals.remove(&name);
+                }
+            }
+            // A completion nothing waits for, of the wrong kind, or for
+            // a substituted Parse: the backend is not in the state the
+            // gate assumed.
+            _ => return Err(GateKill::Uncertain),
+        }
+        Ok(())
+    }
+
     /// Watch backend→client bytes: track `ReadyForQuery` (which
-    /// releases held client messages) and check every
-    /// `ParameterStatus` report.
+    /// releases held client messages), confirm statement and portal
+    /// changes from `ParseComplete`/`BindComplete`/`CloseComplete`, and
+    /// check every `ParameterStatus` report.
     pub fn feed_upstream(&mut self, bytes: &[u8]) -> Result<(), GateKill> {
         let mut i = 0usize;
         while i < bytes.len() {
@@ -944,7 +1038,18 @@ impl ReadOnlyGate {
     fn finish_upstream_frame(&mut self) -> Result<(), GateKill> {
         let body = self.up_capture.take();
         match self.up_tag {
-            b'Z' => self.awaiting_ready = false,
+            b'1' | b'2' | b'3' => self.confirm(self.up_tag)?,
+            b'Z' => {
+                if self.sync_outstanding {
+                    // Everything the backend did not confirm in this
+                    // batch was skipped or failed.
+                    self.sync_outstanding = false;
+                    self.pending.clear();
+                    self.statements = self.confirmed_statements.clone();
+                    self.portals = self.confirmed_portals.clone();
+                }
+                self.awaiting_ready = false;
+            }
             b'S' => {
                 if let Some((name, rest)) = body.as_deref().and_then(split_cstr) {
                     let value = cstr(rest).unwrap_or(rest);
@@ -957,6 +1062,15 @@ impl ReadOnlyGate {
         }
         Ok(())
     }
+}
+
+/// Record `name → ends`: the unnamed statement/portal is replaced, a
+/// named one (which the backend never redefines) keeps any earlier
+/// "ends a transaction" mark.
+fn merge(table: &mut HashMap<Vec<u8>, bool>, name: Vec<u8>, ends: bool) {
+    let replace = name.is_empty();
+    let entry = table.entry(name).or_insert(false);
+    *entry = if replace { ends } else { *entry || ends };
 }
 
 /// True when a backend `ParameterStatus` report means the session can
@@ -1187,6 +1301,15 @@ mod tests {
             "pg_replication_slot_advance('s', '0/0')",
             "pg_copy_logical_replication_slot('a', 'b')",
             "pg_background_launch('x')",
+            "pg_advisory_lock(1)",
+            "pg_try_advisory_lock_shared(1)",
+            "pg_advisory_xact_lock(1, 2)",
+            "nextval('s')",
+            "setval('s', 1)",
+            "pg_current_xact_id()",
+            "txid_current()",
+            "pg_stat_reset()",
+            "pg_stat_reset_shared('bgwriter')",
         ] {
             assert!(!allowed(&format!("SELECT {f}")), "{f}");
         }
@@ -1363,6 +1486,87 @@ mod tests {
         assert_eq!(g.feed_client(&bytes).unwrap_err(), GateKill::Uncertain);
     }
 
+    fn error_response() -> Vec<u8> {
+        frame(b'E', b"SERROR\0C42601\0Msyntax error\0\0")
+    }
+
+    #[test]
+    fn gate_counts_only_messages_the_backend_confirmed() {
+        // The backend fails a Parse the gate allowed and skips the rest
+        // of the batch, so the unnamed statement is still COMMIT.
+        let mut g = ReadOnlyGate::new();
+        let mut bytes = parse("", "COMMIT");
+        bytes.extend(parse("bad", "SELECT ("));
+        bytes.extend(parse("", "SELECT 1"));
+        bytes.extend(frame(b'S', &[]));
+        g.feed_client(&bytes).unwrap();
+        g.feed_upstream(&[frame(b'1', b""), error_response(), ready(b'I')].concat())
+            .unwrap();
+        let mut bytes = bind("", "");
+        bytes.extend(execute(""));
+        bytes.extend(parse("w", "SELECT 2"));
+        bytes.extend(bind("pw", "w"));
+        bytes.extend(execute("pw"));
+        assert_eq!(g.feed_client(&bytes).unwrap_err(), GateKill::Uncertain);
+
+        // A skipped Close does not forget a transaction-ending statement.
+        let mut g = ReadOnlyGate::new();
+        let mut bytes = parse("s", "COMMIT");
+        bytes.extend(frame(b'S', &[]));
+        g.feed_client(&bytes).unwrap();
+        g.feed_upstream(&[frame(b'1', b""), ready(b'I')].concat())
+            .unwrap();
+        let mut bytes = parse("bad", "SELECT (");
+        bytes.extend(frame(b'C', b"Ss\0"));
+        bytes.extend(frame(b'S', &[]));
+        g.feed_client(&bytes).unwrap();
+        g.feed_upstream(&[error_response(), ready(b'I')].concat())
+            .unwrap();
+        let mut bytes = bind("", "s");
+        bytes.extend(execute(""));
+        bytes.extend(execute(""));
+        assert_eq!(g.feed_client(&bytes).unwrap_err(), GateKill::Uncertain);
+
+        // Confirmed changes do count: once the unnamed statement is
+        // confirmed as a read, a pipelined batch runs normally.
+        let mut g = ReadOnlyGate::new();
+        let mut bytes = parse("", "COMMIT");
+        bytes.extend(frame(b'S', &[]));
+        g.feed_client(&bytes).unwrap();
+        g.feed_upstream(&[frame(b'1', b""), ready(b'I')].concat())
+            .unwrap();
+        let mut bytes = parse("", "SELECT 1");
+        bytes.extend(frame(b'S', &[]));
+        g.feed_client(&bytes).unwrap();
+        g.feed_upstream(&[frame(b'1', b""), ready(b'I')].concat())
+            .unwrap();
+        let mut bytes = bind("", "");
+        bytes.extend(execute(""));
+        bytes.extend(bind("", ""));
+        bytes.extend(execute(""));
+        bytes.extend(frame(b'S', &[]));
+        g.feed_client(&bytes).unwrap();
+    }
+
+    #[test]
+    fn gate_ends_session_on_unexpected_completions() {
+        // A completion for a substituted Parse.
+        let mut g = ReadOnlyGate::new();
+        let mut bytes = parse("", "DO $$ $$");
+        bytes.extend(frame(b'S', &[]));
+        g.feed_client(&bytes).unwrap();
+        assert_eq!(
+            g.feed_upstream(&frame(b'1', b"")).unwrap_err(),
+            GateKill::Uncertain
+        );
+        // A completion nothing waits for.
+        let mut g = ReadOnlyGate::new();
+        assert_eq!(
+            g.feed_upstream(&frame(b'2', b"")).unwrap_err(),
+            GateKill::Uncertain
+        );
+    }
+
     #[test]
     fn gate_keeps_the_class_of_an_existing_named_statement() {
         // Re-parsing an existing name fails in PostgreSQL and keeps the
@@ -1371,7 +1575,8 @@ mod tests {
         let mut bytes = parse("s", "COMMIT");
         bytes.extend(frame(b'S', &[]));
         g.feed_client(&bytes).unwrap();
-        g.feed_upstream(&ready(b'I')).unwrap();
+        g.feed_upstream(&[frame(b'1', b""), ready(b'I')].concat())
+            .unwrap();
         let mut bytes = parse("s", "SELECT 1");
         bytes.extend(bind("", "s"));
         bytes.extend(execute(""));

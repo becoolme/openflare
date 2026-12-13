@@ -1149,6 +1149,52 @@ async fn read_only_gate_ends_uncertain_sessions_with_a_typed_fatal() {
     let mut b = connect(addr, "team-b")
         .await
         .expect("read-only tenant third");
-    assert_ne!(backend_pid(&mut b).await, pid2, "killed backend discarded");
+    let pid3 = backend_pid(&mut b).await;
+    assert_ne!(pid3, pid2, "killed backend discarded");
+
+    // The backend fails a Parse and skips the rest of its batch, so
+    // the unnamed statement stays COMMIT even though the batch also
+    // parsed a read into it; running it and then more statements in
+    // one batch is uncertain.
+    let parse = |name: &str, sql: &str| {
+        let mut body = cstr(name);
+        body.extend(cstr(sql));
+        body.extend_from_slice(&0i16.to_be_bytes());
+        msg(b'P', &body)
+    };
+    let first = [
+        parse("", "COMMIT"),
+        parse("bad", "SELECT ("),
+        parse("", "SELECT 1"),
+        SYNC.to_vec(),
+    ]
+    .concat();
+    let reply = raw(&mut b, &first).await;
+    assert!(reply.error.is_some(), "syntax error expected");
+    let mut bind = cstr("");
+    bind.extend(cstr(""));
+    bind.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+    let mut execute = cstr("");
+    execute.extend_from_slice(&0i32.to_be_bytes());
+    let second = [
+        msg(b'B', &bind),
+        msg(b'E', &execute),
+        extended(
+            "WITH x AS (DELETE FROM ro_t RETURNING 1) SELECT count(*) FROM x",
+            &[],
+        ),
+        SYNC.to_vec(),
+    ]
+    .concat();
+    b.write_all(&second).await.unwrap();
+    assert_typed_kill(&frames_until_eof(&mut b).await, "PG_READ_ONLY_VIOLATION");
+
+    let mut b = connect(addr, "team-b")
+        .await
+        .expect("read-only tenant fourth");
+    assert_ne!(backend_pid(&mut b).await, pid3, "killed backend discarded");
+    assert_still_read_only(&mut b, "after skipped parse").await;
+    let reply = exec(&mut b, "SELECT count(*) FROM ro_t").await;
+    assert_eq!(reply.rows, vec!["1".to_string()], "no row deleted");
     terminate(b).await;
 }

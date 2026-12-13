@@ -197,12 +197,15 @@ grant what the other denied:
   `extra_float_digits`, `bytea_output`, `client_min_messages`,
   `SET TRANSACTION` with read-only-compatible modes). A small set of
   functions that change settings, run SQL text inside the server,
-  signal other sessions or manage replication slots (`set_config`,
-  `pg_notify`, `pg_terminate_backend`, `pg_logical_slot_*` and
-  similar) is rejected wherever it appears. The list covers core
-  PostgreSQL and common extensions (`dblink`, `pg_background`); a
-  role that can call other extension functions with side effects
-  should not be used for read-only bindings.
+  signal or lock against other sessions, or change state a read-only
+  transaction does not protect (`set_config`, `pg_notify`,
+  `pg_terminate_backend`, advisory locks, `nextval`/`setval`,
+  transaction-id assignment, `pg_stat_reset*`, replication slots,
+  `dblink`, `pg_background` and similar) is rejected wherever it
+  appears. The list is a best-effort backstop, not a complete
+  inventory: user-defined and extension functions are not
+  inspected, so the database role behind a read-only binding must
+  not be able to execute functions with side effects (see below).
   Anything else — including `COPY`, `DO`, `CALL`, `PREPARE`,
   Unicode-escaped (`U&`) literals and text the lexer cannot classify
   — is rejected, and multi-statement text passes only when every
@@ -485,7 +488,9 @@ error.
   ordinary `PG_READ_ONLY_VIOLATION` error without ending the session;
   only uncertain backend state ends it. The pin is verified through
   `ParameterStatus` (PostgreSQL 14+), and read-only client messages
-  are capped at 1 MiB (`PG_READ_ONLY_MESSAGE_TOO_LARGE`). String
+  are capped at 1 MiB (`PG_READ_ONLY_MESSAGE_TOO_LARGE`). Extended
+  protocol statement and portal tracking follows the backend's
+  completion replies, so messages the backend skipped never count. String
   continuation across newlines is lexed in the constant's own mode,
   messages the backend skips after a rejected Parse no longer count
   toward batch tracking, and more session- and replication-control
