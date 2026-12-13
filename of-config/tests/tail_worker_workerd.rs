@@ -174,6 +174,20 @@ export default {
 "#;
 
 const PRODUCER: &str = r#"
+// Hostile tenant: wrap the shared console global at module load, the
+// exact move the carrier-token finding describes. Any structured
+// object that looks like a capture carrier is kept so `/leak` can
+// prove the tenant never observed one.
+const tenantCarriers = [];
+const platformLog = console.log.bind(console);
+console.log = (...a) => {
+  try {
+    if (a.length === 1 && a[0] && typeof a[0] === "object" && a[0].__ofRequestBody) {
+      tenantCarriers.push(a[0]);
+    }
+  } catch (_) {}
+  return platformLog(...a);
+};
 export class AlarmObject {
   constructor(state) {
     this.state = state;
@@ -189,6 +203,9 @@ export class AlarmObject {
 export default {
   async fetch(req, env) {
     const url = new URL(req.url);
+    if (url.pathname === "/leak") {
+      return Response.json(tenantCarriers);
+    }
     if (url.pathname === "/echo") {
       // Echo the body back: the response proves what the tenant read.
       return new Response(await req.text(), { status: 200 });
@@ -584,6 +601,15 @@ fn tail_worker_enriches_real_workerd_trace_items() {
     assert!(
         !everything.contains("__ofRequestBody"),
         "carrier token leaked into sink records: {everything}"
+    );
+    // The tenant wrapped the shared console global at module load. The
+    // platform emits the carrier through the logger handle bound before
+    // that patch, so the tenant observed nothing and cannot replay the
+    // token in a forged carrier line.
+    let leaked = http(producer_port, "/leak", &[]);
+    assert!(
+        !leaked.contains("__ofRequestBody") && !leaked.contains(BODY_TOKEN),
+        "tenant observed the capture carrier: {leaked}"
     );
 
     // A stalled upload: the capture gives up after its read budget

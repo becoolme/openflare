@@ -707,24 +707,21 @@ impl Assembler {
 }
 
 /// T13/L3: 32 bytes of per-process keyed material from the OS RNG —
-/// in-memory only, never persisted or logged.
+/// in-memory only, never persisted or logged. This is key material for
+/// secret fingerprints and wfops facade tokens, so there is no time/pid
+/// fallback: when the OS entropy source cannot be read the host fails
+/// closed before any tenant generation is assembled.
 fn random_pepper() -> [u8; 32] {
+    random_pepper_with(|buf| {
+        std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, buf))
+    })
+}
+
+fn random_pepper_with(fill: impl FnOnce(&mut [u8; 32]) -> io::Result<()>) -> [u8; 32] {
     let mut buf = [0u8; 32];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
-        .is_err()
-    {
-        // Fallback: process-unique material (time + pid) — weaker but
-        // still unknown outside the host.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id() as u128;
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = ((nanos ^ pid).wrapping_mul(0x9e3779b97f4a7c15) >> (i % 8)) as u8;
-        }
-    }
+    fill(&mut buf).unwrap_or_else(|error| {
+        panic!("failed to read OS randomness for tenant key material: {error}")
+    });
     buf
 }
 
@@ -1603,8 +1600,33 @@ pub use of_config::{experimental_extra_args, ExperimentalNeeds};
 
 #[cfg(test)]
 mod tests {
-    use super::ensure_storage_worker_ids_are_path_components;
+    use super::{ensure_storage_worker_ids_are_path_components, random_pepper_with};
     use std::collections::BTreeMap;
+
+    /// Issue #590: pepper bytes are key material. An entropy-read
+    /// failure must stop assembly startup instead of deriving them
+    /// from the clock and process id.
+    #[test]
+    fn pepper_generation_fails_closed_when_os_randomness_errors() {
+        let panic = std::panic::catch_unwind(|| {
+            random_pepper_with(|_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected entropy outage",
+                ))
+            })
+        })
+        .expect_err("entropy failure must fail closed");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&'static str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("failed to read OS randomness for tenant key material"),
+            "unexpected panic message: {message}"
+        );
+    }
 
     fn classes(worker_id: &str) -> BTreeMap<String, Vec<String>> {
         BTreeMap::from([(worker_id.to_string(), vec!["a".repeat(64)])])

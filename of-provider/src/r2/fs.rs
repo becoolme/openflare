@@ -35,7 +35,7 @@ use super::wire::{
 use super::{R2GetResult, R2Provider};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 
 const MAX_HEADER_BYTES: u64 = 128 * 1024;
 
@@ -383,6 +383,80 @@ fn parts_bytes(dir: &std::path::Path) -> u64 {
         .unwrap_or(0)
 }
 
+/// Per-bucket writer/purge gate state (issue #593). Writers register
+/// in `active_writers` before touching the bucket directory and hold
+/// the registration until their write commits; a purge sets
+/// `purging`, waits for the registration count to drain, then deletes
+/// the directory. A writer that only snapshots the gate (and its
+/// `generation`) before a purge completes is fenced by the generation
+/// bump on completion, so it cannot land after `complete` was
+/// reported. A writer arriving after the purge clears `purging`
+/// snapshots the new generation and starts a fresh incarnation —
+/// the registry layer stops routing data ops to a purged bucket, so
+/// at this layer such a write is simply later than the purge.
+#[derive(Debug)]
+struct BucketGate {
+    state: Mutex<BucketGateState>,
+    drained: Condvar,
+}
+
+#[derive(Debug)]
+struct BucketGateState {
+    active_writers: usize,
+    purging: bool,
+    generation: u64,
+}
+
+impl BucketGate {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(BucketGateState {
+                active_writers: 0,
+                purging: false,
+                generation: 0,
+            }),
+            drained: Condvar::new(),
+        }
+    }
+
+    /// Register one writer against the generation snapshot taken at
+    /// gate lookup. Fails while a purge pass owns the bucket and
+    /// when the snapshot predates a completed purge (the caller was
+    /// descheduled across the whole purge).
+    fn register_writer(
+        self: &Arc<Self>,
+        generation: u64,
+    ) -> Result<BucketWriteGuard, ProviderError> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.purging || state.generation != generation {
+            return Err(ProviderError::R2Overloaded);
+        }
+        state.active_writers = state.active_writers.saturating_add(1);
+        drop(state);
+        Ok(BucketWriteGuard { gate: self.clone() })
+    }
+}
+
+/// One registered bucket writer. Holds no lock while alive — only
+/// the registration — so holding it across tenant/upload lock
+/// acquisition and across `.await` (it moves into the write's
+/// `spawn_blocking` closure) cannot deadlock the purge drain: the
+/// purge condvar wait releases the state lock, and this guard only
+/// re-acquires it briefly on drop to unregister.
+struct BucketWriteGuard {
+    gate: Arc<BucketGate>,
+}
+
+impl Drop for BucketWriteGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_writers = state.active_writers.saturating_sub(1);
+        if state.active_writers == 0 {
+            self.gate.drained.notify_all();
+        }
+    }
+}
+
 /// Shared mutable state — an `Arc` so `spawn_blocking` closures can
 /// own a handle without borrowing the provider across `.await`.
 #[derive(Debug)]
@@ -408,6 +482,14 @@ struct FsR2Inner {
     /// staged-bytes checks). Lock order is strictly tenant → upload;
     /// nothing holding an upload lock may acquire a tenant lock.
     tenant_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-bucket writer/purge gates (issue #593): every op that
+    /// writes under a bucket directory registers before its first
+    /// filesystem write, and purge drains the registrations before
+    /// deleting. The map mutex is only ever held briefly for lookup
+    /// (map → gate state, the one allowed nesting order); the gate
+    /// state lock is held only for counter/flag updates, never
+    /// across IO.
+    bucket_gates: Mutex<HashMap<String, Arc<BucketGate>>>,
 }
 
 impl FsR2Inner {
@@ -507,6 +589,108 @@ impl FsR2Inner {
         }
     }
 
+    /// Gate for one bucket directory plus the generation snapshot
+    /// taken under the map lock (map → gate state is the only
+    /// nesting order; both locks are released before any IO).
+    fn bucket_gate_snapshot(&self, bdir: &std::path::Path) -> (Arc<BucketGate>, u64) {
+        let mut map = self.bucket_gates.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = map
+            .entry(format!("{}", bdir.display()))
+            .or_insert_with(|| Arc::new(BucketGate::new()))
+            .clone();
+        let generation = gate
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .generation;
+        (gate, generation)
+    }
+
+    fn bucket_gate(&self, bdir: &std::path::Path) -> Arc<BucketGate> {
+        self.bucket_gate_snapshot(bdir).0
+    }
+
+    /// Register a writer for `bdir` — call before the first
+    /// filesystem write under the bucket directory (put's
+    /// `ensure_secure_dir`, multipart create/part/complete). While
+    /// the returned guard lives, a purge of this bucket waits in
+    /// its drain instead of deleting; a writer arriving after the
+    /// purge sets `purging` (or holding a pre-purge generation) is
+    /// refused with `R2_OVERLOADED` before allocating anything.
+    fn begin_bucket_write(
+        &self,
+        bdir: &std::path::Path,
+    ) -> Result<BucketWriteGuard, ProviderError> {
+        let (gate, generation) = self.bucket_gate_snapshot(bdir);
+        gate.register_writer(generation)
+    }
+
+    /// Drop the bucket-gate map entry iff it is idle: the map's
+    /// `Arc` is the only reference (`strong_count == 1`, checked
+    /// under the map lock as in [`Self::drop_tenant_lock_if_idle`]),
+    /// no writer is registered, and no purge owns the bucket.
+    /// Called after a purge pass so gate entries do not accumulate
+    /// per bucket ever seen; a holder of a stale gate clone keeps
+    /// that gate object alive and its generation check still fences
+    /// it after the map entry is gone.
+    fn drop_bucket_gate_if_idle(&self, bdir: &std::path::Path) {
+        let mut map = self.bucket_gates.lock().unwrap_or_else(|e| e.into_inner());
+        let key = format!("{}", bdir.display());
+        let Some(gate) = map.get(&key) else {
+            return;
+        };
+        if Arc::strong_count(gate) != 1 {
+            return;
+        }
+        let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active_writers == 0 && !state.purging {
+            drop(state);
+            map.remove(&key);
+        }
+    }
+
+    /// One bounded purge pass for `dir` under the bucket gate
+    /// (issue #593): claim the bucket (`purging`), wait for every
+    /// writer registered before the claim to drain — its writes
+    /// then precede the deletions and are removed by them — refuse
+    /// writers that arrive meanwhile, and bump the generation iff
+    /// the pass completes so a descheduled pre-purge writer cannot
+    /// register afterwards. Concurrent purge passes serialize on
+    /// the same flag. Runs on the blocking threadpool: the drain
+    /// wait is a condvar wait and the deletions are synchronous IO.
+    fn purge_prefix_block(
+        &self,
+        dir: &std::path::Path,
+        max_files: usize,
+    ) -> Result<crate::purge::PurgeOutcome, ProviderError> {
+        let gate = self.bucket_gate(dir);
+        {
+            let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            while state.purging {
+                state = gate.drained.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            state.purging = true;
+            while state.active_writers > 0 {
+                state = gate.drained.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        let outcome = crate::purge::purge_dir_bounded_block(dir, max_files);
+        {
+            let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                outcome,
+                Ok(crate::purge::PurgeOutcome { complete: true, .. })
+            ) {
+                state.generation = state.generation.wrapping_add(1);
+            }
+            state.purging = false;
+            gate.drained.notify_all();
+        }
+        drop(gate);
+        self.drop_bucket_gate_if_idle(dir);
+        outcome
+    }
+
     /// Staged bytes for the whole tenant across every bucket —
     /// disk truth, same ledger as the part/quota checks.
     fn tenant_staging_bytes(&self, tdir: &std::path::Path) -> u64 {
@@ -552,6 +736,7 @@ impl FsR2Provider {
                 max_list_scan_keys: R2_MAX_LIST_SCAN_KEYS,
                 locks: Mutex::new(HashMap::new()),
                 tenant_locks: Mutex::new(HashMap::new()),
+                bucket_gates: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -977,6 +1162,11 @@ impl R2Provider for FsR2Provider {
             return Err(ProviderError::R2ObjectTooLarge);
         }
         let dir = bucket_dir(&self.inner.root, ctx);
+        // Issue #593: register before the directory is (re)created —
+        // a purge that starts after this waits for this put to drain
+        // and deletes its object; a put arriving during a purge is
+        // refused here instead of recreating the purged directory.
+        let write_guard = self.inner.begin_bucket_write(&dir)?;
         of_securefs::ensure_secure_dir(&dir)
             .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         let path = object_path(&dir, key);
@@ -1022,6 +1212,10 @@ impl R2Provider for FsR2Provider {
         let key = key.to_owned();
         let body = body.to_vec();
         tokio::task::spawn_blocking(move || {
+            // The guard moves with the write: it unregisters only
+            // after the commit below, even if the awaiting future
+            // is dropped first (the blocking task still runs).
+            let _write_guard = write_guard;
             let mut index = open_index(&dir)
                 .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
                 .ok_or(ProviderError::R2ProviderUnavailable(None))?;
@@ -1233,6 +1427,10 @@ impl FsR2Inner {
         key: &str,
         options: &R2MultipartCreateOptions,
     ) -> Result<MultipartCreateResult, ProviderError> {
+        // Issue #593: register as a bucket writer before creating
+        // any directory under `bdir` (a racing purge must either
+        // wait for this create or refuse it via the gate).
+        let _write_guard = self.begin_bucket_write(bdir)?;
         // Per-tenant lock makes the active-upload count + dir create
         // atomic across buckets — concurrent creates can never slip
         // past the ceiling.
@@ -1324,6 +1522,9 @@ impl FsR2Inner {
         part_number: i32,
         body: &[u8],
     ) -> Result<R2UploadedPart, ProviderError> {
+        // Issue #593: register as a bucket writer before staging
+        // bytes under `bdir` (see `create_multipart_block`).
+        let _write_guard = self.begin_bucket_write(bdir)?;
         // Lock order tenant → upload: the staged-bytes decision must
         // see a stable cross-bucket ledger while the per-upload lock
         // serialises part-file replacement.
@@ -1382,6 +1583,9 @@ impl FsR2Inner {
         upload_id: &str,
         parts: &[R2UploadedPart],
     ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
+        // Issue #593: register as a bucket writer before the
+        // completed object is written under `bdir`.
+        let _write_guard = self.begin_bucket_write(bdir)?;
         let dir = upload_dir(bdir, upload_id);
         self.with_staged_upload_lock(
             bdir,
@@ -1693,6 +1897,211 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// Issue #593: a purge must not report complete while a writer
+    /// registered before the purge is still in flight, and writers
+    /// arriving during the purge are refused before they create
+    /// anything under the bucket directory.
+    #[test]
+    fn purge_waits_for_registered_writer_and_refuses_new_writers() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue593-purge-gate")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let inner = &provider.inner;
+        let bucket = "of-0123456789abcdef";
+        let tdir = root.join(of_securefs::segment_encode("t1"));
+        let bdir = tdir.join(of_securefs::segment_encode(bucket));
+
+        // Snapshot taken before the purge (a writer descheduled at
+        // exactly this point) and one writer already in flight.
+        let (stale_gate, stale_generation) = inner.bucket_gate_snapshot(&bdir);
+        let held = inner.begin_bucket_write(&bdir).unwrap();
+        of_securefs::ensure_secure_dir(&bdir).unwrap();
+
+        let purge_inner = provider.inner.clone();
+        let purge_dir = bdir.clone();
+        let purge = std::thread::spawn(move || purge_inner.purge_prefix_block(&purge_dir, 100));
+
+        // The purge claims the bucket, then waits for the drain.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if stale_gate.state.lock().unwrap().purging {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "purge never claimed the bucket gate"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!purge.is_finished(), "purge must wait for the writer");
+
+        // The in-flight writer commits while the purge waits; its
+        // object is then part of what the purge deletes.
+        std::fs::write(bdir.join("inflight"), b"x").unwrap();
+        assert!(
+            matches!(
+                inner.begin_bucket_write(&bdir),
+                Err(ProviderError::R2Overloaded)
+            ),
+            "writer arriving during purge must be refused"
+        );
+        assert!(
+            matches!(
+                inner.create_multipart_block(&tdir, &bdir, "k", &Default::default()),
+                Err(ProviderError::R2Overloaded)
+            ),
+            "multipart create during purge must be refused"
+        );
+        assert!(
+            !staging_dir(&bdir).exists(),
+            "refused create must not create staging directories"
+        );
+
+        drop(held);
+        let outcome = purge.join().unwrap().unwrap();
+        assert!(outcome.complete);
+        assert!(
+            !bdir.exists(),
+            "purge complete must mean the bucket directory is gone"
+        );
+
+        // The pre-purge snapshot is fenced by the generation bump
+        // even though the gate entry may already be dropped...
+        assert!(
+            matches!(
+                stale_gate.register_writer(stale_generation),
+                Err(ProviderError::R2Overloaded)
+            ),
+            "descheduled pre-purge writer must stay fenced"
+        );
+        // ...while a writer starting after the purge is a fresh
+        // incarnation and may register anew.
+        drop(inner.begin_bucket_write(&bdir).unwrap());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #593, end to end through the provider trait: `put` and
+    /// `create_multipart` arriving during a purge are refused and
+    /// cannot recreate the bucket directory the purge is removing;
+    /// the staged-upload writers (`uploadPart`/`complete`) refuse
+    /// at the gate as well.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn put_and_multipart_writers_are_refused_during_purge() {
+        use crate::r2::R2Provider as _;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue593-purge-put")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider =
+            std::sync::Arc::new(FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap());
+        let bucket = "of-0123456789abcdef";
+        let tdir = root.join(of_securefs::segment_encode("t1"));
+        let bdir = tdir.join(of_securefs::segment_encode(bucket));
+        let ctx = crate::context::BindingContext::grant(
+            "t1".to_string(),
+            "w1".to_string(),
+            "v1".to_string(),
+            "w1~B".to_string(),
+            "B".to_string(),
+            crate::context::BindingResource::R2Bucket {
+                name: bucket.to_string(),
+            },
+            crate::context::Permissions {
+                read: true,
+                write: true,
+            },
+            0,
+            0,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        let opt = R2PutOptions::default();
+        provider
+            .put(&ctx, "before", b"v", &opt)
+            .await
+            .unwrap()
+            .unwrap();
+        let upload_id = provider
+            .inner
+            .create_multipart_block(&tdir, &bdir, "staged", &Default::default())
+            .unwrap()
+            .upload_id;
+
+        // One writer stays in flight so the purge must claim the
+        // gate and wait instead of deleting immediately.
+        let held = provider.inner.begin_bucket_write(&bdir).unwrap();
+        let gate = provider.inner.bucket_gate(&bdir);
+        let purger_provider = provider.clone();
+        let purger =
+            tokio::spawn(async move { purger_provider.purge_prefix("t1", bucket, 100).await });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if gate.state.lock().unwrap().purging {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "purge never claimed the bucket gate"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+
+        let err = provider.put(&ctx, "during", b"v", &opt).await.unwrap_err();
+        assert!(
+            matches!(err, ProviderError::R2Overloaded),
+            "put during purge must be refused, got {err:?}"
+        );
+        let err = provider
+            .create_multipart(&ctx, "during", &Default::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ProviderError::R2Overloaded),
+            "create_multipart during purge must be refused, got {err:?}"
+        );
+        let part = R2UploadedPart {
+            part_number: 1,
+            etag: "0123456789abcdef0123456789abcdef".to_string(),
+        };
+        assert!(matches!(
+            provider
+                .inner
+                .upload_part_block(&tdir, &bdir, "staged", &upload_id, 1, b"part"),
+            Err(ProviderError::R2Overloaded)
+        ));
+        assert!(matches!(
+            provider.inner.complete_multipart_block(
+                &bdir,
+                "staged",
+                &upload_id,
+                std::slice::from_ref(&part)
+            ),
+            Err(ProviderError::R2Overloaded)
+        ));
+        assert!(
+            upload_dir(&bdir, &upload_id).exists(),
+            "purge is still drained-waiting, staging must be untouched"
+        );
+
+        drop(held);
+        let outcome = purger.await.unwrap().unwrap();
+        assert!(outcome.complete);
+        assert!(!bdir.exists(), "no writer may recreate the purged bucket");
+        assert!(provider.head(&ctx, "during").await.unwrap().is_none());
+
+        // A put that starts after the purge is a new incarnation.
+        provider
+            .put(&ctx, "after", b"v", &opt)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(provider.head(&ctx, "after").await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
 
 impl FsR2Provider {
@@ -1701,6 +2110,13 @@ impl FsR2Provider {
     /// staging subtree are removed in `max_files`-bounded passes; the
     /// directory itself is removed on the clean pass. `complete`
     /// means the directory is GONE — never a budget cut.
+    ///
+    /// Issue #593: the pass runs under the bucket write gate on the
+    /// blocking threadpool — writers registered before the purge
+    /// drain first (their objects are then deleted by the pass),
+    /// writers arriving during it are refused, and a completed pass
+    /// bumps the gate generation so no pre-purge writer can land
+    /// after `complete` is reported.
     pub async fn purge_prefix(
         &self,
         tenant_id: &str,
@@ -1718,7 +2134,11 @@ impl FsR2Provider {
             .root
             .join(of_securefs::segment_encode(tenant_id))
             .join(of_securefs::segment_encode(bucket_name));
-        let outcome = crate::purge::purge_dir_bounded(&dir, max_files).await?;
+        let inner = self.inner.clone();
+        let outcome =
+            tokio::task::spawn_blocking(move || inner.purge_prefix_block(&dir, max_files))
+                .await
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))??;
         if outcome.complete {
             // Issue #400: the tenant's bucket is gone — drop its
             // (now idle) tenant lock so the map does not grow by
