@@ -6,7 +6,10 @@
 //! `[u32 LE header_len][metadata JSON][body bytes]`, where the header
 //! is the full `R2ObjectMetadata` document — `head`/`list` never
 //! touch body bytes. Writes are `atomic_write` (0600); conditional
-//! (`onlyIf`) and checksum semantics mirror `MemoryR2Provider`.
+//! (`onlyIf`) and checksum semantics mirror `MemoryR2Provider`, and
+//! a per-object lock serializes each conditional check with its
+//! write (issue #620) just as the memory backend's buckets mutex
+//! serializes check and insert there.
 //!
 //! Each bucket also holds an ordered key index (`.index`, see
 //! [`crate::key_index`]) so `list` seeks to `prefix`/`after` instead of
@@ -330,6 +333,13 @@ const MULTIPART_DIR: &str = ".multipart";
 /// target; new distinct uploads past the ceiling fail as overloaded.
 const MAX_UPLOAD_LOCKS: usize = 1024;
 
+/// Process-wide ceiling for per-object lock entries (issue #620).
+/// Entries are removed by their last user, so the ceiling bounds
+/// distinct keys with a write in flight at once, not keys ever seen;
+/// a new distinct key past the ceiling fails as overloaded before
+/// allocating an entry, while writes to keys already locked proceed.
+const MAX_OBJECT_LOCKS: usize = 1024;
+
 /// Internal upload ids are uuid v7 — strict shape check before ANY
 /// path join keeps the staging namespace traversal-proof.
 fn valid_upload_id(id: &str) -> bool {
@@ -516,6 +526,16 @@ struct FsR2Inner {
     /// staged-bytes checks). Lock order is strictly tenant → upload;
     /// nothing holding an upload lock may acquire a tenant lock.
     tenant_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Per-object serialisation for the conditional check-and-write
+    /// (issue #620): `put`'s current-state read, `onlyIf` evaluation
+    /// and commit, `delete`'s unlink, and multipart `complete`'s
+    /// final commit for one key run under its lock, so two racing
+    /// writers cannot both observe the pre-write state. Lock order
+    /// extends the chain above: tenant → upload → object (multipart
+    /// complete takes the object lock, under its upload lock, only
+    /// for the final commit); nothing holding an object lock may
+    /// acquire a tenant or upload lock.
+    object_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// Per-bucket writer/purge gates (issue #593): every op that
     /// writes under a bucket directory registers before its first
     /// filesystem write, and purge drains the registrations before
@@ -624,6 +644,68 @@ impl FsR2Inner {
         {
             map.remove(&key);
         }
+    }
+
+    /// Lock serialising writers of one object file (issue #620),
+    /// keyed by object path so tenant, bucket and key all participate.
+    /// Fails as overloaded before allocating an entry when the map is
+    /// at its ceiling with every entry still referenced by an
+    /// in-flight writer (idle entries are reclaimed first, exactly
+    /// as in [`Self::upload_lock`]).
+    fn object_lock(&self, path: &std::path::Path) -> Result<Arc<Mutex<()>>, ProviderError> {
+        let key = format!("{}", path.display());
+        let mut map = self.object_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(lock) = map.get(&key) {
+            return Ok(lock.clone());
+        }
+        if map.len() >= MAX_OBJECT_LOCKS {
+            map.retain(|_, held| Arc::strong_count(held) > 1);
+            if map.len() >= MAX_OBJECT_LOCKS {
+                return Err(ProviderError::R2Overloaded);
+            }
+        }
+        let lock = Arc::new(Mutex::new(()));
+        map.insert(key, lock.clone());
+        Ok(lock)
+    }
+
+    /// Drop the object-lock entry iff the caller is its last user:
+    /// the map's `Arc` plus the caller's clone are the only two
+    /// references (`strong_count == 2`), checked under the map lock
+    /// so no clone can slip in between check and removal. A
+    /// concurrent waiter keeps the entry alive and the last finisher
+    /// removes it, so entries never accumulate per distinct key.
+    fn drop_object_lock_if_last(&self, path: &std::path::Path, lock: &Arc<Mutex<()>>) {
+        let key = format!("{}", path.display());
+        let mut map = self.object_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if map
+            .get(&key)
+            .is_some_and(|held| Arc::ptr_eq(held, lock) && Arc::strong_count(lock) == 2)
+        {
+            map.remove(&key);
+        }
+    }
+
+    /// Run `f` under one object's lock, dropping the lock-map entry
+    /// after `f` finishes on every result path. The guard is released
+    /// before the entry is dropped: a latecomer either cloned the old
+    /// `Arc` before removal and serializes on it, or creates a fresh
+    /// entry after the previous holder fully finished — removal can
+    /// never split mutual exclusion (same discipline as the upload
+    /// and per-digest locks). Callers run on the blocking threadpool:
+    /// the std mutex may wait across slow filesystem commits.
+    fn with_object_lock<T>(
+        &self,
+        path: &std::path::Path,
+        f: impl FnOnce() -> Result<T, ProviderError>,
+    ) -> Result<T, ProviderError> {
+        let lock = self.object_lock(path)?;
+        let result = {
+            let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            f()
+        };
+        self.drop_object_lock_if_last(path, &lock);
+        result
     }
 
     /// Gate for one bucket directory plus the generation snapshot
@@ -773,6 +855,7 @@ impl FsR2Provider {
                 max_list_scan_keys: R2_MAX_LIST_SCAN_KEYS,
                 locks: Mutex::new(HashMap::new()),
                 tenant_locks: Mutex::new(HashMap::new()),
+                object_locks: Mutex::new(HashMap::new()),
                 bucket_gates: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 get_barrier: GetBarrier::default(),
@@ -1216,62 +1299,79 @@ impl R2Provider for FsR2Provider {
         let write_guard = self.inner.begin_bucket_write(&dir)?;
         of_securefs::ensure_secure_dir(&dir)
             .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-        let path = object_path(&dir, key);
-        let current = read_object(&path, false)
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-            .map(|(m, _)| m);
-        let condition_ok = match (&options.only_if, &current) {
-            (Some(condition), Some(meta)) => condition.matches_object(&meta.etag, meta.uploaded),
-            (Some(condition), None) => condition.matches_missing(),
-            (None, _) => true,
-        };
-        if !condition_ok {
-            return Ok(None);
-        }
+        // Hashing is pure, so it stays outside the per-object lock
+        // below; the checksum verdict is still only reported after
+        // the condition passes, the order the memory backend uses.
         let checksums = hash_bytes(body);
-        if let Some(expected) = &options.checksum {
-            if !checksums.matches(expected) {
-                return Err(ProviderError::R2ChecksumMismatch);
-            }
-        }
-        let version = uuid::Uuid::now_v7().hyphenated().to_string();
-        let etag = hex::encode(checksums.md5);
-        let metadata = R2ObjectMetadata {
-            key: key.to_string(),
-            version,
-            size: body.len() as u64,
-            etag: etag.clone(),
-            http_etag: format!("\"{etag}\""),
-            uploaded: now_ms(),
-            http_metadata: Some(options.http_metadata.clone()),
-            custom_metadata: Some(options.custom_metadata.clone()),
-            range: None,
-            checksums: checksums.exposed(options.checksum.as_ref()),
-            storage_class: options.storage_class.as_str().to_string(),
-            ssec_key_md5: None,
-        };
-        // The object file and its ordered key row commit under one
-        // index write transaction, so `list` can seek to the key
-        // instead of reading every header in the bucket (#649). Opening
-        // the index may rebuild it from every object header (a bucket
-        // written by an older release) and the write waits on the
-        // bucket's SQLite lock, so both run on the blocking threadpool.
+        let inner = self.inner.clone();
+        let path = object_path(&dir, key);
         let key = key.to_owned();
         let body = body.to_vec();
+        let options = options.clone();
+        // Issue #620: the current-state read, `onlyIf` evaluation,
+        // checksum verdict and commit run under one per-object lock
+        // on the blocking threadpool, so two concurrent conditional
+        // puts to the same key cannot both observe the pre-write
+        // state and both pass (the memory backend gets the same
+        // atomicity from its buckets mutex). Unconditional puts take
+        // the lock too: a conditional put must not evaluate against
+        // a state an overlapping unconditional put already replaced.
+        // The object file and its ordered key row commit under one
+        // index write transaction inside the lock, so `list` can seek
+        // to the key instead of reading every header in the bucket
+        // (#649); opening the index may rebuild it from every object
+        // header (a bucket written by an older release) and the write
+        // waits on the bucket's SQLite lock, so both run here.
         tokio::task::spawn_blocking(move || {
             // The guard moves with the write: it unregisters only
             // after the commit below, even if the awaiting future
             // is dropped first (the blocking task still runs).
             let _write_guard = write_guard;
-            let mut index = open_index(&dir)
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                .ok_or(ProviderError::R2ProviderUnavailable(None))?;
-            index
-                .upsert_with(key.as_bytes(), None, || {
-                    write_object(&path, &metadata, &body)
-                })
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
-            Ok(Some(metadata))
+            inner.with_object_lock(&path, || {
+                let current = read_object(&path, false)
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                    .map(|(m, _)| m);
+                let condition_ok = match (&options.only_if, &current) {
+                    (Some(condition), Some(meta)) => {
+                        condition.matches_object(&meta.etag, meta.uploaded)
+                    }
+                    (Some(condition), None) => condition.matches_missing(),
+                    (None, _) => true,
+                };
+                if !condition_ok {
+                    return Ok(None);
+                }
+                if let Some(expected) = &options.checksum {
+                    if !checksums.matches(expected) {
+                        return Err(ProviderError::R2ChecksumMismatch);
+                    }
+                }
+                let version = uuid::Uuid::now_v7().hyphenated().to_string();
+                let etag = hex::encode(checksums.md5);
+                let metadata = R2ObjectMetadata {
+                    key: key.clone(),
+                    version,
+                    size: body.len() as u64,
+                    etag: etag.clone(),
+                    http_etag: format!("\"{etag}\""),
+                    uploaded: now_ms(),
+                    http_metadata: Some(options.http_metadata.clone()),
+                    custom_metadata: Some(options.custom_metadata.clone()),
+                    range: None,
+                    checksums: checksums.exposed(options.checksum.as_ref()),
+                    storage_class: options.storage_class.as_str().to_string(),
+                    ssec_key_md5: None,
+                };
+                let mut index = open_index(&dir)
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                    .ok_or(ProviderError::R2ProviderUnavailable(None))?;
+                index
+                    .upsert_with(key.as_bytes(), None, || {
+                        write_object(&path, &metadata, &body)
+                    })
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+                Ok(Some(metadata))
+            })
         })
         .await
         .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
@@ -1280,6 +1380,7 @@ impl R2Provider for FsR2Provider {
     async fn delete(&self, ctx: &BindingContext, keys: &[String]) -> Result<(), ProviderError> {
         let dir = bucket_dir(&self.inner.root, ctx);
         let keys = keys.to_vec();
+        let inner = self.inner.clone();
         // One locked index transaction per key: keep the whole loop on
         // the blocking threadpool, off the tokio workers.
         tokio::task::spawn_blocking(move || {
@@ -1287,19 +1388,27 @@ impl R2Provider for FsR2Provider {
                 .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             for key in &keys {
                 let path = object_path(&dir, key);
-                let unlink = || match std::fs::remove_file(&path) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                    Err(e) => Err(e),
-                };
-                // With an index, the unlink and the row delete share its
-                // write lock so a concurrent listing cannot observe a file
-                // removed before its row (or the reverse).
-                match index.as_mut() {
-                    Some(index) => index.remove_with(key.as_bytes(), unlink),
-                    None => unlink(),
-                }
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+                // Issue #620: each unlink runs under the same
+                // per-object lock as `put`, taken one key at a time,
+                // so a delete cannot slip between a conditional put's
+                // check and its commit (the memory backend serializes
+                // deletes through the same buckets mutex as puts).
+                inner.with_object_lock(&path, || {
+                    let unlink = || match std::fs::remove_file(&path) {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    // With an index, the unlink and the row delete
+                    // share its write lock so a concurrent listing
+                    // cannot observe a file removed before its row
+                    // (or the reverse).
+                    match index.as_mut() {
+                        Some(index) => index.remove_with(key.as_bytes(), unlink),
+                        None => unlink(),
+                    }
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))
+                })?;
             }
             Ok(())
         })
@@ -1677,15 +1786,24 @@ impl FsR2Inner {
                 // Header + streamed body into a tmp object then atomic rename —
                 // the final file appears whole or not at all. The key row
                 // commits in the same index transaction as the rename, so a
-                // completed upload is immediately listable.
-                let mut index = open_index(bdir)
-                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                    .ok_or(ProviderError::R2ProviderUnavailable(None))?;
-                index
-                    .upsert_with(key.as_bytes(), None, || {
-                        write_object_streaming(&object_path(bdir, key), &metadata, &tmp_body)
-                    })
-                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+                // completed upload is immediately listable. Issue #620:
+                // the commit runs under the same per-object lock as
+                // `put`/`delete` (lock order upload → object; the concat
+                // above deliberately runs outside it), so a completed
+                // upload cannot land between a conditional put's check
+                // and its commit for the same key. A refused commit
+                // leaves the staging directory intact for a retry.
+                let path = object_path(bdir, key);
+                self.with_object_lock(&path, || {
+                    let mut index = open_index(bdir)
+                        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                        .ok_or(ProviderError::R2ProviderUnavailable(None))?;
+                    index
+                        .upsert_with(key.as_bytes(), None, || {
+                            write_object_streaming(&path, &metadata, &tmp_body)
+                        })
+                        .map_err(|_| ProviderError::R2ProviderUnavailable(None))
+                })?;
                 let _ = std::fs::remove_file(&tmp_body);
                 let _ = std::fs::remove_dir_all(&dir);
                 Ok(Some(metadata.completed_multipart()))
@@ -1833,6 +1951,210 @@ mod tests {
         assert!(
             !inner.locks.lock().unwrap().contains_key(&key),
             "saturated lock map must not admit another key"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #620: concurrent conditional puts to the same key must
+    /// not both observe the pre-write state and both succeed. Sixteen
+    /// racing create-only puts (`etag_does_not_match: *`) yield exactly
+    /// one winner, and sixteen racing `If-Match` puts against the
+    /// winner's etag yield exactly one winner; lock entries are
+    /// dropped when the last writer finishes, and concurrent puts to
+    /// distinct keys all succeed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_conditional_puts_to_same_key_have_single_winner() {
+        use crate::r2::wire::R2EtagMatch;
+        use crate::r2::R2Provider as _;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue620-conditional-put-race")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider =
+            std::sync::Arc::new(FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap());
+        let bucket = "of-0123456789abcdef";
+        let make_ctx = || {
+            crate::context::BindingContext::grant(
+                "t1".to_string(),
+                "w1".to_string(),
+                "v1".to_string(),
+                "w1~B".to_string(),
+                "B".to_string(),
+                crate::context::BindingResource::R2Bucket {
+                    name: bucket.to_string(),
+                },
+                crate::context::Permissions {
+                    read: true,
+                    write: true,
+                },
+                0,
+                0,
+                tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            )
+        };
+        let plain = R2Condition {
+            etag_matches: Vec::new(),
+            etag_does_not_match: Vec::new(),
+            uploaded_before: None,
+            uploaded_after: None,
+            seconds_granularity: false,
+            http_headers: false,
+        };
+
+        // Create-only race: every racer observes a missing object
+        // unless the check-and-write is serialized per key.
+        let create_only = R2Condition {
+            etag_does_not_match: vec![R2EtagMatch::Wildcard],
+            ..plain.clone()
+        };
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let provider = provider.clone();
+            let condition = create_only.clone();
+            let ctx = make_ctx();
+            handles.push(tokio::spawn(async move {
+                let opt = R2PutOptions {
+                    only_if: Some(condition),
+                    ..Default::default()
+                };
+                provider
+                    .put(&ctx, "lock-file", format!("writer-{i}").as_bytes(), &opt)
+                    .await
+            }));
+        }
+        let mut winners = 0usize;
+        for handle in handles {
+            if handle.await.unwrap().unwrap().is_some() {
+                winners += 1;
+            }
+        }
+        assert_eq!(winners, 1, "exactly one create-only put may succeed");
+        let winner = provider
+            .head(&make_ctx(), "lock-file")
+            .await
+            .unwrap()
+            .expect("winning put commits the object");
+
+        // If-Match race: every racer matches the winner's etag until
+        // the first commit replaces it.
+        let if_match = R2Condition {
+            etag_matches: vec![R2EtagMatch::Strong {
+                value: winner.etag.clone(),
+            }],
+            ..plain.clone()
+        };
+        let mut handles = Vec::new();
+        for i in 0..16 {
+            let provider = provider.clone();
+            let condition = if_match.clone();
+            let ctx = make_ctx();
+            handles.push(tokio::spawn(async move {
+                let opt = R2PutOptions {
+                    only_if: Some(condition),
+                    ..Default::default()
+                };
+                provider
+                    .put(&ctx, "lock-file", format!("updater-{i}").as_bytes(), &opt)
+                    .await
+            }));
+        }
+        let mut winners = 0usize;
+        for handle in handles {
+            if handle.await.unwrap().unwrap().is_some() {
+                winners += 1;
+            }
+        }
+        assert_eq!(winners, 1, "exactly one If-Match put may succeed");
+        let updated = provider
+            .head(&make_ctx(), "lock-file")
+            .await
+            .unwrap()
+            .expect("winning update commits the object");
+        assert_ne!(updated.etag, winner.etag);
+
+        // Distinct keys are not refused by the per-object lock.
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let provider = provider.clone();
+            let ctx = make_ctx();
+            handles.push(tokio::spawn(async move {
+                provider
+                    .put(
+                        &ctx,
+                        &format!("distinct-{i}"),
+                        b"v",
+                        &R2PutOptions::default(),
+                    )
+                    .await
+            }));
+        }
+        for handle in handles {
+            assert!(handle.await.unwrap().unwrap().is_some());
+        }
+        assert!(
+            provider.inner.object_locks.lock().unwrap().is_empty(),
+            "per-object lock entries must not accumulate per distinct key"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #620: the per-object lock map has a hard ceiling while
+    /// every entry is referenced by an in-flight writer; a new
+    /// distinct key is refused before allocating an entry, an
+    /// already-locked key still resolves, and once the held clones
+    /// drop the idle entries are reclaimed and the map drains.
+    #[test]
+    fn object_lock_map_is_capped_and_drains_when_idle() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue620-object-lock-cap")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let inner = &provider.inner;
+        let bdir = root
+            .join(of_securefs::segment_encode("t1"))
+            .join(of_securefs::segment_encode("b1"));
+        let mut held = Vec::new();
+        for i in 0..MAX_OBJECT_LOCKS {
+            held.push(
+                inner
+                    .object_lock(&object_path(&bdir, &format!("key-{i}")))
+                    .unwrap(),
+            );
+        }
+
+        let existing = inner.object_lock(&object_path(&bdir, "key-0")).unwrap();
+        assert!(Arc::ptr_eq(&existing, &held[0]));
+        drop(existing);
+
+        let new_path = object_path(&bdir, "one-too-many");
+        assert!(
+            matches!(
+                inner.object_lock(&new_path),
+                Err(ProviderError::R2Overloaded)
+            ),
+            "saturated object-lock map must refuse a new distinct key"
+        );
+        assert!(
+            !inner
+                .object_locks
+                .lock()
+                .unwrap()
+                .contains_key(&format!("{}", new_path.display())),
+            "refused key must not allocate a lock entry"
+        );
+
+        // Idle entries are reclaimed before the ceiling is enforced,
+        // and a completed locked section drops its own entry.
+        drop(held);
+        inner
+            .with_object_lock(&new_path, || Ok::<(), ProviderError>(()))
+            .unwrap();
+        assert!(
+            inner.object_locks.lock().unwrap().is_empty(),
+            "idle object-lock entries must drain"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
