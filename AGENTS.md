@@ -92,8 +92,14 @@ main is protected (becoolme/openflare-control#326). The settings are:
   `Contract matrix and binding inventory`, `Unsafe blocks are documented`,
   `Real-workerd tests`, `runtime-alerts`, `Persistence fuzz (repeated kill -9)`,
   `Facade and contract checks`.
-- The branch must be up to date with main before merging. Use
-  `gh pr update-branch N`, or rebase, and let CI run again.
+- PRs merge through the GitHub merge queue (ruleset "main merge queue").
+  The branch does not need to be up to date with main: the queue tests each
+  PR on top of main and the entries ahead of it. Once the PR's checks are
+  green, enqueue it with `gh pr merge N`.
+- Do not run `gh pr update-branch` or rebase only to catch up with main.
+  Every update re-runs the full CI on the PR, and those runs compete with the
+  merge queue's runs for the same runners. Update a branch only to resolve a
+  conflict or to pick up a fix the PR needs.
 - Admins are not enforced. The owner may still push small changes directly to
   main, and can override with `gh pr merge --admin`. Use the override only as
   a deliberate owner decision, never to get a red or pending PR in.
