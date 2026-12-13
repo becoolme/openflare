@@ -2,14 +2,19 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
-const workflow = readFileSync(
+const pinWorkflow = readFileSync(
   new URL("../../.github/workflows/pin-workerd.yml", import.meta.url),
+  "utf8",
+);
+const releaseWorkflow = readFileSync(
+  new URL("../../.github/workflows/release.yml", import.meta.url),
   "utf8",
 );
 
 // The pin job can push branches, open pull requests and dispatch workflows
-// with GITHUB_TOKEN. Every action it runs must therefore be an immutable
-// commit, not a tag the action's owner can move.
+// with GITHUB_TOKEN, and the release workflow publishes artifacts with a
+// write-scoped token. Every action those workflows run must therefore be an
+// immutable commit, not a tag the action's owner can move.
 function actionUses(source) {
   const entries = [];
   for (const [index, line] of source.split("\n").entries()) {
@@ -29,7 +34,7 @@ function unpinnedActions(source) {
 test("pin-workerd keeps the write scope that makes action pinning necessary", () => {
   for (const permission of ["contents: write", "pull-requests: write", "actions: write"]) {
     assert.match(
-      workflow,
+      pinWorkflow,
       new RegExp(`^\\s+${permission.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`, "m"),
       `pin-workerd must still grant ${permission}; review this test if the job no longer writes`,
     );
@@ -37,13 +42,27 @@ test("pin-workerd keeps the write scope that makes action pinning necessary", ()
 });
 
 test("pin-workerd pins every action to a full commit SHA", () => {
-  const entries = actionUses(workflow);
+  const entries = actionUses(pinWorkflow);
   assert.ok(entries.length >= 2, "the pin workflow must run checkout and setup-node");
   assert.deepEqual(
     entries.map(({ value }) => value.slice(0, value.lastIndexOf("@"))).sort(),
     ["actions/checkout", "actions/setup-node"],
   );
-  assert.deepEqual(unpinnedActions(workflow), []);
+  assert.deepEqual(unpinnedActions(pinWorkflow), []);
+});
+
+test("release keeps the write scope that makes action pinning necessary", () => {
+  assert.match(
+    releaseWorkflow,
+    /^\s+contents: write\b/m,
+    "release must still grant contents: write; review this test if it no longer publishes releases",
+  );
+});
+
+test("release pins every action to a full commit SHA", () => {
+  const entries = actionUses(releaseWorkflow);
+  assert.ok(entries.length >= 6, "the release workflow must run its build and release actions");
+  assert.deepEqual(unpinnedActions(releaseWorkflow), []);
 });
 
 test("the pin guard rejects the mutable tag form from the audit", () => {
