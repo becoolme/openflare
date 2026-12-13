@@ -27,7 +27,10 @@
 //!   deadline resumes its remaining work instead of pinning one blocking
 //!   thread on the whole directory or repeating completed rows.
 //! - Rows whose entry file vanished are dropped by `list`; expired rows
-//!   are deleted by the sweep and opportunistically by `get`.
+//!   are deleted by the sweep and opportunistically by `get`. The
+//!   converse — entry files with no row, left by a put whose row commit
+//!   failed — is reclaimed by a bounded, resumable sweep pass
+//!   ([`Index::sweep_orphans`]), since nothing else visits them.
 //!
 //! Writes that also touch the entry file (`put`, `delete`, expiry
 //! reclaim) run inside one `BEGIN IMMEDIATE` transaction, so file
@@ -44,6 +47,8 @@
 use rusqlite::{
     params, params_from_iter, Connection, OpenFlags, OptionalExtension, TransactionBehavior,
 };
+use std::collections::BinaryHeap;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -54,12 +59,23 @@ use std::time::Duration;
 /// characters, so entry-file scans skip it by name.
 pub(crate) const INDEX_FILE: &str = ".index";
 
+/// Entry files are named by the 64-character hex sha256 of the key
+/// (see [`crate::kv::fs`] and [`crate::r2::fs`]). The index (`.index`),
+/// its journal and atomic-write temp files never collide with that
+/// shape, so directory scans skip them by name alone.
+pub(crate) fn is_entry_file_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|n| n.len() == 64)
+}
+
+/// `meta` row holding the orphan-scan cursor: the last entry-file name
+/// examined, as raw bytes.
+const ORPHAN_CURSOR: &str = "orphan_scan_after";
+
 /// Parses one entry file into the key plus the backend's storage expiry
 /// (`None` when the backend has none). `Ok(None)` means the file vanished
 /// or is corrupt and therefore cannot be indexed; transient IO errors
 /// abort the rebuild so the next open resumes it.
-pub(crate) type IndexEntryParser =
-    dyn Fn(&Path) -> io::Result<Option<(Vec<u8>, Option<i64>)>>;
+pub(crate) type IndexEntryParser = dyn Fn(&Path) -> io::Result<Option<(Vec<u8>, Option<i64>)>>;
 
 /// Bumped when the table layout changes; older files are rebuilt.
 const SCHEMA_VERSION: i64 = 1;
@@ -172,7 +188,14 @@ impl Index {
              -- namespace scan every interval.
              CREATE INDEX IF NOT EXISTS entries_expires
                  ON entries(expires_at_ms)
-                 WHERE expires_at_ms IS NOT NULL;",
+                 WHERE expires_at_ms IS NOT NULL;
+             -- Bookkeeping for derived passes (the orphan-file sweep
+             -- cursor). Adding rows here never invalidates `entries`,
+             -- so it needs no schema bump.
+             CREATE TABLE IF NOT EXISTS meta (
+                 name TEXT PRIMARY KEY,
+                 value BLOB NOT NULL
+             ) WITHOUT ROWID;",
         )
         .map_err(sqlite_io)?;
         let version: i64 = conn
@@ -452,6 +475,131 @@ impl Index {
         tx.commit().map_err(sqlite_io)?;
         Ok(reclaimed)
     }
+
+    /// Remove up to `limit` entry files that no index row names
+    /// (unindexed files left behind by a put whose row commit failed, by
+    /// a crash between the file rename and that commit, or by the row
+    /// being dropped without its file).
+    ///
+    /// A file is an orphan when the index does not name its key: `list`
+    /// and the expiry sweep walk index rows only, so no listing or
+    /// reclamation would ever visit it, and it would hold disk space
+    /// forever. `key_of` reads the key an entry file carries; `None`
+    /// means the header is unreadable (a corrupt file `get` cannot read
+    /// either, which is just as unreclaimable).
+    ///
+    /// Work is bounded per pass: at most `limit` entry files are
+    /// examined. The scan resumes after the last name it examined
+    /// (cursor kept in the index) and wraps to the start after the last
+    /// file, so a namespace with many files is covered over several
+    /// passes instead of rescanning headers from the start each time.
+    /// Everything runs inside one `BEGIN IMMEDIATE` transaction: a put
+    /// writes its file and row under the same lock, so a file seen
+    /// without a row really is an orphan rather than a put in flight.
+    pub(crate) fn sweep_orphans<F>(
+        &mut self,
+        dir: &Path,
+        limit: usize,
+        key_of: F,
+    ) -> io::Result<u64>
+    where
+        F: Fn(&Path) -> io::Result<Option<Vec<u8>>>,
+    {
+        if limit == 0 {
+            return Ok(0);
+        }
+        let cursor = meta_get(&self.conn, ORPHAN_CURSOR)?;
+        let mut names: BinaryHeap<OsString> = BinaryHeap::new();
+        let mut more_after = false;
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if !is_entry_file_name(&name) {
+                continue;
+            }
+            if cursor
+                .as_deref()
+                .is_some_and(|c| name.as_os_str().as_bytes() <= c)
+            {
+                continue;
+            }
+            names.push(name);
+            if names.len() > limit {
+                // Keep the smallest `limit` names: covered in key order
+                // across passes without holding the whole directory.
+                names.pop();
+                more_after = true;
+            }
+        }
+        let mut batch: Vec<OsString> = names.into_vec();
+        if batch.is_empty() && cursor.is_none() {
+            // A namespace whose scan already wrapped and holds no entry
+            // files: nothing to examine, no reason to take the lock.
+            return Ok(0);
+        }
+        batch.sort_unstable();
+        let next: Option<Vec<u8>> = if more_after {
+            batch
+                .last()
+                .map(|name| name.as_os_str().as_bytes().to_vec())
+        } else {
+            None
+        };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sqlite_io)?;
+        meta_set(&tx, ORPHAN_CURSOR, next.as_deref())?;
+        let mut removed = 0u64;
+        for name in &batch {
+            let path = dir.join(name);
+            if let Some(key) = key_of(&path)? {
+                let indexed = tx
+                    .query_row("SELECT 1 FROM entries WHERE key = ?1", params![key], |_| {
+                        Ok(())
+                    })
+                    .optional()
+                    .map_err(sqlite_io)?
+                    .is_some();
+                if indexed {
+                    continue;
+                }
+            }
+            match std::fs::remove_file(&path) {
+                Ok(()) => removed += 1,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        tx.commit().map_err(sqlite_io)?;
+        Ok(removed)
+    }
+}
+
+fn meta_get(conn: &Connection, name: &str) -> io::Result<Option<Vec<u8>>> {
+    conn.query_row(
+        "SELECT value FROM meta WHERE name = ?1",
+        params![name],
+        |row| row.get(0),
+    )
+    .optional()
+    .map_err(sqlite_io)
+}
+
+fn meta_set(conn: &Connection, name: &str, value: Option<&[u8]>) -> io::Result<()> {
+    match value {
+        Some(value) => conn
+            .execute(
+                "INSERT OR REPLACE INTO meta (name, value) VALUES (?1, ?2)",
+                params![name, value],
+            )
+            .map(|_| ())
+            .map_err(sqlite_io),
+        None => conn
+            .execute("DELETE FROM meta WHERE name = ?1", params![name])
+            .map(|_| ())
+            .map_err(sqlite_io),
+    }
 }
 
 fn expired_keys(conn: &Connection, now_ms: i64, limit: usize) -> io::Result<Vec<Vec<u8>>> {
@@ -490,13 +638,6 @@ enum RebuildStep {
     Deadline,
     /// The directory iterator is exhausted.
     Complete,
-}
-
-/// Entry files are named by the 64-character hex sha256 of the key.
-/// The index, its journal and atomic-write temp files never collide
-/// with that shape, so rebuild scans skip them by name alone.
-fn is_entry_file_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|n| n.len() == 64)
 }
 
 fn rebuild_deadline() -> io::Error {
@@ -674,10 +815,7 @@ mod tests {
                 // bounded batch had time to commit.
                 std::thread::sleep(std::time::Duration::from_millis(700));
             }
-            Ok(Some((
-                path.file_name().unwrap().as_bytes().to_vec(),
-                None,
-            )))
+            Ok(Some((path.file_name().unwrap().as_bytes().to_vec(), None)))
         };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
         let err = match Index::open_with(dir.path(), &parse, Some(deadline)) {
@@ -703,10 +841,7 @@ mod tests {
         let parse_calls = reparsed.clone();
         let parse = move |path: &std::path::Path| {
             parse_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(Some((
-                path.file_name().unwrap().as_bytes().to_vec(),
-                None,
-            )))
+            Ok(Some((path.file_name().unwrap().as_bytes().to_vec(), None)))
         };
         assert!(
             Index::open_with(dir.path(), &parse, None)

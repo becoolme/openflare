@@ -77,6 +77,59 @@ fn list_ignores_lock_and_tmp_artifacts() {
     assert_eq!(keys, ["db/a/k"]);
 }
 
+/// Keys shaped like the fs backend's own lock/temp files are rejected before
+/// any filesystem write. Otherwise they can replace or remove another key's
+/// lock file, or be stored but never appear in listings.
+#[test]
+fn reserved_lock_and_tmp_keys_are_rejected_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::new(dir.path().to_path_buf()).unwrap();
+    for key in [
+        "victim.lock",
+        "dir/victim.lock",
+        "victim.lock/child",
+        ".victim.tmp-1-0",
+        "dir/.victim.tmp-1-0",
+        "dir.tmp-incoming/object",
+    ] {
+        let err = block(s.put(key, b"x")).expect_err(key);
+        assert!(
+            matches!(
+                err,
+                of_objstore::StoreError::Unavailable {
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{key}: {err}"
+        );
+        assert!(!dir.path().join(key).exists(), "{key} must not be written");
+    }
+
+    block(s.put("victim", b"ok")).unwrap();
+    let lock = dir.path().join("victim.lock");
+    assert!(lock.exists(), "the write creates victim's lock artifact");
+    let err = block(s.delete("victim.lock")).expect_err("victim.lock");
+    assert!(
+        matches!(
+            err,
+            of_objstore::StoreError::Unavailable {
+                retryable: false,
+                ..
+            }
+        ),
+        "victim.lock delete: {err}"
+    );
+    assert!(
+        lock.exists(),
+        "a reserved key cannot remove the lock artifact"
+    );
+
+    let out = block(s.list("")).unwrap().entries;
+    let keys: Vec<_> = out.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(keys, ["victim"]);
+}
+
 /// The complete delimiter listing is checked against the caller's bound during
 /// the walk: it errors at the limit instead of first materializing every
 /// object below the prefix.

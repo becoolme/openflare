@@ -811,44 +811,63 @@ impl Store {
         stored
     }
 
-    pub async fn purge_worker_tiered(&self, tenant: &str, worker: &str) -> usize {
+    /// Purge one worker from both tiers. Returns the number of lower-tier
+    /// entries removed. When a shared tier is configured and its purge
+    /// fails, the error is returned instead of the local count: reporting
+    /// the local count as success would leave stale entries on other pods
+    /// until their TTL expires. The local purge has already run and purge
+    /// is idempotent, so the caller may retry the whole operation.
+    pub async fn purge_worker_tiered(
+        &self,
+        tenant: &str,
+        worker: &str,
+    ) -> Result<usize, crate::wc_shared::SharedError> {
         let local = self.purge_worker(tenant, worker);
         if let Some(shared) = self.shared.get() {
-            if let Err(error) = shared.purge_worker(tenant, worker).await {
-                crate::wc_shared::log_shared_failure("purge_worker", &error);
-            }
+            shared.purge_worker(tenant, worker).await?;
         }
-        local
+        Ok(local)
     }
 
-    pub async fn purge_tags_tiered(&self, tenant: &str, tags: &[String]) -> usize {
+    /// Tag purge across both tiers; see [`Store::purge_worker_tiered`] for
+    /// the shared-failure contract.
+    pub async fn purge_tags_tiered(
+        &self,
+        tenant: &str,
+        tags: &[String],
+    ) -> Result<usize, crate::wc_shared::SharedError> {
         let local = self.purge_tags(tenant, tags);
         if let Some(shared) = self.shared.get() {
-            if let Err(error) = shared.purge_tags(tenant, tags).await {
-                crate::wc_shared::log_shared_failure("purge_tags", &error);
-            }
+            shared.purge_tags(tenant, tags).await?;
         }
-        local
+        Ok(local)
     }
 
-    pub async fn purge_prefix_tiered(&self, tenant: &str, prefix: &str) -> usize {
+    /// Prefix purge across both tiers; see [`Store::purge_worker_tiered`]
+    /// for the shared-failure contract.
+    pub async fn purge_prefix_tiered(
+        &self,
+        tenant: &str,
+        prefix: &str,
+    ) -> Result<usize, crate::wc_shared::SharedError> {
         let local = self.purge_prefix(tenant, prefix);
         if let Some(shared) = self.shared.get() {
-            if let Err(error) = shared.purge_prefix(tenant, prefix).await {
-                crate::wc_shared::log_shared_failure("purge_prefix", &error);
-            }
+            shared.purge_prefix(tenant, prefix).await?;
         }
-        local
+        Ok(local)
     }
 
-    pub async fn purge_all_tiered(&self, tenant: &str) -> usize {
+    /// Tenant-wide purge across both tiers; see
+    /// [`Store::purge_worker_tiered`] for the shared-failure contract.
+    pub async fn purge_all_tiered(
+        &self,
+        tenant: &str,
+    ) -> Result<usize, crate::wc_shared::SharedError> {
         let local = self.purge_all(tenant);
         if let Some(shared) = self.shared.get() {
-            if let Err(error) = shared.purge_all(tenant).await {
-                crate::wc_shared::log_shared_failure("purge_all", &error);
-            }
+            shared.purge_all(tenant).await?;
         }
-        local
+        Ok(local)
     }
 
     pub fn purge_tags(&self, tenant: &str, tags: &[String]) -> usize {
@@ -1939,7 +1958,13 @@ mod tests {
             store.get(base, &HeaderMap::new(), now()),
             Lookup::Hit(_)
         ));
-        assert_eq!(store.purge_worker_tiered("t", "w").await, 1);
+        assert_eq!(
+            store
+                .purge_worker_tiered("t", "w")
+                .await
+                .expect("shared purge"),
+            1
+        );
         assert!(shared
             .get(base, &HeaderMap::new(), now())
             .await
@@ -1983,7 +2008,13 @@ mod tests {
             Lookup::Hit(_)
         ));
         // A worker purge fans out to the upper; a fresh pod sees nothing.
-        assert_eq!(pod_a.purge_worker_tiered("t", "w").await, 1);
+        assert_eq!(
+            pod_a
+                .purge_worker_tiered("t", "w")
+                .await
+                .expect("shared purge"),
+            1
+        );
         assert!(shared
             .get(base, &HeaderMap::new(), now())
             .await
@@ -1999,11 +2030,14 @@ mod tests {
             pod_b.get(base, &HeaderMap::new(), now()),
             Lookup::Hit(_)
         ));
-        pod_b.purge_worker_tiered("t", "w").await;
+        pod_b
+            .purge_worker_tiered("t", "w")
+            .await
+            .expect("shared purge");
     }
 
     #[tokio::test]
-    async fn shared_failure_degrades_to_local_only() {
+    async fn shared_failure_degrades_reads_and_writes_but_not_purges() {
         use crate::wc_shared::{SharedError, SharedTier};
         struct Down;
         #[async_trait::async_trait]
@@ -2058,7 +2092,75 @@ mod tests {
             store.get(base, &HeaderMap::new(), now()),
             Lookup::Hit(_)
         ));
-        assert_eq!(store.purge_worker_tiered("t", "w").await, 1);
+        // Unlike reads and writes, a purge must not degrade silently: the
+        // shared failure is returned so the caller does not report the
+        // local count as a successful cross-pod purge. The local entry
+        // is gone (purge is idempotent, so a retry can finish the job).
+        assert!(store.purge_worker_tiered("t", "w").await.is_err());
+        assert_eq!(store.stats().0, 0);
+    }
+
+    #[tokio::test]
+    async fn shared_purge_failure_is_returned_for_every_mode() {
+        use crate::wc_shared::{SharedError, SharedTier};
+        struct PurgeDown;
+        #[async_trait::async_trait]
+        impl SharedTier for PurgeDown {
+            async fn get(
+                &self,
+                _: &str,
+                _: &HeaderMap,
+                _: SystemTime,
+            ) -> Result<Option<Entry>, SharedError> {
+                Ok(None)
+            }
+            async fn put(&self, _: &str, _: &Entry) -> Result<(), SharedError> {
+                Ok(())
+            }
+            async fn purge_worker(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_tags(&self, _: &str, _: &[String]) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_prefix(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_all(&self, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+        }
+        // Dummy tenant "t": a local entry exists, so the old code would
+        // have reported a successful local count for the worker purge.
+        // Every tiered purge mode must instead surface the shared error,
+        // including after the local tier is already empty (other pods may
+        // still hold shared entries).
+        let store = Store::with_shared(std::sync::Arc::new(PurgeDown));
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/y?";
+        assert!(store.put(
+            base,
+            Entry {
+                status: StatusCode::OK,
+                version: Version::HTTP_11,
+                headers: vec![],
+                body: Bytes::from_static(b"y"),
+                stored_at: now(),
+                fresh_for: Duration::from_secs(60),
+                stale_for: Duration::ZERO,
+                swr_for: Duration::ZERO,
+                no_cache: false,
+                vary: vec![],
+                tags: vec!["page".to_string()],
+                size: 0,
+            }
+        ));
+        assert!(store.purge_worker_tiered("t", "w").await.is_err());
+        assert!(store
+            .purge_tags_tiered("t", &["page".to_string()])
+            .await
+            .is_err());
+        assert!(store.purge_prefix_tiered("t", "/y").await.is_err());
+        assert!(store.purge_all_tiered("t").await.is_err());
     }
 
     #[tokio::test]

@@ -6,7 +6,7 @@
 //!   never silently dropping tail keys.
 
 use of_objstore::sigv4::{sha256_hex, SecretString};
-use of_objstore::{ObjectStore, S3Store, S3StoreConfig};
+use of_objstore::{ObjectStore, S3Store, S3StoreConfig, MAX_BUFFERED_OBJECT_BYTES};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
@@ -29,8 +29,6 @@ const COMPLETE_TIMEOUT_TEST: Duration = Duration::from_millis(500);
 /// the client timeout, not when the mock finally answers.
 const SLOW_COMPLETE: Duration = Duration::from_secs(5);
 
-/// Mirrors the (unexported) in-memory object bound in `src/s3.rs`.
-const MAX_OBJECT_BYTES_FOR_TEST: u64 = 256 * 1024 * 1024;
 /// Mirrors the (unexported) XML body cap in `src/s3.rs`.
 const MAX_XML_BYTES_FOR_TEST: u64 = 16 * 1024 * 1024;
 
@@ -1379,7 +1377,7 @@ fn get_range_refuses_len_over_cap_before_any_request() {
     block(store.put("w/data.bin", b"data")).unwrap();
     let before = state.lock().unwrap().requests.len();
 
-    let err = block(store.get_range("w/data.bin", 0, MAX_OBJECT_BYTES_FOR_TEST + 1)).unwrap_err();
+    let err = block(store.get_range("w/data.bin", 0, MAX_BUFFERED_OBJECT_BYTES + 1)).unwrap_err();
     match err {
         of_objstore::StoreError::Unavailable { retryable, reason } => {
             assert!(!retryable, "oversized range request is a hard reject");
@@ -1401,7 +1399,7 @@ fn get_range_refuses_len_over_cap_before_any_request() {
 fn get_refuses_declared_content_length_over_cap() {
     let (store, state) = spawn_mock(false);
     block(store.put("w/data.bin", b"tiny")).unwrap();
-    state.lock().unwrap().get_declared_content_length = Some(MAX_OBJECT_BYTES_FOR_TEST + 1);
+    state.lock().unwrap().get_declared_content_length = Some(MAX_BUFFERED_OBJECT_BYTES + 1);
 
     let err = block(store.get("w/data.bin")).unwrap_err();
     match err {

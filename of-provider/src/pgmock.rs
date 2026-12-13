@@ -2,6 +2,8 @@
 //! answers simple queries. Per-test switches make a socket fail on the
 //! checkout probe or on `DISCARD ALL`, and every statement it sees is
 //! recorded so pool ordering (e.g. "reset before reuse") is assertable.
+//! Like PostgreSQL 14+, it reports `default_transaction_read_only`
+//! through `ParameterStatus` whenever a `SET`/`DISCARD ALL` changes it.
 //!
 //! Unit tests only — never part of a shipped build.
 
@@ -22,6 +24,7 @@ pub(crate) struct Mock {
     ssl_requests: AtomicU64,
     fail_ping: AtomicBool,
     fail_reset: AtomicBool,
+    suppress_reports: AtomicBool,
     statements: Mutex<Vec<String>>,
 }
 
@@ -60,6 +63,12 @@ impl Mock {
     /// Drop the socket when the next `SELECT 1` arrives.
     pub(crate) fn fail_probe(&self, on: bool) {
         self.fail_ping.store(on, Ordering::SeqCst);
+    }
+
+    /// Never send `ParameterStatus` (like a pooler that swallows
+    /// reports, or PostgreSQL before 14).
+    pub(crate) fn suppress_reports(&self, on: bool) {
+        self.suppress_reports.store(on, Ordering::SeqCst);
     }
 
     /// Answer `DISCARD ALL` with an ErrorResponse.
@@ -137,6 +146,10 @@ async fn serve(sock: TcpStream, mock: Arc<Mock>) {
     if wr.write_all(&frame(b'Z', b"I")).await.is_err() {
         return;
     }
+    // Session value of default_transaction_read_only and the value last
+    // reported to the client.
+    let mut read_only = false;
+    let mut reported = false;
     loop {
         let Ok(msg) = pgwire::read_message(&mut rd).await else {
             return;
@@ -165,8 +178,34 @@ async fn serve(sock: TcpStream, mock: Arc<Mock>) {
                         continue;
                     }
                 }
+                for stmt in sql.split(';').map(str::trim) {
+                    match stmt {
+                        "SET default_transaction_read_only = on" => read_only = true,
+                        "SET default_transaction_read_only = off" | "DISCARD ALL" => {
+                            read_only = false
+                        }
+                        _ => {}
+                    }
+                }
+                if sql.starts_with("SELECT 'of pgproxy ") {
+                    // The read-only gate's substitute: like PostgreSQL,
+                    // fail the text-to-int cast.
+                    let _ = wr
+                        .write_all(&frame(b'E', b"SERROR\0C22P02\0Minvalid input syntax for type integer: \"of pgproxy PG_READ_ONLY_VIOLATION\"\0\0"))
+                        .await;
+                    let _ = wr.write_all(&frame(b'Z', b"I")).await;
+                    continue;
+                }
                 let tag = format!("{}\0", sql.split(' ').next().unwrap_or("SELECT"));
                 let _ = wr.write_all(&frame(b'C', tag.as_bytes())).await;
+                if read_only != reported && !mock.suppress_reports.load(Ordering::SeqCst) {
+                    reported = read_only;
+                    let body = format!(
+                        "default_transaction_read_only\0{}\0",
+                        if read_only { "on" } else { "off" }
+                    );
+                    let _ = wr.write_all(&frame(b'S', body.as_bytes())).await;
+                }
                 let _ = wr.write_all(&frame(b'Z', b"I")).await;
             }
             b'X' => return,

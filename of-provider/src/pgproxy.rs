@@ -36,14 +36,17 @@
 //! at all — a pg-wire session cannot be kept from reading (driver
 //! startup probes, `RETURNING`, subqueries), so write-only is denied
 //! typed instead of silently downgraded. A read-only effective grant
-//! pins the backend with `SET default_transaction_read_only = on`
-//! before the client is admitted, and the relay stops (and discards
-//! the backend) on any client attempt to escape that mode
-//! (`SET`/`RESET`/`DISCARD`/`set_config`/`READ WRITE`/`DO` — see
-//! [`crate::pgwire::read_only_escape_attempt`]); plain writes are
-//! rejected by PostgreSQL's read-only transaction. The grant is part
-//! of the pool key, so a read-write backend socket is never reused
-//! for a read-only session.
+//! pins the backend with `default_transaction_read_only = on` before
+//! the client is admitted — verified through the backend's own
+//! `ParameterStatus` report, failing closed — and every client
+//! message then passes the fail-closed gate in [`crate::pgreadonly`]:
+//! only allowlisted statements reach the backend as written, anything
+//! else is answered with a PostgreSQL error, and the session ends
+//! (backend discarded) only when the backend state can no longer be
+//! known. Writes the gate lets through (a data-modifying CTE) are
+//! rejected by PostgreSQL's read-only transaction.
+//! The grant is part of the pool key, so a read-write backend socket
+//! is never reused for a read-only session.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -60,6 +63,7 @@ use crate::config::{PgProxyConfig, PoolConfig};
 use crate::desired_file::FileDesiredStore;
 use crate::metrics::reg;
 use crate::pgpool::{AcquireError, Checkin, ConnectionPool, PoolKey};
+use crate::pgreadonly::{self, GateKill, ReadOnlyGate};
 use crate::pgwire::{self, RelayState, WireError};
 
 const SSL_REQUEST: u32 = 808_771_03;
@@ -106,11 +110,14 @@ pub enum Deny {
     /// permission at all). A pg-wire session cannot be kept from
     /// reading, so it is denied rather than admitted read-write.
     PermissionDenied,
-    /// Read-only session: the client tried to escape the backend's
-    /// read-only transaction (see
-    /// [`crate::pgwire::read_only_escape_attempt`]). The session is
-    /// terminated and its backend connection discarded.
+    /// Read-only session: the backend's read-only state could no
+    /// longer be guaranteed (see [`crate::pgreadonly::GateKill`]). The
+    /// session is terminated and its backend connection discarded.
+    /// Ordinary rejected statements do not end the session.
     ReadOnlyViolation,
+    /// Read-only session: a client message (or the client bytes held
+    /// at once) exceeded [`crate::pgreadonly::READ_ONLY_BUFFER_MAX`].
+    ReadOnlyMessageTooLarge,
     /// Read-only session: pinning `default_transaction_read_only`
     /// on the backend failed. Fail closed — never admit the client
     /// on an unpinned backend.
@@ -138,6 +145,7 @@ impl Deny {
             Self::PermissionDenied => "PG_PERMISSION_DENIED",
             Self::ReadOnlyViolation => "PG_READ_ONLY_VIOLATION",
             Self::ReadOnlySetup => "PG_READ_ONLY_UNAVAILABLE",
+            Self::ReadOnlyMessageTooLarge => "PG_READ_ONLY_MESSAGE_TOO_LARGE",
         }
     }
 }
@@ -455,6 +463,7 @@ impl PgProxy {
                 Deny::PermissionDenied => "permission_denied",
                 Deny::ReadOnlyViolation => "read_only_violation",
                 Deny::ReadOnlySetup => "read_only_setup",
+                Deny::ReadOnlyMessageTooLarge => "read_only_message_too_large",
             });
             warn!(code = d.code(), label = %label.unwrap_or_default(), "pgproxy session denied");
         }
@@ -531,8 +540,8 @@ impl PgProxy {
         // by the revocation kill channel; all bytes are metered.
         // MIG-15 r2: idle = no bytes in EITHER direction (shared
         // last-activity); any side ending (EOF/IO/idle) ends BOTH.
-        // A read-only grant additionally makes the relay scan client
-        // SQL for escape attempts (see `relay_both`).
+        // A read-only grant additionally routes client messages
+        // through the read-only gate (see `relay_both`).
         let idle = Duration::from_millis(self.cfg.idle_timeout_ms);
         let deadline = Duration::from_millis(self.cfg.max_session_ms);
         let (up_rd, up_wr) = conn.halves();
@@ -560,12 +569,11 @@ impl PgProxy {
             // Revoked binding: the socket must not come back to the pool.
             return Err((Deny::BindingRevoked, Some(label)));
         }
-        if outcome.end == PumpEnd::ReadOnlyViolation {
-            // Escape attempt: the client already got the typed error
-            // frame from the relay; the backend connection is dropped
-            // with `conn` here (never checked in), partial frames and
-            // all.
-            return Err((Deny::ReadOnlyViolation, Some(label.clone())));
+        if let PumpEnd::ReadOnly(kill) = outcome.end {
+            // The client already got the typed FATAL frame from the
+            // relay; the backend connection is dropped with `conn`
+            // here (never checked in), partial frames and all.
+            return Err((read_only_deny(kill), Some(label.clone())));
         }
         // MIG-15 r3: only a connection that stopped exactly on a
         // ReadyForQuery boundary with no client request outstanding may
@@ -838,26 +846,24 @@ impl PgProxy {
         // is admitted. `default_transaction_read_only = on` makes
         // every transaction on this backend read-only in PostgreSQL
         // itself — writes, DDL, data-modifying CTEs and prepared
-        // inserts all fail there. The relay additionally stops the
-        // client from turning the mode back off (see
-        // `crate::pgwire::read_only_escape_attempt`). Applied on
-        // every checkout, pooled or direct: a parked socket's mode
-        // was reset by the checkin `DISCARD ALL` (when enabled), so
-        // the pin must be re-asserted per session, and a failure to
-        // pin fails the session closed on a dropped connection.
+        // inserts all fail there. The relay additionally gates client
+        // messages (see `crate::pgreadonly`). Applied on every
+        // checkout, pooled or direct: a parked socket's mode was reset
+        // by the checkin `DISCARD ALL` (when enabled), so the pin must
+        // be re-asserted per session, and a failure to pin fails the
+        // session closed on a dropped connection.
         let mut conn = conn;
         if grant.read_only {
             let pinned = {
                 let (up_rd, up_wr) = conn.halves();
-                match tokio::time::timeout(
-                    Duration::from_millis(self.cfg.connect_timeout_ms),
-                    pgwire::query(up_rd, up_wr, "SET default_transaction_read_only = on"),
+                matches!(
+                    tokio::time::timeout(
+                        Duration::from_millis(self.cfg.connect_timeout_ms),
+                        pin_read_only(up_rd, up_wr),
+                    )
+                    .await,
+                    Ok(Ok(true))
                 )
-                .await
-                {
-                    Ok(Ok(ready)) => ready.status == b'I' && !ready.errored,
-                    _ => false,
-                }
             };
             if !pinned {
                 send_error_w(&mut wr, Deny::ReadOnlySetup.code()).await;
@@ -1092,6 +1098,62 @@ fn client_ready(user: &str) -> Vec<u8> {
     out
 }
 
+/// Pin a backend session read-only and verify it. Two cycles: the
+/// first sets a known client encoding and turns the mode *off*, the
+/// second turns it back *on*. PostgreSQL (14+) reports
+/// `default_transaction_read_only` through `ParameterStatus` whenever
+/// its value changes, so the second cycle must carry an `on` report —
+/// proof that the backend (and anything between it and the proxy)
+/// forwards the reports the relay's watch depends on. Any error,
+/// missing report or non-idle status is a failure.
+async fn pin_read_only<R, W>(rd: &mut R, wr: &mut W) -> Result<bool, WireError>
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    pgwire::send_query(
+        wr,
+        "SET client_encoding = 'UTF8'; SET default_transaction_read_only = off",
+    )
+    .await?;
+    pgwire::send_query(wr, PIN_READ_ONLY_ON).await?;
+    let (first, reports) = pgwire::read_until_ready_reports(rd).await?;
+    if first.errored || first.status != b'I' || reports_break_read_only(&reports, false) {
+        // Drain the second cycle so a pooled socket is never left
+        // mid-answer; the connection is discarded either way.
+        let _ = pgwire::read_until_ready(rd).await;
+        return Ok(false);
+    }
+    let (second, reports) = pgwire::read_until_ready_reports(rd).await?;
+    let reported_on = reports
+        .iter()
+        .any(|(n, v)| n == b"default_transaction_read_only" && v == b"on");
+    Ok(!second.errored
+        && second.status == b'I'
+        && reported_on
+        && !reports_break_read_only(&reports, true))
+}
+
+/// The second pin statement (kept as a constant for tests).
+const PIN_READ_ONLY_ON: &str = "SET default_transaction_read_only = on";
+
+/// True when a report seen during the pin is unacceptable. During the
+/// first cycle the mode is expected to be reported `off`, so only the
+/// encoding is checked there.
+fn reports_break_read_only(reports: &[(Vec<u8>, Vec<u8>)], check_mode: bool) -> bool {
+    reports.iter().any(|(n, v)| {
+        (check_mode || n != b"default_transaction_read_only")
+            && pgreadonly::parameter_breaks_read_only(n, v)
+    })
+}
+
+fn read_only_deny(kill: GateKill) -> Deny {
+    match kill {
+        GateKill::TooLarge => Deny::ReadOnlyMessageTooLarge,
+        GateKill::BackendState | GateKill::Uncertain => Deny::ReadOnlyViolation,
+    }
+}
+
 #[derive(PartialEq, Debug)]
 enum PumpEnd {
     /// The client closed its side — the backend may be reusable.
@@ -1102,10 +1164,11 @@ enum PumpEnd {
     Killed,
     Idle,
     Io,
-    /// Read-only session: the client sent an escape frame. The
-    /// typed error was already written to the client; the backend
-    /// connection must be discarded, never reused.
-    ReadOnlyViolation,
+    /// Read-only session: the gate could no longer vouch for the
+    /// backend state. The typed FATAL error was already written to
+    /// the client; the backend connection must be discarded, never
+    /// reused.
+    ReadOnly(GateKill),
 }
 
 /// Relay result: byte counters, how it ended and what it learned about
@@ -1131,16 +1194,15 @@ impl RelayOutcome {
 }
 
 /// Bidirectional relay; the idle timeout applies to silence in BOTH
-/// directions, and either side ending closes both. With
-/// `read_only`, client frames are additionally scanned for
-/// read-only escape attempts: the offending frame is never
-/// forwarded (only the bytes before it in the chunk are), the
-/// client gets the typed violation error, and the relay ends with
-/// [`PumpEnd::ReadOnlyViolation`] so the caller discards the
-/// backend connection. A frame split across chunks may already
-/// have its earlier bytes forwarded by the time it completes —
-/// harmless, because the backend socket is dropped whole and an
-/// incomplete frame is never executed.
+/// directions, and either side ending closes both. With `read_only`,
+/// client messages pass through a [`ReadOnlyGate`]: rejected
+/// statements are replaced before they reach the backend (the backend
+/// then answers them with an ordinary error), client messages are held
+/// while a cycle awaits its `ReadyForQuery` (so the client socket is
+/// not read meanwhile), and backend `ParameterStatus` reports are
+/// watched. When the gate can no longer vouch for the backend state
+/// the client gets a typed FATAL error and the relay ends with
+/// [`PumpEnd::ReadOnly`] so the caller discards the backend.
 async fn relay_both<R1, W1, R2, W2>(
     rd: &mut R1,
     uwr: &mut W1,
@@ -1155,37 +1217,26 @@ where
     R2: tokio::io::AsyncRead + Unpin,
     W2: tokio::io::AsyncWrite + Unpin,
 {
-    let mut state = if read_only {
-        RelayState::new_read_only()
-    } else {
-        RelayState::new()
-    };
+    let mut state = RelayState::new();
+    let mut gate = read_only.then(ReadOnlyGate::new);
     let mut c2u = 0u64;
     let mut u2c = 0u64;
     let mut b_c = vec![0u8; 16 * 1024];
     let mut b_u = vec![0u8; 16 * 1024];
     loop {
+        let client_open = gate.as_ref().is_none_or(|g| !g.awaiting_ready());
         let end = tokio::select! {
-            r = rd.read(&mut b_c) => match r {
+            r = rd.read(&mut b_c), if client_open => match r {
                 Ok(0) => Some(PumpEnd::ClientEof),
                 Err(_) => Some(PumpEnd::Io),
                 Ok(n) => {
                     c2u += n as u64;
-                    // A Terminate frame ends the session and is NOT
-                    // forwarded: the backend socket survives the client
-                    // for the next session of the same key. A
-                    // read-only escape frame stops forwarding the
-                    // same way and ends the session as a violation.
-                    let forwarded = state.feed_client(&b_c[..n]).unwrap_or(n);
-                    if uwr.write_all(&b_c[..forwarded]).await.is_err() {
-                        Some(PumpEnd::Io)
-                    } else if state.read_only_violation() {
-                        let _ = wr.write_all(&error_frame(Deny::ReadOnlyViolation.code())).await;
-                        Some(PumpEnd::ReadOnlyViolation)
-                    } else if forwarded < n {
-                        Some(PumpEnd::ClientEof)
-                    } else {
-                        None
+                    match gate.as_mut() {
+                        None => forward_client(&mut state, uwr, &b_c[..n]).await,
+                        Some(g) => match g.feed_client(&b_c[..n]) {
+                            Ok(out) => forward_gated(&mut state, uwr, out).await,
+                            Err(kill) => Some(read_only_kill(wr, kill).await),
+                        },
                     }
                 }
             },
@@ -1194,11 +1245,30 @@ where
                 Err(_) => Some(PumpEnd::Io),
                 Ok(n) => {
                     u2c += n as u64;
-                    state.feed_upstream(&b_u[..n]);
-                    if wr.write_all(&b_u[..n]).await.is_err() {
-                        Some(PumpEnd::Io)
-                    } else {
-                        None
+                    let checked = match gate.as_mut() {
+                        Some(g) => g.feed_upstream(&b_u[..n]),
+                        None => Ok(()),
+                    };
+                    match checked {
+                        // Nothing of a chunk that breaks the read-only
+                        // guarantee reaches the client.
+                        Err(kill) => Some(read_only_kill(wr, kill).await),
+                        Ok(()) => {
+                            state.feed_upstream(&b_u[..n]);
+                            if wr.write_all(&b_u[..n]).await.is_err() {
+                                Some(PumpEnd::Io)
+                            } else {
+                                match gate.as_mut() {
+                                    // A ReadyForQuery may release held
+                                    // client messages.
+                                    Some(g) if !g.awaiting_ready() => match g.drain() {
+                                        Ok(out) => forward_gated(&mut state, uwr, out).await,
+                                        Err(kill) => Some(read_only_kill(wr, kill).await),
+                                    },
+                                    _ => None,
+                                }
+                            }
+                        }
                     }
                 }
             },
@@ -1213,6 +1283,48 @@ where
             };
         }
     }
+}
+
+/// Forward client bytes unchanged. A Terminate frame ends the session
+/// and is NOT forwarded: the backend socket survives the client for the
+/// next session of the same key.
+async fn forward_client<W: tokio::io::AsyncWrite + Unpin>(
+    state: &mut RelayState,
+    uwr: &mut W,
+    bytes: &[u8],
+) -> Option<PumpEnd> {
+    let forwarded = state.feed_client(bytes).unwrap_or(bytes.len());
+    if uwr.write_all(&bytes[..forwarded]).await.is_err() {
+        Some(PumpEnd::Io)
+    } else if forwarded < bytes.len() {
+        Some(PumpEnd::ClientEof)
+    } else {
+        None
+    }
+}
+
+/// Forward what the read-only gate released (the gate never releases
+/// Terminate; it reports it instead).
+async fn forward_gated<W: tokio::io::AsyncWrite + Unpin>(
+    state: &mut RelayState,
+    uwr: &mut W,
+    out: pgreadonly::ClientOutput,
+) -> Option<PumpEnd> {
+    if !out.forward.is_empty() {
+        state.feed_client(&out.forward);
+        if uwr.write_all(&out.forward).await.is_err() {
+            return Some(PumpEnd::Io);
+        }
+    }
+    out.terminated.then_some(PumpEnd::ClientEof)
+}
+
+/// Tell the client why a read-only session ends (typed FATAL frame).
+async fn read_only_kill<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, kill: GateKill) -> PumpEnd {
+    let _ = wr
+        .write_all(&error_frame(read_only_deny(kill).code()))
+        .await;
+    PumpEnd::ReadOnly(kill)
 }
 
 #[cfg(test)]
@@ -1382,27 +1494,133 @@ mod tests {
         // assert the relay returned (no per-direction orphan pump).
     }
 
+    fn wire(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut f = vec![tag];
+        f.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+        f.extend_from_slice(body);
+        f
+    }
+
+    fn sql_frame(s: &str) -> Vec<u8> {
+        let mut body = s.as_bytes().to_vec();
+        body.push(0);
+        wire(b'Q', &body)
+    }
+
+    /// Read whatever arrives on `rd` within `ms` of silence.
+    async fn drain_for<R: tokio::io::AsyncRead + Unpin>(rd: &mut R, ms: u64) -> Vec<u8> {
+        let mut got = Vec::new();
+        let mut buf = [0u8; 1024];
+        while let Ok(Ok(n)) = tokio::time::timeout(
+            Duration::from_millis(ms),
+            tokio::io::AsyncReadExt::read(rd, &mut buf),
+        )
+        .await
+        {
+            if n == 0 {
+                break;
+            }
+            got.extend_from_slice(&buf[..n]);
+        }
+        got
+    }
+
+    fn has(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
     #[tokio::test]
-    async fn relay_read_only_escape_is_stopped_and_typed() {
+    async fn relay_read_only_substitutes_rejected_statements_and_holds_until_ready() {
         use tokio::io::AsyncWriteExt;
         let mut ch = chan();
-        // One chunk: a harmless query the relay may forward, then
-        // the escape frame it must stop at.
-        let sql = |s: &str| {
-            let mut f = vec![b'Q'];
-            f.extend_from_slice(&((s.len() + 5) as u32).to_be_bytes());
-            f.extend_from_slice(s.as_bytes());
-            f.push(0);
-            f
-        };
+        // One chunk: an allowed query, then a statement the gate must
+        // never forward as written.
         let chunk = [
-            sql("SELECT 1"),
-            sql("SET default_transaction_read_only = off"),
+            sql_frame("SELECT 1"),
+            sql_frame("SET default_transaction_read_only = off"),
         ]
         .concat();
         ch.c_tx.write_all(&chunk).await.unwrap();
+        let relay = relay_both(
+            &mut ch.c_rx,
+            &mut ch.r2u_tx,
+            &mut ch.u_rx,
+            &mut ch.r2c_tx,
+            Duration::from_millis(400),
+            true,
+        );
+        let backend = async {
+            // Only the first query is released before its ReadyForQuery.
+            let first = drain_for(&mut ch.u_rd, 100).await;
+            assert_eq!(first, sql_frame("SELECT 1"));
+            ch.u_tx.write_all(&wire(b'C', b"SELECT 1\0")).await.unwrap();
+            ch.u_tx.write_all(&wire(b'Z', b"I")).await.unwrap();
+            // The second is released now, replaced.
+            let second = drain_for(&mut ch.u_rd, 100).await;
+            assert!(has(&second, b"PG_READ_ONLY_VIOLATION"), "{second:?}");
+            assert!(!has(&second, b"transaction_read_only"), "{second:?}");
+            ch.u_tx
+                .write_all(&wire(
+                    b'E',
+                    b"SERROR\0C22P02\0Mof pgproxy PG_READ_ONLY_VIOLATION\0\0",
+                ))
+                .await
+                .unwrap();
+            ch.u_tx.write_all(&wire(b'Z', b"I")).await.unwrap();
+        };
+        let (outcome, ()) = tokio::join!(relay, backend);
+        // The rejection did not end the session; it went idle on a
+        // clean boundary and the backend stays reusable.
+        assert_eq!(outcome.end, PumpEnd::Idle);
+        assert!(outcome.state.reusable());
+        let got = drain_for(&mut ch.c_rd, 100).await;
+        assert!(has(&got, b"C22P02"), "client must see the backend error");
+    }
+
+    #[tokio::test]
+    async fn relay_read_only_ends_with_typed_fatal_when_the_backend_leaves_read_only() {
+        use tokio::io::AsyncWriteExt;
+        let mut ch = chan();
+        ch.c_tx.write_all(&sql_frame("SELECT f()")).await.unwrap();
+        let relay = relay_both(
+            &mut ch.c_rx,
+            &mut ch.r2u_tx,
+            &mut ch.u_rx,
+            &mut ch.r2c_tx,
+            Duration::from_secs(60),
+            true,
+        );
+        let backend = async {
+            drain_for(&mut ch.u_rd, 100).await;
+            let mut chunk = wire(b'C', b"SELECT 1\0");
+            chunk.extend(wire(b'S', b"default_transaction_read_only\0off\0"));
+            chunk.extend(wire(b'Z', b"I"));
+            ch.u_tx.write_all(&chunk).await.unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(relay, backend)
+        })
+        .await
+        .expect("kill must not hang");
+        assert_eq!(outcome.end, PumpEnd::ReadOnly(GateKill::BackendState));
+        let got = drain_for(&mut ch.c_rd, 100).await;
+        // Nothing of the offending chunk reached the client: only the
+        // typed FATAL frame did.
+        assert_eq!(got, error_frame("PG_READ_ONLY_VIOLATION"));
+    }
+
+    #[tokio::test]
+    async fn relay_read_only_caps_client_messages() {
+        use tokio::io::AsyncWriteExt;
+        let mut ch = chan();
+        // A message larger than the read-only cap is refused as soon as
+        // its header arrives; nothing of it is buffered or forwarded.
+        let mut header = vec![b'Q'];
+        header.extend_from_slice(&((pgreadonly::READ_ONLY_BUFFER_MAX as u32) + 64).to_be_bytes());
+        header.extend_from_slice(b"SELECT ");
+        ch.c_tx.write_all(&header).await.unwrap();
         let outcome = tokio::time::timeout(
-            Duration::from_millis(500),
+            Duration::from_secs(2),
             relay_both(
                 &mut ch.c_rx,
                 &mut ch.r2u_tx,
@@ -1413,52 +1631,11 @@ mod tests {
             ),
         )
         .await
-        .expect("violation must not hang");
-        assert_eq!(outcome.end, PumpEnd::ReadOnlyViolation);
-        // The harmless prefix reached the upstream; the escape did not.
-        let mut got = vec![0u8; 64];
-        let n = tokio::time::timeout(
-            Duration::from_millis(200),
-            tokio::io::AsyncReadExt::read(&mut ch.u_rd, &mut got),
-        )
-        .await
-        .expect("prefix bytes")
-        .unwrap();
-        let forwarded = String::from_utf8_lossy(&got[..n]).to_string();
-        assert!(forwarded.contains("SELECT 1"), "prefix lost: {forwarded:?}");
-        assert!(
-            !forwarded.contains("transaction_read_only"),
-            "escape frame forwarded: {forwarded:?}"
-        );
-        // The client got the typed error instead of a reply.
-        let mut got = Vec::new();
-        let mut buf = [0u8; 256];
-        loop {
-            let n = tokio::time::timeout(
-                Duration::from_millis(200),
-                tokio::io::AsyncReadExt::read(&mut ch.c_rd, &mut buf),
-            )
-            .await;
-            match n {
-                Ok(Ok(0)) | Err(_) => break,
-                Ok(Ok(n)) => {
-                    got.extend_from_slice(&buf[..n]);
-                    if got
-                        .windows(b"PG_READ_ONLY_VIOLATION".len())
-                        .any(|w| w == b"PG_READ_ONLY_VIOLATION")
-                    {
-                        break;
-                    }
-                }
-                Ok(Err(_)) => break,
-            }
-        }
-        assert!(
-            got.windows(b"PG_READ_ONLY_VIOLATION".len())
-                .any(|w| w == b"PG_READ_ONLY_VIOLATION"),
-            "want typed violation, got {:?}",
-            String::from_utf8_lossy(&got)
-        );
+        .expect("cap must not hang");
+        assert_eq!(outcome.end, PumpEnd::ReadOnly(GateKill::TooLarge));
+        assert!(drain_for(&mut ch.u_rd, 50).await.is_empty());
+        let got = drain_for(&mut ch.c_rd, 100).await;
+        assert_eq!(got, error_frame("PG_READ_ONLY_MESSAGE_TOO_LARGE"));
     }
 
     fn tmpdir(tag: &str) -> std::path::PathBuf {
@@ -1733,6 +1910,17 @@ mod tests {
     /// Open the session up to `ReadyForQuery` (preamble + v3 startup).
     async fn open_session(addr: std::net::SocketAddr, label: &str) -> TcpStream {
         let mut c = TcpStream::connect(addr).await.unwrap();
+        let frames = startup_frames(&mut c, label).await;
+        assert!(
+            frames.iter().any(|(t, _)| *t == b'Z'),
+            "proxy never admitted the session"
+        );
+        c
+    }
+
+    /// Send the preamble and startup packet; return the proxy's answer
+    /// up to ReadyForQuery (or until the socket closes).
+    async fn startup_frames(c: &mut TcpStream, label: &str) -> Vec<(u8, Vec<u8>)> {
         c.write_all(format!("OF-PG1 {label}\n").as_bytes())
             .await
             .unwrap();
@@ -1747,12 +1935,7 @@ mod tests {
         startup.extend_from_slice(&PROTO_V3.to_be_bytes());
         startup.extend_from_slice(&body);
         c.write_all(&startup).await.unwrap();
-        let frames = read_to_ready(&mut c).await;
-        assert!(
-            frames.iter().any(|(t, _)| *t == b'Z'),
-            "proxy never admitted the session"
-        );
-        c
+        read_to_ready(c).await
     }
 
     async fn query(c: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)> {
@@ -2160,7 +2343,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_only_binding_pins_backend_and_escape_ends_the_session() {
+    async fn read_only_binding_pins_backend_and_rejects_without_ending_the_session() {
         let dir = tmpdir("grant-ro");
         let (pg_port, mock) = crate::pgmock::backend().await;
         let proxy = proxy_pooled_grants(
@@ -2177,13 +2360,13 @@ mod tests {
         let stmts = mock.statements();
         let pin = stmts
             .iter()
-            .position(|s| s == "SET default_transaction_read_only = on")
+            .position(|s| s == PIN_READ_ONLY_ON)
             .expect("backend pinned read-only before client_ready");
         let select = stmts.iter().position(|s| s == "SELECT 42").unwrap();
         assert!(pin < select, "pin must precede client traffic: {stmts:?}");
 
-        // Escape attempt: typed error, session ends, and the escape
-        // statement never reaches the backend.
+        // A statement outside the allowlist gets an ordinary error and
+        // never reaches the backend as written; the session goes on.
         let frames = query(&mut c, "SET default_transaction_read_only = off").await;
         let text: Vec<u8> = frames
             .iter()
@@ -2193,24 +2376,57 @@ mod tests {
         assert!(
             text.windows(b"PG_READ_ONLY_VIOLATION".len())
                 .any(|w| w == b"PG_READ_ONLY_VIOLATION"),
-            "want typed violation, got {frames:?}"
+            "want the violation error, got {frames:?}"
         );
         assert!(
             !mock
                 .statements()
                 .iter()
-                .any(|s| s == "SET default_transaction_read_only = off"),
-            "escape statement must not be forwarded: {:?}",
+                .any(|s| s.contains("transaction_read_only = off;")
+                    || s == "SET default_transaction_read_only = off"),
+            "rejected statement must not be forwarded: {:?}",
             mock.statements()
         );
+        let frames = query(&mut c, "SELECT 43").await;
+        assert!(frames.iter().all(|(t, _)| *t != b'E'), "{frames:?}");
+
+        // An oversized message ends the session with a typed FATAL
+        // frame and the backend is discarded, not pooled.
+        let mut header = vec![b'Q'];
+        header.extend_from_slice(&((pgreadonly::READ_ONLY_BUFFER_MAX as u32) + 64).to_be_bytes());
+        c.write_all(&header).await.unwrap();
+        let mut got = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(2), c.read_to_end(&mut got)).await;
+        assert_eq!(got, error_frame("PG_READ_ONLY_MESSAGE_TOO_LARGE"));
         drop(c);
 
-        // The violated session's backend was discarded, not pooled:
-        // the next read-only session dials a fresh backend.
         let mut c = open_session(addr, "lblro").await;
-        query(&mut c, "SELECT 43").await;
+        query(&mut c, "SELECT 44").await;
         terminate(c).await;
-        assert_eq!(mock.accepted(), 2, "violated backend must not be reused");
+        assert_eq!(mock.accepted(), 2, "killed backend must not be reused");
+    }
+
+    #[tokio::test]
+    async fn read_only_pin_fails_closed_without_parameter_status() {
+        let dir = tmpdir("grant-ro-noreport");
+        let (pg_port, mock) = crate::pgmock::backend().await;
+        mock.suppress_reports(true);
+        let proxy = proxy_pooled_grants(
+            &dir,
+            &creds_json(pg_port),
+            &[("lblro", "team-a", "ref-1", true, false)],
+            cfg(2000),
+            Some(pool_cfg(4, 2_000)),
+        );
+        let addr = serve_proxy(&proxy).await;
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        let frames = startup_frames(&mut c, "lblro").await;
+        let text: Vec<u8> = frames.iter().flat_map(|(_, b)| b.clone()).collect();
+        assert!(
+            text.windows(b"PG_READ_ONLY_UNAVAILABLE".len())
+                .any(|w| w == b"PG_READ_ONLY_UNAVAILABLE"),
+            "want typed setup failure, got {frames:?}"
+        );
     }
 
     #[tokio::test]

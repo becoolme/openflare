@@ -12,7 +12,9 @@
 //! (reqwest lacks the transport here; noted as unverified in the doc).
 
 use crate::assign::PodAssignment;
-use crate::pod::{PodApplyResult, PodChannel, PodError, PodProbeResult, TenantFailure};
+use crate::pod::{
+    valid_reported_tenant_id, PodApplyResult, PodChannel, PodError, PodProbeResult, TenantFailure,
+};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -156,12 +158,14 @@ const TENANT_FAILURE_CODES: &[&str] = &[
 const MAX_TENANT_FAILURE_ENTRIES: usize = 128;
 const MAX_FAILURE_WORKER_IDS: usize = 64;
 const MAX_FAILURE_DETAIL_CHARS: usize = 512;
-const MAX_FAILURE_NAME_CHARS: usize = 191;
 
 fn sanitize_tenant_failures(raw: Vec<RawTenantFailure>) -> Vec<TenantFailure> {
     let mut out = Vec::with_capacity(raw.len().min(MAX_TENANT_FAILURE_ENTRIES));
     for entry in raw.into_iter().take(MAX_TENANT_FAILURE_ENTRIES) {
-        if entry.tenant.is_empty() || entry.tenant.chars().count() > MAX_FAILURE_NAME_CHARS {
+        // Charset/length are wire-level invariants here. Whether an
+        // otherwise-valid tenant is assigned to this pod is scoped by the
+        // controller, which owns the authoritative assignment table.
+        if !valid_reported_tenant_id(&entry.tenant) {
             continue;
         }
         let code = if TENANT_FAILURE_CODES.contains(&entry.code.as_str()) {
@@ -195,6 +199,37 @@ fn sanitize_tenant_failures(raw: Vec<RawTenantFailure>) -> Vec<TenantFailure> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tenant_failure_tests {
+    use super::*;
+
+    fn raw_failure(tenant: &str) -> RawTenantFailure {
+        RawTenantFailure {
+            tenant: tenant.into(),
+            worker_ids: vec!["w1".into()],
+            code: "crashed".into(),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn malformed_reported_tenant_ids_are_dropped() {
+        let overlong = "a".repeat(snapshot_protocol::compute_desired::MAX_IDENTIFIER_LEN + 1);
+        let out = sanitize_tenant_failures(vec![
+            raw_failure("team-a"),
+            raw_failure(""),
+            raw_failure("."),
+            raw_failure(".."),
+            raw_failure("team/evil"),
+            raw_failure("team evil"),
+            raw_failure("tenant\u{4e2d}"),
+            raw_failure(&overlong),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].tenant, "team-a");
+    }
 }
 
 impl FileEnvelopePodChannel {

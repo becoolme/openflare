@@ -8,7 +8,10 @@
 //! * write: write-through (lower first, then shared); a shared failure never
 //!   fails the response and never yields a fake HIT (a hit is always a real
 //!   stored entry);
-//! * purge: fans out to both tiers (worker / tag / prefix / everything).
+//! * purge: fans out to both tiers (worker / tag / prefix / everything);
+//!   a shared purge failure is returned to the caller instead of being
+//!   reported as a successful local purge, so stale cross-pod entries are
+//!   not hidden behind a success response.
 //!
 //! This slice ships the typed port, the expiry/classification helpers and an
 //! in-memory implementation used by tests and the control-plane e2e. The
@@ -33,8 +36,9 @@ use crate::wc::{
     MAX_TENANT_BYTES,
 };
 
-/// One shared-tier failure. The caller logs it and degrades to the lower
-/// tier — it must never surface as a cache hit.
+/// One shared-tier failure. For reads and writes the caller logs it and
+/// degrades to the lower tier — it must never surface as a cache hit. For
+/// purges the caller propagates it instead of reporting success.
 #[derive(Debug, Clone)]
 pub struct SharedError(pub String);
 

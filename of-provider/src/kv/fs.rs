@@ -16,9 +16,12 @@
 //! entry files and rebuilt when absent, so a namespace written by an
 //! older release keeps working.
 //!
-//! Expired entries are removed opportunistically by `get` and by a
-//! bounded background sweep (`sweep_expired`), which is also how a
-//! namespace that only ever received TTL writes stops growing on disk.
+//! Expired entries are removed opportunistically by `get` and `list`
+//! and by a bounded background sweep (`sweep_expired`), which is also
+//! how a namespace that only ever received TTL writes stops growing on
+//! disk. The sweep additionally removes entry files that no index row
+//! names (a put whose row commit failed leaves one), which expired
+//! reclamation alone can never reach: it walks index rows.
 //!
 //! All entry-file and index IO runs on the blocking threadpool
 //! (`spawn_blocking`); nothing here blocks a tokio worker.
@@ -553,15 +556,42 @@ fn unlink_if_expired(dir: &Path, key: &[u8], now: i64) -> std::io::Result<bool> 
     }
 }
 
-fn sweep_namespace(dir: &Path, max_entries: usize) -> std::io::Result<u64> {
+/// Key stored in one entry file for the orphan sweep. `None` means the
+/// header is unreadable: `get` cannot read that file either, so it is
+/// just as unreclaimable as a file no row names.
+fn orphan_entry_key(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
+    match read_entry_key_expiry(path) {
+        Ok(Some((key, _expires))) => Ok(Some(key)),
+        Ok(None) => Ok(None),
+        Err(e) if crate::key_index::is_corrupt_entry(&e) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// One namespace's sweep pass: expired entries plus entry files the
+/// index does not name.
+struct NamespaceSweep {
+    expired: u64,
+    orphans: u64,
+}
+
+fn sweep_namespace(dir: &Path, max_entries: usize) -> std::io::Result<NamespaceSweep> {
     if max_entries == 0 {
-        return Ok(0);
+        return Ok(NamespaceSweep {
+            expired: 0,
+            orphans: 0,
+        });
     }
     let Some(mut index) = open_index(dir, None)? else {
-        return Ok(0);
+        return Ok(NamespaceSweep {
+            expired: 0,
+            orphans: 0,
+        });
     };
     let now = now_ms();
-    index.sweep_expired(now, max_entries, |key| unlink_if_expired(dir, key, now))
+    let expired = index.sweep_expired(now, max_entries, |key| unlink_if_expired(dir, key, now))?;
+    let orphans = index.sweep_orphans(dir, max_entries, orphan_entry_key)?;
+    Ok(NamespaceSweep { expired, orphans })
 }
 
 /// Outcome of one [`FsKvProvider::sweep_expired`] pass.
@@ -571,6 +601,8 @@ pub struct KvSweepReport {
     pub namespaces: u64,
     /// Expired entry files removed (and their index rows dropped).
     pub entries: u64,
+    /// Entry files removed because no index row named them.
+    pub orphans: u64,
     /// Namespaces (or tenant directories) whose pass failed. One
     /// failing namespace never stops the rest; it is retried next pass.
     pub failed: u64,
@@ -580,10 +612,11 @@ impl FsKvProvider {
     /// Bounded expired-entry sweep over every namespace under the root.
     ///
     /// Each namespace reclaims at most `max_per_namespace` expired
-    /// entries per call, so a namespace full of expired keys drains
-    /// across several passes instead of blocking one pass for minutes.
-    /// A namespace (or tenant directory) that fails is counted in
-    /// [`KvSweepReport::failed`] and skipped, so one broken namespace
+    /// entries per call and examines at most `max_per_namespace` entry
+    /// files for ones the index no longer names, so a namespace full of
+    /// expired keys drains across several passes instead of blocking one
+    /// pass for minutes. A namespace (or tenant directory) that fails is
+    /// counted in [`KvSweepReport::failed`] and skipped, so one broken namespace
     /// cannot starve every namespace listed after it; the next pass
     /// retries it. Only an unreadable root is returned as an error.
     ///
@@ -631,7 +664,10 @@ impl FsKvProvider {
                 }
                 report.namespaces += 1;
                 match sweep_namespace(&namespace.path(), max_per_namespace) {
-                    Ok(n) => report.entries += n,
+                    Ok(swept) => {
+                        report.entries += swept.expired;
+                        report.orphans += swept.orphans;
+                    }
                     Err(_) => report.failed += 1,
                 }
             }
