@@ -108,10 +108,6 @@ impl ListBounds {
         }
     }
 }
-/// Single-object in-memory bound: applies to buffered puts and to buffered
-/// reads (`get`, and the length `get_range` may return). Streaming paths
-/// (`get_to_file`, multipart `put_file`) are not subject to it.
-const MAX_OBJECT_BYTES: usize = 256 * 1024 * 1024;
 /// Cap on one S3 XML response body (a ListObjectsV2 page, a multipart
 /// initiate/complete answer). A list page holds at most [`LIST_PAGE_KEYS`]
 /// keys (at most 1024 bytes each by `validate_key`) plus per-entry XML
@@ -301,7 +297,7 @@ impl S3Store {
         body: &[u8],
         cond_header: Option<(String, String)>,
     ) -> Result<String, StoreError> {
-        if body.len() > MAX_OBJECT_BYTES {
+        if body.len() as u64 > super::MAX_BUFFERED_OBJECT_BYTES {
             return Err(StoreError::unavailable(false, "object too large"));
         }
         let path = self.object_path(key)?;
@@ -983,7 +979,7 @@ impl ObjectStore for S3Store {
             // accumulated bytes pass the cap -- instead of materializing
             // the whole body in memory. Large snapshots go through
             // `get_to_file`, which streams to disk.
-            let body = read_body_bounded(resp, MAX_OBJECT_BYTES as u64, "body").await?;
+            let body = read_body_bounded(resp, super::MAX_BUFFERED_OBJECT_BYTES, "body").await?;
             Ok(Some(StoredObject {
                 meta: ObjectMeta {
                     etag,
@@ -1013,12 +1009,12 @@ impl ObjectStore for S3Store {
         // The returned slice is buffered in memory, so a request wider than
         // the single-object bound is refused before any request is sent --
         // the caller asked for that allocation, and this is its ceiling.
-        if len > MAX_OBJECT_BYTES as u64 {
+        if len > super::MAX_BUFFERED_OBJECT_BYTES {
             return Err(StoreError::unavailable(
                 false,
                 format!(
                     "range too large: requested {len} bytes exceeds {} bytes",
-                    MAX_OBJECT_BYTES
+                    super::MAX_BUFFERED_OBJECT_BYTES
                 ),
             ));
         }
