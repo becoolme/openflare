@@ -731,10 +731,10 @@ async fn transfer_byte_quotas_are_enforced_before_allocation() {
     let app = wire::app(st.clone());
     let unit = st.transfer_max_bytes as u64;
 
-    // One database cannot exceed one transfer-cap of charged bytes. The
+    // One database cannot exceed two transfer-caps of charged bytes. The
     // seeded job is deliberately running, so this tests in-flight admission
     // rather than terminal-artifact retention policy.
-    seed_transfer_job(&st, DB, "db-bytes", "tenant-a", unit, true);
+    seed_transfer_job(&st, DB, "db-bytes", "tenant-a", 2 * unit, true);
     let (status, v) = post_export(&app, DB, "db-bytes-extra", Some("tenant-b"), 1024).await;
     assert_eq!(status, 429, "{v}");
     assert!(
@@ -744,10 +744,10 @@ async fn transfer_byte_quotas_are_enforced_before_allocation() {
     assert_eq!(st.transfer_jobs.lock().unwrap().len(), 1);
     assert!(st.registry.diagnostics().is_empty());
 
-    // The tenant cap spans databases: tenant-a already has one unit on DB
-    // and reaches two units with a second database, so a further small job
+    // The tenant cap spans databases: tenant-a already has two units on DB
+    // and reaches four units with a second database, so a further small job
     // on a third database is over quota.
-    seed_transfer_job(&st, &test_db(1), "tenant-bytes", "tenant-a", unit, true);
+    seed_transfer_job(&st, &test_db(1), "tenant-bytes", "tenant-a", 2 * unit, true);
     let db = test_db(2);
     let (status, v) = post_export(&app, &db, "tenant-bytes-extra", Some("tenant-a"), 1024).await;
     assert_eq!(status, 429, "{v}");
@@ -757,6 +757,32 @@ async fn transfer_byte_quotas_are_enforced_before_allocation() {
     );
     assert_eq!(st.transfer_jobs.lock().unwrap().len(), 2);
     assert!(st.registry.diagnostics().is_empty());
+}
+
+#[tokio::test]
+async fn retained_export_does_not_block_reexport_or_import_of_the_database() {
+    let tmp = TempDir::new().unwrap();
+    let (st, _registry) = state(tmp.path());
+    let app = wire::app(st.clone());
+    let unit = st.transfer_max_bytes as u64;
+
+    // A finished export of DB stays charged at its real size for the
+    // terminal TTL. A default-size re-export reserves a full transfer unit;
+    // the database quota must still admit it instead of refusing every
+    // re-export of the database for an hour.
+    seed_transfer_job(&st, DB, "finished-export", "tenant-a", 10 * 1024, false);
+    let (status, v) = post_export(&app, DB, "re-export", Some("tenant-a"), unit).await;
+    assert_eq!(status, 202, "{v}");
+
+    // With that default-size export now running, a further job on the same
+    // database (an import-sized reservation) still fits the database quota.
+    let (status, v) = post_export(&app, DB, "while-running", Some("tenant-a"), 1024).await;
+    assert_eq!(status, 202, "{v}");
+    assert!(st
+        .transfer_jobs
+        .lock()
+        .unwrap()
+        .contains_key(&(DB.to_string(), "export", "finished-export".to_string())));
 }
 
 #[tokio::test]
@@ -926,9 +952,17 @@ async fn quota_refusal_does_not_evict_terminal_artifacts() {
     std::fs::create_dir_all(victim_path.parent().unwrap()).unwrap();
     std::fs::write(&victim_path, b"artifact").unwrap();
     seed_transfer_job(&st, &victim_db, "oldest", "tenant-z", unit, false);
-    seed_transfer_job(&st, &test_db(1), "tenant-a-1", "tenant-a", unit, false);
-    seed_transfer_job(&st, &test_db(2), "tenant-a-2", "tenant-a", unit, false);
-    for i in 3..8 {
+    for i in 1..5 {
+        seed_transfer_job(
+            &st,
+            &test_db(i),
+            &format!("tenant-a-{i}"),
+            "tenant-a",
+            unit,
+            false,
+        );
+    }
+    for i in 5..8 {
         seed_transfer_job(
             &st,
             &test_db(i),

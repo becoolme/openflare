@@ -2114,10 +2114,19 @@ const TRANSFER_DB_JOB_CAP: usize = 4;
 const TRANSFER_TENANT_JOB_CAP: usize = 8;
 /// Byte caps are multiples of the configured single-transfer cap. With the
 /// default 256 MiB transfer cap the shared spool is bounded at 2 GiB, one
-/// tenant at 512 MiB, and one database at 256 MiB of charged artifacts.
+/// tenant at 1 GiB, and one database at 512 MiB of charged artifacts.
+///
+/// A default-size export reserves a full transfer unit while it runs, and a
+/// finished export stays charged at its real size for the terminal TTL. The
+/// per-database cap is therefore two units, not one: with one unit, any
+/// retained byte on a database (a finished export of it, even a few KiB)
+/// refused the next default-size export of that database for an hour, and a
+/// running export refused every import into it. The tenant cap is likewise
+/// sized so a tenant can run more than two default-size jobs at once while
+/// staying at half of the shared spool.
 const TRANSFER_SPOOL_CAP_MULTIPLIER: u64 = 8;
-const TRANSFER_TENANT_BYTE_CAP_MULTIPLIER: u64 = 2;
-const TRANSFER_DB_BYTE_CAP_MULTIPLIER: u64 = 1;
+const TRANSFER_TENANT_BYTE_CAP_MULTIPLIER: u64 = 4;
+const TRANSFER_DB_BYTE_CAP_MULTIPLIER: u64 = 2;
 /// Terminal jobs (and their export artifacts) are reaped one hour after
 /// completion — long enough for cell redelivery/crash recovery, short
 /// enough that spool disk stays bounded.
