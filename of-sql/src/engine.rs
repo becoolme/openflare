@@ -3291,6 +3291,20 @@ impl EngineRegistry {
             .collect()
     }
 
+    /// Issue #625: K2 stream engines currently owned by this service. The
+    /// periodic TTL reaper reaps exactly these streams; a stream that has not
+    /// been opened since restart is reaped after its next open, and an idle
+    /// stream cannot grow.
+    pub fn k2_ids(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .engines
+            .keys()
+            .filter(|(kind, _)| *kind == crate::paths::ResourceKind::K2)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
     pub fn diagnostics(&self) -> Vec<DbDiag> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out: Vec<DbDiag> = state.diag.values().cloned().collect();

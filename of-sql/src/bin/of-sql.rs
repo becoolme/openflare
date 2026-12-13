@@ -173,6 +173,12 @@ async fn run() -> ExitCode {
     let _http_dlq_sweeper =
         of_sql::queue::spawn_http_dlq_sweeper(state.registry.clone(), config.db_root.clone());
 
+    // Issue #625: K2 records are only deleted when `reap` is called, and no
+    // scheduler did. Reap the registered streams on a fixed cadence, bounded
+    // per round and under the normal K2 write budget, so one tenant's expired
+    // records cannot grow the shared volume forever.
+    let _k2_reaper = of_sql::k2::spawn_k2_reaper(state.registry.clone());
+
     // RV-R53.3: periodic bounded tombstone GC — every GC_SWEEP_INTERVAL
     // reclaims object-store data for `.dropped` markers past retention.
     // Runs on spawn_blocking (sync store IO), failures isolated per
