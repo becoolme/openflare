@@ -426,6 +426,10 @@ by the flags above:
   `mgmt/token`.
 - Request bodies are capped (64 KiB default; uploads allow up to the
   packed-bundle cap) and per-source-IP rate limited.
+- Pre-authentication work is bounded before any token is checked: at
+  most 128 concurrent connections are served (further connections wait
+  in the kernel backlog), and a client has 10 seconds to send a
+  complete request head, including on an idle keep-alive connection.
 - The transport is plain HTTP — bind `127.0.0.1` and reach it over an
   SSH tunnel or a TLS-terminating proxy when the CLI runs elsewhere.
 - Secret values travel only inside the upload body

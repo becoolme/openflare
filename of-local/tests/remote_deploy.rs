@@ -118,19 +118,16 @@ fn upload_body(dir: &Path) -> of_local::worker_pkg::DeployUpload {
     }
 }
 
-/// Spin the TCP management router on an ephemeral loopback port.
-/// Returns the bound addr; the task aborts on test end.
+/// Spin the TCP management router on an ephemeral loopback port
+/// through the production bounded listener. Returns the bound addr; the
+/// task aborts on test end.
 async fn tcp_serve(root: &Path, token: &[u8]) -> std::net::SocketAddr {
     let (_router, api) = of_local::mgmt::router(root.to_path_buf()).unwrap();
     let tcp = of_local::mgmt::tcp_router(api, token.to_vec(), of_local::mgmt::RateLimit::new());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            tcp.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await;
+        of_local::mgmt_tcp::serve(listener, tcp, Default::default()).await;
     });
     addr
 }
@@ -200,11 +197,7 @@ async fn tcp_hides_local_path_deploy() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let tcp_addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(
-            listener,
-            tcp.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-        )
-        .await;
+        of_local::mgmt_tcp::serve(listener, tcp, Default::default()).await;
     });
 
     let unix_token = std::fs::read(of_local::keys::mgmt_token_path(&root)).unwrap();
