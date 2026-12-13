@@ -769,9 +769,11 @@ Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
 Hyperdrive resource name or server-minted id in the deploy team/cell. The
 resource must have credentials configured; deploy fails before worker/version
 creation otherwise. `of hyperdrive list|create|get|credential|delete` manages
-those rows. `--origin` must be a credentialless `postgres://host[:port]/db` without query or fragment
-URL, passwords are read only from stdin, and delete is rejected while a
-version references the resource. See
+those rows. `--origin` must be a credentialless `postgres://host[:port]/db`
+URL without a fragment; the only accepted query parameters are `sslmode`
+(`require`, `verify-ca` or `verify-full`) and percent-encoded PEM
+`sslrootcert`, passwords are read only from stdin, and delete is rejected
+while a version references the resource. See
 [Hyperdrive](bindings/hyperdrive.md#control-plane-deploy-and-resource-management).
 
 Control-plane PG deploys resolve the wrangler `id` as a plane PG tenant

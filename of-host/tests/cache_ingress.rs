@@ -269,6 +269,50 @@ async fn set_cookie_bypasses_and_never_stores() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_no_store_never_stores_but_no_cache_remains_storable() {
+    let h = CacheHarness::new("v1", false).await;
+    let emit = ("x-stub-emit-header", "cache-control=max-age=60");
+
+    // A client-controlled request no-store must prevent storage even when the
+    // tenant response is explicitly cacheable. Repeat it to prove neither the
+    // first nor a later response enters the store.
+    let no_store = [emit, ("cache-control", "no-store")];
+    for _ in 0..2 {
+        let (status, headers, body) =
+            http_get(h.addr(), "app.example.com", "/no-store", &no_store).await;
+        assert_eq!(status, 200);
+        assert_eq!(status_of(&headers), "BYPASS", "{headers:?}");
+        assert!(body.contains("stub ok"), "{body}");
+        assert_eq!(
+            h.state.cache_store().stats().0,
+            0,
+            "request no-store must stop before put_tiered"
+        );
+    }
+
+    // no-cache has weaker semantics: it bypasses lookup and forces a fresh
+    // upstream response, but that response is still storable for later clients.
+    let no_cache = [emit, ("cache-control", "no-cache")];
+    let (status, headers, _) = http_get(h.addr(), "app.example.com", "/no-cache", &no_cache).await;
+    assert_eq!(status, 200);
+    assert_eq!(status_of(&headers), "BYPASS", "{headers:?}");
+    assert_eq!(
+        h.state.cache_store().stats().0,
+        1,
+        "request no-cache must remain storable"
+    );
+
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/no-cache", &[emit]).await;
+    assert_eq!(
+        status_of(&headers),
+        "HIT",
+        "the response revalidated under request no-cache should serve later: {headers:?}"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn version_scoping_and_cross_version_sharing() {
     let h = CacheHarness::new("v1", false).await;
     let emit = [("x-stub-emit-header", "cache-control=max-age=60")];

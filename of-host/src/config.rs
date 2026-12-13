@@ -8,7 +8,7 @@
 use of_config::RuntimeParams;
 use serde::Deserialize;
 use snapshot_protocol::envelope::TrustedKey;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Top-level host configuration.
@@ -183,6 +183,39 @@ pub struct PreviewConfig {
 pub struct PreviewRouting {
     pub domain: String,
     pub key: snapshot_protocol::preview_token::PreviewTokenKey,
+    /// The `tokenSecretFile` the key was loaded from. The running host
+    /// keeps this path so a rotated key file is re-loaded (and every
+    /// outstanding token stops verifying) without a restart.
+    pub token_secret_file: PathBuf,
+}
+
+/// Load + validate a preview-token key file (absolute path, `0600`,
+/// 64 hex chars). Shared by startup resolution and the running host's
+/// rotation reload, so both apply exactly the same checks; every error
+/// is a constant string with no key material.
+pub fn load_preview_token_key(
+    path: &Path,
+) -> Result<snapshot_protocol::preview_token::PreviewTokenKey, ConfigError> {
+    if !path.is_absolute() {
+        return Err(ConfigError::Invalid(
+            "preview.tokenSecretFile must be an absolute path",
+        ));
+    }
+    let meta = std::fs::metadata(path)
+        .map_err(|_| ConfigError::Invalid("preview.tokenSecretFile unreadable"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o777 != 0o600 {
+            return Err(ConfigError::Invalid(
+                "preview.tokenSecretFile must be mode 0600",
+            ));
+        }
+    }
+    let raw = std::fs::read_to_string(path)
+        .map_err(|_| ConfigError::Invalid("preview.tokenSecretFile unreadable"))?;
+    snapshot_protocol::preview_token::PreviewTokenKey::from_hex(&raw)
+        .map_err(|_| ConfigError::Invalid("preview.tokenSecretFile malformed"))
 }
 
 /// Maximum preview-domain length (DNS hostname bound).
@@ -215,27 +248,12 @@ impl PreviewConfig {
             );
             return Ok(None);
         };
-        if !path.is_absolute() {
-            return Err(ConfigError::Invalid(
-                "preview.tokenSecretFile must be an absolute path",
-            ));
-        }
-        let meta = std::fs::metadata(path)
-            .map_err(|_| ConfigError::Invalid("preview.tokenSecretFile unreadable"))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if meta.permissions().mode() & 0o777 != 0o600 {
-                return Err(ConfigError::Invalid(
-                    "preview.tokenSecretFile must be mode 0600",
-                ));
-            }
-        }
-        let raw = std::fs::read_to_string(path)
-            .map_err(|_| ConfigError::Invalid("preview.tokenSecretFile unreadable"))?;
-        let key = snapshot_protocol::preview_token::PreviewTokenKey::from_hex(&raw)
-            .map_err(|_| ConfigError::Invalid("preview.tokenSecretFile malformed"))?;
-        Ok(Some(PreviewRouting { domain, key }))
+        let key = load_preview_token_key(path)?;
+        Ok(Some(PreviewRouting {
+            domain,
+            key,
+            token_secret_file: path.clone(),
+        }))
     }
 
     /// Fail closed: a configured-but-unusable domain refuses startup

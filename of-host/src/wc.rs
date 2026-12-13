@@ -390,9 +390,42 @@ pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &st
     policy
 }
 
+/// Invoke `f` for every request `Cache-Control` directive. Repeat field
+/// lines are equivalent to one comma-separated value (RFC 9110 §5.2), so a
+/// directive must not become invisible just because a proxy split the field.
+fn for_each_cache_control_directive(headers: &HeaderMap, mut f: impl FnMut(&str, Option<&str>)) {
+    for value in headers.get_all(header::CACHE_CONTROL).iter() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let (name, value) = match token.split_once('=') {
+                Some((name, value)) => (name.trim(), Some(value.trim().trim_matches('"'))),
+                None => (token, None),
+            };
+            if !name.is_empty() {
+                f(name, value);
+            }
+        }
+    }
+}
+
+/// Request-side `no-store`: neither the request nor its response may be
+/// stored. This is stricter than `no-cache`/`max-age=0`, which bypass the
+/// lookup but still allow the revalidated response to be stored.
+pub fn request_no_store(headers: &HeaderMap) -> bool {
+    let mut no_store = false;
+    for_each_cache_control_directive(headers, |name, _| {
+        if name.eq_ignore_ascii_case("no-store") {
+            no_store = true;
+        }
+    });
+    no_store
+}
+
 /// Request-side bypass: a request `no-store`, `no-cache`, or `max-age=0`
-/// must not be served from the cache (the revalidated response is still
-/// stored). Header names are case-insensitive.
+/// must not be served from the cache. Only `no-store` also forbids storing
+/// the revalidated response; see [`request_no_store`].
 pub fn request_bypass(headers: &HeaderMap) -> bool {
     // HTTP/1.0 clients signal "revalidate" with Pragma.
     if headers
@@ -406,22 +439,19 @@ pub fn request_bypass(headers: &HeaderMap) -> bool {
     {
         return true;
     }
-    let Some(cc) = headers
-        .get(header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    cc.split(',').any(|tok| {
-        let tok = tok.trim().to_ascii_lowercase();
-        if tok == "no-store" || tok == "no-cache" {
-            return true;
+    let mut bypass = false;
+    for_each_cache_control_directive(headers, |name, value| {
+        if name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache") {
+            bypass = true;
+            return;
         }
-        tok.strip_prefix("max-age=")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|n| n == 0)
-            .unwrap_or(false)
-    })
+        if name.eq_ignore_ascii_case("max-age")
+            && value.and_then(|v| v.parse::<u64>().ok()) == Some(0)
+        {
+            bypass = true;
+        }
+    });
+    bypass
 }
 
 /// Heuristic freshness table (RFC 9111 §4.2.2 defaults used by CF).
@@ -1166,6 +1196,36 @@ mod tests {
             );
         }
         h
+    }
+
+    #[test]
+    fn request_no_store_is_distinct_from_revalidation() {
+        let no_store = req(&[("cache-control", "public, No-Store")]);
+        assert!(request_no_store(&no_store));
+        assert!(request_bypass(&no_store));
+
+        for value in ["no-cache", "max-age=0"] {
+            let revalidate = req(&[("cache-control", value)]);
+            assert!(
+                !request_no_store(&revalidate),
+                "{value} must remain storable"
+            );
+            assert!(request_bypass(&revalidate));
+        }
+
+        let storable = req(&[("cache-control", "max-age=60")]);
+        assert!(!request_no_store(&storable));
+        assert!(!request_bypass(&storable));
+
+        // Repeat Cache-Control field lines are combined for parsing.
+        let mut split = HeaderMap::new();
+        split.append(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=60"),
+        );
+        split.append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        assert!(request_no_store(&split));
+        assert!(request_bypass(&split));
     }
 
     #[test]

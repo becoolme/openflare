@@ -10,7 +10,9 @@
 //!   a host-scoped cookie so subresources work without the query param,
 //! - production hostnames need no token (unchanged),
 //! - a `[preview] domain` WITHOUT a token secret leaves the preview
-//!   domain closed (404) and reports no `previewUrl`.
+//!   domain closed (404) and reports no `previewUrl`,
+//! - rotating `tokenSecretFile` on the running host revokes outstanding
+//!   tokens (issue #685), and a deleted/malformed file fails closed.
 
 mod common;
 
@@ -215,8 +217,12 @@ async fn boot(token_secret: bool, worker: &str) -> Rig {
     .unwrap();
     write_host_config(&root, token_secret);
     let routing = host_routing(&root);
-    let (preview_domain, preview_key) = match &routing {
-        Some(r) => (Some(r.domain.clone()), Some(r.key.clone())),
+    let (preview_domain, preview_key, preview_key_file) = match &routing {
+        Some(r) => (
+            Some(r.domain.clone()),
+            Some(r.key.clone()),
+            Some(r.token_secret_file.clone()),
+        ),
         None => {
             // Key for the "no token secret" case: still derive it so the
             // test can prove that presenting a *valid* token does not
@@ -225,7 +231,7 @@ async fn boot(token_secret: bool, worker: &str) -> Rig {
                 &std::fs::read_to_string(root.join("keys/preview-token.secret")).unwrap(),
             )
             .unwrap();
-            (None, Some(key))
+            (None, Some(key), None)
         }
     };
 
@@ -268,7 +274,12 @@ async fn boot(token_secret: bool, worker: &str) -> Rig {
         Duration::from_millis(500),
         1024,
     );
-    ingress.set_preview_auth(preview_key.clone());
+    // Mirror the binary: when a token secret file is configured the
+    // verifier watches it, so a rotation applies without a restart.
+    match (&preview_key_file, &preview_key) {
+        (Some(path), Some(key)) => ingress.set_preview_auth_file(path.clone(), key.clone()),
+        (_, key) => ingress.set_preview_auth(key.clone()),
+    }
     Rig {
         root,
         worker: worker.to_string(),
@@ -517,4 +528,119 @@ async fn a_domain_without_a_token_secret_stays_closed() {
         None,
         "the active version also reports no URL while the domain is closed"
     );
+}
+
+/// Issue #685: rotating the preview-token key on a RUNNING host revokes
+/// outstanding tokens. The verifier re-loads `tokenSecretFile` when it
+/// changes (no restart), accepts tokens minted under the new key, and
+/// fails closed while the file is deleted or malformed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rotating_the_preview_token_file_revokes_outstanding_tokens_without_a_restart() {
+    let mut rig = boot(true, "edge-rotate").await;
+    let ig = start_ingress(&rig.ingress.clone()).await;
+
+    let _v1_id = rig.deploy(1, false).await;
+    assert!(rig.drive_until(|r| r.tenant_ready()).await, "v1 ready");
+    rig.worker_id = OfLocal::open(&rig.root).unwrap().status().unwrap().workers[0]
+        .worker_id
+        .clone();
+    let wid = rig.worker_id.clone();
+
+    let v2_id = rig.deploy(2, true).await;
+    let preview_instance = of_local::preview_instance_id(&wid, &v2_id);
+    assert!(
+        rig.drive_until(|r| r.tenant_ready()
+            && r.registry
+                .get("local")
+                .and_then(|rt| rt.endpoint_slot(&preview_instance))
+                .is_some())
+            .await,
+        "preview instance never installed"
+    );
+    let preview_host = format!("{v2_id}--{}.{DOMAIN}", rig.worker);
+    let now = Rig::now();
+    let key_file = rig.root.join("keys/preview-token.secret");
+
+    // Baseline: a token under the startup key serves the preview.
+    let old_token = rig.token(&v2_id, &wid, now + 600);
+    let (st, _, body) = http_get(
+        ig.addr,
+        &preview_host,
+        &format!("/?__of_preview_token={old_token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200, "startup key serves: {body}");
+
+    // Rotate the key file exactly as `of-local` rewrites it after a
+    // signing-key rotation (atomic 0600 rewrite, no host restart).
+    let rotated = PreviewTokenKey::from_signing_seed(&[9u8; 32]);
+    of_securefs::atomic_write(&key_file, rotated.to_hex().as_bytes(), 0o600).unwrap();
+
+    // The outstanding token is revoked on the very next request.
+    let (st, headers, body) = http_get(
+        ig.addr,
+        &preview_host,
+        &format!("/?__of_preview_token={old_token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 403, "rotated-out token must be refused: {body}");
+    assert!(body.contains("preview_token_invalid"), "{body}");
+    assert!(header(&headers, "x-stub-worker").is_none());
+
+    // Tokens minted under the new key serve again.
+    let new_token = rotated.mint(&v2_id, &wid, now + 600);
+    let (st, _, body) = http_get(
+        ig.addr,
+        &preview_host,
+        &format!("/?__of_preview_token={new_token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200, "rotated-in key serves: {body}");
+
+    // Deleting the key file fails closed (never the previous key).
+    std::fs::remove_file(&key_file).unwrap();
+    let (st, headers, body) = http_get(
+        ig.addr,
+        &preview_host,
+        &format!("/?__of_preview_token={new_token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 403, "missing key file must be refused: {body}");
+    assert!(body.contains("preview_auth_unconfigured"), "{body}");
+    assert!(header(&headers, "x-stub-worker").is_none());
+
+    // Restoring a valid (rotated) file re-enables previews.
+    of_securefs::atomic_write(&key_file, rotated.to_hex().as_bytes(), 0o600).unwrap();
+    let (st, _, body) = http_get(
+        ig.addr,
+        &preview_host,
+        &format!("/?__of_preview_token={new_token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200, "restored key file serves again: {body}");
+
+    // A malformed replacement fails closed too, then recovery works.
+    of_securefs::atomic_write(&key_file, b"not-a-key", 0o600).unwrap();
+    let (st, _, body) = http_get(
+        ig.addr,
+        &preview_host,
+        &format!("/?__of_preview_token={new_token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 403, "malformed key file must be refused: {body}");
+    of_securefs::atomic_write(&key_file, rotated.to_hex().as_bytes(), 0o600).unwrap();
+    let (st, _, body) = http_get(
+        ig.addr,
+        &preview_host,
+        &format!("/?__of_preview_token={new_token}"),
+        &[],
+    )
+    .await;
+    assert_eq!(st, 200, "valid key file restored: {body}");
 }
