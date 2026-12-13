@@ -15,7 +15,8 @@
 
 use crate::LocalError;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Default ingress bind — IPv4 loopback only; dev never listens
@@ -509,6 +510,18 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     }
     drop(handoff);
     clock.mark("children ready");
+    // Snapshot the watch baseline here, before `start` returns. Taken
+    // later inside the loop task, an edit the caller makes right after
+    // `start` would be folded into the baseline and never redeploy.
+    // After ready, so whatever the children write during boot stays out
+    // of the diff, as before.
+    let watch_baseline = (!(opts.no_watch || opts.test_mode)).then(|| {
+        WatchBaseline::take(
+            &worker_dir,
+            opts.env_name.as_deref(),
+            watch_build.as_ref().map(|wb| wb.exclude.as_str()),
+        )
+    });
 
     // Live worker logs on the terminal (`--no-logs` disables) —
     // starts only after ready so the control listener exists. Test
@@ -553,6 +566,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
             root,
             worker_dir,
             watch_build,
+            watch_baseline.unwrap_or_default(),
             serve_task,
             loop_stop,
             opts.no_watch || opts.test_mode,
@@ -628,11 +642,36 @@ struct WatchBuild {
     custom: Option<crate::custombuild::CustomBuild>,
 }
 
+/// The watcher's starting point: the dot-dir roots `main` lives in and
+/// the filtered tree signature, both taken when the session starts.
+#[derive(Default)]
+struct WatchBaseline {
+    dot_roots: Vec<String>,
+    sig: BTreeMap<String, (u128, u64)>,
+}
+
+impl WatchBaseline {
+    fn take(worker_dir: &Path, env_name: Option<&str>, exclude: Option<&str>) -> Self {
+        let dot_roots = watch_dot_roots(worker_dir, env_name);
+        let sig = sig_filtered(worker_dir, &dot_roots, exclude);
+        WatchBaseline { dot_roots, sig }
+    }
+}
+
+/// Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`), watched
+/// so a framework rebuild redeploys.
+fn watch_dot_roots(dir: &Path, env_name: Option<&str>) -> Vec<String> {
+    crate::project_cfg::load_worker_meta_for_local_dev(dir, env_name)
+        .map(|(m, _, _)| crate::worker_pkg::dot_roots(&m))
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     root: PathBuf,
     worker_dir: PathBuf,
     watch_build: Option<WatchBuild>,
+    baseline: WatchBaseline,
     mut serve_task: tokio::task::JoinHandle<Result<(), LocalError>>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     no_watch: bool,
@@ -641,21 +680,14 @@ async fn run_loop(
     verbose: bool,
     extra_vars: &BTreeMap<String, String>,
 ) -> Result<(), LocalError> {
-    // Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`) are
-    // watched too, so a framework rebuild redeploys. Re-derived only
-    // when the signature moves (a config edit is itself a trigger) —
-    // a `cloudflare.config.ts` load is too heavy for every poll.
-    let dot_roots_of = |dir: &Path| {
-        crate::project_cfg::load_worker_meta_for_local_dev(dir, env_name.as_deref())
-            .map(|(m, _, _)| crate::worker_pkg::dot_roots(&m))
-            .unwrap_or_default()
-    };
-    let mut dot_roots = dot_roots_of(&worker_dir);
-    let mut sig = sig_filtered(
-        &worker_dir,
-        &dot_roots,
-        watch_build.as_ref().map(|wb| wb.exclude.as_str()),
-    );
+    // Dot roots are re-derived only when the signature moves (a config
+    // edit is itself a trigger) — a `cloudflare.config.ts` load is too
+    // heavy for every poll.
+    let dot_roots_of = |dir: &Path| watch_dot_roots(dir, env_name.as_deref());
+    let WatchBaseline {
+        mut dot_roots,
+        mut sig,
+    } = baseline;
     let mut changed_at: Option<Instant> = None;
     // First sighting of the current change burst — the edit→serving
     // clock starts here, before the debounce.
@@ -1041,9 +1073,9 @@ fn ensure_root(
 }
 
 /// Facade dist for capnp renders: `--facade-dist`, `OF_FACADE_DIST`,
-/// the release runtime pack, a `facade/` dir found by walking up from
-/// the of executable (repo `target/<profile>/of` → repo root), or the
-/// baked image copy. Required for real workerd; optional under the stub.
+/// the release runtime pack, a trusted `facade/` dir found by walking up
+/// from the of executable (repo `target/<profile>/of` → repo root), or
+/// the baked image copy. Required for real workerd; optional under the stub.
 fn resolve_facade(
     opts: &DevOptions,
     runtime: &DevRuntime,
@@ -1060,10 +1092,17 @@ fn resolve_facade(
     }
     let has_manifest = |d: &Path| d.join("manifest.json").is_file();
     if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let cand = anc.join("facade");
-            if has_manifest(&cand) {
-                return Ok(Some(cand));
+        match find_facade_near_exe(&exe) {
+            Ok(Some(cand)) => return Ok(Some(cand)),
+            Ok(None) => {}
+            Err(reason) => {
+                return Err(LocalError::Op(
+                    "dev",
+                    format!(
+                        "refusing facade directory discovered from {}: {reason}",
+                        exe.display()
+                    ),
+                ));
             }
         }
     }
@@ -1082,6 +1121,245 @@ fn resolve_facade(
                 .into(),
         )),
     }
+}
+
+/// Which trust rule a directory plays in the executable-adjacent facade
+/// search. The leaf and the path span shared by the executable and the
+/// candidate are private to this user; shared system ancestors only need
+/// the sticky/rename rules that keep another local principal from
+/// replacing a component.
+/// The identity the facade trust rules are evaluated for: the effective
+/// uid and, when it has one, that user's private group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FacadeUser {
+    euid: u32,
+    private_gid: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FacadeDirRole {
+    Leaf,
+    OwnedPath,
+    SharedAncestor,
+}
+
+/// Trust predicate for one directory in the executable-adjacent facade
+/// search, split out so ownership cases that cannot be portably created
+/// in a unit fixture are still directly testable.
+///
+/// `Leaf` and `OwnedPath` are deliberately stricter than shared system
+/// ancestors: they must be owned by the effective uid and must not be
+/// world writable, nor group writable unless the group is this user's
+/// private group (`private_gid`, see `user_private_group`) — the umask
+/// 0002 layout of distributions that give every user their own group, in
+/// which group write admits no other principal. `SharedAncestor` may be
+/// root-owned (the unprivileged local attacker in the threat model cannot
+/// write root's directories), and a group/world-writable ancestor is acceptable only
+/// when sticky — `/tmp` is the model: another user can create entries
+/// there, but cannot rename or delete this user's entries. Any created
+/// substitute is then rejected by the stricter ownership check on the
+/// candidate or executable path itself.
+fn facade_dir_problem(
+    is_dir: bool,
+    is_symlink: bool,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    user: FacadeUser,
+    role: FacadeDirRole,
+) -> Option<&'static str> {
+    let FacadeUser { euid, private_gid } = user;
+    if is_symlink {
+        return Some("is a symlink");
+    }
+    if !is_dir {
+        return Some("is not a directory");
+    }
+    match role {
+        FacadeDirRole::Leaf | FacadeDirRole::OwnedPath => {
+            if uid != euid {
+                return Some("is owned by another user");
+            }
+            let group_write_shared = mode & 0o020 != 0 && private_gid != Some(gid);
+            if mode & 0o002 != 0 || group_write_shared {
+                return Some("is group- or world-writable");
+            }
+        }
+        FacadeDirRole::SharedAncestor => {
+            if uid != euid && uid != 0 {
+                return Some("is owned by another user");
+            }
+            if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+                return Some("is group- or world-writable without the sticky bit");
+            }
+        }
+    }
+    None
+}
+
+fn current_euid() -> u32 {
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The effective user's private group: the primary group, named after the
+/// user, with no other listed members (the "user private group" scheme of
+/// Debian, Ubuntu and Fedora). `None` when the primary group is shared or
+/// cannot be read, which keeps the strict no-group-write rule.
+fn user_private_group(euid: u32) -> Option<u32> {
+    use std::ffi::CStr;
+    let mut pw_buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: an all-zero `passwd` is a valid out-parameter value.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut pw_out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer refers to a live local, and the length is the
+    // buffer's real size; getpwuid_r writes only within them.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            euid,
+            &mut pwd,
+            pw_buf.as_mut_ptr(),
+            pw_buf.len(),
+            &mut pw_out,
+        )
+    };
+    if rc != 0 || pw_out.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: on success pw_name is a NUL-terminated string inside pw_buf,
+    // which outlives `user`.
+    let user = unsafe { CStr::from_ptr(pwd.pw_name) }.to_bytes();
+    let gid = pwd.pw_gid;
+    let mut gr_buf = vec![0 as libc::c_char; 64 * 1024];
+    // SAFETY: an all-zero `group` is a valid out-parameter value.
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut gr_out: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: as for getpwuid_r above.
+    let rc = unsafe {
+        libc::getgrgid_r(
+            gid,
+            &mut grp,
+            gr_buf.as_mut_ptr(),
+            gr_buf.len(),
+            &mut gr_out,
+        )
+    };
+    if rc != 0 || gr_out.is_null() || grp.gr_name.is_null() {
+        return None;
+    }
+    // SAFETY: on success gr_name and the NULL-terminated gr_mem array (and
+    // each member string) live inside gr_buf for the rest of this function.
+    unsafe {
+        if CStr::from_ptr(grp.gr_name).to_bytes() != user {
+            return None;
+        }
+        let mut member = grp.gr_mem;
+        while !member.is_null() && !(*member).is_null() {
+            if CStr::from_ptr(*member).to_bytes() != user {
+                return None;
+            }
+            member = member.add(1);
+        }
+    }
+    Some(gid)
+}
+
+fn validate_facade_dir(path: &Path, role: FacadeDirRole, user: FacadeUser) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    let mode = meta.permissions().mode() & 0o7777;
+    if let Some(problem) = facade_dir_problem(
+        meta.is_dir(),
+        meta.file_type().is_symlink(),
+        meta.uid(),
+        meta.gid(),
+        mode,
+        user,
+        role,
+    ) {
+        return Err(format!("{} {problem}", path.display()));
+    }
+    Ok(())
+}
+
+/// Validate a candidate `base/facade` discovered for an executable in
+/// `exe_dir`. Three invariants make the path non-substitutable by another
+/// local user before the facade manifest or modules are read:
+///
+/// - the candidate leaf is a real directory owned by this user and not
+///   group/world writable;
+/// - every directory in the span from `base` through `exe_dir` meets the
+///   same private-owner rule, because those names are the ones the search
+///   result depends on;
+/// - the remaining ancestors above `base` are root/user-owned and are not
+///   replaceable in a shared writable directory, closing rename races
+///   outside the private span.
+///
+/// Symlinks fail closed even when they currently point at a benign tree:
+/// the path, not the target a symlink happens to name today, is what the
+/// later module loads will resolve.
+fn validate_facade_candidate(candidate: &Path, base: &Path, exe_dir: &Path) -> Result<(), String> {
+    let euid = current_euid();
+    let user = FacadeUser {
+        euid,
+        private_gid: user_private_group(euid),
+    };
+    validate_facade_dir(candidate, FacadeDirRole::Leaf, user)?;
+    let rel = exe_dir.strip_prefix(base).map_err(|_| {
+        format!(
+            "{} is not an ancestor of the executable directory {}",
+            base.display(),
+            exe_dir.display()
+        )
+    })?;
+    let mut cursor = base.to_path_buf();
+    validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, user)?;
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => cursor.push(part),
+            _ => {
+                return Err(format!(
+                    "executable directory {} contains a non-normal path component",
+                    exe_dir.display()
+                ));
+            }
+        }
+        validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, user)?;
+    }
+    for ancestor in base.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        validate_facade_dir(ancestor, FacadeDirRole::SharedAncestor, user)?;
+    }
+    Ok(())
+}
+
+/// The implicit executable-adjacent lookup, separated from
+/// `std::env::current_exe` so tests can exercise hostile layouts locally.
+/// Only candidates with a manifest are considered; a candidate that exists
+/// but fails the trust check is a hard error rather than a skip, because
+/// silently searching outward could turn a planted directory into a
+/// surprising fallback to a different installation.
+fn find_facade_near_exe(exe: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(exe_dir) = exe.parent() else {
+        return Ok(None);
+    };
+    if !exe_dir.is_absolute()
+        || exe_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Ok(None);
+    }
+    for base in exe_dir.ancestors() {
+        let candidate = base.join("facade");
+        if candidate.join("manifest.json").is_file() {
+            validate_facade_candidate(&candidate, base, exe_dir)?;
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
 }
 
 fn check_facade_dir(dir: &Path) -> Result<Option<PathBuf>, LocalError> {
@@ -2168,6 +2446,255 @@ mod tests {
         assert!(!sig.contains_key(".open-next/.env"));
         assert!(!sig.keys().any(|k| k.starts_with(".next")));
         assert!(watch_signature(&dir, &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_exe_facade_tree(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let repo = root.join("repo");
+        let exe_dir = repo.join("target/debug");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("of");
+        std::fs::write(&exe, "fake executable").unwrap();
+        let facade = repo.join("facade");
+        std::fs::create_dir_all(&facade).unwrap();
+        std::fs::write(facade.join("manifest.json"), "{}").unwrap();
+        (exe, facade, repo)
+    }
+
+    #[test]
+    fn facade_trust_rules_cover_owner_mode_and_symlinks() {
+        let euid = 1234;
+        const PRIVATE_GID: u32 = 1234;
+        const OTHER_GID: u32 = 100;
+        let user = FacadeUser {
+            euid,
+            private_gid: Some(PRIVATE_GID),
+        };
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::Leaf
+            ),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid + 1,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::Leaf
+            ),
+            Some("is owned by another user")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                OTHER_GID,
+                0o775,
+                user,
+                FacadeDirRole::OwnedPath
+            ),
+            Some("is group- or world-writable")
+        );
+        // Group write is fine only when the group is this user's private
+        // group; world write never is.
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                PRIVATE_GID,
+                0o775,
+                user,
+                FacadeDirRole::OwnedPath
+            ),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                PRIVATE_GID,
+                0o775,
+                FacadeUser {
+                    private_gid: None,
+                    ..user
+                },
+                FacadeDirRole::Leaf
+            ),
+            Some("is group- or world-writable")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                PRIVATE_GID,
+                0o777,
+                user,
+                FacadeDirRole::Leaf
+            ),
+            Some("is group- or world-writable")
+        );
+        // Root-owned system directories are valid shared ancestors, as is
+        // a sticky shared directory; a non-sticky writable one is not.
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                0,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                0,
+                OTHER_GID,
+                0o1777,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                0,
+                OTHER_GID,
+                0o777,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
+            Some("is group- or world-writable without the sticky bit")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid + 1,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
+            Some("is owned by another user")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                false,
+                true,
+                euid,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::Leaf
+            ),
+            Some("is a symlink")
+        );
+    }
+
+    /// The private-group lookup reads the real account databases; it must
+    /// fail closed for an unknown uid and, for this user, return either
+    /// nothing or the primary group.
+    #[test]
+    fn user_private_group_is_the_primary_group_or_none() {
+        assert_eq!(user_private_group(u32::MAX - 7), None);
+        let euid = current_euid();
+        if let Some(gid) = user_private_group(euid) {
+            // SAFETY: getegid(2) has no preconditions and cannot fail.
+            let egid = unsafe { libc::getegid() };
+            assert_eq!(gid, egid, "private group must be the primary group");
+        }
+    }
+
+    #[test]
+    fn exe_facade_search_accepts_a_user_owned_checkout() {
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let (exe, facade, _repo) = fake_exe_facade_tree(&root);
+        assert_eq!(find_facade_near_exe(&exe).unwrap(), Some(facade));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression for #622's untrusted-search-path finding: a facade found
+    /// through the executable's ancestors is never handed to init when a
+    /// directory in the private path span can be written by another local
+    /// principal. The fixture is local and uses only this user's files.
+    #[test]
+    fn exe_facade_search_refuses_writable_checkout_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let (exe, facade, repo) = fake_exe_facade_tree(&root);
+
+        // Even the sticky shape of `/tmp` is too shared when it is the
+        // private span itself: another user could create the facade entry
+        // there before the victim did.
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(
+            err.contains("group- or world-writable"),
+            "sticky writable repo must refuse: {err}"
+        );
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::set_permissions(&facade, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(
+            err.contains("group- or world-writable"),
+            "writable facade must refuse: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The private span alone is not enough: a writable ancestor above it
+    /// could otherwise rename the whole checkout after validation. Sticky
+    /// shared roots are allowed, but non-sticky writable ones fail closed.
+    #[test]
+    fn exe_facade_search_refuses_a_writable_shared_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let shared = root.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let (exe, _facade, _repo) = fake_exe_facade_tree(&shared);
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(
+            err.contains("without the sticky bit"),
+            "writable shared ancestor must refuse: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exe_facade_search_refuses_a_symlinked_candidate() {
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let (exe, facade, _repo) = fake_exe_facade_tree(&root);
+        let real = root.join("real-facade");
+        std::fs::rename(&facade, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &facade).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(err.contains("symlink"), "symlink must refuse: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

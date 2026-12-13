@@ -716,6 +716,112 @@ fn resealed_cron_expressions_must_match_the_desired_state_grammar() {
     }
 }
 
+// Admission must apply the same htmlHandling/notFoundHandling allowed sets
+// the producer and the plane pre-upload validator enforce. The untrusted
+// producer controls both the asset manifest bytes and the typed copies in
+// manifest.json, so equality between them is not sufficient: each case
+// below rewrites both copies consistently and reseals the artifact, leaving
+// set membership as the only reason to refuse. Each case rebuilds the
+// artifact from a local dummy worker; no deployed endpoint or identity is
+// involved.
+#[test]
+fn resealed_asset_handling_values_must_be_in_the_allowed_sets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    fs::create_dir_all(worker.join("public")).unwrap();
+    fs::write(
+        worker.join("of.toml"),
+        r#"name = "assets-artifact"
+mainModule = "index.js"
+compatibilityDate = "2026-01-01"
+
+[assets]
+dir = "public"
+binding = "SITE"
+"#,
+    )
+    .unwrap();
+    fs::write(worker.join("index.js"), "export default {}\n").unwrap();
+    fs::write(worker.join("public/index.html"), "<h1>hi</h1>\n").unwrap();
+    let out = tmp.path().join("artifact");
+    build(&worker, &out);
+    verify_openflare_artifact(&out).unwrap();
+
+    let manifest_bytes = fs::read(out.join("manifest.json")).unwrap();
+    let original: ArtifactManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let original_asset_path = original.assets.as_ref().unwrap().manifest.path.clone();
+    let original_asset_bytes = fs::read(out.join(&original_asset_path)).unwrap();
+
+    for (case, html_handling, not_found_handling, expected_error) in [
+        (
+            "accepted-non-default",
+            "drop-trailing-slash",
+            "404-page",
+            None,
+        ),
+        (
+            "invalid-html-handling",
+            "bogus-mode",
+            "none",
+            Some("asset manifest htmlHandling is invalid"),
+        ),
+        (
+            "uppercase-html-handling",
+            "AUTO-TRAILING-SLASH",
+            "none",
+            Some("asset manifest htmlHandling is invalid"),
+        ),
+        (
+            "empty-html-handling",
+            "",
+            "none",
+            Some("asset manifest htmlHandling is invalid"),
+        ),
+        (
+            "invalid-not-found-handling",
+            "none",
+            "bogus-mode",
+            Some("asset manifest notFoundHandling is invalid"),
+        ),
+        (
+            "empty-not-found-handling",
+            "none",
+            "",
+            Some("asset manifest notFoundHandling is invalid"),
+        ),
+    ] {
+        let dir = tmp.path().join(case);
+        copy_dir(&out, &dir);
+        let mut manifest: ArtifactManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        let mut asset_value: Value = serde_json::from_slice(&original_asset_bytes).unwrap();
+        asset_value["htmlHandling"] = serde_json::json!(html_handling);
+        asset_value["notFoundHandling"] = serde_json::json!(not_found_handling);
+        let asset_bytes = canonical_bytes(&asset_value);
+        let digest = hex::encode(sha2::Sha256::digest(&asset_bytes));
+        fs::remove_file(dir.join(&original_asset_path)).unwrap();
+        let new_path = format!("assets/manifests/{digest}");
+        fs::write(dir.join(&new_path), &asset_bytes).unwrap();
+        let am = &mut manifest.assets.as_mut().unwrap().manifest;
+        am.path = new_path;
+        am.sha256 = digest;
+        am.size = asset_bytes.len() as u64;
+        am.html_handling = html_handling.to_string();
+        am.not_found_handling = not_found_handling.to_string();
+        reseal_manifest(&dir, &mut manifest);
+
+        match expected_error {
+            None => {
+                verify_openflare_artifact(&dir)
+                    .unwrap_or_else(|e| panic!("{case}: valid handling values rejected: {e}"));
+            }
+            Some(expected) => {
+                let err = verify_openflare_artifact(&dir).unwrap_err();
+                assert!(err.contains(expected), "{case}: {err}");
+            }
+        }
+    }
+}
+
 #[test]
 fn wrangler_default_bundling_produces_one_canonical_bundle_when_bundler_is_available() {
     let tmp = tempfile::tempdir().unwrap();

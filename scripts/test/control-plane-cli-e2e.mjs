@@ -2561,7 +2561,7 @@ new_classes=["KvCounter"]
         },
         stageLogs: [
           { attempt: 1, stage: 'prepare', truncated: false, createdAt: '2026-12-10T03:00:01.000Z', stdout: 'prepared context\n', stderr: '' },
-          { attempt: 1, stage: 'build', truncated: true, createdAt: '2026-12-10T03:00:02.000Z', stdout: 'installing dependencies\nAuthorization: [redacted]\n', stderr: 'warning: cache miss\n' },
+          { attempt: 1, stage: 'build', truncated: true, createdAt: '2026-12-10T03:00:02.000Z', stdout: 'installing dependencies\n\u001b[31mred build output\u001b[0m\nAuthorization: [redacted]\n', stderr: 'warning: cache miss\u0007\n\u009b2Kcleared\n' },
           { attempt: 1, stage: 'push', truncated: false, createdAt: '2026-12-10T03:00:03.000Z', stdout: 'pushed image\n', stderr: '' },
         ],
       },
@@ -2638,6 +2638,10 @@ new_classes=["KvCounter"]
     assert.match(buildLog, /==> attempt 1 build \(truncated\)/)
     assert.match(buildLog, /installing dependencies/)
     assert.match(buildLog, /warning: cache miss/)
+    assert.ok(buildLog.includes('\\u{1b}[31mred build output\\u{1b}[0m'))
+    assert.ok(buildLog.includes('warning: cache miss\\u{7}'))
+    assert.ok(buildLog.includes('\\u{9b}2Kcleared'))
+    assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(buildLog), JSON.stringify(buildLog))
     assert.match(buildLog, /==> attempt 1 push/)
     assert.match(buildLog, /pushed image/)
     const followedLog = await run(['containers', 'builds', 'logs', 'web', succeededBuildId, '--follow', '--profile', 'e2e'])

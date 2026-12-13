@@ -41,7 +41,13 @@
 //! (fail closed on foreign, symlinked or wrongly-moded pre-creation
 //! in the shared `/tmp`); a marker file pins the owning root so a
 //! hash collision fails loudly instead of crossing two projects'
-//! IPC. Standalone/dev children run as the invoking user (isolation
+//! IPC. Dial/read paths revalidate the same invariants before
+//! connecting or trusting any file under the base
+//! ([`SockTree::paths_checked`]): the base name is deterministic, so
+//! another local user could otherwise squat it while the real base
+//! is absent and harvest the management bearer token (or forge
+//! status/health answers) through a socket planted there.
+//! Standalone/dev children run as the invoking user (isolation
 //! is a platform-cell feature), so a `0700` base is traversable by
 //! every child that needs it.
 
@@ -88,8 +94,11 @@ enum Base {
 
 /// The resolved socket layout for one state root. Obtain it with
 /// [`SockTree::resolve`] on setup paths (init/dev/serve — validates
-/// and creates the runtime base) or [`SockTree::paths`] on pure
-/// dial/read paths (no creation, same deterministic answer).
+/// and creates the runtime base), [`SockTree::paths_checked`] on
+/// dial/read paths (no creation, but revalidates an existing
+/// relocated base before anything under it is trusted), or
+/// [`SockTree::paths`] only for pure render/bind-after-`resolve`
+/// derivations that never connect or read through the result.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SockTree {
     base: Base,
@@ -238,6 +247,131 @@ fn ensure_runtime_base(base: &Path, canon_root: &Path) -> Result<(), LocalError>
     Ok(())
 }
 
+/// Validate an *existing* relocated runtime base for a dial/read
+/// path — the read-side counterpart of [`ensure_runtime_base`],
+/// without creating anything.
+///
+/// The base name is a deterministic function of the uid and the
+/// canonical root, so another local user can pre-create it while
+/// the real base is absent and plant a management socket (or a
+/// forged `host-status.json`) there. Before a caller connects to
+/// `<base>/m/of.sock` — let alone sends it the management bearer
+/// token — or reads any file under `<base>`, require:
+///
+/// - the base exists and `lstat` shows a real directory (never a
+///   symlink, never a non-directory);
+/// - [`of_securefs::validate_secure_dir`]: opened without following
+///   symlinks, owned by our euid, mode `0700` — a foreign or
+///   wrongly-moded pre-creation fails here even if the attacker
+///   planted a plausible-looking marker inside it;
+/// - the `.of-root` marker is a regular file (not a symlink)
+///   naming this exact canonical root.
+///
+/// An absent base is reported under the distinct
+/// `"socket runtime dir missing"` op so callers can surface it as
+/// "not running" instead of "untrusted". A validated base is `0700`
+/// and euid-owned under the sticky `/tmp`, so no other local user
+/// can swap its contents between this check and the connect/read
+/// that immediately follows it.
+fn validate_runtime_base(base: &Path, canon_root: &Path) -> Result<(), LocalError> {
+    match std::fs::symlink_metadata(base) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            return Err(LocalError::Op(
+                "socket runtime dir",
+                format!(
+                    "{} exists and is not a real directory -- refusing to trust it",
+                    base.display()
+                ),
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LocalError::Op(
+                "socket runtime dir missing",
+                format!(
+                    "{} does not exist -- refusing to dial or trust files under an \
+                     unvalidated runtime base; start `of serve` (or re-run setup) \
+                     for this root first",
+                    base.display()
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err(LocalError::Op(
+                "socket runtime dir",
+                format!(
+                    "cannot inspect {} ({e}) -- refusing to trust it",
+                    base.display()
+                ),
+            ));
+        }
+    }
+    of_securefs::validate_secure_dir(base).map_err(|e| {
+        LocalError::Op(
+            "socket runtime dir",
+            format!(
+                "{} is not a private directory owned by this user ({e}) -- refusing \
+                 to trust it; another local user may occupy it",
+                base.display()
+            ),
+        )
+    })?;
+    let marker = base.join(MARKER);
+    match std::fs::symlink_metadata(&marker) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_file() => {}
+        Ok(_) => {
+            return Err(LocalError::Op(
+                "socket runtime dir",
+                format!(
+                    "{} is not a regular file -- refusing to trust {}",
+                    marker.display(),
+                    base.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(LocalError::Op(
+                "socket runtime dir",
+                format!(
+                    "{} is missing its {MARKER} marker -- refusing to trust it; \
+                     re-run setup (`of serve` or `of init`) for this root",
+                    base.display()
+                ),
+            ));
+        }
+        Err(e) => {
+            return Err(LocalError::Op(
+                "socket runtime dir",
+                format!(
+                    "cannot inspect {} ({e}) -- refusing to trust {}",
+                    marker.display(),
+                    base.display()
+                ),
+            ));
+        }
+    }
+    let want = canon_root.to_string_lossy().into_owned();
+    match std::fs::read_to_string(&marker) {
+        Ok(existing) if existing == want => Ok(()),
+        Ok(existing) => Err(LocalError::Op(
+            "socket runtime dir",
+            format!(
+                "{} is pinned to a different root ({existing:?} vs {want:?}) -- \
+                 refusing to trust it; a hash collision or a planted directory",
+                base.display()
+            ),
+        )),
+        Err(e) => Err(LocalError::Op(
+            "socket runtime dir",
+            format!(
+                "cannot read {} ({e}) -- refusing to trust {}",
+                marker.display(),
+                base.display()
+            ),
+        )),
+    }
+}
+
 impl SockTree {
     /// Setup-path resolution — measure the root, and when relocation
     /// triggers, validate/create the runtime base and verify even the
@@ -264,10 +398,12 @@ impl SockTree {
     }
 
     /// Pure resolution — the same answer [`SockTree::resolve`] gives
-    /// but with no validation, creation or verification. Dial/read
-    /// consumers (`of status`, `of health`, the management-client
-    /// half of every op) use this: when serve is down the socket is
-    /// simply absent, exactly as in the un-relocated layout.
+    /// but with no validation, creation or verification. Only for
+    /// render/bind-after-`resolve` derivations and tests: it must
+    /// never be used to connect to, or read files from, a relocated
+    /// base, because the deterministic name in the shared `/tmp`
+    /// can be squatted by another local user while the real base is
+    /// absent (see [`SockTree::paths_checked`]).
     pub fn paths(root: &Path) -> Self {
         let base = if needs_relocation(root) {
             Base::Relocated(runtime_base_for(root))
@@ -275,6 +411,31 @@ impl SockTree {
             Base::Root
         };
         Self { base }
+    }
+
+    /// Dial/read resolution — the same deterministic answer as
+    /// [`SockTree::paths`], but when the layout is relocated the
+    /// existing runtime base is first validated exactly as setup
+    /// validates it (real dir, euid-owned, `0700`, `.of-root`
+    /// marker naming this root; see `validate_runtime_base`).
+    /// Nothing is created: an absent base fails with the distinct
+    /// `"socket runtime dir missing"` op, and an unvalidated one
+    /// (foreign, symlinked, wrongly-moded, markerless or pinned to
+    /// another root) fails closed.
+    ///
+    /// Every consumer that connects to a socket under the base —
+    /// above all `of health`/`of metrics`, which send the
+    /// management bearer token — or reads a file under it (`of
+    /// status` reading `host-status.json`) must use this and must
+    /// not act on the derived paths when it errors. In the
+    /// un-relocated layout there is no shared-`/tmp` base to
+    /// validate and this is exactly [`SockTree::paths`].
+    pub fn paths_checked(root: &Path) -> Result<Self, LocalError> {
+        let tree = Self::paths(root);
+        if let Base::Relocated(base) = &tree.base {
+            validate_runtime_base(base, &canonical_root(root))?;
+        }
+        Ok(tree)
     }
 
     /// True when this root's sockets live in the short runtime base.
@@ -352,12 +513,16 @@ mod tests {
         assert!(!needs_relocation(&short_root()));
         let tree = SockTree::paths(&short_root());
         assert!(!tree.relocated());
-        assert_eq!(tree.work_dir(&short_root()), short_root().join("work"));
+        // Root-relative paths use the canonical spelling (on macOS
+        // `/tmp` canonicalizes to `/private/tmp`, even for a root
+        // that does not exist yet).
+        let canon = canonical_root(&short_root());
+        assert_eq!(tree.work_dir(&short_root()), canon.join("work"));
         assert_eq!(
             tree.listeners_dir(&short_root()),
-            short_root().join("provider/listeners")
+            canon.join("provider/listeners")
         );
-        assert_eq!(tree.mgmt_sock_dir(&short_root()), short_root().join("mgmt"));
+        assert_eq!(tree.mgmt_sock_dir(&short_root()), canon.join("mgmt"));
     }
 
     #[test]
@@ -522,6 +687,97 @@ mod tests {
         assert!(msg.contains("socket path budget"), "{msg}");
         let base = runtime_base_for(&root);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #599 regression: the dial/read path must not trust a
+    /// relocated base another local user squatted in the shared
+    /// `/tmp`. Simulate the squat with the levers a different uid
+    /// would leave behind (absent, then wrong mode, then `0700`
+    /// without/with a wrong or symlinked marker) and require
+    /// `paths_checked` to refuse each one before any caller could
+    /// connect or read under the base. A same-uid test cannot forge
+    /// a foreign uid, so wrong mode / missing marker stand in for
+    /// the ownership failure `validate_secure_dir` also enforces.
+    #[test]
+    fn paths_checked_refuses_unvalidated_relocated_base() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = match of_securefs::ShortRoot::new("ofsockd") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(&root).unwrap();
+        let base = runtime_base_for(&root);
+        assert!(needs_relocation(&root));
+        if base.exists() {
+            eprintln!("SKIP: runtime base already exists");
+            return;
+        }
+        // Absent (serve never ran, or /tmp was cleaned): a distinct
+        // "missing" error, still a refusal to trust the path.
+        let err = SockTree::paths_checked(&root).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("socket runtime dir missing"), "{msg}");
+        assert!(msg.contains("does not exist"), "{msg}");
+        // Squatted with a loose mode: refused by the secure-dir
+        // validation (wrong mode), marker or not.
+        std::fs::create_dir_all(base.join("m")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = SockTree::paths_checked(&root).unwrap_err();
+        let msg = format!("{err}");
+        assert!(
+            msg.contains("socket runtime dir") && msg.contains("wrong mode"),
+            "{msg}"
+        );
+        // Private mode but no marker pinning this root: refused.
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let err = SockTree::paths_checked(&root).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("marker"), "{msg}");
+        // A marker naming a different root (hash collision or a
+        // plant with a guessed marker): refused.
+        std::fs::write(base.join(MARKER), "/some/other/root").unwrap();
+        let err = SockTree::paths_checked(&root).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("different root"), "{msg}");
+        // A symlinked marker is never followed, even when its
+        // target names this root.
+        let target = guard.path().join("marker-target");
+        std::fs::write(&target, canonical_root(&root).to_string_lossy().as_bytes()).unwrap();
+        std::fs::remove_file(base.join(MARKER)).unwrap();
+        std::os::unix::fs::symlink(&target, base.join(MARKER)).unwrap();
+        let err = SockTree::paths_checked(&root).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("not a regular file"), "{msg}");
+        let _ = std::fs::remove_dir_all(&base);
+        // The base itself as a symlink: refused at lstat.
+        let squat_target = guard.path().join("squat-target");
+        std::fs::create_dir_all(&squat_target).unwrap();
+        std::os::unix::fs::symlink(&squat_target, &base).unwrap();
+        let err = SockTree::paths_checked(&root).unwrap_err();
+        let msg = format!("{err}");
+        assert!(msg.contains("not a real directory"), "{msg}");
+        let _ = std::fs::remove_file(&base);
+        // The legitimate setup-created shape passes unchanged.
+        let tree = SockTree::resolve(&root, "local").unwrap();
+        assert!(tree.relocated());
+        let checked = SockTree::paths_checked(&root).unwrap();
+        assert_eq!(checked, tree);
+        assert_eq!(checked.mgmt_sock_dir(&root), base.join("m"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn paths_checked_accepts_short_root() {
+        let tree = SockTree::paths_checked(&short_root()).unwrap();
+        assert!(!tree.relocated());
+        assert_eq!(
+            tree.work_dir(&short_root()),
+            canonical_root(&short_root()).join("work")
+        );
     }
 
     #[test]

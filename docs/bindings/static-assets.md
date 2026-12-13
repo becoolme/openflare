@@ -216,7 +216,13 @@ content may have pre-existed or may be shared by another concurrent deploy.
 - `run_worker_first`: `true`/`false` or a list of `/`-prefixed globs
   with `!` asset-first exclusions — at most 100 rules × 100 bytes, no
   duplicates, at least one non-`!` rule (validated identically in the
-  packer and the snapshot validator).
+  packer and the snapshot validator). Rules match the normalized
+  (percent-decoded, slash-collapsed) request pathname — the same path
+  the manifest lookup uses — so `/ad%6din/x` and `//admin/x` get the
+  same decision as `/admin/x`. A worker rule also matches the raw
+  pathname (a rule written with a literal `%` escape keeps invoking the
+  Worker), and a path that does not normalize (for example one that
+  decodes to a `\` or NUL byte) always runs the Worker.
 - Routing defaults differ by config source: a wrangler-family deploy
   behaves like Cloudflare (assets-first, `run_worker_first` overrides);
   native `of.toml` defaults to worker-first unless `assetsFirst = true`

@@ -8,13 +8,23 @@
 //!
 //! The baseline advances before the report is pushed (same as pod deltas), so a
 //! failed push loses that window's delta.
+//!
+//! Like `status.json`, `usage.json` is bounded: a file over [`MAX_USAGE_BYTES`]
+//! is ignored (logged, never parsed), so a corrupt or hostile file cannot make
+//! the controller allocate memory proportional to its size.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 
 /// File name the agent writes inside the standalone dir.
 pub const USAGE_FILE: &str = "usage.json";
+/// Hard cap on `usage.json`; larger files are ignored.
+///
+/// One instance is a few hundred bytes, so this holds far more than
+/// [`MAX_CONTAINERS`] entries while keeping a bad file from exhausting memory.
+pub const MAX_USAGE_BYTES: usize = 4 * 1024 * 1024;
 /// 3 × the agent sampling interval; older files are not reported.
 pub const STALE_AFTER_MS: i64 = 90_000;
 /// Control-plane cap on `containers` per report.
@@ -114,7 +124,7 @@ impl ContainerUsageReader {
     }
 
     pub fn read(&mut self, now_ms: i64) -> Vec<ContainerUsageReport> {
-        let Ok(bytes) = std::fs::read(self.dir.join(USAGE_FILE)) else {
+        let Some(bytes) = read_usage_file(&self.dir.join(USAGE_FILE)) else {
             return Vec::new();
         };
         let Ok(file) = serde_json::from_slice::<UsageFile>(&bytes) else {
@@ -171,6 +181,32 @@ impl ContainerUsageReader {
         }
         out
     }
+}
+
+/// Read `usage.json` with a hard cap. Missing, unreadable, or oversize files
+/// yield `None`; the caller treats every such case as "no usage this tick".
+fn read_usage_file(path: &Path) -> Option<Vec<u8>> {
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            tracing::warn!(error = %e, "usage.json open failed");
+            return None;
+        }
+    };
+    let mut bytes = Vec::new();
+    if let Err(e) = file
+        .take(MAX_USAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+    {
+        tracing::warn!(error = %e, "usage.json read failed");
+        return None;
+    }
+    if bytes.len() > MAX_USAGE_BYTES {
+        tracing::warn!(cap = MAX_USAGE_BYTES, "usage.json too large; ignoring");
+        return None;
+    }
+    Some(bytes)
 }
 
 #[cfg(test)]
@@ -308,6 +344,24 @@ mod tests {
         put(&dir, r#"{"sampledAtMs": 1000, "instances": [{"tenan"#);
         assert!(reader.read(1000).is_empty());
         put(&dir, &file(1000, "d1", 1, 1));
+        assert_eq!(reader.read(1000).len(), 1);
+    }
+
+    #[test]
+    fn oversize_usage_file_is_ignored() {
+        let (dir, mut reader) = setup();
+        // Valid JSON padded with JSON whitespace: this file would parse, so the
+        // test exercises the size bound and not the parser's error path.
+        let mut text = file(1000, "d1", 1, 1);
+        text.push_str(&" ".repeat(MAX_USAGE_BYTES + 1 - text.len()));
+        assert_eq!(text.len(), MAX_USAGE_BYTES + 1);
+        put(&dir, &text);
+        assert!(reader.read(1000).is_empty());
+
+        // One byte under the cap is accepted.
+        text.pop();
+        assert_eq!(text.len(), MAX_USAGE_BYTES);
+        put(&dir, &text);
         assert_eq!(reader.read(1000).len(), 1);
     }
 

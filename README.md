@@ -267,10 +267,11 @@ deploys a local project to a remote management endpoint without
 copying it first. The listener is off by default — `of serve`
 enables it with `--mgmt-tcp-listen <addr>
 --mgmt-tcp-token-file <path>` (0600, 64-hex token, bearer auth,
-request-size cap, per-source-IP rate limit). Bind loopback and reach
-it over an SSH tunnel or a TLS-terminating proxy — the API is HTTP
-only. `--secrets-file <f|->` (dotenv), `--var KEY:VALUE`, `--name`,
-and `--dry-run` work in both modes:
+request-size cap, per-source-IP rate limit, connection cap and
+header-read timeout). Bind loopback and reach it over an SSH tunnel or
+a TLS-terminating proxy — the API is HTTP only. `--secrets-file <f|->`
+(dotenv), `--var KEY:VALUE`, `--name`, and `--dry-run` work in both
+modes:
 
 ```sh
 of deploy --root /data --dry-run ./my-worker      # pack + validate only

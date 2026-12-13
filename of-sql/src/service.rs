@@ -6,6 +6,8 @@
 //! HMAC-SHA256 and puts it in `x-of-sql-auth: v1:<ts>:<mac-hex>`.
 //! Covering epoch/seq/query keeps a man-in-the-middle from rewriting resultsFormat and
 //! dedup semantics; the ts window is +-30s (tolerating clock drift), out-of-window requests are rejected, constant-time comparison.
+//! A transfer tenant attribution is appended as a final signed field only when
+//! `x-of-d1-tenant` is present, so the quota key cannot be rewritten either.
 //! `x-of-epoch`/`x-of-seq` are never read before the signature verifies -- these two values are only
 //! trusted after authentication (wire.rs `trusted_ctx_from_headers`).
 //!
@@ -536,7 +538,9 @@ impl ServiceAuth {
         Self { secret }
     }
 
-    /// The signed message (epoch/seq default to `-`).
+    /// The signed message (epoch/seq default to `-`). A tenant attribution
+    /// is appended only when the caller actually sends that header, keeping
+    /// the legacy signed surface byte-compatible for every non-transfer route.
     fn message(
         ts: i64,
         method: &str,
@@ -544,8 +548,13 @@ impl ServiceAuth {
         body_sha256_hex: &str,
         epoch: &str,
         seq: &str,
+        tenant: Option<&str>,
     ) -> String {
-        format!("{ts}|{method}|{path_query}|{body_sha256_hex}|{epoch}|{seq}")
+        let base = format!("{ts}|{method}|{path_query}|{body_sha256_hex}|{epoch}|{seq}");
+        match tenant {
+            Some(t) => format!("{base}|{t}"),
+            None => base,
+        }
     }
 
     /// Client signing: `v1:<ts>:<mac64>`. `epoch`/`seq` are the header values about to be sent
@@ -558,6 +567,21 @@ impl ServiceAuth {
         epoch: Option<u64>,
         seq: Option<u64>,
     ) -> String {
+        self.sign_with_tenant(method, path_query, body, epoch, seq, None)
+    }
+
+    /// Client signing with a tenant attribution header. The tenant is part
+    /// of the MAC, so a proxy cannot retarget a transfer job to another
+    /// tenant's quota without invalidating the request.
+    pub fn sign_with_tenant(
+        &self,
+        method: &str,
+        path_query: &str,
+        body: &[u8],
+        epoch: Option<u64>,
+        seq: Option<u64>,
+        tenant: Option<&str>,
+    ) -> String {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -566,7 +590,7 @@ impl ServiceAuth {
         let s = seq.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
         let m = mac(
             &self.secret,
-            &Self::message(ts, method, path_query, &body_sha_hex(body), &e, &s),
+            &Self::message(ts, method, path_query, &body_sha_hex(body), &e, &s, tenant),
         );
         format!("v1:{ts}:{}", hex::encode(m))
     }
@@ -625,9 +649,12 @@ impl ServiceAuth {
             .get(crate::wire::SEQ_HEADER)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("-");
+        let tenant = headers
+            .get(crate::wire::TRANSFER_TENANT_HEADER)
+            .and_then(|v| v.to_str().ok());
         let actual = mac(
             &self.secret,
-            &Self::message(ts, method.as_str(), path_query, body_sha256_hex, epoch, seq),
+            &Self::message(ts, method.as_str(), path_query, body_sha256_hex, epoch, seq, tenant),
         );
         let mut diff = 0u8;
         for (a, b) in actual.iter().zip(expected.iter()) {

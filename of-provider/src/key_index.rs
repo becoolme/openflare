@@ -225,21 +225,38 @@ impl Index {
             .map_err(sqlite_io)
     }
 
-    /// Drop the row for `key` only while it still carries the expiry a
-    /// reader observed — a concurrent put that rewrote the key keeps its
-    /// fresh row.
-    pub(crate) fn remove_if_expiry(
-        &self,
-        key: &[u8],
-        expires_at_ms: Option<i64>,
-    ) -> io::Result<()> {
-        self.conn
-            .execute(
-                "DELETE FROM entries WHERE key = ?1 AND expires_at_ms IS ?2",
-                params![key, expires_at_ms],
-            )
+    /// Drop the row for `key` only when `still_stale` re-confirms it
+    /// under the namespace write lock.
+    ///
+    /// The caller observed the entry missing or expired through a
+    /// lock-free read; by the time cleanup runs a concurrent `put` may
+    /// have rewritten the same key — with the same expiry, which for a
+    /// persistent key is `NULL` for every rewrite — so matching on the
+    /// expiry (as a bare `DELETE`) cannot tell a stale row from a fresh
+    /// one. Holding `BEGIN IMMEDIATE` while the entry file is re-read
+    /// serializes the decision with `put`/`delete`: a rewrite that
+    /// completed before the lock is seen by the re-read and keeps its
+    /// row, and a rewrite that starts afterwards waits for the commit.
+    ///
+    /// Best-effort like the other read-path reclaim: a lock wait over
+    /// [`RECLAIM_BUSY_TIMEOUT`] fails the cleanup and the next `list`
+    /// (or the sweep, for expired rows) retries it.
+    pub(crate) fn remove_if_stale<F>(&mut self, key: &[u8], still_stale: F) -> io::Result<bool>
+    where
+        F: FnOnce() -> io::Result<bool>,
+    {
+        self.fail_fast_locks()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_io)?;
-        Ok(())
+        if !still_stale()? {
+            return Ok(false);
+        }
+        tx.execute("DELETE FROM entries WHERE key = ?1", params![key])
+            .map_err(sqlite_io)?;
+        tx.commit().map_err(sqlite_io)?;
+        Ok(true)
     }
 
     /// Keys in `[prefix, prefix||0xFF)` strictly after `after` together

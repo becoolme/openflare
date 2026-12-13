@@ -61,8 +61,10 @@ pub struct ServeOptions {
 /// `of deploy --url`. Deliberately flag-only (never a config-file
 /// default): an operator must opt in per process, bind defaults to
 /// loopback, auth uses a SEPARATE 0600 token file from the unix
-/// socket's `mgmt/token`, bodies are capped, and sources are
-/// rate-limited. The unix socket's security is never lowered.
+/// socket's `mgmt/token`, bodies are capped, sources are
+/// rate-limited, and the listener bounds pre-auth work with a
+/// connection cap and a header-read timeout (see
+/// [`crate::mgmt_tcp`]). The unix socket's security is never lowered.
 #[derive(Clone, Debug)]
 pub struct MgmtTcpOptions {
     /// Bind address — `127.0.0.1:…` unless the operator explicitly
@@ -128,12 +130,12 @@ pub async fn run(root: &Path, opts: &ServeOptions) -> Result<(), LocalError> {
                 .map_err(|_| LocalError::Layout("mgmt tcp bind"))?;
             let tcp_router =
                 crate::mgmt::tcp_router(api.clone(), token, crate::mgmt::RateLimit::new());
+            // Bounded pre-auth surface: connection cap + header-read
+            // timeout (issue #597) — `axum::serve` alone accepts and
+            // serves every connection without either bound.
+            let limits = crate::mgmt_tcp::TcpLimits::default();
             Some(tokio::task::spawn(async move {
-                let _ = axum::serve(
-                    tcp_listener,
-                    tcp_router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-                )
-                .await;
+                crate::mgmt_tcp::serve(tcp_listener, tcp_router, limits).await;
             }))
         }
         None => None,

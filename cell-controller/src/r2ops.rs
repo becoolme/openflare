@@ -697,6 +697,7 @@ mod tests {
             kind: kind.into(),
             worker_id: String::new(),
             payload,
+            tenant_id: None,
             expires_at: None,
         }
     }

@@ -675,6 +675,23 @@ pub(crate) struct TailConsumerToml {
     pub(crate) service: String,
 }
 
+/// Allowed `htmlHandling` values in an assets manifest. The first entry
+/// is the default applied when the config omits the field. Shared by the
+/// producer ([`scan_assets_dir`]), the plane pre-upload validator, and
+/// the artifact verifier so the sets cannot drift apart.
+pub(crate) const ALLOWED_HTML_HANDLING: [&str; 4] = [
+    "auto-trailing-slash",
+    "force-trailing-slash",
+    "drop-trailing-slash",
+    "none",
+];
+
+/// Allowed `notFoundHandling` values in an assets manifest. The first
+/// entry is the default applied when the config omits the field. See
+/// [`ALLOWED_HTML_HANDLING`] for why this set is shared.
+pub(crate) const ALLOWED_NOT_FOUND_HANDLING: [&str; 3] =
+    ["none", "404-page", "single-page-application"];
+
 /// T21: `[assets]` — static-assets directory packed at deploy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1022,19 +1039,8 @@ fn scan_assets_dir(
             Some(_) => Err(LocalError::Worker("assets handling")),
         }
     };
-    let html_handling = valid_handling(
-        &assets.html_handling,
-        &[
-            "auto-trailing-slash",
-            "force-trailing-slash",
-            "drop-trailing-slash",
-            "none",
-        ],
-    )?;
-    let not_found = valid_handling(
-        &assets.not_found_handling,
-        &["none", "404-page", "single-page-application"],
-    )?;
+    let html_handling = valid_handling(&assets.html_handling, &ALLOWED_HTML_HANDLING)?;
+    let not_found = valid_handling(&assets.not_found_handling, &ALLOWED_NOT_FOUND_HANDLING)?;
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     let mut stack = vec![dir.clone()];
     while let Some(d) = stack.pop() {

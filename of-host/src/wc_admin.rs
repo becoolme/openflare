@@ -552,4 +552,97 @@ mod tests {
         let (s, _) = call_path("/internal/cache/entry", state, post, Some("secret")).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
     }
+
+    #[tokio::test]
+    async fn entry_store_refuses_request_no_store() {
+        let state = AdminState {
+            store: Arc::new(crate::wc::Store::new()),
+            token: Arc::from("secret"),
+        };
+        let mut lookup = serde_json::json!({
+            "tenantId": "t",
+            "workerId": "w",
+            "versionId": "v1",
+            "entrypoint": "api",
+            "op": "lookup",
+            "method": "GET",
+            "uri": "/x",
+        });
+        let mut stored = lookup.clone();
+        stored["op"] = "store".into();
+        stored["status"] = 200.into();
+        stored["version"] = "HTTP/1.1".into();
+        stored["responseHeaders"] = serde_json::json!([["cache-control", "public, max-age=60"]]);
+        stored["body"] = "aGk=".into();
+        // The client-controlled request directive arrives on the same
+        // header list the shim forwards. Split it over two field lines to
+        // cover the repeated-field form as well.
+        stored["headers"] = serde_json::json!([
+            ["cache-control", "max-age=60"],
+            ["cache-control", "no-store"],
+        ]);
+
+        let (s, _) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            stored.clone(),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(
+            state.store.stats().0,
+            0,
+            "request no-store must be refused before put_tiered"
+        );
+
+        lookup["headers"] = serde_json::json!([]);
+        let (_, body) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            lookup.clone(),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(body["hit"], false, "nothing may be stored: {body}");
+
+        // Without the request directive the response is storable, so the
+        // refusal above is caused by no-store and not by the fixture.
+        stored["headers"] = serde_json::json!([]);
+        let (s, _) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            stored.clone(),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(state.store.stats().0, 1);
+
+        let (_, body) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            lookup.clone(),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(body["hit"], true);
+        assert_eq!(body["body"], "aGk=");
+
+        // A revalidation-only directive still allows storage; only no-store
+        // forbids it. Use a different path so the entry count is unambiguous.
+        let mut no_cache = stored;
+        no_cache["op"] = "store".into();
+        no_cache["headers"] = serde_json::json!([["cache-control", "no-cache"]]);
+        no_cache["uri"] = "/y".into();
+        let (s, _) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            no_cache,
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(state.store.stats().0, 2);
+    }
 }

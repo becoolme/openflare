@@ -2,7 +2,10 @@
 //! `SqlAuthSigner` must be accepted by of-sql's `ServiceAuth::verify`.
 
 use axum::http::{HeaderMap, HeaderValue, Method};
-use of_provider::d1::{D1Client, SqlAuthSigner, SQL_AUTH_HEADER, SQL_EPOCH_HEADER, SQL_SEQ_HEADER};
+use of_provider::d1::{
+    D1Client, SqlAuthSigner, SQL_AUTH_HEADER, SQL_EPOCH_HEADER, SQL_SEQ_HEADER,
+    SQL_TRANSFER_TENANT_HEADER,
+};
 
 #[test]
 fn signer_output_verifies_against_of_sql() {
@@ -78,4 +81,22 @@ fn seq_monotonic_across_client_restart() {
     assert!(sb > sa, "restart seq regressed: {sa} -> {sb}");
     // Strictly increasing within the process.
     assert!(b.next_seq() > sb);
+}
+
+#[test]
+fn tenant_signer_output_verifies_against_of_sql() {
+    let secret = b"shared-secret".to_vec();
+    let signer = SqlAuthSigner::new(secret.clone());
+    let verifier = of_sql::service::ServiceAuth::new(secret);
+    let body = br#"{"jobId":"job-1"}"#;
+    let pq = "/internal/dbs/abcdefghijklmnopqrstuvwxyz/export";
+    let token = signer.sign_with_tenant("POST", pq, body, 0, 0, Some("tenant-a"));
+    let mut h = HeaderMap::new();
+    h.insert(SQL_AUTH_HEADER, HeaderValue::from_str(&token).unwrap());
+    h.insert(SQL_EPOCH_HEADER, HeaderValue::from_static("0"));
+    h.insert(SQL_SEQ_HEADER, HeaderValue::from_static("0"));
+    h.insert(SQL_TRANSFER_TENANT_HEADER, HeaderValue::from_static("tenant-a"));
+    assert!(verifier.verify(&h, &Method::POST, pq, body));
+    h.insert(SQL_TRANSFER_TENANT_HEADER, HeaderValue::from_static("tenant-b"));
+    assert!(!verifier.verify(&h, &Method::POST, pq, body));
 }

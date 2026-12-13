@@ -46,6 +46,17 @@ Optional fields are absent when unavailable. Missing runtime information is
 serialized as `null` inside `meta` when the key is part of that schema; it
 is never invented.
 
+### Control characters
+
+`message`, the string values in `meta`/`fields`, `invocationId` and `outcome`
+are untrusted tenant text. Ingest neutralizes control characters before
+storage: NUL is dropped and every other C0/C1 control (including DEL) is
+replaced with its visible `\u{..}` escape. `\n` and `\t` are kept because
+exception stack traces are multi-line; the CLI renderers escape every
+remaining control, including `\n` and `\t`, so tenant text cannot forge a log
+line or send terminal escape sequences to an operator running `of logs` /
+`of dev`.
+
 ## Outcome and cron metadata
 
 `meta` currently contains:
@@ -281,7 +292,8 @@ GET /api/v1/observability/tail?workers=<team:worker>&level=&status=&q=
 Flags:
 
 - `--format pretty|json` (default `pretty`): human lines or the exact SSE
-  JSON payload per line;
+  JSON payload per line (a safe JSON payload stays byte-exact; ESC/C0/C1
+  control bytes are escaped so a relayed record cannot drive the terminal);
 - `--status <status>`: server-side status filter such as `5xx`;
 - `--search <text>`: server-side text filter (`q`);
 - `--level <level>`: server-side level filter.

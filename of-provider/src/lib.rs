@@ -43,6 +43,7 @@ pub mod pg;
 pub(crate) mod pgmock;
 pub mod pgpool;
 pub mod pgproxy;
+pub mod pgreadonly;
 pub mod pgwire;
 pub mod purge;
 pub mod queue;

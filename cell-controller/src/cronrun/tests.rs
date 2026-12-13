@@ -48,6 +48,7 @@ fn op(id: &str, payload: serde_json::Value, expires_at: Option<i64>) -> CellOp {
         worker_id: "team-a:w1".into(),
         resource_key: String::new(),
         payload,
+        tenant_id: None,
         expires_at,
     }
 }

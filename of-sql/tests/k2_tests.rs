@@ -3,7 +3,9 @@
 //! lease-expiry recovery — mirroring queue_tests.rs coverage.
 
 use of_sql::engine::EngineRegistry;
-use of_sql::k2::{K2Error, SqliteK2Backend, StreamId, BATCH_MAX_RECORDS, LEASE_MS};
+use of_sql::k2::{
+    K2Error, K2Reaper, K2Record, SqliteK2Backend, StreamId, BATCH_MAX_RECORDS, LEASE_MS,
+};
 use of_sql::wire::{self, AppState};
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -684,6 +686,82 @@ async fn retention_reap_removes_expired_records() {
 
     let (records, _coverage) = be.reap(&s).await.unwrap();
     assert_eq!(records, 1);
+}
+
+// Issue #625: no scheduler used to call `reap`, so expired records stayed on
+// disk forever. The periodic reaper must delete them for every stream the
+// registry owns, without any produce/consume request.
+#[tokio::test]
+async fn periodic_reaper_deletes_expired_records() {
+    let tmp = TempDir::new().unwrap();
+    let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+    let clock = Arc::new(of_sql::clock::TestClock::new(1_700_000_000_000));
+    let be = SqliteK2Backend::new(reg.clone()).with_clock(clock.clone());
+    let s = sid();
+    be.configure(&s, "orders", of_sql::k2::RETENTION_MIN_MS)
+        .await
+        .unwrap();
+    be.produce(
+        &s,
+        &[K2Record {
+            content: b"expired".to_vec(),
+            headers: "{}".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    assert_eq!(reg.k2_ids(), vec![s.as_str().to_string()]);
+    clock.advance(of_sql::k2::RETENTION_MIN_MS as u64 + 1);
+
+    let mut reaper = K2Reaper::new(be, reg);
+    let first = reaper.round().await;
+    assert_eq!(first.streams, 1);
+    assert_eq!(first.records, 1, "expired record was not reaped: {first:?}");
+    assert_eq!(first.failures, 0);
+
+    // A second round must find nothing left: the first round physically
+    // deleted the record, so repeated production cannot accumulate it.
+    let second = reaper.round().await;
+    assert_eq!(second.records, 0, "record survived the reap round");
+}
+
+// Issue #625: a round is bounded, so the rotating cursor must cover every
+// registered stream over successive rounds.
+#[tokio::test]
+async fn reaper_rotates_over_streams_beyond_one_round() {
+    let tmp = TempDir::new().unwrap();
+    let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+    let clock = Arc::new(of_sql::clock::TestClock::new(1_700_000_000_000));
+    let be = SqliteK2Backend::new(reg.clone()).with_clock(clock.clone());
+    let stream = |i: u64| StreamId::parse(&format!("{i:032x}")).unwrap();
+    for i in 0..3u64 {
+        let s = stream(i);
+        be.configure(&s, "orders", of_sql::k2::RETENTION_MIN_MS)
+            .await
+            .unwrap();
+        be.produce(
+            &s,
+            &[K2Record {
+                content: b"old".to_vec(),
+                headers: "{}".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    }
+    clock.advance(of_sql::k2::RETENTION_MIN_MS as u64 + 1);
+
+    let mut reaper = K2Reaper::new(be, reg).with_max_streams_per_round(2);
+    let first = reaper.round().await;
+    assert_eq!((first.streams, first.records), (2, 2), "{first:?}");
+    let second = reaper.round().await;
+    assert_eq!(
+        (second.streams, second.records),
+        (2, 1),
+        "the third stream was not reached: {second:?}"
+    );
+    let third = reaper.round().await;
+    assert_eq!(third.records, 0, "reaped records came back: {third:?}");
 }
 
 #[tokio::test]

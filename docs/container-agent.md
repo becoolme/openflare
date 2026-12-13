@@ -1051,7 +1051,13 @@ mismatch, invalid digest shape, capacity overflow, invalid or missing control
 secrets, and tenants without a registered isolation uid remove or refuse the affected tenant
 instead of keeping a stale authority boundary. Descriptor digest changes and
 control-secret content rotation rekey the tenant agent. Descriptor removal
-stops it and removes both sockets. Tenant tasks that exit are restarted on the
+stops it, removes both sockets, and stops the tenant session's running
+containers (best-effort, scoped by the exact session label re-checked
+client-side) so a revoked tenant keeps no unattended workload after its
+agent and reaper are gone. The same session stop runs when a tenant agent
+fails to start or restart, because then no agent owns the session either; a
+successful rekey instead hands the session to the new agent's reaper.
+Tenant tasks that exit are restarted on the
 bounded scan cadence; a hung shutdown is aborted after the configured grace.
 
 When of-host per-tenant uid isolation is enabled, the supervisor must be
@@ -1193,6 +1199,12 @@ invalid state file disables image preparation entirely rather than forgetting
 recorded authority.
 
 ## Changelog
+- 2026-12-13: stop a removed tenant's session containers. Descriptor removal
+  previously stopped only the tenant agent, leaving its running containers
+  executing with no inactivity or lease reaper behind. The supervisor now
+  stops the exact session's running containers on removal and when a tenant
+  agent fails to start or restart, reusing the label-scoped list/stop the
+  firewall quarantine uses.
 - 2026-12-12: isolate container provisioning failures per tenant. A tenant
   whose signed image reference or registry credential provenance cannot be
   validated is now reported and skipped by itself; its previously written

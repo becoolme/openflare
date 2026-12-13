@@ -201,7 +201,10 @@ How the Cloudflare pass works:
   recorded for a retry).
 - `CLOUDFLARE_API_TOKEN` + `CLOUDFLARE_ACCOUNT_ID` are required;
   `WRANGLER` overrides the binary, `CF_STATE`/`CF_SUBDOMAIN` the paths
-  and subdomain fallback.
+  and subdomain fallback. Install the lock-pinned CLI with
+  `npm ci --prefix conformance/cf-tooling --ignore-scripts --no-audit --no-fund`
+  and point `WRANGLER` at `conformance/cf-tooling/node_modules/.bin/wrangler`;
+  install scripts stay disabled so they cannot read the account credentials.
 - Cases report `skipped` (never silently "pass") when they cannot run:
   `case.cloudflare=false` under `--target cloudflare` (e.g.
   `cache-basic` — `caches.default` needs a custom zone, and the case
