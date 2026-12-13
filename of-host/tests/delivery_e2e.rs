@@ -323,7 +323,11 @@ fn ack_statuses(rig: &Rig) -> Vec<String> {
 async fn readyz_waits_for_route_publication() {
     let (mut rig, _dir) = rig(&[worker("w1")], "pod-0").await;
     // Gate off (no ingress attached): ready once the worker serves.
-    let ready = drive(&mut rig, |r| readyz_view(&r.status, &r.registry).ready).await;
+    let ready = drive(&mut rig, |r| {
+        let view = readyz_view(&r.status, &r.registry);
+        view.ready && view.workers.len() == 1 && view.workers[0].ready
+    })
+    .await;
     assert!(ready, "{:?}", readyz_view(&rig.status, &rig.registry));
     let expected = rig
         .registry
