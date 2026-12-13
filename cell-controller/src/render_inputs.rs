@@ -235,6 +235,31 @@ pub struct HttpRenderInputsSource {
     max_body_bytes: usize,
 }
 
+/// Stream the render-inputs response under a hard `cap` and abort as soon as
+/// the cap is crossed, instead of buffering the whole body first (issue #616).
+/// A truthful Content-Length over the cap is refused before any body byte is
+/// read; a missing or lying one is still caught by the streaming bound, so the
+/// peer controls at most `cap` plus one chunk of memory.
+async fn read_render_inputs_body(
+    mut res: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    let declared = res.content_length();
+    if declared.map(|len| len > cap as u64).unwrap_or(false) {
+        return Err("body too large".into());
+    }
+    // Never reserve more than the cap, even for a declared length.
+    let mut body = Vec::with_capacity(declared.unwrap_or(0).min(cap as u64) as usize);
+    while let Some(chunk) = res.chunk().await.map_err(|e| format!("body: {e}"))? {
+        let total = body.len().saturating_add(chunk.len());
+        if total > cap {
+            return Err("body too large".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 fn is_loopback_host(host: &str) -> bool {
     let h = host
         .trim_start_matches('[')
@@ -336,10 +361,7 @@ impl HttpRenderInputsSource {
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = res.bytes().await.map_err(|e| format!("body: {e}"))?;
-        if body.len() > self.max_body_bytes {
-            return Err(format!("body exceeds {} bytes", self.max_body_bytes));
-        }
+        let body = read_render_inputs_body(res, self.max_body_bytes).await?;
         let payload: RenderInputsPayload =
             serde_json::from_slice(&body).map_err(|e| format!("json: {e}"))?;
         payload.validate()?;
