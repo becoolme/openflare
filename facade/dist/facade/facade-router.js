@@ -59,16 +59,18 @@ export class AssetsRouter extends WorkerEntrypoint {
         const hasStaticRouting = cfg.userWorker.length + cfg.assetWorker.length > 0;
         const toUserWorker = async ()=>stripMarker(await env.USER_WORKER.fetch(request));
         const toAssets = async ()=>marked(await env.ASSETS.fetch(request));
+        const rawPath = new URL(request.url).pathname;
+        const pathname = normalizePath(rawPath);
         if (hasStaticRouting) {
-            const pathname = new URL(request.url).pathname;
+            if (pathname === null) return toUserWorker();
             if (globMatch(cfg.assetWorker, pathname)) return toAssets();
-            if (globMatch(cfg.userWorker, pathname)) return toUserWorker();
+            if (globMatch(cfg.userWorker, pathname) || globMatch(cfg.userWorker, rawPath)) {
+                return toUserWorker();
+            }
         }
         if (cfg.invokeAhead) return toUserWorker();
         const method = request.method.toUpperCase();
         if (method !== "GET" && method !== "HEAD") return toUserWorker();
-        const rawPath = new URL(request.url).pathname;
-        const pathname = normalizePath(rawPath);
         if (pathname === null) return toUserWorker();
         const navigate = request.headers.get("sec-fetch-mode") === "navigate";
         const fetchable = await this.#fetchable(request, pathname, rawPath, navigate, hasStaticRouting, cfg.manifestDigest, cfg.basePath);

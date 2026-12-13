@@ -134,17 +134,31 @@ export class AssetsRouter extends WorkerEntrypoint<RouterEnv> {
     const toUserWorker = async () => stripMarker(await env.USER_WORKER.fetch(request));
     const toAssets = async () => marked(await env.ASSETS.fetch(request));
 
+    const rawPath = new URL(request.url).pathname;
+    // The normalized (percent-decoded, slash-collapsed) path is what the
+    // asset side looks up, so routing decisions are made on it too.
+    const pathname = normalizePath(rawPath);
+
     if (hasStaticRouting) {
-      const pathname = new URL(request.url).pathname;
+      // `run_worker_first` rules match the same normalized path the
+      // asset lookup uses, so `/ad%6din/x` or `//admin/x` gets the same
+      // decision as `/admin/x`. A path that does not normalize goes to
+      // the user worker. A user-worker rule also matches the raw path,
+      // so a rule written with a literal `%` escape keeps invoking the
+      // worker; asset-worker rules only match the normalized path.
+      if (pathname === null) return toUserWorker();
       if (globMatch(cfg.assetWorker, pathname)) return toAssets();
-      if (globMatch(cfg.userWorker, pathname)) return toUserWorker();
+      if (
+        globMatch(cfg.userWorker, pathname) ||
+        globMatch(cfg.userWorker, rawPath)
+      ) {
+        return toUserWorker();
+      }
     }
     if (cfg.invokeAhead) return toUserWorker();
 
     const method = request.method.toUpperCase();
     if (method !== "GET" && method !== "HEAD") return toUserWorker();
-    const rawPath = new URL(request.url).pathname;
-    const pathname = normalizePath(rawPath);
     if (pathname === null) return toUserWorker();
     const navigate = request.headers.get("sec-fetch-mode") === "navigate";
 
