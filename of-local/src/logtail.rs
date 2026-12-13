@@ -2,7 +2,9 @@
 //!
 //! The host log hub (`of-host/src/logs.rs`) exposes
 //! `POST /v1/logs/tail` on its loopback/pod control listener —
-//! non-consuming, per-worker, already redacted at ingest. This client
+//! non-consuming, per-worker, already redacted and control-sanitized
+//! at ingest. Rendering escapes any control characters that still
+//! arrive from a peer, as a last line of defense. This client
 //! resolves the `controlListen` address from `config/of-host.toml`
 //! and polls with a `(bootId, nextSeq)` cursor: a host restart resets
 //! the cursor to 0 instead of silently skipping records.

@@ -15,6 +15,11 @@
 //! - **Redaction**: known secret values of the tenant are replaced by
 //!   `[REDACTED]` (exact match, plus JSON-escaped form) BEFORE
 //!   truncation and storage, so a secret never reaches the ring.
+//! - **Control characters**: untrusted tenant text is sanitized at
+//!   ingest (NUL dropped, every other C0/C1 control rewritten to a
+//!   visible `\u{..}` escape; `\n`/`\t` kept for stack traces), so a
+//!   record can neither forge log lines nor drive a terminal when an
+//!   operator tails it.
 //! - **Drain** (`POST /v1/logs/drain`): ack-by-cursor. The caller acks
 //!   the highest `seq` it durably pushed; the hub frees `seq <= ack`
 //!   and returns the next batch. Records carry a `bootId`+`seq`
@@ -397,7 +402,7 @@ fn sanitize_json_attachment(
     use serde_json::Value;
     match value {
         Value::String(s) => {
-            let mut s = redact(&strip_control_nul(s), secrets);
+            let mut s = redact(&sanitize_control(s), secrets);
             let truncated = truncate_utf8(&mut s, string_bytes);
             (Value::String(s), truncated)
         }
@@ -463,7 +468,7 @@ fn sanitize_meta_attachment(
     let (mut out, mut truncated) = sanitize_json_attachment(&value, secrets, 2048);
     if captured {
         if let Some(b) = body {
-            let mut b = redact(&strip_control_nul(&b), secrets);
+            let mut b = redact(&sanitize_control(&b), secrets);
             if truncate_utf8(&mut b, of_config::request_body::HARD_MAX_BYTES as usize) {
                 truncated = true;
             }
@@ -500,8 +505,26 @@ fn norm_kind(kind: &str) -> &'static str {
     }
 }
 
-fn strip_control_nul(s: &str) -> String {
-    s.chars().filter(|c| *c != '\0').collect()
+/// Neutralize control characters in untrusted text before storage.
+///
+/// Tenant `console.log` text can carry arbitrary bytes, including
+/// CR/LF (log-line forgery) and ESC/BEL/OSC (terminal injection when
+/// an operator runs `of logs`). NUL is dropped; every other C0/C1
+/// control (and DEL) becomes its visible `\u{..}` escape so the
+/// evidence is kept and the bytes cannot act on a terminal. `\n` and
+/// `\t` stay because exception stack traces are multi-line; the
+/// renderer escapes those line breaks instead.
+fn sanitize_control(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\0' => {}
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -742,7 +765,7 @@ impl LogHub {
             .unwrap_or_default();
         // Redact BEFORE truncation so a secret straddling the cut
         // cannot leak as a prefix.
-        let mut msg = redact(&strip_control_nul(message), &secrets);
+        let mut msg = redact(&sanitize_control(message), &secrets);
         let mut truncated = truncate_utf8(&mut msg, self.limits.message_bytes);
         let meta = meta.map(|v| {
             let (v, t) = sanitize_meta_attachment(&v, &secrets);
@@ -767,19 +790,23 @@ impl LogHub {
             kind: kind.to_string(),
             message: msg,
             invocation_id: invocation_id.map(|id| {
-                let mut id = redact(&strip_control_nul(&id), &secrets);
+                let mut id = redact(&sanitize_control(&id), &secrets);
                 truncate_utf8(&mut id, 128);
                 id
             }),
             meta,
             fields,
             outcome: outcome.map(|o| {
-                let mut o = strip_control_nul(&o);
+                let mut o = sanitize_control(&o);
                 truncate_utf8(&mut o, 64);
                 o
             }),
             status,
-            code,
+            code: code.map(|c| {
+                let mut c = sanitize_control(&c);
+                truncate_utf8(&mut c, 64);
+                c
+            }),
             truncated,
         };
         let c = rec.cost();
@@ -1523,6 +1550,48 @@ mod tests {
         h.register_tenant(&["w1".into()], &["ab".into()]);
         h.ingest("w1", &tok("w1"), &body(&["ab cd"])).unwrap();
         assert_eq!(h.drain(None, 0, 10).records[0].message, "ab cd");
+    }
+
+    #[test]
+    fn control_characters_neutralized_before_storage() {
+        // A tenant can emit arbitrary console.log text. Stored raw, CR/LF
+        // forge log lines and ESC/BEL/C1 drive the operator's terminal.
+        let mut l = small();
+        l.message_bytes = 4096;
+        let h = hub(l);
+        let b = serde_json::to_vec(&serde_json::json!({"records":[
+            {"kind":"log","level":"info",
+             "message":"a\r\n12:00:00 ERROR forged\u{1b}[2J\u{7}\u{9b}31m\u{0}b"}
+        ]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let m = &h.drain(None, 0, 10).records[0].message;
+        // CR, ESC, BEL, C1 CSI and NUL are gone or made visible; the LF
+        // that stack traces need is kept.
+        assert_eq!(
+            m,
+            "a\\u{d}\n12:00:00 ERROR forged\\u{1b}[2J\\u{7}\\u{9b}31mb"
+        );
+        assert!(m.chars().all(|c| c == '\n' || c == '\t' || !c.is_control()));
+    }
+
+    #[test]
+    fn control_characters_neutralized_in_attachments_and_identity() {
+        let h = hub(small());
+        let b = serde_json::to_vec(&serde_json::json!({"records":[{
+            "kind":"outcome","level":"error","message":"ok",
+            "invocationId":"id\u{1b}",
+            "outcome":"exception\r",
+            "fields":{"k":"v\u{7}"},
+            "meta":{"m":"x\ry"}
+        }]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let r = &h.drain(None, 0, 10).records[0];
+        assert_eq!(r.invocation_id.as_deref(), Some("id\\u{1b}"));
+        assert_eq!(r.outcome.as_deref(), Some("exception\\u{d}"));
+        assert_eq!(r.fields.as_ref().unwrap()["k"], "v\\u{7}");
+        assert_eq!(r.meta.as_ref().unwrap()["m"], "x\\u{d}y");
     }
 
     #[test]
