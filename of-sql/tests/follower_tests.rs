@@ -621,3 +621,210 @@ async fn http_body_util_body(res: axum::response::Response) -> Vec<u8> {
         .unwrap()
         .to_vec()
 }
+
+/// A promote router over a synced follower, for the body-bound tests below.
+fn promote_router(tmp: &tempfile::TempDir) -> (axum::Router, of_sql::service::ServiceAuth) {
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let reg = writer(store.clone(), clock.clone(), tmp.path().join("writer"), 0);
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&e, "INSERT INTO t VALUES (1)").unwrap();
+
+    let f = Arc::new(follower(
+        store.clone(),
+        clock.clone(),
+        tmp.path().join("replica"),
+    ));
+    f.sync_once().unwrap();
+    let p = Arc::new(promoter(
+        store,
+        clock,
+        tmp.path().join("promoted"),
+        "promoter",
+    ));
+    let auth = of_sql::service::ServiceAuth::new(b"test-secret".to_vec());
+    let app = of_sql::promote_http::router(f, p, auth.clone());
+    (app, auth)
+}
+
+async fn promote_error_code(res: axum::response::Response) -> String {
+    let bytes = http_body_util_body(res).await;
+    let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    body["error"].as_str().unwrap_or("").to_string()
+}
+
+/// Issue #617: an oversized promote body must be refused before it is
+/// buffered or authenticated, not after axum has collected it under the
+/// default 2 MiB limit. A body of exactly MAX_BODY still reaches auth.
+#[tokio::test]
+async fn promote_http_oversized_body_is_refused_before_auth() {
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, auth) = promote_router(&tmp);
+    let path = format!("/internal/dbs/{DB}/promote");
+    let oversized = vec![b'x'; of_sql::promote_http::MAX_BODY + 1];
+
+    let post = |body: axum::body::Body, content_length: Option<usize>, sig: Option<String>| {
+        let mut b = axum::http::Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("content-type", "application/json");
+        if let Some(cl) = content_length {
+            b = b.header("content-length", cl.to_string());
+        }
+        if let Some(sig) = sig {
+            b = b.header(of_sql::service::AUTH_HEADER, sig);
+        }
+        b.body(body).unwrap()
+    };
+
+    // Declared oversize, no credentials: refused by the Content-Length
+    // precheck, before the body is read or HMAC is spent.
+    let res = app
+        .clone()
+        .oneshot(post(
+            axum::body::Body::from(oversized.clone()),
+            Some(oversized.len()),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(promote_error_code(res).await, "OF_PROMOTE_OVERSIZED");
+
+    // Declared oversize with a valid signature over that body: still
+    // refused; the bound is not bypassed by credentials.
+    let sig = auth.sign("POST", &path, &oversized, None, None);
+    let res = app
+        .clone()
+        .oneshot(post(
+            axum::body::Body::from(oversized.clone()),
+            Some(oversized.len()),
+            Some(sig),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(promote_error_code(res).await, "OF_PROMOTE_OVERSIZED");
+
+    // Oversize with no Content-Length (unknown-length stream, as a chunked
+    // transfer arrives): refused by the bounded read as soon as the stream
+    // exceeds MAX_BODY, without buffering the rest.
+    let (mut tx, rx) = tokio::io::duplex(16 * 1024);
+    {
+        use tokio::io::AsyncWriteExt;
+        tx.write_all(&oversized).await.unwrap();
+    }
+    drop(tx);
+    let streamed = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(rx));
+    let res = app
+        .clone()
+        .oneshot(post(streamed, None, None))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(promote_error_code(res).await, "OF_PROMOTE_OVERSIZED");
+
+    // A declared oversize length on a small actual body is refused by the
+    // precheck alone (previously this reached auth and returned 401).
+    let res = app
+        .clone()
+        .oneshot(post(
+            axum::body::Body::from(b"{}".to_vec()),
+            Some(of_sql::promote_http::MAX_BODY + 1),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(promote_error_code(res).await, "OF_PROMOTE_OVERSIZED");
+
+    // Exactly MAX_BODY passes the size bound and reaches authentication.
+    let at_cap = vec![b'x'; of_sql::promote_http::MAX_BODY];
+    let res = app
+        .clone()
+        .oneshot(post(axum::body::Body::from(at_cap), None, None))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::UNAUTHORIZED);
+    assert_eq!(promote_error_code(res).await, "OF_PROMOTE_UNAUTHORIZED");
+
+    // None of the refused requests promoted anything: a valid signed
+    // promote still succeeds.
+    let body = b"{}".to_vec();
+    let sig = auth.sign("POST", &path, &body, None, None);
+    let res = app
+        .oneshot(post(axum::body::Body::from(body), None, Some(sig)))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+}
+
+/// Issue #617: concurrent unauthenticated promote requests are bounded by
+/// a permit taken before the body read, so stalled pre-auth bodies cannot
+/// pile up buffering and HMAC work without limit. Excess requests are
+/// refused promptly (429) instead of joining the stall.
+#[tokio::test]
+async fn promote_http_bounds_concurrent_pre_auth_bodies() {
+    use tokio::io::AsyncWriteExt;
+    use tower::ServiceExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (app, _auth) = promote_router(&tmp);
+    let path = format!("/internal/dbs/{DB}/promote");
+
+    // Bodies that deliver one byte and then stall (writer half open), each
+    // admitted to the pre-auth read and holding a permit.
+    let mut writers = Vec::new();
+    let mut stalled = Vec::new();
+    for _ in 0..of_sql::promote_http::MAX_CONCURRENT {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(b"{").await.unwrap();
+        let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(rx));
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri(&path)
+            .header("content-type", "application/json")
+            .header("content-length", "64")
+            .body(body)
+            .unwrap();
+        let app = app.clone();
+        stalled.push(tokio::spawn(async move {
+            app.oneshot(req).await.unwrap().status()
+        }));
+        writers.push(tx);
+    }
+    // Let every stalled handler take its permit and block on the read.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // The next request is refused by the permit bound without waiting for
+    // a stalled body to finish, a timeout, or authentication.
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(b"{}".to_vec()))
+        .unwrap();
+    let res = tokio::time::timeout(Duration::from_secs(2), app.clone().oneshot(req))
+        .await
+        .expect("permit refusal was not prompt")
+        .unwrap();
+    assert_eq!(res.status(), axum::http::StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        promote_error_code(res).await,
+        "OF_PROMOTE_TOO_MANY_REQUESTS"
+    );
+
+    // Ending the stalled bodies lets their handlers proceed to auth, which
+    // refuses them (no signature), releasing every permit.
+    drop(writers);
+    for task in stalled {
+        let status = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("stalled promote body was not bounded")
+            .unwrap();
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+    }
+}
