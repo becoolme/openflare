@@ -1637,6 +1637,21 @@ mod tests {
                     return;
                 }
                 let request = String::from_utf8_lossy(&head).into_owned();
+                // Drain the request body before replying. Closing a Unix
+                // stream socket with unread data makes Linux report
+                // ECONNRESET to the peer's next read, so the client would
+                // lose the response to a bodied request (`POST
+                // /networks/create`).
+                let content_length = request
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_length];
+                if stream.read_exact(&mut body).await.is_err() {
+                    return;
+                }
                 let request_line = request.lines().next().unwrap_or_default().to_string();
                 let response = {
                     let mut state = state.lock().unwrap();
@@ -1793,9 +1808,14 @@ mod tests {
 
         let mut supervisor = Supervisor::new(config.clone()).unwrap();
         supervisor.reconcile_once().await.unwrap();
+        assert_eq!(
+            supervisor.tenants.len(),
+            1,
+            "network provisioning must succeed on the first reconcile: {:?}",
+            state.lock().unwrap().requests
+        );
         let socket = of_securefs::socket_path(&config.socket_dir, "tenant:alpha");
         wait_path_exists(&socket, true).await;
-        assert_eq!(supervisor.tenants.len(), 1);
         assert!(
             stop_requests(&state).is_empty(),
             "a successful start must not stop session containers"
