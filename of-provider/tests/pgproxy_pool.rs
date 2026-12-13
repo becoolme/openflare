@@ -1196,5 +1196,65 @@ async fn read_only_gate_ends_uncertain_sessions_with_a_typed_fatal() {
     assert_still_read_only(&mut b, "after skipped parse").await;
     let reply = exec(&mut b, "SELECT count(*) FROM ro_t").await;
     assert_eq!(reply.rows, vec!["1".to_string()], "no row deleted");
+
+    // Statement and portal names longer than the backend keeps.
+    let long = "a".repeat(63);
+    let bind = |portal: &str, stmt: &str| {
+        let mut body = cstr(portal);
+        body.extend(cstr(stmt));
+        body.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+        msg(b'B', &body)
+    };
+    let execute = |portal: &str| {
+        let mut body = cstr(portal);
+        body.extend_from_slice(&0i32.to_be_bytes());
+        msg(b'E', &body)
+    };
+    let close = |kind: u8, name: &str| {
+        let mut body = vec![kind];
+        body.extend(cstr(name));
+        msg(b'C', &body)
+    };
+    let (ax, ay) = (format!("{long}x"), format!("{long}y"));
+    let (ap, aq) = (format!("{long}p"), format!("{long}q"));
+    let sequences = [
+        [
+            parse(&ax, "SELECT 1"),
+            close(b'S', &ay),
+            parse(&ay, "COMMIT"),
+            bind("", &ax),
+            execute(""),
+            bind("", &ax),
+            execute(""),
+            extended("SELECT 2", &[]),
+            SYNC.to_vec(),
+        ]
+        .concat(),
+        [
+            parse("s1", "SELECT 1"),
+            parse("s2", "COMMIT"),
+            bind(&ap, "s1"),
+            close(b'P', &aq),
+            bind(&aq, "s2"),
+            execute(&ap),
+            SYNC.to_vec(),
+        ]
+        .concat(),
+        // A failed Describe outside a batch: the Query after it would
+        // be skipped by the backend and never answered.
+        [msg(b'D', b"Smissing\0"), msg(b'Q', &cstr("SELECT 1"))].concat(),
+    ];
+    let mut pid = backend_pid(&mut b).await;
+    for (i, bytes) in sequences.iter().enumerate() {
+        b.write_all(bytes).await.unwrap();
+        assert_typed_kill(&frames_until_eof(&mut b).await, "PG_READ_ONLY_VIOLATION");
+        b = connect(addr, "team-b")
+            .await
+            .expect("read-only tenant again");
+        let next = backend_pid(&mut b).await;
+        assert_ne!(next, pid, "sequence {i}: killed backend discarded");
+        pid = next;
+        assert_still_read_only(&mut b, "after over-long names").await;
+    }
     terminate(b).await;
 }

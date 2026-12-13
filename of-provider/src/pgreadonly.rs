@@ -804,6 +804,9 @@ impl ReadOnlyGate {
 
     fn process(&mut self, tag: u8, frame: &[u8], out: &mut ClientOutput) -> Result<(), GateKill> {
         let body = &frame[5..];
+        if !names_fit(tag, body) {
+            return Err(GateKill::Uncertain);
+        }
         match tag {
             b'X' => {
                 self.terminated = true;
@@ -942,9 +945,15 @@ impl ReadOnlyGate {
                 self.sync_outstanding = true;
                 self.awaiting_ready = true;
             }
-            // Describe, Flush, and copy-data messages (COPY itself is
-            // never allowed, so the backend rejects stray copy data).
-            b'D' | b'H' | b'd' | b'c' | b'f' => {
+            // Describe can fail, after which the backend skips every
+            // message up to Sync: it opens a batch like the others.
+            b'D' => {
+                out.forward.extend_from_slice(frame);
+                self.batch_open = true;
+            }
+            // Flush and copy-data messages (COPY itself is never
+            // allowed, and the backend ignores stray copy data).
+            b'H' | b'd' | b'c' | b'f' => {
                 out.forward.extend_from_slice(frame);
             }
             _ => return Err(GateKill::Uncertain),
@@ -1061,6 +1070,28 @@ impl ReadOnlyGate {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// Longest statement or portal name tracked. The backend keys both
+/// tables by at most `NAMEDATALEN - 1` bytes (63 by default, smaller
+/// if built so), so longer names could collide there while differing
+/// here; they end the session instead.
+const NAME_MAX: usize = 63;
+
+/// True when every statement/portal name in an extended-protocol
+/// message is at most [`NAME_MAX`] bytes. Malformed bodies pass here
+/// and are refused by the message handlers.
+fn names_fit(tag: u8, body: &[u8]) -> bool {
+    let fits = |b: &[u8]| cstr(b).is_none_or(|n| n.len() <= NAME_MAX);
+    match tag {
+        b'P' | b'E' => fits(body),
+        b'B' => match split_cstr(body) {
+            Some((portal, rest)) => portal.len() <= NAME_MAX && fits(rest),
+            None => true,
+        },
+        b'C' | b'D' => body.split_first().is_none_or(|(_, rest)| fits(rest)),
+        _ => true,
     }
 }
 
@@ -1544,6 +1575,60 @@ mod tests {
         bytes.extend(execute(""));
         bytes.extend(bind("", ""));
         bytes.extend(execute(""));
+        bytes.extend(frame(b'S', &[]));
+        g.feed_client(&bytes).unwrap();
+    }
+
+    #[test]
+    fn gate_ends_session_on_overlong_names() {
+        let a = "a".repeat(63);
+        let ax = format!("{a}x");
+        let ay = format!("{a}y");
+        // Statement names that share their first 63 bytes.
+        let mut g = ReadOnlyGate::new();
+        let bytes = [
+            parse(&ax, "SELECT 1"),
+            frame(b'C', format!("S{ay}\0").as_bytes()),
+            parse(&ay, "COMMIT"),
+            bind("", &ax),
+            execute(""),
+        ]
+        .concat();
+        assert_eq!(g.feed_client(&bytes).unwrap_err(), GateKill::Uncertain);
+        // Portal names that share their first 63 bytes.
+        let mut g = ReadOnlyGate::new();
+        let mut bytes = parse("s1", "SELECT 1");
+        bytes.extend(parse("s2", "COMMIT"));
+        bytes.extend(bind(&format!("{a}p"), "s1"));
+        assert_eq!(g.feed_client(&bytes).unwrap_err(), GateKill::Uncertain);
+        // Every message that carries a name is checked.
+        for msg in [
+            execute(&ax),
+            frame(b'C', format!("P{ax}\0").as_bytes()),
+            frame(b'D', format!("S{ax}\0").as_bytes()),
+        ] {
+            let mut g = ReadOnlyGate::new();
+            assert_eq!(g.feed_client(&msg).unwrap_err(), GateKill::Uncertain);
+        }
+        // 63 bytes is still fine.
+        let mut g = ReadOnlyGate::new();
+        let mut bytes = parse(&a, "SELECT 1");
+        bytes.extend(bind(&a, &a));
+        bytes.extend(execute(&a));
+        bytes.extend(frame(b'S', &[]));
+        g.feed_client(&bytes).unwrap();
+    }
+
+    #[test]
+    fn gate_treats_describe_as_part_of_a_batch() {
+        // A failed Describe makes the backend skip to Sync, so a Query
+        // after it would never be answered.
+        let mut g = ReadOnlyGate::new();
+        let mut bytes = frame(b'D', b"Smissing\0");
+        bytes.extend(q("SELECT 1"));
+        assert_eq!(g.feed_client(&bytes).unwrap_err(), GateKill::Uncertain);
+        let mut g = ReadOnlyGate::new();
+        let mut bytes = frame(b'D', b"Smissing\0");
         bytes.extend(frame(b'S', &[]));
         g.feed_client(&bytes).unwrap();
     }
