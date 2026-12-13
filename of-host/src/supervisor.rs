@@ -1930,9 +1930,10 @@ const LAUNCH_ADMISSION_POLL: Duration = Duration::from_millis(100);
 /// this is reported as stuck (`outcome="stuck"` metric + warning).
 /// It is not reaped: the blocking upload cannot be cancelled and
 /// may still commit, so only its own result frees the slot.
-/// Generous vs. the per-file backup deadlines in
-/// `of_sql::do_snap`: a legitimate multi-GB snapshot plus object
-/// upload can take minutes, a wedged one must not take forever.
+/// Generous vs. the snapshot deadlines in `of_sql::do_snap` (a 5s
+/// per-file backup budget and a 5-minute total snapshot budget): a
+/// legitimate multi-GB snapshot plus object upload can take minutes,
+/// a wedged one must not take forever.
 const DO_SNAP_FLIGHT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// MIG-12: cap on the bytes the waitUntil probe will buffer. The
