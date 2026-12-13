@@ -9,6 +9,10 @@ fn run_reqbody(name: &str, cfg: RequestBodyCapture, body: &str) {
     let harness = module_js(&cfg, "tok-body-1").replace("export function __of", "function __of")
         + "\n"
         + body;
+    run_reqbody_script(name, &harness);
+}
+
+fn run_reqbody_script(name: &str, script: &str) {
     let path = std::env::temp_dir().join(format!(
         "of-reqbody-{name}-{}-{}.mjs",
         std::process::id(),
@@ -17,7 +21,7 @@ fn run_reqbody(name: &str, cfg: RequestBodyCapture, body: &str) {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::write(&path, harness).unwrap();
+    std::fs::write(&path, script).unwrap();
     let out = std::process::Command::new("node").arg(&path).output();
     let _ = std::fs::remove_file(&path);
     let Ok(out) = out else {
@@ -258,7 +262,9 @@ for (const m of ["GET","HEAD","OPTIONS"]) {{
   if ("body" in rec) fail("mask_error must not carry a body");
   eq(await req.text(), deep, "tenant body intact after mask_error");
 }}
-// Carrier emission carries the token and the record.
+// Carrier emission carries the token and the record, but only
+// through the platform logger bound at module load (see the
+// dedicated regression test below).
 {{
   const seen = [];
   const orig = console.log;
@@ -266,15 +272,57 @@ for (const m of ["GET","HEAD","OPTIONS"]) {{
   const ok = __ofEmitRequestBody({{captured:true, body:"x"}});
   console.log = orig;
   eq(ok, true, "emit ok");
-  eq(seen.length, 1, "emit count");
-  eq(seen[0][0].__ofRequestBody, "tok-body-1", "carrier token");
-  eq(seen[0][0].requestBody.body, "x", "carrier record");
+  eq(seen.length, 0, "tenant console patch must not see the carrier");
   eq(__ofEmitRequestBody(null), false, "null record not emitted");
 }}
 console.log("capture ok");
 "#
         ),
     );
+}
+
+#[test]
+fn reqbody_carrier_ignores_tenant_console_patch() {
+    // Regression for the carrier-token exposure: the platform logger is
+    // bound while the capture module evaluates, which precedes tenant
+    // module evaluation, so a tenant that replaces the shared console
+    // global at module load never observes the carrier (and therefore
+    // cannot read the per-worker token to replay it in a forged line).
+    let cfg = RequestBodyCapture {
+        max_bytes: 8192,
+        mask_contact: true,
+    };
+    let module = module_js(&cfg, "tok-body-1").replace("export function __of", "function __of");
+    let script = format!(
+        r#"// Before the capture module evaluates: the platform logger exists.
+globalThis.__platformCarrier = [];
+console.log = (...a) => globalThis.__platformCarrier.push(a);
+{module}
+function fail(msg) {{ throw new Error(msg); }}
+function eq(got, want, what) {{
+  if (got !== want) fail(what + ": got " + JSON.stringify(got) + " want " + JSON.stringify(want));
+}}
+// Tenant module load: replace the shared console global and sniff
+// every call that still goes through it.
+const tenantSeen = [];
+const tenantForward = console.log;
+console.log = (...a) => {{ tenantSeen.push(a); return tenantForward(...a); }};
+const ok = __ofEmitRequestBody({{ captured: true, body: "x" }});
+eq(ok, true, "emit ok");
+eq(tenantSeen.length, 0, "tenant console patch must not see the carrier");
+eq(globalThis.__platformCarrier.length, 1, "platform logger must carry the record");
+const carrier = globalThis.__platformCarrier[0][0];
+eq(carrier.__ofRequestBody, "tok-body-1", "carrier token");
+eq(carrier.requestBody.body, "x", "carrier record");
+eq(__ofEmitRequestBody(null), false, "null record not emitted");
+// Ordinary tenant lines still flow through the tenant patch; only the
+// platform carrier bypasses it.
+console.log("tenant-visible");
+eq(tenantSeen.length, 1, "tenant logs still flow");
+console.log("carrier-bound ok");
+"#
+    );
+    run_reqbody_script("carrier-bound", &script);
 }
 
 #[test]

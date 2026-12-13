@@ -5,9 +5,14 @@
 //! wrapper. The entry wrapper forwards it to the platform tail worker
 //! as one structured console log carrying a per-worker token; the tail
 //! worker (see [`crate::logs`]) verifies the token and attaches the
-//! record to the outcome record's `meta.requestBody`. Raw bodies are
-//! never read twice, never stored unmasked, and never forwarded: any
-//! masking failure drops the body (fail closed, `mask_error`).
+//! record to the outcome record's `meta.requestBody`. The carrier goes
+//! through a platform logger handle bound when this module is
+//! evaluated, which is before any tenant module evaluates, so tenant
+//! code replacing the shared `console.log` global never observes the
+//! carrier (and therefore never reads the token to replay it in a
+//! forged line). Raw bodies are never read twice, never stored
+//! unmasked, and never forwarded: any masking failure drops the body
+//! (fail closed, `mask_error`).
 
 /// Platform module name (reserved; tenant modules naming it fail the
 /// render closed, exactly like the waitUntil pair).
@@ -48,9 +53,12 @@ impl RequestBodyCapture {
 /// Per-worker capture carrier token: hex SHA-256 of
 /// `of-reqbody-v1:<pepper>:<workerId>`. The pepper is host-process
 /// secret material (the same pepper that mints log ingest tokens), so
-/// tenant code cannot derive the token and cannot forge a capture
-/// carrier log line. The same token is rendered into the tail worker
-/// as its `BODY_TOKEN` binding.
+/// tenant code cannot derive the token. The rendered module carries it
+/// only in its private scope and emits the carrier through a platform
+/// logger bound before any tenant module evaluates, so a tenant that
+/// patches the shared `console.log` cannot read the token and cannot
+/// forge a capture carrier line. The same token is rendered into the
+/// tail worker as its `BODY_TOKEN` binding.
 pub fn capture_token(pepper: &str, worker_id: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(
@@ -85,6 +93,17 @@ pub const REQUEST_BODY_JS: &str = r##"// of platform request body capture (#478)
 const __RB_MAX = __OF_REQBODY_MAX__;
 const __RB_MASK_CONTACT = __OF_REQBODY_MASK_CONTACT__;
 const __RB_TOKEN = "__OF_REQBODY_TOKEN__";
+// The carrier must not travel through the shared `console.log` global:
+// tenant modules run in this isolate and may replace it at module load
+// to sniff every call. Bind the platform logger here, while this
+// module evaluates, which is before any tenant module (the rendered
+// module order is entry, prelude, this module, then the tenant graph).
+// A tenant patch installed later therefore never sees the carrier or
+// the token. When no platform logger exists, emission fails closed.
+const __RB_LOG =
+  typeof console === "object" && console !== null && typeof console.log === "function"
+    ? console.log.bind(console)
+    : null;
 const __RB_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
 const __RB_BUDGET_MS = 250;
 // Wall-clock bound on reading the clone (the same budget as masking).
@@ -533,12 +552,14 @@ export async function __ofCaptureRequestBody(req) {
 // One structured console log is the carrier from this isolate to the
 // platform tail worker (TraceItem carries no request body, and the
 // tail worker is the only component that builds outcome records).
-// The tail worker verifies the token, attaches the record to
-// meta.requestBody, and drops the carrier line itself.
+// Emit through __RB_LOG (the platform logger bound at module load),
+// never the tenant-observable console global. The tail worker
+// verifies the token, attaches the record to meta.requestBody, and
+// drops the carrier line itself.
 export function __ofEmitRequestBody(record) {
-  if (!record || typeof record !== "object") return false;
+  if (!__RB_LOG || !record || typeof record !== "object") return false;
   try {
-    console.log({ __ofRequestBody: __RB_TOKEN, requestBody: record });
+    __RB_LOG({ __ofRequestBody: __RB_TOKEN, requestBody: record });
     return true;
   } catch (_) {
     return false;
@@ -587,6 +608,29 @@ mod tests {
         assert!(
             !js.contains("__OF_REQBODY_"),
             "placeholders must not survive"
+        );
+    }
+
+    #[test]
+    fn module_js_emits_through_a_bound_platform_logger() {
+        let js = module_js(
+            &RequestBodyCapture {
+                max_bytes: 4096,
+                mask_contact: false,
+            },
+            "tok-1",
+        );
+        // The logger handle is bound at module evaluation, and the
+        // emitter uses it instead of the tenant-patchable global.
+        assert!(js.contains("const __RB_LOG ="), "{js}");
+        assert!(js.contains("console.log.bind(console)"), "{js}");
+        assert!(
+            js.contains("__RB_LOG({ __ofRequestBody: __RB_TOKEN"),
+            "{js}"
+        );
+        assert!(
+            !js.contains("console.log({ __ofRequestBody"),
+            "carrier must not go through the shared console global: {js}"
         );
     }
 }
