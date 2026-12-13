@@ -63,6 +63,11 @@ fn copy_for(code: &str) -> Copy {
             cause: "The request carried a malformed host name.",
             next: "Check the address and try again.",
         },
+        "dev_browser_forbidden" => Copy {
+            title: "This browser request was blocked.",
+            cause: "The local development server could not verify that the request started locally.",
+            next: "Open the development address directly, or use a loopback origin for local requests.",
+        },
         "worker_unavailable" | "tenant_unavailable" | "tenant_wake_timeout"
         | "tenant_wake_failed" | "wake_capacity" | "tenant_circuit_open" => Copy {
             title: "The site is starting up.",
@@ -222,6 +227,7 @@ mod tests {
         for code in [
             "unknown_host",
             "bad_host",
+            "dev_browser_forbidden",
             "worker_unavailable",
             "tenant_unavailable",
             "tenant_wake_timeout",

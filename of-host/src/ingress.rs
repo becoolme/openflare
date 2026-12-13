@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -752,10 +752,10 @@ pub struct IngressState {
     /// `level=platform` records. Set once after construction; unset =
     /// log collection disabled (zero overhead).
     logs: std::sync::OnceLock<Arc<crate::logs::LogHub>>,
-    /// `of dev` only: when set, an unknown Host falls back to the
-    /// route table's single-worker catch-all target. Production
-    /// configs never set it — `RouteTable::lookup` stays exact-match.
-    dev_catch_all: Arc<AtomicBool>,
+    /// `of dev` only: normalized Host names allowed to fall back to the
+    /// route table's single-worker catch-all target. Absent means the
+    /// dev fallback is off — `RouteTable::lookup` stays exact-match.
+    dev_catch_all: std::sync::OnceLock<Vec<String>>,
     /// PREVIEW ACCESS: reloadable HMAC verifier for signed preview
     /// tokens, resolved from `[preview] tokenSecretFile` and re-loaded
     /// when that file rotates (see [`PreviewAuth`]). No trusted key
@@ -821,7 +821,7 @@ impl IngressState {
             ws_tenant_active: Arc::new(Mutex::new(HashMap::new())),
             ws_max_per_tenant: WS_DEFAULT_MAX_PER_TENANT,
             logs: std::sync::OnceLock::new(),
-            dev_catch_all: Arc::new(AtomicBool::new(false)),
+            dev_catch_all: std::sync::OnceLock::new(),
             preview_auth: Arc::new(PreviewAuth::default()),
             wc: Arc::new(crate::wc::Store::new()),
             flights: crate::wc::Flights::default(),
@@ -855,11 +855,10 @@ impl IngressState {
         self.preview_auth.set_file(path, key);
     }
 
-    /// Attach the dev-mode catch-all switch (once; default off).
+    /// Attach the dev-mode catch-all allow-list (once; default off).
     /// `of dev` sets it after construction, like `set_log_hub`.
-    pub fn set_dev_catch_all(&self, on: bool) {
-        self.dev_catch_all
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+    pub fn set_dev_catch_all(&self, allowed_hosts: Vec<String>) {
+        let _ = self.dev_catch_all.set(allowed_hosts);
     }
 
     /// Standalone containers: set the runner socket root (once; later
@@ -937,7 +936,7 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
             preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
@@ -978,7 +977,7 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
             preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
@@ -1019,7 +1018,7 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
             preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
@@ -1061,7 +1060,7 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
             preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
@@ -1109,7 +1108,7 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
             preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
@@ -1187,6 +1186,10 @@ pub enum IngressError {
     /// Hostname has no route in the snapshot.
     #[error("unknown_host")]
     UnknownHost,
+    /// Dev ingress browser request cross-site initiator metadata cannot
+    /// prove a local initiator.
+    #[error("dev_browser_forbidden")]
+    DevBrowserForbidden,
     /// Tenant exists but cannot serve right now.
     #[error("tenant_unavailable")]
     TenantUnavailable(&'static str),
@@ -1242,6 +1245,10 @@ impl IngressError {
         match self {
             Self::BadHost => (StatusCode::BAD_REQUEST, "malformed Host header"),
             Self::UnknownHost => (StatusCode::NOT_FOUND, "no route for host"),
+            Self::DevBrowserForbidden => (
+                StatusCode::FORBIDDEN,
+                "cross-site browser requests are forbidden on the dev ingress",
+            ),
             Self::TenantUnavailable(reason) => (StatusCode::SERVICE_UNAVAILABLE, reason),
             Self::CircuitOpen => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1280,6 +1287,7 @@ impl IngressError {
         match self {
             Self::BadHost
             | Self::UnknownHost
+            | Self::DevBrowserForbidden
             | Self::PayloadTooLarge
             | Self::PreviewForbidden(_)
             | Self::ContainerUnavailable => None,
@@ -1367,6 +1375,114 @@ pub async fn serve(
 
 type UpstreamBody = http_body_util::combinators::UnsyncBoxBody<Bytes, axum::Error>;
 
+fn raw_request_host(req: &Request) -> Option<String> {
+    req.headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
+}
+
+fn request_host(req: &Request) -> Option<String> {
+    normalize_host(&raw_request_host(req)?)
+}
+
+fn bracketed_ipv6_loopback(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > crate::route::MAX_HOST_LEN + 64 || !raw.starts_with('[') {
+        return None;
+    }
+    let end = raw.find(']')?;
+    let rest = &raw[end + 1..];
+    let valid_tail = rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    if !valid_tail {
+        return None;
+    }
+    let ip: std::net::Ipv6Addr = raw[1..end].parse().ok()?;
+    ip.is_loopback().then(|| ip.to_string())
+}
+
+/// Host normalization for the ingress. Production keeps the route
+/// parser's strict authority shape; bracketed IPv6 loopback is
+/// recognized only while the dev catch-all is explicitly enabled.
+fn ingress_request_host(state: &IngressState, req: &Request) -> Option<String> {
+    request_host(req).or_else(|| {
+        state.dev_catch_all.get()?;
+        bracketed_ipv6_loopback(&raw_request_host(req)?)
+    })
+}
+
+fn dev_catch_all_target<'a>(
+    state: &IngressState,
+    routes: &'a RouteTable,
+    host: &str,
+) -> Option<&'a crate::route::RouteTarget> {
+    let allowed = state.dev_catch_all.get()?;
+    if !allowed.iter().any(|candidate| candidate == host) {
+        return None;
+    }
+    routes.catch_all()
+}
+
+fn origin_host(origin: &str) -> Option<String> {
+    let url = reqwest::Url::parse(origin).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    normalize_host(host).or_else(|| bracketed_ipv6_loopback(host))
+}
+
+fn dev_browser_request_forbidden(state: &IngressState, req: &Request) -> bool {
+    let Some(allowed_hosts) = state.dev_catch_all.get() else {
+        return false;
+    };
+    let Some(host) = ingress_request_host(state, req) else {
+        return false;
+    };
+
+    for value in req.headers().get_all("sec-fetch-site").iter() {
+        let Ok(text) = value.to_str() else {
+            return true;
+        };
+        match text.trim().to_ascii_lowercase().as_str() {
+            "cross-site" => return true,
+            "same-origin" | "same-site" | "none" => {}
+            _ => return true,
+        }
+    }
+
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return false;
+    };
+    if origins.next().is_some() {
+        return true;
+    }
+    let Ok(origin) = origin.to_str() else {
+        return true;
+    };
+    let Some(origin_host) = origin_host(origin) else {
+        return true;
+    };
+    origin_host != host
+        && !allowed_hosts
+            .iter()
+            .any(|candidate| candidate == &origin_host)
+}
+
 /// Build the immutable traffic-analytics dimensions for a routable
 /// request. This intentionally repeats the lightweight host/route lookup
 /// done by `proxy_inner`: it never influences routing, and an atomic route
@@ -1377,21 +1493,11 @@ fn traffic_exchange_for(
     peer: &SocketAddr,
     req: &Request,
 ) -> Option<Arc<crate::traffic::TrafficExchange>> {
-    let host_raw = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))?;
-    let host = normalize_host(&host_raw)?;
+    let host = ingress_request_host(state, req)?;
     let routes = state.routes.load();
-    let target = routes.lookup(&host).or_else(|| {
-        state
-            .dev_catch_all
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .then(|| routes.catch_all())
-            .flatten()
-    })?;
+    let target = routes
+        .lookup(&host)
+        .or_else(|| dev_catch_all_target(state, routes.as_ref(), &host))?;
     let collect_paths = target
         .as_worker()
         .is_some_and(|worker| worker.traffic_collect_paths);
@@ -1435,16 +1541,25 @@ async fn proxy(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let traffic = traffic_exchange_for(&state, &peer, &req);
+    let dev_forbidden = dev_browser_request_forbidden(&state, &req);
+    let traffic = if dev_forbidden {
+        None
+    } else {
+        traffic_exchange_for(&state, &peer, &req)
+    };
     if let Some(exchange) = &traffic {
         req.extensions_mut().insert(exchange.clone());
     }
-    let inner = std::panic::AssertUnwindSafe(proxy_inner(state, peer, req));
-    let result = match inner.catch_unwind().await {
-        Ok(result) => result,
-        Err(_) => {
-            tracing::error!("ingress handler panicked");
-            Err(IngressError::Internal)
+    let result = if dev_forbidden {
+        Err(IngressError::DevBrowserForbidden)
+    } else {
+        let inner = std::panic::AssertUnwindSafe(proxy_inner(state, peer, req));
+        match inner.catch_unwind().await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!("ingress handler panicked");
+                Err(IngressError::Internal)
+            }
         }
     };
     match result {
@@ -1607,24 +1722,11 @@ async fn proxy_inner(
     // which hyper maps into `uri.authority()` (no Host header is
     // synthesized). Per RFC 9110 §7.2 an explicit Host header wins
     // when both are present.
-    let host_raw = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
-        .ok_or(IngressError::BadHost)?;
-    let host = normalize_host(&host_raw).ok_or(IngressError::BadHost)?;
+    let host = ingress_request_host(&state, &req).ok_or(IngressError::BadHost)?;
     let routes = state.routes.load();
     let target = routes
         .lookup(&host)
-        .or_else(|| {
-            state
-                .dev_catch_all
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .then(|| routes.catch_all())
-                .flatten()
-        })
+        .or_else(|| dev_catch_all_target(&state, routes.as_ref(), &host))
         .ok_or(IngressError::UnknownHost)?;
     let target = match target {
         crate::route::RouteTarget::Worker(w) => w,

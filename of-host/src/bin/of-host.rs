@@ -680,11 +680,13 @@ async fn run_async(
     if let Some(hub) = &log_hub {
         ingress_state.set_log_hub(hub.clone());
     }
-    // `of dev` only: unmatched-Host fallback to a single-worker
-    // route table (`ingress.devCatchAll`, default off).
+    // `of dev` only: allow-listed unmatched-Host fallback to a
+    // single-worker route table (`ingress.devCatchAll`, default off).
     if config.ingress.dev_catch_all {
-        ingress_state.set_dev_catch_all(true);
-        tracing::warn!("ingress.devCatchAll enabled — any Host routes to the single dev worker");
+        ingress_state.set_dev_catch_all(config.ingress.dev_allowed_hosts.clone());
+        tracing::warn!(
+            "ingress.devCatchAll enabled — allow-listed dev hosts route to the single dev worker"
+        );
     }
 
     let status = of_host::status::new_status();

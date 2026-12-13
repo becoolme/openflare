@@ -7,8 +7,9 @@
 //! child down gracefully (SIGTERM → SIGKILL).
 //!
 //! Dev-only behaviors (never reachable from a production config):
-//! - `ingress.devCatchAll` routes ANY Host to the single deployed
-//!   worker so `curl http://127.0.0.1:8787/` works without a Host.
+//! - `ingress.devCatchAll` routes the explicit loopback/dev.host
+//!   allow-list to the single deployed worker so
+//!   `curl http://127.0.0.1:8787/` works without a configured route.
 //! - `.dev.vars` is loaded per deploy: keys declared in `of.toml`
 //!   `[secrets]` fill their secret refs; the rest merge into vars.
 
@@ -372,7 +373,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     } else {
         None
     };
-    write_dev_configs(&root, &key, &runtime, &ports)?;
+    write_dev_configs(&root, &key, &runtime, &ports, dev_cfg.as_ref())?;
     // Framework adapters outside the vite-plugin family point `main`
     // into build output (opennext `.open-next/worker.js`, astro
     // `dist/_worker.js`) or at a source shim importing it (remix
@@ -1589,14 +1590,37 @@ async fn lock_launch_file(file: &std::fs::File) {
     }
 }
 
+fn dev_allowed_hosts(ports: &DevPorts, dev: Option<&crate::worker_pkg::DevToml>) -> Vec<String> {
+    let mut out = vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "::1".to_string(),
+    ];
+    if let Ok(addr) = ports.listen.parse::<std::net::SocketAddr>() {
+        let ip = addr.ip();
+        if ip.is_loopback() && !out.iter().any(|host| host == &ip.to_string()) {
+            out.push(ip.to_string());
+        }
+    }
+    if let Some(host) = dev.and_then(|d| d.host.as_ref()) {
+        if snapshot_protocol::compute_desired::valid_hostname(host)
+            && !out.iter().any(|candidate| candidate == host)
+        {
+            out.push(host.clone());
+        }
+    }
+    out
+}
+
 /// Render dev configs from the SAME standalone templates `of init`
-/// uses, with dev-only deltas: catch-all ingress routing, ephemeral
-/// internal listeners, and stub render mode when applicable.
+/// uses, with dev-only deltas: allow-listed catch-all ingress routing,
+/// ephemeral internal listeners, and stub render mode when applicable.
 fn write_dev_configs(
     root: &Path,
     key: &snapshot_protocol::TrustedKey,
     runtime: &DevRuntime,
     ports: &DevPorts,
+    dev: Option<&crate::worker_pkg::DevToml>,
 ) -> Result<(), LocalError> {
     const HOST_T: &str = include_str!("../../examples/standalone-of-host.toml");
     const PROVIDER_T: &str = include_str!("../../examples/standalone-of-provider.toml");
@@ -1661,10 +1685,16 @@ fn write_dev_configs(
     if runtime.kind == WorkerdKind::Stub {
         host = host.replacen("mode = \"capnp\"", "mode = \"stub\"", 1);
     }
-    // Dev-only: any Host routes to the single deployed worker.
+    let allowed_hosts = dev_allowed_hosts(ports, dev)
+        .iter()
+        .map(|host| format!("\"{host}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     host = host.replacen(
         "[ingress]\n",
-        "[ingress]\n# `of dev` only — never set in production.\ndevCatchAll = true\n",
+        &format!(
+            "[ingress]\n# `of dev` only — never set in production.\ndevCatchAll = true\ndevAllowedHosts = [{allowed_hosts}]\n"
+        ),
         1,
     );
     // Dev-only: poll the desired envelope faster so an edit is picked up
@@ -1854,6 +1884,33 @@ mod tests {
     }
 
     #[test]
+    fn dev_allowed_hosts_cover_loopback_and_dev_host() {
+        let ports = DevPorts {
+            listen: "127.0.0.2:8787".into(),
+            control: "127.0.0.1:40001".into(),
+            metrics: "127.0.0.1:40002".into(),
+            sql_listen: "127.0.0.1:40003".into(),
+            sql_metrics: "127.0.0.1:40004".into(),
+            provider_metrics: "127.0.0.1:40005".into(),
+        };
+        let dev = crate::worker_pkg::DevToml {
+            ip: None,
+            port: None,
+            host: Some("dev.example.test".into()),
+        };
+        assert_eq!(
+            dev_allowed_hosts(&ports, Some(&dev)),
+            [
+                "127.0.0.1".to_string(),
+                "localhost".to_string(),
+                "::1".to_string(),
+                "127.0.0.2".to_string(),
+                "dev.example.test".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn dev_configs_render_and_set_catch_all() {
         // Socket-path budget needs a ~35B root — `test_short_root`
         // uses /tmp; denied sandboxes get the SKIP contract instead.
@@ -1882,14 +1939,35 @@ mod tests {
             kind: WorkerdKind::Stub,
             pinned: false,
         };
-        write_dev_configs(&root, &trusted_key(), &rt, &ports).unwrap();
+        let dev = crate::worker_pkg::DevToml {
+            ip: None,
+            port: None,
+            host: Some("dev.example.test".into()),
+        };
+        write_dev_configs(&root, &trusted_key(), &rt, &ports, Some(&dev)).unwrap();
         let host = std::fs::read_to_string(root.join("config/of-host.toml")).unwrap();
         assert!(host.contains("devCatchAll = true"), "{host}");
+        assert!(
+            host.contains(
+                "devAllowedHosts = [\"127.0.0.1\", \"localhost\", \"::1\", \"dev.example.test\"]"
+            ),
+            "{host}"
+        );
         assert!(host.contains("mode = \"stub\""), "{host}");
         assert!(!host.contains("__OF_"), "unsubstituted placeholder: {host}");
         // It must still be valid TOML with the expected keys.
         let parsed: toml::Value = toml::from_str(&host).unwrap();
         assert_eq!(parsed["ingress"]["devCatchAll"].as_bool(), Some(true));
+        let allowed: Vec<&str> = parsed["ingress"]["devAllowedHosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|host| host.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            allowed,
+            ["127.0.0.1", "localhost", "::1", "dev.example.test"]
+        );
         assert_eq!(parsed["desired"]["reloadMs"].as_integer(), Some(250));
         assert_eq!(parsed["listenAddr"].as_str(), Some("127.0.0.1:8787"));
         let provider = std::fs::read_to_string(root.join("config/of-provider.toml")).unwrap();
@@ -1936,7 +2014,7 @@ mod tests {
             kind: WorkerdKind::Stub,
             pinned: false,
         };
-        write_dev_configs(&root, &trusted_key(), &rt, &ports).unwrap();
+        write_dev_configs(&root, &trusted_key(), &rt, &ports, None).unwrap();
         let tree = crate::sockroot::SockTree::paths(&root);
         let base = tree.runtime_base().unwrap().to_path_buf();
 

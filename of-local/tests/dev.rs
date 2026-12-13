@@ -38,9 +38,23 @@ fn ephemeral_listen() -> String {
 
 /// Blocking GET with a fixed Host header → (status, body).
 fn http_get(addr: &str, host: &str, path: &str) -> Option<(u16, String)> {
+    http_get_with_headers(addr, host, path, &[])
+}
+
+/// Blocking GET with additional request headers → (status, body).
+fn http_get_with_headers(
+    addr: &str,
+    host: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> Option<(u16, String)> {
     let mut s = TcpStream::connect(&addr).ok()?;
     s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    let req = format!("GET {path} HTTP/1.0\r\nhost: {host}\r\nconnection: close\r\n\r\n");
+    let mut req = format!("GET {path} HTTP/1.0\r\nhost: {host}\r\n");
+    for (name, value) in extra_headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    req.push_str("connection: close\r\n\r\n");
     s.write_all(req.as_bytes()).ok()?;
     let mut buf = Vec::new();
     s.read_to_end(&mut buf).ok()?;
@@ -156,7 +170,8 @@ async fn dev_start_request_redeploy_cleanup() {
         .any(|l| l.contains("MARKER")));
     assert_eq!(session.summary.runtime, "of-stub-workerd");
 
-    // Catch-all: ANY Host (incl. localhost) routes to the worker.
+    // Catch-all: the explicit loopback allow-list routes to the worker;
+    // arbitrary Hosts and cross-site browser requests fail closed.
     let addr = session
         .summary
         .url
@@ -165,8 +180,23 @@ async fn dev_start_request_redeploy_cleanup() {
     let (st, body) = http_get(&addr, "localhost", "/").expect("ingress request");
     assert_eq!(st, 200, "catch-all request must route: {body}");
     assert!(body.contains("stub ok"), "stub runtime serving: {body}");
-    let (st, _) = http_get(&addr, "anything.example.com", "/").expect("ingress request");
-    assert_eq!(st, 200, "arbitrary host routes under devCatchAll");
+    let (st, body) = http_get(&addr, "anything.example.com", "/").expect("ingress request");
+    assert_eq!(st, 404, "arbitrary host must not route: {body}");
+    assert!(
+        body.contains("unknown_host"),
+        "arbitrary host failure: {body}"
+    );
+    let (st, body) =
+        http_get_with_headers(&addr, "localhost", "/", &[("sec-fetch-site", "cross-site")])
+            .expect("ingress request");
+    assert_eq!(
+        st, 403,
+        "cross-site browser request must be refused: {body}"
+    );
+    assert!(
+        body.contains("dev_browser_forbidden"),
+        "cross-site failure: {body}"
+    );
 
     // .dev.vars merged into vars.json (var ref + value materialized).
     let vars: serde_json::Value = serde_json::from_slice(

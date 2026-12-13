@@ -233,12 +233,13 @@ and the end-to-end acceptance script `deploy/standalone/e2e.sh`.
 of-sql) directly on your machine — no compose — with state under
 `<worker_dir>/.of` (add it to your `.gitignore`). It deploys on
 start, redeploys on file changes, streams worker logs to the terminal,
-and binds a loopback ingress where any `Host` routes to your worker:
+and binds a loopback ingress where the loopback names (and configured
+`dev.host`) route to your worker:
 
 ```sh
 of dev examples/standalone-hello        # real workerd, downloaded on first run
 of dev examples/standalone-hello --stub # of-stub-workerd, no binary needed
-curl http://127.0.0.1:8787/              # dev catch-all routes any Host
+curl http://127.0.0.1:8787/              # dev catch-all routes loopback Hosts
 ```
 
 A released `of` needs no source checkout and no Rust toolchain. On first
