@@ -10,9 +10,9 @@
 //!    connected role, so the proxy does not let client SQL reach the
 //!    backend unless it is *positively* known to be harmless:
 //!    - client SQL text (simple `Query` and extended `Parse`) is lexed
-//!      the way PostgreSQL's scanner lexes it and every statement must
+//!      following PostgreSQL's lexical rules and every statement must
 //!      start with an allowlisted command ([`classify`]); anything the
-//!      scanner cannot classify is rejected;
+//!      lexer cannot classify, or reads ambiguously, is rejected;
 //!    - a small set of functions that change settings or execute SQL
 //!      text dynamically is rejected by whole identifier, wherever it
 //!      appears in a statement;
@@ -21,7 +21,9 @@
 //!      `default_transaction_read_only` is ever reported as anything
 //!      but `on` the session ends and the backend is discarded. Client
 //!      messages are held while a cycle is outstanding, so a report is
-//!      always seen before the next transaction can start.
+//!      seen before the next cycle starts. This is detection, not a
+//!      barrier: it cannot stop later statements of the same cycle,
+//!      and `transaction_read_only` is never reported.
 //!
 //! A rejected statement never reaches PostgreSQL as written: it is
 //! replaced by a statement that fails during parse analysis with the
@@ -88,6 +90,10 @@ const DENIED_FUNCTIONS: &[&str] = &[
     "pg_file_unlink",
     "pg_reload_conf",
     "pg_promote",
+    "pg_notify",
+    "pg_terminate_backend",
+    "pg_cancel_backend",
+    "pg_replication_slot_advance",
 ];
 
 /// Prefix-matched function families (`dblink`, `dblink_exec`, ...;
@@ -98,6 +104,9 @@ const DENIED_FUNCTION_PREFIXES: &[&str] = &[
     "pg_drop_replication",
     "pg_replication_origin",
     "pg_logical_emit",
+    "pg_logical_slot_",
+    "pg_copy_",
+    "pg_background",
 ];
 
 /// Settings a read-only session may `SET`/`RESET`: client-side
@@ -170,7 +179,7 @@ fn is_ident_cont(b: u8) -> bool {
     is_ident_start(b) || b.is_ascii_digit() || b == b'$'
 }
 
-/// Lex SQL text into tokens the way PostgreSQL's scanner does, under
+/// Lex SQL text into tokens following PostgreSQL's lexical rules, under
 /// the given `standard_conforming_strings` setting. Comments and
 /// whitespace are dropped; statement separators are `Punct(b';')`.
 fn lex(sql: &[u8], standard_strings: bool) -> Result<Vec<Tok>, LexError> {
@@ -215,7 +224,7 @@ fn lex(sql: &[u8], standard_strings: bool) -> Result<Vec<Tok>, LexError> {
             continue;
         }
         if b == b'\'' {
-            i = lex_string(sql, i + 1, !standard_strings)?;
+            i = lex_string(sql, i + 1, plain_escapes(standard_strings))?;
             out.push(Tok::Str);
             continue;
         }
@@ -232,12 +241,17 @@ fn lex(sql: &[u8], standard_strings: bool) -> Result<Vec<Tok>, LexError> {
             if next == Some(b'\'') {
                 match b {
                     b'e' | b'E' => {
-                        i = lex_string(sql, i + 2, true)?;
+                        i = lex_string(sql, i + 2, Escapes::Backslash)?;
                         out.push(Tok::Str);
                         continue;
                     }
-                    b'b' | b'B' | b'x' | b'X' | b'n' | b'N' => {
-                        i = lex_string(sql, i + 2, !standard_strings && matches!(b, b'n' | b'N'))?;
+                    b'n' | b'N' => {
+                        i = lex_string(sql, i + 2, plain_escapes(standard_strings))?;
+                        out.push(Tok::Str);
+                        continue;
+                    }
+                    b'b' | b'B' | b'x' | b'X' => {
+                        i = lex_string(sql, i + 2, Escapes::None)?;
                         out.push(Tok::Str);
                         continue;
                     }
@@ -311,22 +325,87 @@ fn lex(sql: &[u8], standard_strings: bool) -> Result<Vec<Tok>, LexError> {
     Ok(out)
 }
 
+/// Escape rules inside a quoted string constant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Escapes {
+    /// `''` is a quote (plain strings with
+    /// `standard_conforming_strings` on).
+    Standard,
+    /// `''` and backslash escapes (`E'...'`, or plain strings with
+    /// `standard_conforming_strings` off).
+    Backslash,
+    /// No escapes at all (`B'...'`, `X'...'`).
+    None,
+}
+
+fn plain_escapes(standard_strings: bool) -> Escapes {
+    if standard_strings {
+        Escapes::Standard
+    } else {
+        Escapes::Backslash
+    }
+}
+
 /// Scan a quoted string body starting after the opening quote;
-/// returns the index after the closing quote. `backslash` enables
-/// backslash escapes (`E'...'`, or any string with
-/// `standard_conforming_strings` off).
-fn lex_string(sql: &[u8], mut i: usize, backslash: bool) -> Result<usize, LexError> {
+/// returns the index after the string constant.
+///
+/// A closing quote followed by whitespace that contains a newline and
+/// then another quote continues the *same* constant, with the same
+/// escape rules (SQL-standard string continuation): the scan goes on
+/// after the second quote.
+fn lex_string(sql: &[u8], mut i: usize, escapes: Escapes) -> Result<usize, LexError> {
     let n = sql.len();
     while i < n {
         match sql[i] {
-            b'\\' if backslash => i += 2,
-            b'\'' if sql.get(i + 1) == Some(&b'\'') => i += 2,
-            b'\'' => return Ok(i + 1),
+            b'\\' if escapes == Escapes::Backslash => i += 2,
+            b'\'' if escapes != Escapes::None && sql.get(i + 1) == Some(&b'\'') => i += 2,
+            b'\'' => match string_continuation(sql, i + 1)? {
+                Some(next) => i = next,
+                None => return Ok(i + 1),
+            },
             0 => return Err(LexError::BadByte),
             _ => i += 1,
         }
     }
     Err(LexError::Unterminated)
+}
+
+/// After a closing quote at `i - 1`: if the following whitespace and
+/// line comments contain a newline and are followed by a quote, the
+/// string continues; returns the index after that quote. Block
+/// comments end the gap (PostgreSQL does not continue across them). A
+/// vertical tab in a continuation gap is rejected: whether it counts
+/// as whitespace differs between PostgreSQL versions.
+fn string_continuation(sql: &[u8], mut i: usize) -> Result<Option<usize>, LexError> {
+    let n = sql.len();
+    let mut newline = false;
+    let mut vertical_tab = false;
+    while i < n {
+        match sql[i] {
+            b'\n' | b'\r' => {
+                newline = true;
+                i += 1;
+            }
+            0x0b => {
+                vertical_tab = true;
+                i += 1;
+            }
+            b' ' | b'\t' | 0x0c => i += 1,
+            b'-' if sql.get(i + 1) == Some(&b'-') => {
+                while i < n && sql[i] != b'\n' && sql[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'\'' if newline => {
+                if vertical_tab {
+                    return Err(LexError::BadByte);
+                }
+                return Ok(Some(i + 1));
+            }
+            _ => break,
+        }
+    }
+    Ok(None)
 }
 
 fn lex_quoted_ident(sql: &[u8], mut i: usize) -> Result<(String, usize), LexError> {
@@ -610,6 +689,10 @@ pub struct ReadOnlyGate {
     batch_open: bool,
     /// An `Execute` of a transaction-ending portal ran in this batch.
     ended_in_batch: bool,
+    /// A substituted (always failing) `Parse` was forwarded in this
+    /// batch: the backend skips every later message until `Sync`, so
+    /// they neither change the statement/portal tables nor execute.
+    skip_to_sync: bool,
     /// Prepared statement name → ends a transaction.
     statements: HashMap<Vec<u8>, bool>,
     /// Portal name → ends a transaction.
@@ -712,6 +795,17 @@ impl ReadOnlyGate {
             b'P' => {
                 let (name, rest) = split_cstr(body).ok_or(GateKill::Uncertain)?;
                 let sql = cstr(rest).ok_or(GateKill::Uncertain)?;
+                if self.skip_to_sync {
+                    // Ignored by the backend; still never sent as
+                    // written unless allowed.
+                    if classify(sql).allowed() {
+                        out.forward.extend_from_slice(frame);
+                    } else {
+                        out.forward
+                            .extend_from_slice(&parse_frame(name, REJECTION_SQL));
+                    }
+                    return Ok(());
+                }
                 match classify(sql) {
                     Verdict::Allowed { ends_transaction } => {
                         // The unnamed statement is always replaced. A
@@ -734,9 +828,13 @@ impl ReadOnlyGate {
                         }
                         out.forward
                             .extend_from_slice(&parse_frame(name, REJECTION_SQL));
+                        self.skip_to_sync = true;
                     }
                 }
                 self.batch_open = true;
+            }
+            b'B' | b'E' | b'C' if self.skip_to_sync => {
+                out.forward.extend_from_slice(frame);
             }
             b'B' => {
                 let (portal, rest) = split_cstr(body).ok_or(GateKill::Uncertain)?;
@@ -787,6 +885,7 @@ impl ReadOnlyGate {
                 out.forward.extend_from_slice(frame);
                 self.batch_open = false;
                 self.ended_in_batch = false;
+                self.skip_to_sync = false;
                 self.awaiting_ready = true;
             }
             // Describe, Flush, and copy-data messages (COPY itself is
@@ -1042,6 +1141,58 @@ mod tests {
     }
 
     #[test]
+    fn lexer_continues_strings_across_newlines_in_the_same_mode() {
+        // A quote after whitespace containing a newline continues the
+        // previous constant with its escape rules, so a backslash-quote
+        // after an escape string stays inside the string.
+        assert!(!allowed(
+            "SET search_path TO E'a'\n'\\' ' , '\\' ; SET transaction_read_only = off; \
+             INSERT INTO t VALUES (1); -- '"
+        ));
+        assert!(!allowed(
+            "SELECT E'a' -- c\n'\\' ' , '\\' ; SET transaction_read_only = off; \
+             INSERT INTO t VALUES (1); -- '"
+        ));
+        assert!(!allowed(
+            "SELECT E'a'\r\n  -- c\r\n'\\' ' , '\\' ; SET transaction_read_only = off; -- '"
+        ));
+        // Ordinary continuations are fine.
+        assert!(allowed("SELECT 'a'\n'b', E'c' -- note\n'd'"));
+        assert_eq!(
+            lex(b"SELECT 'a'\n  'b'", true).unwrap(),
+            lex(b"SELECT 'ab'", true).unwrap()
+        );
+        // Without a newline, or across a block comment, it is a new
+        // constant.
+        assert_eq!(lex(b"'a' 'b'", true).unwrap(), vec![Tok::Str, Tok::Str]);
+        assert_eq!(
+            lex(b"'a' /*\n*/ 'b'", true).unwrap(),
+            vec![Tok::Str, Tok::Str]
+        );
+        // A vertical tab in a continuation gap is version-dependent.
+        assert!(!allowed("SELECT 'a'\n\x0b'b'"));
+        // Bit and hex strings take no escapes: a doubled quote ends them.
+        assert_eq!(lex(b"B'1'' x'", true).unwrap(), vec![Tok::Str, Tok::Str]);
+        assert_eq!(lex(b"X'1\\'", false).unwrap(), vec![Tok::Str]);
+    }
+
+    #[test]
+    fn denied_functions_cover_session_and_replication_control() {
+        for f in [
+            "pg_notify('c', 'x')",
+            "pg_terminate_backend(1)",
+            "pg_cancel_backend(1)",
+            "pg_logical_slot_get_changes('s', NULL, NULL)",
+            "pg_logical_slot_peek_binary_changes('s', NULL, NULL)",
+            "pg_replication_slot_advance('s', '0/0')",
+            "pg_copy_logical_replication_slot('a', 'b')",
+            "pg_background_launch('x')",
+        ] {
+            assert!(!allowed(&format!("SELECT {f}")), "{f}");
+        }
+    }
+
+    #[test]
     fn transaction_end_is_reported() {
         assert_eq!(
             classify(b"COMMIT"),
@@ -1184,6 +1335,32 @@ mod tests {
         g.feed_client(&bytes).unwrap();
         g.feed_upstream(&ready(b'I')).unwrap();
         g.drain().unwrap();
+    }
+
+    #[test]
+    fn gate_ignores_messages_skipped_after_a_rejected_parse() {
+        // The substituted Parse fails, so the backend skips everything
+        // up to Sync: the Executes that follow are not transaction ends.
+        let mut g = ReadOnlyGate::new();
+        let mut bytes = parse("", "DO $$ $$");
+        bytes.extend(bind("", ""));
+        bytes.extend(execute(""));
+        bytes.extend(parse("", "SELECT 1"));
+        bytes.extend(bind("", ""));
+        bytes.extend(execute(""));
+        bytes.extend(frame(b'S', &[]));
+        let out = g.feed_client(&bytes).unwrap();
+        assert!(out.forward.starts_with(&parse_frame(b"", REJECTION_SQL)));
+        assert!(g.awaiting_ready());
+        g.feed_upstream(&ready(b'I')).unwrap();
+        // Skipped messages changed nothing; a later batch is tracked
+        // normally again.
+        let mut bytes = parse("c", "COMMIT");
+        bytes.extend(bind("pc", "c"));
+        bytes.extend(execute("pc"));
+        bytes.extend(bind("", "c"));
+        bytes.extend(execute(""));
+        assert_eq!(g.feed_client(&bytes).unwrap_err(), GateKill::Uncertain);
     }
 
     #[test]

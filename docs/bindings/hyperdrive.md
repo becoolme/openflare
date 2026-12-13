@@ -180,8 +180,11 @@ grant what the other denied:
   pooled or direct. If it fails or cannot be verified the session is
   denied (`PG_READ_ONLY_UNAVAILABLE`) instead of running unpinned.
 - **Only allowlisted statements reach the backend.** Client SQL in
-  Simple Query and extended-protocol Parse messages is lexed the way
-  PostgreSQL's scanner lexes it, and every statement must begin with
+  Simple Query and extended-protocol Parse messages is tokenized
+  following PostgreSQL's lexical rules (comments, quoted, escape,
+  dollar-quoted and continued string constants); constructs whose
+  reading is ambiguous are rejected rather than guessed. Every
+  statement must begin with
   an allowlisted command: `SELECT`, `VALUES`, `WITH`, `TABLE`,
   `SHOW`, `EXPLAIN` (without `ANALYZE`), cursor commands
   (`DECLARE`/`FETCH`/`MOVE`/`CLOSE`), `DEALLOCATE`, transaction
@@ -193,8 +196,13 @@ grant what the other denied:
   `idle_session_timeout`, `DateStyle`, `IntervalStyle`, `TimeZone`,
   `extra_float_digits`, `bytea_output`, `client_min_messages`,
   `SET TRANSACTION` with read-only-compatible modes). A small set of
-  functions that change settings or run SQL text inside the server
-  (`set_config` and similar) is rejected wherever it appears.
+  functions that change settings, run SQL text inside the server,
+  signal other sessions or manage replication slots (`set_config`,
+  `pg_notify`, `pg_terminate_backend`, `pg_logical_slot_*` and
+  similar) is rejected wherever it appears. The list covers core
+  PostgreSQL and common extensions (`dblink`, `pg_background`); a
+  role that can call other extension functions with side effects
+  should not be used for read-only bindings.
   Anything else — including `COPY`, `DO`, `CALL`, `PREPARE`,
   Unicode-escaped (`U&`) literals and text the lexer cannot classify
   — is rejected, and multi-statement text passes only when every
@@ -205,11 +213,15 @@ grant what the other denied:
   transaction and extended-protocol semantics (an open transaction is
   marked failed; a batch is skipped until `Sync`). The session and
   its backend continue.
-- **Uncertain state ends the session.** The proxy watches the
-  backend's `ParameterStatus` reports and holds further client
-  messages while a statement is outstanding. If the backend ever
-  reports `default_transaction_read_only` as anything but `on`, or
-  the client sends a message sequence whose effect on the
+- **Uncertain state ends the session.** The proxy holds further
+  client messages while a statement is outstanding and watches the
+  backend's `ParameterStatus` reports. This check detects a session
+  that left read-only mode after the fact; it is not a barrier:
+  reports arrive only at the end of a cycle, so it cannot stop later
+  statements in the same Query, and `transaction_read_only` is not
+  reported at all. If the backend ever reports
+  `default_transaction_read_only` as anything but `on`, or the
+  client sends a message sequence whose effect on the
   transaction cannot be determined in advance (for example a
   statement executed after a transaction end inside one pipelined
   extended batch), the client receives a FATAL
@@ -234,9 +246,14 @@ sends for `default_transaction_read_only` from version 14. Older
 servers, or poolers that drop those reports, fail the pin with
 `PG_READ_ONLY_UNAVAILABLE`. A transaction-mode pooler that resets
 GUCs per transaction would need a read-only upstream role instead;
-the credential payload has no separate read-only login today. For
-the strongest guarantee, point read-only bindings at a role that has
-no write privileges.
+the credential payload has no separate read-only login today.
+
+The statement allowlist and the pin are defense in depth, not a
+substitute for database privileges. Point read-only bindings at a
+role that has no write privileges (only `SELECT` grants, no table
+ownership, no `CREATE` on schemas, and no membership in roles that
+can write); that role is what guarantees a read-only binding cannot
+change data even if a statement slips past the proxy.
 
 ### Session pooling
 
@@ -468,7 +485,12 @@ error.
   ordinary `PG_READ_ONLY_VIOLATION` error without ending the session;
   only uncertain backend state ends it. The pin is verified through
   `ParameterStatus` (PostgreSQL 14+), and read-only client messages
-  are capped at 1 MiB (`PG_READ_ONLY_MESSAGE_TOO_LARGE`).
+  are capped at 1 MiB (`PG_READ_ONLY_MESSAGE_TOO_LARGE`). String
+  continuation across newlines is lexed in the constant's own mode,
+  messages the backend skips after a rejected Parse no longer count
+  toward batch tracking, and more session- and replication-control
+  functions are denied. A read-only database role is now a documented
+  requirement for read-only bindings.
 - 2026-12-12: Binding grants enforced on the TCP path (#553): routes
   carry the signed `permissions`, intersected with the credential
   `readOnly` flag. No-read bindings are denied typed; read-only

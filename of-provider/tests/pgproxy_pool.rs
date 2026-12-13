@@ -926,6 +926,14 @@ async fn read_only_gate_rejects_mode_changes_in_simple_queries() {
         "/* a /* b */ SELECT 1 */ SET default_transaction_read_only = off",
         "PREPARE p AS SELECT 1",
         "LISTEN chan",
+        // A quote after a newline continues the previous constant in
+        // its own mode (here: an escape string).
+        "SET search_path TO E'a'\n'\\' ' , '\\' ; SET transaction_read_only = off; \
+         INSERT INTO ro_t VALUES (2); -- '",
+        "SELECT E'a' -- c\n'\\' ' , '\\' ; SET transaction_read_only = off; \
+         INSERT INTO ro_t VALUES (2); -- '",
+        "SELECT pg_notify('chan', 'x')",
+        "SELECT pg_terminate_backend(pg_backend_pid())",
     ] {
         let reply = exec(&mut b, sql).await;
         assert_rejected(&reply, &format!("{sql:?}"));
@@ -983,6 +991,8 @@ async fn read_only_gate_lets_ordinary_reads_through() {
         ),
         ("SELECT current_setting('transaction_read_only')", "on"),
         ("SELECT 5; SELECT 6", "5"),
+        ("SELECT 'con'\n  'tinued'", "continued"),
+        ("SELECT E'a\\'' -- c\n'b'", "a'b"),
         ("BEGIN READ ONLY; SELECT 7; COMMIT", "7"),
         ("SET statement_timeout = '5s'; SHOW statement_timeout", "5s"),
         (
@@ -1032,6 +1042,21 @@ async fn read_only_gate_covers_the_extended_protocol() {
         assert_rejected(&reply, &format!("extended {sql:?}"));
         assert_still_read_only(&mut b, sql).await;
     }
+
+    // Messages after a rejected Parse are skipped by the backend up to
+    // Sync; they end in an ordinary error, not a FATAL.
+    let reply = raw(
+        &mut b,
+        &[
+            extended("DO $$ $$", &[]),
+            extended("SELECT 1", &[]),
+            SYNC.to_vec(),
+        ]
+        .concat(),
+    )
+    .await;
+    assert_rejected(&reply, "batch after a rejected Parse");
+    assert_still_read_only(&mut b, "batch after a rejected Parse").await;
 
     // A named statement parsed as rejected stays rejected.
     let mut parse = cstr("s1");
