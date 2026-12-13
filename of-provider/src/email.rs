@@ -310,6 +310,8 @@ fn valid_addr(addr: &Addr) -> bool {
             b.is_ascii_alphanumeric() || matches!(b, b'@' | b'.' | b'-' | b'_' | b'+' | b'%')
         })
         // Header-injection: no control bytes anywhere in the display name.
+        // Address-special characters (`<`, `>`, `,`, `"`, `@`) are legal in a
+        // name — [`format_addr`] quotes them so they cannot add mailboxes.
         && addr
             .name
             .as_ref()
@@ -529,6 +531,10 @@ pub fn validate_send(body: &[u8]) -> Result<NormalizedEmail, EmailError> {
 /// CF send-bindings restrictions, enforced from the signed binding —
 /// `destination_address` pins every send; `allowed_*` are allowlists.
 /// Exact address match (CF semantics), case-insensitive on domain.
+///
+/// Display names are deliberately not matched: [`format_addr`] quotes
+/// them on the way upstream, so a name cannot carry an extra mailbox or
+/// a second `from` address past these checks.
 pub fn enforce_restrictions(
     resource: &BindingResource,
     msg: &NormalizedEmail,
@@ -630,11 +636,52 @@ impl ResendBackend {
     }
 }
 
-fn resend_addr(a: &Addr) -> String {
-    match &a.name {
-        Some(n) => format!("{n} <{}>", a.email),
-        None => a.email.clone(),
+/// RFC 5322 mailbox (`Name <addr>`) as the JSON adapters pass it to the
+/// upstream API.
+///
+/// A display name is tenant-controlled, so it is never interpolated
+/// verbatim: a name that is not a bare run of atoms is emitted as an
+/// RFC 5322 quoted-string with `"` and `\` escaped. That keeps `<`, `>`,
+/// `,` and `@` inside the one mailbox, so a name such as
+/// `"x" <evil@example.net>, y` cannot add a recipient (bypassing
+/// `allowed_destination_addresses`) or replace the sender (bypassing
+/// `allowed_sender_addresses`). Non-ASCII names stay UTF-8 inside the
+/// quotes: the body is JSON, so no RFC 2047 encoded-words are needed and
+/// no line folding is introduced.
+fn format_addr(a: &Addr) -> String {
+    match a.name.as_deref() {
+        None | Some("") => a.email.clone(),
+        Some(n) => format!("{} <{}>", quote_display_name(n), a.email),
     }
+}
+
+/// Bare `phrase` (RFC 5322 atext + space, no edge spaces) or a
+/// quoted-string. Control bytes are rejected by [`valid_addr`]; they are
+/// blanked here as well so a hand-built [`NormalizedEmail`] cannot turn
+/// into a second header line.
+fn quote_display_name(n: &str) -> String {
+    let atext = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-/=?^_`{|}~".contains(&b);
+    if !n.is_empty()
+        && n.bytes().all(|b| atext(b) || b == b' ')
+        && !n.starts_with(' ')
+        && !n.ends_with(' ')
+    {
+        return n.to_string();
+    }
+    let mut out = String::with_capacity(n.len() + 2);
+    out.push('"');
+    for c in n.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 #[async_trait::async_trait]
@@ -642,14 +689,14 @@ impl EmailBackend for ResendBackend {
     async fn send(&self, msg: &NormalizedEmail) -> Result<String, EmailError> {
         use base64::Engine;
         let body = serde_json::json!({
-            "from": resend_addr(&msg.from),
-            "to": msg.to.iter().map(resend_addr).collect::<Vec<_>>(),
-            "cc": msg.cc.iter().map(resend_addr).collect::<Vec<_>>(),
-            "bcc": msg.bcc.iter().map(resend_addr).collect::<Vec<_>>(),
+            "from": format_addr(&msg.from),
+            "to": msg.to.iter().map(format_addr).collect::<Vec<_>>(),
+            "cc": msg.cc.iter().map(format_addr).collect::<Vec<_>>(),
+            "bcc": msg.bcc.iter().map(format_addr).collect::<Vec<_>>(),
             "subject": msg.subject,
             "html": msg.html,
             "text": msg.text,
-            "reply_to": msg.reply_to.as_ref().map(resend_addr),
+            "reply_to": msg.reply_to.as_ref().map(format_addr),
             "attachments": msg.attachments.iter().map(|a| serde_json::json!({
                 "filename": a.filename,
                 "content": base64::engine::general_purpose::STANDARD.encode(&a.content),
@@ -757,14 +804,14 @@ impl EmailBackend for CfEmailBackend {
     async fn send(&self, msg: &NormalizedEmail) -> Result<String, EmailError> {
         use base64::Engine;
         let body = serde_json::json!({
-            "from": resend_addr(&msg.from),
-            "to": msg.to.iter().map(resend_addr).collect::<Vec<_>>(),
-            "cc": msg.cc.iter().map(resend_addr).collect::<Vec<_>>(),
-            "bcc": msg.bcc.iter().map(resend_addr).collect::<Vec<_>>(),
+            "from": format_addr(&msg.from),
+            "to": msg.to.iter().map(format_addr).collect::<Vec<_>>(),
+            "cc": msg.cc.iter().map(format_addr).collect::<Vec<_>>(),
+            "bcc": msg.bcc.iter().map(format_addr).collect::<Vec<_>>(),
             "subject": msg.subject,
             "html": msg.html,
             "text": msg.text,
-            "replyTo": msg.reply_to.as_ref().map(resend_addr),
+            "replyTo": msg.reply_to.as_ref().map(format_addr),
             "attachments": msg.attachments.iter().map(|a| serde_json::json!({
                 "filename": a.filename,
                 "content": base64::engine::general_purpose::STANDARD.encode(&a.content),
@@ -1139,5 +1186,118 @@ mod tests {
         let mut v = base();
         v["attachments"][0]["filename"] = "\"résumé\".pdf".into();
         assert!(validate(&v).is_ok());
+    }
+
+    /// The composed address holds exactly one mailbox: the only unquoted
+    /// `<`, `>` and `@` are the ones in `email`.
+    #[track_caller]
+    fn assert_one_mailbox(composed: &str, email: &str) {
+        assert!(
+            composed.ends_with(&format!(" <{email}>")),
+            "address suffix lost: {composed}"
+        );
+        let mut quoted = false;
+        let mut escaped = false;
+        let mut unquoted = String::new();
+        for c in composed.chars() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match c {
+                '\\' if quoted => escaped = true,
+                '"' => quoted = !quoted,
+                _ if !quoted && "<>,@".contains(c) => unquoted.push(c),
+                _ => {}
+            }
+        }
+        assert_eq!(unquoted, "<@>", "extra unquoted specials in {composed}");
+    }
+
+    #[test]
+    fn display_names_are_quoted_for_the_json_adapters() {
+        let with_name = |name: &str| {
+            format_addr(&Addr {
+                email: "allowed@example.com".to_string(),
+                name: Some(name.to_string()),
+            })
+        };
+        // Atom-safe names keep the compact form, and a missing or empty
+        // name is just the address.
+        assert_eq!(with_name("Jane Doe"), "Jane Doe <allowed@example.com>");
+        assert_eq!(with_name("O'Neil"), "O'Neil <allowed@example.com>");
+        assert_eq!(with_name(""), "allowed@example.com");
+        assert_eq!(
+            format_addr(&Addr {
+                email: "allowed@example.com".to_string(),
+                name: None,
+            }),
+            "allowed@example.com"
+        );
+        // Anything else is a quoted-string with `"` and `\` escaped.
+        assert_eq!(
+            with_name("Doe, John"),
+            r#""Doe, John" <allowed@example.com>"#
+        );
+        assert_eq!(
+            with_name(r#"x" <evil@example.net>, y"#),
+            r#""x\" <evil@example.net>, y" <allowed@example.com>"#
+        );
+        assert_eq!(with_name("a\\b"), r#""a\\b" <allowed@example.com>"#);
+        assert_eq!(with_name(" leading"), r#"" leading" <allowed@example.com>"#);
+        // Non-ASCII stays UTF-8 inside the quotes (no encoded words).
+        assert_eq!(with_name("Zoë"), "\"Zoë\" <allowed@example.com>");
+    }
+
+    #[test]
+    fn hostile_display_names_cannot_bypass_send_restrictions() {
+        let resource = BindingResource::SendEmail {
+            name: "EMAIL".to_string(),
+            destination_address: None,
+            allowed_destination_addresses: vec!["allowed-recipient@example.com".to_string()],
+            allowed_sender_addresses: vec!["allowed-sender@example.com".to_string()],
+        };
+        let msg = validate(&serde_json::json!({
+            "from": {
+                "email": "allowed-sender@example.com",
+                // Tries to close the mailbox and present another sender.
+                "name": "x> <victim@evil.test>, y",
+            },
+            "to": [{
+                "email": "allowed-recipient@example.com",
+                // Tries to add a second recipient inside the display name.
+                "name": "z, other@evil.test",
+            }],
+            "cc": [{
+                "email": "allowed-recipient@example.com",
+                "name": "\"quoted\", <evil@evil.test>",
+            }],
+            "subject": "hi",
+            "text": "body",
+        }))
+        .expect("special characters in a display name are not a validation error");
+        enforce_restrictions(&resource, &msg).expect("the real addresses are allowlisted");
+
+        assert_one_mailbox(&format_addr(&msg.from), "allowed-sender@example.com");
+        for a in msg.to.iter().chain(msg.cc.iter()) {
+            assert_one_mailbox(&format_addr(a), "allowed-recipient@example.com");
+        }
+        assert_eq!(
+            format_addr(&msg.cc[0]),
+            r#""\"quoted\", <evil@evil.test>" <allowed-recipient@example.com>"#
+        );
+    }
+
+    #[test]
+    fn unvalidated_display_names_still_cannot_break_the_line() {
+        // NormalizedEmail fields are public; a hand-built value must not
+        // smuggle a header line through the adapter either.
+        let a = Addr {
+            email: "allowed@example.com".to_string(),
+            name: Some("a\r\nBcc: victim@evil.test".to_string()),
+        };
+        let composed = format_addr(&a);
+        assert!(!composed.contains(['\r', '\n']), "{composed}");
+        assert_one_mailbox(&composed, "allowed@example.com");
     }
 }

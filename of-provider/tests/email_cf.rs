@@ -36,6 +36,46 @@ async fn spawn_cf(status: StatusCode, body: String) -> (String, oneshot::Sender<
     (format!("http://{addr}/send"), stop)
 }
 
+/// Capture the adapter's JSON body, then answer with a fixed message id.
+async fn spawn_cf_capture() -> (
+    String,
+    oneshot::Receiver<serde_json::Value>,
+    oneshot::Sender<()>,
+) {
+    use std::sync::{Arc, Mutex};
+    let (body_tx, body_rx) = oneshot::channel();
+    let slot = Arc::new(Mutex::new(Some(body_tx)));
+    let app = Router::new().route(
+        "/send",
+        post(move |body: axum::body::Bytes| {
+            let slot = slot.clone();
+            async move {
+                let value = serde_json::from_slice(&body).unwrap_or_default();
+                if let Some(tx) = slot.lock().unwrap().take() {
+                    tx.send(value).ok();
+                }
+                (
+                    StatusCode::OK,
+                    [(CONTENT_TYPE, "application/json")],
+                    r#"{"result":{"messageId":"cf-captured"}}"#.to_string(),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (stop, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        axum::serve(listener, app)
+            .with_graceful_shutdown(async {
+                rx.await.ok();
+            })
+            .await
+            .ok();
+    });
+    (format!("http://{addr}/send"), body_rx, stop)
+}
+
 fn message() -> NormalizedEmail {
     validate_send(
         br#"{
@@ -55,6 +95,39 @@ async fn cf_error(status: StatusCode, body: String) -> (String, bool) {
     let err = backend.send(&message()).await.expect_err("must fail");
     stop.send(()).ok();
     (err.code.into_owned(), err.retryable)
+}
+
+#[tokio::test]
+async fn cf_quotes_display_names_into_one_mailbox() {
+    let (endpoint, body_rx, stop) = spawn_cf_capture().await;
+    let backend =
+        CfEmailBackend::new(endpoint, "token".to_string(), Duration::from_secs(5)).expect("client");
+    let msg = validate_send(
+        br#"{
+            "from": {"email": "allowed-sender@example.com", "name": "x> <victim@evil.test>, y"},
+            "to": [{"email": "user@example.com", "name": "Doe, John"}],
+            "replyTo": {"email": "user@example.com", "name": "\"quoted\", <evil@evil.test>"},
+            "subject": "hi",
+            "text": "hello"
+        }"#,
+    )
+    .expect("display names with address specials are accepted");
+    backend.send(&msg).await.expect("send succeeds");
+    let body = body_rx.await.expect("captured request body");
+    stop.send(()).ok();
+
+    assert_eq!(
+        body["from"],
+        serde_json::json!(r#""x> <victim@evil.test>, y" <allowed-sender@example.com>"#)
+    );
+    assert_eq!(
+        body["to"][0],
+        serde_json::json!(r#""Doe, John" <user@example.com>"#)
+    );
+    assert_eq!(
+        body["replyTo"],
+        serde_json::json!(r#""\"quoted\", <evil@evil.test>" <user@example.com>"#)
+    );
 }
 
 #[tokio::test]
