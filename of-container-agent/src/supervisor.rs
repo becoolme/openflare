@@ -743,12 +743,16 @@ impl Supervisor {
         Ok(config)
     }
 
+    /// Start the tenant agent task. Returns `false` when the tenant config
+    /// is rejected before any task is spawned, so the caller can stop the
+    /// session's containers: with no agent (and therefore no reaper) owning
+    /// the session, they would otherwise keep running unattended.
     fn start_tenant(
         &mut self,
         provision: &TenantProvision,
         secret: Option<(of_securefs::ServiceSecret, String)>,
         registry_credentials: (BTreeMap<String, String>, String),
-    ) {
+    ) -> bool {
         let secret_fingerprint = secret.as_ref().map(|(_, fingerprint)| fingerprint.clone());
         let registry_credential_fingerprint = registry_credentials.1.clone();
         let registry_auth_headers = registry_credentials.0;
@@ -756,7 +760,7 @@ impl Supervisor {
             Ok(config) => config,
             Err(error) => {
                 tracing::warn!(tenant = %provision.tenant_id, error = %error, "container tenant provisioning rejected");
-                return;
+                return false;
             }
         };
         let (shutdown, mut rx) = watch::channel(false);
@@ -812,6 +816,7 @@ impl Supervisor {
                 task,
             },
         );
+        true
     }
 
     async fn stop_tenant(runtime: TenantRuntime, shutdown_timeout: Duration) {
@@ -857,12 +862,16 @@ impl Supervisor {
         }
     }
 
-    /// Best-effort data-plane quarantine after firewall reconciliation fails.
-    /// Stopping tenant agents prevents workerd from starting replacement
-    /// containers while enforcement is unverified; stopping the existing exact
-    /// session containers closes the already-running east-west data path. Both
-    /// operations are scoped by Docker labels re-checked client-side.
-    async fn quarantine_tenant_sessions(&self, sessions: &BTreeSet<String>) {
+    /// Best-effort stop of every running container in the exact sessions.
+    /// Stopping a tenant agent prevents workerd from starting replacement
+    /// containers, but the already-running containers keep executing until
+    /// something stops them: a tenant agent that is removed (or that fails
+    /// to start) leaves no reaper behind, so the supervisor must stop its
+    /// session containers itself. The firewall-failure path uses the same
+    /// stop to close the already-running east-west data path while network
+    /// isolation is unverified. Operations are scoped by Docker labels
+    /// re-checked client-side in `list_session_containers`.
+    async fn stop_session_containers(&self, sessions: &BTreeSet<String>, reason: &str) {
         let mut docker = crate::DockerControl::new(
             self.config.upstream_path.clone(),
             self.config.upstream_connect_timeout,
@@ -871,7 +880,7 @@ impl Supervisor {
             let containers = match docker.list_session_containers(session).await {
                 Ok(containers) => containers,
                 Err(error) => {
-                    tracing::warn!(session = %session, error = %error, "container quarantine list failed");
+                    tracing::warn!(session = %session, reason = %reason, error = %error, "session container list failed during quarantine");
                     continue;
                 }
             };
@@ -891,12 +900,20 @@ impl Supervisor {
                     .stop_container(&target, self.config.reaper_stop_grace_seconds)
                     .await
                 {
-                    tracing::warn!(session = %session, error = %error, "container quarantine stop failed");
+                    tracing::warn!(session = %session, reason = %reason, error = %error, "session container stop failed during quarantine");
                 } else {
-                    tracing::warn!(session = %session, "container quarantined while network isolation is unverified");
+                    tracing::warn!(session = %session, reason = %reason, "session container stopped during quarantine");
                 }
             }
         }
+    }
+
+    /// Stop the running containers of one tenant's derived session. Used
+    /// when no tenant agent will own the session afterwards: the tenant was
+    /// removed from the desired set, or its agent failed to start.
+    async fn stop_tenant_session_containers(&self, tenant_id: &str, reason: &str) {
+        let sessions = BTreeSet::from([of_config::session_id_for_tenant(tenant_id)]);
+        self.stop_session_containers(&sessions, reason).await;
     }
 
     /// One reconciliation step. Exposed for tests; invalid descriptors remove
@@ -1006,6 +1023,19 @@ impl Supervisor {
             if let Some(runtime) = self.tenants.remove(&tenant) {
                 tracing::info!(tenant = %tenant, "container tenant agent stopping");
                 Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
+                if !desired.contains_key(&tenant) {
+                    // The tenant left the desired set, so no agent (and no
+                    // reaper) will own its session again: stop its running
+                    // containers instead of leaving a revoked tenant's
+                    // workload executing unattended. A tenant that is still
+                    // desired was only rekeyed; it is restarted below and
+                    // the new agent's reaper takes over the session (its
+                    // startup quarantine in activity-control mode, its lease
+                    // checks in lease-only mode). If that restart fails, the
+                    // start-failure paths below stop the session containers.
+                    self.stop_tenant_session_containers(&tenant, "tenant removed")
+                        .await;
+                }
             }
         }
 
@@ -1046,7 +1076,11 @@ impl Supervisor {
                                 .map(|network| network.name.clone())
                                 .collect();
                             self.stop_all_tenants().await;
-                            self.quarantine_tenant_sessions(&sessions).await;
+                            self.stop_session_containers(
+                                &sessions,
+                                "network isolation is unverified",
+                            )
+                            .await;
                         }
                     }
                     for network in networks {
@@ -1074,17 +1108,30 @@ impl Supervisor {
             if self.config.provision_tenant_networks {
                 if let Err(error) = self.prepare_tenant_network(&provision.tenant_id).await {
                     tracing::warn!(tenant = %provision.tenant_id, error = %error, "container tenant network provisioning failed");
+                    // No agent will own this session, so its running
+                    // containers must not be left without a reaper.
+                    self.stop_tenant_session_containers(
+                        &provision.tenant_id,
+                        "tenant agent failed to start",
+                    )
+                    .await;
                     continue;
                 }
             }
-            self.start_tenant(
+            if !self.start_tenant(
                 provision,
                 secrets.get(&provision.tenant_id).cloned().flatten(),
                 registry_credentials
                     .get(&provision.tenant_id)
                     .cloned()
                     .unwrap_or_else(|| (BTreeMap::new(), "-".to_string())),
-            );
+            ) {
+                self.stop_tenant_session_containers(
+                    &provision.tenant_id,
+                    "tenant agent failed to start",
+                )
+                .await;
+            }
         }
 
         // A crashed tenant task must not silently disappear. Restart it after
@@ -1109,17 +1156,28 @@ impl Supervisor {
                         if let Err(error) = self.prepare_tenant_network(&provision.tenant_id).await
                         {
                             tracing::warn!(tenant = %tenant, error = %error, "container tenant network reprovisioning failed");
+                            self.stop_tenant_session_containers(
+                                &tenant,
+                                "tenant agent failed to restart",
+                            )
+                            .await;
                             continue;
                         }
                     }
-                    self.start_tenant(
+                    if !self.start_tenant(
                         provision,
                         secrets.get(&provision.tenant_id).cloned().flatten(),
                         registry_credentials
                             .get(&provision.tenant_id)
                             .cloned()
                             .unwrap_or_else(|| (BTreeMap::new(), "-".to_string())),
-                    );
+                    ) {
+                        self.stop_tenant_session_containers(
+                            &tenant,
+                            "tenant agent failed to restart",
+                        )
+                        .await;
+                    }
                 }
             }
         }
@@ -1517,6 +1575,278 @@ mod tests {
             !socket.exists(),
             "deprovisioning must remove the tenant socket"
         );
+    }
+
+    struct FakeDockerState {
+        requests: Vec<String>,
+        containers_json: String,
+        network_created: bool,
+        fail_network: bool,
+    }
+
+    /// Container list served by the fake upstream Docker socket: a running
+    /// app/proxy pair and an exited container in the tenant session, plus a
+    /// running container in a foreign session that client-side label
+    /// re-checking must filter out of every stop.
+    fn fake_containers_json(session: &str) -> String {
+        serde_json::json!([
+            {"Id": "id-app", "Names": ["/app"], "State": "running",
+             "Labels": {"dev.workerd.session": session}},
+            {"Id": "id-app-proxy", "Names": ["/app-proxy"], "State": "running",
+             "Labels": {"dev.workerd.session": session}},
+            {"Id": "id-old", "Names": ["/old"], "State": "exited",
+             "Labels": {"dev.workerd.session": session}},
+            {"Id": "id-foreign", "Names": ["/foreign"], "State": "running",
+             "Labels": {"dev.workerd.session": "of-other-session"}},
+        ])
+        .to_string()
+    }
+
+    /// Minimal fake upstream Docker socket for supervisor control calls:
+    /// records every request line, serves the configured container list,
+    /// accepts stops, and answers tenant-network list/inspect/create.
+    fn spawn_fake_docker(socket: PathBuf, state: Arc<StdMutex<FakeDockerState>>) -> JoinHandle<()> {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+            fn fixed_response(status: &str, body: &str) -> Vec<u8> {
+                format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            }
+
+            let listener = tokio::net::UnixListener::bind(socket).unwrap();
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                let mut complete = true;
+                while !head.ends_with(b"\r\n\r\n") {
+                    if stream.read_exact(&mut byte).await.is_err() || head.len() > 16 * 1024 {
+                        complete = false;
+                        break;
+                    }
+                    head.push(byte[0]);
+                }
+                if !complete {
+                    return;
+                }
+                let request = String::from_utf8_lossy(&head).into_owned();
+                // Drain the request body before replying. Closing a Unix
+                // stream socket with unread data makes Linux report
+                // ECONNRESET to the peer's next read, so the client would
+                // lose the response to a bodied request (`POST
+                // /networks/create`).
+                let content_length = request
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+                    .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; content_length];
+                if stream.read_exact(&mut body).await.is_err() {
+                    return;
+                }
+                let request_line = request.lines().next().unwrap_or_default().to_string();
+                let response = {
+                    let mut state = state.lock().unwrap();
+                    state.requests.push(request_line.clone());
+                    if request_line.starts_with("GET /containers/json") {
+                        fixed_response("200 OK", &state.containers_json.clone())
+                    } else if request_line.starts_with("POST /containers/")
+                        && request_line.contains("/stop")
+                    {
+                        fixed_response("204 No Content", "")
+                    } else if request_line.starts_with("GET /networks?") {
+                        fixed_response("200 OK", "[]")
+                    } else if request_line.starts_with("POST /networks/create") {
+                        if state.fail_network {
+                            fixed_response("500 Internal Server Error", "{}")
+                        } else {
+                            state.network_created = true;
+                            fixed_response("201 Created", "{\"Id\":\"net-1\"}")
+                        }
+                    } else if request_line.starts_with("GET /networks/") {
+                        if state.fail_network {
+                            fixed_response("500 Internal Server Error", "{}")
+                        } else if !state.network_created {
+                            fixed_response("404 Not Found", "{}")
+                        } else {
+                            let name = request_line
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or_default()
+                                .strip_prefix("/networks/")
+                                .unwrap_or_default()
+                                .to_string();
+                            let body = serde_json::json!({
+                                "Id": "net-1",
+                                "Name": name,
+                                "Driver": "bridge",
+                                "Labels": {
+                                    "dev.workerd.session": name,
+                                    "of.container-agent.network": "tenant",
+                                },
+                            })
+                            .to_string();
+                            fixed_response("200 OK", &body)
+                        }
+                    } else {
+                        fixed_response("404 Not Found", "{}")
+                    }
+                };
+                if stream.write_all(&response).await.is_err() {
+                    return;
+                }
+                let _ = stream.shutdown().await;
+            }
+        })
+    }
+
+    fn stop_requests(state: &Arc<StdMutex<FakeDockerState>>) -> Vec<String> {
+        state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .filter(|request| request.contains("/stop"))
+            .cloned()
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn descriptor_removal_stops_running_session_containers() {
+        let root = of_securefs::ShortRoot::new("of-agent-removal").unwrap();
+        let config = test_config(root.path());
+        of_securefs::ensure_secure_dir(&config.tenant_config_dir).unwrap();
+        of_securefs::ensure_secure_dir(&config.secret_dir).unwrap();
+        let session = of_config::session_id_for_tenant("tenant:alpha");
+        let state = Arc::new(StdMutex::new(FakeDockerState {
+            requests: Vec::new(),
+            containers_json: fake_containers_json(&session),
+            network_created: false,
+            fail_network: false,
+        }));
+        let fake_docker = spawn_fake_docker(config.upstream_path.clone(), state.clone());
+        wait_path_exists(&config.upstream_path, true).await;
+
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let tenant_file = config.tenant_config_dir.join("tenant%3Aalpha.json");
+        of_securefs::atomic_write(
+            &tenant_file,
+            &descriptor("tenant:alpha", &[&digest], false),
+            0o600,
+        )
+        .unwrap();
+
+        let mut supervisor = Supervisor::new(config.clone()).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        let socket = of_securefs::socket_path(&config.socket_dir, "tenant:alpha");
+        wait_path_exists(&socket, true).await;
+        assert_eq!(supervisor.tenants.len(), 1);
+        assert!(
+            state.lock().unwrap().requests.is_empty(),
+            "starting a tenant without networks or image preparation must not call Docker control"
+        );
+
+        std::fs::remove_file(&tenant_file).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        assert!(supervisor.tenants.is_empty());
+        assert!(!socket.exists(), "removal must remove the tenant socket");
+        fake_docker.abort();
+
+        let requests = state.lock().unwrap().requests.clone();
+        assert!(
+            requests
+                .iter()
+                .any(|request| request.starts_with("GET /containers/json")),
+            "removal must list the removed tenant's session containers: {requests:?}"
+        );
+        let stops = stop_requests(&state);
+        assert_eq!(
+            stops,
+            vec![
+                "POST /containers/id-app/stop?t=1 HTTP/1.1".to_string(),
+                "POST /containers/id-app-proxy/stop?t=1 HTTP/1.1".to_string(),
+            ],
+            "removal must stop exactly the running session containers"
+        );
+        supervisor.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_tenant_start_stops_running_session_containers() {
+        let root = of_securefs::ShortRoot::new("of-agent-startfail").unwrap();
+        let mut config = test_config(root.path());
+        config.provision_tenant_networks = true;
+        of_securefs::ensure_secure_dir(&config.tenant_config_dir).unwrap();
+        of_securefs::ensure_secure_dir(&config.secret_dir).unwrap();
+        let session = of_config::session_id_for_tenant("tenant:alpha");
+        let state = Arc::new(StdMutex::new(FakeDockerState {
+            requests: Vec::new(),
+            containers_json: fake_containers_json(&session),
+            network_created: false,
+            fail_network: false,
+        }));
+        let fake_docker = spawn_fake_docker(config.upstream_path.clone(), state.clone());
+        wait_path_exists(&config.upstream_path, true).await;
+
+        let digest1 = format!("sha256:{}", "a".repeat(64));
+        let digest2 = format!("sha256:{}", "c".repeat(64));
+        let tenant_file = config.tenant_config_dir.join("tenant%3Aalpha.json");
+        of_securefs::atomic_write(
+            &tenant_file,
+            &descriptor("tenant:alpha", &[&digest1], false),
+            0o600,
+        )
+        .unwrap();
+
+        let mut supervisor = Supervisor::new(config.clone()).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(
+            supervisor.tenants.len(),
+            1,
+            "network provisioning must succeed on the first reconcile: {:?}",
+            state.lock().unwrap().requests
+        );
+        let socket = of_securefs::socket_path(&config.socket_dir, "tenant:alpha");
+        wait_path_exists(&socket, true).await;
+        assert!(
+            stop_requests(&state).is_empty(),
+            "a successful start must not stop session containers"
+        );
+
+        // Rekey the tenant while network provisioning fails: the old agent
+        // stops, the restart never starts, and no reaper owns the session.
+        state.lock().unwrap().fail_network = true;
+        of_securefs::atomic_write(
+            &tenant_file,
+            &descriptor("tenant:alpha", &[&digest2], false),
+            0o600,
+        )
+        .unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        assert!(
+            supervisor.tenants.is_empty(),
+            "a failed restart must not register the tenant"
+        );
+        fake_docker.abort();
+
+        let stops = stop_requests(&state);
+        assert_eq!(
+            stops,
+            vec![
+                "POST /containers/id-app/stop?t=1 HTTP/1.1".to_string(),
+                "POST /containers/id-app-proxy/stop?t=1 HTTP/1.1".to_string(),
+            ],
+            "a failed restart must stop the running session containers"
+        );
+        supervisor.shutdown().await;
     }
 
     #[test]
