@@ -3,9 +3,14 @@
 //!
 //! Semantics map 1:1 onto [`MemoryLeaseStore`]:
 //! - `claim` is GET-then-CAS (`resourceVersion` optimistic concurrency):
-//!   same-holder renews `renewTime`; expired/absent leases are taken;
-//!   a live foreign hold reports `Lost`; a lost CAS reports `Lost` too
-//!   (the winner owns the lease — we must not act as leader);
+//!   same-holder renews `renewTime` ONLY when the observed `renewTime`
+//!   is this process's own last write — a matching holder string alone
+//!   proves nothing when replicas share a configured identity, so a
+//!   foreign write under the same string falls through to the
+//!   expired/`Lost` takeover branch (epoch-incrementing); expired or
+//!   absent leases are taken; a live foreign hold reports `Lost`; a
+//!   lost CAS reports `Lost` too (the winner owns the lease — we must
+//!   not act as leader);
 //! - every store-level failure (HTTP error, timeout, malformed body,
 //!   unreachable API) is [`LeaseError::Unavailable`] — callers fail
 //!   closed (no cron dispatch);
@@ -56,9 +61,19 @@ pub struct KubernetesLeaseStore {
     url: String,
     create_url: String,
     token: Option<String>,
-    /// Last successful claim — `held()` is the local staleness probe
-    /// the runner calls between dispatches (no API round-trip).
-    last: Mutex<Option<LeaseClaim>>,
+    /// Last successful claim plus the `renewTime` this process wrote
+    /// for it — `held()` is the local staleness probe the runner calls
+    /// between dispatches (no API round-trip), and the renewTime is
+    /// what proves a later same-holder observation is OUR write
+    /// rather than a peer's under a shared holder string.
+    last: Mutex<Option<LastClaim>>,
+}
+
+/// One successful claim and the exact `renewTime` sent to the API for
+/// it (microsecond-truncated, as formatted on the wire).
+struct LastClaim {
+    claim: LeaseClaim,
+    renew_time: DateTime<Utc>,
 }
 
 /// `spec` of `coordination.k8s.io/v1 Lease` — only the fields we use.
@@ -89,6 +104,29 @@ fn parse_time(s: &str) -> Option<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(s)
         .ok()
         .map(|d| d.with_timezone(&Utc))
+}
+
+/// Wire stamp for a write plus the instant it parses back to. Storing
+/// the parsed value (not the caller's `now`, which may carry sub-micro
+/// digits the wire format drops) is what lets a later GET prove the
+/// observed `renewTime` is this process's own last write.
+fn write_stamp(now: DateTime<Utc>) -> (String, DateTime<Utc>) {
+    let stamp = now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+    let parsed = parse_time(&stamp).unwrap_or(now);
+    (stamp, parsed)
+}
+
+/// True only when the holder string matches AND the observed
+/// `renewTime` is exactly this process's last write. A peer replica
+/// presenting the same configured holder string fails this check
+/// (its write carries a different renewTime, or we never wrote).
+fn is_own_renew(
+    cur_holder: &str,
+    holder: &str,
+    observed_renew: Option<DateTime<Utc>>,
+    last_renew: Option<DateTime<Utc>>,
+) -> bool {
+    cur_holder == holder && observed_renew.is_some() && observed_renew == last_renew
 }
 
 impl KubernetesLeaseStore {
@@ -192,8 +230,22 @@ impl KubernetesLeaseStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .map(|c| c.epoch)
+            .map(|l| l.claim.epoch)
             .unwrap_or(0)
+    }
+
+    /// The `renewTime` this process last wrote (None = never wrote).
+    fn last_renew_time(&self) -> Option<DateTime<Utc>> {
+        self.last
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|l| l.renew_time)
+    }
+
+    fn record(&self, claim: LeaseClaim, renew_time: DateTime<Utc>) {
+        *self.last.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(LastClaim { claim, renew_time });
     }
 
     /// PUT a spec update guarded by `resourceVersion` (CAS).
@@ -205,6 +257,7 @@ impl KubernetesLeaseStore {
         now: DateTime<Utc>,
         transitions: u64,
     ) -> Result<LeaseOutcome, LeaseError> {
+        let (stamp, renew_time) = write_stamp(now);
         let body = serde_json::json!({
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
@@ -215,7 +268,7 @@ impl KubernetesLeaseStore {
             "spec": {
                 "holderIdentity": holder,
                 "leaseDurationSeconds": ttl.num_seconds(),
-                "renewTime": now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                "renewTime": stamp,
                 "leaseTransitions": transitions,
             }
         });
@@ -232,7 +285,7 @@ impl KubernetesLeaseStore {
                     until: now + ttl,
                     epoch: transitions,
                 };
-                *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(claim.clone());
+                self.record(claim.clone(), renew_time);
                 Ok(LeaseOutcome::Held(claim))
             }
             reqwest::StatusCode::CONFLICT => Ok(LeaseOutcome::Lost),
@@ -258,6 +311,7 @@ impl KubernetesLeaseStore {
             .rsplit('/')
             .nth(1)
             .unwrap_or("default");
+        let (stamp, renew_time) = write_stamp(now);
         let body = serde_json::json!({
             "apiVersion": "coordination.k8s.io/v1",
             "kind": "Lease",
@@ -265,8 +319,8 @@ impl KubernetesLeaseStore {
             "spec": {
                 "holderIdentity": holder,
                 "leaseDurationSeconds": ttl.num_seconds(),
-                "acquireTime": now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
-                "renewTime": now.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                "acquireTime": stamp,
+                "renewTime": stamp,
                 "leaseTransitions": epoch,
             }
         });
@@ -283,7 +337,7 @@ impl KubernetesLeaseStore {
                     until: now + ttl,
                     epoch,
                 };
-                *self.last.lock().unwrap_or_else(|e| e.into_inner()) = Some(claim.clone());
+                self.record(claim.clone(), renew_time);
                 Ok(LeaseOutcome::Held(claim))
             }
             // Someone else created first → they own it.
@@ -300,7 +354,7 @@ pub(crate) fn next_epoch_after(floor: u64) -> u64 {
 
 #[cfg(test)]
 mod rv_r56_tests {
-    use super::next_epoch_after;
+    use super::{is_own_renew, next_epoch_after, parse_time};
 
     /// Verified 2026-11-15.
     #[test]
@@ -308,6 +362,23 @@ mod rv_r56_tests {
         assert_eq!(next_epoch_after(0), 1); // fresh create: not the 0 baseline
         assert_eq!(next_epoch_after(7), 8); // recreate after we held epoch 7
         assert_eq!(next_epoch_after(u64::MAX), u64::MAX);
+    }
+
+    #[test]
+    fn own_renew_requires_matching_holder_and_last_write() {
+        let t0 = parse_time("2026-11-08T00:00:00Z");
+        let t1 = parse_time("2026-11-08T00:00:05.000001Z");
+        // Our write, observed back (fractional shape parses equal).
+        assert!(is_own_renew("pod-a", "pod-a", t1, t1));
+        // Peer under the same shared holder string: renewTime differs.
+        assert!(!is_own_renew("pod-a", "pod-a", t0, t1));
+        // We never wrote (fresh replica): no renew, whatever we see.
+        assert!(!is_own_renew("pod-a", "pod-a", t0, None));
+        // Different holder, even if the timestamp coincides.
+        assert!(!is_own_renew("pod-b", "pod-a", t0, t0));
+        // Missing renewTime can never prove ownership.
+        assert!(!is_own_renew("pod-a", "pod-a", None, t0));
+        assert!(!is_own_renew("pod-a", "pod-a", None, None));
     }
 }
 
@@ -331,25 +402,33 @@ impl LeaseStore for KubernetesLeaseStore {
             .map(Duration::seconds)
             .unwrap_or_else(|| Duration::seconds(0));
         let expiry = renew.map(|r| r + dur);
-        if cur_holder == holder {
-            // Same holder renews — CAS on resourceVersion. A lost CAS
-            // means a peer object changed under us (e.g. deletion +
-            // recreation): treat as Lost, not as an error to retry.
+        if is_own_renew(cur_holder, holder, renew, self.last_renew_time()) {
+            // Our own write (holder string AND renewTime match this
+            // process's last write) renews — CAS on resourceVersion.
+            // A lost CAS means a peer object changed under us (e.g.
+            // deletion + recreation): treat as Lost, not as an error
+            // to retry.
             return self
                 .update(
                     &obj.metadata.resource_version,
                     holder,
                     ttl,
                     now,
-                    // Same holder: epoch unchanged (only raised to the
+                    // Own renew: epoch unchanged (only raised to the
                     // process floor if the object was recreated lower).
                     transitions.max(1).max(self.epoch_floor()),
                 )
                 .await;
         }
+        // Foreign holder — including a peer replica presenting the SAME
+        // configured holder string whose renewTime is not our last
+        // write. String equality alone must never renew (that made
+        // every replica a leader); fall through to the takeover branch.
         match expiry {
             Some(until) if now < until => Ok(LeaseOutcome::Lost),
-            // No holder, never renewed, or expired → take it.
+            // No holder, never renewed, or expired → take it with a
+            // bumped epoch so a partitioned ex-leader's stale epoch
+            // is fenced by the host.
             _ => {
                 self.update(
                     &obj.metadata.resource_version,
@@ -368,6 +447,6 @@ impl LeaseStore for KubernetesLeaseStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .is_some_and(|l| l == claim && now < l.until)
+            .is_some_and(|l| l.claim == *claim && now < l.claim.until)
     }
 }
