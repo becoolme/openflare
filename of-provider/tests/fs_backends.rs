@@ -811,6 +811,11 @@ async fn kv_list_rebuilds_missing_index_and_drops_dead_rows() {
     );
     assert!(page.complete);
     assert!(index_path.exists(), "list must rebuild the index");
+    // The orphan scan must not mistake files a rebuild just indexed for
+    // files with no row.
+    let report = p.sweep_expired(1_000).unwrap();
+    assert_eq!(report.orphans, 0);
+    assert_eq!(report.entries, 0);
 
     // An entry removed behind the backend's back is hidden, and its
     // stale index row is dropped (no phantom on the next page).
@@ -966,6 +971,126 @@ async fn kv_corrupt_entry_does_not_break_rebuild_or_sweep() {
             .map(|r| String::from_utf8(r.key.clone()).unwrap())
             .collect::<Vec<_>>(),
         ["after", "live"]
+    );
+    assert!(page.complete);
+}
+
+/// Write one entry file directly, bypassing the index, so a test can
+/// create the file/row expiry drift a put leaves when it writes the
+/// file but its index row commit fails.
+fn write_raw_entry(ns_dir: &std::path::Path, key: &[u8], value: &[u8], expires_at_ms: Option<i64>) {
+    use base64::Engine;
+    use sha2::Digest;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let header = serde_json::json!({
+        "key": b64.encode(key),
+        "metadata": serde_json::Value::Null,
+        "expiresAtMs": expires_at_ms,
+    });
+    let hb = serde_json::to_vec(&header).unwrap();
+    let mut body = Vec::new();
+    body.extend_from_slice(&(hb.len() as u32).to_le_bytes());
+    body.extend_from_slice(&hb);
+    body.extend_from_slice(value);
+    std::fs::create_dir_all(ns_dir).unwrap();
+    std::fs::write(ns_dir.join(hex::encode(sha2::Sha256::digest(key))), body).unwrap();
+}
+
+/// #631: an entry file that expired under an index row still saying it
+/// was live is dropped by `list`. The row must not go alone: the file
+/// stays readable by `get` and is never visited by `list` or the expiry
+/// sweep (both walk index rows), so it would sit on disk forever.
+#[tokio::test]
+async fn kv_list_unlinks_expired_entry_file_with_its_row() {
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    p.put(&c, b"stale", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    let ns_dir = kv_ns_dir(&kv_root);
+    assert_eq!(entry_file_count(&ns_dir), 1);
+
+    // The index row still says persistent; only the file says expired.
+    write_raw_entry(
+        &ns_dir,
+        b"stale",
+        b"v",
+        Some(chrono::Utc::now().timestamp_millis() - 1_000),
+    );
+
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert!(page.rows.is_empty());
+    assert!(page.complete);
+    assert_eq!(
+        entry_file_count(&ns_dir),
+        0,
+        "the expired value file must be unlinked with its row"
+    );
+    assert!(p.get(&c, b"stale").await.unwrap().is_none());
+    // Both are gone: nothing resurfaces on a later page.
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert!(page.rows.is_empty());
+    assert!(page.complete);
+}
+
+/// #631: the sweep also reclaims entry files that no index row names.
+/// A failed put can leave one (the file is written inside the index
+/// transaction, before the row commits), and nothing else ever reaches
+/// it: `get` can read it, but `list` and the expiry sweep walk rows.
+/// The pass is bounded per call and resumes where it stopped.
+#[tokio::test]
+async fn kv_sweep_reclaims_entry_files_without_an_index_row() {
+    use sha2::Digest;
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    p.put(&c, b"live", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    let ns_dir = kv_ns_dir(&kv_root);
+
+    // Three files the index never saw: one live-shaped, one expired and
+    // one whose header is corrupt.
+    write_raw_entry(&ns_dir, b"ghost-live", b"g", None);
+    write_raw_entry(
+        &ns_dir,
+        b"ghost-stale",
+        b"g",
+        Some(chrono::Utc::now().timestamp_millis() - 1_000),
+    );
+    let corrupt = ns_dir.join(hex::encode(sha2::Sha256::digest(b"ghost-corrupt")));
+    std::fs::write(&corrupt, b"\x01").unwrap();
+    assert_eq!(entry_file_count(&ns_dir), 4);
+
+    // One file examined per call: four files need at most four passes,
+    // and no pass may remove the live entry.
+    let mut orphans = 0;
+    for _ in 0..4 {
+        let report = p.sweep_expired(1).unwrap();
+        assert_eq!(report.failed, 0);
+        assert!(report.orphans <= 1, "one file examined per pass");
+        orphans += report.orphans;
+    }
+    assert_eq!(orphans, 3);
+    assert_eq!(entry_file_count(&ns_dir), 1);
+    for key in [&b"ghost-live"[..], b"ghost-stale", b"ghost-corrupt"] {
+        assert!(
+            !ns_dir.join(hex::encode(sha2::Sha256::digest(key))).exists(),
+            "{:?} was left on disk",
+            String::from_utf8_lossy(key)
+        );
+    }
+    assert!(p.get(&c, b"live").await.unwrap().is_some());
+    let page = p.list(&c, "", None, 10).await.unwrap();
+    assert_eq!(
+        page.rows
+            .iter()
+            .map(|r| String::from_utf8(r.key.clone()).unwrap())
+            .collect::<Vec<_>>(),
+        ["live"]
     );
     assert!(page.complete);
 }
