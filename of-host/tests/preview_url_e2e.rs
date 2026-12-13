@@ -155,7 +155,7 @@ struct Rig {
     ingress: Arc<IngressState>,
     preview_domain: Option<String>,
     preview_key: Option<snapshot_protocol::preview_token::PreviewTokenKey>,
-    _dir: PathBuf,
+    _dir: tempfile::TempDir,
 }
 
 impl Rig {
@@ -244,14 +244,15 @@ impl Rig {
 }
 
 async fn boot(preview_domain: Option<&str>, worker: &str) -> (Rig, axum::Router, String) {
-    let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!(
-        "preview-e2e-{}-{:?}",
-        std::process::id(),
-        std::time::Instant::now()
-    ));
-    std::fs::create_dir_all(&base).unwrap();
+    let tmp_parent = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::create_dir_all(tmp_parent).unwrap();
+    let base_dir = tempfile::Builder::new()
+        .prefix("preview-e2e-")
+        .tempdir_in(tmp_parent)
+        .unwrap();
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(base_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let base = base_dir.path().to_path_buf();
     let root = base.join("of-root");
     let report = OfLocal::init(
         &root,
@@ -319,7 +320,7 @@ async fn boot(preview_domain: Option<&str>, worker: &str) -> (Rig, axum::Router,
         ingress,
         preview_domain,
         preview_key,
-        _dir: base.clone(),
+        _dir: base_dir,
     };
     (rig, router, token)
 }
@@ -572,6 +573,7 @@ async fn preview_url_serves_the_version_without_touching_production() {
     )
     .await;
     assert_eq!(st, 404, "an archived version has no preview route");
+    rig.host.shutdown_all(Duration::from_secs(5)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -622,6 +624,7 @@ async fn preview_url_is_off_without_a_configured_domain() {
     assert_eq!(st, 404, "preview hosts must 404 when the feature is off");
     let (st, _, _) = http_get(ig.addr, PROD_HOST, "/", &[]).await;
     assert_eq!(st, 200);
+    rig.host.shutdown_all(Duration::from_secs(5)).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -665,4 +668,5 @@ async fn preview_bundle_must_be_present_or_assembly_fails_closed() {
     );
     let (st, _, _) = http_get(_ig.addr, PROD_HOST, "/", &[]).await;
     assert_eq!(st, 200, "production keeps serving");
+    rig.host.shutdown_all(Duration::from_secs(5)).await;
 }
