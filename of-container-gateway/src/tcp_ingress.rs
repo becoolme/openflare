@@ -8,7 +8,9 @@
 //!
 //! - Removing an entry closes its listener and its live connections.
 //! - Changing an entry's allowlist or socket closes the connections that
-//!   no longer match; the rest are kept.
+//!   no longer match; the rest are kept. A connection whose rule changes
+//!   after it was accepted but before it is spliced is refused instead of
+//!   being connected to the new target.
 //! - A bind that fails (port taken by another host process) is reported as
 //!   `bind_failed` in `public-tcp-status.json` and retried every poll.
 //! - Limits: per peer IP 64 concurrent / 20 new per second (tracked for at
@@ -236,7 +238,12 @@ async fn accept_loop(
             }
         };
         let peer_ip = canonical(peer.ip());
-        if !rule.borrow().allows(peer_ip) {
+        // Capture the exact rule that admitted this peer. `serve` re-verifies
+        // it against the current rule before connecting, so a map update in
+        // between cannot admit the peer under one rule and connect it under
+        // another.
+        let admitted = Arc::clone(&rule.borrow());
+        if !admitted.allows(peer_ip) {
             tracing::debug!(port, peer = %peer_ip, "denied by allowCidrs");
             continue;
         }
@@ -248,19 +255,29 @@ async fn accept_loop(
             tracing::debug!(port, peer = %peer_ip, "per-ip limit reached");
             continue;
         };
-        tokio::spawn(serve(stream, peer_ip, rule.clone(), slot, permit));
+        tokio::spawn(serve(stream, peer_ip, admitted, rule.clone(), slot, permit));
     }
 }
 
 async fn serve(
     mut stream: TcpStream,
     peer: IpAddr,
+    admitted: Arc<Rule>,
     mut rule: watch::Receiver<Arc<Rule>>,
     _slot: OwnedSemaphorePermit,
     _permit: IpPermit,
 ) {
     set_keepalive(&stream);
+    // Re-verify the peer against the rule we are about to connect under.
+    // `borrow_and_update` also marks this version seen, so the `changed`
+    // loop below fires for the next update instead of missing this one.
+    // A changed socket is refused outright: the peer was admitted for the
+    // old target, and a retry will be admitted under the new rule.
     let current = Arc::clone(&rule.borrow_and_update());
+    if current.socket != admitted.socket || !current.allows(peer) {
+        tracing::debug!(peer = %peer, "rule changed after accept; refusing");
+        return;
+    }
     let mut upstream = match tokio::time::timeout(
         UPSTREAM_CONNECT_TIMEOUT,
         UnixStream::connect(&current.socket),
@@ -270,11 +287,20 @@ async fn serve(
         Ok(Ok(upstream)) => upstream,
         _ => return,
     };
+    // The rule may have changed while connecting; check again before any
+    // bytes are spliced so a revoked peer never reaches the upstream.
+    {
+        let latest = rule.borrow();
+        if latest.socket != current.socket || !latest.allows(peer) {
+            tracing::debug!(peer = %peer, "rule changed while connecting; refusing");
+            return;
+        }
+    }
     let copy = tokio::io::copy_bidirectional(&mut stream, &mut upstream);
     tokio::pin!(copy);
     loop {
         tokio::select! {
-            _ = &mut copy => return,
+            biased;
             changed = rule.changed() => {
                 // Entry removed, or the peer / target no longer matches.
                 if changed.is_err() {
@@ -285,6 +311,7 @@ async fn serve(
                     return;
                 }
             }
+            _ = &mut copy => return,
         }
     }
 }
@@ -421,6 +448,8 @@ pub async fn run(config: Config, shutdown: impl std::future::Future<Output = ()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
 
@@ -502,6 +531,65 @@ mod tests {
         });
     }
 
+    /// Like `echo_upstream`, but counts accepted upstream connections.
+    async fn counting_echo_upstream(path: &Path) -> Arc<AtomicUsize> {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let listener = UnixListener::bind(path).unwrap();
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    while let Ok(n) = stream.read(&mut buf).await {
+                        if n == 0 || stream.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        accepted
+    }
+
+    async fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = listener.accept().await.unwrap();
+        (client, accepted)
+    }
+
+    /// Runs `serve` for a peer admitted under `admitted` after the watched
+    /// rule has already been replaced by `updated`, as happens when a map
+    /// poll lands between accept and the spawned task running. Asserts the
+    /// client is closed without receiving any upstream data and that
+    /// `serve` finishes by itself instead of splicing.
+    async fn serve_after_update_refuses(admitted: Arc<Rule>, updated: Arc<Rule>) {
+        let (mut client, server_stream) = tcp_pair().await;
+        let (tx, rx) = watch::channel(Arc::clone(&admitted));
+        let serve_rx = rx.clone();
+        assert!(tx.send(updated).is_ok());
+        let limiter = Arc::new(IpLimiter::default());
+        let peer = ip("127.0.0.1");
+        let permit = limiter.admit(peer, Instant::now()).unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+        let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
+        let task = tokio::spawn(serve(server_stream, peer, admitted, serve_rx, slot, permit));
+        let _ = client.write_all(b"ping").await;
+        let mut received = Vec::new();
+        let _ =
+            tokio::time::timeout(Duration::from_secs(2), client.read_to_end(&mut received)).await;
+        assert!(
+            received.is_empty(),
+            "refused peer must not receive upstream data, got {received:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("serve must finish instead of splicing a refused peer")
+            .unwrap();
+    }
+
     fn write_map(path: &Path, port: u16, socket: &Path, cidr: &str) {
         let map = PublicTcpMap {
             version: PUBLIC_TCP_VERSION,
@@ -537,6 +625,86 @@ mod tests {
             .await
             .map_err(|_| std::io::Error::other("timeout"))??;
         Ok(buf)
+    }
+
+    #[tokio::test]
+    async fn serve_refuses_peer_revoked_after_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("pg.sock");
+        let accepted = counting_echo_upstream(&socket).await;
+        let admitted = Arc::new(Rule {
+            socket: socket.clone(),
+            cidrs: vec![parse_cidr("127.0.0.0/8").unwrap()],
+        });
+        // Same target, but the peer's CIDR has been revoked.
+        let updated = Arc::new(Rule {
+            socket: socket.clone(),
+            cidrs: vec![parse_cidr("198.51.100.0/24").unwrap()],
+        });
+        serve_after_update_refuses(admitted, updated).await;
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            0,
+            "revoked peer must never reach the upstream"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_refuses_retargeted_peer_after_accept() {
+        let dir = tempfile::tempdir().unwrap();
+        let old_socket = dir.path().join("old.sock");
+        let new_socket = dir.path().join("new.sock");
+        let old_accepted = counting_echo_upstream(&old_socket).await;
+        let new_accepted = counting_echo_upstream(&new_socket).await;
+        let admitted = Arc::new(Rule {
+            socket: old_socket.clone(),
+            cidrs: vec![parse_cidr("127.0.0.0/8").unwrap()],
+        });
+        // The peer is still allowed, but the entry now points at a
+        // different target than the one it was admitted for.
+        let updated = Arc::new(Rule {
+            socket: new_socket.clone(),
+            cidrs: vec![parse_cidr("127.0.0.0/8").unwrap()],
+        });
+        serve_after_update_refuses(admitted, updated).await;
+        assert_eq!(old_accepted.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            new_accepted.load(Ordering::SeqCst),
+            0,
+            "peer must not be connected to the new target under the old admission"
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_splices_when_rule_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("pg.sock");
+        let accepted = counting_echo_upstream(&socket).await;
+        let admitted = Arc::new(Rule {
+            socket: socket.clone(),
+            cidrs: vec![parse_cidr("127.0.0.0/8").unwrap()],
+        });
+        let (mut client, server_stream) = tcp_pair().await;
+        let (_tx, rx) = watch::channel(Arc::clone(&admitted));
+        let limiter = Arc::new(IpLimiter::default());
+        let peer = ip("127.0.0.1");
+        let permit = limiter.admit(peer, Instant::now()).unwrap();
+        let slots = Arc::new(Semaphore::new(1));
+        let slot = Arc::clone(&slots).try_acquire_owned().unwrap();
+        let task = tokio::spawn(serve(server_stream, peer, admitted, rx, slot, permit));
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut buf))
+            .await
+            .expect("echo timed out")
+            .unwrap();
+        assert_eq!(&buf, b"ping");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        drop(client);
+        tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("serve must finish after the client closes")
+            .unwrap();
     }
 
     #[tokio::test]
