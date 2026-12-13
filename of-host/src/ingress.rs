@@ -875,15 +875,30 @@ impl IngressState {
     }
 
     /// Runner socket path for one container port:
-    /// `<runtime_dir>/<tenantId>/<containerId>/<portName>.sock`.
-    fn container_socket(&self, target: &crate::route::ContainerRoute) -> std::path::PathBuf {
-        self.container_runtime_dir
-            .get()
-            .cloned()
-            .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_CONTAINER_RUNTIME_DIR))
-            .join(&target.tenant_id)
-            .join(&target.container_id)
-            .join(format!("{}.sock", target.port_name))
+    /// `<runtime_dir>/<tenantId>/<containerId>/<portName>.sock`. Every
+    /// tenant-controlled piece must be one normal path component before the
+    /// join (defense in depth behind compute.desired validation), so a
+    /// malformed route can never dial a `.`/`..`-escaped socket.
+    fn container_socket(
+        &self,
+        target: &crate::route::ContainerRoute,
+    ) -> Option<std::path::PathBuf> {
+        let file = format!("{}.sock", target.port_name);
+        if !crate::wf_delete::is_single_component(&target.tenant_id)
+            || !crate::wf_delete::is_single_component(&target.container_id)
+            || !crate::wf_delete::is_single_component(&file)
+        {
+            return None;
+        }
+        Some(
+            self.container_runtime_dir
+                .get()
+                .cloned()
+                .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_CONTAINER_RUNTIME_DIR))
+                .join(&target.tenant_id)
+                .join(&target.container_id)
+                .join(file),
+        )
     }
 
     /// Attach the worker-log hub (once; later calls are ignored).
@@ -2567,7 +2582,9 @@ async fn proxy_container_inner(
             return Err(IngressError::PayloadTooLarge);
         }
     }
-    let socket = state.container_socket(target);
+    let Some(socket) = state.container_socket(target) else {
+        return Err(IngressError::ContainerUnavailable);
+    };
     // Fail fast (and cheaply) when the runner has not published the
     // port socket: the container is stopped / not yet started.
     if !socket.exists() {
@@ -4356,8 +4373,32 @@ mod ws_tests {
         );
         assert_eq!(
             st.container_socket(&ctr_target()),
-            std::path::PathBuf::from("/run/openflare/containers/team-a/ctr-1/http.sock")
+            Some(std::path::PathBuf::from(
+                "/run/openflare/containers/team-a/ctr-1/http.sock"
+            ))
         );
+    }
+
+    #[test]
+    fn container_socket_rejects_path_components() {
+        let st = IngressState::new(
+            crate::supervisor::TenantRegistry::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1024,
+        );
+        for bad in [".", ".."] {
+            let mut target = ctr_target();
+            target.tenant_id = bad.into();
+            assert_eq!(st.container_socket(&target), None, "tenant {bad}");
+
+            let mut target = ctr_target();
+            target.container_id = bad.into();
+            assert_eq!(st.container_socket(&target), None, "container {bad}");
+        }
+        let mut target = ctr_target();
+        target.port_name = "../http".into();
+        assert_eq!(st.container_socket(&target), None, "traversal port");
     }
 
     /// A container whose runner socket is missing is a typed 503 —

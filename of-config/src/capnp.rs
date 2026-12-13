@@ -41,7 +41,7 @@ use crate::manifest::{valid_compat_date, valid_compat_flag, valid_module_name, M
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use snapshot_protocol::compute_desired::{
-    BindingDesired, ContainerPortDesired, ContainerServiceBinding, RunWorkerFirst,
+    valid_dns_label, BindingDesired, ContainerPortDesired, ContainerServiceBinding, RunWorkerFirst,
     StandaloneContainerDesired, TenantDesired, WorkerDesired, WorkerQuotas, MAX_IDENTIFIER_LEN,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -3063,6 +3063,15 @@ pub fn container_socket_path(
     container_id: &str,
     port_name: &str,
 ) -> Result<String, ConfigError> {
+    if !valid_identifier(tenant_id, MAX_IDENTIFIER_LEN) {
+        return Err(ConfigError::Identifier("containerSocket.tenantId"));
+    }
+    if !valid_identifier(container_id, MAX_IDENTIFIER_LEN) {
+        return Err(ConfigError::Identifier("containerSocket.containerId"));
+    }
+    if !valid_dns_label(port_name) {
+        return Err(ConfigError::Identifier("containerSocket.portName"));
+    }
     unix_socket_addr(
         runtime_dir.trim_end_matches('/'),
         &format!("{tenant_id}/{container_id}/{port_name}.sock"),
@@ -3856,11 +3865,18 @@ pub fn socket_file(segment: &str) -> String {
 /// crash loop — validate against the smaller common denominator minus NUL.
 pub const UNIX_PATH_BUDGET: usize = 103;
 
-/// `<socketDir>/<file>` joined with the length guard. Returning an error
-/// here is the fail-closed half of the SUN_LEN fix: the tenant's render —
-/// and with it the generation switch — stops with an actionable message
-/// instead of the runtime crash-looping on workerd's parseAddress failure.
+/// `<socketDir>/<file>` joined with traversal and length guards. Returning
+/// an error here is fail-closed: the tenant's render — and with it the
+/// generation switch — stops with an actionable message instead of emitting
+/// a path that escapes its root or crash-looping workerd on SUN_LEN.
 pub fn unix_socket_addr(socket_dir: &str, file: &str) -> Result<String, ConfigError> {
+    if file.is_empty()
+        || file
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(ConfigError::Identifier("socketPathSegments"));
+    }
     let addr = format!("{socket_dir}/{file}");
     if addr.len() > UNIX_PATH_BUDGET {
         return Err(ConfigError::Identifier("socketPathSUNLEN"));
@@ -4432,6 +4448,52 @@ mod tests {
         assert!(
             err.is_err(),
             "overlong dir must fail closed, not reach workerd"
+        );
+    }
+
+    #[test]
+    fn unix_socket_addr_rejects_dot_and_empty_segments() {
+        for file in [
+            "",
+            "..",
+            "../w1.sock",
+            "tenant/../w1.sock",
+            "tenant/./w1.sock",
+            "tenant//w1.sock",
+            "/tenant/w1.sock",
+            "tenant/w1.sock/",
+        ] {
+            assert!(
+                super::unix_socket_addr("/run", file).is_err(),
+                "{file:?} must fail closed"
+            );
+        }
+        assert_eq!(
+            super::unix_socket_addr("/run", "tenant/ctr/http.sock").unwrap(),
+            "/run/tenant/ctr/http.sock"
+        );
+    }
+
+    #[test]
+    fn container_socket_path_rejects_path_component_identifiers() {
+        for (tenant, container) in [
+            (".", "ctr"),
+            ("..", "ctr"),
+            ("tenant", "."),
+            ("tenant", ".."),
+        ] {
+            assert!(
+                super::container_socket_path("/run/containers", tenant, container, "http").is_err(),
+                "tenant={tenant:?} container={container:?} must fail closed"
+            );
+        }
+        assert_eq!(
+            super::container_socket_path("/run/containers", "team.v1", "ctr.v1", "http").unwrap(),
+            "/run/containers/team.v1/ctr.v1/http.sock"
+        );
+        assert!(
+            super::container_socket_path("/run/containers", "team", "ctr", "../http").is_err(),
+            "a traversal port name must fail closed"
         );
     }
 
