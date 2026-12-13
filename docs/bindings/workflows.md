@@ -108,6 +108,17 @@ never reported as success.
   (`successRetention` / `errorRetention`, max 30 days) can override this
   through the signed workflow declaration. `create({retention: {successRetention,
   errorRetention}})` overrides it per instance (max 30 days).
+- **Per-tenant pending-delete tombstone quota.** `delete()` commits its
+  storage wipe inside the Durable Object; the host then records one
+  tombstone per deleted instance (a small JSON file under the host work
+  directory) so the instance's SQLite files are unlinked at the next
+  safe point, never while an actor may still hold them. A tenant may hold
+  at most 10,000 pending tombstones. Past that, a delete that would
+  record a new tombstone is refused with HTTP 429
+  (`workflow.tombstone_quota`) and logged by the engine instead of
+  growing the host work volume without bound; the instance delete itself
+  has already committed, and deleting an instance that already has a
+  tombstone still succeeds. Reclaim at the next safe point frees slots.
 - Deploy-time static gate: for same-worker classes, `class_name` must
   be a named export AND lexically `extends` a chain rooted at
   `WorkflowEntrypoint` (`of-local/src/wf_scan.rs`). Unresolvable shapes
