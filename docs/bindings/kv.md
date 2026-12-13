@@ -58,7 +58,18 @@ rebuilt. Expired entries are reclaimed by a background sweep
 (`[kv] sweepIntervalMs`, default 60000; `0` disables it) that removes at
 most `sweepBatch` expired entries per namespace per pass (default
 1024), so a namespace full of expired keys drains over several passes
-instead of blocking one request.
+instead of blocking one request. A `list` that finds an expired entry
+file under an index row still saying it was live unlinks that file
+together with the row, so the value never stays on disk unindexed.
+The same sweep also reclaims entry files that no index row names — a put
+writes its value file before its index row commits, so a failed commit
+or a crash in between leaves one. Those files are invisible to `list`
+and to expiry reclamation, which walk index rows only. The sweep reads
+each namespace directory and examines at most `sweepBatch` entry files
+per pass, resuming after the last name it examined (the position is kept
+in the index) and wrapping at the end, so a large namespace is covered
+over several passes. Files whose header cannot be read at all are
+removed too, since they can never be served.
 The Kvrocks backend keeps two sorted sets per namespace: a
 lexicographic index for `list` (all members score `0`) and an expiry
 index whose score is the key's absolute expiry in milliseconds.
@@ -75,8 +86,9 @@ because the index holds an unusually long run of dead members, it
 returns retryable `KV_BUSY` rather than scanning the whole index. Dead
 members it does see are removed in bounded chunks while the page is
 built.
-`of_provider_kv_expiry_swept_total` counts reclaimed entries (and
-index members) on the internal metrics listener.
+`of_provider_kv_expiry_swept_total` counts reclaimed entries (including
+entry files with no index row) and index members on the internal metrics
+listener.
 
 An in-memory provider (`of-provider/src/kv/memory.rs`) exists for unit
 and integration tests only — it is not selectable from the daemon

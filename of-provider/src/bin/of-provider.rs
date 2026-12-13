@@ -496,11 +496,12 @@ async fn run() -> ExitCode {
                                     "kv expiry sweep skipped failing namespaces"
                                 );
                             }
-                            if report.entries > 0 {
+                            let reclaimed = report.entries + report.orphans;
+                            if reclaimed > 0 {
                                 of_provider::metrics::registry().inc(
                                     "of_provider_kv_expiry_swept_total",
                                     &[],
-                                    report.entries as f64,
+                                    reclaimed as f64,
                                 );
                             }
                         }
