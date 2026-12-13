@@ -1191,6 +1191,7 @@ mod tests {
             kind: kind.to_string(),
             worker_id: WORKER.into(),
             payload,
+            tenant_id: None,
             expires_at: None,
         }
     }

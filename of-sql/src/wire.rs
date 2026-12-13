@@ -34,6 +34,9 @@ pub const DEADLINE_MS_HEADER: &str = "x-of-deadline-ms";
 /// Internal cell-operations source attribution for Query Insights. Untrusted
 /// worker traffic does not send it; unknown/absent values mean worker.
 pub const QUERY_SOURCE_HEADER: &str = "x-of-query-source";
+/// Control-plane tenant attribution for D1 transfer quota accounting. The
+/// value is trusted only because the service-to-service signature covers it.
+pub const TRANSFER_TENANT_HEADER: &str = "x-of-d1-tenant";
 
 /// RV-R71: pure helper so the clamp rule is unit-testable.
 pub fn clamp_budget(own: Duration, header: Option<&str>) -> Duration {
@@ -135,6 +138,13 @@ pub struct AppState {
 pub struct TransferJob {
     pub status: TransferStatus,
     pub fingerprint: String,
+    /// Signed control-plane tenant attribution used by the fairness quotas.
+    pub tenant: String,
+    /// Conservative spool charge. Running exports reserve their maximum
+    /// output size; running imports charge the ingress script size. Terminal
+    /// exports are reduced to the actual artifact size and terminal imports
+    /// to zero because their script is deleted.
+    pub charge_bytes: u64,
     /// Export: the artifact file (kept for download). Import: the ingress
     /// script (deleted when the job reaches a terminal state).
     pub spool_path: std::path::PathBuf,
@@ -2097,6 +2107,26 @@ const TRANSFER_IMPORT_PERMITS: usize = 4;
 /// combined with the pid they stay unique across restarts until the
 /// startup sweep reclaims the tree.
 static TRANSFER_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Fairness caps for newly accepted running jobs. Terminal entries do not
+/// count against the job caps (they are metadata/artifact retention), but
+/// their artifact charge still counts against the byte caps below.
+const TRANSFER_DB_JOB_CAP: usize = 4;
+const TRANSFER_TENANT_JOB_CAP: usize = 8;
+/// Byte caps are multiples of the configured single-transfer cap. With the
+/// default 256 MiB transfer cap the shared spool is bounded at 2 GiB, one
+/// tenant at 1 GiB, and one database at 512 MiB of charged artifacts.
+///
+/// A default-size export reserves a full transfer unit while it runs, and a
+/// finished export stays charged at its real size for the terminal TTL. The
+/// per-database cap is therefore two units, not one: with one unit, any
+/// retained byte on a database (a finished export of it, even a few KiB)
+/// refused the next default-size export of that database for an hour, and a
+/// running export refused every import into it. The tenant cap is likewise
+/// sized so a tenant can run more than two default-size jobs at once while
+/// staying at half of the shared spool.
+const TRANSFER_SPOOL_CAP_MULTIPLIER: u64 = 8;
+const TRANSFER_TENANT_BYTE_CAP_MULTIPLIER: u64 = 4;
+const TRANSFER_DB_BYTE_CAP_MULTIPLIER: u64 = 2;
 /// Terminal jobs (and their export artifacts) are reaped one hour after
 /// completion — long enough for cell redelivery/crash recovery, short
 /// enough that spool disk stays bounded.
@@ -2115,6 +2145,45 @@ fn valid_transfer_job_id(id: &str) -> bool {
         && id.len() <= 64
         && id.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// Tenant attribution is opaque to of-sql, but bounded to the control-plane
+/// tenant identifier shape (`[A-Za-z0-9_.:-]`, at most 128 bytes; bare `.` and
+/// `..` are not identifiers). The value is a map key only, never a path.
+fn valid_transfer_tenant(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.len() <= 128
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+        })
+}
+
+/// Extract the signed tenant attribution for a transfer submission. The
+/// production authenticated surface fails closed when it is absent; the
+/// auth-less unit-test mode falls back to a database-scoped bucket so tests
+/// that do not exercise tenancy keep their historical pass-through shape.
+fn transfer_tenant(
+    headers: &HeaderMap,
+    state: &AppState,
+    db: &str,
+) -> Result<String, Response> {
+    match headers
+        .get(TRANSFER_TENANT_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(t) if valid_transfer_tenant(t) => Ok(t.to_string()),
+        Some(_) => Err(tt_json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid transfer tenant"}),
+        )),
+        None if state.auth.is_some() => Err(tt_json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "missing transfer tenant"}),
+        )),
+        None => Ok(format!("db-{db}")),
+    }
 }
 
 fn transfer_spool_dir(state: &AppState, db: &str) -> std::path::PathBuf {
@@ -2171,39 +2240,160 @@ fn transfer_remove_spool(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Lazily reap terminal jobs past the TTL, then enforce the cap by evicting
-/// oldest-terminal-first. Returns false when the map is still full of
-/// RUNNING jobs — the caller rejects the new submission with 429.
-fn transfer_evict(
-    map: &mut std::collections::HashMap<(String, &'static str, String), TransferJob>,
-) -> bool {
+fn transfer_spool_bytes(
+    map: &std::collections::HashMap<(String, &'static str, String), TransferJob>,
+) -> u64 {
+    map.values()
+        .fold(0u64, |acc, j| acc.saturating_add(j.charge_bytes))
+}
+
+fn transfer_byte_caps(state: &AppState) -> (u64, u64, u64) {
+    let unit = state.transfer_max_bytes as u64;
+    (
+        unit.saturating_mul(TRANSFER_SPOOL_CAP_MULTIPLIER),
+        unit.saturating_mul(TRANSFER_TENANT_BYTE_CAP_MULTIPLIER),
+        unit.saturating_mul(TRANSFER_DB_BYTE_CAP_MULTIPLIER),
+    )
+}
+
+/// Plan the terminal-job evictions needed for a new admission: expired jobs
+/// plus oldest-terminal-first pressure relief. Returns Err when RUNNING jobs
+/// alone still exceed the global job/byte budgets. Nothing is removed here —
+/// the caller commits the plan only after every quota check has passed, so a
+/// refused submission never destroys retained artifacts as a side effect.
+fn transfer_eviction_plan(
+    map: &std::collections::HashMap<(String, &'static str, String), TransferJob>,
+    spool_cap: u64,
+    incoming_bytes: u64,
+) -> Result<Vec<(String, &'static str, String)>, &'static str> {
     let now = transfer_now_secs();
-    let expired: Vec<(String, &'static str, String)> = map
+    let mut terminal: Vec<((String, &'static str, String), u64, i64, bool)> = map
         .iter()
-        .filter(|(_, j)| j.terminal_at.is_some_and(|t| now - t > TRANSFER_TERMINAL_TTL_SECS))
-        .map(|(k, _)| k.clone())
+        .filter_map(|(k, j)| {
+            j.terminal_at.map(|at| {
+                (
+                    k.clone(),
+                    j.charge_bytes,
+                    at,
+                    now - at > TRANSFER_TERMINAL_TTL_SECS,
+                )
+            })
+        })
         .collect();
-    for k in expired {
-        if let Some(j) = map.remove(&k) {
-            transfer_remove_spool(&j.spool_path);
+    terminal.sort_by_key(|(_, _, at, _)| *at);
+
+    let mut len = map.len();
+    let mut bytes = transfer_spool_bytes(map);
+    let mut evictions = Vec::new();
+    for (key, charge, _, expired) in terminal {
+        let pressure = len >= TRANSFER_JOB_CAP
+            || bytes.saturating_add(incoming_bytes) > spool_cap;
+        if !pressure && !expired {
+            break;
+        }
+        len = len.saturating_sub(1);
+        bytes = bytes.saturating_sub(charge);
+        evictions.push(key);
+    }
+    if len >= TRANSFER_JOB_CAP {
+        return Err("too many transfer jobs running");
+    }
+    if bytes.saturating_add(incoming_bytes) > spool_cap {
+        return Err("transfer spool byte capacity exhausted");
+    }
+    Ok(evictions)
+}
+
+fn transfer_commit_evictions(
+    map: &mut std::collections::HashMap<(String, &'static str, String), TransferJob>,
+    evictions: Vec<(String, &'static str, String)>,
+) {
+    for key in evictions {
+        if let Some(job) = map.remove(&key) {
+            transfer_remove_spool(&job.spool_path);
         }
     }
-    while map.len() >= TRANSFER_JOB_CAP {
-        let oldest = map
-            .iter()
-            .filter(|(_, j)| j.terminal_at.is_some())
-            .min_by_key(|(_, j)| j.terminal_at.unwrap_or(i64::MAX))
-            .map(|(k, _)| k.clone());
-        match oldest {
-            Some(k) => {
-                if let Some(j) = map.remove(&k) {
-                    transfer_remove_spool(&j.spool_path);
-                }
+}
+
+/// Per-database/per-tenant fairness check for a NEW job. Running jobs are
+/// counted for job slots; all charged artifacts (including retained terminal
+/// exports) are counted for bytes. Entries in the already-planned global
+/// eviction set are excluded because they will be removed before insertion
+/// when admission succeeds.
+fn transfer_quota_error(
+    map: &std::collections::HashMap<(String, &'static str, String), TransferJob>,
+    state: &AppState,
+    db: &str,
+    tenant: &str,
+    incoming_bytes: u64,
+    evictions: &[(String, &'static str, String)],
+) -> Option<&'static str> {
+    let (_, tenant_byte_cap, db_byte_cap) = transfer_byte_caps(state);
+    let mut db_running = 0usize;
+    let mut tenant_running = 0usize;
+    let mut db_bytes = 0u64;
+    let mut tenant_bytes = 0u64;
+    for (key, job) in map {
+        if evictions.iter().any(|evicted| evicted == key) {
+            continue;
+        }
+        let job_db = &key.0;
+        if job.terminal_at.is_none() {
+            if job_db == db {
+                db_running += 1;
             }
-            None => return false,
+            if job.tenant == tenant {
+                tenant_running += 1;
+            }
+        }
+        if job_db == db {
+            db_bytes = db_bytes.saturating_add(job.charge_bytes);
+        }
+        if job.tenant == tenant {
+            tenant_bytes = tenant_bytes.saturating_add(job.charge_bytes);
         }
     }
-    true
+    if db_running >= TRANSFER_DB_JOB_CAP {
+        return Some("too many transfer jobs for database");
+    }
+    if tenant_running >= TRANSFER_TENANT_JOB_CAP {
+        return Some("too many transfer jobs for tenant");
+    }
+    if db_bytes.saturating_add(incoming_bytes) > db_byte_cap {
+        return Some("database transfer byte quota exceeded");
+    }
+    if tenant_bytes.saturating_add(incoming_bytes) > tenant_byte_cap {
+        return Some("tenant transfer byte quota exceeded");
+    }
+    None
+}
+
+/// Response for an idempotent jobId replay, or a conflict when the same key
+/// is reused by another tenant or with different input.
+fn transfer_existing_response(
+    existing: Option<&TransferJob>,
+    fingerprint: &str,
+    tenant: &str,
+    kind: &str,
+    job_id: &str,
+    db_id: &str,
+) -> Option<Response> {
+    let existing = existing?;
+    if existing.tenant != tenant || existing.fingerprint != fingerprint {
+        let error = if kind == "export" {
+            "jobId already used with a different export request"
+        } else {
+            "jobId already used with a different import"
+        };
+        return Some(tt_json(StatusCode::CONFLICT, json!({"error": error})));
+    }
+    Some(match &existing.status {
+        TransferStatus::Running => tt_json(
+            StatusCode::ACCEPTED,
+            json!({"status": "accepted", "jobId": job_id, "databaseId": db_id}),
+        ),
+        _ => tt_json(StatusCode::OK, transfer_status_json(existing)),
+    })
 }
 
 fn transfer_status_json(job: &TransferJob) -> serde_json::Value {
@@ -2222,11 +2412,23 @@ fn transfer_finish(
     key: (String, &'static str, String),
     status: TransferStatus,
 ) {
+    let terminal_charge = if key.1 == "export" {
+        match &status {
+            TransferStatus::Done(outcome) => outcome
+                .get("bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            _ => 0,
+        }
+    } else {
+        0
+    };
     let mut map = jobs.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(job) = map.get_mut(&key) {
         if key.1 == "import" {
             transfer_remove_spool(&job.spool_path);
         }
+        job.charge_bytes = terminal_charge;
         job.status = status;
         job.terminal_at = Some(transfer_now_secs());
     }
@@ -2377,6 +2579,10 @@ async fn transfer_export_handler(
     if crate::paths::validate_database_id(&db_id).is_err() {
         return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid database id"}));
     }
+    let tenant = match transfer_tenant(&headers, &state, &db_id) {
+        Ok(t) => t,
+        Err(response) => return response,
+    };
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct ExportBody {
@@ -2446,28 +2652,72 @@ async fn transfer_export_handler(
     };
     let key = (db_id.clone(), "export", parsed.job_id.clone());
     {
-        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key) {
-            if existing.fingerprint != fingerprint {
-                return tt_json(
-                    StatusCode::CONFLICT,
-                    json!({"error": "jobId already used with a different export request"}),
-                );
-            }
-            return match &existing.status {
-                TransferStatus::Running => tt_json(
-                    StatusCode::ACCEPTED,
-                    json!({"status": "accepted", "jobId": key.2, "databaseId": db_id}),
-                ),
-                _ => tt_json(StatusCode::OK, transfer_status_json(existing)),
-            };
+        let map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(response) = transfer_existing_response(
+            map.get(&key),
+            &fingerprint,
+            &tenant,
+            "export",
+            &parsed.job_id,
+            &db_id,
+        ) {
+            return response;
         }
-        if !transfer_evict(&mut map) {
+    }
+
+    // A new transfer occupies one writer-concurrency permit and one drain
+    // slot for the whole blocking job, not just for the accepting request.
+    // Both are try-acquired before the job is inserted so a rejected request
+    // allocates neither a job nor spool bytes.
+    let job_inflight = match state.inflight.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return tt_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "of-sql draining"}),
+            )
+        }
+    };
+    let job_permit = match state.permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
             return tt_json(
                 StatusCode::TOO_MANY_REQUESTS,
-                json!({"error": "too many transfer jobs running"}),
-            );
+                json!({"error": "of-sql overloaded"}),
+            )
         }
+    };
+    let incoming_bytes = max_bytes as u64;
+    {
+        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(response) = transfer_existing_response(
+            map.get(&key),
+            &fingerprint,
+            &tenant,
+            "export",
+            &parsed.job_id,
+            &db_id,
+        ) {
+            return response;
+        }
+        let (spool_cap, _, _) = transfer_byte_caps(&state);
+        let evictions = match transfer_eviction_plan(&map, spool_cap, incoming_bytes) {
+            Ok(evictions) => evictions,
+            Err(error) => {
+                return tt_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": error}));
+            }
+        };
+        if let Some(error) = transfer_quota_error(
+            &map,
+            &state,
+            &db_id,
+            &tenant,
+            incoming_bytes,
+            &evictions,
+        ) {
+            return tt_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": error}));
+        }
+        transfer_commit_evictions(&mut map, evictions);
         let spool_dir = transfer_spool_dir(&state, &db_id);
         let spool_path = spool_dir.join(format!("{}.export.sql", parsed.job_id));
         map.insert(
@@ -2475,6 +2725,8 @@ async fn transfer_export_handler(
             TransferJob {
                 status: TransferStatus::Running,
                 fingerprint,
+                tenant,
+                charge_bytes: incoming_bytes,
                 spool_path,
                 terminal_at: None,
             },
@@ -2488,6 +2740,8 @@ async fn transfer_export_handler(
     let job_key = key.clone();
     let job_id = parsed.job_id.clone();
     tokio::task::spawn_blocking(move || {
+        let _inflight = job_inflight;
+        let _permit = job_permit;
         let result = (|| -> Result<serde_json::Value, EngineError> {
             use sha2::Digest as _;
             let engine = registry.get_until(crate::paths::ResourceKind::D1, &db_id, deadline)?;
@@ -2518,12 +2772,24 @@ async fn transfer_export_handler(
             match generated {
                 Ok(stats) => {
                     use std::io::Write;
-                    sink.flush().map_err(EngineError::Io)?;
-                    sink.file.sync_all().map_err(EngineError::Io)?;
+                    // Every failure after the partial file exists must remove
+                    // it: failed jobs charge zero bytes, so a stranded `.part`
+                    // would otherwise escape the spool-byte accounting.
+                    if let Err(e) = sink.flush() {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(EngineError::Io(e));
+                    }
+                    if let Err(e) = sink.file.sync_all() {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(EngineError::Io(e));
+                    }
                     drop(sink.file);
                     use sha2::Digest;
                     let sha256 = hex::encode(sink.hasher.finalize());
-                    std::fs::rename(&part_path, &final_path).map_err(EngineError::Io)?;
+                    if let Err(e) = std::fs::rename(&part_path, &final_path) {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(EngineError::Io(e));
+                    }
                     Ok(json!({
                         "bytes": stats.bytes,
                         "sha256": sha256,
@@ -2564,7 +2830,8 @@ async fn transfer_import_handler(
     let headers = request.headers().clone();
     // Drain tracking first, like the query surface: a graceful shutdown
     // waits for this ingress stream instead of cutting it off mid-spool.
-    let _inflight = match state.inflight.clone().try_acquire_owned() {
+    // The same permit is moved into the blocking job once it is accepted.
+    let job_inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
             return tt_json(
@@ -2686,13 +2953,19 @@ async fn transfer_import_handler(
             }
         };
     // Service-to-service auth over the streamed digest: the signature
-    // covers method/path+query/body-sha256/epoch/seq, exactly as
+    // covers method/path+query/body-sha256/epoch/seq(/tenant), exactly as
     // `verify` computes it over a buffered body.
     if let Some(auth) = &state.auth {
         if !auth.verify_body_sha256_hex(&headers, &method, &path_query, &script_sha256) {
             return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
         }
     }
+    // The tenant attribution is part of the signed message, so it is only
+    // trusted after the signature check above.
+    let tenant = match transfer_tenant(&headers, &state, &db_id) {
+        Ok(t) => t,
+        Err(response) => return response,
+    };
     if spooled_bytes == 0 {
         return tt_json(StatusCode::BAD_REQUEST, json!({"error": "import script is empty"}));
     }
@@ -2730,28 +3003,68 @@ async fn transfer_import_handler(
     // observe a half-claimed job or overwrite the winner's spool path.
     // Every refusal removes the temp spool (guard drop).
     {
-        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key) {
-            return if existing.fingerprint != fingerprint {
-                tt_json(
-                    StatusCode::CONFLICT,
-                    json!({"error": "jobId already used with a different import"}),
-                )
-            } else {
-                match &existing.status {
-                    TransferStatus::Running => tt_json(
-                        StatusCode::ACCEPTED,
-                        json!({"status": "accepted", "jobId": key.2, "databaseId": db_id}),
-                    ),
-                    _ => tt_json(StatusCode::OK, transfer_status_json(existing)),
-                }
-            };
+        let map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(response) = transfer_existing_response(
+            map.get(&key),
+            &fingerprint,
+            &tenant,
+            "import",
+            &job_id,
+            &db_id,
+        ) {
+            return response;
         }
-        if !transfer_evict(&mut map) {
+    }
+
+    // Same rule as export: the blocking import holds a writer permit and a
+    // drain slot for its whole lifetime. Acquire the writer permit before
+    // reserving the job so overload cannot create spool pressure behind the
+    // back of the concurrency limiter; the drain slot is the one this
+    // handler already holds for the ingress stream, moved into the job.
+    let job_permit = match state.permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
             return tt_json(
                 StatusCode::TOO_MANY_REQUESTS,
-                json!({"error": "too many transfer jobs running"}),
-            );
+                json!({"error": "of-sql overloaded"}),
+            )
+        }
+    };
+    let incoming_bytes = spooled_bytes;
+    // Claim under the lock: replay/conflict answers, quota accounting, and
+    // the per-db dir creation + rename all happen inside one critical
+    // section, so a concurrent submission of the same jobId can never
+    // observe a half-claimed job or overwrite the winner's spool path, and
+    // concurrent imports cannot both pass the byte caps. Every refusal
+    // removes the temp spool (guard drop).
+    {
+        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(response) = transfer_existing_response(
+            map.get(&key),
+            &fingerprint,
+            &tenant,
+            "import",
+            &job_id,
+            &db_id,
+        ) {
+            return response;
+        }
+        let (spool_cap, _, _) = transfer_byte_caps(&state);
+        let evictions = match transfer_eviction_plan(&map, spool_cap, incoming_bytes) {
+            Ok(evictions) => evictions,
+            Err(error) => {
+                return tt_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": error}));
+            }
+        };
+        if let Some(error) = transfer_quota_error(
+            &map,
+            &state,
+            &db_id,
+            &tenant,
+            incoming_bytes,
+            &evictions,
+        ) {
+            return tt_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": error}));
         }
         if of_securefs::ensure_secure_dir(&spool_dir).is_err()
             || std::fs::rename(tmp_guard.path(), &spool_path).is_err()
@@ -2762,11 +3075,14 @@ async fn transfer_import_handler(
             );
         }
         tmp_guard.disarm();
+        transfer_commit_evictions(&mut map, evictions);
         map.insert(
             key.clone(),
             TransferJob {
                 status: TransferStatus::Running,
                 fingerprint,
+                tenant,
+                charge_bytes: incoming_bytes,
                 spool_path: spool_path.clone(),
                 terminal_at: None,
             },
@@ -2778,6 +3094,8 @@ async fn transfer_import_handler(
     let epoch = call.epoch;
     let job_key = key.clone();
     tokio::task::spawn_blocking(move || {
+        let _inflight = job_inflight;
+        let _permit = job_permit;
         let result = (|| -> Result<serde_json::Value, EngineError> {
             let engine = registry.get_until(crate::paths::ResourceKind::D1, &db_id, deadline)?;
             // Memory = script size bounded by the transfer cap: the

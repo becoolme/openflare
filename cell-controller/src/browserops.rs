@@ -900,6 +900,7 @@ mod tests {
                 "input": {"html": "<h1>Hello</h1>"},
                 "token": "a".repeat(40),
             }),
+            tenant_id: None,
             expires_at: Some(Utc::now().timestamp() + 60),
         }
     }

@@ -23,6 +23,10 @@ pub const SQL_SEQ_HEADER: &str = "x-of-seq";
 pub const SQL_DEADLINE_MS_HEADER: &str = "x-of-deadline-ms";
 /// bookmark/session headers (passed through to the caller).
 pub const BOOKMARK_HEADER: &str = "x-cf-d1-session-commit-token";
+/// Control-plane tenant attribution for D1 transfer quota accounting.
+/// Kept byte-identical to `of_sql::wire::TRANSFER_TENANT_HEADER` without
+/// linking the service crate into the provider.
+pub const SQL_TRANSFER_TENANT_HEADER: &str = "x-of-d1-tenant";
 
 /// Pre-check limits: consistent with of-sql::security's limits (the engine remains authoritative).
 pub const D1_MAX_SQL_BYTES: usize = 100 * 1024;
@@ -46,7 +50,9 @@ fn unix_nanos() -> u64 {
 }
 
 /// provider->of-sql signer (same wire format as of-sql::service::ServiceAuth:
-/// `v1:<ts>:<hmac(ts|method|path?query|sha256(body)|epoch|seq)>`).
+/// `v1:<ts>:<hmac(ts|method|path?query|sha256(body)|epoch|seq)>`, with the
+/// transfer tenant appended as a final signed field only when that header is
+/// sent).
 /// Deliberately does not reuse the of-sql crate -- keeps the service boundary; the format comments are synced on both sides.
 pub struct SqlAuthSigner {
     secret: Vec<u8>,
@@ -63,6 +69,30 @@ impl SqlAuthSigner {
         Self { secret }
     }
 
+    fn sign_message(
+        &self,
+        method: &str,
+        path_query: &str,
+        body_sha256_hex: &str,
+        epoch: u64,
+        seq: u64,
+        tenant: Option<&str>,
+    ) -> String {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        let base = format!("{ts}|{method}|{path_query}|{body_sha256_hex}|{epoch}|{seq}");
+        let msg = match tenant {
+            Some(t) => format!("{base}|{t}"),
+            None => base,
+        };
+        let mut h = <HmacSha256 as Mac>::new_from_slice(&self.secret).expect("hmac any len");
+        h.update(msg.as_bytes());
+        let mac: [u8; 32] = h.finalize().into_bytes().into();
+        format!("v1:{ts}:{}", hex::encode(mac))
+    }
+
     /// `epoch`/`seq` match the header values actually sent (the signature covers them).
     pub fn sign(
         &self,
@@ -72,18 +102,27 @@ impl SqlAuthSigner {
         epoch: u64,
         seq: u64,
     ) -> String {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let msg = format!(
-            "{ts}|{method}|{path_query}|{}|{epoch}|{seq}",
-            hex::encode(Sha256::digest(body))
-        );
-        let mut h = <HmacSha256 as Mac>::new_from_slice(&self.secret).expect("hmac any len");
-        h.update(msg.as_bytes());
-        let mac: [u8; 32] = h.finalize().into_bytes().into();
-        format!("v1:{ts}:{}", hex::encode(mac))
+        self.sign_with_tenant(method, path_query, body, epoch, seq, None)
+    }
+
+    /// Sign a request that carries the transfer tenant attribution header.
+    pub fn sign_with_tenant(
+        &self,
+        method: &str,
+        path_query: &str,
+        body: &[u8],
+        epoch: u64,
+        seq: u64,
+        tenant: Option<&str>,
+    ) -> String {
+        self.sign_message(
+            method,
+            path_query,
+            &hex::encode(Sha256::digest(body)),
+            epoch,
+            seq,
+            tenant,
+        )
     }
 
     /// Sign with a pre-computed body digest — the streaming transfer paths
@@ -100,15 +139,20 @@ impl SqlAuthSigner {
         epoch: u64,
         seq: u64,
     ) -> String {
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs() as i64;
-        let msg = format!("{ts}|{method}|{path_query}|{body_sha256_hex}|{epoch}|{seq}");
-        let mut h = <HmacSha256 as Mac>::new_from_slice(&self.secret).expect("hmac any len");
-        h.update(msg.as_bytes());
-        let mac: [u8; 32] = h.finalize().into_bytes().into();
-        format!("v1:{ts}:{}", hex::encode(mac))
+        self.sign_with_digest_and_tenant(method, path_query, body_sha256_hex, epoch, seq, None)
+    }
+
+    /// Digest variant of [`Self::sign_with_tenant`] for streaming import bodies.
+    pub fn sign_with_digest_and_tenant(
+        &self,
+        method: &str,
+        path_query: &str,
+        body_sha256_hex: &str,
+        epoch: u64,
+        seq: u64,
+        tenant: Option<&str>,
+    ) -> String {
+        self.sign_message(method, path_query, body_sha256_hex, epoch, seq, tenant)
     }
 }
 
