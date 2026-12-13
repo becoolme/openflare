@@ -6,6 +6,7 @@
 
 use crate::logtail::{format_record, TailRecord};
 use crate::plane::PlaneClient;
+use crate::terminal_text::sanitize_terminal_text;
 use std::io::Write;
 use std::time::Duration;
 
@@ -234,9 +235,13 @@ pub async fn tail_run(
                         if let Some(id) = &event.id {
                             last_id = Some(id.clone());
                         }
-                        writeln!(out, "{}", render_event(&event, format))
-                            .and_then(|_| out.flush())
-                            .map_err(|e| format!("write tail output: {e}"))?;
+                        writeln!(
+                            out,
+                            "{}",
+                            sanitize_terminal_text(&render_event(&event, format))
+                        )
+                        .and_then(|_| out.flush())
+                        .map_err(|e| format!("write tail output: {e}"))?;
                     }
                 }
                 Ok(None) => break,
@@ -250,9 +255,13 @@ pub async fn tail_run(
             if let Some(id) = &event.id {
                 last_id = Some(id.clone());
             }
-            writeln!(out, "{}", render_event(&event, format))
-                .and_then(|_| out.flush())
-                .map_err(|e| format!("write tail output: {e}"))?;
+            writeln!(
+                out,
+                "{}",
+                sanitize_terminal_text(&render_event(&event, format))
+            )
+            .and_then(|_| out.flush())
+            .map_err(|e| format!("write tail output: {e}"))?;
         }
         if let Some(e) = stream_error {
             eprintln!("of tail: stream interrupted ({e}); reconnecting");
