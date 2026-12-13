@@ -63,10 +63,14 @@ pub const SNAP_BACKUP_DEADLINE: Duration = Duration::from_secs(5);
 /// file's budget is computed from the time left (see
 /// `snapshot_dir_with_deadline`) and the attempt fails with
 /// [`SnapError::Timeout`] once the aggregate limit is reached.
-/// 5 minutes covers the full [`SNAP_MAX_TOTAL_BYTES`] byte cap at a
-/// modest ~55 MB/s of copy throughput and still leaves headroom under
-/// the supervisor's stuck-flight report (issue #422, 10 minutes).
-pub const SNAP_TOTAL_DEADLINE: Duration = Duration::from_secs(300);
+/// The budget covers every pass over the bytes, not only the copy: the
+/// source read, the staging write and the hash re-read of the output,
+/// i.e. ~3x [`SNAP_MAX_TOTAL_BYTES`] (~48 GiB) at the cap. 8 minutes
+/// keeps that at ~100 MB/s of sustained disk throughput (below a
+/// baseline cloud block volume) so a class near the cap can still
+/// snapshot on slow disks instead of timing out every cycle, and stays
+/// under the supervisor's stuck-flight report (issue #422, 10 minutes).
+pub const SNAP_TOTAL_DEADLINE: Duration = Duration::from_secs(480);
 /// Pause between incremental backup steps (existing pacing: yields
 /// the source to the writer between page batches).
 const BACKUP_PAGE_BATCH: i32 = 256;
