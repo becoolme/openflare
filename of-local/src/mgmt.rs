@@ -193,7 +193,8 @@ async fn content_length_gate(req: Request, next: Next) -> Result<Response, Statu
 /// Per-source-IP rate limiting for the TCP listener only — a fixed
 /// 60s window; the unix socket is owner-only and needs none. Windows
 /// are pruned as new requests arrive, IPv6 peers share one counter per
-/// /64 (the usual host allocation), and the table is capped so pre-auth
+/// /64 (the usual host allocation) while IPv4-mapped peers are keyed as
+/// the IPv4 address they carry, and the table is capped so pre-auth
 /// address diversity cannot grow memory without bound.
 pub struct RateLimit {
     inner:
@@ -219,13 +220,22 @@ impl RateLimit {
     /// The rate-limit identity of one peer. IPv6 uses its /64 prefix:
     /// privacy-address rotation inside one host allocation must not
     /// multiply either the request budget or the memory footprint.
+    ///
+    /// IPv4-mapped addresses (`::ffff:a.b.c.d`) are IPv4 peers seen
+    /// through a dual-stack socket. They are keyed as the IPv4 address
+    /// they carry: their first 64 bits are zero, so masking would fold
+    /// every mapped client into the single key `::` and let one peer
+    /// exhaust the bucket for all of them.
     fn source_key(ip: std::net::IpAddr) -> std::net::IpAddr {
         match ip {
             std::net::IpAddr::V4(_) => ip,
-            std::net::IpAddr::V6(v6) => {
-                let prefix = u128::from(v6) & (u128::MAX << 64);
-                std::net::IpAddr::V6(std::net::Ipv6Addr::from(prefix))
-            }
+            std::net::IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+                Some(v4) => std::net::IpAddr::V4(v4),
+                None => {
+                    let prefix = u128::from(v6) & (u128::MAX << 64);
+                    std::net::IpAddr::V6(std::net::Ipv6Addr::from(prefix))
+                }
+            },
         }
     }
 
@@ -707,6 +717,45 @@ mod tests {
         }
         assert!(!limiter.check_at(same_prefix, now));
         assert!(limiter.check_at(other_prefix, now));
+        assert_eq!(limiter.inner.lock().unwrap().len(), 2);
+    }
+
+    /// Issue #633: an IPv4-mapped peer is an IPv4 peer. Masking it to a
+    /// /64 yields `::` for every mapped client, which lets one peer
+    /// exhaust the shared bucket for all of them.
+    #[test]
+    fn ipv4_mapped_peers_key_as_their_ipv4_address() {
+        let mapped: IpAddr = "::ffff:192.0.2.1".parse::<Ipv6Addr>().unwrap().into();
+        let native: IpAddr = Ipv4Addr::new(192, 0, 2, 1).into();
+        assert_eq!(RateLimit::source_key(mapped), native);
+
+        let other_mapped: IpAddr = "::ffff:192.0.2.2".parse::<Ipv6Addr>().unwrap().into();
+        assert_eq!(
+            RateLimit::source_key(other_mapped),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))
+        );
+    }
+
+    /// One mapped client must not deny the listener to the others, and
+    /// its bucket is shared with the same peer arriving as native IPv4.
+    #[test]
+    fn ipv4_mapped_peer_exhaustion_does_not_block_other_mapped_peers() {
+        let limiter = RateLimit::new();
+        let now = Instant::now();
+        let first: IpAddr = "::ffff:192.0.2.1".parse::<Ipv6Addr>().unwrap().into();
+        let second: IpAddr = "::ffff:192.0.2.2".parse::<Ipv6Addr>().unwrap().into();
+        for _ in 0..RateLimit::MAX_PER_MIN {
+            assert!(limiter.check_at(first, now));
+        }
+        assert!(!limiter.check_at(first, now));
+        assert!(
+            limiter.check_at(second, now),
+            "a mapped peer inherited an unrelated mapped peer's exhausted bucket"
+        );
+        assert!(
+            !limiter.check_at(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)), now),
+            "the mapped and native form of one peer must share a bucket"
+        );
         assert_eq!(limiter.inner.lock().unwrap().len(), 2);
     }
 }
