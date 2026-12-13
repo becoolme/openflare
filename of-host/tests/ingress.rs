@@ -1979,12 +1979,23 @@ async fn dev_catch_all_routes_only_allowlisted_single_worker_desired() {
     state.set_dev_catch_all(allowed_hosts());
     state.set_routes(RouteTable::from_desired(&single));
     let ig = start_ingress(&state).await;
-    for host in ["localhost", "127.0.0.1", "[::1]", "dev.example.test"] {
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+        "dev.example.test",
+        "app.localhost",
+    ] {
         let (status, _, body) = http_get(ig.addr, host, "/", &[]).await;
         assert_eq!(status, 200, "{host} must catch-all to the worker: {body}");
         assert!(body.contains("stub ok"), "{host}: {body}");
     }
-    for host in ["anything.example.com", "unmatched.test"] {
+    for host in [
+        "anything.example.com",
+        "unmatched.test",
+        "notlocalhost",
+        "localhost.example.com",
+    ] {
         let (status, _, body) = http_get(ig.addr, host, "/", &[]).await;
         assert_eq!(status, 404, "{host} must not catch-all: {body}");
         assert!(body.contains("unknown_host"), "{host}: {body}");

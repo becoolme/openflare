@@ -1415,13 +1415,25 @@ fn ingress_request_host(state: &IngressState, req: &Request) -> Option<String> {
     })
 }
 
+/// Whether `host` is on the dev allow-list. Besides exact entries, any
+/// `*.localhost` name passes when `localhost` itself is listed: resolvers
+/// and browsers pin that whole namespace to loopback (RFC 6761), so it is
+/// not a DNS-rebinding vector, and `app.localhost:8787` is a common way to
+/// reach `of dev`.
+fn dev_host_allowed(allowed: &[String], host: &str) -> bool {
+    allowed.iter().any(|candidate| candidate == host)
+        || (host.len() > ".localhost".len()
+            && host.ends_with(".localhost")
+            && allowed.iter().any(|candidate| candidate == "localhost"))
+}
+
 fn dev_catch_all_target<'a>(
     state: &IngressState,
     routes: &'a RouteTable,
     host: &str,
 ) -> Option<&'a crate::route::RouteTarget> {
     let allowed = state.dev_catch_all.get()?;
-    if !allowed.iter().any(|candidate| candidate == host) {
+    if !dev_host_allowed(allowed, host) {
         return None;
     }
     routes.catch_all()
@@ -1477,10 +1489,7 @@ fn dev_browser_request_forbidden(state: &IngressState, req: &Request) -> bool {
     let Some(origin_host) = origin_host(origin) else {
         return true;
     };
-    origin_host != host
-        && !allowed_hosts
-            .iter()
-            .any(|candidate| candidate == &origin_host)
+    origin_host != host && !dev_host_allowed(allowed_hosts, &origin_host)
 }
 
 /// Build the immutable traffic-analytics dimensions for a routable

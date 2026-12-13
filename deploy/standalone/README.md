@@ -477,7 +477,8 @@ State lands in `./my-worker/.of` (add it to `.gitignore`) and ingress
 is loopback-only. `of dev` writes `ingress.devCatchAll` plus an explicit
 `ingress.devAllowedHosts` list (`127.0.0.1`, `localhost`, `::1`, and a
 configured `dev.host`) into the generated config, and only those Hosts
-route to the one deployed worker. Browser requests that present
+(plus `*.localhost` names, which always resolve to loopback) route to the
+one deployed worker. Browser requests that present
 cross-site `Sec-Fetch-Site` or `Origin` metadata are refused. The flag
 exists only to make `of dev` work; production `of-host.toml` files must
 not set it (ingress keeps strict exact-Host routing). Ctrl+C SIGTERMs
