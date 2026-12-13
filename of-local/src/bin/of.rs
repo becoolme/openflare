@@ -5932,6 +5932,24 @@ fn container_build_stage_fields(stage: &serde_json::Value) -> Result<(u32, Strin
     Ok((attempt, name.to_string()))
 }
 
+/// Build stdout and stderr are tenant-controlled text returned by the control
+/// plane. Escape terminal control characters before writing them for an
+/// operator, while preserving newline and tab as ordinary log layout. The
+/// escaped form keeps the evidence visible without letting ESC, C0, or C1
+/// characters drive the terminal.
+fn escape_build_log_control_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn container_build_stage_sort_key(stage: &serde_json::Value) -> (u64, String, u8) {
     let attempt = stage
         .get("attempt")
@@ -5971,10 +5989,11 @@ fn print_container_build_stage(stage: &serde_json::Value) -> Result<(), String> 
         write!(out, " (truncated)").map_err(|e| format!("write build log: {e}"))?;
     }
     writeln!(out).map_err(|e| format!("write build log: {e}"))?;
-    for text in [stdout, stderr] {
-        if text.is_empty() {
+    for raw in [stdout, stderr] {
+        if raw.is_empty() {
             continue;
         }
+        let text = escape_build_log_control_chars(raw);
         out.write_all(text.as_bytes())
             .map_err(|e| format!("write build log: {e}"))?;
         if !text.ends_with('\n') {
@@ -9288,6 +9307,28 @@ mod tests {
         assert!(valid_container_build_id("bld_aaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(!valid_container_build_id(""));
         assert!(!valid_container_build_id("bld/other"));
+    }
+
+    #[test]
+    fn build_log_control_characters_are_escaped() {
+        for value in (0u32..=0x1f).chain(0x7f..=0x9f) {
+            let ch = char::from_u32(value).unwrap();
+            let raw = format!("before{ch}after");
+            let safe = escape_build_log_control_chars(&raw);
+            if matches!(ch, '\n' | '\t') {
+                assert_eq!(safe, raw);
+            } else {
+                assert!(!safe.contains(ch), "U+{value:04X} was not escaped");
+            }
+        }
+        assert_eq!(
+            escape_build_log_control_chars("red: \u{1b}[31mhidden\u{1b}[0m"),
+            "red: \\u{1b}[31mhidden\\u{1b}[0m"
+        );
+        assert_eq!(
+            escape_build_log_control_chars("line one\rline two\n\tindent"),
+            "line one\\rline two\n\tindent"
+        );
     }
 
     #[test]
