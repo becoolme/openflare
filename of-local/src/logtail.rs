@@ -2,7 +2,9 @@
 //!
 //! The host log hub (`of-host/src/logs.rs`) exposes
 //! `POST /v1/logs/tail` on its loopback/pod control listener —
-//! non-consuming, per-worker, already redacted at ingest. This client
+//! non-consuming, per-worker, already redacted and control-sanitized
+//! at ingest. Rendering escapes any control characters that still
+//! arrive from a peer, as a last line of defense. This client
 //! resolves the `controlListen` address from `config/of-host.toml`
 //! and polls with a `(bootId, nextSeq)` cursor: a host restart resets
 //! the cursor to 0 instead of silently skipping records.
@@ -231,6 +233,32 @@ fn level_color(level: &str, color: bool) -> (&'static str, &'static str) {
     (c, if c.is_empty() { "" } else { "\x1b[0m" })
 }
 
+/// Escape terminal control characters in text that came off the wire.
+///
+/// The hub already neutralizes tenant controls at ingest, but `of logs`
+/// also renders control-plane tail records and talks to a peer over a
+/// socket. Escaping here is the last line of defense: ESC/BEL/CR and
+/// the C1 range become visible `\u{..}` escapes instead of acting on
+/// the terminal. `\n`/`\t` stay for the caller to place.
+fn escape_controls(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Keep a multi-line message (exception stack traces) readable while
+/// making sure an embedded line break can never forge a second
+/// `HH:MM:SS LEVEL ...` entry: continuation lines are indented.
+fn indent_continuation(s: &str) -> String {
+    s.replace('\n', "\n    ")
+}
+
 /// Human line: `HH:MM:SS.mmm LEVEL message` (local time via chrono —
 /// the only formatter in-tree; no new dep).
 pub fn format_record(r: &TailRecord, color: bool) -> String {
@@ -242,13 +270,14 @@ pub fn format_record(r: &TailRecord, color: bool) -> String {
         })
         .unwrap_or_else(|| r.ts_ms.to_string());
     let (c, reset) = level_color(&r.level, color);
-    let lvl = format!("{c}{}{reset}", r.level.to_uppercase());
-    let mut line = format!("{ts} {lvl} {}", r.message);
+    let lvl = format!("{c}{}{reset}", escape_controls(&r.level).to_uppercase());
+    let message = indent_continuation(&escape_controls(&r.message));
+    let mut line = format!("{ts} {lvl} {message}");
     if let Some(code) = &r.code {
-        line.push_str(&format!(" [{code}]"));
+        line.push_str(&format!(" [{}]", escape_controls(code)));
     }
     if let (Some(outcome), Some(status)) = (&r.outcome, r.status) {
-        line.push_str(&format!(" ({outcome} {status})"));
+        line.push_str(&format!(" ({} {status})", escape_controls(outcome)));
     }
     if r.truncated {
         line.push_str(" [truncated]");
@@ -361,6 +390,31 @@ mod tests {
         assert_eq!(parse_since("42").unwrap(), 42_000);
         assert!(parse_since("nope").is_err());
         assert!(parse_since("-5s").is_err());
+    }
+
+    #[test]
+    fn format_escapes_control_chars_and_indents_embedded_lines() {
+        // The hub neutralizes tenant text at ingest, but a hostile or
+        // older peer can still hand the client raw controls. They must
+        // never reach the terminal, and an embedded LF must not start a
+        // line that looks like a real record.
+        let mut r = record("before\x1b[2J\x07\r\n12:00:00.000 ERROR fake\tafter".into());
+        r.code = Some("c\x1b".into());
+        r.outcome = Some("o\r".into());
+        r.status = Some(500);
+        let line = format_record(&r, false);
+        assert!(!line.contains('\x1b'), "got: {line:?}");
+        assert!(!line.contains('\x07'), "got: {line:?}");
+        assert!(!line.contains('\r'), "got: {line:?}");
+        assert!(line.contains("\\u{1b}[2J"), "escape kept visible: {line:?}");
+        assert!(line.contains("c\\u{1b}"), "code escaped: {line:?}");
+        assert!(line.contains("o\\u{d}"), "outcome escaped: {line:?}");
+        let continuation = line.split('\n').nth(1).unwrap();
+        assert!(
+            continuation.starts_with("    "),
+            "forged line is indented: {line:?}"
+        );
+        assert!(line.contains('\t'), "tab preserved");
     }
 
     #[test]

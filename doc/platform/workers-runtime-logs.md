@@ -46,6 +46,16 @@ Optional fields are absent when unavailable. Missing runtime information is
 serialized as `null` inside `meta` when the key is part of that schema; it
 is never invented.
 
+### Control characters
+
+`message`, the string values in `meta`/`fields`, `invocationId` and `outcome`
+are untrusted tenant text. Ingest neutralizes control characters before
+storage: NUL is dropped and every other C0/C1 control (including DEL) is
+replaced with its visible `\u{..}` escape. `\n` and `\t` are kept because
+exception stack traces are multi-line; the CLI renderers escape the remaining
+controls and indent continuation lines, so tenant text cannot forge a log line
+or send terminal escape sequences to an operator running `of logs` / `of dev`.
+
 ## Outcome and cron metadata
 
 `meta` currently contains:
