@@ -1096,6 +1096,14 @@ fn resolve_facade(
 /// candidate are private to this user; shared system ancestors only need
 /// the sticky/rename rules that keep another local principal from
 /// replacing a component.
+/// The identity the facade trust rules are evaluated for: the effective
+/// uid and, when it has one, that user's private group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FacadeUser {
+    euid: u32,
+    private_gid: Option<u32>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum FacadeDirRole {
     Leaf,
@@ -1109,9 +1117,12 @@ enum FacadeDirRole {
 ///
 /// `Leaf` and `OwnedPath` are deliberately stricter than shared system
 /// ancestors: they must be owned by the effective uid and must not be
-/// group/world writable at all. `SharedAncestor` may be root-owned (the
-/// unprivileged local attacker in the threat model cannot write root's
-/// directories), and a group/world-writable ancestor is acceptable only
+/// world writable, nor group writable unless the group is this user's
+/// private group (`private_gid`, see `user_private_group`) — the umask
+/// 0002 layout of distributions that give every user their own group, in
+/// which group write admits no other principal. `SharedAncestor` may be
+/// root-owned (the unprivileged local attacker in the threat model cannot
+/// write root's directories), and a group/world-writable ancestor is acceptable only
 /// when sticky — `/tmp` is the model: another user can create entries
 /// there, but cannot rename or delete this user's entries. Any created
 /// substitute is then rejected by the stricter ownership check on the
@@ -1120,10 +1131,12 @@ fn facade_dir_problem(
     is_dir: bool,
     is_symlink: bool,
     uid: u32,
+    gid: u32,
     mode: u32,
-    euid: u32,
+    user: FacadeUser,
     role: FacadeDirRole,
 ) -> Option<&'static str> {
+    let FacadeUser { euid, private_gid } = user;
     if is_symlink {
         return Some("is a symlink");
     }
@@ -1135,7 +1148,8 @@ fn facade_dir_problem(
             if uid != euid {
                 return Some("is owned by another user");
             }
-            if mode & 0o022 != 0 {
+            let group_write_shared = mode & 0o020 != 0 && private_gid != Some(gid);
+            if mode & 0o002 != 0 || group_write_shared {
                 return Some("is group- or world-writable");
             }
         }
@@ -1156,7 +1170,69 @@ fn current_euid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
-fn validate_facade_dir(path: &Path, role: FacadeDirRole, euid: u32) -> Result<(), String> {
+/// The effective user's private group: the primary group, named after the
+/// user, with no other listed members (the "user private group" scheme of
+/// Debian, Ubuntu and Fedora). `None` when the primary group is shared or
+/// cannot be read, which keeps the strict no-group-write rule.
+fn user_private_group(euid: u32) -> Option<u32> {
+    use std::ffi::CStr;
+    let mut pw_buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: an all-zero `passwd` is a valid out-parameter value.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut pw_out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer refers to a live local, and the length is the
+    // buffer's real size; getpwuid_r writes only within them.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            euid,
+            &mut pwd,
+            pw_buf.as_mut_ptr(),
+            pw_buf.len(),
+            &mut pw_out,
+        )
+    };
+    if rc != 0 || pw_out.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: on success pw_name is a NUL-terminated string inside pw_buf,
+    // which outlives `user`.
+    let user = unsafe { CStr::from_ptr(pwd.pw_name) }.to_bytes();
+    let gid = pwd.pw_gid;
+    let mut gr_buf = vec![0 as libc::c_char; 64 * 1024];
+    // SAFETY: an all-zero `group` is a valid out-parameter value.
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut gr_out: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: as for getpwuid_r above.
+    let rc = unsafe {
+        libc::getgrgid_r(
+            gid,
+            &mut grp,
+            gr_buf.as_mut_ptr(),
+            gr_buf.len(),
+            &mut gr_out,
+        )
+    };
+    if rc != 0 || gr_out.is_null() || grp.gr_name.is_null() {
+        return None;
+    }
+    // SAFETY: on success gr_name and the NULL-terminated gr_mem array (and
+    // each member string) live inside gr_buf for the rest of this function.
+    unsafe {
+        if CStr::from_ptr(grp.gr_name).to_bytes() != user {
+            return None;
+        }
+        let mut member = grp.gr_mem;
+        while !member.is_null() && !(*member).is_null() {
+            if CStr::from_ptr(*member).to_bytes() != user {
+                return None;
+            }
+            member = member.add(1);
+        }
+    }
+    Some(gid)
+}
+
+fn validate_facade_dir(path: &Path, role: FacadeDirRole, user: FacadeUser) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path)
         .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
     let mode = meta.permissions().mode() & 0o7777;
@@ -1164,8 +1240,9 @@ fn validate_facade_dir(path: &Path, role: FacadeDirRole, euid: u32) -> Result<()
         meta.is_dir(),
         meta.file_type().is_symlink(),
         meta.uid(),
+        meta.gid(),
         mode,
-        euid,
+        user,
         role,
     ) {
         return Err(format!("{} {problem}", path.display()));
@@ -1191,7 +1268,11 @@ fn validate_facade_dir(path: &Path, role: FacadeDirRole, euid: u32) -> Result<()
 /// later module loads will resolve.
 fn validate_facade_candidate(candidate: &Path, base: &Path, exe_dir: &Path) -> Result<(), String> {
     let euid = current_euid();
-    validate_facade_dir(candidate, FacadeDirRole::Leaf, euid)?;
+    let user = FacadeUser {
+        euid,
+        private_gid: user_private_group(euid),
+    };
+    validate_facade_dir(candidate, FacadeDirRole::Leaf, user)?;
     let rel = exe_dir.strip_prefix(base).map_err(|_| {
         format!(
             "{} is not an ancestor of the executable directory {}",
@@ -1200,7 +1281,7 @@ fn validate_facade_candidate(candidate: &Path, base: &Path, exe_dir: &Path) -> R
         )
     })?;
     let mut cursor = base.to_path_buf();
-    validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, euid)?;
+    validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, user)?;
     for component in rel.components() {
         match component {
             Component::Normal(part) => cursor.push(part),
@@ -1211,13 +1292,13 @@ fn validate_facade_candidate(candidate: &Path, base: &Path, exe_dir: &Path) -> R
                 ));
             }
         }
-        validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, euid)?;
+        validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, user)?;
     }
     for ancestor in base.ancestors().skip(1) {
         if ancestor.as_os_str().is_empty() {
             continue;
         }
-        validate_facade_dir(ancestor, FacadeDirRole::SharedAncestor, euid)?;
+        validate_facade_dir(ancestor, FacadeDirRole::SharedAncestor, user)?;
     }
     Ok(())
 }
@@ -2274,30 +2355,125 @@ mod tests {
     #[test]
     fn facade_trust_rules_cover_owner_mode_and_symlinks() {
         let euid = 1234;
+        const PRIVATE_GID: u32 = 1234;
+        const OTHER_GID: u32 = 100;
+        let user = FacadeUser {
+            euid,
+            private_gid: Some(PRIVATE_GID),
+        };
         assert_eq!(
-            facade_dir_problem(true, false, euid, 0o755, euid, FacadeDirRole::Leaf),
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::Leaf
+            ),
             None
         );
         assert_eq!(
-            facade_dir_problem(true, false, euid + 1, 0o755, euid, FacadeDirRole::Leaf),
+            facade_dir_problem(
+                true,
+                false,
+                euid + 1,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::Leaf
+            ),
             Some("is owned by another user")
         );
         assert_eq!(
-            facade_dir_problem(true, false, euid, 0o775, euid, FacadeDirRole::OwnedPath),
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                OTHER_GID,
+                0o775,
+                user,
+                FacadeDirRole::OwnedPath
+            ),
+            Some("is group- or world-writable")
+        );
+        // Group write is fine only when the group is this user's private
+        // group; world write never is.
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                PRIVATE_GID,
+                0o775,
+                user,
+                FacadeDirRole::OwnedPath
+            ),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                PRIVATE_GID,
+                0o775,
+                FacadeUser {
+                    private_gid: None,
+                    ..user
+                },
+                FacadeDirRole::Leaf
+            ),
+            Some("is group- or world-writable")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                PRIVATE_GID,
+                0o777,
+                user,
+                FacadeDirRole::Leaf
+            ),
             Some("is group- or world-writable")
         );
         // Root-owned system directories are valid shared ancestors, as is
         // a sticky shared directory; a non-sticky writable one is not.
         assert_eq!(
-            facade_dir_problem(true, false, 0, 0o755, euid, FacadeDirRole::SharedAncestor),
+            facade_dir_problem(
+                true,
+                false,
+                0,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
             None
         );
         assert_eq!(
-            facade_dir_problem(true, false, 0, 0o1777, euid, FacadeDirRole::SharedAncestor),
+            facade_dir_problem(
+                true,
+                false,
+                0,
+                OTHER_GID,
+                0o1777,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
             None
         );
         assert_eq!(
-            facade_dir_problem(true, false, 0, 0o777, euid, FacadeDirRole::SharedAncestor),
+            facade_dir_problem(
+                true,
+                false,
+                0,
+                OTHER_GID,
+                0o777,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
             Some("is group- or world-writable without the sticky bit")
         );
         assert_eq!(
@@ -2305,16 +2481,39 @@ mod tests {
                 true,
                 false,
                 euid + 1,
+                OTHER_GID,
                 0o755,
-                euid,
+                user,
                 FacadeDirRole::SharedAncestor
             ),
             Some("is owned by another user")
         );
         assert_eq!(
-            facade_dir_problem(false, true, euid, 0o755, euid, FacadeDirRole::Leaf),
+            facade_dir_problem(
+                false,
+                true,
+                euid,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::Leaf
+            ),
             Some("is a symlink")
         );
+    }
+
+    /// The private-group lookup reads the real account databases; it must
+    /// fail closed for an unknown uid and, for this user, return either
+    /// nothing or the primary group.
+    #[test]
+    fn user_private_group_is_the_primary_group_or_none() {
+        assert_eq!(user_private_group(u32::MAX - 7), None);
+        let euid = current_euid();
+        if let Some(gid) = user_private_group(euid) {
+            // SAFETY: getegid(2) has no preconditions and cannot fail.
+            let egid = unsafe { libc::getegid() };
+            assert_eq!(gid, egid, "private group must be the primary group");
+        }
     }
 
     #[test]
