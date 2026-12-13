@@ -14,7 +14,8 @@
 
 use crate::LocalError;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Default ingress bind — IPv4 loopback only; dev never listens
@@ -1040,9 +1041,9 @@ fn ensure_root(
 }
 
 /// Facade dist for capnp renders: `--facade-dist`, `OF_FACADE_DIST`,
-/// the release runtime pack, a `facade/` dir found by walking up from
-/// the of executable (repo `target/<profile>/of` → repo root), or the
-/// baked image copy. Required for real workerd; optional under the stub.
+/// the release runtime pack, a trusted `facade/` dir found by walking up
+/// from the of executable (repo `target/<profile>/of` → repo root), or
+/// the baked image copy. Required for real workerd; optional under the stub.
 fn resolve_facade(
     opts: &DevOptions,
     runtime: &DevRuntime,
@@ -1059,10 +1060,17 @@ fn resolve_facade(
     }
     let has_manifest = |d: &Path| d.join("manifest.json").is_file();
     if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let cand = anc.join("facade");
-            if has_manifest(&cand) {
-                return Ok(Some(cand));
+        match find_facade_near_exe(&exe) {
+            Ok(Some(cand)) => return Ok(Some(cand)),
+            Ok(None) => {}
+            Err(reason) => {
+                return Err(LocalError::Op(
+                    "dev",
+                    format!(
+                        "refusing facade directory discovered from {}: {reason}",
+                        exe.display()
+                    ),
+                ));
             }
         }
     }
@@ -1081,6 +1089,164 @@ fn resolve_facade(
                 .into(),
         )),
     }
+}
+
+/// Which trust rule a directory plays in the executable-adjacent facade
+/// search. The leaf and the path span shared by the executable and the
+/// candidate are private to this user; shared system ancestors only need
+/// the sticky/rename rules that keep another local principal from
+/// replacing a component.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FacadeDirRole {
+    Leaf,
+    OwnedPath,
+    SharedAncestor,
+}
+
+/// Trust predicate for one directory in the executable-adjacent facade
+/// search, split out so ownership cases that cannot be portably created
+/// in a unit fixture are still directly testable.
+///
+/// `Leaf` and `OwnedPath` are deliberately stricter than shared system
+/// ancestors: they must be owned by the effective uid and must not be
+/// group/world writable at all. `SharedAncestor` may be root-owned (the
+/// unprivileged local attacker in the threat model cannot write root's
+/// directories), and a group/world-writable ancestor is acceptable only
+/// when sticky — `/tmp` is the model: another user can create entries
+/// there, but cannot rename or delete this user's entries. Any created
+/// substitute is then rejected by the stricter ownership check on the
+/// candidate or executable path itself.
+fn facade_dir_problem(
+    is_dir: bool,
+    is_symlink: bool,
+    uid: u32,
+    mode: u32,
+    euid: u32,
+    role: FacadeDirRole,
+) -> Option<&'static str> {
+    if is_symlink {
+        return Some("is a symlink");
+    }
+    if !is_dir {
+        return Some("is not a directory");
+    }
+    match role {
+        FacadeDirRole::Leaf | FacadeDirRole::OwnedPath => {
+            if uid != euid {
+                return Some("is owned by another user");
+            }
+            if mode & 0o022 != 0 {
+                return Some("is group- or world-writable");
+            }
+        }
+        FacadeDirRole::SharedAncestor => {
+            if uid != euid && uid != 0 {
+                return Some("is owned by another user");
+            }
+            if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+                return Some("is group- or world-writable without the sticky bit");
+            }
+        }
+    }
+    None
+}
+
+fn current_euid() -> u32 {
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn validate_facade_dir(path: &Path, role: FacadeDirRole, euid: u32) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    let mode = meta.permissions().mode() & 0o7777;
+    if let Some(problem) = facade_dir_problem(
+        meta.is_dir(),
+        meta.file_type().is_symlink(),
+        meta.uid(),
+        mode,
+        euid,
+        role,
+    ) {
+        return Err(format!("{} {problem}", path.display()));
+    }
+    Ok(())
+}
+
+/// Validate a candidate `base/facade` discovered for an executable in
+/// `exe_dir`. Three invariants make the path non-substitutable by another
+/// local user before the facade manifest or modules are read:
+///
+/// - the candidate leaf is a real directory owned by this user and not
+///   group/world writable;
+/// - every directory in the span from `base` through `exe_dir` meets the
+///   same private-owner rule, because those names are the ones the search
+///   result depends on;
+/// - the remaining ancestors above `base` are root/user-owned and are not
+///   replaceable in a shared writable directory, closing rename races
+///   outside the private span.
+///
+/// Symlinks fail closed even when they currently point at a benign tree:
+/// the path, not the target a symlink happens to name today, is what the
+/// later module loads will resolve.
+fn validate_facade_candidate(candidate: &Path, base: &Path, exe_dir: &Path) -> Result<(), String> {
+    let euid = current_euid();
+    validate_facade_dir(candidate, FacadeDirRole::Leaf, euid)?;
+    let rel = exe_dir.strip_prefix(base).map_err(|_| {
+        format!(
+            "{} is not an ancestor of the executable directory {}",
+            base.display(),
+            exe_dir.display()
+        )
+    })?;
+    let mut cursor = base.to_path_buf();
+    validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, euid)?;
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => cursor.push(part),
+            _ => {
+                return Err(format!(
+                    "executable directory {} contains a non-normal path component",
+                    exe_dir.display()
+                ));
+            }
+        }
+        validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, euid)?;
+    }
+    for ancestor in base.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        validate_facade_dir(ancestor, FacadeDirRole::SharedAncestor, euid)?;
+    }
+    Ok(())
+}
+
+/// The implicit executable-adjacent lookup, separated from
+/// `std::env::current_exe` so tests can exercise hostile layouts locally.
+/// Only candidates with a manifest are considered; a candidate that exists
+/// but fails the trust check is a hard error rather than a skip, because
+/// silently searching outward could turn a planted directory into a
+/// surprising fallback to a different installation.
+fn find_facade_near_exe(exe: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(exe_dir) = exe.parent() else {
+        return Ok(None);
+    };
+    if !exe_dir.is_absolute()
+        || exe_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Ok(None);
+    }
+    for base in exe_dir.ancestors() {
+        let candidate = base.join("facade");
+        if candidate.join("manifest.json").is_file() {
+            validate_facade_candidate(&candidate, base, exe_dir)?;
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
 }
 
 fn check_facade_dir(dir: &Path) -> Result<Option<PathBuf>, LocalError> {
@@ -2090,6 +2256,137 @@ mod tests {
         assert!(!sig.contains_key(".open-next/.env"));
         assert!(!sig.keys().any(|k| k.starts_with(".next")));
         assert!(watch_signature(&dir, &[]).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_exe_facade_tree(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let repo = root.join("repo");
+        let exe_dir = repo.join("target/debug");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("of");
+        std::fs::write(&exe, "fake executable").unwrap();
+        let facade = repo.join("facade");
+        std::fs::create_dir_all(&facade).unwrap();
+        std::fs::write(facade.join("manifest.json"), "{}").unwrap();
+        (exe, facade, repo)
+    }
+
+    #[test]
+    fn facade_trust_rules_cover_owner_mode_and_symlinks() {
+        let euid = 1234;
+        assert_eq!(
+            facade_dir_problem(true, false, euid, 0o755, euid, FacadeDirRole::Leaf),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(true, false, euid + 1, 0o755, euid, FacadeDirRole::Leaf),
+            Some("is owned by another user")
+        );
+        assert_eq!(
+            facade_dir_problem(true, false, euid, 0o775, euid, FacadeDirRole::OwnedPath),
+            Some("is group- or world-writable")
+        );
+        // Root-owned system directories are valid shared ancestors, as is
+        // a sticky shared directory; a non-sticky writable one is not.
+        assert_eq!(
+            facade_dir_problem(true, false, 0, 0o755, euid, FacadeDirRole::SharedAncestor),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(true, false, 0, 0o1777, euid, FacadeDirRole::SharedAncestor),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(true, false, 0, 0o777, euid, FacadeDirRole::SharedAncestor),
+            Some("is group- or world-writable without the sticky bit")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid + 1,
+                0o755,
+                euid,
+                FacadeDirRole::SharedAncestor
+            ),
+            Some("is owned by another user")
+        );
+        assert_eq!(
+            facade_dir_problem(false, true, euid, 0o755, euid, FacadeDirRole::Leaf),
+            Some("is a symlink")
+        );
+    }
+
+    #[test]
+    fn exe_facade_search_accepts_a_user_owned_checkout() {
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let (exe, facade, _repo) = fake_exe_facade_tree(&root);
+        assert_eq!(find_facade_near_exe(&exe).unwrap(), Some(facade));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression for #622's untrusted-search-path finding: a facade found
+    /// through the executable's ancestors is never handed to init when a
+    /// directory in the private path span can be written by another local
+    /// principal. The fixture is local and uses only this user's files.
+    #[test]
+    fn exe_facade_search_refuses_writable_checkout_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let (exe, facade, repo) = fake_exe_facade_tree(&root);
+
+        // Even the sticky shape of `/tmp` is too shared when it is the
+        // private span itself: another user could create the facade entry
+        // there before the victim did.
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(
+            err.contains("group- or world-writable"),
+            "sticky writable repo must refuse: {err}"
+        );
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::set_permissions(&facade, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(
+            err.contains("group- or world-writable"),
+            "writable facade must refuse: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The private span alone is not enough: a writable ancestor above it
+    /// could otherwise rename the whole checkout after validation. Sticky
+    /// shared roots are allowed, but non-sticky writable ones fail closed.
+    #[test]
+    fn exe_facade_search_refuses_a_writable_shared_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let shared = root.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let (exe, _facade, _repo) = fake_exe_facade_tree(&shared);
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(
+            err.contains("without the sticky bit"),
+            "writable shared ancestor must refuse: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exe_facade_search_refuses_a_symlinked_candidate() {
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let (exe, facade, _repo) = fake_exe_facade_tree(&root);
+        let real = root.join("real-facade");
+        std::fs::rename(&facade, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &facade).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(err.contains("symlink"), "symlink must refuse: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
