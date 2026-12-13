@@ -53,6 +53,7 @@ pub mod layout;
 mod lock;
 pub mod logtail;
 pub mod mgmt;
+pub mod mgmt_tcp;
 pub mod minimatch;
 mod oplog;
 pub mod plane;
