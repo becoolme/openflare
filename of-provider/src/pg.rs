@@ -322,6 +322,50 @@ pub struct PgResponse {
     pub body: Vec<u8>,
 }
 
+/// Canonical `neon-batch-isolation-level` value for a caller-supplied
+/// header value, or `None` when the value is outside the fixed
+/// vocabulary. The four Postgres isolation levels are accepted in
+/// either wire spelling — the spaced Postgres names ("read
+/// committed") or the compact driver tokens ("ReadCommitted") —
+/// case-insensitively and with space/tab/underscore/hyphen
+/// separators collapsed. Only the canonical constant is ever
+/// forwarded upstream, so caller text cannot reach the gateway's
+/// transaction setup.
+fn canonical_batch_isolation_level(value: &str) -> Option<&'static str> {
+    let mut key = String::with_capacity(value.len());
+    for ch in value.chars() {
+        if ch.is_ascii_alphanumeric() {
+            key.push(ch.to_ascii_lowercase());
+        } else if matches!(ch, ' ' | '\t' | '_' | '-') {
+            continue;
+        } else {
+            return None;
+        }
+    }
+    match key.as_str() {
+        "readuncommitted" => Some("read uncommitted"),
+        "readcommitted" => Some("read committed"),
+        "repeatableread" => Some("repeatable read"),
+        "serializable" => Some("serializable"),
+        _ => None,
+    }
+}
+
+/// Canonical boolean value for a `neon-batch-deferrable` /
+/// `neon-batch-read-only` header, or `None` outside the fixed
+/// vocabulary. Only "true"/"false" (case-insensitive) are forwarded,
+/// re-emitted in lowercase.
+fn canonical_batch_boolean(value: &str) -> Option<&'static str> {
+    let value = value.trim();
+    if value.eq_ignore_ascii_case("true") {
+        Some("true")
+    } else if value.eq_ignore_ascii_case("false") {
+        Some("false")
+    } else {
+        None
+    }
+}
+
 /// HTTP data-plane backend. One instance per provider process; egress
 /// is pinned per request to the credential's endpoint host.
 #[derive(Debug)]
@@ -537,21 +581,35 @@ impl PgBackend {
         // queries" transaction options (the /sql HTTP wire format).
         // Anything else is dropped rather than smuggled through. Under
         // a read-only grant the caller's `neon-batch-read-only` (ANY
-        // case) is dropped — it can only weaken the grant.
-        const NEON_BATCH_ALLOWLIST: &[&str] = &[
-            "neon-batch-isolation-level",
-            "neon-batch-read-only",
-            "neon-batch-deferrable",
-        ];
+        // case) is dropped — it can only weaken the grant. Values are
+        // validated against their fixed vocabularies (the four
+        // isolation-level tokens; "true"/"false" for deferrable and
+        // read-only) and re-emitted in canonical form; an invalid
+        // value is dropped outright so caller text never reaches the
+        // gateway, including under a read-only grant.
         for (k, v) in inbound_headers {
             let lk = k.to_ascii_lowercase();
-            if !NEON_BATCH_ALLOWLIST.contains(&lk.as_str()) {
-                continue;
-            }
-            if read_only && lk == "neon-batch-read-only" {
-                continue;
-            }
-            request = request.header(lk.as_str(), v.as_str());
+            let canonical = match lk.as_str() {
+                "neon-batch-isolation-level" => match canonical_batch_isolation_level(v) {
+                    Some(c) => c,
+                    None => continue,
+                },
+                "neon-batch-deferrable" => match canonical_batch_boolean(v) {
+                    Some(c) => c,
+                    None => continue,
+                },
+                "neon-batch-read-only" => {
+                    if read_only {
+                        continue;
+                    }
+                    match canonical_batch_boolean(v) {
+                        Some(c) => c,
+                        None => continue,
+                    }
+                }
+                _ => continue,
+            };
+            request = request.header(lk.as_str(), canonical);
         }
         if read_only {
             request = request.header("neon-batch-read-only", "true");
@@ -628,6 +686,8 @@ mod tests {
     struct Seen {
         auth: Option<String>,
         read_only_header: Option<String>,
+        isolation_header: Option<String>,
+        deferrable_header: Option<String>,
         body: serde_json::Value,
     }
 
@@ -710,12 +770,24 @@ mod tests {
                         .get("neon-batch-read-only")
                         .and_then(|v| v.to_str().ok())
                         .map(String::from);
+                    let isolation = req
+                        .headers()
+                        .get("neon-batch-isolation-level")
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
+                    let deferrable = req
+                        .headers()
+                        .get("neon-batch-deferrable")
+                        .and_then(|v| v.to_str().ok())
+                        .map(String::from);
                     let bytes = axum::body::to_bytes(req.into_body(), 1 << 20)
                         .await
                         .unwrap();
                     seen.lock().await.push(Seen {
                         auth,
                         read_only_header: ro,
+                        isolation_header: isolation,
+                        deferrable_header: deferrable,
                         body: serde_json::from_slice(&bytes).unwrap_or_default(),
                     });
                     (
@@ -1016,6 +1088,131 @@ mod tests {
         .unwrap();
         let seen = seen.lock().await;
         assert_eq!(seen[0].read_only_header.as_deref(), Some("true"));
+        // The valid allowlisted isolation level is forwarded.
+        assert_eq!(seen[0].isolation_header.as_deref(), Some("read committed"));
+    }
+
+    #[test]
+    fn batch_header_values_validate_against_fixed_vocabularies() {
+        for (wire, want) in [
+            ("read uncommitted", Some("read uncommitted")),
+            ("ReadUncommitted", Some("read uncommitted")),
+            ("READ UNCOMMITTED", Some("read uncommitted")),
+            ("read committed", Some("read committed")),
+            ("ReadCommitted", Some("read committed")),
+            ("read_committed", Some("read committed")),
+            ("read-committed", Some("read committed")),
+            ("repeatable read", Some("repeatable read")),
+            ("RepeatableRead", Some("repeatable read")),
+            ("serializable", Some("serializable")),
+            ("Serializable", Some("serializable")),
+            ("  serializable  ", Some("serializable")),
+            ("", None),
+            ("snapshot", None),
+            ("read committed; drop table users; --", None),
+            ("serializable read only; delete from t", None),
+            ("read committed, serializable", None),
+            ("read committed read write", None),
+            ("true", None),
+        ] {
+            assert_eq!(
+                canonical_batch_isolation_level(wire),
+                want,
+                "isolation {wire:?}"
+            );
+        }
+        for (wire, want) in [
+            ("true", Some("true")),
+            ("True", Some("true")),
+            ("TRUE", Some("true")),
+            ("false", Some("false")),
+            ("False", Some("false")),
+            (" false ", Some("false")),
+            ("", None),
+            ("yes", None),
+            ("1", None),
+            ("0", None),
+            ("true; drop table users; --", None),
+            ("true, false", None),
+        ] {
+            assert_eq!(canonical_batch_boolean(wire), want, "boolean {wire:?}");
+        }
+    }
+
+    /// Regression for #591: a tenant-controlled isolation level (or
+    /// deferrable value) carrying injected SQL must never reach the
+    /// gateway — valid or not, and in particular under a read-only
+    /// grant where the header rides alongside the forced
+    /// `neon-batch-read-only: true`. Invalid values are dropped and
+    /// the batch proceeds with the gateway defaults.
+    #[tokio::test]
+    async fn invalid_neon_batch_values_are_dropped_before_gateway() {
+        let (endpoint, seen) = mock_sql(200, "{}").await;
+        let (_d, path) = creds_file(tenants(&endpoint, serde_json::json!({})));
+        let be = backend(&path);
+        for (isolation, deferrable) in [
+            (
+                "read committed; drop table users; --".to_string(),
+                "true; delete from t".to_string(),
+            ),
+            (
+                "serializable read only; delete from t".to_string(),
+                "yes".to_string(),
+            ),
+            ("snapshot".to_string(), "1".to_string()),
+        ] {
+            be.execute(
+                // Read-only grant: the forced read-only fence is on.
+                &ctx(false, "ofpgcred:t-1"),
+                br#"{"queries":[{"query":"select 1"}]}"#,
+                &[
+                    ("neon-batch-isolation-level".into(), isolation),
+                    ("neon-batch-deferrable".into(), deferrable),
+                    ("neon-batch-read-only".into(), "false; drop table t".into()),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        let seen = seen.lock().await;
+        assert_eq!(seen.len(), 3);
+        for entry in seen.iter() {
+            assert_eq!(entry.isolation_header, None, "injected isolation dropped");
+            assert_eq!(entry.deferrable_header, None, "invalid deferrable dropped");
+            // The read-only fence is still forced on every request.
+            assert_eq!(entry.read_only_header.as_deref(), Some("true"));
+        }
+    }
+
+    #[tokio::test]
+    async fn valid_neon_batch_values_are_forwarded_canonically() {
+        let (endpoint, seen) = mock_sql(200, "{}").await;
+        let (_d, path) = creds_file(tenants(&endpoint, serde_json::json!({})));
+        let be = backend(&path);
+        for (wire, want) in [
+            ("read committed", "read committed"),
+            ("ReadCommitted", "read committed"),
+            ("RepeatableRead", "repeatable read"),
+            ("SERIALIZABLE", "serializable"),
+            ("Read Uncommitted", "read uncommitted"),
+        ] {
+            be.execute(
+                &ctx(true, "ofpgcred:t-1"),
+                br#"{"queries":[{"query":"select 1"}]}"#,
+                &[
+                    ("neon-batch-isolation-level".into(), wire.into()),
+                    ("neon-batch-deferrable".into(), "TRUE".into()),
+                    ("neon-batch-read-only".into(), "False".into()),
+                ],
+            )
+            .await
+            .unwrap();
+            let seen = seen.lock().await;
+            let entry = seen.last().unwrap();
+            assert_eq!(entry.isolation_header.as_deref(), Some(want), "{wire}");
+            assert_eq!(entry.deferrable_header.as_deref(), Some("true"));
+            assert_eq!(entry.read_only_header.as_deref(), Some("false"));
+        }
     }
 
     #[test]
