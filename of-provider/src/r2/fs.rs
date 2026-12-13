@@ -457,6 +457,40 @@ impl Drop for BucketWriteGuard {
     }
 }
 
+#[cfg(test)]
+type GetHook = Arc<dyn Fn() + Send + Sync>;
+
+/// Test-only seam between the precondition read and the response read
+/// of `FsR2Provider::get`, so a regression test can install a newer
+/// object version exactly in that window (issue #605). Compiled out of
+/// production builds.
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct GetBarrier(Arc<Mutex<Option<GetHook>>>);
+
+#[cfg(test)]
+impl std::fmt::Debug for GetBarrier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GetBarrier")
+    }
+}
+
+#[cfg(test)]
+impl GetBarrier {
+    /// Install a one-shot callback run by the next `get`.
+    fn install(&self, hook: impl Fn() + Send + Sync + 'static) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
+    }
+
+    /// Run the installed callback, if any, and clear it.
+    fn run(&self) {
+        let hook = self.0.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 /// Shared mutable state — an `Arc` so `spawn_blocking` closures can
 /// own a handle without borrowing the provider across `.await`.
 #[derive(Debug)]
@@ -490,6 +524,9 @@ struct FsR2Inner {
     /// state lock is held only for counter/flag updates, never
     /// across IO.
     bucket_gates: Mutex<HashMap<String, Arc<BucketGate>>>,
+    /// Issue #605 regression seam (tests only).
+    #[cfg(test)]
+    get_barrier: GetBarrier,
 }
 
 impl FsR2Inner {
@@ -737,6 +774,8 @@ impl FsR2Provider {
                 locks: Mutex::new(HashMap::new()),
                 tenant_locks: Mutex::new(HashMap::new()),
                 bucket_gates: Mutex::new(HashMap::new()),
+                #[cfg(test)]
+                get_barrier: GetBarrier::default(),
             }),
         })
     }
@@ -1107,10 +1146,29 @@ impl R2Provider for FsR2Provider {
             return Err(ProviderError::R2SsecInvalid);
         }
         let path = object_path(&bucket_dir(&self.inner.root, ctx), key);
-        // Read metadata first; body only when needed (after onlyIf
-        // passes and a body is actually requested).
-        let Some((meta, _)) =
-            read_object(&path, false).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+        // A failing condition is decided from a header-only read so a
+        // cache revalidation miss never pays for the body read.
+        if let Some(condition) = only_if {
+            let Some((meta, _)) = read_object(&path, false)
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+            else {
+                return Ok(R2GetResult::Missing);
+            };
+            if !condition.matches_object(&meta.etag, meta.uploaded) {
+                return Ok(R2GetResult::Precondition(meta));
+            }
+        }
+        // Issue #605: `put` commits by renaming a new version over the
+        // path, so a second open can observe a different version than
+        // the one the condition matched. The response metadata and body
+        // therefore come from this single read, and `onlyIf` is
+        // re-evaluated against that same read: a version that fails the
+        // condition is refused with its own metadata instead of being
+        // returned under the previous etag, size and version.
+        #[cfg(test)]
+        self.inner.get_barrier.run();
+        let Some((meta, body)) =
+            read_object(&path, true).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
         else {
             return Ok(R2GetResult::Missing);
         };
@@ -1119,32 +1177,21 @@ impl R2Provider for FsR2Provider {
                 return Ok(R2GetResult::Precondition(meta));
             }
         }
-        if range.is_none() {
-            // Whole-body read.
-            let Some((meta, body)) =
-                read_object(&path, true).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-            else {
-                return Ok(R2GetResult::Missing);
-            };
-            return Ok(R2GetResult::Body(meta, body.unwrap_or_default()));
-        }
-        let Some((_m, body)) =
-            read_object(&path, true).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-        else {
-            return Ok(R2GetResult::Missing);
-        };
         let body = body.unwrap_or_default();
-        let (start, end) = resolve_range(range.unwrap(), body.len() as u64)?;
         let mut meta = meta;
-        meta.range = Some(R2Range {
-            offset: Some(start),
-            length: Some(end - start + 1),
-            suffix: None,
-        });
-        Ok(R2GetResult::Body(
-            meta,
-            body[start as usize..=end as usize].to_vec(),
-        ))
+        if let Some(range) = range {
+            let (start, end) = resolve_range(range, body.len() as u64)?;
+            meta.range = Some(R2Range {
+                offset: Some(start),
+                length: Some(end - start + 1),
+                suffix: None,
+            });
+            return Ok(R2GetResult::Body(
+                meta,
+                body[start as usize..=end as usize].to_vec(),
+            ));
+        }
+        Ok(R2GetResult::Body(meta, body))
     }
 
     async fn put(
@@ -2100,6 +2147,115 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(provider.head(&ctx, "after").await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #605: a conditional or ranged GET must not return a body
+    /// that fails `onlyIf`. A put that renames a newer version between
+    /// the precondition read and the response read surfaces as a
+    /// precondition failure carrying the version actually read, never as
+    /// a 200 body labelled with the previous etag, size and version.
+    #[tokio::test]
+    async fn conditional_and_ranged_get_recheck_only_if_on_the_returned_read() {
+        use crate::r2::wire::R2EtagMatch;
+        use crate::r2::R2Provider as _;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue605-conditional-get")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let ctx = crate::context::BindingContext::grant(
+            "t1".to_string(),
+            "w1".to_string(),
+            "v1".to_string(),
+            "w1~B".to_string(),
+            "B".to_string(),
+            crate::context::BindingResource::R2Bucket {
+                name: "of-0123456789abcdef".to_string(),
+            },
+            crate::context::Permissions {
+                read: true,
+                write: true,
+            },
+            0,
+            0,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        let opt = R2PutOptions::default();
+        let version_a = provider
+            .put(&ctx, "k", b"AAAA", &opt)
+            .await
+            .unwrap()
+            .unwrap();
+        let path = object_path(&bucket_dir(&root, &ctx), "k");
+
+        // Encode version B on disk, then restore A: B is the blob the
+        // concurrent put installs between the two reads.
+        provider.put(&ctx, "k", b"BB", &opt).await.unwrap();
+        let blob_b = std::fs::read(&path).unwrap();
+        provider.put(&ctx, "k", b"AAAA", &opt).await.unwrap();
+
+        let condition = R2Condition {
+            etag_matches: vec![R2EtagMatch::Strong {
+                value: version_a.etag.clone(),
+            }],
+            ..Default::default()
+        };
+        let range = R2Range {
+            offset: Some(0),
+            length: Some(2),
+            suffix: None,
+        };
+        // Both the whole-body and the ranged branch must refuse the
+        // version they actually read once it fails the condition.
+        for range in [None, Some(range)] {
+            let install_path = path.clone();
+            let install_blob = blob_b.clone();
+            provider.inner.get_barrier.install(move || {
+                std::fs::write(&install_path, &install_blob).unwrap();
+            });
+            match provider
+                .get(&ctx, "k", range, Some(&condition), None)
+                .await
+                .unwrap()
+            {
+                R2GetResult::Precondition(meta) => {
+                    assert_ne!(
+                        meta.etag, version_a.etag,
+                        "precondition metadata must be the version actually read"
+                    );
+                    assert_eq!(meta.size, 2);
+                    assert!(meta.range.is_none(), "a refused read carries no range");
+                }
+                other => panic!("GET returned a version that fails onlyIf: {other:?}"),
+            }
+            provider.put(&ctx, "k", b"AAAA", &opt).await.unwrap();
+        }
+
+        // A conditional ranged GET over the version it actually reads
+        // still returns that version's bytes and metadata.
+        let condition = R2Condition {
+            etag_matches: vec![R2EtagMatch::Wildcard],
+            ..Default::default()
+        };
+        let range = R2Range {
+            offset: Some(1),
+            length: Some(2),
+            suffix: None,
+        };
+        match provider
+            .get(&ctx, "k", Some(range), Some(&condition), None)
+            .await
+            .unwrap()
+        {
+            R2GetResult::Body(meta, bytes) => {
+                assert_eq!(bytes, b"AA");
+                assert_eq!(meta.size, 4);
+                assert_eq!(meta.range.unwrap().offset, Some(1));
+            }
+            other => panic!("expected body, got {other:?}"),
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 }
