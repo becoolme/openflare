@@ -2254,3 +2254,61 @@ fn queued_orphan_gc_requeues_after_list_failure() {
     assert_eq!(rep2.databases, 1);
     assert_eq!(rep2.requeued, 0);
 }
+
+#[test]
+fn queued_orphan_gc_requeues_after_delete_failure() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let p = Persister::new(
+        store.clone(),
+        PersistConfig {
+            lease_ms: 10_000,
+            clock_skew_margin_ms: 500,
+            holder: "A".into(),
+            checkpoint_every_commits: 0,
+            retention_ms: 60_000,
+            snapshot_max_bytes: 1 << 30,
+        },
+        clock,
+        tmp.path().join("db"),
+        D1,
+    );
+    let manifest = Manifest {
+        v: 1,
+        epoch: 1,
+        lsn: 1,
+        holder: "A".into(),
+        expires_at_ms: u64::MAX,
+        tombstone: false,
+        snapshot: None,
+        chain: vec![EpochSpan {
+            epoch: 1,
+            first_lsn: 1,
+        }],
+        promotion: None,
+    };
+    of_objstore::block_on_store(store.put(
+        &seg::manifest_key(D1, DB),
+        &serde_json::to_vec(&manifest).unwrap(),
+    ))
+    .unwrap();
+    let orphan_key = seg::seg_key(D1, DB, 9, 1);
+    of_objstore::block_on_store(store.put(&orphan_key, b"x")).unwrap();
+
+    store.inject_delete_failures(vec![StoreError::unavailable(true, "injected")]);
+    p.schedule_orphan_gc(DB);
+    let rep = p.gc_pending_orphans();
+    assert_eq!(rep.databases, 1);
+    assert_eq!(rep.deleted, 0);
+    assert_eq!(rep.failed, 1);
+    assert_eq!(rep.requeued, 1);
+    assert!(store.keys().iter().any(|k| *k == orphan_key));
+
+    let rep2 = p.gc_pending_orphans();
+    assert_eq!(rep2.databases, 1);
+    assert_eq!(rep2.deleted, 1);
+    assert_eq!(rep2.failed, 0);
+    assert_eq!(rep2.requeued, 0);
+    assert!(!store.keys().iter().any(|k| *k == orphan_key));
+}
