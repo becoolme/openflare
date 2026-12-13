@@ -1268,10 +1268,14 @@ fn validate_cron_shapes(crons: &[Value]) -> Result<(), String> {
                 "deployment.crons[{index}].scheduleId invalid"
             )));
         }
+        // Apply the same grammar and length bound the signed desired state
+        // enforces (`valid_cron_expression`). A non-empty check alone lets an
+        // artifact admit an expression that the scheduler later rejects, or
+        // interprets differently than the build/check path.
         if !object
             .get("expression")
             .and_then(Value::as_str)
-            .is_some_and(|expression| !expression.is_empty())
+            .is_some_and(snapshot_protocol::compute_desired::valid_cron_expression)
         {
             return Err(artifact_error(format!(
                 "deployment.crons[{index}].expression invalid"
@@ -2242,5 +2246,28 @@ mod tests {
         std::fs::create_dir(tmp.path().join("nested")).unwrap();
         let err = scan_tree_with_limits(tmp.path(), limits(10, 10, 1, 100)).unwrap_err();
         assert!(err.contains("more than 1 directories"), "{err}");
+    }
+
+    #[test]
+    fn cron_shapes_apply_the_desired_state_grammar_and_length_bound() {
+        fn crons(expression: &str) -> Vec<Value> {
+            vec![serde_json::json!({
+                "scheduleId": "cron:worker:0",
+                "expression": expression
+            })]
+        }
+
+        validate_cron_shapes(&crons("*/15 * * * *")).unwrap();
+
+        // A five-field expression that is otherwise well formed but exceeds
+        // the desired-state length cap.
+        let oversized = format!("{} * * * *", vec!["0"; 70].join(","));
+        assert!(oversized.len() > snapshot_protocol::compute_desired::MAX_CRON_EXPR_LEN);
+        for expression in ["", "not a cron", "60 * * * *", oversized.as_str()] {
+            assert!(
+                validate_cron_shapes(&crons(expression)).is_err(),
+                "{expression:?}"
+            );
+        }
     }
 }
