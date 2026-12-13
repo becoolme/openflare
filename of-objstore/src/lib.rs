@@ -321,6 +321,13 @@ pub(crate) fn ensure_complete_listing(
 /// supported filesystem, and Hive-style partition layouts (`dt=2026-01-02`) need
 /// it -- the Analytics Engine object-store mirror uses that layout verbatim. It
 /// carries no traversal or interpretation risk beyond the existing charset.
+///
+/// The fs backend keeps commit metadata beside the object (`{key}.lock` and
+/// `.{name}.tmp-*`). Those names are therefore reserved in the shared key
+/// space: a segment ending `.lock` would either be the lock file itself or
+/// force that lock-file path to be a directory, and `.tmp-` is the temporary
+/// write marker. Accepting them lets an object replace another key's lock file
+/// or disappear from fs listings, so every backend rejects them uniformly.
 pub fn validate_key(key: &str) -> Result<(), StoreError> {
     let ok = !key.is_empty()
         && key.len() <= 1024
@@ -330,7 +337,8 @@ pub fn validate_key(key: &str) -> Result<(), StoreError> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'='))
         && !key
             .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..");
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.ends_with(".lock"))
+        && !key.contains(".tmp-");
     if ok {
         Ok(())
     } else {
@@ -414,5 +422,37 @@ mod tests {
             Ok::<(), StoreError>(())
         })
         .unwrap();
+    }
+
+    /// Keys in the filesystem backend's lock/temp artifact namespace are
+    /// invalid everywhere, rather than being silently hidden or able to
+    /// replace a lock file on that backend. The `.lock` rule applies to every
+    /// path segment: a child below `k.lock/` still forces `k.lock` to be a
+    /// directory, colliding with the lock file for `k`.
+    #[test]
+    fn validate_key_rejects_lock_and_tmp_artifact_names() {
+        for key in [
+            "k.lock",
+            "dir/k.lock",
+            "k.lock/child",
+            "dir/k.lock/child",
+            "k.tmp-1",
+            "dir/.k.tmp-1-0",
+            "dir.tmp-incoming/k",
+        ] {
+            assert!(validate_key(key).is_err(), "{key} must be rejected");
+        }
+
+        for key in [
+            "k",
+            "k.locks",
+            "k.locks/child",
+            "tmp-1",
+            "k.tmp",
+            "dir/k.tmp",
+            "dt=2026-01-02/part-1.parquet",
+        ] {
+            assert!(validate_key(key).is_ok(), "{key} must remain valid");
+        }
     }
 }

@@ -1,10 +1,12 @@
 //! Filesystem object store (the standalone default).
 //!
-//! Layout: `{root}/{key}` maps directly to a file. Conditional writes are a **real CAS**:
+//! Layout: `{root}/{key}` maps directly to a file. Keys in the lock/temp
+//! artifact namespace below are rejected by the shared `validate_key` rule.
+//! Conditional writes are a **real CAS**:
 //! 1. In-process `cas_lock` Mutex exclusion (**required** -- macOS/BSD flock locks are merged
 //!    per process, so LOCK_EX on multiple fds in one process does not exclude; on Linux only per-fd does).
 //! 2. Open the `{key}.lock` lock file -> `flock(LOCK_EX)` for cross-process exclusion.
-//! 2. Under the lock read the current content -> compare etag (sha256) -> write `{key}.tmp-{nonce}`
+//! 2. Under the lock read the current content -> compare etag (sha256) -> write `.{name}.tmp-{pid}-{nonce}`
 //!    -> fsync -> atomic rename -> fsync the directory.
 //! 3. flock is released automatically when the fd closes.
 //!
