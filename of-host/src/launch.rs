@@ -66,9 +66,9 @@ pub struct ChildLogStats {
 /// - Control characters (except `\n`) are replaced with `.` — the
 ///   tail can go into logs/diagnostics without terminal escape or
 ///   log-injection risk.
-/// - `redact` needles (launch-time secret/var values, `spec.env`)
-///   are replaced with `***` BEFORE the byte cap — a secret can never
-///   survive in the retained tail.
+/// - `redact` needles (every value handed to the child environment)
+///   are replaced with `***` BEFORE the byte cap — a non-empty secret
+///   is redacted at any length so it cannot survive in the retained tail.
 #[derive(Debug)]
 pub struct LogTail {
     inner: std::sync::Mutex<String>,
@@ -79,20 +79,20 @@ pub struct LogTail {
 pub const LOG_TAIL_CAP: usize = 16 * 1024;
 /// Max lines surfaced by [`LogTail::tail_lines`].
 pub const LOG_TAIL_LINES: usize = 12;
-/// Needles shorter than this are not redacted (single-char secrets
-/// would destroy every diagnostic line; secrets are ≥32B anyway).
-const NEEDLE_MIN: usize = 8;
 
 impl LogTail {
     /// Fresh tail; `needles` are the values that must never appear —
-    /// the caller passes every `spec.env` secret/var value.
+    /// the caller passes every child-env value, including `spec.env`
+    /// secrets and vars. Every non-empty value is redacted regardless
+    /// of length; longest-first ordering keeps overlapping values from
+    /// exposing a suffix.
     pub fn new(needles: Vec<String>) -> Self {
+        let mut needles: Vec<String> = needles.into_iter().filter(|n| !n.is_empty()).collect();
+        needles.sort_by_key(|n| std::cmp::Reverse(n.len()));
+        needles.dedup();
         Self {
             inner: std::sync::Mutex::new(String::new()),
-            needles: needles
-                .into_iter()
-                .filter(|n| n.len() >= NEEDLE_MIN)
-                .collect(),
+            needles,
         }
     }
 
