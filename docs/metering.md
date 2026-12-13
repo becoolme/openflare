@@ -32,8 +32,13 @@ cumulative counters (keyed by worker and Durable Object class only,
 never by instance) and the aggregate probe serves them at
 `GET /of/do-usage` as `{workerId: {className: counters}}` with the
 exact SQL row deltas, KV estimates, alarm rows, and request counts
-by kind from the row/request metering. Two further fields estimate
-billable active duration:
+by kind from the row/request metering. The counters and their
+mutators are module-private code in the wrapper entry (nothing is
+exported for tenant code to call), and the per-worker probe
+authorizes the aggregate call with a per-tenant token carried in
+the probe's service-binding props; tenant-reachable module source
+carries only the token's SHA-256 hash, never the token itself.
+Two further fields estimate billable active duration:
 
 - `activeSeconds`: approximate wall-clock seconds the class's
   instances were active. Per instance a busy counter is incremented
