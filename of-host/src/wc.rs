@@ -220,7 +220,9 @@ pub struct Policy {
 }
 
 /// Evaluate response cacheability. `req` is the effective (cache) request:
-/// callers must apply HEAD→GET before invoking this.
+/// callers must apply HEAD→GET before invoking this. A request-side
+/// `no-store` always bypasses, whatever the response says; `no-cache` and
+/// `max-age=0` only bypass the lookup, so their responses stay storable.
 pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &str) -> Policy {
     let mut policy = Policy {
         ttl: None,
@@ -231,6 +233,15 @@ pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &st
         tags: Vec::new(),
         bypass: false,
     };
+
+    // Request-side no-store forbids storing any part of the request or its
+    // response (RFC 9111 §5.2.1.5). The store paths also refuse before key
+    // derivation; repeating the predicate here keeps every current and
+    // future caller of `evaluate` from storing under such a request.
+    if request_no_store(req) {
+        policy.bypass = true;
+        return policy;
+    }
 
     // Cacheable status set: 206/520-526 are never stored.
     if status == StatusCode::PARTIAL_CONTENT || (520..=526).contains(&status.as_u16()) {
@@ -1226,6 +1237,38 @@ mod tests {
         split.append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         assert!(request_no_store(&split));
         assert!(request_bypass(&split));
+    }
+
+    #[test]
+    fn evaluate_refuses_storage_under_request_no_store() {
+        let resp = req(&[("cache-control", "public, max-age=3600")]);
+
+        // A cacheable response cannot override the request's no-store.
+        let no_store = req(&[("cache-control", "no-store")]);
+        assert!(
+            evaluate(&no_store, StatusCode::OK, &resp, "/").bypass,
+            "request no-store must bypass storage"
+        );
+
+        // Repeat field lines are combined, so a directive on a later line
+        // still counts.
+        let mut split = HeaderMap::new();
+        split.append(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        split.append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        assert!(evaluate(&split, StatusCode::OK, &resp, "/").bypass);
+
+        // Revalidation-only directives bypass the lookup but leave the
+        // response storable for later clients.
+        for value in ["no-cache", "max-age=0"] {
+            let p = evaluate(
+                &req(&[("cache-control", value)]),
+                StatusCode::OK,
+                &resp,
+                "/",
+            );
+            assert!(!p.bypass, "{value} must remain storable");
+            assert_eq!(p.ttl, Some(Duration::from_secs(3600)));
+        }
     }
 
     #[test]

@@ -413,6 +413,70 @@ fn kv_cursor_scope_and_replay() {
 }
 
 #[test]
+fn oversized_encoded_cursor_and_upload_id_rejected() {
+    // Encoded-length caps are checked before base64 decoding, so a
+    // valid-alphabet string far beyond the cap is refused without
+    // decoding it. The exact-cap cases below pin the boundary so the
+    // pre-decode bound cannot reject a legitimate maximum-size token.
+    let signer = CursorSigner::new(b"tenancy-secret");
+
+    // KV: 83-byte header + 32-byte signature leaves 3981 bytes of key
+    // at the 4096-byte decoded cap.
+    let at_cap = signer.sign_kv("t1", "ns1", b"", &vec![b'x'; 3981]);
+    assert!(signer.verify_kv("t1", "ns1", b"", &at_cap).is_ok());
+    let over_cap = signer.sign_kv("t1", "ns1", b"", &vec![b'x'; 3982]);
+    assert!(signer.verify_kv("t1", "ns1", b"", &over_cap).is_err());
+    assert!(signer
+        .verify_kv("t1", "ns1", b"", &"A".repeat(100_000))
+        .is_err());
+
+    // R2: pad `afterKey` with 'a' (no JSON escaping, one byte per char)
+    // so the JSON sits exactly at, then one byte over, the 8192 cap.
+    let base = wire::R2CursorPayload {
+        v: 1,
+        resource_id: CursorSigner::r2_resource_id("t1", "bucket-1"),
+        generation: 1,
+        prefix_sha256: hex::encode(sha2::Sha256::digest(b"")),
+        delimiter_sha256: hex::encode(sha2::Sha256::digest(b"")),
+        include_mask: 0,
+        start_after_sha256: hex::encode(sha2::Sha256::digest(b"")),
+        after_key: Some(String::new()),
+        expires_at_ms: chrono::Utc::now().timestamp_millis() + 60_000,
+    };
+    let base_cursor = signer.sign_r2(&base).unwrap();
+    let (base_json_b64, _) = base_cursor.split_once('.').unwrap();
+    let base_json_len = base64::Engine::decode(
+        &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+        base_json_b64,
+    )
+    .unwrap()
+    .len();
+    for (json_len, accepted) in [(8192usize, true), (8193usize, false)] {
+        let mut payload = base.clone();
+        payload.after_key = Some("a".repeat(json_len - base_json_len));
+        let cursor = signer.sign_r2(&payload).unwrap();
+        assert_eq!(signer.verify_r2(&cursor).is_ok(), accepted);
+    }
+    let (json_part, sig_part) = base_cursor.split_once('.').unwrap();
+    assert!(signer
+        .verify_r2(&format!("{}.{}", "A".repeat(100_000), sig_part))
+        .is_err());
+    assert!(signer
+        .verify_r2(&format!("{}.{}", json_part, "A".repeat(100_000)))
+        .is_err());
+    assert!(signer.verify_r2(&"A".repeat(100_000)).is_err());
+
+    // Upload id: a 1024-byte internal id is exactly at the decoded cap.
+    let at_cap = signer.sign_r2_upload("t1", "bucket-1", "k", &vec![b'i'; 1024], 60_000);
+    assert!(signer
+        .verify_r2_upload("t1", "bucket-1", "k", &at_cap)
+        .is_ok());
+    assert!(signer
+        .verify_r2_upload("t1", "bucket-1", "k", &"A".repeat(100_000))
+        .is_err());
+}
+
+#[test]
 fn include_mask_and_list_json() {
     let mask =
         wire::include_mask(&["httpMetadata".to_string(), "customMetadata".to_string()]).unwrap();

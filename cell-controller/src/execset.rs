@@ -27,7 +27,7 @@ pub struct DecodedOps {
     pub unknown_field_rows: usize,
 }
 
-const CELL_OP_KNOWN_KEYS: [&str; 7] = [
+const CELL_OP_KNOWN_KEYS: [&str; 8] = [
     "id",
     "seq",
     "kind",
@@ -35,6 +35,7 @@ const CELL_OP_KNOWN_KEYS: [&str; 7] = [
     "resourceKey",
     "payload",
     "expiresAt",
+    "tenantId",
 ];
 
 /// Decode a page of raw rows one at a time (RV-R58). Unknown keys are
@@ -82,6 +83,11 @@ pub struct CellOp {
     #[serde(default)]
     pub resource_key: String,
     pub payload: serde_json::Value,
+    /// Control-plane-attested tenant for resource-bound quota accounting.
+    /// Optional on the wire so older planes keep decoding; operations that
+    /// need it for isolation validate presence themselves.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     #[serde(default)]
     pub expires_at: Option<i64>,
 }
@@ -343,9 +349,10 @@ mod tests {
 
     #[test]
     fn cell_op_parses_resource_key_and_absent_default() {
-        let with = r#"{"id":"o1","seq":1,"kind":"EXECUTE","workerId":"w1","resourceKey":"abcdefghijklmnopqrstuvwxyz","payload":{},"expiresAt":1700000000}"#;
+        let with = r#"{"id":"o1","seq":1,"kind":"EXECUTE","workerId":"w1","resourceKey":"abcdefghijklmnopqrstuvwxyz","payload":{},"expiresAt":1700000000,"tenantId":"tenant-a"}"#;
         let op: CellOp = serde_json::from_str(with).unwrap();
         assert_eq!(op.resource_key, "abcdefghijklmnopqrstuvwxyz");
+        assert_eq!(op.tenant_id.as_deref(), Some("tenant-a"));
         let without = r#"{"id":"o2","seq":2,"kind":"WF_GET","workerId":"w1","payload":{}}"#;
         let op: CellOp = serde_json::from_str(without).unwrap();
         assert_eq!(op.resource_key, "");

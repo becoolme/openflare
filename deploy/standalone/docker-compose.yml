@@ -47,7 +47,7 @@ services:
         # T25/L10: NO stub default — a bare `up` must fail closed with
         # a clear message instead of silently rebuilding a stub image.
         WORKERD_SOURCE: ${WORKERD_SOURCE:-unset-required}
-        WORKERD_IMAGE: ${WORKERD_IMAGE:-debian:bookworm-slim}
+        WORKERD_IMAGE: ${WORKERD_IMAGE:-debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e}
         WORKERD_SHA256: ${WORKERD_SHA256:-}
         OF_UID: ${OF_UID:-10001}
         OF_GID: ${OF_GID:-10001}

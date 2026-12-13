@@ -382,6 +382,56 @@ test("static routing: user_worker rules bypass the probe", async () => {
   assert.equal(a.length, 0); // probe never consulted
 });
 
+test("static routing matches the normalized (decoded) request path", async () => {
+  // `run_worker_first` rules must see the same normalized path the
+  // asset lookup uses: an encoded or slash-doubled spelling of a
+  // worker-first path runs the worker instead of falling through to the
+  // decoded asset lookup.
+  const idx = {
+    htmlHandling: "none",
+    notFoundHandling: "none",
+    paths: ["/admin/x", "/static/app.js"],
+  };
+  const cfg = { userWorker: ["/admin/*"], assetWorker: ["/static/*"] };
+  const plain = await hit(env(cfg, userWorker([]), assetsWorker([], idx)), req("/admin/x"));
+  assert.equal(plain.headers.get(HDR), null);
+  for (const p of ["/ad%6din/x", "/admin%2Fx", "//admin/x"]) {
+    const u = [], a = [];
+    const res = await hit(env(cfg, userWorker(u), assetsWorker(a, idx)), req(p));
+    assert.equal(res.headers.get(HDR), null, `${p} must run the worker`);
+    assert.equal(u.length, 1, `${p} must reach the user worker`);
+    assert.equal(a.length, 0, `${p} must not reach assets`);
+  }
+  // An encoded spelling of an asset-worker path still reaches assets.
+  for (const p of ["/st%61tic/app.js", "/static%2Fapp.js", "//static/app.js"]) {
+    const u = [], a = [];
+    const res = await hit(env(cfg, userWorker(u), assetsWorker(a, idx)), req(p));
+    assert.equal(res.headers.get(HDR), "assets", `${p} must reach assets`);
+    assert.equal(u.length, 0, `${p} must not run the worker`);
+  }
+});
+
+test("static routing sends a path that does not normalize to the worker", async () => {
+  const idx = { htmlHandling: "none", notFoundHandling: "none", paths: ["/static/app.js"] };
+  // Even an asset-worker rule that would match the raw spelling does not
+  // claim a path the asset side cannot normalize.
+  const cfg = { userWorker: ["/admin/*"], assetWorker: ["/static/*"] };
+  for (const p of ["/static/a%5Cb", "/static/a%00b"]) {
+    const u = [], a = [];
+    const res = await hit(env(cfg, userWorker(u), assetsWorker(a, idx)), req(p));
+    assert.equal(res.headers.get(HDR), null, `${p} must run the worker`);
+    assert.equal(u.length, 1, p);
+    assert.equal(a.length, 0, p);
+  }
+});
+
+test("static routing keeps user-worker rules written with a literal escape", async () => {
+  const idx = { htmlHandling: "none", notFoundHandling: "none", paths: ["/caf\u00e9/x"] };
+  const cfg = { userWorker: ["/caf%C3%A9/*"] };
+  const res = await hit(env(cfg, userWorker([]), assetsWorker([], idx)), req("/caf%C3%A9/x"));
+  assert.equal(res.headers.get(HDR), null);
+});
+
 test("invokeUserWorkerAhead goes to the worker without probing", async () => {
   const u = [], a = [];
   const cfg = { invokeUserWorkerAhead: true };

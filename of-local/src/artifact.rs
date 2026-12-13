@@ -1994,6 +1994,17 @@ fn verify_assets(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
     {
         return Err(artifact_error("asset handling metadata mismatch"));
     }
+    // Equality with the typed fields is not enough: an untrusted producer
+    // controls both copies, so a bogus mode would pass the comparison above
+    // and then drive asset request normalization for the tenant. Require
+    // membership in the same allowed sets the producer and the plane
+    // pre-upload validator enforce.
+    if !html.is_some_and(|v| worker_pkg::ALLOWED_HTML_HANDLING.contains(&v)) {
+        return Err(artifact_error("asset manifest htmlHandling is invalid"));
+    }
+    if !not_found.is_some_and(|v| worker_pkg::ALLOWED_NOT_FOUND_HANDLING.contains(&v)) {
+        return Err(artifact_error("asset manifest notFoundHandling is invalid"));
+    }
     let files = value
         .get("files")
         .and_then(Value::as_array)

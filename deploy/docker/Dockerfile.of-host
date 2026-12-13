@@ -10,9 +10,9 @@
 #   WORKERD_SOURCE=none   no workerd baked in — mount/verify at runtime
 #                         (stub-mode or operator-provided)
 # Unknown WORKERD_SOURCE values fail the build (no such stage).
-ARG RUST_IMAGE=rust:1.93.0-bookworm
-ARG DEBIAN_IMAGE=debian:bookworm-slim
-ARG WORKERD_IMAGE=debian:bookworm-slim
+ARG RUST_IMAGE=rust:1.93.0-bookworm@sha256:d0a4aa3ca2e1088ac0c81690914a0d810f2eee188197034edf366ed010a2b382
+ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+ARG WORKERD_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG WORKERD_SOURCE=none
 
 FROM ${RUST_IMAGE} AS builder

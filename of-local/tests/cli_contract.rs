@@ -560,6 +560,80 @@ fn standalone_delete_removes_worker_and_publishes_tombstone() {
 }
 
 #[test]
+fn control_plane_error_text_is_sanitized_before_reaching_the_terminal() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let sandbox = Sandbox::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let plane = format!("http://{}", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+            }
+            // The JSON escapes decode to real ESC, BEL and C1 CSI bytes.
+            let body = concat!(
+                r#"{"error":{"code":"BOOM"#,
+                "\\u001b]0;owned\\u0007",
+                r#"","message":"upstream said "#,
+                "\\u001b[2J\\u009b31m",
+                r#" no"}}"#
+            );
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 500 Internal Server Error\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+
+    let path = sandbox.config_home().join("config.json");
+    let mut config = PlaneConfig {
+        current_profile: Some("default".into()),
+        ..PlaneConfig::default()
+    };
+    config.profiles.insert(
+        "default".into(),
+        PlaneProfile {
+            url: plane,
+            token: "a".repeat(64),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        },
+    );
+    save_config(&path, &config).expect("save profile config");
+
+    let out = run_with_config(
+        &sandbox,
+        &["status".into(), "--worker".into(), "evil".into()],
+        b"",
+    );
+    assert!(!out.status.success(), "a 500 must fail the command");
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("plane API HTTP 500"), "{stderr:?}");
+    assert!(stderr.contains("\\u{1b}"), "{stderr:?}");
+    for stream in [&stderr, &text(&out.stdout)] {
+        assert!(
+            !stream
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "terminal received a raw control character: {stream:?}"
+        );
+    }
+}
+
+#[test]
 fn credentials_resolve_to_the_selected_profile_for_the_whole_invocation() {
     let sandbox = Sandbox::new();
     let config_home = sandbox.config_home();

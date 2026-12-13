@@ -422,7 +422,7 @@ fn list_blocking(
     }
     let now = now_ms();
     let wanted = usize::from(limit) + 1;
-    let Some(index) = open_index(dir, Some(deadline)).map_err(index_error)? else {
+    let Some(mut index) = open_index(dir, Some(deadline)).map_err(index_error)? else {
         // No namespace directory yet: an empty page is complete.
         return Ok(KvListPage {
             rows: Vec::new(),
@@ -434,13 +434,13 @@ fn list_blocking(
     // Index rows whose entry file is gone or already expired. They are
     // hidden immediately and dropped from the index after the scan
     // (bounded: only rows this page looked at).
-    let mut dead: Vec<(Vec<u8>, Option<i64>)> = Vec::new();
+    let mut dead: Vec<Vec<u8>> = Vec::new();
     loop {
         let chunk = index
             .range_keys(prefix, cursor.as_deref(), now, LIST_CHUNK)
             .map_err(|_| ProviderError::KvUnavailable)?;
         let exhausted = chunk.len() < LIST_CHUNK;
-        for (key, indexed_expiry) in chunk {
+        for (key, _indexed_expiry) in chunk {
             cursor = Some(key.clone());
             // The entry file is the source of truth for metadata and
             // expiry; at most `limit + 1` headers are read per page.
@@ -457,9 +457,10 @@ fn list_blocking(
                 }
                 // Expired or vanished under an index row that claimed it
                 // was live: hide it and collect the stale row. The
-                // conditional delete leaves a concurrently rewritten
-                // (live) row alone.
-                Ok(Some(_)) | Ok(None) => dead.push((key, indexed_expiry)),
+                // cleanup re-reads the entry file under the index write
+                // lock (see `drop_stale_rows`), so a row a concurrent
+                // put rewrote since this read is left alone.
+                Ok(Some(_)) | Ok(None) => dead.push(key),
                 Err(_) => return Err(ProviderError::KvUnavailable),
             }
             if deadline <= tokio::time::Instant::now() {
@@ -471,16 +472,51 @@ fn list_blocking(
         }
     }
     // Dropping stale rows is best-effort: a short lock wait keeps a
-    // served page from stalling behind a writer, and the sweep retries.
-    if !dead.is_empty() {
-        let _ = index.fail_fast_locks();
-    }
-    for (key, indexed_expiry) in dead {
-        let _ = index.remove_if_expiry(&key, indexed_expiry);
-    }
+    // served page from stalling behind a writer, and the next scan
+    // retries whatever could not be dropped.
+    drop_stale_rows(&mut index, dir, dead, now_ms());
     let complete = rows.len() <= usize::from(limit);
     rows.truncate(usize::from(limit));
     Ok(KvListPage { rows, complete })
+}
+
+/// Drop index rows `list` found stale (entry file missing or expired).
+///
+/// Each row is dropped by [`Index::remove_if_stale`], which re-reads the
+/// entry file while holding the namespace write lock: a concurrent
+/// `put` that rewrote the key after the scan (same key, same expiry --
+/// for a persistent key always `None`) keeps its fresh row instead of
+/// losing it to a cleanup that only matched on key and expiry, and a
+/// `put` that starts during the cleanup waits for the lock. Best-effort:
+/// a row that cannot be dropped now is hidden again and retried by the
+/// next scan.
+fn drop_stale_rows(index: &mut Index, dir: &Path, dead: Vec<Vec<u8>>, now: i64) {
+    for key in dead {
+        let _ = index.remove_if_stale(&key, || reclaim_if_missing_or_expired(dir, &key, now));
+    }
+}
+
+/// Reclaim one entry the scan proved stale, reporting whether its index
+/// row may be dropped. Callers hold the namespace index write lock (via
+/// [`Index::remove_if_stale`]), so the re-read and the unlink are
+/// serialized with `put`/`delete`.
+fn reclaim_if_missing_or_expired(dir: &Path, key: &[u8], now: i64) -> std::io::Result<bool> {
+    let path = entry_path(dir, key);
+    match read_entry(&path, false) {
+        // Still missing (or removed between the read and the unlink):
+        // the row is a phantom.
+        Ok(None) => Ok(true),
+        Ok(Some((_k, _metadata, expires, _))) if !live(expires, now) => {
+            match std::fs::remove_file(&path) {
+                Ok(()) => Ok(true),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+                Err(e) => Err(e),
+            }
+        }
+        // Rewritten live since the row was read: keep the row.
+        Ok(Some(_)) => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Opportunistic reclaim of one expired entry. Best-effort: a failed
@@ -684,5 +720,110 @@ impl FsKvProvider {
             .join(of_securefs::segment_encode(tenant_id))
             .join(of_securefs::segment_encode(namespace_id));
         crate::purge::purge_dir_bounded(&dir, max_files).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list_keys(dir: &Path, prefix: &[u8]) -> Vec<Vec<u8>> {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        list_blocking(dir, prefix, None, 10, deadline)
+            .unwrap()
+            .rows
+            .into_iter()
+            .map(|row| row.key)
+            .collect()
+    }
+
+    /// Index rows visible at `now` (0 = every row with a future or
+    /// absent expiry), used to prove a cleanup dropped or kept a row
+    /// rather than merely hiding it.
+    fn indexed_keys(dir: &Path, prefix: &[u8], now: i64) -> Vec<Vec<u8>> {
+        let index = open_index(dir, None).unwrap().unwrap();
+        index
+            .range_keys(prefix, None, now, 10)
+            .unwrap()
+            .into_iter()
+            .map(|(key, _expires)| key)
+            .collect()
+    }
+
+    /// #607: the scan observes a key's entry file gone and queues its
+    /// index row as stale; a concurrent put then rewrites the same
+    /// persistent key (same `None` expiry) before the cleanup runs.
+    /// The cleanup must keep the fresh row -- matching key + expiry
+    /// alone would delete it, leaving the key readable by `get` but
+    /// invisible to every `list`.
+    #[test]
+    fn stale_cleanup_keeps_row_rewritten_since_the_scan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ns");
+        let persistent = KvPutOptions::default();
+
+        put_blocking(&dir, b"race", b"old", &persistent, None).unwrap();
+        // The entry file vanishes under a live index row, as the
+        // scan in `list_blocking` observes it.
+        std::fs::remove_file(entry_path(&dir, b"race")).unwrap();
+        // The concurrent rewrite completes before the cleanup.
+        put_blocking(&dir, b"race", b"new", &persistent, None).unwrap();
+
+        let mut index = open_index(&dir, None).unwrap().unwrap();
+        drop_stale_rows(&mut index, &dir, vec![b"race".to_vec()], now_ms());
+        drop(index);
+
+        assert_eq!(
+            get_blocking(&dir, b"race").unwrap().unwrap().value,
+            b"new",
+            "the rewritten value must stay readable"
+        );
+        assert_eq!(
+            indexed_keys(&dir, b"race", now_ms()),
+            [b"race".to_vec()],
+            "the cleanup must not drop the rewritten key's index row"
+        );
+        assert_eq!(list_keys(&dir, b"race"), [b"race".to_vec()]);
+    }
+
+    /// The locked re-check must not overcorrect: a row whose file is
+    /// still missing, and one whose file is still expired, are both
+    /// dropped (the expired file is unlinked too).
+    #[test]
+    fn stale_cleanup_still_drops_missing_and_expired_rows() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ns");
+        let persistent = KvPutOptions::default();
+        let expired = KvPutOptions {
+            expires_at_ms: Some(now_ms() - 1_000),
+            metadata_json: None,
+        };
+
+        put_blocking(&dir, b"gone", b"v", &persistent, None).unwrap();
+        std::fs::remove_file(entry_path(&dir, b"gone")).unwrap();
+        put_blocking(&dir, b"stale", b"v", &expired, None).unwrap();
+
+        let mut index = open_index(&dir, None).unwrap().unwrap();
+        drop_stale_rows(
+            &mut index,
+            &dir,
+            vec![b"gone".to_vec(), b"stale".to_vec()],
+            now_ms(),
+        );
+        drop(index);
+
+        assert!(
+            !indexed_keys(&dir, b"gone", 0).contains(&b"gone".to_vec()),
+            "the still-missing key's row must be dropped"
+        );
+        assert!(
+            !indexed_keys(&dir, b"stale", 0).contains(&b"stale".to_vec()),
+            "the still-expired key's row must be dropped"
+        );
+        assert!(
+            !entry_path(&dir, b"stale").exists(),
+            "the still-expired entry file must be unlinked"
+        );
+        assert!(list_keys(&dir, b"").is_empty());
     }
 }

@@ -445,6 +445,7 @@ mod tests {
                 "command": {"type": "readFile", "path": "/etc/os-release"},
                 "timeoutMs": 5000
             }),
+            tenant_id: None,
             expires_at: Some(now_ms() as i64 / 1000 + 60),
         }
     }

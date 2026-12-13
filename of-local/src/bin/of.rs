@@ -23,6 +23,7 @@ use of_local::cli::vectorize::cmd_vectorize;
 use of_local::cli::wfop::cmd_wfop_plane;
 use of_local::cli::worker_lifecycle::{cmd_rollback_plane, cmd_versions_plane};
 use of_local::cli::workflows::cmd_workflows_plane;
+use of_local::terminal_text::sanitize_terminal_text;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -276,7 +277,10 @@ async fn main() -> ExitCode {
     let code = match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("of: {e}");
+            eprintln!(
+                "of: {}",
+                of_local::terminal_text::sanitize_terminal_text(&e)
+            );
             ExitCode::FAILURE
         }
     };
@@ -961,10 +965,10 @@ fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
     if status != 200 {
         return Err(format!(
             "queue-metrics status {status}: {}",
-            &body[..body.len().min(200)]
+            sanitize_terminal_text(&body[..body.len().min(200)])
         ));
     }
-    println!("{body}");
+    println!("{}", sanitize_terminal_text(body));
     Ok(())
 }
 
@@ -1076,11 +1080,14 @@ fn cmd_wfop(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let body_out = text.split("\r\n\r\n").nth(1).unwrap_or("");
-    println!("{body_out}");
+    println!("{}", sanitize_terminal_text(body_out));
     if (200..300).contains(&status) {
         Ok(())
     } else {
-        Err(format!("wfop status {status}: {body_out}"))
+        Err(format!(
+            "wfop status {status}: {}",
+            sanitize_terminal_text(body_out)
+        ))
     }
 }
 
@@ -2432,7 +2439,7 @@ where
     of_local::plane::validate_token(&token)?;
     eprintln!(
         "Authorized. API key expires {}.",
-        body["data"]["expiresAt"].as_str().unwrap_or("?")
+        sanitize_terminal_text(body["data"]["expiresAt"].as_str().unwrap_or("?"))
     );
     Ok(token)
 }
@@ -5932,6 +5939,24 @@ fn container_build_stage_fields(stage: &serde_json::Value) -> Result<(u32, Strin
     Ok((attempt, name.to_string()))
 }
 
+/// Build stdout and stderr are tenant-controlled text returned by the control
+/// plane. Escape terminal control characters before writing them for an
+/// operator, while preserving newline and tab as ordinary log layout. The
+/// escaped form keeps the evidence visible without letting ESC, C0, or C1
+/// characters drive the terminal.
+fn escape_build_log_control_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn container_build_stage_sort_key(stage: &serde_json::Value) -> (u64, String, u8) {
     let attempt = stage
         .get("attempt")
@@ -5971,10 +5996,11 @@ fn print_container_build_stage(stage: &serde_json::Value) -> Result<(), String> 
         write!(out, " (truncated)").map_err(|e| format!("write build log: {e}"))?;
     }
     writeln!(out).map_err(|e| format!("write build log: {e}"))?;
-    for text in [stdout, stderr] {
-        if text.is_empty() {
+    for raw in [stdout, stderr] {
+        if raw.is_empty() {
             continue;
         }
+        let text = escape_build_log_control_chars(raw);
         out.write_all(text.as_bytes())
             .map_err(|e| format!("write build log: {e}"))?;
         if !text.ends_with('\n') {
@@ -7910,7 +7936,7 @@ async fn cmd_deploy_plane_inner(
         } else {
             println!("✓ Uploaded {name} (not activated)");
         }
-        println!("  version    {version}");
+        println!("  version    {}", sanitize_terminal_text(version));
         for url in &urls {
             println!("  url        {url}");
         }
@@ -8036,9 +8062,12 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
         let wire = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         let (status, text) = http_post_json(url, "/v1/deploy/upload", &token, &wire)?;
         if status != 200 {
-            return Err(format!("deploy rejected ({status}): {text}"));
+            return Err(format!(
+                "deploy rejected ({status}): {}",
+                sanitize_terminal_text(&text)
+            ));
         }
-        println!("{text}");
+        println!("{}", sanitize_terminal_text(&text));
         return Ok(());
     }
 
@@ -8816,11 +8845,14 @@ fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let body_out = text.split("\r\n\r\n").nth(1).unwrap_or("");
-    println!("{body_out}");
+    println!("{}", sanitize_terminal_text(body_out));
     if (200..300).contains(&status) {
         Ok(())
     } else {
-        Err(format!("do-{op} status {status}: {body_out}"))
+        Err(format!(
+            "do-{op} status {status}: {}",
+            sanitize_terminal_text(body_out)
+        ))
     }
 }
 
@@ -9288,6 +9320,28 @@ mod tests {
         assert!(valid_container_build_id("bld_aaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(!valid_container_build_id(""));
         assert!(!valid_container_build_id("bld/other"));
+    }
+
+    #[test]
+    fn build_log_control_characters_are_escaped() {
+        for value in (0u32..=0x1f).chain(0x7f..=0x9f) {
+            let ch = char::from_u32(value).unwrap();
+            let raw = format!("before{ch}after");
+            let safe = escape_build_log_control_chars(&raw);
+            if matches!(ch, '\n' | '\t') {
+                assert_eq!(safe, raw);
+            } else {
+                assert!(!safe.contains(ch), "U+{value:04X} was not escaped");
+            }
+        }
+        assert_eq!(
+            escape_build_log_control_chars("red: \u{1b}[31mhidden\u{1b}[0m"),
+            "red: \\u{1b}[31mhidden\\u{1b}[0m"
+        );
+        assert_eq!(
+            escape_build_log_control_chars("line one\rline two\n\tindent"),
+            "line one\\rline two\n\tindent"
+        );
     }
 
     #[test]

@@ -1045,6 +1045,134 @@ impl SqliteK2Backend {
     }
 }
 
+/// Issue #625: cadence of the periodic K2 TTL reaper. Retention is at least
+/// one hour, so a five-minute sweep keeps physical storage close to the
+/// configured retention without reaping on the produce/consume hot path.
+pub const K2_REAP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Issue #625: maximum streams reaped by one round. `of-sql` may own many
+/// streams; the rotating cursor guarantees each one is reached even when the
+/// registry is larger than one round's bound.
+pub const K2_REAP_MAX_STREAMS_PER_ROUND: usize = 64;
+
+/// Outcome of one bounded K2 TTL sweep round.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct K2ReapReport {
+    pub streams: usize,
+    pub records: u64,
+    pub coverage: u64,
+    pub failures: usize,
+}
+
+/// Issue #625: periodic, bounded TTL reaper over the registry's open K2
+/// streams. [`SqliteK2Backend::reap`] only runs when called, so without this
+/// task expired records stay on disk forever and one tenant's stream can grow
+/// the shared volume without bound.
+pub struct K2Reaper {
+    backend: SqliteK2Backend,
+    registry: Arc<EngineRegistry>,
+    interval: std::time::Duration,
+    max_streams: usize,
+    cursor: usize,
+}
+
+impl K2Reaper {
+    pub fn new(backend: SqliteK2Backend, registry: Arc<EngineRegistry>) -> Self {
+        Self {
+            backend,
+            registry,
+            interval: K2_REAP_INTERVAL,
+            max_streams: K2_REAP_MAX_STREAMS_PER_ROUND,
+            cursor: 0,
+        }
+    }
+
+    /// Override the sweep cadence (tests / operational tuning).
+    pub fn with_interval(mut self, interval: std::time::Duration) -> Self {
+        self.interval = interval;
+        self
+    }
+
+    /// Override the per-round stream bound (tests).
+    pub fn with_max_streams_per_round(mut self, max_streams: usize) -> Self {
+        self.max_streams = max_streams.max(1);
+        self
+    }
+
+    /// Reap one bounded round. Stream ids are sorted and a contiguous window
+    /// of at most `max_streams` ids is reaped starting at the rotating cursor;
+    /// failures are isolated per stream and retried on the next round.
+    pub async fn round(&mut self) -> K2ReapReport {
+        let mut ids = self.registry.k2_ids();
+        ids.sort_unstable();
+        let mut report = K2ReapReport::default();
+        if ids.is_empty() {
+            self.cursor = 0;
+            crate::metrics::k2_reap_round(0, 0, 0);
+            return report;
+        }
+        let start = self.cursor % ids.len();
+        let take = ids.len().min(self.max_streams);
+        report.streams = take;
+        for offset in 0..take {
+            let id = &ids[(start + offset) % ids.len()];
+            let Ok(stream) = StreamId::parse(id) else {
+                continue;
+            };
+            match self.backend.reap(&stream).await {
+                Ok((records, coverage)) => {
+                    report.records = report.records.saturating_add(records);
+                    report.coverage = report.coverage.saturating_add(coverage);
+                }
+                Err(e) => {
+                    report.failures += 1;
+                    tracing::warn!(
+                        stream = %id,
+                        error = %e,
+                        "k2 reap failed; retrying on the next round"
+                    );
+                }
+            }
+        }
+        self.cursor = (start + take) % ids.len();
+        crate::metrics::k2_reap_round(report.records, report.coverage, report.failures);
+        report
+    }
+
+    /// Run [`Self::round`] on the configured cadence until the task is dropped.
+    pub fn spawn(mut self) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(self.interval);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let report = self.round().await;
+                if report.failures > 0 {
+                    tracing::warn!(
+                        streams = report.streams,
+                        records = report.records,
+                        coverage = report.coverage,
+                        failures = report.failures,
+                        "k2 reap round finished with isolated failures"
+                    );
+                } else if report.records > 0 {
+                    tracing::info!(
+                        streams = report.streams,
+                        records = report.records,
+                        coverage = report.coverage,
+                        "k2 reap round reclaimed expired records"
+                    );
+                }
+            }
+        })
+    }
+}
+
+/// Issue #625: start the periodic K2 TTL reaper for `of-sql serve`.
+pub fn spawn_k2_reaper(registry: Arc<EngineRegistry>) -> tokio::task::JoinHandle<()> {
+    K2Reaper::new(SqliteK2Backend::new(registry.clone()), registry).spawn()
+}
+
 /// Read the records pinned by a live batch of one subscription (join
 /// coverage → record, scoped by subscription).
 fn read_batch(

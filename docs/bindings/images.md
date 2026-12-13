@@ -163,8 +163,10 @@ GET /cdn-cgi/image/width=300,fit=cover,format=auto/uploads/cat.png
   reach the facade and surface its typed `ERROR 9401`.
 - Errors render in CF's own shape: `ERROR <code>` text bodies with the
   facade's status; `onerror=redirect` swaps any failure for a 302 to
-  the original source path. Upstream fetch failures collapse to
-  `ERROR 9411`.
+  the original source path. The source must resolve to a single-slash
+  same-origin path: scheme-relative `//host` (or `/\host`) forms fail
+  closed with `ERROR 9423`, so the redirect can never leave the site.
+  Upstream fetch failures collapse to `ERROR 9411`.
 
 ## Subrequest transforms (`cf.image`)
 

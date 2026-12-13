@@ -511,6 +511,7 @@ mod tests {
             worker_id: String::new(),
             resource_key: "ofkv_t_ns".into(),
             payload,
+            tenant_id: None,
             expires_at: None,
         }
     }

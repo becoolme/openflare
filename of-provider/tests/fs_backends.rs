@@ -873,6 +873,60 @@ async fn kv_delete_racing_put_keeps_get_and_list_consistent() {
     }
 }
 
+/// #607: a `list` that observes a stale row (entry file externally
+/// removed, index row left behind) must not drop that row when a
+/// concurrent `put` rewrote the same key -- with the same `None`
+/// expiry every persistent rewrite carries -- between the scan and
+/// the cleanup. The rewrite is live by the time both operations
+/// finish, so `get` and `list` must both see it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn kv_list_stale_cleanup_racing_put_keeps_live_row() {
+    use sha2::Digest;
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = std::sync::Arc::new(FsKvProvider::new(kv_root.clone()).unwrap());
+    let c = ctx(TENANT, NS_ID);
+    // Create the index first so the stale row below is an index row
+    // the cleanup can (wrongly) delete.
+    p.put(&c, b"seed", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    let ns_dir = kv_ns_dir(&kv_root);
+    let entry = ns_dir.join(hex::encode(sha2::Sha256::digest(b"race")));
+    for i in 0..100u32 {
+        // Live persistent row, then its file vanishes behind the
+        // backend's back: the exact stale state `list` collects for
+        // cleanup.
+        p.put(&c, b"race", b"old", &KvPutOptions::default())
+            .await
+            .unwrap();
+        std::fs::remove_file(&entry).unwrap();
+
+        let (pl, pp) = (p.clone(), p.clone());
+        let (cl, cp) = (ctx(TENANT, NS_ID), ctx(TENANT, NS_ID));
+        let list = tokio::spawn(async move { pl.list(&cl, "race", None, 10).await });
+        let put =
+            tokio::spawn(
+                async move { pp.put(&cp, b"race", b"new", &KvPutOptions::default()).await },
+            );
+        list.await.unwrap().unwrap();
+        put.await.unwrap().unwrap();
+
+        // The put completed, so the key is live: `list` must still
+        // see it, exactly as `get` does.
+        assert_eq!(
+            p.get(&c, b"race").await.unwrap().unwrap().value,
+            b"new",
+            "iteration {i}: rewritten value must stay readable"
+        );
+        let page = p.list(&c, "race", None, 10).await.unwrap();
+        assert!(
+            page.rows.iter().any(|r| r.key == b"race"),
+            "iteration {i}: live key vanished from list after stale cleanup raced its rewrite"
+        );
+    }
+}
+
 /// #399: one corrupt entry file must neither make the namespace
 /// unindexable (failing every later `put`/`list`) nor pin the head of
 /// the expired range so the sweep stalls on it forever.

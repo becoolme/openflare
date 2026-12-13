@@ -1103,42 +1103,59 @@ impl RusqliteEngine {
         };
         let take = last_commit + 1;
         let frames_before = inner.wal_frames;
-        let frames: Vec<crate::seg::SegFrame> = heads[..take]
-            .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                let off = i * fsz as usize + crate::wal::WAL_FRAME_HDR;
-                crate::seg::SegFrame {
-                    page_no: h.page_no,
-                    commit_db_size: h.commit_db_size,
-                    data: buf[off..off + ps as usize].to_vec(),
-                }
-            })
-            .collect();
+        // Issue #626: one commit may hold more page images than fit in a single `of-seg` object
+        // (seg::SEG_MAX_BYTES); the decoder rejects an oversized segment, so a follower would stall
+        // and restore would fail forever. Split the captured frames into contiguous segments, each
+        // within the cap, and publish them as one lsn chain in a single manifest advance.
+        let max_segment_bytes = inner
+            .persist
+            .as_ref()
+            .map(|s| s.persister.max_segment_bytes())
+            .unwrap_or(crate::seg::SEG_MAX_BYTES);
+        let chunks = crate::seg::chunk_ranges(ps, take, max_segment_bytes);
+        let mut new_lsn = prev_lsn;
+        let mut segments: Vec<(u64, Vec<u8>)> = Vec::with_capacity(chunks.len());
+        for (start, len) in chunks {
+            new_lsn += 1;
+            let frames: Vec<crate::seg::SegFrame> = heads[start..start + len]
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let off = (start + i) * fsz as usize + crate::wal::WAL_FRAME_HDR;
+                    crate::seg::SegFrame {
+                        page_no: h.page_no,
+                        commit_db_size: h.commit_db_size,
+                        data: buf[off..off + ps as usize].to_vec(),
+                    }
+                })
+                .collect();
+            let segment = crate::seg::Segment {
+                database_id: self.database_id.clone(),
+                epoch: slot_epoch,
+                lsn: new_lsn,
+                prev_lsn: new_lsn - 1,
+                page_size: ps,
+                wal_begin: frames_before + start as u64,
+                frames,
+            };
+            segments.push((new_lsn, crate::seg::encode(&segment)));
+        }
         inner.wal_frames += take as u64;
         inner.wal_salt = Some(salt);
         inner.wal_cksum = heads[last_commit].cksum;
         inner.wal_be = be;
-        let new_lsn = prev_lsn + 1;
-        let segment = crate::seg::Segment {
-            database_id: self.database_id.clone(),
-            epoch: slot_epoch,
-            lsn: new_lsn,
-            prev_lsn,
-            page_size: ps,
-            wal_begin: frames_before,
-            frames,
-        };
-        let bytes = crate::seg::encode(&segment);
         // The sidecar records the WAL physical frame count (including the dead-frame tail) -- the baseline for
         // the local-file integrity check at claim time (truncation / junk bytes both deviate from it).
         let file_frames = (wal_len - crate::wal::WAL_HDR as u64) / fsz;
         let slot = inner.persist.as_mut().expect("persist slot");
         let p = slot.persister.clone();
-        match p.publish_until(
+        let batch: Vec<(u64, &[u8])> = segments
+            .iter()
+            .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
+            .collect();
+        match p.publish_batch_until(
             &self.database_id,
-            &bytes,
-            new_lsn,
+            &batch,
             file_frames,
             &mut slot.handle,
             Some(deadline),
@@ -3287,6 +3304,20 @@ impl EngineRegistry {
             .engines
             .keys()
             .filter(|(kind, _)| *kind == crate::paths::ResourceKind::Queue)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
+    /// Issue #625: K2 stream engines currently owned by this service. The
+    /// periodic TTL reaper reaps exactly these streams; a stream that has not
+    /// been opened since restart is reaped after its next open, and an idle
+    /// stream cannot grow.
+    pub fn k2_ids(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .engines
+            .keys()
+            .filter(|(kind, _)| *kind == crate::paths::ResourceKind::K2)
             .map(|(_, id)| id.clone())
             .collect()
     }

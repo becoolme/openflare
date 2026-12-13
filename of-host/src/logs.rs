@@ -15,6 +15,11 @@
 //! - **Redaction**: known secret values of the tenant are replaced by
 //!   `[REDACTED]` (exact match, plus JSON-escaped form) BEFORE
 //!   truncation and storage, so a secret never reaches the ring.
+//! - **Control characters**: untrusted tenant text is sanitized at
+//!   ingest (NUL dropped, every other C0/C1 control rewritten to a
+//!   visible `\u{..}` escape; `\n`/`\t` kept for stack traces), so a
+//!   record can neither forge log lines nor drive a terminal when an
+//!   operator tails it.
 //! - **Drain** (`POST /v1/logs/drain`): ack-by-cursor. The caller acks
 //!   the highest `seq` it durably pushed; the hub frees `seq <= ack`
 //!   and returns the next batch. Records carry a `bootId`+`seq`
@@ -321,21 +326,25 @@ pub struct LogHub {
     inner: Mutex<Inner>,
 }
 
+/// Per-process ingest pepper (`n == 32`) and boot id (`n == 8`) from the
+/// OS RNG: in-memory only, never persisted or logged. The pepper is the
+/// HMAC key behind every worker's ingest token, so there is no time/pid
+/// fallback: when the OS entropy source cannot be read the host fails
+/// closed instead of minting a key that other parties can reconstruct
+/// from the wall clock and process id (issue #615).
 fn random_hex(n: usize) -> String {
+    random_hex_with(n, |buf| {
+        std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, buf))
+    })
+}
+
+/// `fill` is injected so tests can drive the entropy-failure path
+/// without touching the real OS source.
+fn random_hex_with(n: usize, fill: impl FnOnce(&mut [u8]) -> std::io::Result<()>) -> String {
     let mut buf = vec![0u8; n];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
-        .is_err()
-    {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id() as u128;
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = ((nanos ^ pid).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (i % 8)) as u8;
-        }
-    }
+    fill(&mut buf).unwrap_or_else(|error| {
+        panic!("failed to read OS randomness for log hub key material: {error}")
+    });
     hex::encode(buf)
 }
 
@@ -393,7 +402,7 @@ fn sanitize_json_attachment(
     use serde_json::Value;
     match value {
         Value::String(s) => {
-            let mut s = redact(&strip_control_nul(s), secrets);
+            let mut s = redact(&sanitize_control(s), secrets);
             let truncated = truncate_utf8(&mut s, string_bytes);
             (Value::String(s), truncated)
         }
@@ -459,7 +468,7 @@ fn sanitize_meta_attachment(
     let (mut out, mut truncated) = sanitize_json_attachment(&value, secrets, 2048);
     if captured {
         if let Some(b) = body {
-            let mut b = redact(&strip_control_nul(&b), secrets);
+            let mut b = redact(&sanitize_control(&b), secrets);
             if truncate_utf8(&mut b, of_config::request_body::HARD_MAX_BYTES as usize) {
                 truncated = true;
             }
@@ -496,8 +505,26 @@ fn norm_kind(kind: &str) -> &'static str {
     }
 }
 
-fn strip_control_nul(s: &str) -> String {
-    s.chars().filter(|c| *c != '\0').collect()
+/// Neutralize control characters in untrusted text before storage.
+///
+/// Tenant `console.log` text can carry arbitrary bytes, including
+/// CR/LF (log-line forgery) and ESC/BEL/OSC (terminal injection when
+/// an operator runs `of logs`). NUL is dropped; every other C0/C1
+/// control (and DEL) becomes its visible `\u{..}` escape so the
+/// evidence is kept and the bytes cannot act on a terminal. `\n` and
+/// `\t` stay because exception stack traces are multi-line; the
+/// renderer escapes those line breaks instead.
+fn sanitize_control(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\0' => {}
+            '\n' | '\t' => out.push(c),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 #[derive(Deserialize)]
@@ -738,7 +765,7 @@ impl LogHub {
             .unwrap_or_default();
         // Redact BEFORE truncation so a secret straddling the cut
         // cannot leak as a prefix.
-        let mut msg = redact(&strip_control_nul(message), &secrets);
+        let mut msg = redact(&sanitize_control(message), &secrets);
         let mut truncated = truncate_utf8(&mut msg, self.limits.message_bytes);
         let meta = meta.map(|v| {
             let (v, t) = sanitize_meta_attachment(&v, &secrets);
@@ -763,19 +790,23 @@ impl LogHub {
             kind: kind.to_string(),
             message: msg,
             invocation_id: invocation_id.map(|id| {
-                let mut id = redact(&strip_control_nul(&id), &secrets);
+                let mut id = redact(&sanitize_control(&id), &secrets);
                 truncate_utf8(&mut id, 128);
                 id
             }),
             meta,
             fields,
             outcome: outcome.map(|o| {
-                let mut o = strip_control_nul(&o);
+                let mut o = sanitize_control(&o);
                 truncate_utf8(&mut o, 64);
                 o
             }),
             status,
-            code,
+            code: code.map(|c| {
+                let mut c = sanitize_control(&c);
+                truncate_utf8(&mut c, 64);
+                c
+            }),
             truncated,
         };
         let c = rec.cost();
@@ -1258,6 +1289,68 @@ mod tests {
         serde_json::to_vec(&serde_json::json!({ "records": recs })).unwrap()
     }
 
+    /// Issue #615: the ingest pepper is HMAC key material. An entropy-read
+    /// failure must stop the hub at construction instead of deriving the
+    /// key from the wall clock and process id.
+    #[test]
+    fn pepper_generation_fails_closed_when_os_randomness_errors() {
+        let panic = std::panic::catch_unwind(|| {
+            random_hex_with(32, |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected entropy outage",
+                ))
+            })
+        })
+        .expect_err("entropy failure must fail closed");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&'static str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("failed to read OS randomness for log hub key material"),
+            "unexpected panic message: {message}"
+        );
+    }
+
+    /// The pepper and boot id must come from fresh OS bytes: two draws in
+    /// the same process must not coincide.
+    #[test]
+    fn random_hex_uses_fresh_os_bytes() {
+        let first = random_hex(32);
+        let second = random_hex(32);
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(second.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    /// Issue #615 regression: a token forged from the retired time/pid
+    /// derivation is refused for a registered worker, so a predictable
+    /// pepper can no longer inject records into a tenant's stream.
+    #[test]
+    fn token_forged_from_clock_derived_pepper_is_refused() {
+        let h = LogHub::new(small());
+        h.register_tenant(&["dummy".into()], &[]);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let mut guessed = [0u8; 32];
+        for (i, byte) in guessed.iter_mut().enumerate() {
+            *byte = ((nanos ^ pid).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (i % 8)) as u8;
+        }
+        let forged = of_config::log_token(&hex::encode(guessed), "dummy");
+        assert_eq!(
+            h.ingest("dummy", &forged, &body(&["x"])),
+            Err(IngestError::Unauthorized)
+        );
+        assert_eq!(h.buffered("dummy"), 0);
+    }
+
     #[test]
     fn rejects_bad_token_and_cross_worker_token() {
         let h = hub(small());
@@ -1457,6 +1550,48 @@ mod tests {
         h.register_tenant(&["w1".into()], &["ab".into()]);
         h.ingest("w1", &tok("w1"), &body(&["ab cd"])).unwrap();
         assert_eq!(h.drain(None, 0, 10).records[0].message, "ab cd");
+    }
+
+    #[test]
+    fn control_characters_neutralized_before_storage() {
+        // A tenant can emit arbitrary console.log text. Stored raw, CR/LF
+        // forge log lines and ESC/BEL/C1 drive the operator's terminal.
+        let mut l = small();
+        l.message_bytes = 4096;
+        let h = hub(l);
+        let b = serde_json::to_vec(&serde_json::json!({"records":[
+            {"kind":"log","level":"info",
+             "message":"a\r\n12:00:00 ERROR forged\u{1b}[2J\u{7}\u{9b}31m\u{0}b"}
+        ]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let m = &h.drain(None, 0, 10).records[0].message;
+        // CR, ESC, BEL, C1 CSI and NUL are gone or made visible; the LF
+        // that stack traces need is kept.
+        assert_eq!(
+            m,
+            "a\\u{d}\n12:00:00 ERROR forged\\u{1b}[2J\\u{7}\\u{9b}31mb"
+        );
+        assert!(m.chars().all(|c| c == '\n' || c == '\t' || !c.is_control()));
+    }
+
+    #[test]
+    fn control_characters_neutralized_in_attachments_and_identity() {
+        let h = hub(small());
+        let b = serde_json::to_vec(&serde_json::json!({"records":[{
+            "kind":"outcome","level":"error","message":"ok",
+            "invocationId":"id\u{1b}",
+            "outcome":"exception\r",
+            "fields":{"k":"v\u{7}"},
+            "meta":{"m":"x\ry"}
+        }]}))
+        .unwrap();
+        h.ingest("w1", &tok("w1"), &b).unwrap();
+        let r = &h.drain(None, 0, 10).records[0];
+        assert_eq!(r.invocation_id.as_deref(), Some("id\\u{1b}"));
+        assert_eq!(r.outcome.as_deref(), Some("exception\\u{d}"));
+        assert_eq!(r.fields.as_ref().unwrap()["k"], "v\\u{7}");
+        assert_eq!(r.meta.as_ref().unwrap()["m"], "x\\u{d}y");
     }
 
     #[test]

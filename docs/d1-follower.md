@@ -13,8 +13,9 @@ and `dump` always stay on the writer; the follower never executes a write.
 The writer already uploads, before acknowledging a commit:
 
 - a checkpoint snapshot (`snap-{lsn}.snap`),
-- one `of-seg` segment per commit (page images + `prev_lsn` chain +
-  `sha256`),
+- one or more `of-seg` segments per commit (page images + `prev_lsn` chain +
+  `sha256`); a transaction whose page images exceed the 64 MiB segment cap is
+  split into several contiguous lsn segments published by one manifest update,
 - a manifest with the epoch chain (`{epoch, first_lsn}`) and the latest
   snapshot.
 

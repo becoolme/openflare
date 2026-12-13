@@ -22,6 +22,21 @@ type HmacSha256 = Hmac<Sha256>;
 const KV_CURSOR_VERSION: u8 = 1;
 const KV_CURSOR_MAX_BYTES: usize = 4096;
 const R2_CURSOR_VERSION: u8 = 1;
+const R2_CURSOR_JSON_MAX: usize = 8192;
+
+/// Maximum base64url (no-pad) length that can decode to `decoded_max`
+/// bytes: base64 expands 3 bytes to 4 characters, so the padded length
+/// `ceil(decoded_max / 3) * 4` bounds the no-pad length. Verifiers check
+/// the encoded length against this before decoding, so an oversized
+/// attacker-supplied cursor or upload id is rejected without first
+/// allocating a decoded buffer proportional to the supplied length.
+const fn encoded_max(decoded_max: usize) -> usize {
+    decoded_max.div_ceil(3) * 4
+}
+
+const KV_CURSOR_ENCODED_MAX: usize = encoded_max(KV_CURSOR_MAX_BYTES);
+const R2_CURSOR_JSON_ENCODED_MAX: usize = encoded_max(R2_CURSOR_JSON_MAX);
+const R2_CURSOR_SIG_ENCODED_MAX: usize = encoded_max(32);
 
 /// Signer/verifier for opaque list cursors. `HMAC-SHA256` keyed from the
 /// configured cursor secret (hashed once into a 32-byte key).
@@ -140,6 +155,9 @@ impl CursorSigner {
         prefix: &[u8],
         cursor: &str,
     ) -> Result<Vec<u8>, CursorInvalid> {
+        if cursor.len() > KV_CURSOR_ENCODED_MAX {
+            return Err(CursorInvalid);
+        }
         let raw = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| CursorInvalid)?;
         if raw.is_empty()
             || raw.len() > KV_CURSOR_MAX_BYTES
@@ -198,6 +216,10 @@ impl CursorSigner {
         cursor: &str,
     ) -> Result<crate::r2::wire::R2CursorPayload, CursorInvalid> {
         let (json_b64, sig_b64) = cursor.split_once('.').ok_or(CursorInvalid)?;
+        if json_b64.len() > R2_CURSOR_JSON_ENCODED_MAX || sig_b64.len() > R2_CURSOR_SIG_ENCODED_MAX
+        {
+            return Err(CursorInvalid);
+        }
         let json = URL_SAFE_NO_PAD
             .decode(json_b64)
             .map_err(|_| CursorInvalid)?;
@@ -215,8 +237,6 @@ impl CursorSigner {
     }
 }
 
-const R2_CURSOR_JSON_MAX: usize = 8192;
-
 // ---- W5: signed multipart upload ids ------------------------------------
 //
 // Tenant-facing `uploadId` is an opaque token issued by the provider at
@@ -233,6 +253,7 @@ const UPLOAD_ID_VERSION: u8 = 1;
 /// S3 UploadIds can run a few hundred bytes; 1 KiB is generous.
 const UPLOAD_ID_MAX_INTERNAL: usize = 1024;
 const UPLOAD_ID_MAX_BYTES: usize = 1 + 32 + 32 + 8 + 8 + 2 + UPLOAD_ID_MAX_INTERNAL + 32;
+const UPLOAD_ID_ENCODED_MAX: usize = encoded_max(UPLOAD_ID_MAX_BYTES);
 
 impl CursorSigner {
     /// Scope hash binding `(tenant, bucket)` for upload tokens.
@@ -325,6 +346,9 @@ impl CursorSigner {
         key: &str,
         token: &str,
     ) -> Result<Vec<u8>, CursorInvalid> {
+        if token.len() > UPLOAD_ID_ENCODED_MAX {
+            return Err(CursorInvalid);
+        }
         let raw = URL_SAFE_NO_PAD.decode(token).map_err(|_| CursorInvalid)?;
         if raw.len() > UPLOAD_ID_MAX_BYTES || raw.len() < 1 + 32 + 32 + 8 + 8 + 2 + 1 + 32 {
             return Err(CursorInvalid);

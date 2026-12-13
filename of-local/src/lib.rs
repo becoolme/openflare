@@ -81,6 +81,7 @@ pub use state::preview_instance_id;
 pub use state::VersionStatus;
 pub mod runtime_pack;
 pub mod templates;
+pub mod terminal_text;
 pub mod update_check;
 mod wf_scan;
 pub mod worker_pkg;

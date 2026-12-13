@@ -203,6 +203,7 @@ fn op_with(id: &str, payload: serde_json::Value, expires_at: Option<i64>) -> Cel
         worker_id: String::new(),
         resource_key: "vol1".into(),
         payload,
+        tenant_id: None,
         expires_at,
     }
 }
