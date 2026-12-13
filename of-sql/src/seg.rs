@@ -75,10 +75,42 @@ fn put_u64(b: &mut Vec<u8>, v: u64) {
     b.extend_from_slice(&v.to_be_bytes());
 }
 
+/// Encoded size of a segment with `frame_cnt` frames of `page_size` bytes.
+fn encoded_len(page_size: u32, frame_cnt: usize) -> usize {
+    HEADER_LEN + frame_cnt * (8 + page_size as usize) + SHA_LEN
+}
+
+/// Number of frames of `page_size` bytes that fit in one encoded segment while staying within
+/// `max_bytes`. At least 1: a single supported page can never exceed a sane cap.
+pub fn frames_per_segment(page_size: u32, max_bytes: usize) -> usize {
+    let per_frame = 8 + page_size as usize;
+    let budget = max_bytes.saturating_sub(HEADER_LEN + SHA_LEN);
+    (budget / per_frame).max(1)
+}
+
+/// Split `frame_count` consecutive frames into ordered `(start, len)` chunks, each encoding to
+/// at most `max_bytes` (callers pass a cap no larger than [`SEG_MAX_BYTES`]). A transaction
+/// larger than one segment is therefore published as a contiguous lsn chain instead of a single
+/// segment the decoder would reject.
+pub fn chunk_ranges(page_size: u32, frame_count: usize, max_bytes: usize) -> Vec<(usize, usize)> {
+    let step = frames_per_segment(page_size, max_bytes);
+    let mut chunks = Vec::with_capacity(frame_count.div_ceil(step));
+    let mut start = 0;
+    while start < frame_count {
+        let len = (frame_count - start).min(step);
+        chunks.push((start, len));
+        start += len;
+    }
+    chunks
+}
+
 /// Encode a segment (including the trailing sha256).
 pub fn encode(seg: &Segment) -> Vec<u8> {
-    let mut b =
-        Vec::with_capacity(HEADER_LEN + seg.frames.len() * (8 + seg.page_size as usize) + SHA_LEN);
+    debug_assert!(
+        encoded_len(seg.page_size, seg.frames.len()) <= SEG_MAX_BYTES,
+        "segment exceeds SEG_MAX_BYTES; callers must chunk frames first"
+    );
+    let mut b = Vec::with_capacity(encoded_len(seg.page_size, seg.frames.len()));
     b.extend_from_slice(MAGIC);
     put_u32(&mut b, VERSION);
     put_u32(&mut b, 0);
@@ -254,4 +286,52 @@ pub fn snap_meta_key(
 /// Manifest object key.
 pub fn manifest_key(kind: crate::paths::ResourceKind, database_id: &str) -> String {
     format!("{}/{database_id}/manifest", kind.object_prefix())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frames_per_segment_fills_the_cap_without_exceeding_it() {
+        for page_size in [512u32, 4096, 65536] {
+            let step = frames_per_segment(page_size, SEG_MAX_BYTES);
+            assert!(step >= 1, "page_size {page_size}");
+            assert!(encoded_len(page_size, step) <= SEG_MAX_BYTES);
+            assert!(
+                encoded_len(page_size, step + 1) > SEG_MAX_BYTES,
+                "page_size {page_size}: {step} frames must be the largest fitting count"
+            );
+        }
+    }
+
+    #[test]
+    fn chunk_ranges_covers_every_frame_once_and_stays_bounded() {
+        for page_size in [512u32, 4096, 65536] {
+            for cap in [SEG_MAX_BYTES, 128 * 1024] {
+                let step = frames_per_segment(page_size, cap);
+                let frame_count = step * 2 + 7;
+                let chunks = chunk_ranges(page_size, frame_count, cap);
+                assert_eq!(
+                    chunks.len(),
+                    frame_count.div_ceil(step),
+                    "page_size {page_size}, cap {cap}"
+                );
+                assert_eq!(chunks.first().map(|c| c.0), Some(0));
+                let mut next = 0;
+                for (start, len) in chunks {
+                    assert_eq!(start, next);
+                    assert!(len > 0);
+                    assert!(encoded_len(page_size, len) <= cap);
+                    next += len;
+                }
+                assert_eq!(next, frame_count);
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_ranges_of_nothing_is_empty() {
+        assert!(chunk_ranges(4096, 0, SEG_MAX_BYTES).is_empty());
+    }
 }

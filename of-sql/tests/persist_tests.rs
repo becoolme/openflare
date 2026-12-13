@@ -48,20 +48,34 @@ fn persister(
     clock: Arc<dyn Clock>,
     db_root: PathBuf,
 ) -> Arc<Persister> {
-    Arc::new(Persister::new(
-        store,
-        PersistConfig {
-            lease_ms: 10_000,
-            clock_skew_margin_ms: 500,
-            holder: holder.into(),
-            checkpoint_every_commits: 0, // off by default in tests, enable on demand
-            retention_ms: 60_000,
-            snapshot_max_bytes: 1 << 30,
-        },
-        clock,
-        db_root,
-        D1,
-    ))
+    persister_with_cap(store, holder, clock, db_root, seg::SEG_MAX_BYTES)
+}
+
+/// Same as [`persister`] with a lowered published-segment cap (issue #626 tests).
+fn persister_with_cap(
+    store: Arc<dyn ObjectStore>,
+    holder: &str,
+    clock: Arc<dyn Clock>,
+    db_root: PathBuf,
+    max_segment_bytes: usize,
+) -> Arc<Persister> {
+    Arc::new(
+        Persister::new(
+            store,
+            PersistConfig {
+                lease_ms: 10_000,
+                clock_skew_margin_ms: 500,
+                holder: holder.into(),
+                checkpoint_every_commits: 0, // off by default in tests, enable on demand
+                retention_ms: 60_000,
+                snapshot_max_bytes: 1 << 30,
+            },
+            clock,
+            db_root,
+            D1,
+        )
+        .with_max_segment_bytes(max_segment_bytes),
+    )
 }
 
 /// T37r: the registry needs a Persister for each of the two kinds -- the queue side shares
@@ -1390,6 +1404,108 @@ fn sidecar_write_failure_fails_commit() {
     // The engine was not fenced -- it keeps working normally once the directory is writable again.
     write(&e, "INSERT INTO t VALUES (2)").unwrap();
     assert_eq!(read_i64(&e, "SELECT count(*) AS count FROM t"), 1);
+}
+
+/// ---------- Issue #626: one large transaction cannot publish an oversized segment ----------
+
+#[test]
+fn oversized_commit_publishes_bounded_segments_and_restores() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("r");
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    // Small published-segment cap: the commit below spans several segments without a 64 MiB
+    // fixture, while the production default is seg::SEG_MAX_BYTES.
+    let segment_cap = 64 * 1024;
+    let p = persister_with_cap(store.clone(), "A", clock.clone(), root.clone(), segment_cap);
+    let reg = registry(root.clone(), p.clone());
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v BLOB)").unwrap();
+    let before = e.commit_lsn();
+    assert_eq!(before, 1);
+
+    // One transaction whose page images do not fit in a single segment (the per-value length
+    // limit keeps one blob at 64 KiB). Before the fix this became one segment the decoder
+    // rejects, so follower sync and restore failed forever; now it must be split.
+    let rows = 16;
+    let blob_len = 65536;
+    let fill = format!(
+        "WITH RECURSIVE r(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM r WHERE i<{rows}) \
+         INSERT INTO t(v) SELECT zeroblob({blob_len}) FROM r"
+    );
+    write(&e, &fill).unwrap();
+    let head = e.commit_lsn();
+    assert!(
+        head > before + 1,
+        "oversized commit must split into several segments: {before} -> {head}"
+    );
+
+    // Every published segment decodes, stays within the cap and chains onto the previous lsn;
+    // the commit record appears exactly once, in the last segment.
+    let mut prev = before;
+    let mut commits = 0;
+    for lsn in (before + 1)..=head {
+        let key = seg::seg_key(D1, DB, 1, lsn);
+        let obj = of_objstore::block_on_store(store.get(&key))
+            .unwrap()
+            .unwrap_or_else(|| panic!("segment lsn {lsn} missing"));
+        assert!(
+            obj.body.len() <= segment_cap,
+            "lsn {lsn} published {} bytes",
+            obj.body.len()
+        );
+        let s = seg::decode(&obj.body).unwrap_or_else(|e| panic!("lsn {lsn} does not decode: {e}"));
+        assert_eq!(
+            (s.lsn, s.prev_lsn),
+            (lsn, prev),
+            "segment chain at lsn {lsn}"
+        );
+        commits += s.frames.iter().filter(|f| f.commit_db_size != 0).count();
+        prev = lsn;
+    }
+    assert_eq!(commits, 1, "exactly one commit record, in the last segment");
+
+    // The manifest advanced once, to the final lsn of the split chain.
+    let manifest = p.read_manifest_doc(DB).unwrap().expect("manifest");
+    assert_eq!(manifest.lsn, head);
+    assert_eq!(manifest.chain.last().map(|s| s.first_lsn), Some(1));
+
+    let expected_len = (rows * blob_len) as i64;
+
+    // A follower bootstraps through the whole split chain instead of stopping with Corrupt.
+    let f = of_sql::follower::Follower::new(
+        store.clone(),
+        D1,
+        DB,
+        tmp.path().join("follower"),
+        clock.clone() as Arc<dyn Clock>,
+    )
+    .unwrap();
+    let report = f.sync_once().unwrap();
+    assert_eq!(report.head_lsn, head);
+    let conn = f.open_readonly().unwrap();
+    let stored_len: i64 = conn
+        .query_row("SELECT sum(length(v)) FROM t", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored_len, expected_len);
+
+    // Takeover restore replays the same chain and passes the integrity gate.
+    clock.advance(20_000);
+    let p2 = persister_with_cap(
+        store.clone(),
+        "B",
+        clock.clone(),
+        tmp.path().join("r2"),
+        segment_cap,
+    );
+    let reg2 = registry(tmp.path().join("r2"), p2);
+    let e2 = reg2.get(D1, DB).unwrap();
+    assert_eq!(e2.commit_lsn(), head);
+    assert_eq!(
+        read_i64(&e2, "SELECT sum(length(v)) AS count FROM t"),
+        expected_len
+    );
+    assert!(of_sql::wal::integrity_ok(&db_file(&tmp.path().join("r2"))).unwrap());
 }
 
 /// ---------- RV-R31 #2: sidecar inconsistent with the local WAL -> claim forces restore ----------
