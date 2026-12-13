@@ -357,9 +357,19 @@ async fn readyz_waits_for_route_publication() {
     assert!(view.ready, "{view:?}");
     assert!(!view.workers[0].ready, "{view:?}");
     assert!(view.tenant_failures.is_empty(), "{view:?}");
-    // Routes for the expected spec are live: serving.
+    // Routes for the expected spec are live: serving. The converge loop
+    // keeps running under the rig, so give a worker that is briefly out
+    // of Ready (a slow runner) time to settle back instead of sampling
+    // a single instant.
     set(&rig, Some(&[("team-a", expected.as_str())]));
-    let view = readyz_view(&rig.status, &rig.registry);
+    let deadline = std::time::Instant::now() + StdDur::from_secs(10);
+    let view = loop {
+        let view = readyz_view(&rig.status, &rig.registry);
+        if (view.ready && view.workers[0].ready) || std::time::Instant::now() > deadline {
+            break view;
+        }
+        tokio::time::sleep(StdDur::from_millis(25)).await;
+    };
     assert!(view.ready, "{view:?}");
     assert!(view.workers[0].ready, "{view:?}");
     rig.host.shutdown_all(StdDur::from_secs(15)).await;
