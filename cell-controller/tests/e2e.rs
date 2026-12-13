@@ -42,18 +42,12 @@ fn worker(worker_id: &str, cron_expr: Option<&str>) -> serde_json::Value {
     })
 }
 
-fn publish(
+fn sign_cell_payload(
     cell: &str,
     revision: u64,
-    workers: &[serde_json::Value],
+    payload: serde_json::Value,
     ttl_secs: i64,
 ) -> SignedSnapshot {
-    let payload = json!({
-        "schemaVersion": 1,
-        "cellId": cell,
-        "revision": revision,
-        "tenants": [{"tenantId": "team-a", "workers": workers}]
-    });
     sign(
         &SignParams {
             kind: "compute.desired",
@@ -66,6 +60,25 @@ fn publish(
         &key(),
     )
     .unwrap()
+}
+
+fn publish(
+    cell: &str,
+    revision: u64,
+    workers: &[serde_json::Value],
+    ttl_secs: i64,
+) -> SignedSnapshot {
+    sign_cell_payload(
+        cell,
+        revision,
+        json!({
+            "schemaVersion": 1,
+            "cellId": cell,
+            "revision": revision,
+            "tenants": [{"tenantId": "team-a", "workers": workers}]
+        }),
+        ttl_secs,
+    )
 }
 
 struct Rig {
@@ -206,6 +219,79 @@ async fn tenant_failure_makes_ack_partial_and_rides_the_ack() {
         1,
         "unchanged failure set must not resend"
     );
+}
+
+/// A pod may attribute failures only to tenants assigned to that pod.
+/// Unassigned or malformed tenant names are untrusted input and are dropped
+/// before they can reach an ACK, the retained per-pod failure state, or the
+/// takeover view.
+#[tokio::test]
+async fn unassigned_or_malformed_tenant_failures_are_ignored() {
+    use cell_controller::pod::TenantFailure;
+    let mut rig = rig(&["p0", "p1"]);
+    // team-a/w4 rendezvous-assigns to p0; team-b/b to p1. Thus p0
+    // knows tenant team-a but has no authority to report team-b, even
+    // though team-b exists elsewhere in the same cell.
+    let snapshot = sign_cell_payload(
+        "cell-1",
+        7,
+        json!({
+            "schemaVersion": 1,
+            "cellId": "cell-1",
+            "revision": 7,
+            "tenants": [
+                {"tenantId": "team-a", "workers": [worker("w4", None)]},
+                {"tenantId": "team-b", "workers": [worker("b", None)]}
+            ]
+        }),
+        3600,
+    );
+    rig.source.push(Ok(Some(snapshot.bytes.clone())));
+    rig.channel.set_tenant_failures(
+        "p0",
+        vec![
+            TenantFailure {
+                tenant: "team-b".to_string(),
+                worker_ids: vec!["b".to_string()],
+                code: "crashed".to_string(),
+                detail: None,
+            },
+            TenantFailure {
+                tenant: "team/evil".to_string(),
+                worker_ids: vec!["w1".to_string()],
+                code: "crashed".to_string(),
+                detail: None,
+            },
+        ],
+    );
+    assert_eq!(
+        rig.controller.reconcile_once(now()).await,
+        ReconcileOutcome::Applied {
+            revision: 7,
+            acked: true
+        }
+    );
+    let sent = rig.ack.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].status, AckStatus::Applied);
+    assert!(sent[0].tenant_failures.as_deref().unwrap_or(&[]).is_empty());
+
+    // The same filter applies to later probe ticks: these entries are not a
+    // failure-set change and must not trigger a re-report. They also never
+    // enter the per-tenant takeover view.
+    rig.controller.probe_tick(now()).await;
+    assert_eq!(rig.ack.sent().len(), 1);
+    let takeover = rig.controller.takeover_view();
+    assert_eq!(
+        takeover.get("team-a"),
+        Some(cell_controller::pod_exclusion::TakeoverStatus::Serving)
+    );
+    assert_eq!(
+        takeover.get("team-b"),
+        Some(cell_controller::pod_exclusion::TakeoverStatus::Serving),
+        "an unauthorized failure report must not mark team-b failed"
+    );
+    assert_eq!(takeover.get("team/evil"), None);
 }
 
 /// MIG-4: probe_tick is the PARTIAL→APPLIED recovery path — when the
@@ -1830,7 +1916,9 @@ async fn roll_rev8_with_lagging_p1(rig: &mut Rig) -> SignedSnapshot {
     );
     rig.channel
         .set_probe_loaded("p1", Some(7), Some(snap7.payload_digest.clone()));
-    publish("cell-1", 8, &[worker("w1", None), worker("w2", None)], 3600)
+    // w1 stays on p1 while w4 rendezvous-assigns to p0, so a rev-8
+    // tenant failure reported by converged p0 is legitimately assigned.
+    publish("cell-1", 8, &[worker("w1", None), worker("w4", None)], 3600)
 }
 
 /// The probe right after delivery races the pod's async load. Within the
@@ -2007,7 +2095,7 @@ async fn settle_grace_never_holds_real_failures() {
         "p0",
         vec![TenantFailure {
             tenant: "team-a".to_string(),
-            worker_ids: vec!["w2".to_string()],
+            worker_ids: vec!["w4".to_string()],
             code: "config-load".to_string(),
             detail: None,
         }],
