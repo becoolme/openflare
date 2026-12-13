@@ -245,6 +245,14 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
         let verdict = match registry.get(tenant_id) {
             Some(rt) => {
                 ever_served = rt.ever_served();
+                // Checked for every converging path, not only the
+                // installed-and-open one: a served tenant that drops
+                // out of Ready before its routes are published must
+                // still hold the pod.
+                never_routed = inner
+                    .published_routes
+                    .as_ref()
+                    .is_some_and(|p| !p.contains_key(tenant_id));
                 let state = rt.state();
                 serving_digest = rt.serving_digest();
                 named = rt.named_failure_workers();
@@ -285,10 +293,6 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
                             // Installed and open, but the converge loop
                             // has not published its routes yet — still
                             // converging, never a tenant failure.
-                            never_routed = inner
-                                .published_routes
-                                .as_ref()
-                                .is_some_and(|p| !p.contains_key(tenant_id));
                             Verdict::Converging
                         } else if matches!(state, TenantState::Ready) && open && loaded {
                             Verdict::Serving
