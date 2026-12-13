@@ -1076,18 +1076,22 @@ impl ReadOnlyGate {
 /// Longest statement or portal name tracked. The backend keys both
 /// tables by at most `NAMEDATALEN - 1` bytes (63 by default, smaller
 /// if built so), so longer names could collide there while differing
-/// here; they end the session instead.
+/// here; they end the session instead. Names are converted to the
+/// server encoding before that cut, which can lengthen non-ASCII
+/// text, so only ASCII names (unchanged in every server encoding) are
+/// accepted.
 const NAME_MAX: usize = 63;
 
 /// True when every statement/portal name in an extended-protocol
-/// message is at most [`NAME_MAX`] bytes. Malformed bodies pass here
-/// and are refused by the message handlers.
+/// message is ASCII and at most [`NAME_MAX`] bytes. Malformed bodies
+/// pass here and are refused by the message handlers.
 fn names_fit(tag: u8, body: &[u8]) -> bool {
-    let fits = |b: &[u8]| cstr(b).is_none_or(|n| n.len() <= NAME_MAX);
+    let ok = |n: &[u8]| n.len() <= NAME_MAX && n.is_ascii();
+    let fits = |b: &[u8]| cstr(b).is_none_or(ok);
     match tag {
         b'P' | b'E' => fits(body),
         b'B' => match split_cstr(body) {
-            Some((portal, rest)) => portal.len() <= NAME_MAX && fits(rest),
+            Some((portal, rest)) => ok(portal) && fits(rest),
             None => true,
         },
         b'C' | b'D' => body.split_first().is_none_or(|(_, rest)| fits(rest)),
@@ -1617,6 +1621,42 @@ mod tests {
         bytes.extend(execute(&a));
         bytes.extend(frame(b'S', &[]));
         g.feed_client(&bytes).unwrap();
+    }
+
+    #[test]
+    fn gate_ends_session_on_non_ascii_names() {
+        // Short on the wire, but the server encoding may lengthen it.
+        let wide = "\u{4e04}".repeat(16);
+        for msg in [
+            parse(&format!("{wide}x"), "SELECT 1"),
+            bind("", &format!("{wide}x")),
+            bind(&format!("{wide}p"), ""),
+            execute(&format!("{wide}p")),
+            frame(b'C', format!("S{wide}y\0").as_bytes()),
+            frame(b'D', format!("P{wide}p\0").as_bytes()),
+            parse("\u{e9}", "SELECT 1"),
+        ] {
+            let mut g = ReadOnlyGate::new();
+            assert_eq!(g.feed_client(&msg).unwrap_err(), GateKill::Uncertain);
+        }
+    }
+
+    #[test]
+    fn gate_accepts_ascii_names_up_to_the_limit() {
+        let name = "Az09_.-".repeat(9);
+        assert_eq!(name.len(), 63);
+        let mut g = ReadOnlyGate::new();
+        let bytes = [
+            parse(&name, "SELECT 1"),
+            bind(&name, &name),
+            frame(b'D', format!("P{name}\0").as_bytes()),
+            execute(&name),
+            frame(b'C', format!("P{name}\0").as_bytes()),
+            frame(b'S', &[]),
+        ]
+        .concat();
+        let out = g.feed_client(&bytes).unwrap();
+        assert_eq!(out.forward, bytes);
     }
 
     #[test]
