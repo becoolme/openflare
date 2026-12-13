@@ -17,7 +17,7 @@
 
 use crate::context::BindingContext;
 use crate::error::ProviderError;
-use crate::key_index::{Index, IndexRowSink, IndexScanner};
+use crate::key_index::{Index, IndexEntryParser};
 use crate::limits::{
     R2_MAX_KEY_BYTES, R2_MAX_LIST_LIMIT, R2_MAX_LIST_METADATA_BYTES, R2_MAX_LIST_SCAN_KEYS,
 };
@@ -115,38 +115,23 @@ fn read_object(
     read_object_with_header_len(path, body).map(|object| object.map(|(m, b, _)| (m, b)))
 }
 
-/// Object files are named by the 64-character hex sha256 of the key.
-/// The index, its journal and atomic-write temp files never collide
-/// with that shape, so header scans skip them by name alone.
-fn is_object_file_name(name: &std::ffi::OsStr) -> bool {
-    name.to_str().is_some_and(|n| n.len() == 64)
-}
-
-/// Feed every object header into the shared key index during a rebuild.
+/// Parse one object header for the shared key index during a rebuild.
 /// A corrupt file must not make the whole bucket unindexable (and with
 /// it every `put` and `list`): `get` keeps failing on it as before and
 /// it is simply not listed. Other IO errors abort the build so the next
-/// open retries it.
-fn scan_object_keys(dir: &Path, sink: IndexRowSink<'_>) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if !is_object_file_name(&entry.file_name()) {
-            continue;
-        }
-        let metadata = match read_object(&entry.path(), false) {
-            Ok(Some((metadata, _))) => metadata,
-            Ok(None) => continue,
-            Err(e) if crate::key_index::is_corrupt_entry(&e) => continue,
-            Err(e) => return Err(e),
-        };
-        sink(metadata.key.into_bytes(), None)?;
+/// open resumes it.
+fn parse_index_entry(path: &Path) -> std::io::Result<Option<(Vec<u8>, Option<i64>)>> {
+    match read_object(path, false) {
+        Ok(Some((metadata, _))) => Ok(Some((metadata.key.into_bytes(), None))),
+        Ok(None) => Ok(None),
+        Err(e) if crate::key_index::is_corrupt_entry(&e) => Ok(None),
+        Err(e) => Err(e),
     }
-    Ok(())
 }
 
 fn open_index(dir: &Path) -> std::io::Result<Option<Index>> {
-    let scan: &IndexScanner = &scan_object_keys;
-    Index::open_with(dir, scan)
+    let parse: &IndexEntryParser = &parse_index_entry;
+    Index::open_with(dir, parse, None)
 }
 
 fn empty_page() -> R2ListPage {
