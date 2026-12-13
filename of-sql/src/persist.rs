@@ -352,7 +352,7 @@ impl GcReport {
 
     /// Whether work is left for a later round (including a failed listing).
     fn has_more_work(&self) -> bool {
-        self.list_failed || self.continues_passes()
+        self.list_failed || self.failed > 0 || self.continues_passes()
     }
 }
 
@@ -1944,7 +1944,7 @@ impl Persister {
                     rep.failed += 1;
                     rep.orphan_objects += 1;
                     rep.orphan_bytes += e.size;
-                    tracing::warn!(db = %database_id, error = %err, "gc_orphans delete failed; retry next pass");
+                    tracing::warn!(db = %database_id, error = %err, "gc_orphans delete failed; retry next round");
                 }
             }
         }
