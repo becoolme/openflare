@@ -59,6 +59,12 @@ const MAX_DATABASES: usize = 1024;
 /// replaced by `?`); longer shapes are truncated.
 const SHAPE_MAX_BYTES: usize = 160;
 
+/// Input byte cap for shape scanning. Comments and quoted literals can make
+/// the scanner consume many input bytes while emitting few output bytes, so
+/// the input needs its own bound for normalization cost to stay independent
+/// of the caller-controlled statement length.
+const SHAPE_SCAN_MAX_BYTES: usize = 4096;
+
 /// Query Insights shape aggregation interval. The runtime does not know the
 /// cell's report cadence, so shapes aggregate into fixed UTC-minute buckets;
 /// the plane keys and upserts those buckets idempotently.
@@ -135,31 +141,35 @@ pub fn classify_error(e: &crate::engine::EngineError) -> ErrorClass {
 /// Normalize a statement into an aggregation fingerprint: comments removed,
 /// quoted string literals, numeric literals and bound parameter tokens
 /// replaced by `?`, whitespace collapsed, simple `IN (?, ?, ...)` lists
-/// collapsed, length capped. This is a scanner, not a SQL parser — exotic
-/// quoting can split one logical shape in two, but a literal value never
-/// survives into shape text. Double-quoted text is also redacted: SQLite can
+/// collapsed, length capped. The scanner reads at most
+/// [`SHAPE_SCAN_MAX_BYTES`] input bytes, so normalization cost is bounded
+/// independently of the caller-controlled statement length. This is a scanner,
+/// not a SQL parser — exotic quoting can split one logical shape in two, but a
+/// literal value never survives into shape text. Double-quoted text is also
+/// redacted: SQLite can
 /// interpret it as a string in expression positions, so treating it as an
 /// identifier would be a privacy leak.
 pub fn fingerprint(sql: &str) -> String {
     let bytes = sql.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len().min(SHAPE_MAX_BYTES));
+    let scan_end = bytes.len().min(SHAPE_SCAN_MAX_BYTES);
+    let mut out: Vec<u8> = Vec::with_capacity(scan_end.min(SHAPE_MAX_BYTES));
     let mut i = 0;
     let mut pending_space = false;
-    while i < bytes.len() && out.len() < SHAPE_MAX_BYTES {
+    while i < scan_end && out.len() < SHAPE_MAX_BYTES {
         let c = bytes[i];
         // Line comment: -- through newline. Block comment: /* through */.
-        if c == b'-' && i + 1 < bytes.len() && bytes[i + 1] == b'-' {
-            while i < bytes.len() && bytes[i] != b'\n' {
+        if c == b'-' && i + 1 < scan_end && bytes[i + 1] == b'-' {
+            while i < scan_end && bytes[i] != b'\n' {
                 i += 1;
             }
             continue;
         }
-        if c == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+        if c == b'/' && i + 1 < scan_end && bytes[i + 1] == b'*' {
             i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+            while i + 1 < scan_end && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
                 i += 1;
             }
-            i = (i + 2).min(bytes.len());
+            i = (i + 2).min(scan_end);
             continue;
         }
         // String/quoted text: single and double quotes, with the SQL doubled
@@ -168,9 +178,9 @@ pub fn fingerprint(sql: &str) -> String {
         if c == b'\'' || c == b'"' {
             let quote = c;
             i += 1;
-            while i < bytes.len() {
+            while i < scan_end {
                 if bytes[i] == quote {
-                    if i + 1 < bytes.len() && bytes[i + 1] == quote {
+                    if i + 1 < scan_end && bytes[i + 1] == quote {
                         i += 2;
                         continue;
                     }
@@ -188,7 +198,7 @@ pub fn fingerprint(sql: &str) -> String {
         // semantics than aggregation needs.
         if c == b'?' {
             i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_digit() {
+            while i < scan_end && bytes[i].is_ascii_digit() {
                 i += 1;
             }
             push_token(&mut out, pending_space, b"?");
@@ -196,11 +206,11 @@ pub fn fingerprint(sql: &str) -> String {
             continue;
         }
         if matches!(c, b':' | b'@' | b'$')
-            && i + 1 < bytes.len()
+            && i + 1 < scan_end
             && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_')
         {
             i += 2;
-            while i < bytes.len()
+            while i < scan_end
                 && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$'))
             {
                 i += 1;
@@ -228,7 +238,7 @@ pub fn fingerprint(sql: &str) -> String {
             && (pending_space
                 || !matches!(out.last(), Some(p) if p.is_ascii_alphanumeric() || matches!(p, b'_' | b'$')))
         {
-            while i < bytes.len() {
+            while i < scan_end {
                 let b = bytes[i];
                 if b.is_ascii_alphanumeric() || b == b'.' {
                     i += 1;
@@ -735,6 +745,7 @@ pub fn record_statement_sourced(
     rows_written: u64,
     seconds: f64,
 ) {
+    let shape = fingerprint(sql);
     let now = now_ms();
     let mut reg = lock();
     let db = entry(&mut reg, database_id);
@@ -749,7 +760,6 @@ pub fn record_statement_sourced(
     db.latency_sum_seconds += seconds;
     add_latency(&mut db.latency_buckets, seconds);
     db.last_update_ms = now;
-    let shape = fingerprint(sql);
     record_shape(
         db,
         shape,
@@ -769,6 +779,7 @@ pub fn record_error(database_id: &str, sql: &str, class: ErrorClass) {
 }
 
 pub fn record_error_sourced(database_id: &str, sql: &str, source: QuerySource, class: ErrorClass) {
+    let shape = fingerprint(sql);
     let now = now_ms();
     let mut reg = lock();
     let db = entry(&mut reg, database_id);
@@ -780,7 +791,6 @@ pub fn record_error_sourced(database_id: &str, sql: &str, source: QuerySource, c
         ErrorClass::Other => db.err_other += 1,
     }
     db.last_update_ms = now;
-    let shape = fingerprint(sql);
     record_shape(db, shape, source, 0.0, 0, 0, true, now);
 }
 
@@ -960,6 +970,38 @@ mod tests {
     fn fingerprint_caps_length() {
         let long = format!("SELECT {}", "a".repeat(500));
         assert!(fingerprint(&long).len() <= SHAPE_MAX_BYTES + 4);
+    }
+
+    #[test]
+    fn fingerprint_scan_input_is_bounded() {
+        let padding = "x".repeat(SHAPE_SCAN_MAX_BYTES + 32);
+        let sql = format!("/*{padding}*/ SELECT 'after the scan cap'");
+        assert_eq!(fingerprint(&sql), "");
+    }
+
+    #[test]
+    fn scan_cap_bounds_shape_recording_for_success_and_error() {
+        let padding = "x".repeat(SHAPE_SCAN_MAX_BYTES + 32);
+        let sql = format!("/*{padding}*/ SELECT 'after the scan cap'");
+        let success_db = "qstats-test-scan-cap-success";
+        let error_db = "qstats-test-scan-cap-error";
+
+        assert!(enable_shape_capture(success_db));
+        assert!(enable_shape_capture(error_db));
+        record_statement_sourced(success_db, &sql, QuerySource::Worker, true, 1, 0, 0.001);
+        record_error_sourced(error_db, &sql, QuerySource::Worker, ErrorClass::Syntax);
+
+        for db in [success_db, error_db] {
+            let capture = shapes_snapshot(db);
+            assert!(capture.capture_enabled, "{db}: {capture:?}");
+            assert!(
+                capture
+                    .buckets
+                    .iter()
+                    .all(|bucket| bucket.shapes.is_empty()),
+                "{db}: {capture:?}"
+            );
+        }
     }
 
     #[test]
