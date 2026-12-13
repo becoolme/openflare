@@ -1955,6 +1955,36 @@ impl HttpReportIo {
     }
 }
 
+/// Stream a pod response body under a hard `cap` and abort as soon as the
+/// cap is crossed, instead of buffering the whole body first (issue #598).
+/// A truthful Content-Length over the cap is refused before any body byte
+/// is read; a missing or lying one is still caught by the streaming bound,
+/// so the peer controls at most `cap` plus one chunk of memory.
+async fn read_pod_body(
+    mut resp: reqwest::Response,
+    cap: usize,
+    what: &'static str,
+) -> Result<Vec<u8>, String> {
+    let declared = resp.content_length();
+    if declared.map(|len| len > cap as u64).unwrap_or(false) {
+        return Err(format!("{what} body too large"));
+    }
+    // Never reserve more than the cap, even for a declared length.
+    let mut bytes = Vec::with_capacity(declared.unwrap_or(0).min(cap as u64) as usize);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("{what} body: {e}"))?
+    {
+        let total = bytes.len().saturating_add(chunk.len());
+        if total > cap {
+            return Err(format!("{what} body too large"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 #[async_trait::async_trait]
 impl ReportIo for HttpReportIo {
     async fn scrape(&self, pod_id: &str) -> Result<String, String> {
@@ -1964,17 +1994,11 @@ impl ReportIo for HttpReportIo {
             .map_err(|_| "metrics timeout".to_string())?
             .map_err(|e| format!("metrics transport: {e}"))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("metrics body: {e}"))?;
         if !status.is_success() {
             return Err(format!("metrics status {status}"));
         }
-        if bytes.len() > MAX_SCRAPE_BYTES {
-            return Err("metrics body too large".into());
-        }
-        String::from_utf8(bytes.to_vec()).map_err(|_| "metrics body is not UTF-8".into())
+        let bytes = read_pod_body(resp, MAX_SCRAPE_BYTES, "metrics").await?;
+        String::from_utf8(bytes).map_err(|_| "metrics body is not UTF-8".into())
     }
 
     async fn instances(
@@ -2011,16 +2035,10 @@ impl ReportIo for HttpReportIo {
         .map_err(|_| "alarms timeout".to_string())?
         .map_err(|e| format!("alarms transport: {e}"))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("alarms body: {e}"))?;
         if !status.is_success() {
             return Err(format!("alarms status {status}"));
         }
-        if bytes.len() > MAX_INSTANCE_BYTES {
-            return Err("alarms body too large".into());
-        }
+        let bytes = read_pod_body(resp, MAX_INSTANCE_BYTES, "alarms").await?;
         serde_json::from_slice(&bytes).map_err(|e| format!("alarms decode: {e}"))
     }
 
@@ -3625,16 +3643,10 @@ impl HttpReportIo {
         .map_err(|_| "instances timeout".to_string())?
         .map_err(|e| format!("instances transport: {e}"))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("instances body: {e}"))?;
         if !status.is_success() {
             return Err(format!("instances status {status}"));
         }
-        if bytes.len() > MAX_INSTANCE_BYTES {
-            return Err("instances body too large".into());
-        }
+        let bytes = read_pod_body(resp, MAX_INSTANCE_BYTES, "instances").await?;
         serde_json::from_slice(&bytes).map_err(|e| format!("instances decode: {e}"))
     }
 }
