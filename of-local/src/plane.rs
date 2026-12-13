@@ -420,6 +420,66 @@ pub struct PlaneClient {
     stream_http: reqwest::Client,
 }
 
+/// Largest control-plane JSON response the CLI buffers. A large legitimate
+/// response class is an R2_GET op result: a 4 MiB object inflates to roughly
+/// 5.6 MiB of base64 inside the op envelope. Log snapshots can also be several
+/// MiB, so 16 MiB leaves protocol headroom without letting a hostile plane
+/// allocate memory at will.
+const MAX_PLANE_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Largest artifact fetched through a signed plane URL. The D1 transfer
+/// channel has a 1 GiB hard ceiling (deployments often configure a lower one),
+/// so signed downloads use that protocol ceiling rather than the much smaller
+/// JSON response cap. The caller still digest-checks the bytes before use.
+const MAX_SIGNED_ARTIFACT_DOWNLOAD_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Read one response body with both a declared-length precheck and a streaming
+/// cap. `res.text()`/`res.bytes()` would buffer first and are unsafe for a
+/// client authentication boundary that can be driven by a compromised plane or
+/// plaintext-loopback peer. The initial allocation is capped independently of
+/// the declared length so a header alone cannot reserve the whole budget.
+async fn read_body_capped(
+    mut res: reqwest::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if let Some(declared) = res.content_length() {
+        if declared > max_bytes {
+            return Err(format!(
+                "read {label}: content-length {declared} exceeds the {max_bytes}-byte cap"
+            ));
+        }
+    }
+    let initial_capacity = res.content_length().unwrap_or(0).min(64 * 1024) as usize;
+    let mut out = Vec::with_capacity(initial_capacity);
+    while let Some(chunk) = res
+        .chunk()
+        .await
+        .map_err(|e| format!("read {label}: {e}"))?
+    {
+        let used = out.len() as u64;
+        if used.saturating_add(chunk.len() as u64) > max_bytes {
+            return Err(format!(
+                "read {label}: body exceeds the {max_bytes}-byte cap"
+            ));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+async fn read_text_capped(
+    res: reqwest::Response,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, String> {
+    let bytes = read_body_capped(res, max_bytes, label).await?;
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(err) => String::from_utf8_lossy(err.as_bytes()).into_owned(),
+    })
+}
+
 /// Shared builder for both plane clients, so the proxy policy below
 /// cannot drift between the REST client and the SSE client.
 ///
@@ -624,12 +684,17 @@ impl PlaneClient {
             .await
             .map_err(|e| format!("plane request failed: {e}"))?;
         if !res.status().is_success() {
-            return Err(format!("signed download failed: HTTP {}", res.status().as_u16()));
+            return Err(format!(
+                "signed download failed: HTTP {}",
+                res.status().as_u16()
+            ));
         }
-        res.bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| format!("read signed download body: {e}"))
+        read_body_capped(
+            res,
+            MAX_SIGNED_ARTIFACT_DOWNLOAD_BYTES,
+            "signed download body",
+        )
+        .await
     }
 
     /// Open one Server-Sent Events response. The caller owns reconnects;
@@ -660,7 +725,9 @@ impl PlaneClient {
             return Ok(res);
         }
         let status = res.status().as_u16();
-        let body = res.text().await.unwrap_or_default();
+        let body = read_text_capped(res, MAX_PLANE_RESPONSE_BYTES, "plane response")
+            .await
+            .unwrap_or_else(|err| err);
         let detail = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|v| {
@@ -722,10 +789,7 @@ impl PlaneClient {
             .await
             .map_err(|e| format!("plane request failed: {e}"))?;
         let status = res.status().as_u16();
-        let text = res
-            .text()
-            .await
-            .map_err(|e| format!("read plane response: {e}"))?;
+        let text = read_text_capped(res, MAX_PLANE_RESPONSE_BYTES, "plane response").await?;
         let json: serde_json::Value =
             serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
         Ok((status, json, text))
@@ -781,10 +845,7 @@ pub fn plane_error_str(status: u16, json: &serde_json::Value, raw: &str) -> Stri
 
 async fn parse_plane_response(res: reqwest::Response) -> Result<serde_json::Value, String> {
     let status = res.status();
-    let text = res
-        .text()
-        .await
-        .map_err(|e| format!("read plane response: {e}"))?;
+    let text = read_text_capped(res, MAX_PLANE_RESPONSE_BYTES, "plane response").await?;
     let json: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     if status.is_success() {
         return Ok(json.get("data").cloned().unwrap_or(json));
@@ -3721,6 +3782,169 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn dummy_client(url: String) -> PlaneClient {
+        let profile = PlaneProfile {
+            url,
+            token: token(),
+            cell_id: Some("dummy-cell".into()),
+            team_id: Some("dummy-tenant".into()),
+        };
+        PlaneClient::new(&profile).unwrap()
+    }
+
+    #[tokio::test]
+    async fn plane_json_reads_reject_oversized_content_length_before_body() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                read_http_request(&mut socket).await;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    MAX_PLANE_RESPONSE_BYTES + 1
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+            }
+        });
+        let client = dummy_client(format!("http://{addr}"));
+        let path = "/api/v1/cells/dummy-cell/teams/dummy-tenant/workers";
+
+        let err = client.get(path).await.unwrap_err();
+        assert!(
+            err.contains("read plane response: content-length")
+                && err.contains(&(MAX_PLANE_RESPONSE_BYTES + 1).to_string())
+                && err.contains("exceeds"),
+            "unexpected get error: {err}"
+        );
+        let err = client.get_raw(path).await.unwrap_err();
+        assert!(
+            err.contains("read plane response: content-length")
+                && err.contains(&(MAX_PLANE_RESPONSE_BYTES + 1).to_string())
+                && err.contains("exceeds"),
+            "unexpected get_raw error: {err}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plane_json_read_accepts_a_body_at_the_cap() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let core = r#"{"data":true}"#;
+        let padding_len = MAX_PLANE_RESPONSE_BYTES as usize - core.len();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                MAX_PLANE_RESPONSE_BYTES
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+            let _ = socket.write_all(core.as_bytes()).await;
+            let chunk = vec![b' '; 16 * 1024];
+            let mut remaining = padding_len;
+            while remaining > 0 {
+                let n = chunk.len().min(remaining);
+                if socket.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                remaining -= n;
+            }
+        });
+        let client = dummy_client(format!("http://{addr}"));
+
+        let value = client
+            .get("/api/v1/cells/dummy-cell/teams/dummy-tenant/workers")
+            .await
+            .unwrap();
+        assert_eq!(value, serde_json::Value::Bool(true));
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plane_json_read_bounds_unannounced_streaming_body() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'x'; 16 * 1024];
+            let mut remaining = MAX_PLANE_RESPONSE_BYTES + 1;
+            while remaining > 0 {
+                let n = (chunk.len() as u64).min(remaining) as usize;
+                if socket.write_all(&chunk[..n]).await.is_err() {
+                    break;
+                }
+                remaining -= n as u64;
+            }
+        });
+        let client = dummy_client(format!("http://{addr}"));
+
+        let err = client
+            .get("/api/v1/cells/dummy-cell/teams/dummy-tenant/workers")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("read plane response: body exceeds")
+                && err.contains(&MAX_PLANE_RESPONSE_BYTES.to_string()),
+            "unexpected streaming error: {err}"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signed_download_uses_separate_cap_before_body() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                MAX_SIGNED_ARTIFACT_DOWNLOAD_BYTES + 1
+            );
+            let _ = socket.write_all(head.as_bytes()).await;
+
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_http_request(&mut socket).await;
+            let body = b"small artifact";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.write_all(body).await;
+        });
+        let client = dummy_client(format!("http://{addr}"));
+
+        let err = client
+            .get_signed_bytes("/api/transfer/artifacts/dummy?signature=test")
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("read signed download body: content-length")
+                && err.contains(&(MAX_SIGNED_ARTIFACT_DOWNLOAD_BYTES + 1).to_string())
+                && err.contains("exceeds"),
+            "unexpected signed download error: {err}"
+        );
+        let bytes = client
+            .get_signed_bytes("/api/transfer/artifacts/dummy?signature=test")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"small artifact");
+        server.await.unwrap();
     }
 
     #[tokio::test]
