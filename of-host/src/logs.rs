@@ -321,21 +321,25 @@ pub struct LogHub {
     inner: Mutex<Inner>,
 }
 
+/// Per-process ingest pepper (`n == 32`) and boot id (`n == 8`) from the
+/// OS RNG: in-memory only, never persisted or logged. The pepper is the
+/// HMAC key behind every worker's ingest token, so there is no time/pid
+/// fallback: when the OS entropy source cannot be read the host fails
+/// closed instead of minting a key that other parties can reconstruct
+/// from the wall clock and process id (issue #615).
 fn random_hex(n: usize) -> String {
+    random_hex_with(n, |buf| {
+        std::fs::File::open("/dev/urandom").and_then(|mut f| std::io::Read::read_exact(&mut f, buf))
+    })
+}
+
+/// `fill` is injected so tests can drive the entropy-failure path
+/// without touching the real OS source.
+fn random_hex_with(n: usize, fill: impl FnOnce(&mut [u8]) -> std::io::Result<()>) -> String {
     let mut buf = vec![0u8; n];
-    if std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut buf))
-        .is_err()
-    {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let pid = std::process::id() as u128;
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = ((nanos ^ pid).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (i % 8)) as u8;
-        }
-    }
+    fill(&mut buf).unwrap_or_else(|error| {
+        panic!("failed to read OS randomness for log hub key material: {error}")
+    });
     hex::encode(buf)
 }
 
@@ -1256,6 +1260,68 @@ mod tests {
             .map(|m| serde_json::json!({"kind":"log","level":"info","message":m}))
             .collect();
         serde_json::to_vec(&serde_json::json!({ "records": recs })).unwrap()
+    }
+
+    /// Issue #615: the ingest pepper is HMAC key material. An entropy-read
+    /// failure must stop the hub at construction instead of deriving the
+    /// key from the wall clock and process id.
+    #[test]
+    fn pepper_generation_fails_closed_when_os_randomness_errors() {
+        let panic = std::panic::catch_unwind(|| {
+            random_hex_with(32, |_| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected entropy outage",
+                ))
+            })
+        })
+        .expect_err("entropy failure must fail closed");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&'static str>().copied())
+            .unwrap_or_default();
+        assert!(
+            message.contains("failed to read OS randomness for log hub key material"),
+            "unexpected panic message: {message}"
+        );
+    }
+
+    /// The pepper and boot id must come from fresh OS bytes: two draws in
+    /// the same process must not coincide.
+    #[test]
+    fn random_hex_uses_fresh_os_bytes() {
+        let first = random_hex(32);
+        let second = random_hex(32);
+        assert_eq!(first.len(), 64);
+        assert_eq!(second.len(), 64);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(second.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    /// Issue #615 regression: a token forged from the retired time/pid
+    /// derivation is refused for a registered worker, so a predictable
+    /// pepper can no longer inject records into a tenant's stream.
+    #[test]
+    fn token_forged_from_clock_derived_pepper_is_refused() {
+        let h = LogHub::new(small());
+        h.register_tenant(&["dummy".into()], &[]);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u128;
+        let mut guessed = [0u8; 32];
+        for (i, byte) in guessed.iter_mut().enumerate() {
+            *byte = ((nanos ^ pid).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (i % 8)) as u8;
+        }
+        let forged = of_config::log_token(&hex::encode(guessed), "dummy");
+        assert_eq!(
+            h.ingest("dummy", &forged, &body(&["x"])),
+            Err(IngestError::Unauthorized)
+        );
+        assert_eq!(h.buffered("dummy"), 0);
     }
 
     #[test]
