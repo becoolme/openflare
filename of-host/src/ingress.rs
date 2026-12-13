@@ -1949,7 +1949,6 @@ async fn cache_store(
 ) -> Result<Response, IngressError> {
     use axum::http::header;
     let (mut parts, body) = resp.into_parts();
-    let policy = crate::wc::evaluate(req_headers, parts.status, &parts.headers, path);
     let bypass = |mut parts: axum::http::response::Parts, body: Body| {
         wc_metric("bypass");
         parts.headers.insert(
@@ -1960,7 +1959,13 @@ async fn cache_store(
         let body = if head { Body::empty() } else { body };
         Ok(Response::from_parts(parts, body))
     };
-    if crate::wc::request_no_store(req_headers) || policy.bypass {
+    // Request-side no-store refuses the response before response evaluation
+    // and body buffering. `evaluate` also reports the bypass as a backstop.
+    if crate::wc::request_no_store(req_headers) {
+        return bypass(parts, body);
+    }
+    let policy = crate::wc::evaluate(req_headers, parts.status, &parts.headers, path);
+    if policy.bypass {
         return bypass(parts, body);
     }
     let Some(len) = parts
