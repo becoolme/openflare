@@ -208,6 +208,7 @@ mod tests {
             worker_id: String::new(),
             resource_key: "q-physical".into(),
             payload,
+            tenant_id: None,
             expires_at: None,
         }
     }

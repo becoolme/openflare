@@ -48,6 +48,7 @@ fn migration_op(seq: i64, db: &str, name: &str, sql: &str) -> D1Op {
         payload: serde_json::json!({
             "migrations": [{ "name": name, "sql": sql }]
         }),
+        tenant_id: None,
         expires_at: None,
     }
 }

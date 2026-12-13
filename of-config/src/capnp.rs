@@ -969,20 +969,36 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
     // service-binding mechanism). Deny-all outbound, no tenant
     // bindings: the count is platform-readable only.
     if !input.params.waituntil_socket.is_empty() && !input.tenant.workers.is_empty() {
+        // The per-tenant DO-usage token rides these platform-owned
+        // bindings as service-binding props (#592): workerd delivers
+        // it to each per-worker probe invocation as `ctx.props`,
+        // and the probe authorizes against the token's SHA-256 hash
+        // baked into the entry. The token itself never appears in
+        // tenant-reachable module source.
+        let do_token =
+            crate::waituntil::do_usage_token(&input.params.wfop_pepper, &input.tenant.tenant_id);
+        let mut do_props_obj = serde_json::Map::new();
+        do_props_obj.insert(
+            crate::waituntil::DO_USAGE_PROPS_KEY.to_string(),
+            serde_json::Value::String(do_token),
+        );
+        let do_props = capnp_text(
+            &String::from_utf8(canonical_bytes(&serde_json::Value::Object(do_props_obj)))
+                .expect("canonical props are utf8"),
+        );
         let mut wu_bindings = String::new();
         let mut wu_names = Vec::new();
         for (i, worker) in input.tenant.workers.iter().enumerate() {
             let bname = format!("{}{i}", crate::waituntil::PROBE_BINDING_PREFIX);
             wu_bindings.push_str(&format!(
-                "        (name = {}, service = (name = {}, entrypoint = {})),\n",
+                "        (name = {}, service = (name = {}, entrypoint = {}, props = (json = {}))),\n",
                 capnp_text(&bname),
                 capnp_text(&worker_service_name(&worker.worker_id)),
                 capnp_text(crate::waituntil::PROBE_ENTRYPOINT),
+                do_props,
             ));
             wu_names.push((bname, worker.worker_id.clone()));
         }
-        let do_token =
-            crate::waituntil::do_usage_token(&input.params.wfop_pepper, &input.tenant.tenant_id);
         out.push_str(&format!(
             "    (name = {}, worker = (\n      compatibilityDate = {},\n{}      modules = [\n        (name = {}, esModule = {}),\n      ],\n      bindings = [\n{}      ],\n      globalOutbound = (name = {}, entrypoint = {}),\n    )),\n",
             capnp_text(crate::waituntil::PROBE_SERVICE),
@@ -997,7 +1013,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
                 (input.tenant.workers.len() as u32 * 2).max(16),
             ),
             capnp_text(crate::waituntil::PROBE_MODULE),
-            capnp_text(&crate::waituntil::probe_js_for(&wu_names, &do_token)),
+            capnp_text(&crate::waituntil::probe_js_for(&wu_names)),
             wu_bindings,
             capnp_text(&input.params.deny_outbound.service),
             capnp_text(&input.params.deny_outbound.entrypoint),
@@ -1606,6 +1622,9 @@ fn emit_tenant_worker(
         }
         let do_token =
             crate::waituntil::do_usage_token(&input.params.wfop_pepper, &input.tenant.tenant_id);
+        // #592: tenant-reachable modules carry only the token's
+        // SHA-256 hex (probe authorization), never the token.
+        let do_hash = crate::waituntil::do_usage_token_hash(&do_token);
         out.push_str(&format!(
             "        (name = {}, esModule = {}),\n        (name = {}, esModule = {}),\n",
             capnp_text(crate::waituntil::ENTRY_MODULE),
@@ -1613,11 +1632,11 @@ fn emit_tenant_worker(
                 &main,
                 &do_classes,
                 &other_classes,
-                &do_token,
+                &do_hash,
                 reqbody.is_some(),
             )),
             capnp_text(crate::waituntil::PRELUDE_MODULE),
-            capnp_text(&crate::waituntil::prelude_js(&do_token)),
+            capnp_text(&crate::waituntil::prelude_js()),
         ));
         if let Some(cfg) = reqbody {
             // #478: the capture module rides modules[2] only when

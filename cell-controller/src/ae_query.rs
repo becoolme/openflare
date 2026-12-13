@@ -929,6 +929,7 @@ mod tests {
             kind: AE_QUERY_KIND.into(),
             resource_key: String::new(),
             worker_id: String::new(),
+            tenant_id: None,
             expires_at: None,
             payload: serde_json::json!({"teamId":"t1","dataset":"weather","sql":"SELECT 1"}),
         }

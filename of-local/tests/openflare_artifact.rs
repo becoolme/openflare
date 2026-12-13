@@ -666,6 +666,56 @@ fn resealed_invalid_producer_identity_fails_before_output_summary() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("producer identity"));
 }
 
+// Admission must apply the same cron grammar and length bound the signed
+// desired state enforces, so a resealed artifact cannot smuggle an expression
+// the scheduler later rejects or interprets. Each case rebuilds the artifact
+// from a local dummy worker; no deployed endpoint or identity is involved.
+#[test]
+fn resealed_cron_expressions_must_match_the_desired_state_grammar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let out = tmp.path().join("artifact");
+    build(&worker, &out);
+    let manifest_bytes = fs::read(out.join("manifest.json")).unwrap();
+
+    let accepted = tmp.path().join("accepted-cron");
+    copy_dir(&out, &accepted);
+    let mut manifest: ArtifactManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    manifest.deployment.crons = vec![serde_json::json!({
+        "scheduleId": "cron:artifact-test:0",
+        "expression": "*/15 * * * *"
+    })];
+    reseal_manifest(&accepted, &mut manifest);
+    verify_openflare_artifact(&accepted).unwrap();
+
+    // A five-field expression whose minute list alone exceeds the desired
+    // state length bound, so only the cap rejects it.
+    let oversized = format!("{} * * * *", vec!["0"; 70].join(","));
+    assert!(oversized.len() > snapshot_protocol::compute_desired::MAX_CRON_EXPR_LEN);
+
+    for (case, expression) in [
+        ("wrong-field-count", "not a cron".to_string()),
+        ("oversized", oversized),
+        ("bad-minute", "60 * * * *".to_string()),
+        ("non-ascii", "*/15 * * * \u{6708}".to_string()),
+    ] {
+        let invalid = tmp.path().join(format!("invalid-cron-{case}"));
+        copy_dir(&out, &invalid);
+        let mut manifest: ArtifactManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        manifest.deployment.crons = vec![serde_json::json!({
+            "scheduleId": "cron:artifact-test:0",
+            "expression": expression
+        })];
+        reseal_manifest(&invalid, &mut manifest);
+        let err = verify_openflare_artifact(&invalid).unwrap_err();
+        assert!(
+            err.contains("deployment.crons[0].expression invalid"),
+            "{case}: {err}"
+        );
+    }
+}
+
 #[test]
 fn wrangler_default_bundling_produces_one_canonical_bundle_when_bundler_is_available() {
     let tmp = tempfile::tempdir().unwrap();

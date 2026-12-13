@@ -52,9 +52,10 @@ is never invented.
 are untrusted tenant text. Ingest neutralizes control characters before
 storage: NUL is dropped and every other C0/C1 control (including DEL) is
 replaced with its visible `\u{..}` escape. `\n` and `\t` are kept because
-exception stack traces are multi-line; the CLI renderers escape the remaining
-controls and indent continuation lines, so tenant text cannot forge a log line
-or send terminal escape sequences to an operator running `of logs` / `of dev`.
+exception stack traces are multi-line; the CLI renderers escape every
+remaining control, including `\n` and `\t`, so tenant text cannot forge a log
+line or send terminal escape sequences to an operator running `of logs` /
+`of dev`.
 
 ## Outcome and cron metadata
 
@@ -196,9 +197,14 @@ the bytes read, or null for a truncated unknown-length body). Reasons:
 `too_large`, `unsupported_content_type`, `read_error`, `read_timeout`,
 `mask_error`.
 
-Transport: the entry wrapper emits one structured console log
+Transport: the entry wrapper emits one structured console line
 carrying a per-worker token (derived from the host log pepper, so
-tenant code cannot forge it). The tail worker verifies the token,
+tenant code cannot forge it). The capture module binds the platform
+logger handle while it evaluates, which precedes tenant module
+evaluation in the rendered module order, so the carrier never goes
+through the tenant-visible `console.log` global: a tenant that
+replaces that global (at module load or later) cannot observe the
+carrier or read the token. The tail worker verifies the token,
 attaches the sanitized record to the outcome `meta`, and drops the
 carrier line itself. Head sampling and `invocationLogs=false` apply
 as usual: a dropped invocation or outcome record takes its captured

@@ -7,7 +7,10 @@ use axum::extract::Json;
 use axum::routing::{get, post};
 use axum::Router;
 use cell_controller::assign::{AssignedWorker, PodAssignment};
-use cell_controller::report::{Reporter, REPORT_SCHEMA_VERSION};
+use cell_controller::report::{
+    HttpReportIo, InstanceTarget, ReportIo, Reporter, MAX_INSTANCE_BYTES, MAX_SCRAPE_BYTES,
+    REPORT_SCHEMA_VERSION,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -209,4 +212,165 @@ async fn reporter_pushes_real_http_metrics_and_instances() {
     assert_eq!(second_usage["rowsRead"], 0, "{second_usage}");
     assert_eq!(second_usage["rowsWritten"], 0, "{second_usage}");
     assert_eq!(second_usage["activeSeconds"], 0.0, "{second_usage}");
+}
+
+// ======================= issue #598: bounded peer bodies =======================
+
+fn pod_io(base: &str) -> HttpReportIo {
+    HttpReportIo::new(
+        &[("pod-0".to_string(), base.to_string())],
+        "http://127.0.0.1:1",
+        "cell-1",
+        "token".into(),
+        None,
+        std::time::Duration::from_secs(5),
+    )
+    .unwrap()
+}
+
+fn instance_target() -> InstanceTarget {
+    InstanceTarget {
+        tenant_id: "team".into(),
+        worker_id: "team:w".into(),
+        name: "w".into(),
+        class_name: "Counter".into(),
+        class_key: "c".repeat(64),
+    }
+}
+
+/// Serve one request answering with a declared Content-Length far above the
+/// caller's cap, then hold the socket open without sending the body. A client
+/// that checks the cap up front answers immediately; one that buffers first
+/// blocks until its own timeout.
+async fn serve_declared_oversized(declared: usize) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut req = [0u8; 4096];
+        let _ = sock.read(&mut req).await;
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {declared}\r\n\r\n");
+        if sock.write_all(head.as_bytes()).await.is_err() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    });
+    format!("http://{addr}")
+}
+
+const BODY_CHUNK: usize = 8 * 1024;
+const BODY_OFFERED: usize = 64 * 1024 * 1024;
+
+/// Serve one request with an endless chunked body (no Content-Length), count
+/// the bytes the writer managed to push, and report when the writer stopped.
+async fn serve_chunked_overflow() -> (String, Arc<AtomicU64>, Arc<tokio::sync::Notify>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let written = Arc::new(AtomicU64::new(0));
+    let stopped = Arc::new(tokio::sync::Notify::new());
+    let written2 = written.clone();
+    let stopped2 = stopped.clone();
+    tokio::spawn(async move {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let Ok((mut sock, _)) = listener.accept().await else {
+            return;
+        };
+        let mut req = [0u8; 4096];
+        let _ = sock.read(&mut req).await;
+        let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\n\r\n";
+        if sock.write_all(head).await.is_err() {
+            stopped2.notify_one();
+            return;
+        }
+        let frame = format!("{BODY_CHUNK:x}\r\n");
+        let payload = vec![b'a'; BODY_CHUNK];
+        let mut sent = 0usize;
+        while sent < BODY_OFFERED {
+            let ok = sock.write_all(frame.as_bytes()).await.is_ok()
+                && sock.write_all(&payload).await.is_ok()
+                && sock.write_all(b"\r\n").await.is_ok();
+            if !ok {
+                break; // the controller closed the connection at the cap
+            }
+            sent += BODY_CHUNK;
+            written2.store(sent as u64, Ordering::SeqCst);
+        }
+        stopped2.notify_one();
+    });
+    (format!("http://{addr}"), written, stopped)
+}
+
+/// The reader must stop at the cap and drop the connection instead of
+/// buffering the whole (unbounded) body and checking its size afterwards.
+async fn assert_stopped_at_cap(written: &AtomicU64, stopped: &tokio::sync::Notify, cap: usize) {
+    tokio::time::timeout(std::time::Duration::from_secs(2), stopped.notified())
+        .await
+        .expect("controller must drop the oversized body early");
+    let sent = written.load(Ordering::SeqCst) as usize;
+    assert!(
+        sent >= cap,
+        "the peer should have filled the cap before the abort: {sent}"
+    );
+    // Kernel socket buffers can absorb a few MiB past the cap, so allow a
+    // wide margin; what matters is that the reader stopped far short of the
+    // offered stream instead of buffering all of it.
+    assert!(
+        sent < BODY_OFFERED / 2,
+        "body read ran past the cap: {sent} for cap {cap}"
+    );
+}
+
+/// Issue #598: `/metrics` used `resp.bytes()` first, so a compromised pod
+/// could make the controller buffer an arbitrary body. A chunked body (no
+/// Content-Length to preflight) must be cut at `MAX_SCRAPE_BYTES`.
+#[tokio::test]
+async fn scrape_stops_a_chunked_metrics_body_at_the_cap() {
+    let (base, written, stopped) = serve_chunked_overflow().await;
+    let err = pod_io(&base).scrape("pod-0").await.unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+    assert_stopped_at_cap(&written, &stopped, MAX_SCRAPE_BYTES).await;
+}
+
+/// A truthful Content-Length over the cap is refused before any body byte is
+/// read, so the error arrives without waiting for the peer.
+#[tokio::test]
+async fn scrape_refuses_a_declared_oversized_body_before_reading() {
+    let base = serve_declared_oversized(MAX_SCRAPE_BYTES + 1).await;
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        pod_io(&base).scrape("pod-0"),
+    )
+    .await
+    .expect("preflight rejection must be immediate")
+    .unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+}
+
+/// `read_instances` (per class from every tick) had the same buffering bug.
+#[tokio::test]
+async fn instances_refuse_a_declared_oversized_body_before_reading() {
+    let base = serve_declared_oversized(MAX_INSTANCE_BYTES + 1).await;
+    let err = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        pod_io(&base).instances("pod-0", &instance_target()),
+    )
+    .await
+    .expect("preflight rejection must be immediate")
+    .unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+}
+
+/// The alarm scan is the third per-class body; it must stop at the cap too.
+#[tokio::test]
+async fn alarms_stop_a_chunked_body_at_the_cap() {
+    let (base, written, stopped) = serve_chunked_overflow().await;
+    let err = pod_io(&base)
+        .alarms("pod-0", &instance_target())
+        .await
+        .unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+    assert_stopped_at_cap(&written, &stopped, MAX_INSTANCE_BYTES).await;
 }

@@ -87,6 +87,17 @@ pub async fn purge_dir_bounded(
     dir: &std::path::Path,
     max_files: usize,
 ) -> Result<PurgeOutcome, ProviderError> {
+    purge_dir_bounded_block(dir, max_files)
+}
+
+/// Synchronous core of [`purge_dir_bounded`] — the fs R2 purge runs
+/// it inside `spawn_blocking` while holding the bucket write gate
+/// (issue #593), so the gate's drain wait and the deletions share
+/// one blocking thread.
+pub(crate) fn purge_dir_bounded_block(
+    dir: &std::path::Path,
+    max_files: usize,
+) -> Result<PurgeOutcome, ProviderError> {
     let mut deleted = 0u64;
     loop {
         if deleted as usize >= max_files {

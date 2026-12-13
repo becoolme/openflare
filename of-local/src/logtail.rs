@@ -233,30 +233,33 @@ fn level_color(level: &str, color: bool) -> (&'static str, &'static str) {
     (c, if c.is_empty() { "" } else { "\x1b[0m" })
 }
 
-/// Escape terminal control characters in text that came off the wire.
-///
-/// The hub already neutralizes tenant controls at ingest, but `of logs`
-/// also renders control-plane tail records and talks to a peer over a
-/// socket. Escaping here is the last line of defense: ESC/BEL/CR and
-/// the C1 range become visible `\u{..}` escapes instead of acting on
-/// the terminal. `\n`/`\t` stay for the caller to place.
-fn escape_controls(s: &str) -> String {
+/// Escape control characters in record text before it reaches the
+/// operator's terminal. A Worker controls the bytes it logs (a Worker
+/// commonly logs request headers or bodies, so an end user of the
+/// deployed app controls them), and the host ingest keeps every control
+/// character except NUL. Written raw, those bytes drive the terminal:
+/// ESC starts CSI/OSC sequences that can move the cursor, rewrite the
+/// title, or set the clipboard (OSC 52), and a bare newline forges a
+/// second log line. Escape C0, DEL and the C1 range (which
+/// `char::is_control` covers) so one relayed record stays one visible
+/// line; the formatter's own color codes are added afterwards and are
+/// the only escape sequences in the output.
+pub(crate) fn escape_terminal_text(s: &str) -> String {
+    use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '\n' | '\t' => out.push(c),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+    for ch in s.chars() {
+        match ch {
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                // Writing to a String cannot fail.
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
             c => out.push(c),
         }
     }
     out
-}
-
-/// Keep a multi-line message (exception stack traces) readable while
-/// making sure an embedded line break can never forge a second
-/// `HH:MM:SS LEVEL ...` entry: continuation lines are indented.
-fn indent_continuation(s: &str) -> String {
-    s.replace('\n', "\n    ")
 }
 
 /// Human line: `HH:MM:SS.mmm LEVEL message` (local time via chrono —
@@ -270,14 +273,16 @@ pub fn format_record(r: &TailRecord, color: bool) -> String {
         })
         .unwrap_or_else(|| r.ts_ms.to_string());
     let (c, reset) = level_color(&r.level, color);
-    let lvl = format!("{c}{}{reset}", escape_controls(&r.level).to_uppercase());
-    let message = indent_continuation(&escape_controls(&r.message));
-    let mut line = format!("{ts} {lvl} {message}");
+    let lvl = format!(
+        "{c}{}{reset}",
+        escape_terminal_text(&r.level.to_uppercase())
+    );
+    let mut line = format!("{ts} {lvl} {}", escape_terminal_text(&r.message));
     if let Some(code) = &r.code {
-        line.push_str(&format!(" [{}]", escape_controls(code)));
+        line.push_str(&format!(" [{}]", escape_terminal_text(code)));
     }
     if let (Some(outcome), Some(status)) = (&r.outcome, r.status) {
-        line.push_str(&format!(" ({} {status})", escape_controls(outcome)));
+        line.push_str(&format!(" ({} {status})", escape_terminal_text(outcome)));
     }
     if r.truncated {
         line.push_str(" [truncated]");
@@ -393,31 +398,6 @@ mod tests {
     }
 
     #[test]
-    fn format_escapes_control_chars_and_indents_embedded_lines() {
-        // The hub neutralizes tenant text at ingest, but a hostile or
-        // older peer can still hand the client raw controls. They must
-        // never reach the terminal, and an embedded LF must not start a
-        // line that looks like a real record.
-        let mut r = record("before\x1b[2J\x07\r\n12:00:00.000 ERROR fake\tafter".into());
-        r.code = Some("c\x1b".into());
-        r.outcome = Some("o\r".into());
-        r.status = Some(500);
-        let line = format_record(&r, false);
-        assert!(!line.contains('\x1b'), "got: {line:?}");
-        assert!(!line.contains('\x07'), "got: {line:?}");
-        assert!(!line.contains('\r'), "got: {line:?}");
-        assert!(line.contains("\\u{1b}[2J"), "escape kept visible: {line:?}");
-        assert!(line.contains("c\\u{1b}"), "code escaped: {line:?}");
-        assert!(line.contains("o\\u{d}"), "outcome escaped: {line:?}");
-        let continuation = line.split('\n').nth(1).unwrap();
-        assert!(
-            continuation.starts_with("    "),
-            "forged line is indented: {line:?}"
-        );
-        assert!(line.contains('\t'), "tab preserved");
-    }
-
-    #[test]
     fn format_includes_level_message_and_flags() {
         let r = TailRecord {
             seq: 1,
@@ -440,6 +420,46 @@ mod tests {
         assert!(!line.contains('\x1b'));
         let colored = format_record(&r, true);
         assert!(colored.contains("\x1b[31m"));
+    }
+
+    #[test]
+    fn format_escapes_control_characters_in_remote_fields() {
+        // Exactly what a Worker can log: OSC (title/clipboard), CSI,
+        // BEL, CR (line spoof), DEL, C1 CSI and raw newline/tab.
+        let mut r = record("\u{1b}]0;title\u{7}\u{1b}[2Jx\rPROOF\u{9b}2J\u{7f}y\nz\tw".into());
+        r.level = "warn\u{1b}[31m".into();
+        r.code = Some("c\u{1b}[0m".into());
+        r.outcome = Some("o\u{1b}]52;c;ZXZpbA==\u{7}".into());
+        r.status = Some(200);
+
+        let line = format_record(&r, false);
+        assert!(
+            !line.chars().any(char::is_control),
+            "terminal control bytes must be escaped: {line:?}"
+        );
+        assert_eq!(line.lines().count(), 1, "one record, one line: {line:?}");
+        assert!(
+            line.contains("\\u{1b}]0;title\\u{7}\\u{1b}[2Jx\\rPROOF\\u{9b}2J\\u{7f}y\\nz\\tw"),
+            "message must stay visible as escapes: {line:?}"
+        );
+        assert!(line.contains("WARN\\u{1b}[31M"), "level: {line:?}");
+        assert!(line.contains("[c\\u{1b}[0m]"), "code: {line:?}");
+        assert!(
+            line.contains("(o\\u{1b}]52;c;ZXZpbA==\\u{7} 200)"),
+            "outcome: {line:?}"
+        );
+    }
+
+    #[test]
+    fn format_keeps_only_its_own_color_codes() {
+        let mut r = record("boom".into());
+        r.level = "warn".into();
+        let plain = format_record(&r, false);
+        assert!(!plain.contains('\x1b'));
+        let colored = format_record(&r, true);
+        // Exactly the level's own start + reset sequence.
+        assert_eq!(colored.matches('\x1b').count(), 2, "{colored:?}");
+        assert!(colored.contains("\x1b[33mWARN\x1b[0m"), "{colored:?}");
     }
 
     #[test]

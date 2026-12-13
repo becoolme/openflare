@@ -153,3 +153,29 @@ fn shipped_of_sql_example_config_validates() {
     assert_eq!(cfg.persistence.backend, "fs");
     assert!(cfg.persistence.fs.is_some());
 }
+
+#[test]
+fn tenant_attribution_is_inside_the_signature() {
+    let a = ServiceAuth::new(b"shared-secret".to_vec());
+    let body = br#"{"jobId":"job-1"}"#;
+    let pq = "/internal/dbs/abcdefghijklmnopqrstuvwxyz/export";
+    let token = a.sign_with_tenant("POST", pq, body, Some(0), Some(0), Some("tenant-a"));
+    let mut h = headers_with(&token, Some("0"), Some("0"));
+    h.insert("x-of-d1-tenant", HeaderValue::from_static("tenant-a"));
+    assert!(a.verify(&h, &Method::POST, pq, body));
+
+    // Tampering with the tenant or dropping it after signing both fail.
+    h.insert("x-of-d1-tenant", HeaderValue::from_static("tenant-b"));
+    assert!(!a.verify(&h, &Method::POST, pq, body));
+    h.remove("x-of-d1-tenant");
+    assert!(!a.verify(&h, &Method::POST, pq, body));
+
+    // Non-transfer legacy signing remains byte-compatible, but adding a
+    // tenant header afterwards must invalidate that legacy MAC as well.
+    let legacy = a.sign("POST", pq, body, Some(0), Some(0));
+    let h = headers_with(&legacy, Some("0"), Some("0"));
+    assert!(a.verify(&h, &Method::POST, pq, body));
+    let mut h = headers_with(&legacy, Some("0"), Some("0"));
+    h.insert("x-of-d1-tenant", HeaderValue::from_static("tenant-a"));
+    assert!(!a.verify(&h, &Method::POST, pq, body));
+}

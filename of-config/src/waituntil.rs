@@ -43,21 +43,28 @@
 //! * the probe socket is a host-private unix path; tenants get no
 //!   binding to `of-wu-probe` and no route onto its socket.
 //!
-//! DO metering (#462): the same prelude carries per-class
-//! cumulative counters (module-private; snapshot copies only, no
-//! reset export). SQL rows are exact cursor `rowsRead`/`rowsWritten`
-//! deltas, KV storage rows are per-key estimates, each `setAlarm`
-//! counts one row written, and requests are counted by kind
-//! (`http`/`rpc`/`alarm`/`wsUpgrade`/`wsMessagesIn`). The counters
-//! are keyed by DO class name only — never by DO instance. The
-//! aggregate probe serves them at `GET /of/do-usage` as
-//! `{workerId: {className: counters}}` for the current generation.
-//! Counter accessors require a per-tenant token derived from the
-//! host pepper (`do_usage_token`); tenant code importing the
-//! prelude by a computed specifier still cannot read, reset, or
-//! inflate the counters without it.
+//! DO metering (#462): the entry module carries per-class
+//! cumulative counters as module-private code (no exports at all,
+//! so tenant code importing the entry or the prelude by a computed
+//! specifier still cannot read, reset, or inflate them; snapshot
+//! copies only, no reset). SQL rows are exact cursor
+//! `rowsRead`/`rowsWritten` deltas, KV storage rows are per-key
+//! estimates, each `setAlarm` counts one row written, and requests
+//! are counted by kind (`http`/`rpc`/`alarm`/`wsUpgrade`/
+//! `wsMessagesIn`). The counters are keyed by DO class name only --
+//! never by DO instance. The aggregate probe serves them at
+//! `GET /of/do-usage` as `{workerId: {className: counters}}` for
+//! the current generation. No secret is baked into tenant-reachable
+//! module source: the per-tenant token (`do_usage_token`, derived
+//! from the host pepper) is rendered only into the aggregate
+//! probe's service-binding `props`, and each per-worker probe
+//! entrypoint carries only the token's SHA-256 hex
+//! (`do_usage_token_hash`) to authorize the binding call, so a
+//! tenant-constructed probe instance (whose `ctx.props` cannot
+//! carry the token preimage) still reads nothing.
 //!
-//! DO active seconds (#463): the same prelude keeps a per-instance
+//! DO active seconds (#463): the same entry-private metering keeps
+//! a per-instance
 //! busy counter (fetch/RPC/alarm/webSocketMessage/Close/Error and
 //! `ctx.waitUntil` registrations) and accumulates the union of
 //! busy wall-clock intervals into a per-class `activeSeconds`. Only
@@ -88,11 +95,15 @@ pub const PROBE_PATH: &str = "/of/waituntil";
 /// Request path for per-worker DO usage counters (#462), served by
 /// the aggregate probe on the same private socket.
 pub const DO_USAGE_PATH: &str = "/of/do-usage";
-/// Header carrying the DO-usage token from the aggregate probe to
-/// each worker's `OfWaituntilProbe` entrypoint (#462). Tenant code
-/// cannot reach the probe socket and does not know the token, so a
-/// tenant-constructed probe instance cannot read the counters.
-pub const DO_USAGE_HEADER: &str = "x-of-do-usage";
+/// Props key carrying the per-tenant DO-usage token from the
+/// aggregate probe's service-binding designator to each worker's
+/// `OfWaituntilProbe` entrypoint invocation (`ctx.props`) (#462).
+/// The token value itself is rendered only into the platform-owned
+/// probe worker's bindings -- never into tenant-reachable module
+/// source, which carries only its SHA-256 hex. Tenant code cannot
+/// reach the probe socket and cannot construct a probe instance
+/// whose props carry the token, so it cannot read the counters.
+pub const DO_USAGE_PROPS_KEY: &str = "ofDoUsageToken";
 /// Service-binding names on the probe worker, one per wrapped worker.
 pub const PROBE_BINDING_PREFIX: &str = "OF_WU_";
 
@@ -146,13 +157,89 @@ export function __makeCache(env) {
     },
   });
 }
-// DO metering (#462): per-class cumulative counters in module
-// scope. Never exported as a mutable object — entry code gets a
-// deep-copied snapshot via __doUsage(token) and there is no reset.
-// Accessors require the per-tenant token baked into the prelude by
-// `prelude_js` (placeholder = unarmed, legacy renders).
-const __DO_TOKEN = "__OF_DO_TOKEN__";
-const __DO_TOKEN_UNARMED = "__OF_DO_TOKEN_UNARMED__";
+export function __wrapCtx(ctx, env) {
+  if (ctx === null || ctx === undefined) {
+    return ctx;
+  }
+  if (env && env.OF_CACHE_CTL && (ctx.cache === undefined || ctx.cache === null)) {
+    try {
+      Object.defineProperty(ctx, "cache", {
+        value: __makeCache(env),
+        configurable: true,
+        writable: false,
+      });
+    } catch (e) {}
+  }
+  if (typeof ctx.waitUntil !== "function") {
+    return ctx;
+  }
+  if (ctx.waitUntil[__WRAPPED] === true) return ctx;
+  const orig = ctx.waitUntil;
+  const w = function (p) {
+    __track(p);
+    return orig.call(ctx, p);
+  };
+  w[__WRAPPED] = true;
+  try {
+    Object.defineProperty(ctx, "waitUntil", {
+      value: w,
+      configurable: true,
+      writable: true,
+    });
+  } catch {
+    __failed = true;
+    return ctx;
+  }
+  // Fail closed: frozen/non-extensible/exotic objects may swallow the
+  // write — if the read-back is not ours, accounting is not trusted.
+  if (ctx.waitUntil !== w) __failed = true;
+  return ctx;
+}
+// SW-syntax interpose: record fetch/scheduled/queue listener
+// registrations so the fallback default export can dispatch to them
+// (a module-mode default export shadows addEventListener listeners,
+// so the wrapper must invoke them itself).
+const __listeners = {};
+const __origAdd = globalThis.addEventListener;
+if (typeof __origAdd === "function") {
+  globalThis.addEventListener = function (type, handler, ...rest) {
+    if (type === "fetch" || type === "scheduled" || type === "queue") {
+      const orig = typeof handler === "function"
+        ? handler
+        : (handler !== null && typeof handler === "object" && typeof handler.handleEvent === "function")
+          ? (ev) => handler.handleEvent(ev)
+          : undefined;
+      if (orig !== undefined) (__listeners[type] ??= []).push(orig);
+    }
+    return __origAdd.call(this, type, handler, ...rest);
+  };
+}
+export function __listenersOf(t) { return __listeners[t] ?? []; }
+"#;
+
+/// DO metering code emitted at the top of the entry module
+/// (`of-wu-entry.mjs`) as module-private code (see the block
+/// header). It is not exported from any module, so tenant code
+/// cannot call it; the entry wrappers and probe invoke it with
+/// platform-fixed arguments. `__OF_DO_USAGE_TOKEN_HASH__` is
+/// replaced with the quoted SHA-256 hex of the per-tenant
+/// DO-usage token when the entry is rendered (see
+/// [`do_usage_token_hash`]).
+pub const DO_METERING_JS: &str = r#"
+// DO metering (#462/#463): per-class cumulative counters and
+// per-instance busy tracking. Emitted at the top of the entry
+// module as module-private code: nothing here is exported, so
+// tenant code (which reaches this module only through its
+// exported classes and default export) cannot import these
+// helpers, read the counters, or inflate them. Entry wrappers
+// call them with platform-fixed arguments. No secret is baked
+// into tenant-reachable source: the per-tenant DO-usage token
+// lives only in the aggregate probe's service-binding props
+// (rendered by capnp.rs), and this block carries only its
+// SHA-256 hex (__DO_USAGE_TOKEN_HASH) to authorize the probe
+// (`__doUsageAuthorized` below; the props key is
+// `ofDoUsageToken`, see DO_USAGE_PROPS_KEY in waituntil.rs).
+const __DO_USAGE_TOKEN_HASH = "__OF_DO_USAGE_TOKEN_HASH__";
 const __doCounters = new Map();
 const __doStorageSeen = new WeakSet();
 const __doSqlSeen = new WeakSet();
@@ -160,7 +247,6 @@ const __doCursorSeen = new WeakSet();
 const __doCursorLast = new WeakMap();
 const __doIterSeen = new WeakSet();
 const __doAcceptSeen = new WeakSet();
-function __doOk(t) { return __DO_TOKEN === __DO_TOKEN_UNARMED || t === __DO_TOKEN; }
 function __doFor(name) {
   let c = __doCounters.get(name);
   if (!c) {
@@ -179,12 +265,12 @@ function __doFor(name) {
   }
   return c;
 }
-export function __doEnsure(t, name) {
-  if (!__doOk(t) || typeof name !== "string" || !name) return;
+function __doEnsure(name) {
+  if (typeof name !== "string" || !name) return;
   __doFor(name);
 }
-export function __doRequest(t, name, kind) {
-  if (!__doOk(t) || typeof name !== "string" || !name) return;
+function __doRequest(name, kind) {
+  if (typeof name !== "string" || !name) return;
   const c = __doFor(name);
   if (kind === "http") c.requests.http += 1;
   else if (kind === "rpc") c.requests.rpc += 1;
@@ -192,12 +278,11 @@ export function __doRequest(t, name, kind) {
   else if (kind === "wsUpgrade") c.requests.wsUpgrade += 1;
   else if (kind === "wsMessagesIn") c.requests.wsMessagesIn += 1;
 }
-export function __doWsUpgrades(t, name) {
-  if (!__doOk(t) || typeof name !== "string") return 0;
+function __doWsUpgrades(name) {
+  if (typeof name !== "string") return 0;
   return __doFor(name).requests.wsUpgrade;
 }
-export function __doUsage(t) {
-  if (!__doOk(t)) return {};
+function __doUsage() {
   const out = Object.create(null);
   for (const [name, c] of __doCounters) {
     out[name] = {
@@ -219,6 +304,18 @@ export function __doUsage(t) {
     };
   }
   return out;
+}
+async function __doUsageAuthorized(inst) {
+  try {
+    if (!__DO_USAGE_TOKEN_HASH) return false;
+    const props = inst && inst.ctx ? inst.ctx.props : null;
+    const tok = props && typeof props.ofDoUsageToken === "string" ? props.ofDoUsageToken : "";
+    if (!tok) return false;
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(tok));
+    let hex = "";
+    for (const b of new Uint8Array(digest)) hex += b.toString(16).padStart(2, "0");
+    return hex === __DO_USAGE_TOKEN_HASH;
+  } catch (e) { return false; }
 }
 // DO active seconds (#463): approximate billable active duration.
 // Per instance a busy counter is incremented when fetch, an RPC
@@ -324,8 +421,8 @@ function __doLiveActiveSeconds(cls) {
   }
   return extra;
 }
-export function __doBind(t, cls, self, ctx) {
-  if (!__doOk(t) || typeof cls !== "string" || !cls) return;
+function __doBind(cls, self, ctx) {
+  if (typeof cls !== "string" || !cls) return;
   let st = null;
   try { st = __doBusyByKey.get(ctx); } catch (e) {}
   if (!st) st = __doStateForKey(ctx, cls);
@@ -333,17 +430,16 @@ export function __doBind(t, cls, self, ctx) {
     try { __doBusyByKey.set(self, st); } catch (e) {}
   }
 }
-export function __doActiveStart(t, cls, self) {
-  if (!__doOk(t) || typeof cls !== "string" || !cls) return;
+function __doActiveStart(cls, self) {
+  if (typeof cls !== "string" || !cls) return;
   __doBusyInc(__doStateForSelf(cls, self));
 }
-export function __doActiveEnd(t, cls, self) {
-  if (!__doOk(t) || typeof cls !== "string" || !cls) return;
+function __doActiveEnd(cls, self) {
+  if (typeof cls !== "string" || !cls) return;
   const st = __doLookupState(self);
   if (st) __doBusyDec(st);
 }
-export function __doActiveCall(t, cls, self, fn) {
-  if (!__doOk(t)) return fn();
+function __doActiveCall(cls, self, fn) {
   const st = __doStateForSelf(cls, self);
   __doBusyInc(st);
   let r;
@@ -553,7 +649,7 @@ const __DO_LIFECYCLE = new Set(["constructor", "fetch", "alarm", "webSocketMessa
 // prototype methods, stopping at the DurableObject base prototype
 // (passed by the entry module) and excluding lifecycle handlers
 // counted separately (fetch/alarm/webSocket*).
-export function __doRpcNames(Cls, baseProto) {
+function __doRpcNames(Cls, baseProto) {
   const out = [];
   const seen = new Set();
   const skip = __DO_LIFECYCLE;
@@ -570,100 +666,54 @@ export function __doRpcNames(Cls, baseProto) {
   }
   return out;
 }
-export function __wrapCtx(ctx, env, className, token) {
-  if (ctx === null || ctx === undefined) {
-    return ctx;
-  }
-  // #462: DO storage/request metering for a known DO class. Runs
-  // before the waitUntil early-return so a ctx without waitUntil
-  // still gets its storage wrapped, and before the tenant
-  // constructor body sees ctx (the subclass passes the real ctx).
-  let __doActiveCtxState = null;
-  if (typeof className === "string" && className && __doOk(token)) {
-    const __c = __doFor(className);
-    // #463: per-instance busy state keyed by this ctx; the wrapped
-    // waitUntil below increments it until the promise settles.
-    __doActiveCtxState = __doStateForKey(ctx, className);
-    try {
-      const __st = ctx.storage;
-      if (__st) __doWrapStorage(__st, __c);
-    } catch (e) {}
-    try {
-      if (!__doAcceptSeen.has(ctx)) {
-        __doAcceptSeen.add(ctx);
-        const __origAccept = ctx.acceptWebSocket;
-        if (typeof __origAccept === "function") {
-          __doReplace(ctx, "acceptWebSocket", function (...a) {
-            __c.requests.wsUpgrade += Array.isArray(a[0]) ? (a[0].length || 1) : 1;
-            return __origAccept.apply(ctx, a);
-          });
-        }
-      }
-    } catch (e) {}
-  }
-  if (env && env.OF_CACHE_CTL && (ctx.cache === undefined || ctx.cache === null)) {
-    try {
-      Object.defineProperty(ctx, "cache", {
-        value: __makeCache(env),
-        configurable: true,
-        writable: false,
-      });
-    } catch (e) {}
-  }
-  if (typeof ctx.waitUntil !== "function") {
-    return ctx;
-  }
-  if (ctx.waitUntil[__WRAPPED] === true) return ctx;
-  const orig = ctx.waitUntil;
-  const w = function (p) {
-    __track(p);
-    if (__doActiveCtxState) {
-      __doBusyInc(__doActiveCtxState);
-      try {
-        Promise.resolve(p).then(
-          () => __doBusyDec(__doActiveCtxState),
-          () => __doBusyDec(__doActiveCtxState)
-        );
-      } catch (e) { __doBusyDec(__doActiveCtxState); }
-    }
-    return orig.call(ctx, p);
-  };
-  w[__WRAPPED] = true;
+const __doCtxSeen = new WeakSet();
+// Entry-side ctx wrapping for a DO class: the prelude wrapper
+// (waitUntil counting + cache facade) runs first, then storage
+// and acceptWebSocket wrapping and busy tracking install here,
+// all before the tenant DO constructor body sees ctx (the entry
+// subclass passes this result to super()).
+function __doWrapCtx(ctx, env, className) {
+  const __wrappedCtx = __wrapCtx(ctx, env);
+  if (__wrappedCtx === null || __wrappedCtx === undefined) return __wrappedCtx;
+  if (typeof __wrappedCtx !== "object" && typeof __wrappedCtx !== "function") return __wrappedCtx;
+  if (typeof className !== "string" || !className) return __wrappedCtx;
+  const __c = __doFor(className);
+  const __st = __doStateForKey(__wrappedCtx, className);
   try {
-    Object.defineProperty(ctx, "waitUntil", {
-      value: w,
-      configurable: true,
-      writable: true,
-    });
-  } catch {
-    __failed = true;
-    return ctx;
-  }
-  // Fail closed: frozen/non-extensible/exotic objects may swallow the
-  // write — if the read-back is not ours, accounting is not trusted.
-  if (ctx.waitUntil !== w) __failed = true;
-  return ctx;
-}
-// SW-syntax interpose: record fetch/scheduled/queue listener
-// registrations so the fallback default export can dispatch to them
-// (a module-mode default export shadows addEventListener listeners,
-// so the wrapper must invoke them itself).
-const __listeners = {};
-const __origAdd = globalThis.addEventListener;
-if (typeof __origAdd === "function") {
-  globalThis.addEventListener = function (type, handler, ...rest) {
-    if (type === "fetch" || type === "scheduled" || type === "queue") {
-      const orig = typeof handler === "function"
-        ? handler
-        : (handler !== null && typeof handler === "object" && typeof handler.handleEvent === "function")
-          ? (ev) => handler.handleEvent(ev)
-          : undefined;
-      if (orig !== undefined) (__listeners[type] ??= []).push(orig);
+    const __storage = __wrappedCtx.storage;
+    if (__storage) __doWrapStorage(__storage, __c);
+  } catch (e) {}
+  try {
+    if (!__doAcceptSeen.has(__wrappedCtx)) {
+      __doAcceptSeen.add(__wrappedCtx);
+      const __origAccept = __wrappedCtx.acceptWebSocket;
+      if (typeof __origAccept === "function") {
+        __doReplace(__wrappedCtx, "acceptWebSocket", function (...a) {
+          __c.requests.wsUpgrade += Array.isArray(a[0]) ? (a[0].length || 1) : 1;
+          return __origAccept.apply(__wrappedCtx, a);
+        });
+      }
     }
-    return __origAdd.call(this, type, handler, ...rest);
-  };
+  } catch (e) {}
+  try {
+    if (!__doCtxSeen.has(__wrappedCtx) && typeof __wrappedCtx.waitUntil === "function") {
+      __doCtxSeen.add(__wrappedCtx);
+      const __origWU = __wrappedCtx.waitUntil;
+      const __wu = function (p) {
+        __doBusyInc(__st);
+        try {
+          Promise.resolve(p).then(
+            () => __doBusyDec(__st),
+            () => __doBusyDec(__st)
+          );
+        } catch (e) { __doBusyDec(__st); }
+        return __origWU.call(__wrappedCtx, p);
+      };
+      __doReplace(__wrappedCtx, "waitUntil", __wu);
+    }
+  } catch (e) {}
+  return __wrappedCtx;
 }
-export function __listenersOf(t) { return __listeners[t] ?? []; }
 "#;
 
 fn js_str(s: &str) -> String {
@@ -672,9 +722,13 @@ fn js_str(s: &str) -> String {
 
 /// Per-tenant DO-usage capability token (#462): hex SHA-256 of the
 /// host pepper and tenant id. The pepper is host-process secret
-/// material (never handed to tenant code), so a tenant importing
-/// the prelude cannot derive the token. Deterministic for a given
-/// pepper + tenant, so renders stay reproducible.
+/// material (never handed to tenant code), so a tenant cannot
+/// derive the token. Deterministic for a given pepper + tenant, so
+/// renders stay reproducible. The token is rendered only into the
+/// aggregate probe worker's service-binding `props`
+/// ([`DO_USAGE_PROPS_KEY`]); it is never baked into tenant-reachable
+/// module source, where `Function.prototype.toString()` on any
+/// exported wrapper could otherwise extract it.
 pub fn do_usage_token(pepper: &str, tenant_id: &str) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(
@@ -682,14 +736,22 @@ pub fn do_usage_token(pepper: &str, tenant_id: &str) -> String {
     ))
 }
 
-/// The prelude with the per-tenant DO-usage token baked in. An
-/// empty token leaves the `__OF_DO_TOKEN__` placeholder, which the
-/// prelude treats as unarmed (legacy/direct `entry_js` renders).
-pub fn prelude_js(token: &str) -> String {
-    if token.is_empty() {
-        return PRELUDE_JS.to_string();
-    }
-    PRELUDE_JS.replace("\"__OF_DO_TOKEN__\"", &js_str(token))
+/// Hex SHA-256 of a DO-usage token: the only token-derived value
+/// rendered into tenant-reachable source (the per-worker probe
+/// entrypoint, via [`DO_METERING_JS`]). The hash lets the probe
+/// authorize the aggregate binding call (whose `ctx.props` carry
+/// the token) without exposing a usable preimage: knowing the hash
+/// does not let tenant code present the token.
+pub fn do_usage_token_hash(token: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(token.as_bytes()))
+}
+
+/// The prelude module source. It carries no per-tenant secret and
+/// no DO counters (those live module-privately in the entry, see
+/// [`DO_METERING_JS`]), so it is identical for every render.
+pub fn prelude_js() -> String {
+    PRELUDE_JS.to_string()
 }
 
 /// The per-worker wrapper entry module. `main` is the tenant's
@@ -697,26 +759,29 @@ pub fn prelude_js(token: &str) -> String {
 /// locally-defined DO + workflow entrypoint class names that need a
 /// ctx-wrapping subclass re-exported under the same name. Every
 /// listed class is treated as a DO class for #462 metering and the
-/// DO-usage token is empty (prelude unarmed) — production renders
-/// use [`entry_js_do`] with the per-tenant token.
+/// DO-usage token hash is empty (the probe then refuses every
+/// usage read, fail closed) -- production renders use
+/// [`entry_js_do`] with [`do_usage_token_hash`] of the per-tenant
+/// token.
 pub fn entry_js(main: &str, classes: &[String]) -> String {
     entry_js_do(main, classes, &[], "")
 }
 
 /// [`entry_js`] split by class kind: `do_classes` get DO metering
-/// (storage wrapping in `__wrapCtx`, fetch/alarm/webSocketMessage
+/// (storage wrapping in `__doWrapCtx`, fetch/alarm/webSocketMessage
 /// and RPC counting on the subclass prototype); `other_classes`
 /// (workflow entrypoints defined on this worker) keep the legacy
 /// ctx/alarm wrapping only, so workflow-engine storage traffic is
-/// not attributed to a DO class. `token` is the per-tenant
-/// DO-usage token from [`do_usage_token`].
+/// not attributed to a DO class. `do_usage_hash` is
+/// [`do_usage_token_hash`] of the per-tenant token from
+/// [`do_usage_token`] -- the hash only, never the token itself.
 pub fn entry_js_do(
     main: &str,
     do_classes: &[String],
     other_classes: &[String],
-    token: &str,
+    do_usage_hash: &str,
 ) -> String {
-    entry_js_do_body(main, do_classes, other_classes, token, false)
+    entry_js_do_body(main, do_classes, other_classes, do_usage_hash, false)
 }
 
 /// [`entry_js_do`] with opt-in request body capture (#478): when
@@ -731,15 +796,15 @@ pub fn entry_js_do_body(
     main: &str,
     do_classes: &[String],
     other_classes: &[String],
-    token: &str,
+    do_usage_hash: &str,
     reqbody: bool,
 ) -> String {
-    let token_js = js_str(token);
+    let hash_js = js_str(do_usage_hash);
     let spec = format!("./{main}");
-    let mut out = String::with_capacity(PRELUDE_JS.len() + 1024);
+    let mut out = String::with_capacity(DO_METERING_JS.len() + 1024);
     out.push_str("// of platform waitUntil wrapper (MIG-12) — modules[0] entry.\n");
     out.push_str(&format!(
-        "import {{ __track, __pending, __alarmStart, __alarmEnd, __alarmsPending, __wrapCtx, __wrapFailed, __listenersOf, __doEnsure, __doRequest, __doWsUpgrades, __doUsage, __doRpcNames, __doBind, __doActiveStart, __doActiveEnd, __doActiveCall }} from {};\n",
+        "import {{ __track, __pending, __alarmStart, __alarmEnd, __alarmsPending, __wrapCtx, __wrapFailed, __listenersOf }} from {};\n",
         js_str(&format!("./{PRELUDE_MODULE}"))
     ));
     out.push_str("import { WorkerEntrypoint, DurableObject } from \"cloudflare:workers\";\n");
@@ -750,6 +815,11 @@ pub fn entry_js_do_body(
         ));
     }
     out.push_str(&format!("import * as __user from {};\n", js_str(&spec)));
+    // DO counters/busy tracking live here, module-privately in the
+    // entry (not exported, not in the prelude): tenant code reaches
+    // this module only through its exports, whose platform wrappers
+    // call the metering helpers with fixed arguments.
+    out.push_str(&DO_METERING_JS.replace("\"__OF_DO_USAGE_TOKEN_HASH__\"", &hash_js));
     let capture_helpers = if reqbody {
         "async function __captureFetch(a) {\n  try { __ofEmitRequestBody(await __ofCaptureRequestBody(a[0])); } catch (_) {}\n}\nfunction __wrapFetchHandler(fn, t) {\n  return async function (...a) {\n    if (a.length >= 3) a[2] = __wrapCtx(a[2], a[1]);\n    await __captureFetch(a);\n    return fn.apply(t, a);\n  };\n}\n"
     } else {
@@ -835,14 +905,20 @@ export default __wrapDefault(__user.default);
         .replace("__FETCH_WRAPPER__", fetch_wrapper),
     );
     out.push_str(&format!("export * from {};\n", js_str(&spec)));
+    // The DO-usage path is authorized by __doUsageAuthorized,
+    // which checks the token carried in this invocation's
+    // service-binding props against its SHA-256 hash (baked into
+    // DO_METERING_JS above). No token literal appears here, so
+    // Function.prototype.toString() on this fetch reveals only
+    // the hash constant in the metering block.
     out.push_str(&format!(
-        "export class {PROBE_ENTRYPOINT} extends WorkerEntrypoint {{\n  fetch(req) {{\n    let __path = \"\";\n    let __tok = \"\";\n    try {{ __path = new URL(req && req.url || \"\").pathname; }} catch (e) {{}}\n    try {{ __tok = (req && req.headers && req.headers.get(\"{DO_USAGE_HEADER}\")) || \"\"; }} catch (e) {{}}\n    if (__path === \"{DO_USAGE_PATH}\") {{\n      const __want = {token_js};\n      if (__want !== \"\" && __tok !== __want) return Response.json({{ usage: {{}} }});\n      return Response.json({{ usage: __doUsage({token_js}) }});\n    }}\n    return Response.json({{ pending: __pending(), alarms: __alarmsPending(), wrapped: __wrapped && !__wrapFailed() }});\n  }}\n}}\n"
+        "export class {PROBE_ENTRYPOINT} extends WorkerEntrypoint {{\n  async fetch(req) {{\n    let __path = \"\";\n    try {{ __path = new URL(req && req.url || \"\").pathname; }} catch (e) {{}}\n    if (__path === \"{DO_USAGE_PATH}\") {{\n      if (!await __doUsageAuthorized(this)) return Response.json({{ usage: {{}} }});\n      return Response.json({{ usage: __doUsage() }});\n    }}\n    return Response.json({{ pending: __pending(), alarms: __alarmsPending(), wrapped: __wrapped && !__wrapFailed() }});\n  }}\n}}\n"
     ));
     let mut idx = 0usize;
     for class in do_classes {
         let i = idx;
         idx += 1;
-        out.push_str(&do_class_js(i, class, &token_js));
+        out.push_str(&do_class_js(i, class));
     }
     for class in other_classes {
         let i = idx;
@@ -856,76 +932,79 @@ export default __wrapDefault(__user.default);
 }
 
 /// Generated subclass + prototype metering installs for one DO
-/// class (#462). `token_js` is the already-quoted token literal.
-/// Lifecycle/RPC wrappers are assigned on the subclass prototype
-/// before the export, so workerd's RPC/alarm/WebSocket dispatch
-/// (which resolves methods on the exported class) hits them.
-fn do_class_js(i: usize, class: &str, token_js: &str) -> String {
+/// class (#462). The metering helpers are module-private in the
+/// entry (see [`DO_METERING_JS`]) and take only the class key --
+/// no token literal appears in this generated code, so
+/// `Function.prototype.toString()` on any wrapper reveals no
+/// secret. Lifecycle/RPC wrappers are assigned on the subclass
+/// prototype before the export, so workerd's
+/// RPC/alarm/WebSocket dispatch (which resolves methods on the
+/// exported class) hits them.
+fn do_class_js(i: usize, class: &str) -> String {
     let key = js_str(class);
     const TMPL: &str = r#"const __WU__IDX__ = typeof __user[__KEY__] === "function"
   ? class extends __user[__KEY__] {
       constructor(ctx, env, ...rest) {
-        super(__wrapCtx(ctx, env, __KEY__, __TOKEN__), env, ...rest);
-        __doBind(__TOKEN__, __KEY__, this, ctx);
+        super(__doWrapCtx(ctx, env, __KEY__), env, ...rest);
+        __doBind(__KEY__, this, ctx);
       }
     }
   : __user[__KEY__];
 if (typeof __WU__IDX__ === "function" && __WU__IDX__ !== __user[__KEY__]) {
-  __doEnsure(__TOKEN__, __KEY__);
+  __doEnsure(__KEY__);
   const __t__IDX__ = __user[__KEY__].prototype;
   if (typeof __t__IDX__.fetch === "function") {
     const __origFetch__IDX__ = __t__IDX__.fetch;
     __WU__IDX__.prototype.fetch = async function (...a) {
-      __doRequest(__TOKEN__, __KEY__, "http");
-      __doActiveStart(__TOKEN__, __KEY__, this);
+      __doRequest(__KEY__, "http");
+      __doActiveStart(__KEY__, this);
       try {
-        const __wsBefore__IDX__ = __doWsUpgrades(__TOKEN__, __KEY__);
+        const __wsBefore__IDX__ = __doWsUpgrades(__KEY__);
         const __r__IDX__ = await __origFetch__IDX__.apply(this, a);
-        if (__r__IDX__ && __r__IDX__.status === 101 && __doWsUpgrades(__TOKEN__, __KEY__) === __wsBefore__IDX__) __doRequest(__TOKEN__, __KEY__, "wsUpgrade");
+        if (__r__IDX__ && __r__IDX__.status === 101 && __doWsUpgrades(__KEY__) === __wsBefore__IDX__) __doRequest(__KEY__, "wsUpgrade");
         return __r__IDX__;
-      } finally { __doActiveEnd(__TOKEN__, __KEY__, this); }
+      } finally { __doActiveEnd(__KEY__, this); }
     };
   }
   if (typeof __t__IDX__.alarm === "function") {
     const __origAlarm__IDX__ = __t__IDX__.alarm;
     __WU__IDX__.prototype.alarm = async function (...a) {
-      __doRequest(__TOKEN__, __KEY__, "alarm");
-      __doActiveStart(__TOKEN__, __KEY__, this);
+      __doRequest(__KEY__, "alarm");
+      __doActiveStart(__KEY__, this);
       __alarmStart();
-      try { return await __origAlarm__IDX__.apply(this, a); } finally { __alarmEnd(); __doActiveEnd(__TOKEN__, __KEY__, this); }
+      try { return await __origAlarm__IDX__.apply(this, a); } finally { __alarmEnd(); __doActiveEnd(__KEY__, this); }
     };
   }
   if (typeof __t__IDX__.webSocketMessage === "function") {
     const __origWsMsg__IDX__ = __t__IDX__.webSocketMessage;
     __WU__IDX__.prototype.webSocketMessage = function (...a) {
-      __doRequest(__TOKEN__, __KEY__, "wsMessagesIn");
-      return __doActiveCall(__TOKEN__, __KEY__, this, () => __origWsMsg__IDX__.apply(this, a));
+      __doRequest(__KEY__, "wsMessagesIn");
+      return __doActiveCall(__KEY__, this, () => __origWsMsg__IDX__.apply(this, a));
     };
   }
   if (typeof __t__IDX__.webSocketClose === "function") {
     const __origWsClose__IDX__ = __t__IDX__.webSocketClose;
     __WU__IDX__.prototype.webSocketClose = function (...a) {
-      return __doActiveCall(__TOKEN__, __KEY__, this, () => __origWsClose__IDX__.apply(this, a));
+      return __doActiveCall(__KEY__, this, () => __origWsClose__IDX__.apply(this, a));
     };
   }
   if (typeof __t__IDX__.webSocketError === "function") {
     const __origWsError__IDX__ = __t__IDX__.webSocketError;
     __WU__IDX__.prototype.webSocketError = function (...a) {
-      return __doActiveCall(__TOKEN__, __KEY__, this, () => __origWsError__IDX__.apply(this, a));
+      return __doActiveCall(__KEY__, this, () => __origWsError__IDX__.apply(this, a));
     };
   }
   for (const __m__IDX__ of __doRpcNames(__user[__KEY__], DurableObject.prototype)) {
     const __orig__IDX__ = __t__IDX__[__m__IDX__];
     __WU__IDX__.prototype[__m__IDX__] = function (...a) {
-      __doRequest(__TOKEN__, __KEY__, "rpc");
-      return __doActiveCall(__TOKEN__, __KEY__, this, () => __orig__IDX__.apply(this, a));
+      __doRequest(__KEY__, "rpc");
+      return __doActiveCall(__KEY__, this, () => __orig__IDX__.apply(this, a));
     };
   }
 }
 export { __WU__IDX__ as __CLASSNAME__ };
 "#;
     TMPL.replace("__IDX__", &i.to_string())
-        .replace("__TOKEN__", token_js)
         .replace("__KEY__", &key)
         .replace("__CLASSNAME__", class)
 }
@@ -940,15 +1019,17 @@ pub fn probe_js(binding_names: &[String]) -> String {
         .iter()
         .map(|b| (b.clone(), b.clone()))
         .collect();
-    probe_js_for(&pairs, "")
+    probe_js_for(&pairs)
 }
 
 /// [`probe_js`] with real worker ids: `bindings` are
 /// `(service-binding name, workerId)` pairs in fan-out order. The
 /// `/of/do-usage` path (#462) merges each worker's counters keyed
-/// by workerId; the waitUntil path is unchanged. `token` is the
-/// per-tenant DO-usage token forwarded to each worker entrypoint.
-pub fn probe_js_for(bindings: &[(String, String)], token: &str) -> String {
+/// by workerId; the waitUntil path is unchanged. This probe module
+/// carries no token: authorization rides the service-binding
+/// `props` rendered into each binding designator by capnp.rs, so
+/// the token never appears in any worker module source.
+pub fn probe_js_for(bindings: &[(String, String)]) -> String {
     let mut targets = String::from("[");
     let mut workers = String::from("[");
     for (i, (b, w)) in bindings.iter().enumerate() {
@@ -961,14 +1042,7 @@ pub fn probe_js_for(bindings: &[(String, String)], token: &str) -> String {
     }
     targets.push(']');
     workers.push(']');
-    let usage_init = if token.is_empty() {
-        String::from("signal: AbortSignal.timeout(1500)")
-    } else {
-        format!(
-            "signal: AbortSignal.timeout(1500), headers: {{ \"{DO_USAGE_HEADER}\": {} }}",
-            js_str(token)
-        )
-    };
+    let usage_init = "signal: AbortSignal.timeout(1500)";
     format!(
         "// of platform waitUntil aggregate probe (MIG-12). No tenant\n// bindings, deny-all globalOutbound — platform-only by construction.\nconst __TARGETS = {targets};\nconst __WORKERS = {workers};\nexport default {{\n  async fetch(req, env) {{\n    let __path = \"\";\n    try {{ __path = new URL(req.url).pathname; }} catch (e) {{}}\n    if (__path === \"{DO_USAGE_PATH}\") {{\n      const uout = Object.create(null);\n      await Promise.all(__TARGETS.map(async (k, i) => {{\n        const worker = __WORKERS[i] || k;\n        try {{\n          const r = await env[k].fetch(\"http://of-wu{DO_USAGE_PATH}\", {{ {usage_init} }});\n          const j = await r.json();\n          if (!r.ok || j === null || typeof j !== \"object\" || j.usage === null || typeof j.usage !== \"object\") {{ uout[worker] = {{}}; return; }}\n          uout[worker] = j.usage;\n        }} catch (e) {{ uout[worker] = {{}}; }}\n      }}));\n      return Response.json(uout);\n    }}\n    const out = {{ pending: 0, alarms: 0, failed: 0 }};\n    await Promise.all(__TARGETS.map(async (k) => {{\n      try {{\n        const r = await env[k].fetch(\"http://of-wu{PROBE_PATH}\", {{\n          signal: AbortSignal.timeout(1500),\n        }});\n        const j = await r.json();\n        if (!r.ok || typeof j.pending !== \"number\" || j.wrapped === false) {{\n          out.failed += 1;\n          return;\n        }}\n        out.pending += j.pending;\n        out.alarms += typeof j.alarms === \"number\" ? j.alarms : 0;\n      }} catch {{\n        out.failed += 1;\n      }}\n    }}));\n    return Response.json(out);\n  }},\n}};\n"
     )
@@ -1043,7 +1117,7 @@ mod tests {
         let js = entry_js("index.js", &["Counter".to_string()]);
         assert!(!js.contains("new Proxy(ctx"));
         assert!(js.contains("wrapped: __wrapped && !__wrapFailed()"));
-        assert!(js.contains("super(__wrapCtx(ctx, env, \"Counter\", \"\"), env, ...rest)"));
+        assert!(js.contains("super(__doWrapCtx(ctx, env, \"Counter\"), env, ...rest)"));
         // Workers Cache façade: attached in place when the worker carries
         // the platform cache-control binding.
         assert!(PRELUDE_JS.contains("export function __makeCache"));
@@ -1053,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn prelude_contains_do_usage_metering_hooks() {
+    fn metering_contains_do_usage_hooks() {
         // SQL exactness: cursor rowsRead/rowsWritten sampling with a
         // WeakMap of last-seen values (delta-only accounting).
         for needle in [
@@ -1069,11 +1143,11 @@ mod tests {
             "deleteAllCalls",
             "alarmRowsWritten",
             "\"wsMessagesIn\"",
-            "export function __doUsage",
-            "export function __doRequest",
-            "export function __doEnsure",
+            "function __doUsage",
+            "function __doRequest",
+            "function __doEnsure",
         ] {
-            assert!(PRELUDE_JS.contains(needle), "prelude missing {needle}");
+            assert!(DO_METERING_JS.contains(needle), "metering missing {needle}");
         }
         // Storage API estimates are counted per key in the wrappers.
         for needle in [
@@ -1083,10 +1157,26 @@ mod tests {
             "\"delete\"",
             "\"list\"",
         ] {
-            assert!(PRELUDE_JS.contains(needle), "prelude storage hook {needle}");
+            assert!(
+                DO_METERING_JS.contains(needle),
+                "metering storage hook {needle}"
+            );
         }
-        assert!(PRELUDE_JS.contains("setAlarm"));
-        assert!(PRELUDE_JS.contains("acceptWebSocket"));
+        assert!(DO_METERING_JS.contains("setAlarm"));
+        assert!(DO_METERING_JS.contains("acceptWebSocket"));
+        // The metering code is entry-private: the prelude (importable
+        // by computed specifier) carries none of it.
+        for needle in [
+            "__doCounters",
+            "__doUsage",
+            "__doRequest",
+            "__doWrapStorage",
+        ] {
+            assert!(
+                !PRELUDE_JS.contains(needle),
+                "prelude must not carry metering hook {needle}"
+            );
+        }
     }
 
     #[test]
@@ -1094,7 +1184,7 @@ mod tests {
         let js = entry_js("index.js", &["Counter".to_string()]);
         // DO subclass ctx carries the class name so storage metering
         // is attributed per class.
-        assert!(js.contains("__wrapCtx(ctx, env, \"Counter\""), "{js}");
+        assert!(js.contains("__doWrapCtx(ctx, env, \"Counter\")"), "{js}");
         // Request counting by kind is wired in the generated subclass.
         for needle in [
             "__doRequest(",
@@ -1115,7 +1205,7 @@ mod tests {
     }
 
     #[test]
-    fn prelude_contains_do_active_seconds_hooks() {
+    fn metering_contains_do_active_seconds_hooks() {
         // #463: per-instance busy counter feeding a per-class union
         // `activeSeconds`, capped at 256 concurrently busy instances
         // per class with `complete=false` on overflow.
@@ -1129,7 +1219,7 @@ mod tests {
             "webSocketClose",
             "webSocketError",
         ] {
-            assert!(PRELUDE_JS.contains(needle), "prelude missing {needle}");
+            assert!(DO_METERING_JS.contains(needle), "metering missing {needle}");
         }
     }
 
@@ -1175,8 +1265,70 @@ mod tests {
 
     #[test]
     fn do_usage_snapshots_use_null_prototype_objects() {
-        assert!(PRELUDE_JS.contains("const out = Object.create(null);"));
+        assert!(DO_METERING_JS.contains("const out = Object.create(null);"));
         let js = probe_js(&["OF_WU_0".into()]);
         assert!(js.contains("const uout = Object.create(null);"), "{js}");
+    }
+
+    #[test]
+    fn do_usage_token_stays_out_of_tenant_modules() {
+        // Regression (#592): the per-tenant DO-usage token must not
+        // appear as a literal in tenant-reachable module source
+        // (entry or prelude), where Function.prototype.toString()
+        // on an exported wrapper could extract it. Only its
+        // SHA-256 hex may appear (probe authorization), and the
+        // metering helpers must stay unexported module-private
+        // entry code.
+        let token = do_usage_token("test-pepper", "tenant-1");
+        let hash = do_usage_token_hash(&token);
+        assert_ne!(token, hash);
+        assert_eq!(hash.len(), 64);
+        let js = entry_js_do("index.js", &["Counter".to_string()], &[], &hash);
+        let prelude = prelude_js();
+        assert!(!js.contains(&token), "entry embeds the DO-usage token");
+        assert!(
+            !prelude.contains(&token),
+            "prelude embeds the DO-usage token"
+        );
+        assert!(
+            js.contains(&format!("const __DO_USAGE_TOKEN_HASH = \"{hash}\";")),
+            "{js}"
+        );
+        assert!(
+            !js.contains("__OF_DO_USAGE_TOKEN_HASH__"),
+            "hash placeholder survived: {js}"
+        );
+        assert!(
+            js.contains(&format!("props.{DO_USAGE_PROPS_KEY}")),
+            "probe must read the binding props token: {js}"
+        );
+        assert!(
+            DO_METERING_JS.contains(&format!("props.{DO_USAGE_PROPS_KEY}")),
+            "props key drift between DO_USAGE_PROPS_KEY and metering JS"
+        );
+        assert!(
+            !js.contains("x-of-do-usage"),
+            "stale token-header gate in entry: {js}"
+        );
+        for needle in [
+            "export function __doUsage",
+            "export function __doRequest",
+            "export function __doEnsure",
+        ] {
+            assert!(!js.contains(needle), "entry exports metering {needle}");
+            assert!(
+                !prelude.contains(needle),
+                "prelude exports metering {needle}"
+            );
+        }
+        // The aggregate probe module carries no token either: the
+        // token rides its service-binding props (rendered in
+        // capnp.rs), not any module source.
+        let probe = probe_js(&["OF_WU_0".into()]);
+        assert!(!probe.contains(&token), "aggregate probe embeds the token");
+        assert!(
+            !probe.contains("x-of-do-usage"),
+            "aggregate probe sends a token header"
+        );
     }
 }

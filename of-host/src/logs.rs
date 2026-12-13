@@ -509,7 +509,7 @@ fn norm_kind(kind: &str) -> &'static str {
 /// control (and DEL) becomes its visible `\u{..}` escape so the
 /// evidence is kept and the bytes cannot act on a terminal. `\n` and
 /// `\t` stay because exception stack traces are multi-line; the
-/// renderer escapes or indents those line breaks instead.
+/// renderer escapes those line breaks instead.
 fn sanitize_control(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

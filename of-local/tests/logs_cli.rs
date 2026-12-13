@@ -174,6 +174,53 @@ fn tail_once_rejects_over_cap_boot_id() {
 }
 
 #[test]
+fn logs_run_escapes_control_characters_from_relayed_records() {
+    // A Worker controls its log text (request headers/bodies are a
+    // common source) and the host ingest keeps every control character
+    // except NUL. None of it may reach the operator's terminal raw:
+    // ESC for CSI/OSC, BEL, CR to forge a line, C1 CSI, DEL, newline.
+    let body = serde_json::json!({
+        "bootId": "b1",
+        "records": [{
+            "seq": 1,
+            "workerId": "w1",
+            "tsMs": 1700000000000u64,
+            "level": "info\u{1b}[2J",
+            "kind": "log",
+            "message": "before\u{1b}]0;owned\u{7}\u{1b}[2Jafter\rERROR fake\u{9b}31m\u{7f}x\ny",
+            "outcome": "ok\u{1b}]52;c;ZXZpbA==\u{7}",
+            "status": 200,
+            "code": "c\u{1b}[0m",
+            "truncated": false
+        }],
+        "nextSeq": 1
+    })
+    .to_string();
+    let (addr, _) = stub_server_owned(body, "200 OK");
+    let mut out: Vec<u8> = Vec::new();
+    let opts = LogsOpts::default();
+    logs_run(&mut out, &addr, "w1", &opts).unwrap();
+
+    let text = String::from_utf8_lossy(&out);
+    // The only control byte is the line terminator `writeln!` adds.
+    assert!(
+        !text.trim_end_matches('\n').chars().any(char::is_control),
+        "control bytes reached the terminal: {text:?}"
+    );
+    assert_eq!(text.lines().count(), 1, "one record must stay one line");
+    assert!(
+        text.contains("before\\u{1b}]0;owned\\u{7}\\u{1b}[2Jafter\\rERROR fake\\u{9b}31m"),
+        "message must stay visible as escapes: {text:?}"
+    );
+    assert!(text.contains("INFO\\u{1b}[2J"), "level: {text:?}");
+    assert!(text.contains("[c\\u{1b}[0m]"), "code: {text:?}");
+    assert!(
+        text.contains("(ok\\u{1b}]52;c;ZXZpbA==\\u{7} 200)"),
+        "outcome: {text:?}"
+    );
+}
+
+#[test]
 fn logs_run_level_filter_suppresses_other_levels() {
     let (addr, _) = stub_server(TAIL_BODY, "200 OK");
     let mut out: Vec<u8> = Vec::new();

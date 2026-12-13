@@ -27,6 +27,7 @@ fn op(seq: i64, kind: &str, payload: Value) -> CellOp {
         worker_id: "w1".into(),
         resource_key: String::new(),
         payload,
+        tenant_id: None,
         expires_at: None,
     }
 }

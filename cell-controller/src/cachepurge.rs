@@ -311,6 +311,7 @@ mod tests {
             worker_id: String::new(),
             resource_key: String::new(),
             payload,
+            tenant_id: None,
             expires_at: None,
         }
     }
