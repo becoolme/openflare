@@ -149,7 +149,7 @@ fn log_text(proc: &WorkerProc) -> String {
 fn log_listening(log: &str, port: u16) -> bool {
     let needle = format!("127.0.0.1:{port}");
     log.lines().any(|line| {
-        line.to_ascii_lowercase().contains("listening")
+        line.contains("Listening on ")
             && line.match_indices(&needle).any(|(i, _)| {
                 line[i + needle.len()..]
                     .chars()
@@ -169,14 +169,14 @@ fn wait_ready(proc: &mut WorkerProc, ports: &[u16]) -> ListenWait {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         let log = log_text(proc);
+        if matches!(proc.child.try_wait(), Ok(Some(_))) {
+            return ListenWait::Exited;
+        }
         if ports.iter().all(|port| {
             log_listening(&log, *port)
                 && std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok()
         }) {
             return ListenWait::Ready;
-        }
-        if matches!(proc.child.try_wait(), Ok(Some(_))) {
-            return ListenWait::Exited;
         }
         if std::time::Instant::now() >= deadline {
             return ListenWait::TimedOut;
