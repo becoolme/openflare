@@ -452,21 +452,10 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 serde_json::to_value(l.status()?).map_err(|_| LocalError::State("serde"))
             })?;
             // T25/M2: merge the host supervisor's on-disk status
-            // (<root>/work/host-status.json, written atomically by
-            // of-host each converge tick) — tenant state, last
-            // failure reason and circuit state become visible without
-            // reaching the host control listener. Absent file → the
-            // host isn't running (or hasn't ticked yet), report that
-            // explicitly rather than silently omitting.
-            let host_status = of_local::sockroot::SockTree::paths(&root)
-                .work_dir(&root)
-                .join("host-status.json");
-            let host = match std::fs::read(&host_status) {
-                Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .map(|v| serde_json::json!({"running": true, "status": v}))
-                    .unwrap_or_else(|_| serde_json::json!({"running": false, "error": "host-status.json unreadable"})),
-                Err(_) => serde_json::json!({"running": false}),
-            };
+            // (see `host_status_view`) — tenant state, last failure
+            // reason and circuit state become visible without
+            // reaching the host control listener.
+            let host = host_status_view(&root);
             // B12: metrics summary — best-effort fetch from the host
             // control listener (`null` when controlListen is unset).
             let metrics = of_local::serve::metrics_summary(&root)
@@ -842,10 +831,43 @@ where
     f(&l).map_err(|e| e.to_string())
 }
 
+/// Host-supervisor status merged into `of status`: the on-disk
+/// `<workDir>/host-status.json` written atomically by of-host each
+/// converge tick (tenant state, last failure reason, circuit
+/// state), without reaching the host control listener. Absent file
+/// means the host isn't running (or hasn't ticked yet) — reported
+/// explicitly rather than silently omitted.
+///
+/// In the relocated layout the file lives under the shared-`/tmp`
+/// runtime base, whose name another local user can compute and
+/// squat while the real base is absent. Validate the base first
+/// (`paths_checked`) and never read the file through an unvalidated
+/// base: a refusal reports `running: false` with the reason and
+/// surfaces nothing from the planted file.
+fn host_status_view(root: &Path) -> serde_json::Value {
+    let tree = match of_local::sockroot::SockTree::paths_checked(root) {
+        Ok(tree) => tree,
+        Err(e) => return serde_json::json!({"running": false, "error": e.to_string()}),
+    };
+    let host_status = tree.work_dir(root).join("host-status.json");
+    match std::fs::read(&host_status) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map(|v| serde_json::json!({"running": true, "status": v}))
+            .unwrap_or_else(|_| {
+                serde_json::json!({"running": false, "error": "host-status.json unreadable"})
+            }),
+        Err(_) => serde_json::json!({"running": false}),
+    }
+}
+
 /// `of health` — management /healthz over the unix socket; exit 0
 /// iff the control plane reports healthy. Compose healthcheck.
 fn cmd_health(root: &Path) -> Result<(), String> {
-    let sock = of_local::mgmt::socket_path(root);
+    // Validate the (possibly relocated, shared-/tmp) socket base
+    // BEFORE reading the management token, let alone sending it:
+    // an unvalidated base may be another local user's squat with a
+    // planted listener harvesting the bearer token (#599).
+    let sock = of_local::mgmt::socket_path_checked(root).map_err(|e| e.to_string())?;
     let token =
         std::fs::read(of_local::keys::mgmt_token_path(root)).map_err(|e| format!("token: {e}"))?;
     let token = String::from_utf8(token).map_err(|_| "token utf8")?;
@@ -861,7 +883,9 @@ fn cmd_health(root: &Path) -> Result<(), String> {
 /// `of metrics` — Prometheus text off the mgmt socket (queue
 /// dispatcher + renewal counters; empty registry while serve is down).
 fn cmd_metrics(root: &Path) -> Result<(), String> {
-    let sock = of_local::mgmt::socket_path(root);
+    // Same checked dial as `of health`: never send the management
+    // token to a socket under an unvalidated runtime base (#599).
+    let sock = of_local::mgmt::socket_path_checked(root).map_err(|e| e.to_string())?;
     let token =
         std::fs::read(of_local::keys::mgmt_token_path(root)).map_err(|e| format!("token: {e}"))?;
     let token = String::from_utf8(token).map_err(|_| "token utf8")?;
@@ -10055,6 +10079,168 @@ mod tests {
         if let Some(base) = tree.runtime_base() {
             let _ = std::fs::remove_dir_all(base);
         }
+    }
+
+    /// #599 regression (attack): another local user squats the
+    /// deterministic relocated runtime base in the shared /tmp and
+    /// plants a listener at the management socket. `of health`
+    /// must refuse before connecting, so the planted listener
+    /// receives nothing -- in particular not the bearer token.
+    #[test]
+    fn health_refuses_to_send_token_to_squatted_relocated_socket() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let guard = match of_securefs::ShortRoot::new("of599h") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(root.join("mgmt")).unwrap();
+        let token = "dummy-health-token-0123456789abcdef";
+        std::fs::write(root.join("mgmt/token"), token).unwrap();
+        let base = of_local::sockroot::SockTree::paths(&root)
+            .runtime_base()
+            .expect("deep root relocates")
+            .to_path_buf();
+        if base.exists() {
+            eprintln!("SKIP: runtime base already exists");
+            return;
+        }
+        // The squat: a loose base (no marker) with a listener at
+        // the deterministic management socket path.
+        let sock = base.join("m/of.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let server = std::thread::spawn(move || -> Option<String> {
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let _ = stream.read_to_end(&mut buf);
+                        return Some(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stop_thread.load(Ordering::SeqCst) {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        });
+        let err = cmd_health(&root).unwrap_err();
+        stop.store(true, Ordering::SeqCst);
+        let captured = server.join().unwrap();
+        assert!(
+            captured.is_none(),
+            "squatted listener must receive nothing, got {captured:?}"
+        );
+        assert!(err.contains("socket runtime dir"), "{err}");
+        assert!(!err.contains(token), "token must not leak into error: {err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #599 regression (legitimate path): with a properly
+    /// setup-created base (`0700`, correct marker), `of health`
+    /// still dials the relocated socket and sends the token.
+    #[test]
+    fn health_sends_token_to_validated_relocated_socket() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        let guard = match of_securefs::ShortRoot::new("of599ok") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(root.join("mgmt")).unwrap();
+        let token = "dummy-health-token-0123456789abcdef";
+        std::fs::write(root.join("mgmt/token"), token).unwrap();
+        let base = of_local::sockroot::SockTree::paths(&root)
+            .runtime_base()
+            .expect("deep root relocates")
+            .to_path_buf();
+        if base.exists() {
+            eprintln!("SKIP: runtime base already exists");
+            return;
+        }
+        let sock = base.join("m/of.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = root.canonicalize().unwrap().display().to_string();
+        std::fs::write(base.join(".of-root"), marker).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf);
+            let body = "{\"healthy\":true}";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let result = cmd_health(&root);
+        let captured = server.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(captured.contains("/healthz"), "{captured}");
+        assert!(
+            captured.contains(&format!("Bearer {token}")),
+            "validated socket must still receive the token: {captured}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #599 regression (forged status): `of status` must not read
+    /// `host-status.json` through a squatted runtime base.
+    #[test]
+    fn host_status_view_ignores_forged_status_in_squatted_base() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = match of_securefs::ShortRoot::new("of599s") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(&root).unwrap();
+        let base = of_local::sockroot::SockTree::paths(&root)
+            .runtime_base()
+            .expect("deep root relocates")
+            .to_path_buf();
+        if base.exists() {
+            eprintln!("SKIP: runtime base already exists");
+            return;
+        }
+        std::fs::create_dir_all(base.join("w")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(base.join("w/host-status.json"), "{\"forged\":true}").unwrap();
+        let view = host_status_view(&root);
+        assert_eq!(view["running"], false, "{view}");
+        let err = view["error"].as_str().expect("refusal reason");
+        assert!(err.contains("socket runtime dir"), "{err}");
+        assert!(
+            !view.to_string().contains("forged"),
+            "planted status must not surface: {view}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
