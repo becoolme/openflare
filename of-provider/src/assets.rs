@@ -1231,9 +1231,12 @@ pub fn fetch(
     };
     // B12: outcome label decided by the resolution + served status.
     let worker_id = crate::metrics::worker_label(request);
-    // `_headers` / `_redirects` are configuration files: Cloudflare
-    // never serves them.
-    if is_config_path(&path) {
+    // `_headers` / `_redirects` / `_routes.json` are configuration
+    // files: Cloudflare never serves them. The check runs on the
+    // asset-relative path (after `strip_base`), matching the proxy
+    // branch and `can_fetch` — checking the full public path would
+    // miss `/blog/_headers` when `base_path` is `/blog/`.
+    if is_config_path(asset_path) {
         crate::metrics::assets_outcome(&worker_id, "not_found");
         return typed("ASSET_NOT_FOUND", StatusCode::NOT_FOUND);
     }

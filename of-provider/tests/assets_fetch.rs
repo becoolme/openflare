@@ -1347,3 +1347,60 @@ async fn base_path_proxy_destinations_recheck_the_base() {
     let res = fetch(&e.app, &e.digest, "GET", "https://x/blog/bad", &[]).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
+
+/// Regression for #587: with `assets.base_path` mounted under `/blog/`,
+/// the configuration files must still be excluded. The exclusion has
+/// to apply to the asset-relative path (`/_headers` after stripping
+/// `/blog/`), not only to the full public path (`/blog/_headers`) —
+/// otherwise `/_headers`, `/_redirects` and `/_routes.json` are served
+/// as ordinary manifest files under the mount.
+#[tokio::test]
+async fn config_files_are_never_served_under_base_path() {
+    let e = env_with_base(
+        &[
+            ("/index.html", b"root-index"),
+            ("/x.txt", b"inside"),
+            ("/_headers", b"/*\n  X-Secret: headers-secret\n"),
+            ("/_redirects", b"/blog/old /blog/new 301\n"),
+            ("/_routes.json", br#"{"version":1,"include":["/*"]}"#),
+        ],
+        "none",
+        TENANT,
+        Some("/blog/"),
+    );
+
+    // Positive control: an ordinary file under the mount still serves.
+    let res = fetch(&e.app, &e.digest, "GET", "https://x/blog/x.txt", &[]).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_of(res).await, b"inside");
+
+    for url in [
+        "https://x/blog/_headers",
+        "https://x/blog/_redirects",
+        "https://x/blog/_routes.json",
+        // Percent-encoded spelling decodes to the same config path.
+        "https://x/blog/%5Fheaders",
+    ] {
+        let res = fetch(&e.app, &e.digest, "GET", url, &[]).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{url}");
+        assert_eq!(code_of(&res), "ASSET_NOT_FOUND", "{url}");
+        let body = body_of(res).await;
+        assert!(
+            !body
+                .windows(b"headers-secret".len())
+                .any(|w| w == b"headers-secret"),
+            "{url} must not serve _headers contents"
+        );
+        assert!(
+            !body.windows(b"include".len()).any(|w| w == b"include"),
+            "{url} must not serve _routes.json contents"
+        );
+    }
+
+    // can-fetch already refuses config paths under a mount; fetch must
+    // agree with it instead of serving the bytes.
+    assert!(
+        !can_fetch_body(&e.app, &e.digest, "https://x/blog/_headers", false).await,
+        "can-fetch must refuse /blog/_headers"
+    );
+}
