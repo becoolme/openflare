@@ -16,64 +16,162 @@ pub struct SseEvent {
     pub data: String,
 }
 
+/// Largest single SSE line the parser will buffer. The peer is the
+/// least-trusted principal here, so an unfinished line must not be able
+/// to grow the client heap without bound.
+pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
+
+/// Largest payload the parser will assemble for one event across all of
+/// its `data:` lines, excluding the joined newlines.
+pub const MAX_SSE_EVENT_BYTES: usize = 1024 * 1024;
+
+/// Why the parser refused the stream. A peer that trips either limit is
+/// not following the protocol within a sane frame size, so the caller
+/// should close the connection instead of retrying.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SseLimitError {
+    /// An unbounded line arrived without a `\n`; carries the line cap.
+    Line { limit: usize },
+    /// Repeated `data:` lines exceeded the per-event payload cap; carries
+    /// the event cap.
+    Event { limit: usize },
+}
+
+impl std::fmt::Display for SseLimitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (kind, limit) = match self {
+            Self::Line { limit } => ("line", *limit),
+            Self::Event { limit } => ("event", *limit),
+        };
+        write!(
+            f,
+            "SSE {kind} exceeds the {limit}-byte cap; closing the stream"
+        )
+    }
+}
+
+impl std::error::Error for SseLimitError {}
+
 /// Incremental SSE frame parser. It implements the small part of the
 /// protocol the plane uses: `event`, `data` (possibly repeated), `id`,
 /// comments, CRLF/LF, and blank-line dispatch.
-#[derive(Default)]
+///
+/// Both the unfinished line (`pending`) and the event payload (`data`)
+/// are capped so that a peer that sends one endless line, or endless
+/// `data:` lines, is rejected before the buffered bytes are allocated.
+/// After a limit error the parser state is no longer meaningful; the
+/// caller is expected to drop it.
+#[derive(Debug)]
 pub struct SseParser {
     pending: Vec<u8>,
     data: Vec<String>,
+    data_bytes: usize,
     event: Option<String>,
     id: Option<String>,
+    max_line: usize,
+    max_event: usize,
+}
+
+impl Default for SseParser {
+    fn default() -> Self {
+        Self::with_limits(MAX_SSE_LINE_BYTES, MAX_SSE_EVENT_BYTES)
+    }
 }
 
 impl SseParser {
-    pub fn feed(&mut self, bytes: &[u8]) -> Vec<SseEvent> {
-        self.pending.extend_from_slice(bytes);
-        let mut out = Vec::new();
-        while let Some(pos) = self.pending.iter().position(|b| *b == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=pos).collect();
-            line.pop();
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            self.line(&String::from_utf8_lossy(&line), &mut out);
+    pub fn with_limits(max_line: usize, max_event: usize) -> Self {
+        Self {
+            pending: Vec::new(),
+            data: Vec::new(),
+            data_bytes: 0,
+            event: None,
+            id: None,
+            max_line,
+            max_event,
         }
-        out
     }
 
-    pub fn finish(&mut self) -> Vec<SseEvent> {
+    /// Feed one response chunk. On a limit error the parser has given up
+    /// on the stream, so events completed earlier in the same chunk are
+    /// dropped along with the error.
+    pub fn feed(&mut self, bytes: &[u8]) -> Result<Vec<SseEvent>, SseLimitError> {
+        let mut out = Vec::new();
+        let mut rest = bytes;
+        while let Some(pos) = rest.iter().position(|b| *b == b'\n') {
+            self.buffer_line(&rest[..pos])?;
+            self.take_line(&mut out)?;
+            rest = &rest[pos + 1..];
+        }
+        // A chunk can end in the middle of a line; keep only that tail.
+        self.buffer_line(rest)?;
+        Ok(out)
+    }
+
+    pub fn finish(&mut self) -> Result<Vec<SseEvent>, SseLimitError> {
         let mut out = Vec::new();
         if !self.pending.is_empty() {
-            let line = String::from_utf8_lossy(&self.pending).to_string();
-            self.pending.clear();
-            self.line(&line, &mut out);
+            self.take_line(&mut out)?;
         }
         // EOF terminates a pending event even without one final blank line.
         self.dispatch(&mut out);
-        out
+        Ok(out)
     }
 
-    fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) {
+    /// Append the bytes before the next `\n`, refusing the chunk before it
+    /// is copied when the line would pass the cap.
+    fn buffer_line(&mut self, segment: &[u8]) -> Result<(), SseLimitError> {
+        if self.pending.len() + segment.len() > self.max_line {
+            return Err(SseLimitError::Line {
+                limit: self.max_line,
+            });
+        }
+        self.pending.extend_from_slice(segment);
+        Ok(())
+    }
+
+    /// Consume `pending` as one complete line and dispatch it, keeping the
+    /// buffer's capacity for the next line.
+    fn take_line(&mut self, out: &mut Vec<SseEvent>) -> Result<(), SseLimitError> {
+        let mut buf = std::mem::take(&mut self.pending);
+        let result = {
+            let line = String::from_utf8_lossy(buf.strip_suffix(b"\r").unwrap_or(&buf));
+            self.line(&line, out)
+        };
+        buf.clear();
+        self.pending = buf;
+        result
+    }
+
+    fn line(&mut self, line: &str, out: &mut Vec<SseEvent>) -> Result<(), SseLimitError> {
         if line.is_empty() {
             self.dispatch(out);
-            return;
+            return Ok(());
         }
         if line.starts_with(':') {
-            return;
+            return Ok(());
         }
         let (field, value) = match line.split_once(':') {
             Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
             None => (line, ""),
         };
         match field {
-            "data" => self.data.push(value.to_string()),
+            "data" => {
+                let added = value.len() + usize::from(!self.data.is_empty());
+                if self.data_bytes + added > self.max_event {
+                    return Err(SseLimitError::Event {
+                        limit: self.max_event,
+                    });
+                }
+                self.data_bytes += added;
+                self.data.push(value.to_string());
+            }
             "event" => self.event = Some(value.to_string()),
             "id" if !value.contains('\0') => {
                 self.id = Some(value.to_string());
             }
             _ => {}
         }
+        Ok(())
     }
 
     fn dispatch(&mut self, out: &mut Vec<SseEvent>) {
@@ -88,6 +186,7 @@ impl SseParser {
             data: self.data.join("\n"),
         });
         self.data.clear();
+        self.data_bytes = 0;
     }
 }
 
@@ -235,7 +334,9 @@ pub async fn tail_run(
         loop {
             match res.chunk().await {
                 Ok(Some(bytes)) => {
-                    for event in parser.feed(&bytes) {
+                    // A peer that overflows the frame caps is not a transient
+                    // transport drop: stop instead of buffering or retrying.
+                    for event in parser.feed(&bytes).map_err(|e| format!("of tail: {e}"))? {
                         if let Some(id) = &event.id {
                             last_id = Some(id.clone());
                         }
@@ -251,7 +352,7 @@ pub async fn tail_run(
                 }
             }
         }
-        for event in parser.finish() {
+        for event in parser.finish().map_err(|e| format!("of tail: {e}"))? {
             if let Some(id) = &event.id {
                 last_id = Some(id.clone());
             }
@@ -298,16 +399,100 @@ mod tests {
     #[test]
     fn parser_handles_multiline_data_comments_crlf_and_eof() {
         let mut p = SseParser::default();
-        assert!(p.feed(b": hi\r\n").is_empty());
-        let events = p.feed(b"id: 7\r\nevent: log\r\ndata: {\"a\":1}\r\ndata: cont\r\n\r\n");
+        assert!(p.feed(b": hi\r\n").unwrap().is_empty());
+        let events = p
+            .feed(b"id: 7\r\nevent: log\r\ndata: {\"a\":1}\r\ndata: cont\r\n\r\n")
+            .unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].id.as_deref(), Some("7"));
         assert_eq!(events[0].event.as_deref(), Some("log"));
         assert_eq!(events[0].data, "{\"a\":1}\ncont");
-        assert!(p.feed(b"data: tail").is_empty());
-        let tail = p.finish();
+        assert!(p.feed(b"data: tail").unwrap().is_empty());
+        let tail = p.finish().unwrap();
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].data, "tail");
+    }
+
+    #[test]
+    fn parser_refuses_a_line_over_the_cap_before_buffering_it() {
+        // One chunk with no newline: the whole line is refused and
+        // `pending` stays empty, even though the peer sent far more than
+        // a line may hold.
+        let mut p = SseParser::default();
+        let hostile = vec![b'x'; MAX_SSE_LINE_BYTES + 1];
+        assert!(matches!(
+            p.feed(&hostile).unwrap_err(),
+            SseLimitError::Line { limit } if limit == MAX_SSE_LINE_BYTES
+        ));
+        assert!(p.pending.is_empty(), "pending grew: {}", p.pending.len());
+
+        // The same line delivered in chunks is cut at the cap: the parser
+        // never stores more than the cap, and the last chunk is refused.
+        let mut p = SseParser::default();
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut fed = 0usize;
+        let err = loop {
+            match p.feed(&chunk) {
+                Ok(_) => {
+                    fed += chunk.len();
+                    assert!(p.pending.len() <= MAX_SSE_LINE_BYTES);
+                }
+                Err(e) => break e,
+            }
+            assert!(fed <= MAX_SSE_LINE_BYTES, "accepted {fed} bytes");
+        };
+        assert!(matches!(
+            err,
+            SseLimitError::Line { limit } if limit == MAX_SSE_LINE_BYTES
+        ));
+        assert_eq!(p.pending.len(), MAX_SSE_LINE_BYTES);
+    }
+
+    #[test]
+    fn parser_refuses_endless_data_lines_but_accepts_an_event_at_the_cap() {
+        // Small limits keep the acceptance boundary exact.
+        let mut p = SseParser::with_limits(64, 10);
+        let events = p.feed(b"data: 0123456789\n\n").unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].data.len(), 10);
+        let mut p = SseParser::with_limits(64, 10);
+        assert!(matches!(
+            p.feed(b"data: 0123456789X\n").unwrap_err(),
+            SseLimitError::Event { limit: 10 }
+        ));
+
+        // Against the production caps, endless `data:` lines are cut at the
+        // per-event cap instead of growing the payload without bound.
+        let mut p = SseParser::default();
+        let line = format!("data: {}\n", "x".repeat(64 * 1024));
+        loop {
+            match p.feed(line.as_bytes()) {
+                Ok(events) => assert!(events.is_empty(), "no blank line was sent"),
+                Err(e) => {
+                    assert!(matches!(e, SseLimitError::Event { .. }));
+                    break;
+                }
+            }
+            assert!(p.data_bytes <= MAX_SSE_EVENT_BYTES);
+        }
+        assert!(p.data_bytes <= MAX_SSE_EVENT_BYTES);
+    }
+
+    #[test]
+    fn parser_limits_are_configurable_for_small_frames() {
+        let mut p = SseParser::with_limits(32, 10);
+        assert!(p.feed(b"data: 1234\n").unwrap().is_empty());
+        assert!(p.feed(b"data: 5678\n").unwrap().is_empty());
+        // The second data line pushed the joined payload over 10 bytes.
+        assert!(matches!(
+            p.feed(b"data: 9\n").unwrap_err(),
+            SseLimitError::Event { limit: 10 }
+        ));
+        let mut p = SseParser::with_limits(8, 64);
+        assert!(matches!(
+            p.feed(b"data: 123456789").unwrap_err(),
+            SseLimitError::Line { limit: 8 }
+        ));
     }
 
     #[test]
