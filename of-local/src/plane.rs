@@ -3330,17 +3330,29 @@ fn resolve_queue_row(list: &serde_json::Value, wanted: &str) -> Result<(String, 
         .get("queues")
         .and_then(|v| v.as_array())
         .ok_or("plane response has no queues list")?;
+    let mut by_id: Option<(String, String)> = None;
     let mut by_name = Vec::new();
     for row in rows {
         let Some((id, name)) = queue_row_identity(row) else {
             continue;
         };
         if id == wanted {
-            return Ok((id, name));
+            // A row whose name also equals the selector is the same row,
+            // not a shadowing name match.
+            if by_id.is_none() {
+                by_id = Some((id, name));
+            }
+            continue;
         }
         if name == wanted {
             by_name.push((id, name));
         }
+    }
+    if let Some(found) = by_id {
+        if by_name.is_empty() {
+            return Ok(found);
+        }
+        return Err(format!("queue name '{wanted}' is ambiguous; use its id"));
     }
     match by_name.as_slice() {
         [(id, name)] => Ok((id.clone(), name.clone())),
@@ -3539,7 +3551,10 @@ pub fn valid_plane_k2_stream_name(value: &str) -> bool {
 
 /// Resolve a user-supplied resource selector that may be either the
 /// server-minted id or the display name. Ambiguous display names fail
-/// closed: deleting by a guessed duplicate would be irreversible.
+/// closed: deleting by a guessed duplicate would be irreversible. A
+/// selector that is one row's id and a different row's display name is
+/// likewise ambiguous and fails closed, so a shadowing display name
+/// cannot redirect an operator to the id row.
 pub fn resolve_named_resource(
     list: &serde_json::Value,
     list_key: &str,
@@ -3553,15 +3568,25 @@ pub fn resolve_named_resource(
         .ok_or_else(|| format!("plane response has no {list_key} list"))?;
     let camel_id = snake_to_camel(id_key);
     let camel_name = snake_to_camel(name_key);
-    for row in rows {
+    let mut by_id: Vec<usize> = Vec::new();
+    let mut by_name: Vec<usize> = Vec::new();
+    for (index, row) in rows.iter().enumerate() {
         if row_string(row, id_key, &camel_id) == Some(wanted) {
-            return Ok(wanted.to_string());
+            by_id.push(index);
+        }
+        if row_string(row, name_key, &camel_name) == Some(wanted) {
+            by_name.push(index);
         }
     }
-    let matches: Vec<&str> = rows
+    if !by_id.is_empty() {
+        if by_name.iter().any(|index| !by_id.contains(index)) {
+            return Err(format!("resource name '{wanted}' is ambiguous; use its id"));
+        }
+        return Ok(wanted.to_string());
+    }
+    let matches: Vec<&str> = by_name
         .iter()
-        .filter(|row| row_string(row, name_key, &camel_name) == Some(wanted))
-        .filter_map(|row| row_string(row, id_key, &camel_id))
+        .filter_map(|index| row_string(&rows[*index], id_key, &camel_id))
         .collect();
     match matches.as_slice() {
         [one] => Ok((*one).to_string()),
@@ -3676,6 +3701,90 @@ mod tests {
         });
         let err = resolve_named_resource(&list, "queues", "queue_id", "name", "same").unwrap_err();
         assert!(err.contains("ambiguous"));
+    }
+
+    #[test]
+    fn resolve_named_resource_rejects_id_shadowed_by_other_rows_name() {
+        // The selector is the first row's id and the second row's name:
+        // it must fail closed in either row order.
+        for list in [
+            serde_json::json!({
+                "databases": [
+                    {"database_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "one"},
+                    {"database_id": "bbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "aaaaaaaaaaaaaaaaaaaaaaaaaa"}
+                ]
+            }),
+            serde_json::json!({
+                "databases": [
+                    {"database_id": "bbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "aaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                    {"database_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "one"}
+                ]
+            }),
+        ] {
+            let err = resolve_named_resource(
+                &list,
+                "databases",
+                "database_id",
+                "name",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaa",
+            )
+            .unwrap_err();
+            assert!(err.contains("ambiguous"), "{err}");
+        }
+    }
+
+    #[test]
+    fn resolve_named_resource_accepts_id_that_is_also_its_own_name() {
+        let list = serde_json::json!({
+            "databases": [
+                {"database_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "aaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                {"database_id": "bbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "two"}
+            ]
+        });
+        assert_eq!(
+            resolve_named_resource(
+                &list,
+                "databases",
+                "database_id",
+                "name",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+            )
+            .unwrap(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+    }
+
+    #[test]
+    fn resolve_queue_row_rejects_id_shadowed_by_other_rows_name() {
+        for list in [
+            serde_json::json!({
+                "queues": [
+                    {"queue_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "one"},
+                    {"queue_id": "bbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "aaaaaaaaaaaaaaaaaaaaaaaaaa"}
+                ]
+            }),
+            serde_json::json!({
+                "queues": [
+                    {"queue_id": "bbbbbbbbbbbbbbbbbbbbbbbbbb", "name": "aaaaaaaaaaaaaaaaaaaaaaaaaa"},
+                    {"queue_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "one"}
+                ]
+            }),
+        ] {
+            let err = resolve_queue_row(&list, "aaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap_err();
+            assert!(err.contains("ambiguous"), "{err}");
+        }
+        let list = serde_json::json!({
+            "queues": [
+                {"queue_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa", "name": "aaaaaaaaaaaaaaaaaaaaaaaaaa"}
+            ]
+        });
+        assert_eq!(
+            resolve_queue_row(&list, "aaaaaaaaaaaaaaaaaaaaaaaaaa").unwrap(),
+            (
+                "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_string(),
+                "aaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()
+            )
+        );
     }
 
     #[test]
