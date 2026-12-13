@@ -195,9 +195,11 @@ impl TenantQuota {
 
     /// Admit one request carrying `declared_bytes` (Content-Length; a
     /// chunked body declares 0 and is charged as its frames are read).
-    /// A request larger than the whole byte burst is charged the full
-    /// burst (it can still pass when the bucket is full) rather than
-    /// being unsatisfiable forever.
+    /// The whole declaration is charged. A request larger than the whole
+    /// byte burst cannot be satisfied from tokens; it is admitted only
+    /// while the bucket is in credit and pushes the bucket into debt, so
+    /// later requests repay the over-read instead of the burst price
+    /// buying an arbitrarily large body.
     pub fn check(&self, now: Instant, declared_bytes: u64) -> Result<(), QuotaExceeded> {
         if !self.enabled {
             return Ok(());
@@ -209,12 +211,18 @@ impl TenantQuota {
             s.bytes = (s.bytes + dt * self.byte_rate).min(self.byte_cap);
             s.last = now;
         }
-        let charge = (declared_bytes as f64).min(self.byte_cap);
+        let charge = declared_bytes as f64;
         if s.qps < 1.0 {
             return Err(QuotaExceeded::Qps);
         }
         if s.bytes < charge {
-            return Err(QuotaExceeded::Bytes);
+            // Only a single request bigger than the whole burst may run
+            // on debt, and only while the bucket is not already in debt;
+            // ordinary requests still need their bytes available.
+            let oversized = charge > self.byte_cap;
+            if !oversized || s.bytes <= 0.0 {
+                return Err(QuotaExceeded::Bytes);
+            }
         }
         s.qps -= 1.0;
         s.bytes -= charge;
@@ -284,11 +292,38 @@ mod tests {
     }
 
     #[test]
-    fn oversized_request_is_clamped_to_burst_not_unsatisfiable() {
+    fn oversized_request_is_charged_in_full_and_carries_debt() {
         let t0 = Instant::now();
-        let q = TenantQuota::new(1000, 100, t0);
+        let q = TenantQuota::new(1000, 100, t0); // byte cap 200
+
+        // A request larger than the whole burst is admitted while the
+        // bucket is in credit, but it pays for every declared byte.
+        assert_eq!(q.check(t0, 1000), Ok(()));
+        // 800 bytes of debt: one second of refill (100) cannot clear it.
+        assert_eq!(
+            q.check(t0 + Duration::from_secs(1), 1),
+            Err(QuotaExceeded::Bytes)
+        );
+        // Nothing is admitted while the bucket is in debt, including
+        // another oversized request.
+        assert_eq!(
+            q.check(t0 + Duration::from_secs(5), 1000),
+            Err(QuotaExceeded::Bytes)
+        );
+        // After 9 s the debt is repaid and a small request fits again.
+        assert_eq!(q.check(t0 + Duration::from_secs(9), 50), Ok(()));
+    }
+
+    #[test]
+    fn huge_declared_length_is_admitted_once_then_refused() {
+        let t0 = Instant::now();
+        let q = TenantQuota::new(1000, 100, t0); // byte cap 200
+
+        // `u64::MAX` as f64 must not panic or saturate the bucket to a
+        // positive balance; it is one oversized request against credit.
         assert_eq!(q.check(t0, u64::MAX), Ok(()));
-        assert_eq!(q.check(t0, 1), Err(QuotaExceeded::Bytes));
+        assert_eq!(q.check(t0, 0), Err(QuotaExceeded::Bytes));
+        assert_eq!(q.check(t0, u64::MAX), Err(QuotaExceeded::Bytes));
     }
 
     #[test]
