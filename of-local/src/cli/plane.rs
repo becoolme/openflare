@@ -4,6 +4,8 @@ pub const INVALID_CREDENTIAL_HINT: &str = "the plane rejected this credential; c
 
 use std::path::PathBuf;
 
+use crate::terminal_text::sanitize_terminal_text;
+
 use super::args::{arg, num_flag};
 
 pub fn plane_config_path() -> Result<PathBuf, String> {
@@ -97,18 +99,23 @@ pub async fn wait_plane_op(
     let op = found
         .get("op")
         .ok_or("plane op response has no op object")?;
-    let status = op
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("UNKNOWN");
-    match status {
+    let status = sanitize_terminal_text(
+        op.get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("UNKNOWN"),
+    );
+    let op_id = sanitize_terminal_text(op_id);
+    match status.as_str() {
         "DONE" => Ok(op.get("result").cloned().unwrap_or(serde_json::Value::Null)),
         "FAILED" | "EXPIRED" => {
             let detail = op
                 .get("error")
                 .and_then(|v| v.as_str())
                 .unwrap_or("no error detail");
-            let mut message = format!("{label} {kind} op {op_id} {status}: {detail}");
+            let mut message = format!(
+                "{label} {kind} op {op_id} {status}: {}",
+                sanitize_terminal_text(detail)
+            );
             if kind == "MIGRATIONS_APPLY" {
                 if let Some(applied) = op
                     .get("result")
@@ -130,5 +137,52 @@ pub async fn wait_plane_op(
         other => Err(format!(
             "{label} {kind} op {op_id} returned unknown status {other}"
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plane::{PlaneClient, PlaneProfile};
+
+    #[tokio::test]
+    async fn failed_op_detail_cannot_emit_terminal_escapes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await.unwrap();
+            // The JSON escapes decode to real ESC, BEL and C1 CSI bytes.
+            let body = concat!(
+                r#"{"op":{"status":"FAILED","error":"boom "#,
+                "\\u001b]0;owned\\u0007\\u009b2J",
+                r#""}}"#
+            );
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+        });
+        let profile = PlaneProfile {
+            url: format!("http://{addr}"),
+            token: "a".repeat(64),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let err = wait_plane_op(&client, "local", "op-1", 10, "kv", "DROP")
+            .await
+            .unwrap_err();
+        assert!(err.contains("boom \\u{1b}]0;owned"), "{err:?}");
+        assert!(
+            !err.chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{err:?}"
+        );
+        server.await.unwrap();
     }
 }

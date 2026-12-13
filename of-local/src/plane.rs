@@ -7,6 +7,7 @@
 //! must use HTTPS or an SSH/TLS tunnel exposed on loopback.
 
 use crate::project_cfg::valid_email;
+use crate::terminal_text::sanitize_terminal_text;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -740,7 +741,10 @@ impl PlaneClient {
                     })
             })
             .unwrap_or_else(|| body.chars().take(200).collect());
-        Err(format!("plane SSE failed: HTTP {status}: {detail}"))
+        Err(format!(
+            "plane SSE failed: HTTP {status}: {}",
+            sanitize_terminal_text(&detail)
+        ))
     }
 
     pub async fn delete(&self, path: &str) -> Result<serde_json::Value, String> {
@@ -829,15 +833,19 @@ pub fn plane_error_str(status: u16, json: &serde_json::Value, raw: &str) -> Stri
     let code = json
         .get("error")
         .and_then(|e| e.get("code"))
-        .and_then(|v| v.as_str());
+        .and_then(|v| v.as_str())
+        .map(sanitize_terminal_text);
     let message = json
         .get("error")
         .and_then(|e| e.get("message"))
         .and_then(|v| v.as_str())
-        .unwrap_or(if raw.is_empty() {
-            "empty error response"
-        } else {
-            raw
+        .map(sanitize_terminal_text)
+        .unwrap_or_else(|| {
+            sanitize_terminal_text(if raw.is_empty() {
+                "empty error response"
+            } else {
+                raw
+            })
         });
     let suffix = code.map(|c| format!(" [{c}]")).unwrap_or_default();
     format!("plane API HTTP {status}{suffix}: {message}")
@@ -3619,6 +3627,35 @@ mod tests {
         assert!(validate_token("short").is_err());
         assert!(validate_token(&format!("{} ", token())).is_err());
         assert!(validate_token(&format!("{}\n", token())).is_err());
+    }
+
+    #[test]
+    fn plane_error_text_never_reaches_the_terminal_as_control_bytes() {
+        let json = serde_json::json!({
+            "error": {
+                "code": "BOOM\u{1b}]0;owned\u{7}",
+                "message": "upstream said \u{9b}2J\u{7f}no",
+            }
+        });
+        let rendered = plane_error_str(500, &json, "");
+        assert!(
+            !rendered
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t'),
+            "{rendered:?}"
+        );
+        assert!(rendered.contains("\\u{1b}]0;owned\\u{7}"), "{rendered}");
+        assert!(rendered.contains("\\u{9b}2J\\u{7f}no"), "{rendered}");
+    }
+
+    #[test]
+    fn non_json_error_bodies_are_escaped_too() {
+        let rendered = plane_error_str(502, &serde_json::Value::Null, "bad \u{1b}[2J gateway");
+        assert_eq!(rendered, "plane API HTTP 502: bad \\u{1b}[2J gateway");
+        assert_eq!(
+            plane_error_str(503, &serde_json::Value::Null, ""),
+            "plane API HTTP 503: empty error response"
+        );
     }
 
     #[test]

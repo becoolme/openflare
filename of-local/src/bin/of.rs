@@ -23,6 +23,7 @@ use of_local::cli::vectorize::cmd_vectorize;
 use of_local::cli::wfop::cmd_wfop_plane;
 use of_local::cli::worker_lifecycle::{cmd_rollback_plane, cmd_versions_plane};
 use of_local::cli::workflows::cmd_workflows_plane;
+use of_local::terminal_text::sanitize_terminal_text;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -276,7 +277,10 @@ async fn main() -> ExitCode {
     let code = match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("of: {e}");
+            eprintln!(
+                "of: {}",
+                of_local::terminal_text::sanitize_terminal_text(&e)
+            );
             ExitCode::FAILURE
         }
     };
@@ -961,10 +965,10 @@ fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
     if status != 200 {
         return Err(format!(
             "queue-metrics status {status}: {}",
-            &body[..body.len().min(200)]
+            sanitize_terminal_text(&body[..body.len().min(200)])
         ));
     }
-    println!("{body}");
+    println!("{}", sanitize_terminal_text(body));
     Ok(())
 }
 
@@ -1076,11 +1080,14 @@ fn cmd_wfop(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let body_out = text.split("\r\n\r\n").nth(1).unwrap_or("");
-    println!("{body_out}");
+    println!("{}", sanitize_terminal_text(body_out));
     if (200..300).contains(&status) {
         Ok(())
     } else {
-        Err(format!("wfop status {status}: {body_out}"))
+        Err(format!(
+            "wfop status {status}: {}",
+            sanitize_terminal_text(body_out)
+        ))
     }
 }
 
@@ -2432,7 +2439,7 @@ where
     of_local::plane::validate_token(&token)?;
     eprintln!(
         "Authorized. API key expires {}.",
-        body["data"]["expiresAt"].as_str().unwrap_or("?")
+        sanitize_terminal_text(body["data"]["expiresAt"].as_str().unwrap_or("?"))
     );
     Ok(token)
 }
@@ -7929,7 +7936,7 @@ async fn cmd_deploy_plane_inner(
         } else {
             println!("✓ Uploaded {name} (not activated)");
         }
-        println!("  version    {version}");
+        println!("  version    {}", sanitize_terminal_text(version));
         for url in &urls {
             println!("  url        {url}");
         }
@@ -8055,9 +8062,12 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
         let wire = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         let (status, text) = http_post_json(url, "/v1/deploy/upload", &token, &wire)?;
         if status != 200 {
-            return Err(format!("deploy rejected ({status}): {text}"));
+            return Err(format!(
+                "deploy rejected ({status}): {}",
+                sanitize_terminal_text(&text)
+            ));
         }
-        println!("{text}");
+        println!("{}", sanitize_terminal_text(&text));
         return Ok(());
     }
 
@@ -8835,11 +8845,14 @@ fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let body_out = text.split("\r\n\r\n").nth(1).unwrap_or("");
-    println!("{body_out}");
+    println!("{}", sanitize_terminal_text(body_out));
     if (200..300).contains(&status) {
         Ok(())
     } else {
-        Err(format!("do-{op} status {status}: {body_out}"))
+        Err(format!(
+            "do-{op} status {status}: {}",
+            sanitize_terminal_text(body_out)
+        ))
     }
 }
 
