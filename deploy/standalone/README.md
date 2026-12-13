@@ -178,9 +178,15 @@ not a local image ID. Resolve it without pulling the image:
 docker buildx imagetools inspect traefik:v3.3 --format '{{.Manifest.Digest}}'
 ```
 
-When refreshing one of these dependencies, update the compose reference and
-`scripts/test/image-pinning.test.mjs` in the same commit, then run
-`npm run test:pin`. Operator-supplied `TRAEFIK_IMAGE`, `VM_IMAGE`,
+The production Dockerfiles under `deploy/docker/` pin their default base
+images the same way, including the Rust builders, Debian runtime stages, and
+the container-runtime `dockerd`/Docker-in-Docker base. Build automation may
+still override the `*_IMAGE` build arguments, but every override must use
+`tag@sha256:<digest>` to preserve the same supply-chain property.
+
+When refreshing one of these dependencies, update the compose or Dockerfile
+reference and `scripts/test/image-pinning.test.mjs` in the same commit, then
+run `npm run test:pin`. Operator-supplied `TRAEFIK_IMAGE`, `VM_IMAGE`,
 `ALERTMANAGER_IMAGE`, or `VMALERT_IMAGE` overrides must be digest-pinned to
 preserve the same supply-chain property; the regression test covers the
 shipped defaults.
