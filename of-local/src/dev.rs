@@ -508,6 +508,18 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     }
     drop(handoff);
     clock.mark("children ready");
+    // Snapshot the watch baseline here, before `start` returns. Taken
+    // later inside the loop task, an edit the caller makes right after
+    // `start` would be folded into the baseline and never redeploy.
+    // After ready, so whatever the children write during boot stays out
+    // of the diff, as before.
+    let watch_baseline = (!(opts.no_watch || opts.test_mode)).then(|| {
+        WatchBaseline::take(
+            &worker_dir,
+            opts.env_name.as_deref(),
+            watch_build.as_ref().map(|wb| wb.exclude.as_str()),
+        )
+    });
 
     // Live worker logs on the terminal (`--no-logs` disables) —
     // starts only after ready so the control listener exists. Test
@@ -552,6 +564,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
             root,
             worker_dir,
             watch_build,
+            watch_baseline.unwrap_or_default(),
             serve_task,
             loop_stop,
             opts.no_watch || opts.test_mode,
@@ -627,11 +640,36 @@ struct WatchBuild {
     custom: Option<crate::custombuild::CustomBuild>,
 }
 
+/// The watcher's starting point: the dot-dir roots `main` lives in and
+/// the filtered tree signature, both taken when the session starts.
+#[derive(Default)]
+struct WatchBaseline {
+    dot_roots: Vec<String>,
+    sig: BTreeMap<String, (u128, u64)>,
+}
+
+impl WatchBaseline {
+    fn take(worker_dir: &Path, env_name: Option<&str>, exclude: Option<&str>) -> Self {
+        let dot_roots = watch_dot_roots(worker_dir, env_name);
+        let sig = sig_filtered(worker_dir, &dot_roots, exclude);
+        WatchBaseline { dot_roots, sig }
+    }
+}
+
+/// Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`), watched
+/// so a framework rebuild redeploys.
+fn watch_dot_roots(dir: &Path, env_name: Option<&str>) -> Vec<String> {
+    crate::project_cfg::load_worker_meta_for_local_dev(dir, env_name)
+        .map(|(m, _, _)| crate::worker_pkg::dot_roots(&m))
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     root: PathBuf,
     worker_dir: PathBuf,
     watch_build: Option<WatchBuild>,
+    baseline: WatchBaseline,
     mut serve_task: tokio::task::JoinHandle<Result<(), LocalError>>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     no_watch: bool,
@@ -640,21 +678,14 @@ async fn run_loop(
     verbose: bool,
     extra_vars: &BTreeMap<String, String>,
 ) -> Result<(), LocalError> {
-    // Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`) are
-    // watched too, so a framework rebuild redeploys. Re-derived only
-    // when the signature moves (a config edit is itself a trigger) —
-    // a `cloudflare.config.ts` load is too heavy for every poll.
-    let dot_roots_of = |dir: &Path| {
-        crate::project_cfg::load_worker_meta_for_local_dev(dir, env_name.as_deref())
-            .map(|(m, _, _)| crate::worker_pkg::dot_roots(&m))
-            .unwrap_or_default()
-    };
-    let mut dot_roots = dot_roots_of(&worker_dir);
-    let mut sig = sig_filtered(
-        &worker_dir,
-        &dot_roots,
-        watch_build.as_ref().map(|wb| wb.exclude.as_str()),
-    );
+    // Dot roots are re-derived only when the signature moves (a config
+    // edit is itself a trigger) — a `cloudflare.config.ts` load is too
+    // heavy for every poll.
+    let dot_roots_of = |dir: &Path| watch_dot_roots(dir, env_name.as_deref());
+    let WatchBaseline {
+        mut dot_roots,
+        mut sig,
+    } = baseline;
     let mut changed_at: Option<Instant> = None;
     // First sighting of the current change burst — the edit→serving
     // clock starts here, before the debounce.
