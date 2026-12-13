@@ -9,7 +9,8 @@
 
 use crate::assign::PodAssignment;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use snapshot_protocol::compute_desired::MAX_IDENTIFIER_LEN;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use thiserror::Error;
 
@@ -92,6 +93,38 @@ pub struct PodProbeResult {
 /// a pod not-applied on their own.
 pub fn is_informational_reason(reason: &str) -> bool {
     reason == "hibernated"
+}
+
+/// Validate a tenant id reported by a pod. This is the same identifier
+/// rule the signed `compute.desired` document enforces: `[A-Za-z0-9_.:-]`,
+/// non-empty, at most [`MAX_IDENTIFIER_LEN`] bytes, and never a path
+/// component (`.`/`..`). Pods are untrusted input sources, so the report
+/// path re-checks the rule instead of assuming the producer enforced it.
+pub(crate) fn valid_reported_tenant_id(value: &str) -> bool {
+    !value.is_empty()
+        && value != "."
+        && value != ".."
+        && value.len() <= MAX_IDENTIFIER_LEN
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+}
+
+/// Drop tenant failures a pod had no authority to report. The controller's
+/// assignment table is the authority: a pod may report only tenants with at
+/// least one worker assigned to that pod. No assignment means no tenant
+/// failure is accepted (fail closed).
+pub(crate) fn filter_probe_failures_for_assignment(
+    mut probe: PodProbeResult,
+    assignment: Option<&PodAssignment>,
+) -> PodProbeResult {
+    let assigned: BTreeSet<&str> = assignment
+        .map(|a| a.workers.iter().map(|w| w.tenant_id.as_str()).collect())
+        .unwrap_or_default();
+    probe.tenant_failures.retain(|failure| {
+        valid_reported_tenant_id(&failure.tenant) && assigned.contains(failure.tenant.as_str())
+    });
+    probe
 }
 
 /// Failure reason for a pod that is NOT applied: a typed failure reason
@@ -399,6 +432,68 @@ mod tests {
     }
 
     use super::*;
+
+    fn probe_with_failures(failures: Vec<TenantFailure>) -> PodProbeResult {
+        PodProbeResult {
+            ready: true,
+            loaded_revision: Some(7),
+            loaded_digest: Some("digest".into()),
+            reason: None,
+            tenant_failures: failures,
+        }
+    }
+
+    fn failure(tenant: &str) -> TenantFailure {
+        TenantFailure {
+            tenant: tenant.into(),
+            worker_ids: vec!["w1".into()],
+            code: "crashed".into(),
+            detail: None,
+        }
+    }
+
+    #[test]
+    fn reported_tenant_id_uses_the_signed_identifier_rule() {
+        for valid in ["team-a", "tenant_1", "a.b:c", "0"] {
+            assert!(valid_reported_tenant_id(valid), "{valid} must be valid");
+        }
+        let overlong = "a".repeat(MAX_IDENTIFIER_LEN + 1);
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "team/a",
+            "team a",
+            "tenant\u{4e2d}",
+            overlong.as_str(),
+        ] {
+            assert!(
+                !valid_reported_tenant_id(invalid),
+                "{invalid:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn probe_failures_are_limited_to_assigned_valid_tenants() {
+        let mut assignment = assignment("p0", 7);
+        assignment.workers.push(crate::assign::AssignedWorker {
+            tenant_id: "team-a".into(),
+            worker_id: "w1".into(),
+        });
+        let probe = probe_with_failures(vec![
+            failure("team-a"),
+            failure("team-b"),
+            failure("team/evil"),
+        ]);
+        let filtered = filter_probe_failures_for_assignment(probe, Some(&assignment));
+        assert_eq!(filtered.tenant_failures, vec![failure("team-a")]);
+
+        let probe = probe_with_failures(vec![failure("team-a")]);
+        assert!(filter_probe_failures_for_assignment(probe, None)
+            .tenant_failures
+            .is_empty());
+    }
 
     fn raw() -> Vec<u8> {
         b"signed-envelope-bytes".to_vec()
