@@ -1914,12 +1914,13 @@ async fn ws_per_tenant_cap_rejects_with_503_and_frees_on_close() {
     ig.stop().await;
 }
 
-/// `of dev` only: `ingress.devCatchAll` routes ANY unmatched Host to
-/// the desired doc's single worker. Production strictness holds in
-/// both directions — flag off → `unknown_host`, flag on with >1
-/// worker → still `unknown_host` (never a guess between workers).
+/// `of dev` only: `ingress.devCatchAll` routes allow-listed loopback
+/// Hosts to the desired doc's single worker. Production strictness
+/// holds in every other direction — flag off → `unknown_host`,
+/// unlisted Hosts → `unknown_host`, and flag on with >1 worker →
+/// still `unknown_host` (never a guess between workers).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn dev_catch_all_routes_only_single_worker_desired() {
+async fn dev_catch_all_routes_only_allowlisted_single_worker_desired() {
     let registry = TenantRegistry::new();
     let rt = TenantRuntime::new("t1");
     registry.insert("t1".to_string(), rt.clone());
@@ -1936,6 +1937,14 @@ async fn dev_catch_all_routes_only_single_worker_desired() {
         tenants: vec![tenant("t1", vec![worker("w1", "app.example.com", "d1")])],
         deletions: vec![],
     };
+    let allowed_hosts = || {
+        vec![
+            "localhost".to_string(),
+            "127.0.0.1".to_string(),
+            "::1".to_string(),
+            "dev.example.test".to_string(),
+        ]
+    };
 
     // Flag OFF (production default): unmatched Host is a typed 404 —
     // proves the catch-all never engages without the dev switch.
@@ -1950,36 +1959,59 @@ async fn dev_catch_all_routes_only_single_worker_desired() {
     let (status, _, body) = http_get(ig.addr, "localhost", "/", &[]).await;
     assert_eq!(status, 404);
     assert!(body.contains("unknown_host"), "strict routing: {body}");
+    let (status, _, body) = http_get(ig.addr, "[::1]", "/", &[]).await;
+    assert_eq!(
+        status, 400,
+        "production keeps IPv6 authorities invalid: {body}"
+    );
+    assert!(body.contains("bad_host"), "strict routing: {body}");
     ig.stop().await;
 
-    // Flag ON (dev): every Host — including an unmatched one — lands
-    // on the single worker.
+    // Flag ON (dev): only the explicit loopback/dev.host allow-list
+    // catches through to the single worker. Arbitrary names — the DNS
+    // rebinding shape — still fail closed.
     let state = IngressState::new(
         registry.clone(),
         Duration::from_secs(5),
         Duration::from_millis(500),
         1024,
     );
-    state.set_dev_catch_all(true);
+    state.set_dev_catch_all(allowed_hosts());
     state.set_routes(RouteTable::from_desired(&single));
     let ig = start_ingress(&state).await;
-    for host in ["localhost", "anything.example.com", "unmatched.test"] {
+    for host in [
+        "localhost",
+        "127.0.0.1",
+        "[::1]",
+        "dev.example.test",
+        "app.localhost",
+    ] {
         let (status, _, body) = http_get(ig.addr, host, "/", &[]).await;
         assert_eq!(status, 200, "{host} must catch-all to the worker: {body}");
         assert!(body.contains("stub ok"), "{host}: {body}");
     }
+    for host in [
+        "anything.example.com",
+        "unmatched.test",
+        "notlocalhost",
+        "localhost.example.com",
+    ] {
+        let (status, _, body) = http_get(ig.addr, host, "/", &[]).await;
+        assert_eq!(status, 404, "{host} must not catch-all: {body}");
+        assert!(body.contains("unknown_host"), "{host}: {body}");
+    }
     ig.stop().await;
 
-    // Flag ON but TWO workers in the desired doc: no guess — the
-    // unmatched Host still fails closed with unknown_host. Exact
-    // matches keep working.
+    // Flag ON but TWO workers in the desired doc: no guess — even an
+    // allow-listed unmatched Host still fails closed with unknown_host.
+    // Exact matches keep working.
     let state = IngressState::new(
         registry.clone(),
         Duration::from_secs(5),
         Duration::from_millis(500),
         1024,
     );
-    state.set_dev_catch_all(true);
+    state.set_dev_catch_all(allowed_hosts());
     state.set_routes(RouteTable::from_desired(&desired_with_routes()));
     let ig = start_ingress(&state).await;
     let (status, _, body) = http_get(ig.addr, "localhost", "/", &[]).await;
@@ -1992,6 +2024,107 @@ async fn dev_catch_all_routes_only_single_worker_desired() {
     assert_eq!(status, 200, "exact route unaffected");
     ig.stop().await;
 
+    handle.send(SupervisorCmd::Stop).await;
+    wait_state(&rt, TenantState::Stopped, Duration::from_secs(8)).await;
+    handle.join().await;
+}
+
+/// Regression for DNS rebinding through a browser: once the dev
+/// catch-all is enabled, browser metadata that cannot prove a local
+/// initiator is refused before the request reaches the worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_catch_all_rejects_cross_site_browser_requests() {
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let handle = spawn(&rt, spec);
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+
+    let single = snapshot_protocol::compute_desired::ComputeDesired {
+        container_deletions: Vec::new(),
+        schema_version: 1,
+        cell_id: "cell".into(),
+        revision: 1,
+        tenants: vec![tenant("t1", vec![worker("w1", "app.example.com", "d1")])],
+        deletions: vec![],
+    };
+    let state = IngressState::new(
+        registry.clone(),
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    state.set_dev_catch_all(vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        "::1".to_string(),
+        "dev.example.test".to_string(),
+    ]);
+    state.set_routes(RouteTable::from_desired(&single));
+    let ig = start_ingress(&state).await;
+
+    for (name, host, headers) in [
+        (
+            "cross-site fetch metadata",
+            "localhost",
+            vec![("sec-fetch-site", "cross-site")],
+        ),
+        (
+            "unknown fetch metadata",
+            "localhost",
+            vec![("sec-fetch-site", "attacker-controlled")],
+        ),
+        (
+            "cross-site origin",
+            "localhost",
+            vec![("origin", "https://evil.example")],
+        ),
+        (
+            "cross-site origin with same-site metadata",
+            "localhost",
+            vec![
+                ("sec-fetch-site", "same-site"),
+                ("origin", "https://evil.example"),
+            ],
+        ),
+        (
+            "unparseable origin",
+            "localhost",
+            vec![("origin", "not-a-url")],
+        ),
+    ] {
+        let (status, _, body) = http_get(ig.addr, host, "/", &headers).await;
+        assert_eq!(status, 403, "{name}: {body}");
+        assert!(body.contains("dev_browser_forbidden"), "{name}: {body}");
+    }
+
+    for (name, headers) in [
+        (
+            "same-origin metadata",
+            vec![("sec-fetch-site", "same-origin")],
+        ),
+        (
+            "direct navigation metadata",
+            vec![("sec-fetch-site", "none")],
+        ),
+        ("loopback origin", vec![("origin", "http://127.0.0.1:8787")]),
+        (
+            "ipv6 loopback origin",
+            vec![("origin", "http://[::1]:8787")],
+        ),
+        (
+            "dev.host origin",
+            vec![("origin", "http://dev.example.test:8787")],
+        ),
+    ] {
+        let (status, _, body) = http_get(ig.addr, "localhost", "/", &headers).await;
+        assert_eq!(status, 200, "{name}: {body}");
+        assert!(body.contains("stub ok"), "{name}: {body}");
+    }
+
+    ig.stop().await;
     handle.send(SupervisorCmd::Stop).await;
     wait_state(&rt, TenantState::Stopped, Duration::from_secs(8)).await;
     handle.join().await;

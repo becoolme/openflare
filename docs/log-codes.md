@@ -26,7 +26,8 @@ listed here.
 | `can_fetch_timeout` | 503 | same: `can_fetch` timed out |
 | `logs_rate_limited` | — | tenant exceeded the per-worker log rate limit; records were dropped |
 
-`payload_too_large`, `bad_host` and `unknown_host` are client / pre-routing
-errors and do not produce platform events. At most one record per
+`payload_too_large`, `bad_host`, `unknown_host` and `dev_browser_forbidden`
+are client / pre-routing errors and do not produce platform events. At most
+one record per
 `(worker, code)` per second is emitted; the number of coalesced events is
 attached to the next record.

@@ -1791,14 +1791,17 @@ pub struct IngressConfig {
     #[serde(default)]
     pub websocket: WebsocketConfig,
     /// `of dev` only: route requests with an unmatched Host to the
-    /// desired doc's single worker (any Host). Absent/false keeps the
-    /// strict exact-host routing production requires. Not settable to
-    /// true by accident — validation rejects it when the desired doc
-    /// carries more than one worker is impossible to know at config
-    /// time, so the fallback only ever applies to a single-worker
-    /// route table (see `RouteTable::catch_all`).
+    /// desired doc's single worker, but only for the explicit
+    /// `devAllowedHosts` list. Absent/false keeps the strict exact-host
+    /// routing production requires. The fallback only ever applies to a
+    /// single-worker route table (see `RouteTable::catch_all`).
     #[serde(default)]
     pub dev_catch_all: bool,
+    /// Normalized Host values allowed to use the dev catch-all:
+    /// `localhost`, loopback IP literals, or explicit dev hostnames.
+    /// Required when `devCatchAll` is true and rejected otherwise.
+    #[serde(default)]
+    pub dev_allowed_hosts: Vec<String>,
 }
 
 /// `[ingress.websocket]` — bounds for upgraded WebSocket sessions.
@@ -2247,6 +2250,30 @@ impl IngressConfig {
                 }
             }
         }
+        if self.dev_allowed_hosts.len() > 64 {
+            return Err(ConfigError::Invalid(
+                "ingress.devAllowedHosts must contain at most 64 entries",
+            ));
+        }
+        if !self.dev_catch_all && !self.dev_allowed_hosts.is_empty() {
+            return Err(ConfigError::Invalid(
+                "ingress.devAllowedHosts only valid with devCatchAll",
+            ));
+        }
+        if self.dev_catch_all && self.dev_allowed_hosts.is_empty() {
+            return Err(ConfigError::Invalid(
+                "ingress.devAllowedHosts required with devCatchAll",
+            ));
+        }
+        if self
+            .dev_allowed_hosts
+            .iter()
+            .any(|host| !valid_dev_allowed_host(host))
+        {
+            return Err(ConfigError::Invalid(
+                "ingress.devAllowedHosts entries must be localhost, a loopback IP, or a lowercase hostname",
+            ));
+        }
         self.client_ip.validate()?;
         self.websocket.validate()?;
         Ok(())
@@ -2276,6 +2303,13 @@ impl IngressConfig {
     }
 }
 
+fn valid_dev_allowed_host(host: &str) -> bool {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback() && ip.to_string() == host;
+    }
+    host == "localhost" || snapshot_protocol::compute_desired::valid_hostname(host)
+}
+
 impl Default for IngressConfig {
     fn default() -> Self {
         Self {
@@ -2290,6 +2324,7 @@ impl Default for IngressConfig {
             client_ip: ClientIpConfig::default(),
             websocket: WebsocketConfig::default(),
             dev_catch_all: false,
+            dev_allowed_hosts: Vec::new(),
         }
     }
 }
@@ -3940,6 +3975,72 @@ mod tests {
         }
         .validate()
         .unwrap();
+    }
+
+    /// Dev catch-all configuration is explicit: the allow-list is
+    /// required with the dev flag, forbidden without it, and accepts
+    /// only normalized loopback or hostname values.
+    #[test]
+    fn ingress_dev_allowed_hosts_validation() {
+        IngressConfig {
+            dev_catch_all: true,
+            dev_allowed_hosts: vec![
+                "127.0.0.1".into(),
+                "localhost".into(),
+                "::1".into(),
+                "dev.example.test".into(),
+            ],
+            ..Default::default()
+        }
+        .validate()
+        .unwrap();
+
+        let e = IngressConfig {
+            dev_catch_all: true,
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("devAllowedHosts required"), "{e}");
+
+        let e = IngressConfig {
+            dev_allowed_hosts: vec!["localhost".into()],
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("only valid with devCatchAll"), "{e}");
+
+        for host in [
+            "LOCALHOST",
+            "192.168.1.10",
+            "[::1]",
+            "localhost:8787",
+            "bad_host",
+            "0:0:0:0:0:0:0:1",
+        ] {
+            let e = IngressConfig {
+                dev_catch_all: true,
+                dev_allowed_hosts: vec![host.into()],
+                ..Default::default()
+            }
+            .validate()
+            .unwrap_err()
+            .to_string();
+            assert!(e.contains("entries must be"), "{host}: {e}");
+        }
+
+        let e = IngressConfig {
+            dev_catch_all: true,
+            dev_allowed_hosts: (0..65).map(|i| format!("dev{i}.example.test")).collect(),
+            ..Default::default()
+        }
+        .validate()
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("at most 64"), "{e}");
     }
 
     /// `[ingress.websocket]`: optional section, range checks fail
