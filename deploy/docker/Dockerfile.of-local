@@ -27,8 +27,9 @@
 # it next to `of` in /usr/local/bin, which is the documented resolution
 # order's last step. Nothing at runtime may depend on a host build
 # directory or an OF_BUNDLER override.
-ARG RUST_IMAGE=rust:1.97.0-bookworm
-ARG WORKERD_IMAGE=debian:bookworm-slim
+ARG RUST_IMAGE=rust:1.97.0-bookworm@sha256:8fa55b2f3ddf97471ab6a767bfa3f37e6bad0986ba823e75fea57e2a2a5c3073
+ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+ARG WORKERD_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG WORKERD_SOURCE=stub
 
 # ---------- rust builder ----------
@@ -85,14 +86,14 @@ RUN set -eux; \
     rm -rf target
 
 # ---------- workerd sources (only the selected stage builds) ----------
-FROM debian:bookworm-slim AS workerd-stub
+FROM ${DEBIAN_IMAGE} AS workerd-stub
 # The stub lands under BOTH names: /usr/local/bin/workerd keeps the
 # unique runtime layout, /usr/local/bin/of-stub-workerd preserves the
 # `--mode stub` default path baked into `of init`.
 COPY --from=stub-builder /out/of-stub-workerd /opt/of/workerd
 COPY --from=stub-builder /out/of-stub-workerd /opt/of/of-stub-workerd
 
-FROM debian:bookworm-slim AS workerd-file
+FROM ${DEBIAN_IMAGE} AS workerd-file
 ARG WORKERD_SHA256
 COPY deploy/standalone/workerd /workerd
 RUN set -eux; \
@@ -105,7 +106,7 @@ RUN set -eux; \
     test -x /usr/local/bin/workerd || { echo "FATAL: WORKERD_IMAGE lacks /usr/local/bin/workerd"; exit 1; }; \
     install -D -m 0755 /usr/local/bin/workerd /opt/of/workerd
 
-FROM debian:bookworm-slim AS workerd-none
+FROM ${DEBIAN_IMAGE} AS workerd-none
 # Empty pick — /usr/local/bin/workerd simply never lands. Runtime
 # stays consistent; of init fails closed naming the missing path.
 # `.keep` exists so the runtime COPY below always has a source.
@@ -117,7 +118,7 @@ FROM workerd-${WORKERD_SOURCE} AS workerd-pick
 # debian-slim (not distroless): the supervisor's support contract needs
 # coreutils for state-dir inspection; root fs stays read-only — writable
 # state is the mounted /data volume only.
-FROM debian:bookworm-slim AS runtime
+FROM ${DEBIAN_IMAGE} AS runtime
 ARG OF_UID=10001
 ARG OF_GID=10001
 # T25/L14: workerd's outbound-network TLS needs CA roots —

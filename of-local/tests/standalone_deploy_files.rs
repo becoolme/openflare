@@ -344,7 +344,7 @@ fn t25_stub_overlay_builds_devstub_host_distinct_tag() {
     assert!(df.contains("FROM runtime AS runtime-stub"));
     assert!(df.contains("/out/of-host-devstub"));
     // The prod runtime stage must NOT install the devstub host.
-    let runtime_seg = &df[df.find("FROM debian:bookworm-slim AS runtime").unwrap()
+    let runtime_seg = &df[df.find("FROM ${DEBIAN_IMAGE} AS runtime").unwrap()
         ..df.find("FROM runtime AS runtime-stub").unwrap()];
     assert!(
         !runtime_seg.contains("of-host-devstub"),
@@ -356,7 +356,7 @@ fn t25_stub_overlay_builds_devstub_host_distinct_tag() {
 fn t25_dockerfile_installs_ca_certificates() {
     // L14: workerd outbound TLS fails at startup without CA roots.
     let df = read("deploy/docker/Dockerfile.of-local");
-    let rt_seg = &df[df.find("FROM debian:bookworm-slim AS runtime").unwrap()..];
+    let rt_seg = &df[df.find("FROM ${DEBIAN_IMAGE} AS runtime").unwrap()..];
     assert!(
         rt_seg.contains("ca-certificates"),
         "runtime stage installs ca-certificates"
@@ -371,7 +371,7 @@ fn container_agent_image_installs_standalone_firewall_tools() {
     // there, so both firewall implementations it execs must exist AND carry
     // the file capability that makes cap_add NET_ADMIN usable after exec.
     let df = read("deploy/docker/Dockerfile.of-local");
-    let start = df.find("FROM debian:bookworm-slim AS runtime").unwrap();
+    let start = df.find("FROM ${DEBIAN_IMAGE} AS runtime").unwrap();
     let end = df.find("FROM runtime AS runtime-stub").unwrap();
     let runtime = &df[start..end];
     assert!(
@@ -398,7 +398,7 @@ fn container_agent_image_grants_gateway_bind_capability() {
     // with cap_drop ALL plus cap_add NET_BIND_SERVICE. That runtime capability
     // only survives exec when the binary carries the matching file capability.
     let df = read("deploy/docker/Dockerfile.of-local");
-    let start = df.find("FROM debian:bookworm-slim AS runtime").unwrap();
+    let start = df.find("FROM ${DEBIAN_IMAGE} AS runtime").unwrap();
     let end = df.find("FROM runtime AS runtime-stub").unwrap();
     let runtime = &df[start..end];
     assert!(
