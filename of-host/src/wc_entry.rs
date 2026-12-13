@@ -82,6 +82,12 @@ pub async fn store(
     input: StoreInput<'_>,
     now: SystemTime,
 ) -> bool {
+    // Request no-store forbids storing any part of the response
+    // (RFC 9111 §5.2.1.5), so refuse before deriving the key or evaluating
+    // the response. no-cache/max-age=0 only bypass the lookup.
+    if crate::wc::request_no_store(input.request_headers) {
+        return false;
+    }
     let Some(plan) = plan_for(scope, input.method, input.uri) else {
         return false;
     };
@@ -91,10 +97,7 @@ pub async fn store(
         input.response_headers,
         input.uri.path(),
     );
-    if crate::wc::request_no_store(input.request_headers)
-        || policy.bypass
-        || input.body.len() > crate::wc::MAX_ENTRY_BYTES
-    {
+    if policy.bypass || input.body.len() > crate::wc::MAX_ENTRY_BYTES {
         return false;
     }
     let Some(headers) = crate::wc::storable_headers(input.response_headers) else {
@@ -258,6 +261,37 @@ mod tests {
             .await
         );
         assert_eq!(cache.stats().0, 0, "request no-store forbids storage");
+
+        // Repeat Cache-Control field lines are equivalent to one
+        // comma-separated value (RFC 9110 §5.2), so no-store on a later line
+        // must refuse storage too.
+        let mut split = HeaderMap::new();
+        split.append(
+            HeaderName::from_static("cache-control"),
+            HeaderValue::from_static("max-age=60"),
+        );
+        split.append(
+            HeaderName::from_static("cache-control"),
+            HeaderValue::from_static("no-store"),
+        );
+        assert!(
+            !store(
+                &cache,
+                &scope("api"),
+                StoreInput {
+                    method: &Method::GET,
+                    uri: &uri,
+                    request_headers: &split,
+                    status: StatusCode::OK,
+                    version: Version::HTTP_11,
+                    response_headers: &resp,
+                    body: Bytes::from_static(b"split"),
+                },
+                SystemTime::now(),
+            )
+            .await
+        );
+        assert_eq!(cache.stats().0, 0, "split no-store forbids storage");
 
         let no_cache = headers(&[("cache-control", "no-cache")]);
         assert!(
