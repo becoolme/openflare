@@ -84,6 +84,15 @@ pub async fn maybe_handle(
         }
         format!("/{url_path}")
     };
+    // The source path is attacker-controlled and, with
+    // `onerror=redirect`, becomes the `Location` header verbatim. A
+    // leading `//` (or `/\`, which browsers resolve the same way) is
+    // scheme-relative, so reject it here — before the source fetch and
+    // before any transform could turn the request into a cross-origin
+    // redirect.
+    if !is_same_origin_path(&src_path) {
+        return Some(Ok(error_body(9423, StatusCode::BAD_REQUEST)));
+    }
     let parsed = match parse_options(opts_raw, headers, host) {
         Ok(p) => p,
         Err(code) => return Some(Ok(error_body(code, StatusCode::BAD_REQUEST))),
@@ -381,32 +390,48 @@ fn scale_px(v: &mut serde_json::Value, dpr: f64) {
     }
 }
 
+/// A same-origin path is an absolute path on the tenant origin: one
+/// leading `/`, no control characters, and never a scheme-relative
+/// `//host` or `/\host` form. Browsers resolve the latter two as a new
+/// authority, so echoing one in `Location` (or sending it on the tenant
+/// socket) would escape the site.
+fn is_same_origin_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.starts_with("//")
+        && !path.starts_with("/\\")
+        && !path.bytes().any(|b| b.is_ascii_control())
+}
+
 /// Overlay `url=` → its same-origin path, mirroring the source-URL
 /// resolution in `maybe_handle`: `/path` and bare relative segments
 /// ride the tenant origin; `http(s)://<request-host>/...` rewrites to
 /// its path. Any other absolute host is refused — draw entries have
 /// no remote-fetch allowlist either.
 fn draw_url_path(url: &str, host: &str) -> Result<String, u32> {
-    if url.starts_with('/') {
-        return Ok(url.to_string());
-    }
-    if !url.contains("://") {
-        return Ok(format!("/{url}"));
-    }
-    let Some((scheme, tail)) = url.split_once("://") else {
-        return Err(9423);
+    let path = if url.starts_with('/') {
+        url.to_string()
+    } else if !url.contains("://") {
+        format!("/{url}")
+    } else {
+        let Some((scheme, tail)) = url.split_once("://") else {
+            return Err(9423);
+        };
+        if scheme != "http" && scheme != "https" {
+            return Err(9423);
+        }
+        let Some((url_host, url_path)) = tail.split_once('/') else {
+            return Err(9423);
+        };
+        let url_host = url_host.split(':').next().unwrap_or_default();
+        if !url_host.eq_ignore_ascii_case(host) {
+            return Err(9401);
+        }
+        format!("/{url_path}")
     };
-    if scheme != "http" && scheme != "https" {
+    if !is_same_origin_path(&path) {
         return Err(9423);
     }
-    let Some((url_host, url_path)) = tail.split_once('/') else {
-        return Err(9423);
-    };
-    let url_host = url_host.split(':').next().unwrap_or_default();
-    if !url_host.eq_ignore_ascii_case(host) {
-        return Err(9401);
-    }
-    Ok(format!("/{url_path}"))
+    Ok(path)
 }
 
 /// One `(k=v,...)` draw entry → its fetch path + the wire ops it
@@ -1481,6 +1506,82 @@ mod tests {
         parse_options(raw, &HeaderMap::new(), "example.com").expect(raw)
     }
 
+    fn images_route() -> WorkerRoute {
+        WorkerRoute {
+            tenant_id: "t-sec".into(),
+            worker_id: "w1".into(),
+            assets_first: false,
+            images: true,
+            preview: None,
+            version_id: "v1".into(),
+            cache: None,
+            traffic_collect_paths: false,
+        }
+    }
+
+    #[test]
+    fn same_origin_path_rejects_scheme_relative_forms() {
+        // The construction always prepends a slash, so a source already
+        // starting with `/` produces `//...` and must be refused.
+        for path in ["//evil.example/x", "///evil.example/x", "/\\evil.example/x"] {
+            assert!(!is_same_origin_path(path), "{path}");
+        }
+        assert!(!is_same_origin_path("relative"));
+        assert!(!is_same_origin_path("/ok\r\nLocation: //evil.example"));
+        assert!(is_same_origin_path("/uploads/cat.png"));
+        assert!(is_same_origin_path("/"));
+    }
+
+    #[tokio::test]
+    async fn onerror_redirect_refuses_scheme_relative_source() {
+        // Dummy tenant: no endpoints are installed, so any request that
+        // reaches `run_transform` fails the lookup. A 400 here proves the
+        // source was rejected before the fetch/transform/redirect path.
+        let runtime = TenantRuntime::new("t-sec");
+        let route = images_route();
+        let headers = HeaderMap::new();
+        for path in [
+            // `src` starts with `/`: the old `/` + src construction
+            // produced `//evil.example`, a scheme-relative Location.
+            "/cdn-cgi/image/width=100,onerror=redirect//evil.example/phish",
+            // The absolute-URL branch has the same double-slash shape.
+            "/cdn-cgi/image/width=100,onerror=redirect/https://example.com//evil.example/phish",
+            // Browsers also read a leading `/\` as scheme-relative.
+            "/cdn-cgi/image/width=100,onerror=redirect/\\evil.example/phish",
+        ] {
+            let result = maybe_handle(
+                &axum::http::Method::GET,
+                path,
+                &headers,
+                "example.com",
+                &route,
+                &runtime,
+            )
+            .await
+            .expect("cdn-cgi path is owned by the host");
+            let resp = result.expect("a malformed source is not an ingress error");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{path}");
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(&body[..], b"ERROR 9423\n", "{path}");
+        }
+
+        // A plain relative source still reaches the transform path (the
+        // missing endpoint then reports tenant-unavailable).
+        let result = maybe_handle(
+            &axum::http::Method::GET,
+            "/cdn-cgi/image/width=100,onerror=redirect/uploads/cat.png",
+            &headers,
+            "example.com",
+            &route,
+            &runtime,
+        )
+        .await
+        .expect("cdn-cgi path is owned by the host");
+        assert!(result.is_err());
+    }
+
     #[test]
     fn option_table_maps_to_transform_json() {
         let p = opts("width=200,height=100,fit=cover,gravity=auto,quality=80,format=webp");
@@ -1945,7 +2046,8 @@ mod tests {
             ("draw=((url='/l.png',opacity=1.5))", 9423),
             ("draw=((url='/l.png',composite=screen))", 9423),
             ("draw=((url='/l.png',width=0p))", 9423),
-            ("draw=foo", 9423),                              // not a group
+            ("draw=((url='//evil.com/l.png'))", 9423), // scheme-relative
+            ("draw=foo", 9423),                        // not a group
             ("draw=((url='https://evil.com/l.png'))", 9401), // foreign host
             (
                 "draw=((text='HI',font=(url='https://evil.com/f.otf')))",
