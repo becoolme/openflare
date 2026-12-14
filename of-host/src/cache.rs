@@ -382,64 +382,11 @@ impl CacheService {
 /// silently chmod someone else's directory. `label` only names the
 /// caller in error text.
 pub fn ensure_traverse_dir(dir: &Path, label: &str) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    match std::fs::symlink_metadata(dir) {
-        Ok(_) => {}
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
-            let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, format!("{label} path nul"))
-            })?;
-            // SAFETY: the path is a valid NUL-terminated CString and mode 0o711 is a valid mode_t.
-            if unsafe { libc::mkdir(c.as_ptr(), 0o711) } != 0 {
-                let e = io::Error::last_os_error();
-                // A concurrent creator is fine — fall through to the
-                // shared validation and judge the result, not the race.
-                if e.raw_os_error() != Some(libc::EEXIST) {
-                    return Err(e);
-                }
-            } else {
-                // mkdir honors umask — a restrictive one (e.g. 077)
-                // would land the dir at 0700 and fail validation.
-                // The dir is provably fresh and ours, so an explicit
-                // chmod here carries no foreign-dir risk.
-                // SAFETY: the path is a valid NUL-terminated CString and 0o711 is a valid mode_t.
-                if unsafe { libc::chmod(c.as_ptr(), 0o711) } != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-            }
-        }
-        Err(e) => return Err(e),
-    }
-    let meta = std::fs::symlink_metadata(dir)?;
-    if meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{label} is a symlink"),
-        ));
-    }
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{label} is not a directory"),
-        ));
-    }
-    // SAFETY: geteuid(2) has no preconditions and cannot fail.
-    if meta.uid() != unsafe { libc::geteuid() } {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{label} is owned by another uid"),
-        ));
-    }
-    if meta.permissions().mode() & 0o777 != 0o711 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("{label} mode must be 0711"),
-        ));
-    }
-    Ok(())
+    // The strict variant preserves this service's exact 0711 contract (no
+    // 0700 <-> 0711 upgrade heal) while inheriting the shared openat/
+    // O_NOFOLLOW ancestor validation and descriptor-based ownership checks.
+    of_securefs::ensure_socket_dir_exact(dir, true)
+        .map_err(|e| io::Error::new(e.kind(), format!("{label}: {e}")))
 }
 
 impl CacheService {
@@ -2173,6 +2120,35 @@ mod tests {
         let file = base.join("file");
         std::fs::write(&file, b"x").unwrap();
         assert!(CacheService::new(Some(file), small_limits()).is_err());
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    /// The exact 0711 leaf is not enough on its own: a non-sticky
+    /// group/world-writable ancestor can rename it aside and expose a
+    /// replacement at the socket path, so cache init must fail closed even
+    /// when the leaf passes every direct ownership and mode check.
+    #[test]
+    fn cache_root_rejects_writable_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let base =
+            PathBuf::from("../target/tmp-cache-anc").join(format!("root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let shared = base.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let root = shared.join("cache");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o711)).unwrap();
+        assert!(CacheService::new(Some(root.clone()), small_limits()).is_ok());
+
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o2777)).unwrap();
+        let err = match CacheService::new(Some(root.clone()), small_limits()) {
+            Ok(_) => panic!("cache root accepted below a writable ancestor"),
+            Err(err) => err,
+        };
+        assert_eq!(cache_init_failure_reason(&err), "root-insecure");
+        assert!(err.to_string().contains("world-writable"), "{err}");
         std::fs::remove_dir_all(&base).ok();
     }
 

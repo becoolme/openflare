@@ -586,7 +586,7 @@ fn create_component(
 /// ancestor cannot be replaced or written by another principal. Refuses to
 /// create anything but a directory (an existing non-dir path errors).
 pub fn ensure_secure_dir(dir: &Path) -> io::Result<()> {
-    ensure_dir_mode(dir, 0o700)
+    ensure_dir_mode(dir, 0o700, true)
 }
 
 /// Per-tenant unix-socket listener root. `traversable=false` requires
@@ -598,10 +598,20 @@ pub fn ensure_secure_dir(dir: &Path) -> io::Result<()> {
 /// tenants' socket names stay unenumerable). Write stays owner-only in
 /// both modes: nobody else can drop, rename or unlink a socket.
 pub fn ensure_socket_dir(dir: &Path, traversable: bool) -> io::Result<()> {
-    ensure_dir_mode(dir, if traversable { 0o711 } else { 0o700 })
+    ensure_dir_mode(dir, if traversable { 0o711 } else { 0o700 }, true)
 }
 
-fn ensure_dir_mode(dir: &Path, mode: libc::mode_t) -> io::Result<()> {
+/// [`ensure_socket_dir`] without the 0700 <-> 0711 upgrade self-heal: an
+/// existing leaf is accepted only when its permission bits already match the
+/// requested mode. Use this for services whose documented restart contract is
+/// exactly one layout (for example a permanently traversable per-tenant socket
+/// root). Inherited special bits are still cleared after ownership is proven,
+/// which only tightens the directory.
+pub fn ensure_socket_dir_exact(dir: &Path, traversable: bool) -> io::Result<()> {
+    ensure_dir_mode(dir, if traversable { 0o711 } else { 0o700 }, false)
+}
+
+fn ensure_dir_mode(dir: &Path, mode: libc::mode_t, heal_socket_mode: bool) -> io::Result<()> {
     let fd = open_dir_chain(dir, Some(mode))?;
     let mut meta = fd.meta()?;
     if meta.uid != euid() {
@@ -612,7 +622,7 @@ fn ensure_dir_mode(dir: &Path, mode: libc::mode_t) -> io::Result<()> {
     // requested one (0700 <-> 0711 when a deployment toggles uid
     // isolation). Any other mode — world-listable/writable — still fails
     // closed.
-    if meta.mode & 0o777 != mode {
+    if heal_socket_mode && meta.mode & 0o777 != mode {
         let current = meta.mode & 0o777;
         if (current == 0o700 || current == 0o711) && (mode == 0o700 || mode == 0o711) {
             fd.chmod(mode)?;
@@ -1016,6 +1026,26 @@ mod tests {
         ensure_socket_dir(&leaf, false).unwrap();
         validate_secure_dir(&leaf).unwrap();
         ensure_private_dir(&leaf).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The strict socket-root variant must preserve services that document
+    /// exactly one layout: an owned 0700 leaf is not silently healed to
+    /// 0711, while the regular helper still performs the sanctioned layout
+    /// migration.
+    #[test]
+    fn ensure_socket_dir_exact_refuses_alternate_owned_layout() {
+        let root = unique_test_dir("exact-socket");
+        let leaf = root.join("listeners");
+        std::fs::create_dir_all(&leaf).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let err = ensure_socket_dir_exact(&leaf, true).unwrap_err();
+        assert!(err.to_string().contains("wrong mode"), "{err}");
+        assert_eq!(mode_of(&leaf), 0o700, "strict validation must not chmod");
+        ensure_socket_dir_exact(&leaf, false).unwrap();
+        ensure_socket_dir(&leaf, true).unwrap();
+        assert_eq!(mode_of(&leaf), 0o711);
         let _ = std::fs::remove_dir_all(&root);
     }
 

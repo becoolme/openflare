@@ -81,8 +81,20 @@ fn chown_gid(path: &Path, gid: u32) -> io::Result<()> {
 }
 
 /// Create (or verify) a runner-owned, non-symlink directory with `mode` and
-/// the of-host group.
+/// the of-host group. The parent chain must satisfy the shared securefs
+/// replacement rules; otherwise a correct-looking leaf can still be swapped
+/// out from below a writable ancestor.
 pub fn ensure_group_dir(path: &Path, mode: u32, gid: Option<u32>) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        // Rust represents the parent of a one-component relative path as
+        // the empty path; that parent is the process working directory.
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        of_securefs::validate_ancestors(parent)?;
+    }
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if !meta.file_type().is_dir() {
@@ -324,6 +336,29 @@ mod tests {
             let err = registry.ensure(&key).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
         }
+    }
+
+    /// A valid socket directory below a writable non-sticky ancestor can
+    /// still be renamed aside and replaced, so the runner-owned leaf checks
+    /// must not be the whole boundary.
+    #[test]
+    fn group_dir_rejects_writable_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = of_securefs::ShortRoot::new("ofrp").unwrap();
+        let shared = root.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = shared.join("rt");
+        ensure_group_dir(&runtime, DIR_MODE, None).unwrap();
+        assert_eq!(
+            std::fs::metadata(&runtime).unwrap().mode() & 0o777,
+            DIR_MODE
+        );
+
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o2777)).unwrap();
+        let err = ensure_group_dir(&runtime, DIR_MODE, None).unwrap_err();
+        assert!(err.to_string().contains("world-writable"), "{err}");
     }
 
     #[tokio::test]
