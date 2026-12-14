@@ -4,10 +4,12 @@
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
+use of_sql::service::{ServiceAuth, AUTH_HEADER};
 use of_sql::wire::{self, AppState};
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::io::{AsyncWriteExt, DuplexStream};
+use tokio::sync::Semaphore;
 use tower::ServiceExt;
 
 const DBID: &str = "01jqqm3b4y6zq8f0v2w5x7k9ae";
@@ -85,6 +87,94 @@ async fn stalled_pre_auth_body_is_bounded_and_never_takes_a_writer_permit() {
     }
     // No refused request reached allocation, lookup or deletion.
     assert!(st.registry.diagnostics().is_empty());
+}
+
+/// Issue #859: the drop routes buffered a pre-auth body without any bound on
+/// how many unauthenticated peers could do that at once, so enough concurrent
+/// slow bodies could exhaust process memory. A small permit pool now admits
+/// them, and the request is registered for the drain before the read.
+#[tokio::test]
+async fn pre_auth_drop_bodies_are_bounded_in_count() {
+    let tmp = TempDir::new().unwrap();
+    // A generous body deadline makes the difference visible: a refused drop
+    // must answer long before a body read would give up.
+    let st = state(&tmp)
+        .with_body_read_timeout(Duration::from_secs(2))
+        .with_drop_permits(1);
+    let app = wire::app(st.clone());
+    let (req, _writer1) = stalled_request(&format!("/dbs/{DBID}/drop")).await;
+    let first_app = app.clone();
+    let first = tokio::spawn(async move { first_app.oneshot(req).await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        st.drop_permits.available_permits(),
+        0,
+        "a stalled pre-auth drop body must hold the pre-auth slot"
+    );
+    assert_eq!(
+        st.inflight.available_permits(),
+        Semaphore::MAX_PERMITS - 1,
+        "a drop must be registered for the drain before its body is read"
+    );
+    // A second drop is refused outright instead of buffering another body and
+    // waiting for its own read deadline.
+    let (req, _writer2) = stalled_request(&format!("/streams/{STREAM_ID}/drop")).await;
+    let res = tokio::time::timeout(Duration::from_secs(1), app.oneshot(req))
+        .await
+        .expect("an excess pre-auth drop must be refused without reading a body")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        st.inflight.available_permits(),
+        Semaphore::MAX_PERMITS - 1,
+        "the refused drop must not leave its drain slot behind"
+    );
+    let res = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("drop body read was not bounded")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(st.drop_permits.available_permits(), 1);
+    assert_eq!(st.inflight.available_permits(), Semaphore::MAX_PERMITS);
+}
+
+/// The pre-auth slot is held only across the body read and the signature
+/// check: both a rejected and an accepted drop must return it.
+#[tokio::test]
+async fn drop_returns_the_pre_auth_slot_after_auth() {
+    let tmp = TempDir::new().unwrap();
+    let auth = ServiceAuth::new(b"drop-test-secret".to_vec());
+    let st = state(&tmp).with_auth(auth.clone()).with_drop_permits(1);
+    let app = wire::app(st.clone());
+    let path = format!("/dbs/{DBID}/drop");
+    let unsigned = Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header(header::CONTENT_LENGTH, "0")
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(unsigned).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        st.drop_permits.available_permits(),
+        1,
+        "a rejected drop must return its pre-auth slot"
+    );
+    let token = auth.sign("POST", &path, b"", None, None);
+    let signed = Request::builder()
+        .method("POST")
+        .uri(&path)
+        .header(header::CONTENT_LENGTH, "0")
+        .header(AUTH_HEADER, token)
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(signed).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        st.drop_permits.available_permits(),
+        1,
+        "an accepted drop must return its pre-auth slot"
+    );
 }
 
 #[tokio::test]
