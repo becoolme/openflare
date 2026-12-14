@@ -32,6 +32,7 @@ use crate::assets_routes::{self, RoutesConfig};
 use axum::body::Body;
 use axum::http::{header, HeaderValue, Request, Response, StatusCode};
 use sha2::{Digest, Sha256};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Manifest document byte cap — a manifest is JSON metadata only;
@@ -723,6 +724,16 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+/// Read at most `cap + 1` bytes from `reader`, never more — the extra
+/// byte lets the caller detect "over cap" from the returned length
+/// without ever allocating an unbounded buffer for an oversized (or
+/// still-growing) store file.
+fn read_capped<R: Read>(reader: R, cap: u64) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl AssetStore {
     pub fn open(root: &Path) -> Result<Self, String> {
         if !root.exists() {
@@ -771,11 +782,16 @@ impl AssetStore {
         let Some(path) = self.manifest_path(tenant, digest) else {
             return Err("manifest digest malformed".into());
         };
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
+        // Open once and read at most cap+1 bytes through the handle:
+        // an oversized/growing store file is rejected on length
+        // without ever being loaded whole into memory.
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(format!("manifest read: {e}")),
         };
+        let bytes = read_capped(file, MAX_MANIFEST_BYTES as u64)
+            .map_err(|e| format!("manifest read: {e}"))?;
         if bytes.len() > MAX_MANIFEST_BYTES {
             return Err("manifest exceeds cap".into());
         }
@@ -811,15 +827,24 @@ impl AssetStore {
         let Some(path) = self.object_path(tenant, &expect.sha256) else {
             return Err("object digest malformed".into());
         };
-        let meta = match std::fs::metadata(&path) {
-            Ok(m) => m,
+        // Stat and read through the same open handle (no path reopen
+        // between check and read), and cap the read at the expected
+        // size + 1 so a file replaced or grown after the stat cannot
+        // be loaded unbounded either.
+        let file = match std::fs::File::open(&path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(format!("object stat: {e}")),
+            Err(e) => return Err(format!("object read: {e}")),
         };
+        let meta = file.metadata().map_err(|e| format!("object stat: {e}"))?;
         if meta.len() > MAX_ASSET_OBJECT_BYTES || meta.len() != expect.size {
             return Err("object size mismatch (poisoned store)".into());
         }
-        let bytes = std::fs::read(&path).map_err(|e| format!("object read: {e}"))?;
+        let read_cap = expect.size.min(MAX_ASSET_OBJECT_BYTES);
+        let bytes = read_capped(file, read_cap).map_err(|e| format!("object read: {e}"))?;
+        if bytes.len() as u64 != expect.size {
+            return Err("object size mismatch (poisoned store)".into());
+        }
         if sha256_hex(&bytes) != expect.sha256 {
             return Err("object digest mismatch (poisoned store)".into());
         }
@@ -2531,6 +2556,117 @@ mod header_bounds_tests {
         assert_eq!(
             names.split(',').count(),
             assets_headers::MAX_FORWARDED_NAMES
+        );
+    }
+}
+
+#[cfg(test)]
+mod bounded_read_tests {
+    //! Regression for the unbounded manifest read: the size cap must
+    //! be enforced while reading (at most cap+1 bytes pulled), not
+    //! after the whole store file has been loaded into memory.
+    use super::*;
+
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "of-assets-bounded-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// The cap is enforced during the read itself: an endless reader
+    /// yields exactly cap+1 bytes and returns, instead of being
+    /// drained whole. A short reader is returned intact.
+    #[test]
+    fn read_capped_stops_at_cap_plus_one() {
+        let bytes = read_capped(std::io::repeat(0x61), 1024).unwrap();
+        assert_eq!(bytes.len(), 1025);
+        assert!(bytes.iter().all(|&b| b == 0x61));
+
+        let short = read_capped(std::io::Cursor::new(vec![1u8, 2, 3]), 1024).unwrap();
+        assert_eq!(short, vec![1, 2, 3]);
+
+        let exact = read_capped(std::io::Cursor::new(vec![7u8; 4]), 4).unwrap();
+        assert_eq!(exact, vec![7u8; 4]);
+    }
+
+    /// An oversized manifest file on disk is rejected as over-cap
+    /// (before digest verification — the stored bytes do not match
+    /// the filename digest), and a manifest at exactly the cap is
+    /// still accepted.
+    #[test]
+    fn oversized_manifest_rejected_at_cap_accepted() {
+        let tmp = TempDir::new("cap");
+        let store = AssetStore::open(&tmp.0).unwrap();
+        let tenant = "team-1";
+        let digest = "a".repeat(64);
+        assert!(
+            store.manifest(tenant, &digest).unwrap().is_none(),
+            "absent manifest is Ok(None)"
+        );
+
+        let path = store.manifest_path(tenant, &digest).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(MAX_MANIFEST_BYTES as u64 + 1)
+            .unwrap();
+        assert_eq!(
+            store.manifest(tenant, &digest).unwrap_err(),
+            "manifest exceeds cap"
+        );
+
+        // Exactly at the cap: valid JSON padded with trailing spaces
+        // to MAX_MANIFEST_BYTES, named by its own digest, parses.
+        let base: &[u8] =
+            br#"{"schemaVersion":1,"htmlHandling":"none","notFoundHandling":"none","files":[]}"#;
+        let mut padded = vec![b' '; MAX_MANIFEST_BYTES];
+        padded[..base.len()].copy_from_slice(base);
+        let cap_digest = sha256_hex(&padded);
+        let cap_path = store.manifest_path(tenant, &cap_digest).unwrap();
+        std::fs::write(&cap_path, &padded).unwrap();
+        let manifest = store
+            .manifest(tenant, &cap_digest)
+            .unwrap()
+            .expect("at-cap manifest");
+        assert!(manifest.files.is_empty());
+    }
+
+    /// An object file larger than the manifest-declared size is
+    /// rejected as a poisoned store instead of being served.
+    #[test]
+    fn oversized_object_rejected() {
+        let tmp = TempDir::new("object");
+        let store = AssetStore::open(&tmp.0).unwrap();
+        let tenant = "team-1";
+        let expect = AssetFile {
+            path: "/a.txt".to_string(),
+            sha256: sha256_hex(b"abc"),
+            size: 3,
+            mime: "text/plain".to_string(),
+        };
+        let path = store.object_path(tenant, &expect.sha256).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"abc----more----").unwrap();
+        assert_eq!(
+            store.object(tenant, &expect).unwrap_err(),
+            "object size mismatch (poisoned store)"
         );
     }
 }
