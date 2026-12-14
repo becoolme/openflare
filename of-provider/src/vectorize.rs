@@ -45,10 +45,12 @@ const MAX_TOP_K: u32 = 10_000;
 /// (worst-case estimate) and again while matches are built
 /// (cumulative actual bytes), so a successful payload always fits.
 pub const MAX_VECTORIZE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
-/// Bytes charged per returned float: the longest finite f32
-/// `serde_json` (ryu) spellings (`-3.4028235e38`, `-1.1754944e-38`)
-/// plus the separating comma, with slack.
-const MAX_SERIALIZED_F32_BYTES: usize = 16;
+/// Bytes charged per returned float. Values reach the response through
+/// `json!`, and without `arbitrary_precision` `serde_json` stores an f32
+/// as `f as f64`, so the spelling is the f64 one: `0.1f32` becomes
+/// `0.10000000149011612`, and the longest finite case
+/// (`-1.1754943508222875e-38`) is 23 bytes. Plus the separating comma.
+const MAX_SERIALIZED_F32_BYTES: usize = 24;
 /// Per-match skeleton charged against the response budget: object
 /// keys, punctuation, the score number and array brackets.
 const MATCH_OVERHEAD_BYTES: usize = 128;
@@ -2692,8 +2694,14 @@ mod tests {
             -0.0,
             123_456_789.0,
             0.000_001_234_567_89,
+            0.1,
+            -0.1,
+            1.0 / 3.0,
+            -1.1754942e-38,
         ] {
-            let s = serde_json::to_string(&f).unwrap();
+            // Spell it the way responses do: through `json!` (f32 widened
+            // to f64), not `to_string(&f32)`'s shorter ryu f32 spelling.
+            let s = serde_json::to_string(&json!(f)).unwrap();
             assert!(
                 s.len() + 1 <= MAX_SERIALIZED_F32_BYTES,
                 "{f} spelled {s:?} exceeds the per-float charge"
