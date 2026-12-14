@@ -77,11 +77,17 @@ fn write_object(
     of_securefs::atomic_write(path, &out, 0o600)
 }
 
+type StoredObjectRead = (R2ObjectMetadata, Option<Vec<u8>>, usize);
+
 /// `(metadata, body, header_bytes)` — `body=None` reads the header only.
-fn read_object_with_header_len(
+/// When `max_body_bytes` is present, body reads are bounded by both the
+/// object's recorded size and that provider cap: a corrupt or oversized
+/// backing file is invalid instead of an unbounded allocation.
+fn read_object_with_header_len_and_cap(
     path: &std::path::Path,
     body: bool,
-) -> std::io::Result<Option<(R2ObjectMetadata, Option<Vec<u8>>, usize)>> {
+    max_body_bytes: Option<u64>,
+) -> std::io::Result<Option<StoredObjectRead>> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -101,13 +107,44 @@ fn read_object_with_header_len(
     let metadata: R2ObjectMetadata = serde_json::from_slice(&hb)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     let body = if body {
+        if let Some(cap) = max_body_bytes {
+            if metadata.size > cap {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "object body exceeds provider cap",
+                ));
+            }
+        }
         let mut v = Vec::new();
-        f.read_to_end(&mut v)?;
+        f.take(metadata.size.saturating_add(1))
+            .read_to_end(&mut v)?;
+        if v.len() as u64 != metadata.size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "object body length does not match recorded size",
+            ));
+        }
         Some(v)
     } else {
         None
     };
     Ok(Some((metadata, body, header_len as usize)))
+}
+
+fn read_object_with_header_len(
+    path: &std::path::Path,
+    body: bool,
+) -> std::io::Result<Option<StoredObjectRead>> {
+    read_object_with_header_len_and_cap(path, body, None)
+}
+
+/// `(metadata, body)` with the body bounded by the provider object cap.
+fn read_object_capped(
+    path: &std::path::Path,
+    max_body_bytes: u64,
+) -> std::io::Result<Option<(R2ObjectMetadata, Option<Vec<u8>>)>> {
+    read_object_with_header_len_and_cap(path, true, Some(max_body_bytes))
+        .map(|object| object.map(|(m, b, _)| (m, b)))
 }
 
 /// `(metadata, body)` — `body=None` reads the header only.
@@ -766,16 +803,70 @@ impl FsR2Inner {
         &self,
         dir: &std::path::Path,
         max_files: usize,
+        deadline: std::time::Instant,
     ) -> Result<crate::purge::PurgeOutcome, ProviderError> {
+        let incomplete = || {
+            Ok(crate::purge::PurgeOutcome {
+                deleted: 0,
+                complete: false,
+            })
+        };
         let gate = self.bucket_gate(dir);
         {
             let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-            while state.purging {
-                state = gate.drained.wait(state).unwrap_or_else(|e| e.into_inner());
+            let queue_expired = loop {
+                if !state.purging {
+                    break false;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break true;
+                }
+                let (next, waited) = gate
+                    .drained
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if waited.timed_out() && state.purging {
+                    break true;
+                }
+            };
+            if queue_expired {
+                drop(state);
+                drop(gate);
+                self.drop_bucket_gate_if_idle(dir);
+                return incomplete();
             }
+
             state.purging = true;
-            while state.active_writers > 0 {
-                state = gate.drained.wait(state).unwrap_or_else(|e| e.into_inner());
+            let drain_expired = loop {
+                if state.active_writers == 0 {
+                    break false;
+                }
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break true;
+                }
+                let (next, waited) = gate
+                    .drained
+                    .wait_timeout(state, deadline - now)
+                    .unwrap_or_else(|e| e.into_inner());
+                state = next;
+                if waited.timed_out() && state.active_writers > 0 {
+                    break true;
+                }
+            };
+            if drain_expired {
+                // Fail this pass without bumping the generation: the
+                // writers that outlived the budget still belong to this
+                // bucket incarnation, and a later purge pass can claim
+                // the gate instead of every purge wedging behind them.
+                state.purging = false;
+                gate.drained.notify_all();
+                drop(state);
+                drop(gate);
+                self.drop_bucket_gate_if_idle(dir);
+                return incomplete();
             }
         }
         let outcome = crate::purge::purge_dir_bounded_block(dir, max_files);
@@ -1195,9 +1286,13 @@ impl R2Provider for FsR2Provider {
         key: &str,
     ) -> Result<Option<R2ObjectMetadata>, ProviderError> {
         let path = object_path(&bucket_dir(&self.inner.root, ctx), key);
-        Ok(read_object(&path, false)
-            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-            .map(|(m, _)| m))
+        tokio::task::spawn_blocking(move || {
+            Ok(read_object(&path, false)
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                .map(|(m, _)| m))
+        })
+        .await
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
     }
 
     async fn get(
@@ -1214,52 +1309,60 @@ impl R2Provider for FsR2Provider {
             return Err(ProviderError::R2SsecInvalid);
         }
         let path = object_path(&bucket_dir(&self.inner.root, ctx), key);
-        // A failing condition is decided from a header-only read so a
-        // cache revalidation miss never pays for the body read.
-        if let Some(condition) = only_if {
-            let Some((meta, _)) = read_object(&path, false)
+        let condition = only_if.cloned();
+        let max_object_bytes = self.inner.max_object_bytes;
+        #[cfg(test)]
+        let barrier = self.inner.get_barrier.clone();
+        tokio::task::spawn_blocking(move || {
+            // A failing condition is decided from a header-only read so a
+            // cache revalidation miss never pays for the body read.
+            if let Some(condition) = &condition {
+                let Some((meta, _)) = read_object(&path, false)
+                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+                else {
+                    return Ok(R2GetResult::Missing);
+                };
+                if !condition.matches_object(&meta.etag, meta.uploaded) {
+                    return Ok(R2GetResult::Precondition(meta));
+                }
+            }
+            // Issue #605: `put` commits by renaming a new version over the
+            // path, so a second open can observe a different version than
+            // the one the condition matched. The response metadata and body
+            // therefore come from this single read, and `onlyIf` is
+            // re-evaluated against that same read: a version that fails the
+            // condition is refused with its own metadata instead of being
+            // returned under the previous etag, size and version.
+            #[cfg(test)]
+            barrier.run();
+            let Some((meta, body)) = read_object_capped(&path, max_object_bytes)
                 .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
             else {
                 return Ok(R2GetResult::Missing);
             };
-            if !condition.matches_object(&meta.etag, meta.uploaded) {
-                return Ok(R2GetResult::Precondition(meta));
+            if let Some(condition) = &condition {
+                if !condition.matches_object(&meta.etag, meta.uploaded) {
+                    return Ok(R2GetResult::Precondition(meta));
+                }
             }
-        }
-        // Issue #605: `put` commits by renaming a new version over the
-        // path, so a second open can observe a different version than
-        // the one the condition matched. The response metadata and body
-        // therefore come from this single read, and `onlyIf` is
-        // re-evaluated against that same read: a version that fails the
-        // condition is refused with its own metadata instead of being
-        // returned under the previous etag, size and version.
-        #[cfg(test)]
-        self.inner.get_barrier.run();
-        let Some((meta, body)) =
-            read_object(&path, true).map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-        else {
-            return Ok(R2GetResult::Missing);
-        };
-        if let Some(condition) = only_if {
-            if !condition.matches_object(&meta.etag, meta.uploaded) {
-                return Ok(R2GetResult::Precondition(meta));
+            let body = body.unwrap_or_default();
+            let mut meta = meta;
+            if let Some(range) = range {
+                let (start, end) = resolve_range(range, body.len() as u64)?;
+                meta.range = Some(R2Range {
+                    offset: Some(start),
+                    length: Some(end - start + 1),
+                    suffix: None,
+                });
+                return Ok(R2GetResult::Body(
+                    meta,
+                    body[start as usize..=end as usize].to_vec(),
+                ));
             }
-        }
-        let body = body.unwrap_or_default();
-        let mut meta = meta;
-        if let Some(range) = range {
-            let (start, end) = resolve_range(range, body.len() as u64)?;
-            meta.range = Some(R2Range {
-                offset: Some(start),
-                length: Some(end - start + 1),
-                suffix: None,
-            });
-            return Ok(R2GetResult::Body(
-                meta,
-                body[start as usize..=end as usize].to_vec(),
-            ));
-        }
-        Ok(R2GetResult::Body(meta, body))
+            Ok(R2GetResult::Body(meta, body))
+        })
+        .await
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
     }
 
     async fn put(
@@ -2232,7 +2335,10 @@ mod tests {
         // Held lock: purge completes but the entry stays.
         let held = inner.tenant_lock(&tdir);
         let _guard = held.lock().unwrap();
-        let outcome = provider.purge_prefix("t1", bucket, 100).await.unwrap();
+        let outcome = provider
+            .purge_prefix("t1", bucket, 100, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
         assert!(outcome.complete);
         assert_eq!(
             inner.tenant_locks.lock().unwrap().len(),
@@ -2243,7 +2349,10 @@ mod tests {
         drop(held);
 
         // Once idle, the next completed purge drops the entry.
-        let outcome = provider.purge_prefix("t1", bucket, 100).await.unwrap();
+        let outcome = provider
+            .purge_prefix("t1", bucket, 100, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
         assert!(outcome.complete);
         assert!(
             inner.tenant_locks.lock().unwrap().is_empty(),
@@ -2277,7 +2386,13 @@ mod tests {
 
         let purge_inner = provider.inner.clone();
         let purge_dir = bdir.clone();
-        let purge = std::thread::spawn(move || purge_inner.purge_prefix_block(&purge_dir, 100));
+        let purge = std::thread::spawn(move || {
+            purge_inner.purge_prefix_block(
+                &purge_dir,
+                100,
+                std::time::Instant::now() + std::time::Duration::from_secs(5),
+            )
+        });
 
         // The purge claims the bucket, then waits for the drain.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
@@ -2390,8 +2505,11 @@ mod tests {
         let held = provider.inner.begin_bucket_write(&bdir).unwrap();
         let gate = provider.inner.bucket_gate(&bdir);
         let purger_provider = provider.clone();
-        let purger =
-            tokio::spawn(async move { purger_provider.purge_prefix("t1", bucket, 100).await });
+        let purger = tokio::spawn(async move {
+            purger_provider
+                .purge_prefix("t1", bucket, 100, std::time::Duration::from_secs(5))
+                .await
+        });
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if gate.state.lock().unwrap().purging {
@@ -2454,6 +2572,120 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(provider.head(&ctx, "after").await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A stuck writer must not wedge the bucket gate forever: the purge
+    /// pass times out as incomplete, clears `purging`, and leaves the
+    /// generation unchanged so a later pass can claim the bucket again.
+    #[test]
+    fn purge_drain_timeout_releases_gate_without_completion() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue908-purge-timeout")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let inner = &provider.inner;
+        let bucket = "of-0123456789abcdef";
+        let bdir = root
+            .join(of_securefs::segment_encode("t1"))
+            .join(of_securefs::segment_encode(bucket));
+        of_securefs::ensure_secure_dir(&bdir).unwrap();
+        std::fs::write(bdir.join("kept"), b"x").unwrap();
+
+        let (gate, generation) = inner.bucket_gate_snapshot(&bdir);
+        let held = inner.begin_bucket_write(&bdir).unwrap();
+        let purge_inner = provider.inner.clone();
+        let purge_dir = bdir.clone();
+        let started = std::time::Instant::now();
+        let purge = std::thread::spawn(move || {
+            purge_inner.purge_prefix_block(
+                &purge_dir,
+                100,
+                std::time::Instant::now() + std::time::Duration::from_millis(50),
+            )
+        });
+
+        let outcome = purge.join().unwrap().unwrap();
+        assert!(!outcome.complete, "timed-out purge is incomplete");
+        assert_eq!(outcome.deleted, 0);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let state = gate.state.lock().unwrap();
+        assert!(!state.purging, "timed-out purge must release the gate");
+        assert_eq!(state.generation, generation);
+        drop(state);
+        assert!(
+            bdir.exists(),
+            "nothing may be deleted by the timed-out pass"
+        );
+
+        // Because no completion was reported, no generation bump is
+        // needed: writers of this same bucket incarnation may continue,
+        // and a later purge pass can still delete their objects.
+        let resumed = gate.register_writer(generation).unwrap();
+        drop(resumed);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A filesystem object whose backing file exceeds either its own
+    /// recorded size or the provider object cap is corrupt input, not a
+    /// body worth buffering without bound.
+    #[tokio::test]
+    async fn get_rejects_oversized_or_mismatched_object_bodies() {
+        use crate::r2::R2Provider as _;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue904-read-cap")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 4).unwrap();
+        let ctx = crate::context::BindingContext::grant(
+            "t1".to_string(),
+            "w1".to_string(),
+            "v1".to_string(),
+            "w1~B".to_string(),
+            "B".to_string(),
+            crate::context::BindingResource::R2Bucket {
+                name: "of-0123456789abcdef".to_string(),
+            },
+            crate::context::Permissions {
+                read: true,
+                write: true,
+            },
+            0,
+            0,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        let opt = R2PutOptions::default();
+        let mut meta = provider.put(&ctx, "k", b"ab", &opt).await.unwrap().unwrap();
+        let path = object_path(&bucket_dir(&root, &ctx), "k");
+
+        // The recorded size itself is beyond the configured cap.
+        meta.size = 5;
+        write_object(&path, &meta, b"abcde").unwrap();
+        assert!(matches!(
+            provider.get(&ctx, "k", None, None, None).await,
+            Err(ProviderError::R2ProviderUnavailable(_))
+        ));
+
+        // The recorded size fits, but the backing file carries extra
+        // bytes after it.
+        meta.size = 2;
+        write_object(&path, &meta, b"abc").unwrap();
+        assert!(matches!(
+            provider.get(&ctx, "k", None, None, None).await,
+            Err(ProviderError::R2ProviderUnavailable(_))
+        ));
+
+        // A truncated backing file is corrupt too: metadata and body
+        // must describe the same object bytes.
+        write_object(&path, &meta, b"a").unwrap();
+        assert!(matches!(
+            provider.get(&ctx, "k", None, None, None).await,
+            Err(ProviderError::R2ProviderUnavailable(_))
+        ));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -2585,6 +2817,7 @@ impl FsR2Provider {
         tenant_id: &str,
         bucket_name: &str,
         max_files: usize,
+        timeout: std::time::Duration,
     ) -> Result<crate::purge::PurgeOutcome, ProviderError> {
         if !crate::purge::valid_r2_purge_id(bucket_name)
             || !crate::purge::valid_purge_tenant(tenant_id)
@@ -2598,10 +2831,17 @@ impl FsR2Provider {
             .join(of_securefs::segment_encode(tenant_id))
             .join(of_securefs::segment_encode(bucket_name));
         let inner = self.inner.clone();
-        let outcome =
-            tokio::task::spawn_blocking(move || inner.purge_prefix_block(&dir, max_files))
-                .await
-                .map_err(|_| ProviderError::R2ProviderUnavailable(None))??;
+        let now = std::time::Instant::now();
+        // A misconfigured enormous timeout is still bounded in practice;
+        // the wait must never become effectively infinite.
+        let deadline = now
+            .checked_add(timeout)
+            .unwrap_or_else(|| now + std::time::Duration::from_secs(24 * 60 * 60));
+        let outcome = tokio::task::spawn_blocking(move || {
+            inner.purge_prefix_block(&dir, max_files, deadline)
+        })
+        .await
+        .map_err(|_| ProviderError::R2ProviderUnavailable(None))??;
         if outcome.complete {
             // Issue #400: the tenant's bucket is gone — drop its
             // (now idle) tenant lock so the map does not grow by

@@ -87,7 +87,10 @@ pub async fn purge_dir_bounded(
     dir: &std::path::Path,
     max_files: usize,
 ) -> Result<PurgeOutcome, ProviderError> {
-    purge_dir_bounded_block(dir, max_files)
+    let dir = dir.to_path_buf();
+    tokio::task::spawn_blocking(move || purge_dir_bounded_block(&dir, max_files))
+        .await
+        .map_err(|_| ProviderError::KvUnavailable)?
 }
 
 /// Synchronous core of [`purge_dir_bounded`] — the fs R2 purge runs

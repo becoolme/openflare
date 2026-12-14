@@ -15,6 +15,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 use tokio::net::UnixListener;
 
 /// Compute the socket path for `tenant_id` under `dir`. Delegates to the
@@ -80,11 +81,79 @@ pub struct PeerGuardListener {
     expected_uid: u32,
 }
 
+/// Retry state for listener accept failures. `accept` cannot return an
+/// error under the axum listener contract, so permanent fd exhaustion or
+/// a dead listener must not turn into a fixed-interval log/CPU spin.
+/// The first failure is reported immediately; later reports are at most
+/// once per second and carry the consecutive-failure count. After a
+/// sustained failure period the summary is escalated to error level.
+struct AcceptBackoff {
+    delay: Duration,
+    failures: u64,
+    first_failure: Option<Instant>,
+    last_log: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcceptLogLevel {
+    Warn,
+    Error,
+}
+
+struct AcceptFailureAction {
+    sleep: Duration,
+    log: Option<AcceptLogLevel>,
+    failures: u64,
+}
+
+impl AcceptBackoff {
+    const INITIAL_DELAY: Duration = Duration::from_millis(10);
+    const MAX_DELAY: Duration = Duration::from_secs(1);
+    const LOG_INTERVAL: Duration = Duration::from_secs(1);
+    const ESCALATE_AFTER: Duration = Duration::from_secs(30);
+
+    fn new() -> Self {
+        Self {
+            delay: Self::INITIAL_DELAY,
+            failures: 0,
+            first_failure: None,
+            last_log: None,
+        }
+    }
+
+    fn failure(&mut self, now: Instant) -> AcceptFailureAction {
+        self.failures = self.failures.saturating_add(1);
+        let first = *self.first_failure.get_or_insert(now);
+        let due = self.failures == 1
+            || self
+                .last_log
+                .is_some_and(|last| now.duration_since(last) >= Self::LOG_INTERVAL);
+        let log = if due {
+            self.last_log = Some(now);
+            Some(if now.duration_since(first) >= Self::ESCALATE_AFTER {
+                AcceptLogLevel::Error
+            } else {
+                AcceptLogLevel::Warn
+            })
+        } else {
+            None
+        };
+        let sleep = self.delay;
+        self.delay = (self.delay * 2).min(Self::MAX_DELAY);
+        AcceptFailureAction {
+            sleep,
+            log,
+            failures: self.failures,
+        }
+    }
+}
+
 impl axum::serve::Listener for PeerGuardListener {
     type Io = tokio::net::UnixStream;
     type Addr = tokio::net::unix::SocketAddr;
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        let mut backoff = AcceptBackoff::new();
         loop {
             match self.inner.accept().await {
                 Ok((stream, addr)) => match stream.peer_cred() {
@@ -106,11 +175,25 @@ impl axum::serve::Listener for PeerGuardListener {
                     }
                 },
                 Err(error) => {
-                    // Transient accept failure (fd pressure) — brief
-                    // backoff then retry; a Listener's accept is not
-                    // allowed to fail, per the axum contract.
-                    tracing::warn!(error = %error, "of-provider: accept failed — retrying");
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    // Accept failures can be permanent (fd exhaustion or
+                    // a dead listener). Retry with bounded exponential
+                    // backoff and rate-limit the reports; a Listener's
+                    // accept is not allowed to fail, per the axum contract.
+                    let action = backoff.failure(Instant::now());
+                    match action.log {
+                        Some(AcceptLogLevel::Warn) => tracing::warn!(
+                            error = %error,
+                            consecutive_failures = action.failures,
+                            "of-provider: accept failed - retrying"
+                        ),
+                        Some(AcceptLogLevel::Error) => tracing::error!(
+                            error = %error,
+                            consecutive_failures = action.failures,
+                            "of-provider: accept still failing - retrying"
+                        ),
+                        None => {}
+                    }
+                    tokio::time::sleep(action.sleep).await;
                 }
             }
         }
@@ -174,6 +257,41 @@ where
 
 #[cfg(test)]
 mod tests {
+    use super::{AcceptBackoff, AcceptLogLevel};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn accept_backoff_doubles_caps_and_rate_limits_reports() {
+        let start = Instant::now();
+        let mut backoff = AcceptBackoff::new();
+
+        let first = backoff.failure(start);
+        assert_eq!(first.sleep, Duration::from_millis(10));
+        assert_eq!(first.log, Some(AcceptLogLevel::Warn));
+
+        let second = backoff.failure(start + Duration::from_millis(20));
+        assert_eq!(second.sleep, Duration::from_millis(20));
+        assert_eq!(second.log, None, "reports are rate limited");
+
+        let mut action = backoff.failure(start + Duration::from_millis(1100));
+        assert_eq!(action.log, Some(AcceptLogLevel::Warn));
+        for _ in 0..20 {
+            action = backoff.failure(start + Duration::from_secs(2));
+        }
+        assert_eq!(action.sleep, Duration::from_secs(1), "backoff is capped");
+    }
+
+    #[test]
+    fn accept_backoff_escalates_only_after_sustained_failure() {
+        let start = Instant::now();
+        let mut backoff = AcceptBackoff::new();
+        assert_eq!(backoff.failure(start).log, Some(AcceptLogLevel::Warn));
+        assert_eq!(
+            backoff.failure(start + Duration::from_secs(31)).log,
+            Some(AcceptLogLevel::Error)
+        );
+    }
+
     /// T34e: a too-long socket path fails closed BEFORE bind —
     /// never a bare ENAMETOOLONG. Tenant ids no longer reach the path
     /// unbounded (overlong segments hash to fixed-width file names), so

@@ -36,6 +36,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::time::Instant;
 
 use super::wire::{
     canonical_custom_metadata, check_min_part_sizes, etag_matches, hash_bytes, multipart_etag,
@@ -67,6 +68,17 @@ const S3_MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 /// Tail of the request budget reserved for the post-Complete
 /// confirmation HEAD (see `complete_multipart`).
 const CONFIRM_HEAD_RESERVE: Duration = Duration::from_secs(3);
+
+/// Remaining budget in one overall purge deadline. Expiry is a backend
+/// availability failure: the pass did not verify completion and the
+/// control plane may redispatch it.
+fn purge_remaining(deadline: Instant) -> Result<Duration, ProviderError> {
+    let now = Instant::now();
+    if deadline <= now {
+        return Err(ProviderError::R2ProviderUnavailable(None));
+    }
+    Ok(deadline - now)
+}
 
 /// S3 backend configuration.
 #[derive(Clone)]
@@ -1447,10 +1459,14 @@ impl R2Provider for S3R2Provider {
                 R2ListEntry::DelimitedPrefix(p) => delimited_prefixes.push(p.clone()),
                 R2ListEntry::Object(meta) => {
                     let physical = self.checked_physical_key(ctx, &meta.key)?;
-                    let headers = self
-                        .s3_head(&physical, None, ctx.remaining())
-                        .await?
-                        .ok_or(ProviderError::R2ProviderUnavailable(None))?;
+                    let Some(headers) = self.s3_head(&physical, None, ctx.remaining()).await?
+                    else {
+                        // The object vanished between ListObjects and
+                        // this HEAD. That is ordinary delete churn, not
+                        // a backend failure of the whole page (the fs
+                        // backend hides the same race).
+                        continue;
+                    };
                     objects.push(self.decode_head(&meta.key, &headers, None)?);
                 }
             }
@@ -1896,7 +1912,7 @@ impl S3R2Provider {
         tenant_id: &str,
         bucket_name: &str,
         max_objects: usize,
-        deadline: Duration,
+        timeout: Duration,
     ) -> Result<crate::purge::PurgeOutcome, ProviderError> {
         if !crate::purge::valid_r2_purge_id(bucket_name)
             || !crate::purge::valid_purge_tenant(tenant_id)
@@ -1908,6 +1924,13 @@ impl S3R2Provider {
         let b = segment_encode(bucket_name);
         let physical_prefix = format!("of/{t}/{b}/");
         let mut deleted = 0u64;
+        // `timeout` is the budget for the whole purge pass, not a fresh
+        // budget for every page. Even a responsive endpoint cannot keep
+        // a purge alive indefinitely by returning marginal progress.
+        let now = Instant::now();
+        let deadline = now
+            .checked_add(timeout)
+            .unwrap_or_else(|| now + Duration::from_secs(24 * 60 * 60));
 
         // Abort unfinished multipart uploads under the prefix — they
         // hold real storage bytes and are keyed under the same physical
@@ -1936,6 +1959,9 @@ impl S3R2Provider {
             key: String,
         }
         let mut start_after: Option<String> = None;
+        let mut continuation_token: Option<String> = None;
+        let mut previous_returned_token: Option<String> = None;
+        let mut furthest_key: Option<String> = None;
         loop {
             if deleted as usize >= max_objects {
                 return Ok(crate::purge::PurgeOutcome {
@@ -1948,7 +1974,9 @@ impl S3R2Provider {
                 ("prefix".to_string(), physical_prefix.clone()),
                 ("max-keys".to_string(), "1000".to_string()),
             ];
-            if let Some(after) = &start_after {
+            if let Some(token) = &continuation_token {
+                query.push(("continuation-token".to_string(), token.clone()));
+            } else if let Some(after) = &start_after {
                 query.push(("start-after".to_string(), after.clone()));
             }
             let req = SignedRequest {
@@ -1958,15 +1986,18 @@ impl S3R2Provider {
                 headers: Vec::new(),
                 body: Vec::new(),
             };
-            let response = self.send(req, deadline).await?;
+            let remaining = purge_remaining(deadline)?;
+            let response = self.send(req, remaining).await?;
             if !response.status().is_success() {
-                return Err(self.s3_error(response, deadline).await);
+                return Err(self.s3_error(response, purge_remaining(deadline)?).await);
             }
-            let bytes =
-                tokio::time::timeout(deadline, read_body_capped(response, S3_MAX_XML_BODY_BYTES))
-                    .await
-                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            let bytes = tokio::time::timeout(
+                purge_remaining(deadline)?,
+                read_body_capped(response, S3_MAX_XML_BODY_BYTES),
+            )
+            .await
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListBucketResult = xml_from_str(
                 std::str::from_utf8(&bytes)
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
@@ -1980,7 +2011,8 @@ impl S3R2Provider {
                 .collect();
             if !batch.is_empty() {
                 let n = batch.len();
-                self.purge_delete_objects(&batch, deadline).await?;
+                self.purge_delete_objects(&batch, purge_remaining(deadline)?)
+                    .await?;
                 deleted += n as u64;
             }
             // Done when the enumeration was complete (not truncated)
@@ -1991,10 +2023,41 @@ impl S3R2Provider {
                     complete: true,
                 });
             }
-            start_after = page
-                .next_token
-                .or_else(|| page.contents.last().map(|c| c.key.clone()))
-                .or(start_after);
+            // A continuation token is opaque, not an object key: it must
+            // be echoed in `continuation-token`. The token itself cannot
+            // be ordered, so a changed token is the endpoint's claim of
+            // progress. A repeated token only makes progress when the
+            // page's last key advanced in S3's key order; otherwise the
+            // next request would repeat this page (or alternate between
+            // equivalent cursors) without deleting anything new.
+            let returned_token = page.next_token;
+            let page_last_key = page.contents.last().map(|c| c.key.clone());
+            let token_progress = returned_token
+                .as_ref()
+                .is_some_and(|token| previous_returned_token.as_ref() != Some(token));
+            let key_progress = page_last_key
+                .as_ref()
+                .is_some_and(|key| furthest_key.as_ref().is_none_or(|furthest| key > furthest));
+            if !token_progress && !key_progress {
+                // A truncated page that neither deletes/advances nor
+                // supplies a new cursor would repeat identically forever
+                // (seen with buggy endpoints and racy deletes). Fail the
+                // pass closed instead of hammering the backend.
+                return Err(ProviderError::R2ProviderUnavailable(None));
+            }
+            if let Some(key) = &page_last_key {
+                if key_progress {
+                    furthest_key = Some(key.clone());
+                }
+            }
+            if token_progress {
+                continuation_token = returned_token.clone();
+                start_after = None;
+            } else {
+                continuation_token = None;
+                start_after = page_last_key;
+            }
+            previous_returned_token = returned_token;
         }
     }
 
@@ -2088,7 +2151,7 @@ impl S3R2Provider {
         bucket_name: &str,
         physical_prefix: &str,
         cap: usize,
-        deadline: Duration,
+        deadline: Instant,
     ) -> Result<(), ProviderError> {
         #[derive(Deserialize)]
         struct ListUploadsResult {
@@ -2130,15 +2193,17 @@ impl S3R2Provider {
                 headers: Vec::new(),
                 body: Vec::new(),
             };
-            let response = self.send(req, deadline).await?;
+            let response = self.send(req, purge_remaining(deadline)?).await?;
             if !response.status().is_success() {
-                return Err(self.s3_error(response, deadline).await);
+                return Err(self.s3_error(response, purge_remaining(deadline)?).await);
             }
-            let bytes =
-                tokio::time::timeout(deadline, read_body_capped(response, S3_MAX_XML_BODY_BYTES))
-                    .await
-                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
-                    .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            let bytes = tokio::time::timeout(
+                purge_remaining(deadline)?,
+                read_body_capped(response, S3_MAX_XML_BODY_BYTES),
+            )
+            .await
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             let page: ListUploadsResult = xml_from_str(
                 std::str::from_utf8(&bytes)
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))?,
@@ -2159,9 +2224,9 @@ impl S3R2Provider {
                     headers: Vec::new(),
                     body: Vec::new(),
                 };
-                let response = self.send(req, deadline).await?;
+                let response = self.send(req, purge_remaining(deadline)?).await?;
                 if !(response.status().is_success() || response.status().as_u16() == 404) {
-                    return Err(self.s3_error(response, deadline).await);
+                    return Err(self.s3_error(response, purge_remaining(deadline)?).await);
                 }
                 self.upload_keys
                     .forget(tenant_id, bucket_name, &upload.upload_id);

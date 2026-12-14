@@ -63,12 +63,28 @@ struct MockState {
     counts: BTreeMap<String, usize>,
     /// Never respond — drives the client-side timeout path.
     hang: bool,
+    /// Answer purge enumeration with an empty multipart page followed
+    /// by a truncated, tokenless, empty object page.
+    purge_empty_truncated: bool,
+    /// Answer purge enumeration slowly, so the overall purge deadline
+    /// is consumed across more than one request.
+    purge_slow: bool,
+    /// Answer purge enumeration with a continuation-token page.
+    purge_token: bool,
+    /// Repeat the same token and object key on every object-list page.
+    purge_repeating_token: bool,
+    /// Request targets, for cursor assertions.
+    targets: Vec<String>,
 }
 
-fn read_request(reader: &mut BufReader<impl Read>) -> (String, Vec<(String, String)>, Vec<u8>) {
+fn read_request(
+    reader: &mut BufReader<impl Read>,
+) -> (String, String, Vec<(String, String)>, Vec<u8>) {
     let mut line = String::new();
     reader.read_line(&mut line).unwrap();
-    let method = line.split(' ').next().unwrap().to_string();
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap().to_string();
+    let target = parts.next().unwrap_or_default().to_string();
     let mut headers = Vec::new();
     let mut content_length = 0usize;
     loop {
@@ -87,7 +103,7 @@ fn read_request(reader: &mut BufReader<impl Read>) -> (String, Vec<(String, Stri
     }
     let mut body = vec![0u8; content_length];
     let _ = reader.read_exact(&mut body);
-    (method, headers, body)
+    (method, target, headers, body)
 }
 
 fn respond(stream: &mut impl Write, status: &str, body: &[u8]) {
@@ -115,15 +131,57 @@ fn mock_s3() -> (std::net::SocketAddr, Arc<Mutex<MockState>>) {
             let st = st.clone();
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
-                let (method, _headers, _body) = read_request(&mut reader);
-                let (canned, hang) = {
+                let (method, target, _headers, _body) = read_request(&mut reader);
+                let (canned, hang, purge_empty_truncated, purge_slow, purge_token, purge_repeating) = {
                     let mut g = st.lock().unwrap();
                     *g.counts.entry(method.clone()).or_insert(0) += 1;
-                    (g.responses.get(&method).cloned(), g.hang)
+                    g.targets.push(format!("{method} {target}"));
+                    (
+                        g.responses.get(&method).cloned(),
+                        g.hang,
+                        g.purge_empty_truncated,
+                        g.purge_slow,
+                        g.purge_token,
+                        g.purge_repeating_token,
+                    )
                 };
                 if hang {
                     // Park the connection until the client drops it.
                     std::thread::sleep(std::time::Duration::from_secs(30));
+                    return;
+                }
+                if purge_empty_truncated && method == "GET" {
+                    let body = if target.contains("uploads") {
+                        "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"
+                    } else {
+                        "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>"
+                    };
+                    respond(&mut stream, "200 OK", body.as_bytes());
+                    return;
+                }
+                if purge_slow && method == "GET" {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    let body = if target.contains("uploads") {
+                        "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"
+                    } else {
+                        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                    };
+                    respond(&mut stream, "200 OK", body.as_bytes());
+                    return;
+                }
+                if (purge_token || purge_repeating) && method == "GET" {
+                    let key = "of/team-1/of-0123456789abcdef/object";
+                    let body = if target.contains("uploads") {
+                        "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>".to_string()
+                    } else if purge_token && target.contains("continuation-token=tok1") {
+                        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                            .to_string()
+                    } else {
+                        format!(
+                            "<ListBucketResult><Contents><Key>{key}</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>tok1</NextContinuationToken></ListBucketResult>"
+                        )
+                    };
+                    respond(&mut stream, "200 OK", body.as_bytes());
                     return;
                 }
                 let (status, body) =
@@ -170,6 +228,166 @@ fn fail(
         (status.to_string(), s3_error_xml(code, message)),
     );
     (state, provider(addr))
+}
+
+#[tokio::test]
+async fn list_skips_an_object_deleted_before_its_head() {
+    let (addr, state) = mock_s3();
+    let key = "of/team-1/bucket-1/churned";
+    state.lock().unwrap().responses.insert(
+        "GET".to_string(),
+        (
+            "200 OK".to_string(),
+            format!(
+                "<ListBucketResult><Contents><Key>{key}</Key></Contents><IsTruncated>false</IsTruncated></ListBucketResult>"
+            ),
+        ),
+    );
+    let p = provider(addr);
+
+    // HEAD defaults to 404 in the mock: the object disappeared between
+    // ListObjects and the metadata fanout. Normal delete churn must not
+    // fail the whole page.
+    let page = p.list(&ctx(), "", None, None, 10).await.unwrap();
+    assert!(page.objects.is_empty());
+    assert!(page.delimited_prefixes.is_empty());
+    assert_eq!(state.lock().unwrap().counts.get("HEAD"), Some(&1));
+}
+
+#[tokio::test]
+async fn purge_fails_closed_on_a_truncated_empty_tokenless_page() {
+    let (addr, state) = mock_s3();
+    state.lock().unwrap().purge_empty_truncated = true;
+    let p = provider(addr);
+
+    // Without a progress guard this sequence repeats the same object-list
+    // request forever. The overall test timeout makes that regression a
+    // failure instead of a hung test process.
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        p.purge_prefix(
+            "team-1",
+            "of-0123456789abcdef",
+            10,
+            std::time::Duration::from_secs(5),
+        ),
+    )
+    .await
+    .expect("purge must fail closed instead of looping");
+    assert!(matches!(
+        result,
+        Err(ProviderError::R2ProviderUnavailable(_))
+    ));
+    assert_eq!(state.lock().unwrap().counts.get("GET"), Some(&2));
+}
+
+#[tokio::test]
+async fn purge_echoes_continuation_tokens_in_the_token_parameter() {
+    let (addr, state) = mock_s3();
+    {
+        let mut g = state.lock().unwrap();
+        g.purge_token = true;
+        g.responses.insert(
+            "POST".to_string(),
+            ("200 OK".to_string(), "<DeleteResult/>".to_string()),
+        );
+    }
+    let p = provider(addr);
+
+    let outcome = p
+        .purge_prefix(
+            "team-1",
+            "of-0123456789abcdef",
+            10,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("token-pagination purge completes");
+    assert!(outcome.complete);
+    assert_eq!(outcome.deleted, 1);
+    let targets = state.lock().unwrap().targets.clone();
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.contains("continuation-token=tok1")),
+        "continuation token must be echoed as continuation-token: {targets:?}"
+    );
+    assert!(
+        !targets
+            .iter()
+            .any(|target| target.contains("start-after=tok1")),
+        "opaque continuation token must not be used as an object key: {targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn purge_fails_closed_when_token_and_key_stop_advancing() {
+    let (addr, state) = mock_s3();
+    {
+        let mut g = state.lock().unwrap();
+        g.purge_repeating_token = true;
+        g.responses.insert(
+            "POST".to_string(),
+            ("200 OK".to_string(), "<DeleteResult/>".to_string()),
+        );
+    }
+    let p = provider(addr);
+
+    // The second object page repeats both the token and the last key.
+    // Treating either cursor shape as new merely because the request
+    // parameter changed would alternate cursors until the overall purge
+    // deadline instead of failing closed immediately.
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        p.purge_prefix(
+            "team-1",
+            "of-0123456789abcdef",
+            10,
+            std::time::Duration::from_secs(5),
+        ),
+    )
+    .await
+    .expect("a repeated cursor must fail before the purge deadline");
+    assert!(matches!(
+        result,
+        Err(ProviderError::R2ProviderUnavailable(_))
+    ));
+    assert_eq!(state.lock().unwrap().counts.get("GET"), Some(&3));
+}
+
+#[tokio::test]
+async fn purge_uses_one_overall_deadline_across_pages() {
+    let (addr, state) = mock_s3();
+    state.lock().unwrap().purge_slow = true;
+    let p = provider(addr);
+
+    // Each response takes 150ms. A fresh 200ms budget per request would
+    // let both complete; one overall 200ms purge budget leaves only
+    // about 50ms for the second and fails the pass instead.
+    let started = std::time::Instant::now();
+    let result = p
+        .purge_prefix(
+            "team-1",
+            "of-0123456789abcdef",
+            10,
+            std::time::Duration::from_millis(200),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(ProviderError::R2ProviderUnavailable(_))
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    assert!(
+        state
+            .lock()
+            .unwrap()
+            .counts
+            .get("GET")
+            .copied()
+            .unwrap_or(0)
+            >= 1
+    );
 }
 
 #[tokio::test]

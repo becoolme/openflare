@@ -444,8 +444,13 @@ impl StoragePurgeExecutor {
                         .await
                     }
                     Some(R2Backend::Fs(p)) => {
-                        p.purge_prefix(&payload.tenant_id, &payload.storage_id, self.max_items)
-                            .await
+                        p.purge_prefix(
+                            &payload.tenant_id,
+                            &payload.storage_id,
+                            self.max_items,
+                            self.timeout,
+                        )
+                        .await
                     }
                     None => return failed(op, "r2 purge backend unconfigured"),
                 }
