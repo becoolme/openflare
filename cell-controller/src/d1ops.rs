@@ -1362,8 +1362,8 @@ pub use crate::execset::{SeenSet, SEEN_CAP};
 /// — a crash between execute and ack replays the stored outcome on
 /// redelivery instead of re-executing the write. `seen` marks an id
 /// only after its ACK POSTed. Acks POST in byte-budgeted chunks (each
-/// serialized body within [`MAX_ACK_BODY_BYTES`]): a page can carry
-/// several results each just under [`MAX_RESULT_BYTES`], and one
+/// serialized body within `MAX_ACK_BODY_BYTES`): a page can carry
+/// several results each just under `MAX_RESULT_BYTES`, and one
 /// oversized POST would otherwise fail identically on every tick and
 /// poison the whole page (issue #881).
 pub async fn ops_tick(
