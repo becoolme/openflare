@@ -808,6 +808,11 @@ impl Default for LogThrottle {
     }
 }
 
+/// Hard cap on throttle entries (issue #926): keys are per-queue, so
+/// without a bound every queue id ever seen stays in the map for the
+/// life of the process.
+const LOG_THROTTLE_CAP: usize = 4096;
+
 impl LogThrottle {
     /// True and records the time if the key is >= `iv` since its last pass (or first time).
     fn allow(&self, key: &str, iv: Duration) -> bool {
@@ -820,10 +825,79 @@ impl LogThrottle {
                 true
             }
             None => {
+                // Opportunistic bound (issue #926): at the cap, first
+                // drop entries old enough that they would pass anyway
+                // (forgetting them only allows one extra log line),
+                // then evict the oldest until back under the cap.
+                if m.len() >= LOG_THROTTLE_CAP {
+                    m.retain(|_, t| now.duration_since(*t) < iv);
+                    while m.len() >= LOG_THROTTLE_CAP {
+                        let Some(oldest) = m.iter().min_by_key(|(_, t)| *t).map(|(k, _)| k.clone())
+                        else {
+                            break;
+                        };
+                        m.remove(&oldest);
+                    }
+                }
                 m.insert(key.to_string(), now);
                 true
             }
         }
+    }
+
+    /// Drop every entry whose queue id is not in `qids` (issue #926):
+    /// keys are `"<op>:<qid>"`, and the tick calls this with the
+    /// currently-wanted queue set — the same retain that drops dead
+    /// lanes — so throttle memory tracks live queues, not history.
+    fn retain_queues(&self, qids: &std::collections::BTreeSet<String>) {
+        let mut m = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        m.retain(|key, _| match key.split_once(':') {
+            Some((_, qid)) => qids.contains(qid),
+            None => true,
+        });
+    }
+
+    fn clear(&self) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+#[cfg(test)]
+mod log_throttle_tests {
+    use super::*;
+
+    #[test]
+    fn retain_queues_drops_dead_queue_entries() {
+        let t = LogThrottle::default();
+        assert!(t.allow("settle:q-live", LOG_WARN_INTERVAL));
+        assert!(t.allow("claim:q-dead", LOG_WARN_INTERVAL));
+        assert!(t.allow("deliver:q-dead", LOG_WARN_INTERVAL));
+        let live: std::collections::BTreeSet<String> = ["q-live".to_string()].into_iter().collect();
+        t.retain_queues(&live);
+        let m = t.0.lock().unwrap();
+        assert_eq!(m.len(), 1);
+        assert!(m.contains_key("settle:q-live"));
+    }
+
+    #[test]
+    fn allow_evicts_stale_entries_at_cap() {
+        let t = LogThrottle::default();
+        let now = std::time::Instant::now();
+        {
+            let mut m = t.0.lock().unwrap();
+            for i in 0..LOG_THROTTLE_CAP {
+                // Stale: far older than any warn interval.
+                m.insert(format!("settle:q{i}"), now - Duration::from_secs(3600));
+            }
+        }
+        assert!(t.allow("claim:fresh", LOG_WARN_INTERVAL));
+        let m = t.0.lock().unwrap();
+        assert!(
+            m.len() <= LOG_THROTTLE_CAP,
+            "stale entries evicted at cap, len={}",
+            m.len()
+        );
+        assert!(m.contains_key("claim:fresh"));
     }
 }
 
@@ -922,6 +996,9 @@ impl QueueDispatcher {
             // e2e diag depends on this series existing).
             crate::metrics::queue_lease(false, 0);
             self.lanes.lock().await.clear();
+            // Issue #926: no desired authority — no queue is live, so
+            // every per-queue throttle entry goes with the lanes.
+            self.log_throttle.clear();
             return out;
         }
         let desired = desired.expect("authorized above");
@@ -1004,6 +1081,10 @@ impl QueueDispatcher {
         {
             let mut lanes = self.lanes.lock().await;
             lanes.retain(|qid, _| wanted.contains_key(qid));
+            // Issue #926: prune throttle entries for queues no longer
+            // wanted, alongside the lane retain.
+            let wanted_qids: std::collections::BTreeSet<String> = wanted.keys().cloned().collect();
+            self.log_throttle.retain_queues(&wanted_qids);
             for (qid, (tenant, worker, pod, cfg)) in wanted {
                 let lane = lanes.entry(qid.clone()).or_insert_with(|| {
                     Arc::new(Mutex::new(Lane::new(

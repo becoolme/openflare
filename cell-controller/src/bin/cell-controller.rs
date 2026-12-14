@@ -628,6 +628,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cell_controller::execset::ExecutedSet::memory()
                 }
             };
+            // Issue #880: TIME_TRAVEL/EXPORT/IMPORT run in spawned
+            // tasks tracked here so they cannot freeze this loop.
+            let mut d1_long_ops = cell_controller::d1ops::D1LongOpTracker::default();
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 tick.tick().await;
@@ -638,6 +641,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     &mut seen,
                     &mut executed,
                     &d1_order,
+                    &mut d1_long_ops,
                     64,
                 )
                 .await
@@ -906,6 +910,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ae_spawner = ae_store
                 .map(|store| cell_controller::ae_query::AeQuerySpawner::new(store, sink.clone()));
             let mut seen: cell_controller::d1ops::SeenSet = Default::default();
+            let mut d1_long_ops = cell_controller::d1ops::D1LongOpTracker::default();
             let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
             loop {
                 tick.tick().await;
@@ -934,6 +939,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     desired.as_ref(),
                     desired_expires_at,
                     &d1_order,
+                    &mut d1_long_ops,
                     64,
                 )
                 .await

@@ -60,6 +60,13 @@ pub struct KubernetesLeaseStore {
     client: reqwest::Client,
     url: String,
     create_url: String,
+    /// ServiceAccount token file (issue #918): Kubernetes rotates
+    /// projected tokens (~1 h) and kubelet updates this file in
+    /// place, so the bearer token is re-read per request instead of
+    /// replaying the startup-cached value until every call 401s.
+    token_path: String,
+    /// Token read at construction — fallback only if a per-request
+    /// re-read momentarily fails (e.g. mid-rotation).
     token: Option<String>,
     /// Last successful claim plus the `renewTime` this process wrote
     /// for it — `held()` is the local staleness probe the runner calls
@@ -174,6 +181,7 @@ impl KubernetesLeaseStore {
             client,
             url: format!("{}/{}", create_url, config.lease_name),
             create_url,
+            token_path: config.token_path.clone(),
             token: Some(token),
             last: Mutex::new(None),
         })
@@ -198,8 +206,27 @@ impl KubernetesLeaseStore {
         })
     }
 
+    /// Current bearer token (issue #918): re-read the token file on
+    /// every request so a kubelet-rotated projected token is picked
+    /// up without a process restart. An unreadable/empty file falls
+    /// back to the construction-time token rather than sending no
+    /// credentials at all.
+    fn current_token(&self) -> Option<String> {
+        match std::fs::read_to_string(&self.token_path) {
+            Ok(raw) => {
+                let token = raw.trim().to_string();
+                if token.is_empty() {
+                    self.token.clone()
+                } else {
+                    Some(token)
+                }
+            }
+            Err(_) => self.token.clone(),
+        }
+    }
+
     fn authed(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
-        match &self.token {
+        match self.current_token() {
             Some(t) => req.bearer_auth(t),
             None => req,
         }

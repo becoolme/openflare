@@ -124,6 +124,13 @@ pub struct AutoFailover {
     cfg: AutoFailoverConfig,
     failures: u32,
     last_promote: Option<Instant>,
+    /// A promotion that succeeded but whose control-plane report has
+    /// not landed yet (issue #878). While set, every tick retries JUST
+    /// the report — independent of the probe result, the cooldown and
+    /// the failure threshold — so the control plane stops publishing
+    /// the dead/old writer as soon as it recovers, instead of waiting
+    /// out the full cooldown plus a fresh failure streak.
+    pending_report: Option<Promotion>,
 }
 
 impl AutoFailover {
@@ -132,6 +139,7 @@ impl AutoFailover {
             cfg,
             failures: 0,
             last_promote: None,
+            pending_report: None,
         }
     }
 
@@ -140,6 +148,60 @@ impl AutoFailover {
     }
 
     pub async fn tick(&mut self, deps: &dyn AutoFailoverDeps, now: Instant) -> AutoOutcome {
+        // Issue #878: a promoted-but-unreported writer is retried
+        // before anything else — the promotion already happened, so
+        // only the report is outstanding. This runs ahead of the
+        // healthy probe, the cooldown gate and the failure threshold:
+        // none of them may strand the control plane on the old writer.
+        if let Some(pending) = self.pending_report.clone() {
+            return match deps
+                .report(
+                    &self.cfg.database_id,
+                    pending.epoch,
+                    pending.lsn,
+                    &self.cfg.writer_addr,
+                )
+                .await
+            {
+                Ok(()) => {
+                    self.pending_report = None;
+                    crate::metrics::d1_auto("promoted");
+                    tracing::warn!(
+                        db = %self.cfg.database_id,
+                        epoch = pending.epoch,
+                        lsn = pending.lsn,
+                        "d1 auto-failover promoted a new writer (pending report landed)"
+                    );
+                    AutoOutcome::Promoted {
+                        epoch: pending.epoch,
+                    }
+                }
+                Err(e) => {
+                    crate::metrics::d1_auto("promote_failed");
+                    // Bound the retry to one cooldown window: a report
+                    // the control plane keeps rejecting (e.g. a stale
+                    // epoch after a manual promotion) must not wedge
+                    // this database's failover forever. After the
+                    // window the normal probe/cooldown/threshold path
+                    // resumes and may promote and report afresh.
+                    let cooldown = Duration::from_secs(self.cfg.cooldown_secs);
+                    let expired = self
+                        .last_promote
+                        .is_none_or(|at| now.saturating_duration_since(at) >= cooldown);
+                    if expired {
+                        self.pending_report = None;
+                    }
+                    tracing::error!(
+                        db = %self.cfg.database_id,
+                        epoch = pending.epoch,
+                        error = %e,
+                        gave_up = expired,
+                        "d1 auto-failover pending writer report retry failed"
+                    );
+                    AutoOutcome::PromoteFailed
+                }
+            };
+        }
         if deps.healthy(&self.cfg.writer_probe).await {
             self.failures = 0;
             return AutoOutcome::Healthy;
@@ -177,6 +239,10 @@ impl AutoFailover {
                     )
                     .await
                 {
+                    // Issue #878: retain the promotion so the next tick
+                    // retries the report alone instead of orphaning the
+                    // new writer until cooldown + a fresh streak.
+                    self.pending_report = Some(promotion.clone());
                     tracing::error!(
                         db = %self.cfg.database_id,
                         epoch = promotion.epoch,
@@ -322,6 +388,7 @@ mod tests {
         promotes: AtomicUsize,
         reports: AtomicUsize,
         promote_ok: bool,
+        report_ok: AtomicBool,
     }
 
     #[async_trait]
@@ -353,7 +420,11 @@ mod tests {
             _writer_addr: &str,
         ) -> Result<(), String> {
             self.reports.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            if self.report_ok.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("control plane unavailable".into())
+            }
         }
     }
 
@@ -375,6 +446,7 @@ mod tests {
             promotes: AtomicUsize::new(0),
             reports: AtomicUsize::new(0),
             promote_ok,
+            report_ok: AtomicBool::new(true),
         }
     }
 
@@ -434,6 +506,76 @@ mod tests {
             auto.tick(&d, now + Duration::from_secs(2)).await,
             AutoOutcome::Cooling
         );
+    }
+
+    #[tokio::test]
+    async fn failed_report_retries_each_tick_without_repromoting() {
+        // Issue #878: promote succeeds, report fails transiently. The
+        // next ticks must retry ONLY the report — inside the cooldown
+        // and without a fresh failure streak — and land it as soon as
+        // the control plane recovers.
+        let mut auto = AutoFailover::new(cfg());
+        let d = deps(false, true);
+        d.report_ok.store(false, Ordering::SeqCst);
+        let now = Instant::now();
+        auto.tick(&d, now).await; // failure 1
+        assert_eq!(
+            auto.tick(&d, now + Duration::from_secs(1)).await,
+            AutoOutcome::PromoteFailed
+        );
+        assert_eq!(d.promotes.load(Ordering::SeqCst), 1);
+        assert_eq!(d.reports.load(Ordering::SeqCst), 1);
+        // Still inside the cooldown and the control plane still down:
+        // the tick retries the report (no Cooling, no second promote).
+        assert_eq!(
+            auto.tick(&d, now + Duration::from_secs(2)).await,
+            AutoOutcome::PromoteFailed
+        );
+        assert_eq!(d.promotes.load(Ordering::SeqCst), 1, "never re-promotes");
+        assert_eq!(d.reports.load(Ordering::SeqCst), 2);
+        // The plane recovers: the very next tick lands the report.
+        d.report_ok.store(true, Ordering::SeqCst);
+        assert!(matches!(
+            auto.tick(&d, now + Duration::from_secs(3)).await,
+            AutoOutcome::Promoted { epoch: 2 }
+        ));
+        assert_eq!(d.promotes.load(Ordering::SeqCst), 1);
+        assert_eq!(d.reports.load(Ordering::SeqCst), 3);
+        // Pending cleared: normal cooldown behaviour resumes.
+        assert_eq!(
+            auto.tick(&d, now + Duration::from_secs(4)).await,
+            AutoOutcome::Cooling
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_report_gives_up_after_one_cooldown() {
+        // A report the control plane keeps rejecting must not wedge
+        // failover: after one cooldown window the pending report is
+        // dropped and the probe/threshold path resumes.
+        let mut auto = AutoFailover::new(cfg());
+        let d = deps(false, true);
+        d.report_ok.store(false, Ordering::SeqCst);
+        let now = Instant::now();
+        auto.tick(&d, now).await; // failure 1
+        assert_eq!(
+            auto.tick(&d, now + Duration::from_secs(1)).await,
+            AutoOutcome::PromoteFailed
+        );
+        // Promoted at +1s, cooldown 30s: +31s is the last retry.
+        assert_eq!(
+            auto.tick(&d, now + Duration::from_secs(31)).await,
+            AutoOutcome::PromoteFailed
+        );
+        assert_eq!(d.reports.load(Ordering::SeqCst), 2);
+        // Pending dropped: the next tick probes again instead of
+        // re-posting the rejected report.
+        assert!(matches!(
+            auto.tick(&d, now + Duration::from_secs(32)).await,
+            AutoOutcome::Failed { consecutive: 1 }
+        ));
+        assert_eq!(d.reports.load(Ordering::SeqCst), 2);
+        assert_eq!(d.promotes.load(Ordering::SeqCst), 1);
     }
 
     #[test]

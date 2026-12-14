@@ -486,6 +486,7 @@ async fn journaled_redelivery_replays_ack_without_refiring_trigger() {
         Some(&desired),
         future_expiry(),
         &order,
+        &mut crate::d1ops::D1LongOpTracker::default(),
         64,
     )
     .await
@@ -520,6 +521,7 @@ async fn journaled_redelivery_replays_ack_without_refiring_trigger() {
         Some(&desired),
         future_expiry(),
         &order,
+        &mut crate::d1ops::D1LongOpTracker::default(),
         64,
     )
     .await
@@ -578,6 +580,7 @@ async fn unknown_future_kind_is_left_pending_even_when_workflow_executor_exists(
         None,
         None,
         &order,
+        &mut crate::d1ops::D1LongOpTracker::default(),
         64,
     )
     .await

@@ -176,11 +176,28 @@ pub struct ExecutedSet {
     pub(crate) map: std::collections::BTreeMap<String, ExecutedRecord>,
     dirty: bool,
     appends_since_compact: usize,
+    /// Bytes known-good in the journal file (issue #898): appended
+    /// lines counted only once their write+sync succeeded. A failed
+    /// append is rolled back to this length before anything else is
+    /// written, so a torn fragment can never corrupt the next record.
+    journal_len: u64,
 }
 
 /// Snapshot compaction cadence: the journal is the durability record,
 /// the snapshot only bounds restart-replay time.
 const JOURNAL_COMPACT_EVERY: usize = 256;
+
+/// Roll a journal handle back to `len` bytes and sync (issue #898).
+/// The handle is in append mode, so after the truncation the next
+/// write lands exactly at `len` regardless of the seek position.
+/// Returns false when the rollback itself failed.
+fn truncate_journal_to(j: &mut std::fs::File, len: u64) -> bool {
+    use std::io::{Seek, SeekFrom};
+    j.set_len(len)
+        .and_then(|_| j.seek(SeekFrom::Start(len)))
+        .and_then(|_| j.sync_data())
+        .is_ok()
+}
 
 impl ExecutedSet {
     /// In-memory set (cells without a state dir — delivery degrades to
@@ -191,9 +208,11 @@ impl ExecutedSet {
 
     /// Load from `path` — expires TTL-stale records on read; malformed
     /// or absent files start empty. The per-op journal at
-    /// `<path>.journal` replays after the snapshot — a torn tail line
-    /// (crash mid-append) stops replay at that line, degrading to
-    /// at-least-once for the unflushed record only.
+    /// `<path>.journal` replays after the snapshot — a torn line
+    /// (crash mid-append, or a fragment a failed append left behind)
+    /// is SKIPPED and replay continues with later records (issue
+    /// #898): appends after a torn fragment are fsynced outcomes the
+    /// journal exists to protect, never collateral of one bad line.
     pub fn load(path: std::path::PathBuf) -> Self {
         let journal_path = path.with_extension("journal");
         let mut set = Self {
@@ -218,6 +237,10 @@ impl ExecutedSet {
             }
         }
         // Journal replay — append-order, later records overwrite.
+        // Corrupt lines are skipped, not fatal (issue #898): stopping
+        // at the first bad line would discard every later fsynced
+        // outcome behind one torn append.
+        let mut skipped = 0usize;
         if let Ok(text) = std::fs::read_to_string(&journal_path) {
             for line in text.lines() {
                 match serde_json::from_str::<(String, ExecutedRecord)>(line) {
@@ -225,8 +248,11 @@ impl ExecutedSet {
                         set.map.insert(id, rec);
                     }
                     Ok(_) => {}
-                    Err(_) => break, // torn tail — rest was never fsynced
+                    Err(_) => skipped += 1,
                 }
+            }
+            if skipped > 0 {
+                tracing::warn!(skipped, "cell-ops journal replay skipped corrupt lines");
             }
         }
         if let Some(jp) = &set.journal_path {
@@ -235,7 +261,10 @@ impl ExecutedSet {
                 .append(true)
                 .open(jp)
             {
-                Ok(f) => set.journal = Some(f),
+                Ok(f) => {
+                    set.journal_len = f.metadata().map(|m| m.len()).unwrap_or(set.journal_len);
+                    set.journal = Some(f);
+                }
                 Err(e) => tracing::warn!(%e, "cell-ops journal open failed — in-memory only"),
             }
         }
@@ -261,25 +290,47 @@ impl ExecutedSet {
             error: ack.error.clone(),
             at: now_secs(),
         };
+        let mut poisoned = false;
         if let Some(j) = &mut self.journal {
             let dur = (op_id.to_string(), &rec);
             let line = serde_json::to_string(&dur).map(|l| l + "\n");
-            let flushed = match line {
+            let flushed = match &line {
                 Ok(l) => std::io::Write::write_all(j, l.as_bytes())
                     .and_then(|_| j.sync_data())
                     .is_ok(),
                 Err(_) => false,
             };
-            if !flushed {
-                tracing::warn!("cell-ops journal append failed — at-least-once applies");
-            } else {
+            if flushed {
+                if let Ok(l) = &line {
+                    self.journal_len = self.journal_len.saturating_add(l.len() as u64);
+                }
                 self.appends_since_compact += 1;
+            } else {
+                // Issue #898: a failed append may have written a torn
+                // fragment (partial line, no newline) that would
+                // corrupt the NEXT record's line too. Roll the file
+                // back to the pre-append length before anything else
+                // is written; if even that fails, poison the handle
+                // (no further appends) and force a snapshot below so
+                // the in-memory record is still durable somewhere.
+                tracing::warn!("cell-ops journal append failed — rolling back torn append");
+                if !truncate_journal_to(j, self.journal_len) {
+                    poisoned = true;
+                }
             }
+        }
+        if poisoned {
+            self.journal = None;
         }
         self.map.insert(op_id.to_string(), rec);
         self.dirty = true;
         self.prune();
-        if self.appends_since_compact >= JOURNAL_COMPACT_EVERY {
+        if poisoned {
+            // The snapshot now carries every in-memory outcome,
+            // including this one; the torn journal tail is skipped
+            // line-wise on replay.
+            self.persist();
+        } else if self.appends_since_compact >= JOURNAL_COMPACT_EVERY {
             self.persist();
         }
     }
@@ -330,11 +381,9 @@ impl ExecutedSet {
                         }
                     }
                     if let Some(j) = &mut self.journal {
-                        use std::io::{Seek, SeekFrom};
-                        if j.set_len(0)
-                            .and_then(|_| j.seek(SeekFrom::Start(0)))
-                            .is_err()
-                        {
+                        if truncate_journal_to(j, 0) {
+                            self.journal_len = 0;
+                        } else {
                             tracing::warn!(
                                 "cell-ops journal truncate failed — replay overhead only"
                             );
@@ -426,19 +475,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn journal_line(id: &str) -> String {
+        serde_json::to_string(&(
+            id.to_string(),
+            ExecutedRecord {
+                status: "DONE".into(),
+                result: None,
+                error: None,
+                at: now_secs(),
+            },
+        ))
+        .unwrap()
+    }
+
     #[test]
-    fn torn_journal_tail_stops_replay() {
+    fn corrupt_journal_line_does_not_discard_later_records() {
+        // Issue #898: replay used to break at the first undecodable
+        // line, discarding every later fsynced outcome behind one
+        // torn append. Records after the corrupt line must survive.
         let dir = std::env::temp_dir().join(format!("execset-torn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("executed.json");
         let journal = path.with_extension("journal");
-        std::fs::write(
-            &journal,
-            b"{\"op-a\":{\"status\":\"DONE\",\"at\":9999999999}}\n{not-json",
-        )
-        .unwrap();
+        let mut content = journal_line("op-before");
+        content.push('\n');
+        content.push_str("{\"op-torn\":{\"status\":\"DO"); // torn fragment
+        content.push('\n');
+        content.push_str(&journal_line("op-after"));
+        content.push('\n');
+        std::fs::write(&journal, content).unwrap();
         let set = ExecutedSet::load(path.clone());
-        assert!(set.get("op-a").is_none() || set.get("op-a").is_some());
+        assert!(set.get("op-before").is_some(), "record before corruption");
+        assert!(
+            set.get("op-after").is_some(),
+            "record after corruption must replay"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn torn_append_rollback_restores_journal_to_pre_append_length() {
+        // Issue #898: a failed append leaves a partial fragment; the
+        // rollback truncates it away so the next record's line is
+        // not corrupted by merging with the fragment.
+        let dir = std::env::temp_dir().join(format!("execset-rollback-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("executed.json");
+        let journal_path = path.with_extension("journal");
+        let mut set = ExecutedSet::load(path.clone());
+        let ack = CellOpAck {
+            seq: 1,
+            status: "DONE",
+            result: None,
+            error: None,
+        };
+        set.record("op-1", &ack);
+        let good_len = set.journal_len;
+        assert!(good_len > 0);
+        // Simulate the torn fragment a failed write_all left behind.
+        {
+            use std::io::Write;
+            let mut j = set.journal.as_ref().unwrap();
+            j.write_all(b"{\"op-2\":{\"sta").unwrap();
+        }
+        let j = set.journal.as_mut().unwrap();
+        assert!(truncate_journal_to(j, good_len));
+        drop(set);
+        let reloaded = ExecutedSet::load(path.clone());
+        assert!(reloaded.get("op-1").is_some());
+        assert!(reloaded.get("op-2").is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = journal_path;
+    }
+
+    #[test]
+    fn failed_append_poisons_handle_and_forces_snapshot() {
+        // Issue #898: when even the rollback truncate fails (here a
+        // read-only journal handle stands in for EIO/ENOSPC), record()
+        // must poison the handle — no later append may land after a
+        // torn fragment — and force a snapshot so the outcome is
+        // still durable somewhere.
+        let dir = std::env::temp_dir().join(format!("execset-poison-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("executed.json");
+        let journal_path = path.with_extension("journal");
+        std::fs::write(&journal_path, b"").unwrap();
+        let mut set = ExecutedSet::load(path.clone());
+        // Read-only handle: write_all and set_len both fail.
+        set.journal = Some(std::fs::File::open(&journal_path).unwrap());
+        let ack = CellOpAck {
+            seq: 3,
+            status: "DONE",
+            result: Some(serde_json::json!({"ok": true})),
+            error: None,
+        };
+        set.record("op-poison", &ack);
+        assert!(
+            set.journal.is_none(),
+            "handle poisoned after rollback failure"
+        );
+        assert!(set.get("op-poison").is_some(), "outcome kept in memory");
+        drop(set);
+        let reloaded = ExecutedSet::load(path.clone());
+        let rec = reloaded
+            .get("op-poison")
+            .expect("forced snapshot carries the outcome");
+        assert_eq!(rec.status, "DONE");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

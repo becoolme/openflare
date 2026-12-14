@@ -48,6 +48,9 @@ fn mock_api(steps: Vec<Step>) -> (String, Arc<Mutex<Vec<String>>>, std::thread::
                 if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
                     len = v.trim().parse().unwrap_or(0);
                 }
+                if let Some(v) = h.to_ascii_lowercase().strip_prefix("authorization:") {
+                    hits2.lock().unwrap().push(format!("auth:{}", v.trim()));
+                }
             }
             if len > 0 {
                 let mut buf = vec![0u8; len];
@@ -116,6 +119,58 @@ fn lease_json(rv: &str, holder: &str, renew: &str, secs: i64, transitions: u64) 
 }
 
 const PATH: &str = "/apis/coordination.k8s.io/v1/namespaces/of/leases/cron";
+
+#[tokio::test]
+async fn rotated_serviceaccount_token_is_reloaded_per_request() {
+    // Issue #918: kubelet rotates the projected token file in place;
+    // a store built with the old token must send the NEW token on
+    // the next request, not replay the cached one until stuck on 401.
+    let (base, hits, h) = mock_api(vec![
+        ("GET", PATH, 404, "{}".into()),
+        (
+            "POST",
+            "/apis/coordination.k8s.io/v1/namespaces/of/leases",
+            201,
+            "{}".into(),
+        ),
+    ]);
+    let dir = std::env::temp_dir().join(format!("of-k8s-lease-rotate-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let token = dir.join("token");
+    std::fs::write(&token, "old-token").unwrap();
+    let s = KubernetesLeaseStore::new(&K8sLeaseConfig {
+        api_url: base,
+        namespace: "of".into(),
+        lease_name: "cron".into(),
+        token_path: token.to_string_lossy().into(),
+        ca_path: String::new(),
+        timeout: std::time::Duration::from_secs(3),
+        allow_insecure: true,
+    })
+    .unwrap();
+    // Kubelet rotation: same path, new contents, store already built.
+    std::fs::write(&token, "rotated-token\n").unwrap();
+    let LeaseOutcome::Held(_) = s
+        .claim("pod-a", Duration::seconds(15), at(0))
+        .await
+        .unwrap()
+    else {
+        panic!("claim must hold with the rotated token")
+    };
+    let auths: Vec<String> = hits
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|l| l.starts_with("auth:"))
+        .cloned()
+        .collect();
+    assert_eq!(auths.len(), 2, "GET + POST both authed: {auths:?}");
+    assert!(
+        auths.iter().all(|a| a == "auth:bearer rotated-token"),
+        "every request must carry the rotated token, got {auths:?}"
+    );
+    h.join().unwrap();
+}
 
 #[tokio::test]
 async fn acquire_creates_on_404_then_renews() {

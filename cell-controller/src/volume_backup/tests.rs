@@ -332,6 +332,7 @@ impl Harness {
             None,
             None,
             &order,
+            &mut crate::d1ops::D1LongOpTracker::default(),
             8,
         )
         .await
