@@ -503,7 +503,7 @@ fn migration_state_machine_and_rollback() {
     assert_eq!(rec.holder, "cell-src");
     assert!(rec.reserved_for.is_none());
     // A manual rollback afterwards stays idempotent.
-    assert!(mig2.rollback_source(&sc2, 1).is_ok());
+    assert!(mig2.rollback_source(&sc2, 1, "cell-dst").is_ok());
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

@@ -236,7 +236,7 @@ fn rollback_releases_reservation() {
         src.acquire(&sc),
         Err(PlacementError::Reserved { .. })
     ));
-    let l = m.rollback_source(&sc, fenced).unwrap();
+    let l = m.rollback_source(&sc, fenced, "cell-dst").unwrap();
     assert_eq!(l.epoch.0, fenced + 1);
     // release_reservation is idempotent on a moved-on record.
     src.release_reservation(&sc, fenced).unwrap();

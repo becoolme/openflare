@@ -151,13 +151,22 @@ impl Migrator {
     ) -> Result<SnapRef, MigError> {
         let stage = self.tmp_root.join(format!("mig-{}-{seq}", scope.class_key));
         let _ = std::fs::remove_dir_all(&stage);
-        let res = self.snapshot_commit_staged(scope, fenced_epoch, seq, kind, &stage);
+        // `catch_unwind` so the stage cleanup below also runs when
+        // the staged drive panics (round-2 review) — the panic then
+        // resumes at the migrate-level guard, which rolls the fence
+        // back. Without it a panic strands one full scratch copy.
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.snapshot_commit_staged(scope, fenced_epoch, seq, kind, &stage)
+        }));
         // The stage is a full scratch copy of the class; it must never
         // outlive the attempt, success OR failure (issue #681). `seq` is
         // minted per attempt, so leaving it on failure leaks one more
         // copy per retry, fastest exactly when the disk is already full.
         let _ = std::fs::remove_dir_all(&stage);
-        res
+        match res {
+            Ok(r) => r,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     fn snapshot_commit_staged(
@@ -408,14 +417,22 @@ impl Migrator {
 
     /// Rollback / standalone-resume — release the reservation and
     /// re-acquire the class (epoch+1) so the source resumes from its
-    /// (untouched) local dir.
+    /// (untouched) local dir. The release is GUARDED
+    /// (`release_reservation_for`, round-2 review): it clears the
+    /// reservation only while the record is still the dead-marker
+    /// at `at_epoch` reserved for `reserved_for`, so a stale or
+    /// concurrent drive can never release another drive's
+    /// reservation. The following `acquire` reaffirms epoch+1 when
+    /// the source already holds it and fails closed on a foreign
+    /// live holder.
     pub fn rollback_source(
         &self,
         scope: &PlacementScope,
         at_epoch: u64,
+        reserved_for: &str,
     ) -> Result<crate::do_placement::PlacementLease, MigError> {
         self.placement
-            .release_reservation(scope, at_epoch)
+            .release_reservation_for(scope, at_epoch, reserved_for)
             .map_err(MigError::Placement)?;
         self.placement.acquire(scope).map_err(MigError::Placement)
     }
@@ -1000,7 +1017,7 @@ pub mod admin {
                 )
                 .and_then(|out| {
                     if resume {
-                        migrator.rollback_source(&scope_bg, out.fenced_epoch)?;
+                        migrator.rollback_source(&scope_bg, out.fenced_epoch, &reserved_for)?;
                     }
                     Ok(out)
                 })
