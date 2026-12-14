@@ -1497,6 +1497,20 @@ mod tests {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// True when `dir`'s permission bits actually deny file
+    /// creation. Root (and some CI containers) bypass permission
+    /// bits, which would make the undeletable/unreadable fixtures
+    /// below silently deletable — those tests skip instead.
+    fn write_denied(dir: &Path) -> bool {
+        match std::fs::File::create(dir.join(".probe")) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(dir.join(".probe"));
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
     /// An undeletable oldest generation (read-only tree) must not
     /// abandon the count rotation: the other over-keep generations
     /// are still removed, down to the keep bound.
@@ -1511,6 +1525,13 @@ mod tests {
         std::fs::write(sub.join("inner"), b"x").unwrap();
         set_perm(&sub, 0o500);
         set_perm(&broken, 0o500);
+        if !write_denied(&broken) {
+            // Permission bits are bypassed (e.g. running as root):
+            // the generation is in fact deletable, nothing to prove.
+            set_perm(&broken, 0o700);
+            set_perm(&sub, 0o700);
+            return;
+        }
         let middle = write_backup(tmp.path(), &key, "1-2", 1);
         let newer = write_backup(tmp.path(), &key, "1-3", 1);
         let protect = write_backup(tmp.path(), &key, "1-4", 1);
@@ -1549,6 +1570,10 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("inner"), b"x").unwrap();
         set_perm(&sub, 0o000);
+        if !write_denied(&sub) {
+            set_perm(&sub, 0o700);
+            return;
+        }
         let old = write_backup(tmp.path(), &key, "1-2", 80);
         let protect = write_backup(tmp.path(), &key, "1-3", 80);
 

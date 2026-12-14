@@ -635,10 +635,14 @@ mod tests {
         // Open while the path is absent (reader `None`, mtime MAX),
         // then replace it out-of-band with the FIFO.
         let geo = GeoIp::open(path.clone());
-        let status = std::process::Command::new("mkfifo")
-            .arg(&path)
-            .status()
-            .expect("mkfifo must run");
+        let status = match std::process::Command::new("mkfifo").arg(&path).status() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("skipping: mkfifo unavailable: {e}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
         assert!(status.success(), "mkfifo failed: {status}");
 
         // Expire the stat throttle so the next lookup notices.

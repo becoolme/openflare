@@ -565,8 +565,10 @@ pub mod admin {
     pub struct AdminState {
         pub migrator: Arc<Migrator>,
         pub registry: Arc<TenantRegistry>,
-        /// Bounded idempotency LRU (constructed by callers).
-        pub seen: Arc<Mutex<HashMap<String, ()>>>,
+        /// Bounded idempotency map (constructed by callers):
+        /// key → in-flight (`true`, a drive is running) or completed
+        /// (`false`, replay is a no-op). See `claim_seen`.
+        pub seen: Arc<Mutex<HashMap<String, bool>>>,
     }
 
     /// Strict tenant/reservation id shapes — request ids are lookup
@@ -943,6 +945,61 @@ pub mod admin {
         }
     }
 
+    /// Claim an idempotency key as in-flight. Returns false when
+    /// the key is already present (in-flight or completed) — the
+    /// caller answers `duplicate` without driving. When the map
+    /// outgrows its bound only COMPLETED keys are evicted: an
+    /// in-flight claim belongs to a running drive and dropping it
+    /// would re-open the concurrent-double-drive race the claim
+    /// exists to close. (If thousands of drives were genuinely in
+    /// flight the map grows past the bound until they finish —
+    /// bounded by concurrent requests, never by history.)
+    fn claim_seen(seen: &mut HashMap<String, bool>, idem: &str) -> bool {
+        if seen.contains_key(idem) {
+            return false;
+        }
+        if seen.len() > 4096 {
+            seen.retain(|_, in_flight| *in_flight);
+        }
+        seen.insert(idem.to_string(), true);
+        true
+    }
+
+    /// Mark a claimed key completed: replays stay no-op duplicates.
+    fn complete_seen(seen: &mut HashMap<String, bool>, idem: &str) {
+        if let Some(in_flight) = seen.get_mut(idem) {
+            *in_flight = false;
+        }
+    }
+
+    /// Release a key only while it is still in-flight (a completed
+    /// marker is never removed by a late guard drop).
+    fn release_seen(seen: &mut HashMap<String, bool>, idem: &str) {
+        if seen.get(idem) == Some(&true) {
+            seen.remove(idem);
+        }
+    }
+
+    /// RAII release of an in-flight claim. The handler's guard also
+    /// runs when the request future is cancelled (client disconnect
+    /// while the blocking drive is still running) or unwinds —
+    /// paths no explicit `remove` on the return statements covers,
+    /// and any of which would otherwise strand the claim forever
+    /// (a retry would get `duplicate` for a drive that may have
+    /// failed in the background). On success the claim is first
+    /// completed (`complete_seen`), so the guard keeps it.
+    struct SeenClaim {
+        seen: Arc<Mutex<HashMap<String, bool>>>,
+        idem: String,
+    }
+
+    impl Drop for SeenClaim {
+        fn drop(&mut self) {
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            release_seen(&mut seen, &self.idem);
+        }
+    }
+
     async fn migrate(
         State(st): State<AdminState>,
         headers: HeaderMap,
@@ -966,28 +1023,27 @@ pub mod admin {
         // key (e.g. the controller retrying while this drive is
         // blocked in snapshot upload) sees the in-flight marker and
         // returns duplicate instead of driving a second fence /
-        // snapshot / rollback against the same class. Every exit
-        // below that does not complete successfully removes the
-        // marker again, so a sequential retry can re-drive.
-        {
+        // snapshot / rollback against the same class. The
+        // `SeenClaim` guard releases the in-flight marker on every
+        // non-success exit — explicit returns, cancellation, and
+        // unwind alike — so a sequential retry can re-drive; on
+        // success the claim is completed first and stays a no-op.
+        let _claim = {
             let mut seen = st.seen.lock().unwrap();
-            if seen.contains_key(&idem) {
+            if !claim_seen(&mut seen, &idem) {
                 return (
                     StatusCode::OK,
                     Json(serde_json::json!({"duplicate":true,"delivered":false})),
                 );
             }
-            if seen.len() > 4096 {
-                seen.clear();
+            SeenClaim {
+                seen: st.seen.clone(),
+                idem: idem.clone(),
             }
-            seen.insert(idem.clone(), ());
-        }
+        };
         let scope = match resolve_scope(&st, &req.tenant_id, &req.worker_id, &req.unique_key) {
             Ok(s) => s,
-            Err((code, body)) => {
-                st.seen.lock().unwrap().remove(&idem);
-                return (code, Json(body));
-            }
+            Err((code, body)) => return (code, Json(body)),
         };
         // P3c-2-r1 standalone semantics: there is no remote target
         // cell in a single-host deployment, so the reservation is
@@ -1000,7 +1056,6 @@ pub mod admin {
         let rt = match st.registry.get(&req.tenant_id) {
             Some(rt) => rt,
             None => {
-                st.seen.lock().unwrap().remove(&idem);
                 return (
                     StatusCode::NOT_FOUND,
                     Json(serde_json::json!({"error":"unknown tenant"})),
@@ -1012,7 +1067,6 @@ pub mod admin {
             // a mistyped target id would otherwise fence the class
             // for a reservation nobody can take.
             Some(s) if !valid_id(s) => {
-                st.seen.lock().unwrap().remove(&idem);
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({"error":"reservedFor shape"})),
@@ -1061,8 +1115,10 @@ pub mod admin {
         };
         match result {
             Ok(out) => {
-                // The claim from before the drive becomes the
-                // completed marker — replays stay no-ops.
+                // The in-flight claim becomes the completed marker
+                // — replays stay no-ops (`SeenClaim`'s drop keeps
+                // completed keys).
+                complete_seen(&mut st.seen.lock().unwrap(), &idem);
                 crate::metrics::registry().observe("of_do_migration_duration_seconds", &[], secs);
                 (
                     StatusCode::OK,
@@ -1075,9 +1131,9 @@ pub mod admin {
                 )
             }
             Err(e) => {
-                // Release the claim so a sequential retry with the
-                // same key can re-drive the migration.
-                st.seen.lock().unwrap().remove(&idem);
+                // The `SeenClaim` guard releases the in-flight claim
+                // as this handler returns, so a sequential retry
+                // with the same key can re-drive the migration.
                 let stage = match &e {
                     MigError::Timeout(s) => *s,
                     MigError::Placement(_) => "fence",
@@ -1097,6 +1153,58 @@ pub mod admin {
                     })),
                 )
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// Claim lifecycle: in-flight blocks a concurrent duplicate,
+        /// completion keeps blocking (replay no-op), and releasing
+        /// an in-flight claim (failure/cancel guard) frees the key
+        /// for a sequential retry — while never releasing a
+        /// completed one.
+        #[test]
+        fn seen_claim_lifecycle_blocks_in_flight_and_completed() {
+            let mut seen: HashMap<String, bool> = HashMap::new();
+            assert!(claim_seen(&mut seen, "k"));
+            assert!(!claim_seen(&mut seen, "k"), "in-flight duplicate blocked");
+            complete_seen(&mut seen, "k");
+            assert!(!claim_seen(&mut seen, "k"), "completed replay blocked");
+            release_seen(&mut seen, "k");
+            assert!(
+                !claim_seen(&mut seen, "k"),
+                "guard drop must not release a completed marker"
+            );
+
+            assert!(claim_seen(&mut seen, "retry"));
+            release_seen(&mut seen, "retry");
+            assert!(
+                claim_seen(&mut seen, "retry"),
+                "released in-flight key can be re-driven"
+            );
+        }
+
+        /// Overflow eviction drops completed keys only — an
+        /// in-flight claim keeps blocking its duplicate no matter
+        /// how full the completed history gets.
+        #[test]
+        fn seen_eviction_never_drops_in_flight_claims() {
+            let mut seen: HashMap<String, bool> = HashMap::new();
+            assert!(claim_seen(&mut seen, "live"));
+            for i in 0..5000 {
+                seen.insert(format!("done-{i}"), false);
+            }
+            assert!(claim_seen(&mut seen, "fresh"), "new key still claims");
+            assert!(
+                !claim_seen(&mut seen, "live"),
+                "in-flight claim survived eviction"
+            );
+            assert!(
+                claim_seen(&mut seen, "done-0"),
+                "completed keys were evicted to bound the map"
+            );
         }
     }
 }

@@ -1018,7 +1018,15 @@ fn phase_one(
                         %e,
                         "do snapshot restore failed; refusing to launch (fail closed)"
                     );
-                    return fail_out(out, abort, PipeFail::Restore(e.to_string()));
+                    // A deadline abort is the restore budget verdict,
+                    // not a restore defect — same `Budget` the post-unit
+                    // judgment returns when the replay portion overruns.
+                    let fail = if matches!(e, crate::do_snapshot::DoSnapOp::Timeout) {
+                        PipeFail::Budget("restore_read")
+                    } else {
+                        PipeFail::Restore(e.to_string())
+                    };
+                    return fail_out(out, abort, fail);
                 }
             }
         }
@@ -2650,12 +2658,14 @@ mod tests {
         );
     }
 
-    /// B1: the restore unit is judged only AS A WHOLE — even a
-    /// zero-width `restore_timeout` verdict lands AFTER
-    /// restore+mark+replay completed (marker already cleared), and
-    /// the retry converges immediately (Intact, no marker).
+    /// #890 + B1: a zero-width `restore_timeout` now aborts the
+    /// DOWNLOAD at the deadline (between files, before place)
+    /// instead of completing the unit and judging afterwards. The
+    /// verdict is the same `Budget` the post-unit judgment returns,
+    /// nothing is placed (`pre_place` never runs, so no replay
+    /// marker), and the retry re-runs the whole unit cleanly.
     #[test]
-    fn mig17r2_restore_unit_bound_judged_only_after_completion() {
+    fn mig17r2_restore_deadline_aborts_download_before_place() {
         let fx = b1_fixture("b1-slow");
         let ins = vec![PipeIn {
             scope: fx.scope.clone(),
@@ -2669,8 +2679,64 @@ mod tests {
         let out1 = run(&b1_deps(&fx, slow), &ins);
         assert!(
             matches!(out1[0].result, Err(PipeFail::Budget("restore_read"))),
-            "post-unit verdict: {:?}",
+            "deadline verdict: {:?}",
             out1[0].result
+        );
+        assert!(
+            !fx.scope.class_dir.exists(),
+            "aborted download placed nothing — local dir untouched"
+        );
+        assert!(
+            !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "pre_place never ran — no replay marker beside the untouched dir"
+        );
+        // The retry downloads, replays, and converges.
+        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out2[0].result.is_ok(), "converged: {:?}", out2[0].result);
+        let db = fx.scope.class_dir.join("obj1.sqlite");
+        assert_eq!(get_val(&db, "a").as_deref(), Some("1"));
+        assert_eq!(get_val(&db, "b").as_deref(), Some("2"));
+    }
+
+    /// B1: when no download is owed (the baseline dir is already
+    /// Intact, only the replay is), the unit is still judged only
+    /// AS A WHOLE — even a zero-width `restore_timeout` verdict
+    /// lands AFTER the replay completed (marker already cleared),
+    /// and the retry converges immediately (Intact, no marker).
+    #[test]
+    fn mig17r2_restore_unit_bound_judged_only_after_completion() {
+        let fx = b1_fixture("b1-slow2");
+        let ins = vec![PipeIn {
+            scope: fx.scope.clone(),
+            carry: Carry::Lease(fx.epoch),
+            transfer_src: None,
+        }];
+        // Attempt 1 (normal budget): the replay's first store op
+        // fails, leaving the Intact baseline + pending marker.
+        fx.store
+            .inject_list_failures(vec![of_objstore::StoreError::unavailable(true, "injected")]);
+        let out1 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(
+            matches!(out1[0].result, Err(PipeFail::Restore(_))),
+            "attempt 1 fails at the replay: {:?}",
+            out1[0].result
+        );
+        assert!(
+            crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
+            "pending marker survives the failed replay"
+        );
+        // Attempt 2 (zero-width budget): restore skips (Intact), so
+        // no download exists for the deadline to abort — the replay
+        // completes first and only then is the bound judged.
+        let slow = PipeCfg {
+            restore_timeout: Duration::ZERO,
+            ..cfg(4)
+        };
+        let out2 = run(&b1_deps(&fx, slow), &ins);
+        assert!(
+            matches!(out2[0].result, Err(PipeFail::Budget("restore_read"))),
+            "post-unit verdict: {:?}",
+            out2[0].result
         );
         assert!(
             !crate::do_snapshot::sibling_replay_pending_file(&fx.scope).exists(),
@@ -2680,12 +2746,12 @@ mod tests {
         assert_eq!(
             get_val(&db, "b").as_deref(),
             Some("2"),
-            "the unit fully completed before its bound was judged"
+            "the replay fully completed before its bound was judged"
         );
         // A normal retry skips restore AND replay — the dir is Intact
         // and provably replayed.
-        let out2 = run(&b1_deps(&fx, cfg(4)), &ins);
-        assert!(out2[0].result.is_ok(), "converged: {:?}", out2[0].result);
+        let out3 = run(&b1_deps(&fx, cfg(4)), &ins);
+        assert!(out3[0].result.is_ok(), "converged: {:?}", out3[0].result);
     }
 
     /// MIG-17c: a segment that decodes + applies but leaves a corrupt
