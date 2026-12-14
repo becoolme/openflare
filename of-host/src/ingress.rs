@@ -1863,7 +1863,7 @@ async fn proxy_inner(
                             .await
                             {
                                 let _ = cache_store(
-                                    &bg_state.wc,
+                                    &bg_state,
                                     &bg_plan,
                                     &bg_headers,
                                     &bg_path,
@@ -1940,7 +1940,7 @@ async fn proxy_inner(
                                     .await
                                     {
                                         let _ = cache_store(
-                                            &bg_state.wc,
+                                            &bg_state,
                                             &bg_plan,
                                             &bg_headers,
                                             &bg_path,
@@ -2000,8 +2000,7 @@ async fn proxy_inner(
                 }
             }
             if let Some((plan, req_headers, path)) = &cache {
-                r = cache_store(&state.wc, plan, req_headers, path, r, plan.head, req_bypass)
-                    .await?;
+                r = cache_store(&state, plan, req_headers, path, r, plan.head, req_bypass).await?;
             }
             // PREVIEW: a preview response is ALWAYS labelled, so a client
             // (or the app itself) can never mistake preview output for
@@ -2076,7 +2075,7 @@ fn wc_metric(status: &'static str) {
 /// Workers Cache store path: evaluate the response, buffer a bounded body
 /// and store it. `Cf-Cache-Status` is always authored by the host.
 async fn cache_store(
-    store: &crate::wc::Store,
+    state: &IngressState,
     plan: &crate::wc::KeyPlan,
     req_headers: &axum::http::HeaderMap,
     path: &str,
@@ -2085,6 +2084,7 @@ async fn cache_store(
     req_bypass: bool,
 ) -> Result<Response, IngressError> {
     use axum::http::header;
+    let store = &state.wc;
     let (mut parts, body) = resp.into_parts();
     let bypass = |mut parts: axum::http::response::Parts, body: Body| {
         wc_metric("bypass");
@@ -2117,9 +2117,21 @@ async fn cache_store(
     if len > crate::wc::MAX_ENTRY_BYTES {
         return bypass(parts, body);
     }
-    let bytes = match body.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => return Err(IngressError::Internal),
+    // The store's tenant/global caps apply at put time, after the whole
+    // body is resident; this reservation bounds the transient memory of
+    // concurrent fills instead. An exhausted budget streams the response
+    // (BYPASS) rather than buffering it on speculation.
+    let Some(_reservation) = store.try_reserve_collect(plan.tenant(), len) else {
+        return bypass(parts, body);
+    };
+    // A worker that sends headers and then stalls its body must not pin
+    // the fill (and the key's flight guard) forever: bound the collect
+    // by the same request timeout that bounds the upstream exchange, and
+    // report a typed upstream timeout when it expires.
+    let bytes = match tokio::time::timeout(state.request_timeout, body.collect()).await {
+        Ok(Ok(c)) => c.to_bytes(),
+        Ok(Err(_)) => return Err(IngressError::Internal),
+        Err(_) => return Err(IngressError::UpstreamTimeout),
     };
     let Some(stored_headers) = crate::wc::storable_headers(&parts.headers) else {
         return bypass(parts, body_or_bytes(bytes));
@@ -2823,7 +2835,7 @@ async fn container_tunnel(
     max_duration: Duration,
 ) {
     use hyper_util::rt::TokioIo;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     let Ok(Ok(client)) = tokio::time::timeout(upgrade_wait, client).await else {
         return;
     };
@@ -2833,15 +2845,36 @@ async fn container_tunnel(
     let mut client = TokioIo::new(client);
     let mut up = TokioIo::new(upstream);
     let max_at = tokio::time::Instant::now() + max_duration;
+    container_relay(&mut client, &mut up, idle_timeout, max_at).await;
+    let _ = client.shutdown().await;
+    let _ = up.shutdown().await;
+}
+
+/// Duplex relay for a container session, bounded by the same idle and
+/// lifetime limits as a worker session. Writes race those deadlines
+/// (see [`relay_write`]): a container peer that stops reading must not
+/// pin the relay, and with it the session permit, forever.
+async fn container_relay<T, U>(
+    client: &mut T,
+    up: &mut U,
+    idle: Duration,
+    max_at: tokio::time::Instant,
+) where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt;
     let mut cbuf = [0u8; 8192];
     let mut ubuf = [0u8; 8192];
     loop {
-        let idle = tokio::time::sleep(idle_timeout);
         tokio::select! {
             r = client.read(&mut cbuf) => match r {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if up.write_all(&cbuf[..n]).await.is_err() || up.flush().await.is_err() {
+                    if relay_write(up, &cbuf[..n], container_deadline(idle, max_at))
+                        .await
+                        .is_err()
+                    {
                         break;
                     }
                 }
@@ -2849,19 +2882,27 @@ async fn container_tunnel(
             r = up.read(&mut ubuf) => match r {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if client.write_all(&ubuf[..n]).await.is_err()
-                        || client.flush().await.is_err()
+                    if relay_write(client, &ubuf[..n], container_deadline(idle, max_at))
+                        .await
+                        .is_err()
                     {
                         break;
                     }
                 }
             },
-            _ = idle => break,
+            _ = tokio::time::sleep(idle) => break,
             _ = tokio::time::sleep_until(max_at) => break,
         }
     }
-    let _ = client.shutdown().await;
-    let _ = up.shutdown().await;
+}
+
+/// Deadline set for a container session (no going-away signal: the
+/// runner, not the host, owns container residency).
+async fn container_deadline(idle: Duration, max_at: tokio::time::Instant) -> &'static str {
+    tokio::select! {
+        _ = tokio::time::sleep(idle) => "idle_timeout",
+        _ = tokio::time::sleep_until(max_at) => "max_duration",
+    }
 }
 
 /// Cloudflare-compatible upgrade detection: HTTP/1.1 `GET`, a single
@@ -3159,6 +3200,45 @@ async fn wait_upgraded_close(signal: Option<Arc<crate::supervisor::UpgradedClose
     }
 }
 
+/// Write and flush `buf`, racing the write against the tunnel's
+/// deadlines. A peer that stops reading fills its socket buffers and the
+/// write never completes; without the race the select branches that
+/// carry the idle timer, the lifetime ceiling and the going-away signal
+/// are abandoned for good, so the tunnel (and the session permit it
+/// holds) would be pinned forever. `deadline` resolves to the exit
+/// reason; the abandoned write is dropped with the session.
+async fn relay_write<W, F>(dst: &mut W, buf: &[u8], deadline: F) -> Result<(), &'static str>
+where
+    W: tokio::io::AsyncWrite + Unpin,
+    F: std::future::Future<Output = &'static str>,
+{
+    use tokio::io::AsyncWriteExt;
+    let write = async {
+        dst.write_all(buf).await.map_err(|_| "error")?;
+        dst.flush().await.map_err(|_| "error")
+    };
+    tokio::pin!(write);
+    tokio::select! {
+        r = &mut write => r,
+        reason = deadline => Err(reason),
+    }
+}
+
+/// The deadline set shared by both directions of a worker session.
+async fn relay_deadline(
+    started: Instant,
+    last_ms: Arc<AtomicU64>,
+    idle_ms: u64,
+    max_at: tokio::time::Instant,
+    upgraded_close: Option<Arc<crate::supervisor::UpgradedCloseSignal>>,
+) -> &'static str {
+    tokio::select! {
+        _ = wait_idle(started, last_ms, idle_ms) => "idle_timeout",
+        _ = tokio::time::sleep_until(max_at) => "max_duration",
+        _ = wait_upgraded_close(upgraded_close) => "going_away",
+    }
+}
+
 /// One duplex relay pass over the upstream half of a session. Terminal on
 /// a close or error in either direction -- crucially, unlike
 /// `copy_bidirectional`, an upstream EOF ends the pump outright instead
@@ -3184,7 +3264,7 @@ where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     U: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
     let mut cbuf = [0u8; 8192];
     let mut ubuf = [0u8; 8192];
     loop {
@@ -3192,8 +3272,14 @@ where
             r = client.read(&mut cbuf) => match r {
                 Ok(0) => return "closed",
                 Ok(n) => {
-                    if up.write_all(&cbuf[..n]).await.is_err() || up.flush().await.is_err() {
-                        return "error";
+                    if let Err(reason) = relay_write(
+                        up,
+                        &cbuf[..n],
+                        relay_deadline(started, last_ms.clone(), idle_ms, max_at, upgraded_close.clone()),
+                    )
+                    .await
+                    {
+                        return reason;
                     }
                 }
                 Err(_) => return "error",
@@ -3201,8 +3287,14 @@ where
             r = up.read(&mut ubuf) => match r {
                 Ok(0) => return "closed",
                 Ok(n) => {
-                    if client.write_all(&ubuf[..n]).await.is_err() || client.flush().await.is_err() {
-                        return "error";
+                    if let Err(reason) = relay_write(
+                        client,
+                        &ubuf[..n],
+                        relay_deadline(started, last_ms.clone(), idle_ms, max_at, upgraded_close.clone()),
+                    )
+                    .await
+                    {
+                        return reason;
                     }
                 }
                 Err(_) => return "error",
@@ -3649,6 +3741,234 @@ mod platform_code_tests {
         ] {
             assert_eq!(e.platform_code(), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod relay_deadline_tests {
+    //! A peer that stops reading must not pin a relay (and the session
+    //! permit/guard it holds) past the idle timer, the lifetime ceiling
+    //! or the going-away signal.
+
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    /// Client half whose peer never reads: the duplex buffer holds one
+    /// byte, so the relay's write blocks after the first byte.
+    fn stalled_client() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+        tokio::io::duplex(1)
+    }
+
+    /// Upstream half with 8 bytes already queued. The sending half is
+    /// returned so the caller keeps it alive (the relay must not see EOF
+    /// before the write stalls).
+    async fn upstream_with_data() -> (tokio::io::DuplexStream, tokio::io::DuplexStream) {
+        let (mut tx, rx) = tokio::io::duplex(64);
+        tx.write_all(&[7u8; 8]).await.unwrap();
+        (tx, rx)
+    }
+
+    #[tokio::test]
+    async fn idle_timer_ends_a_stalled_client_write() {
+        let (mut client, _client_peer) = stalled_client();
+        let (_up_tx, mut up) = upstream_with_data().await;
+        let reason = tokio::time::timeout(
+            Duration::from_secs(5),
+            pump_relay(
+                &mut client,
+                &mut up,
+                Instant::now(),
+                Arc::new(AtomicU64::new(0)),
+                100,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                None,
+            ),
+        )
+        .await
+        .expect("a stalled client write must not pin the relay");
+        assert_eq!(reason, "idle_timeout");
+    }
+
+    #[tokio::test]
+    async fn max_duration_ends_a_stalled_client_write() {
+        let (mut client, _client_peer) = stalled_client();
+        let (_up_tx, mut up) = upstream_with_data().await;
+        let reason = tokio::time::timeout(
+            Duration::from_secs(5),
+            pump_relay(
+                &mut client,
+                &mut up,
+                Instant::now(),
+                Arc::new(AtomicU64::new(0)),
+                30_000,
+                tokio::time::Instant::now() + Duration::from_millis(100),
+                None,
+            ),
+        )
+        .await
+        .expect("a stalled client write must not outlive the session");
+        assert_eq!(reason, "max_duration");
+    }
+
+    #[tokio::test]
+    async fn going_away_ends_a_stalled_client_write() {
+        let (mut client, _client_peer) = stalled_client();
+        let (_up_tx, mut up) = upstream_with_data().await;
+        let rt = crate::supervisor::TenantRuntime::new("t1");
+        rt.test_install(std::collections::BTreeMap::from([(
+            "w1".to_string(),
+            crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:9".parse().unwrap()),
+        )]));
+        let slot = rt.endpoint_slot("w1").unwrap();
+        let signal = slot.upgraded_close_signal();
+        slot.force_close_upgraded();
+        let reason = tokio::time::timeout(
+            Duration::from_secs(5),
+            pump_relay(
+                &mut client,
+                &mut up,
+                Instant::now(),
+                Arc::new(AtomicU64::new(0)),
+                30_000,
+                tokio::time::Instant::now() + Duration::from_secs(30),
+                Some(signal),
+            ),
+        )
+        .await
+        .expect("a serialized-DO-switch close must not wait on a stalled client");
+        assert_eq!(reason, "going_away");
+    }
+
+    #[tokio::test]
+    async fn idle_timer_ends_a_stalled_container_client_write() {
+        let (mut client, _client_peer) = stalled_client();
+        let (_up_tx, mut up) = upstream_with_data().await;
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            container_relay(
+                &mut client,
+                &mut up,
+                Duration::from_millis(100),
+                tokio::time::Instant::now() + Duration::from_secs(30),
+            ),
+        )
+        .await
+        .expect("a stalled container client write must not pin the relay");
+    }
+}
+
+#[cfg(test)]
+mod cache_fill_tests {
+    //! A cache fill buffers the whole body before the client sees any of
+    //! it: the transient memory is bounded by a pod budget and the
+    //! collect by the request deadline.
+
+    use super::*;
+    use crate::wc;
+
+    fn state() -> Arc<IngressState> {
+        IngressState::new(
+            crate::supervisor::TenantRegistry::new(),
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+            1024,
+        )
+    }
+
+    fn plan() -> wc::KeyPlan {
+        wc::KeyPlan {
+            key: format!("t1\u{1f}w1\u{1f}v1\u{1f}default\u{1f}/"),
+            head: false,
+        }
+    }
+
+    fn cacheable(body: Body, len: usize) -> Response {
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_LENGTH, len.to_string())
+            .header(header::CACHE_CONTROL, "max-age=60")
+            .body(body)
+            .unwrap()
+    }
+
+    /// Body that never yields a frame: a worker that sent headers and
+    /// then stalled.
+    struct Stalled;
+
+    impl http_body::Body for Stalled {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Bytes>, Self::Error>>> {
+            Poll::Pending
+        }
+    }
+
+    #[tokio::test]
+    async fn exhausted_fill_budget_bypasses_instead_of_buffering() {
+        let state = state();
+        let store = state.cache_store();
+        // Fill the pod-wide budget from two tenants (the per-tenant
+        // share is one worst-case entry).
+        let a = store
+            .try_reserve_collect("a", wc::MAX_TENANT_COLLECT_BYTES)
+            .expect("first tenant share");
+        let b = store
+            .try_reserve_collect("b", wc::MAX_TENANT_COLLECT_BYTES)
+            .expect("second tenant share");
+        assert!(store.try_reserve_collect("t1", 1).is_none());
+
+        let resp = cache_store(
+            &state,
+            &plan(),
+            &HeaderMap::new(),
+            "/",
+            cacheable(Body::from(vec![0u8; 64]), 64),
+            false,
+            false,
+        )
+        .await
+        .expect("a full budget must not fail the request");
+        assert_eq!(
+            resp.headers()
+                .get("cf-cache-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("BYPASS"),
+            "an unaffordable fill streams the response"
+        );
+        assert_eq!(store.stats().0, 0, "nothing may be stored");
+        drop((a, b));
+        assert_eq!(store.collect_in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn stalled_body_is_bounded_by_the_request_deadline() {
+        let state = state();
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            cache_store(
+                &state,
+                &plan(),
+                &HeaderMap::new(),
+                "/",
+                cacheable(Body::new(Stalled), 64),
+                false,
+                false,
+            ),
+        )
+        .await
+        .expect("a stalled body must not pin the fill")
+        .expect_err("a stalled body is an upstream timeout");
+        assert!(matches!(err, IngressError::UpstreamTimeout), "{err:?}");
+        assert_eq!(state.cache_store().stats().0, 0);
+        assert_eq!(
+            state.cache_store().collect_in_flight(),
+            0,
+            "the reservation is released on the timeout path"
+        );
     }
 }
 

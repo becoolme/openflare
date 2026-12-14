@@ -56,6 +56,12 @@ per-tenant counts live in a table that drops a tenant's entry when its count
 reaches zero, so the table is bounded by the number of tenants with open
 sessions.
 
+The idle and maximum-duration limits also apply while the ingress is writing
+to a peer. A client that stops reading fills the socket buffers, so the write
+does not complete; the tunnel still ends at the idle or maximum-duration
+deadline (or on a force-close) instead of holding the session and its slots
+until the peer drains.
+
 ## Configuration
 
 The limits are set in the `[ingress.websocket]` section of the host config.

@@ -364,3 +364,59 @@ async fn introspect_publishes_cumulative_do_usage_with_process_start() {
     assert_eq!(rt2.do_usage_view("team:w").process_started_at_ms, started);
     assert!(rt2.do_usage_view("team:w").workers.is_empty());
 }
+
+/// Issue #944: one unreadable workflow instance (corrupt, deleted
+/// mid-scan, or locked past the busy timeout) must not fail the whole
+/// listing for the class. The file list stays intact and the view is
+/// reported as truncated, exactly like an exhausted read budget.
+#[tokio::test]
+async fn unreadable_workflow_instance_truncates_instead_of_failing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let key = "a".repeat(64);
+    let dir = tmp.path().join("team:wf").join(&key);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Not a SQLite database: opening succeeds, the state query fails.
+    let id = "b".repeat(64);
+    std::fs::write(dir.join(format!("{id}.sqlite")), b"not a database").unwrap();
+
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("team");
+    rt.set_do_storage_view(Some(DoStorageView {
+        tenant_dir: tmp.path().to_path_buf(),
+        worker_classes: BTreeMap::from([("team:wf".to_string(), vec![key.clone()])]),
+    }));
+    registry.insert("team".into(), rt);
+
+    let res = introspect::router(registry)
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/v1/introspect/instances?workflow=true")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "tenantId": "team",
+                        "workerId": "team:wf",
+                        "classKey": key,
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value =
+        serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["truncated"], true, "{body}");
+    assert!(
+        body["workflowStates"].is_null(),
+        "partial counts must not be reported: {body}"
+    );
+    assert_eq!(
+        body["instances"].as_array().unwrap().len(),
+        1,
+        "the unreadable instance stays in the file list: {body}"
+    );
+    assert_eq!(body["instances"][0]["id"], id);
+}

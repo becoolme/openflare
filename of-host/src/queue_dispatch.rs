@@ -37,6 +37,15 @@ use std::time::Duration;
 /// count-only), so the worst legal batch is (4MB + one oversize
 /// 128KB msg) × 2 hex + tenant/worker wrapper + per-message fields.
 const MAX_DISPATCH_BODY: usize = 9_000_000;
+/// Whole-pod bound on bytes buffered by in-flight dispatches. The
+/// switch-hold byte ceilings are charged only after the body has been
+/// collected and parsed, so they cannot bound the buffering itself: a
+/// post-outage fan-out of max-size batches would otherwise allocate
+/// many GB before any admission decision. Each request reserves its
+/// declared length here before reading, and releases it when the
+/// handler finishes; over-budget requests get an immediate retryable
+/// 503 instead of queueing behind the buffer.
+const MAX_INFLIGHT_DISPATCH_BYTES: usize = 4 * MAX_DISPATCH_BODY;
 /// RV-R8 #5: the consumer-facade answer is a small QueueResult JSON
 /// envelope — hard-cap the upstream body so a misbehaving facade can
 /// never grow the proxy buffer. Fail closed with a typed 502.
@@ -66,6 +75,24 @@ pub struct QueueDispatchState {
     /// T37b-r5: dispatch log rate limiting (at most one per key per 10s) --
     /// the dispatcher polling path would be flooded by unbounded info; rejection paths are counted separately.
     log_throttle: std::sync::Mutex<LogThrottle>,
+    /// Bytes reserved by handlers currently buffering a dispatch body
+    /// (see [`MAX_INFLIGHT_DISPATCH_BYTES`]).
+    inflight_bytes: std::sync::atomic::AtomicUsize,
+}
+
+/// RAII reservation of the buffering budget; released when the handler
+/// finishes, including when the request future is dropped mid-flight.
+struct InflightPermit {
+    state: Arc<QueueDispatchState>,
+    bytes: usize,
+}
+
+impl Drop for InflightPermit {
+    fn drop(&mut self) {
+        self.state
+            .inflight_bytes
+            .fetch_sub(self.bytes, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// Per-key last-emitted instants for [`QueueDispatchState::log_allow`],
@@ -94,6 +121,32 @@ impl LogThrottle {
 }
 
 impl QueueDispatchState {
+    /// Reserve `bytes` of the dispatch buffering budget, or `None` when
+    /// the pod is already buffering as much as it may.
+    fn try_reserve(self: &Arc<Self>, bytes: usize) -> Option<InflightPermit> {
+        use std::sync::atomic::Ordering;
+        let mut used = self.inflight_bytes.load(Ordering::Relaxed);
+        loop {
+            if used.saturating_add(bytes) > MAX_INFLIGHT_DISPATCH_BYTES {
+                return None;
+            }
+            match self.inflight_bytes.compare_exchange_weak(
+                used,
+                used + bytes,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => {
+                    return Some(InflightPermit {
+                        state: self.clone(),
+                        bytes,
+                    })
+                }
+                Err(current) => used = current,
+            }
+        }
+    }
+
     fn log_allow(&self, key: &str) -> bool {
         const IV: Duration = Duration::from_secs(10);
         let now = std::time::Instant::now();
@@ -143,6 +196,7 @@ pub fn router_with_hold(registry: Arc<TenantRegistry>, hold: SwitchHoldParams) -
                 entries: std::collections::BTreeMap::new(),
                 last_prune: None,
             }),
+            inflight_bytes: std::sync::atomic::AtomicUsize::new(0),
         }))
 }
 
@@ -184,8 +238,9 @@ fn err(status: StatusCode, code: &'static str, msg: &'static str) -> Response {
         .into_response()
 }
 
-/// Pre-delivery wake rejection: 503 + `Retry-After: 1`, same body shape
-/// as every other reject; rate-limited warn.
+/// Pre-delivery rejection (wake failure or exhausted buffering budget):
+/// 503 + `Retry-After: 1`, same body shape as every other reject;
+/// rate-limited warn.
 fn wake_reject(state: &QueueDispatchState, code: &'static str, msg: &'static str) -> Response {
     if state.log_allow(&format!("reject:{code}")) {
         tracing::warn!(code = code, "queue dispatch rejected");
@@ -216,19 +271,29 @@ async fn dispatch(State(state): State<Arc<QueueDispatchState>>, request: Request
     // RV-R8 #5: fail closed on size BEFORE buffering — a declared
     // length over the bound rejects without reading, and `Limited`
     // hard-stops a lying/chunked body mid-stream. Both typed.
-    let declared_too_big = request
+    let declared_len = request
         .headers()
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .is_some_and(|n| n as usize > MAX_DISPATCH_BODY);
-    if declared_too_big {
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared_len.is_some_and(|n| n > MAX_DISPATCH_BODY) {
         reject!(
             StatusCode::PAYLOAD_TOO_LARGE,
             "OF_QDISP_OVERSIZED",
             "dispatch body exceeds the bound"
         );
     }
+    // Reserve the buffering budget BEFORE reading. The switch-hold
+    // ceilings are charged later, after the body has been collected and
+    // parsed, so they cannot bound the buffering itself. A chunked body
+    // declares no length and is charged the maximum it could buffer.
+    let Some(_reservation) = state.try_reserve(declared_len.unwrap_or(MAX_DISPATCH_BODY)) else {
+        return wake_reject(
+            &state,
+            "OF_QDISP_BUSY",
+            "host dispatch buffering budget is exhausted",
+        );
+    };
     let body = match http_body_util::Limited::new(request.into_body(), MAX_DISPATCH_BODY)
         .collect()
         .await
@@ -592,7 +657,66 @@ mod tests {
                 entries: std::collections::BTreeMap::new(),
                 last_prune: None,
             }),
+            inflight_bytes: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    fn dispatch_request(content_length: usize) -> Request {
+        let body = r#"{"tenantId":"t1","workerId":"w1","dispatch":{"queue":"jobs","messages":[]}}"#;
+        Request::builder()
+            .method("POST")
+            .uri("/v1/queue/dispatch")
+            .header(header::CONTENT_LENGTH, content_length.to_string())
+            .body(axum::body::Body::from(body))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn exhausted_buffer_budget_rejects_before_reading_the_body() {
+        let state = Arc::new(state());
+        // Fill the pod budget with one legitimate reservation.
+        let held = state.try_reserve(MAX_INFLIGHT_DISPATCH_BYTES).unwrap();
+        let resp = dispatch(State(state.clone()), dispatch_request(64)).await;
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(resp.headers().get(header::RETRY_AFTER).unwrap(), "1");
+        let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["delivered"], false);
+        assert_eq!(body["error"]["code"], "OF_QDISP_BUSY", "{body}");
+
+        // Releasing the reservation admits the next dispatch, which then
+        // proceeds to the (empty registry) tenant lookup.
+        drop(held);
+        assert_eq!(
+            state
+                .inflight_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        let resp = dispatch(State(state.clone()), dispatch_request(64)).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(
+            state
+                .inflight_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            "the reservation is released when the handler returns"
+        );
+    }
+
+    #[test]
+    fn chunked_body_is_charged_the_maximum() {
+        let state = Arc::new(state());
+        // A body without a declared length reserves what it could buffer,
+        // so MAX_INFLIGHT_DISPATCH_BYTES / MAX_DISPATCH_BODY chunked
+        // dispatches fit and the next one is rejected.
+        let permits = MAX_INFLIGHT_DISPATCH_BYTES / MAX_DISPATCH_BODY;
+        let held: Vec<_> = (0..permits)
+            .map(|_| state.try_reserve(MAX_DISPATCH_BODY).unwrap())
+            .collect();
+        assert!(state.try_reserve(MAX_DISPATCH_BODY).is_none());
+        drop(held);
+        assert!(state.try_reserve(MAX_DISPATCH_BODY).is_some());
     }
 
     #[test]
