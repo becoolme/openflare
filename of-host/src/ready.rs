@@ -514,7 +514,15 @@ mod tests {
     async fn probe_all_wedged_listener_fails_closed_within_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("wedged.sock");
-        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // std listens with a large backlog (SOMAXCONN — 4096 on recent
+        // Linux), which a few hundred connects never fill. Shrink it so
+        // a handful of unaccepted connects saturate the queue on every
+        // platform; re-calling listen(2) only updates the backlog.
+        // SAFETY: the fd is a valid listening socket owned by
+        // `listener`, which outlives this call.
+        let rc = unsafe { libc::listen(std::os::fd::AsRawFd::as_raw_fd(&listener), 1) };
+        assert_eq!(rc, 0, "listen: {}", std::io::Error::last_os_error());
         // Fill the accept queue from a detached thread and hold the
         // connections there: nobody ever accepts. The thread stops at
         // the first refused/blocked connect the platform reports (on
@@ -523,7 +531,7 @@ mod tests {
         let fill_path = path.clone();
         std::thread::spawn(move || {
             let mut held = Vec::new();
-            for _ in 0..512 {
+            for _ in 0..64 {
                 match std::os::unix::net::UnixStream::connect(&fill_path) {
                     Ok(s) => held.push(s),
                     Err(_) => break,

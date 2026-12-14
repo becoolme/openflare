@@ -2162,6 +2162,9 @@ struct DoSnapFlight {
 struct DepartingSnapFlight {
     seq: u64,
     pair: (String, String),
+    /// Epoch of the pending entry this flight uploads for: the fold
+    /// applies a result only to that same entry.
+    epoch: u64,
     started_at: Instant,
     task: Option<tokio::task::JoinHandle<()>>,
     stuck_warned: bool,
@@ -7141,6 +7144,23 @@ impl Actor {
                 self.drain_carried();
             }
             if let Some(do_spec) = &desired.do_storage {
+                // A departing `Final` upload for a class this
+                // generation re-declares is still reading its class
+                // dir off-actor. Launching now would let the new
+                // writer mutate the dir mid-upload and the upload
+                // commit a `Final` of a live dir (which then refuses
+                // the writer's WAL on restore). Hold the launch until
+                // the flight's fold settles it.
+                if let Some(pair) = self.departing_flight_blocks_launch(do_spec) {
+                    tracing::info!(
+                        tenant = %self.tenant_id,
+                        worker = %pair.0,
+                        class = %pair.1,
+                        "do launch deferred: departing final snapshot still uploading from this class dir"
+                    );
+                    self.retry_at = Some(Instant::now() + Duration::from_secs(1));
+                    return;
+                }
                 // Consume the serialized-switch carry — a leftover
                 // here means the desired moved on mid-switch (or the
                 // attempt is an exclusion-reduced re-assembly), so
@@ -8575,6 +8595,7 @@ impl Actor {
             self.departing_snap_in_flight = Some(DepartingSnapFlight {
                 seq: flight_seq,
                 pair: flight_pair,
+                epoch,
                 started_at: Instant::now(),
                 task: Some(task),
                 stuck_warned: false,
@@ -8585,6 +8606,7 @@ impl Actor {
             self.departing_snap_in_flight = Some(DepartingSnapFlight {
                 seq: flight_seq,
                 pair: pair.clone(),
+                epoch,
                 started_at: Instant::now(),
                 task: None,
                 stuck_warned: false,
@@ -8606,18 +8628,29 @@ impl Actor {
         pair: &(String, String),
         result: Result<u64, String>,
     ) {
-        if !self
-            .departing_snap_in_flight
-            .as_ref()
-            .is_some_and(|f| f.seq == seq && &f.pair == pair)
-        {
-            return; // stale flight (superseded dispatch)
-        }
+        let flight_epoch = match self.departing_snap_in_flight.as_ref() {
+            Some(f) if f.seq == seq && &f.pair == pair => f.epoch,
+            _ => return, // stale flight (superseded dispatch)
+        };
         self.departing_snap_in_flight.take();
         let Some(entry) = self.departing_snap_pending.get(pair).cloned() else {
             return; // stood down while the flight ran
         };
-        if self.stand_down_still_desired(&entry.scope) {
+        // A result belongs only to the entry it was dispatched for: an
+        // entry re-registered at another epoch while this flight ran
+        // keeps its own pending state and retries on its own.
+        if entry.epoch != flight_epoch {
+            return;
+        }
+        // A committed `Final` completes the lifecycle even when the
+        // class was re-declared while the upload ran: the launch gate
+        // held the new generation off this class dir for the whole
+        // flight (see `departing_flight_blocks_launch`), so the image
+        // is of a quiescent dir, and releasing the held lease now
+        // makes the gated launch acquire a fresh epoch on top of it —
+        // the same order as the old synchronous upload. Only a failed
+        // attempt stands down for a still-desired class.
+        if result.is_err() && self.stand_down_still_desired(&entry.scope) {
             return;
         }
         let Some(snap) = self.deps.do_snap.clone() else {
@@ -9017,11 +9050,44 @@ impl Actor {
     /// releasing the held lease would fence the live generation, so
     /// the held copy is dropped WITHOUT fencing. Returns true when a
     /// retry was stood down.
+    /// The in-flight departing upload's `(worker, class_key)` when
+    /// `do_spec` would open or move that class dir — the class is
+    /// declared under the same worker again, or a transfer names that
+    /// worker as its source (the handoff renames the source dir). A
+    /// launch must wait for the flight to settle.
+    fn departing_flight_blocks_launch(
+        &self,
+        do_spec: &crate::spec::DoStorageSpec,
+    ) -> Option<(String, String)> {
+        let f = self.departing_snap_in_flight.as_ref()?;
+        let (worker, class_key) = &f.pair;
+        let redeclared = do_spec
+            .worker_classes
+            .get(worker)
+            .is_some_and(|keys| keys.iter().any(|k| k == class_key));
+        let transfer_source = do_spec
+            .transfer_sources
+            .iter()
+            .any(|((_, key), src)| key == class_key && src == worker);
+        (redeclared || transfer_source).then(|| f.pair.clone())
+    }
+
     fn stand_down_still_desired(&mut self, scope: &crate::do_placement::PlacementScope) -> bool {
         if !self.desired_still_wants(scope) && !self.do_class_same_worker_live(scope) {
             return false;
         }
         let pair = (scope.worker.clone(), scope.class_key.clone());
+        // The upload for this class is running off-actor: leave the
+        // entry, marker and held lease for its fold to settle (the
+        // launch gate keeps the new generation off the dir until
+        // then). Callers treat `true` as "skip this entry".
+        if self
+            .departing_snap_in_flight
+            .as_ref()
+            .is_some_and(|f| f.pair == pair)
+        {
+            return true;
+        }
         self.departing_snap_pending.remove(&pair);
         clear_final_pending(scope);
         self.held_departing
@@ -14895,6 +14961,162 @@ sleep 10
             actor.runtime.last_error().as_deref(),
             Some("do-placement-unavailable")
         );
+    }
+
+    /// Placement stub that grants every acquire and counts them.
+    struct GrantAllPlacement(AtomicUsize);
+    impl DoPlacement for GrantAllPlacement {
+        fn authoritative(&self) -> bool {
+            true
+        }
+        fn acquire(
+            &self,
+            _s: &crate::do_placement::PlacementScope,
+        ) -> Result<crate::do_placement::PlacementLease, PlacementError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(crate::do_placement::PlacementLease {
+                epoch: PlacementEpoch(4),
+                expires_at_ms: u64::MAX / 2,
+            })
+        }
+        fn fence(
+            &self,
+            _s: &crate::do_placement::PlacementScope,
+            _e: PlacementEpoch,
+        ) -> Result<(), PlacementError> {
+            Ok(())
+        }
+        fn claim_writer(
+            &self,
+            _s: &crate::do_placement::PlacementScope,
+            _e: PlacementEpoch,
+        ) -> Result<(), PlacementError> {
+            Ok(())
+        }
+    }
+
+    fn departing_flight(pair: (String, String), epoch: u64) -> DepartingSnapFlight {
+        DepartingSnapFlight {
+            seq: 1,
+            pair,
+            epoch,
+            started_at: Instant::now(),
+            task: None,
+            stuck_warned: false,
+        }
+    }
+
+    fn departing_entry(tenant_dir: &Path, worker: &str, key: &str, epoch: u64) -> DepartingPending {
+        DepartingPending {
+            scope: crate::do_placement::PlacementScope {
+                tenant: "t".into(),
+                worker: worker.into(),
+                class_key: key.into(),
+                class_dir: tenant_dir.join(worker).join(key),
+            },
+            epoch,
+            first_failed_ms: wall_now_ms(),
+            next_retry_at: Instant::now(),
+            attempts: 0,
+            exhausted: false,
+            is_transfer: false,
+            dir_missing: false,
+            empty_ok: false,
+        }
+    }
+
+    /// A class re-declared while its departing `Final` upload is still
+    /// running off-actor must not launch: the new writer would mutate
+    /// the class dir mid-upload. The launch is held (no acquire, retry
+    /// armed) until the flight settles, then proceeds normally.
+    #[tokio::test]
+    async fn launch_waits_for_departing_flight_on_same_class() {
+        let dir = tmpdir("do-departing-flight-gate");
+        let tenant_dir = dir.join("do-t");
+        let tomb_dir = dir.join("wf-del");
+        let leased = "d0f1".repeat(16);
+        let placement = Arc::new(GrantAllPlacement(AtomicUsize::new(0)));
+        let (mut actor, _wal) =
+            launch_actor(placement.clone(), &dir, &tenant_dir, &tomb_dir, &leased);
+        actor.departing_snap_in_flight =
+            Some(departing_flight(("w".to_string(), leased.clone()), 3));
+        actor.start_pending_launch(false);
+        assert_eq!(
+            placement.0.load(Ordering::SeqCst),
+            0,
+            "no acquire while the departing upload reads the class dir"
+        );
+        assert!(actor.pending.is_none(), "launch held");
+        assert!(actor.retry_at.is_some(), "retry armed");
+        // Flight settled: the next due retry launches.
+        actor.departing_snap_in_flight = None;
+        actor.retry_at = Some(Instant::now() - Duration::from_millis(1));
+        actor.on_tick();
+        assert_eq!(placement.0.load(Ordering::SeqCst), 1, "launch proceeds");
+    }
+
+    /// The same hold applies when the new spec transfers the class
+    /// out of the departing worker's dir (the handoff renames it).
+    #[test]
+    fn departing_flight_blocks_transfer_from_its_dir() {
+        let actor_dir = tmpdir("do-departing-flight-xfer");
+        let mut actor = test_actor(SupervisorDeps::default());
+        let key = "d0f2".repeat(16);
+        actor.departing_snap_in_flight = Some(departing_flight(("w".to_string(), key.clone()), 3));
+        let mut spec = crate::spec::DoStorageSpec {
+            tenant_dir: actor_dir.clone(),
+            worker_classes: [("w2".to_string(), vec![key.clone()])]
+                .into_iter()
+                .collect(),
+            transfer_sources: Default::default(),
+        };
+        assert_eq!(actor.departing_flight_blocks_launch(&spec), None);
+        spec.transfer_sources
+            .insert(("w2".to_string(), key.clone()), "w".to_string());
+        assert_eq!(
+            actor.departing_flight_blocks_launch(&spec),
+            Some(("w".to_string(), key))
+        );
+    }
+
+    /// The flight fold applies a result only to the entry it was
+    /// dispatched for, and a stand-down for a re-declared class
+    /// defers to the running flight instead of dropping its entry.
+    #[tokio::test]
+    async fn departing_flight_fold_is_bound_to_its_entry() {
+        let dir = tmpdir("do-departing-flight-fold");
+        let tenant_dir = dir.join("do-t");
+        let tomb_dir = dir.join("wf-del");
+        let leased = "d0f3".repeat(16);
+        let placement = Arc::new(GrantAllPlacement(AtomicUsize::new(0)));
+        // `launch_actor` declares the class under worker "w": it is
+        // still desired (re-declared) for the whole test.
+        let (mut actor, _wal) = launch_actor(placement, &dir, &tenant_dir, &tomb_dir, &leased);
+        let pair = ("w".to_string(), leased.clone());
+        actor
+            .departing_snap_pending
+            .insert(pair.clone(), departing_entry(&tenant_dir, "w", &leased, 7));
+        // Stand-down while the flight runs: deferred, entry kept.
+        actor.departing_snap_in_flight = Some(departing_flight(pair.clone(), 7));
+        let scope = actor.departing_snap_pending[&pair].scope.clone();
+        assert!(actor.stand_down_still_desired(&scope));
+        assert!(
+            actor.departing_snap_pending.contains_key(&pair),
+            "entry must survive a stand-down while its flight runs"
+        );
+        // A result for another epoch never completes this entry.
+        actor.departing_snap_in_flight = Some(departing_flight(pair.clone(), 6));
+        actor.on_departing_snap_done(1, &pair, Ok(10));
+        assert!(actor.departing_snap_in_flight.is_none());
+        assert!(
+            actor.departing_snap_pending.contains_key(&pair),
+            "a stale-epoch result must not complete the current entry"
+        );
+        // Its own committed result completes the lifecycle even
+        // though the class was re-declared meanwhile.
+        actor.departing_snap_in_flight = Some(departing_flight(pair.clone(), 7));
+        actor.on_departing_snap_done(1, &pair, Ok(10));
+        assert!(!actor.departing_snap_pending.contains_key(&pair));
     }
 
     /// DO failover stage 1: an acquire refused because the lease is
