@@ -32,6 +32,16 @@ pub const QUERY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30
 /// state the executor builds to GET there. Queries run one at a time in
 /// the op loop, so the per-query cap IS the cell's worst-case query
 /// memory. Exhaustion fails the query (fail closed) — never the cell.
+///
+/// Output itself is NOT collected first (issue #855): execution is
+/// streamed and the stream is dropped as soon as a cap is reached, so
+/// retained output stays within `MAX_RESULT_ROWS` / `MAX_RESULT_BYTES`.
+/// (Executor in-flight batches are separate from retained output: the
+/// batch in hand when a cap trips, plus DataFusion's bounded
+/// partition-coalescing channel on multi-partition plans.) Without
+/// streaming, a scan whose output fits the dataset but not RAM would be
+/// materialized in full by `collect()` before the caps ever applied,
+/// OOM-ing the shared cell-controller.
 pub const MAX_MEMORY_BYTES: usize = 128 * 1024 * 1024;
 
 /// Failure classification — the op layer records the message, metrics
@@ -581,9 +591,11 @@ pub struct QueryOutput {
 }
 
 /// Execute one validated SELECT against the tenant's dataset prefix.
-/// Caps: QUERY_TIMEOUT wall clock, MAX_RESULT_ROWS / MAX_RESULT_BYTES output
-/// (truncation reported, never silent). Memory is bounded by the result cap
-/// plus datafusion's per-operator batching; the object read path streams.
+/// Caps: QUERY_TIMEOUT wall clock for the whole query, and
+/// MAX_RESULT_ROWS / MAX_RESULT_BYTES on the output (truncation reported,
+/// never silent). Execution is streamed batch by batch and stopped as
+/// soon as a cap is reached (see `stream_to_query_output`), so the
+/// result is never materialized in full before the caps apply.
 pub async fn run_query(
     store: std::sync::Arc<dyn of_objstore::ObjectStore>,
     tenant: &str,
@@ -696,17 +708,62 @@ async fn run_query_inner(
     let df = tokio::time::timeout_at(deadline, ctx.sql(sql))
         .await
         .map_err(|_| QueryFail::Timeout)?
-        .map_err(|e| QueryFail::Failed(format!("plan: {e}")))?
-        .clone();
-    let batches = tokio::time::timeout_at(deadline, df.collect())
+        .map_err(|e| QueryFail::Failed(format!("plan: {e}")))?;
+    // Stream, never collect(): `collect()` would buffer every output
+    // batch in memory before the row/byte caps below ever ran (issue
+    // #855). `execute_stream` is the same single-partition stream
+    // `collect()` drains; consuming it incrementally and dropping it at
+    // a cap aborts execution and frees executor state (DataFusion
+    // documents dropping the stream as the abort mechanism).
+    let stream = tokio::time::timeout_at(deadline, df.execute_stream())
         .await
         .map_err(|_| QueryFail::Timeout)?
         .map_err(|e| QueryFail::Failed(format!("execute: {e}")))?;
-    // Cap rows/bytes; JSON objects keyed by column name.
-    let mut rows = Vec::new();
-    let mut bytes_used = 0usize;
+    stream_to_query_output(stream, deadline).await
+}
+
+/// Drain a result stream into JSON rows, stopping at the row/byte caps.
+///
+/// Batches are consumed one at a time and the stream is dropped as soon
+/// as a cap is reached, so retained rows are only the capped prefix,
+/// never the whole result. (Batches the executor already produced but
+/// that were not retained are freed with the batch in hand and, on
+/// multi-partition plans, DataFusion's bounded coalescing channel.)
+/// Row conversion between polls is likewise bounded: the loop breaks
+/// at the caps, so at most the retained rows plus one crossing row are
+/// ever converted. `bytes_used` counts the final
+/// `rows_json` encoding exactly (the surrounding `[`/`]` plus one `,`
+/// separator per row after the first), and a row that would push the
+/// total past `MAX_RESULT_BYTES` is excluded and reported as truncation
+/// rather than included over the cap. A result that exactly fills a cap
+/// and then ends is not truncated: truncation is only reported once a
+/// further row is seen that does not fit, which may mean polling one
+/// more batch (or reaching the end of the current one).
+///
+/// Every poll shares the caller's absolute `deadline`, so time spent
+/// waiting on planning/execution is bounded by `QUERY_TIMEOUT` in
+/// total (the conversion bound above covers the time between polls).
+async fn stream_to_query_output<S>(
+    mut stream: S,
+    deadline: tokio::time::Instant,
+) -> Result<QueryOutput, QueryFail>
+where
+    S: futures::Stream<
+            Item = Result<
+                datafusion::arrow::record_batch::RecordBatch,
+                datafusion::error::DataFusionError,
+            >,
+        > + Unpin,
+{
+    let mut rows: Vec<serde_json::Value> = Vec::new();
+    // Final encoding of an empty result is "[]".
+    let mut bytes_used = 2usize;
     let mut truncated = false;
-    'outer: for batch in &batches {
+    'outer: while let Some(item) = tokio::time::timeout_at(deadline, stream.next())
+        .await
+        .map_err(|_| QueryFail::Timeout)?
+    {
+        let batch = item.map_err(|e| QueryFail::Failed(format!("execute: {e}")))?;
         for row in 0..batch.num_rows() {
             if rows.len() >= MAX_RESULT_ROWS || bytes_used >= MAX_RESULT_BYTES {
                 truncated = true;
@@ -718,11 +775,22 @@ async fn run_query_inner(
                 let v = arrow_value_json(col.as_ref(), row);
                 obj.insert(field.name().clone(), v);
             }
-            let line = serde_json::Value::Object(obj.clone());
-            bytes_used += line.to_string().len();
-            rows.push(serde_json::Value::Object(obj));
+            let value = serde_json::Value::Object(obj);
+            let row_len = value.to_string().len();
+            let sep = if rows.is_empty() { 0 } else { 1 };
+            if bytes_used.saturating_add(sep).saturating_add(row_len) > MAX_RESULT_BYTES {
+                truncated = true;
+                break 'outer;
+            }
+            bytes_used += sep + row_len;
+            rows.push(value);
         }
     }
+    // Drop the stream now, without polling it again: on truncation this
+    // aborts the underlying execution and frees executor state before
+    // the (capped-size) final encoding, instead of leaving producer
+    // tasks running until this function returns.
+    drop(stream);
     let n = rows.len();
     Ok(QueryOutput {
         rows_json: serde_json::to_string(&rows)
@@ -1261,6 +1329,287 @@ mod tests {
                 .unwrap_err();
             assert_eq!(err, "only plain SELECT queries are allowed", "sql: {sql}");
         }
+    }
+
+    fn blob_batch(n_rows: usize, value: &str) -> datafusion::arrow::record_batch::RecordBatch {
+        // The stream under test carries DataFusion's arrow (56), not the
+        // dev-dependency arrow (59) the parquet-writing tests use.
+        use datafusion::arrow::array::StringArray;
+        use datafusion::arrow::datatypes::{DataType, Field, Schema};
+        datafusion::arrow::record_batch::RecordBatch::try_new(
+            std::sync::Arc::new(Schema::new(vec![Field::new("blob1", DataType::Utf8, true)])),
+            vec![std::sync::Arc::new(StringArray::from(vec![
+                Some(value);
+                n_rows
+            ]))],
+        )
+        .unwrap()
+    }
+
+    /// A stream that yields `batch` clones and counts polls, then errors
+    /// once `fail_after` batches were yielded. Polling past the cap is
+    /// therefore observable two ways: the counter moves, and the query
+    /// fails with the error instead of truncating. A `collect()`-based
+    /// implementation polls to the error every time.
+    fn counting_batch_stream(
+        polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        batch: datafusion::arrow::record_batch::RecordBatch,
+        fail_after: usize,
+    ) -> futures::stream::BoxStream<
+        'static,
+        Result<datafusion::arrow::record_batch::RecordBatch, datafusion::error::DataFusionError>,
+    > {
+        use futures::StreamExt as _;
+        use std::sync::atomic::Ordering;
+        futures::stream::unfold(
+            (polls, batch, 0usize),
+            move |(polls, batch, n)| async move {
+                polls.fetch_add(1, Ordering::SeqCst);
+                let item = if n >= fail_after {
+                    Err(datafusion::error::DataFusionError::Internal(
+                        "batch beyond the cap was polled".into(),
+                    ))
+                } else {
+                    Ok(batch.clone())
+                };
+                Some((item, (polls, batch, n + 1)))
+            },
+        )
+        .boxed()
+    }
+
+    #[tokio::test]
+    async fn streaming_stops_at_row_cap_without_polling_later_batches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        // 6,000 rows per batch: the 10,000-row cap trips mid-way through
+        // the second batch, and the third poll would error.
+        let stream = counting_batch_stream(polls.clone(), blob_batch(6_000, "x"), 2);
+        let out = stream_to_query_output(
+            stream,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("cap stops the stream before the erroring batch");
+        assert_eq!(out.rows, MAX_RESULT_ROWS);
+        assert!(out.truncated);
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "stream dropped at the cap, never polled for a third batch"
+        );
+        let rows: serde_json::Value = serde_json::from_str(&out.rows_json).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), MAX_RESULT_ROWS);
+    }
+
+    #[tokio::test]
+    async fn streaming_stops_at_byte_cap_without_polling_later_batches() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let polls = std::sync::Arc::new(AtomicUsize::new(0));
+        // Each row serializes to ~200 KiB of JSON, so five rows fit the
+        // 1 MiB cap and the sixth (already in the first batch) does not.
+        let big = "x".repeat(200_000);
+        let stream = counting_batch_stream(polls.clone(), blob_batch(20, &big), 1);
+        let out = stream_to_query_output(
+            stream,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .expect("byte cap stops the stream before the erroring batch");
+        assert!(out.truncated);
+        assert_eq!(out.rows, 5);
+        assert_eq!(
+            out.rows_json.len(),
+            2 + 5 * 200_012 + 4,
+            "bytes_used counts separators and brackets, so the encoded \
+             result really is within MAX_RESULT_BYTES"
+        );
+        assert!(out.rows_json.len() <= MAX_RESULT_BYTES);
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn streaming_exact_row_cap_fit_is_not_truncated() {
+        // Exactly MAX_RESULT_ROWS rows and then the end of the stream:
+        // nothing was cut, so `truncated` must stay false. This pins the
+        // "poll once more to learn whether another row exists" edge.
+        let stream = futures::stream::iter([Ok::<_, datafusion::error::DataFusionError>(
+            blob_batch(MAX_RESULT_ROWS, "x"),
+        )]);
+        let out = stream_to_query_output(
+            stream,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.rows, MAX_RESULT_ROWS);
+        assert!(!out.truncated);
+    }
+
+    #[tokio::test]
+    async fn streaming_exact_byte_cap_fit_and_one_more_row() {
+        // A row whose JSON is exactly MAX_RESULT_BYTES - 2 (the brackets):
+        // `{"blob1":"..."}` has 12 bytes of syntax around the value. It
+        // fills the cap exactly, so alone it is not truncated, and with
+        // a second row behind it the second row truncates. This pins
+        // the byte accounting at the boundary, not just near it.
+        let exact = "x".repeat(MAX_RESULT_BYTES - 14);
+        let fitted = stream_to_query_output(
+            futures::stream::iter([Ok::<_, datafusion::error::DataFusionError>(blob_batch(
+                1, &exact,
+            ))]),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fitted.rows, 1);
+        assert!(!fitted.truncated);
+        assert_eq!(fitted.rows_json.len(), MAX_RESULT_BYTES);
+
+        let overflowed = stream_to_query_output(
+            futures::stream::iter([Ok::<_, datafusion::error::DataFusionError>(blob_batch(
+                2, &exact,
+            ))]),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(overflowed.rows, 1);
+        assert!(overflowed.truncated);
+        assert_eq!(overflowed.rows_json.len(), MAX_RESULT_BYTES);
+    }
+
+    #[tokio::test]
+    async fn streaming_truncates_huge_cross_join_without_collecting_it() {
+        // End-to-end version of the poll-count tests: 100 stored rows
+        // cross-joined four ways is 100,000,000 result rows. Streaming
+        // stops at the row cap and succeeds with `truncated`; draining
+        // the whole result first (the old `collect()`) would time out
+        // or exhaust memory instead.
+        use arrow::array::{Float64Array, StringArray, TimestampNanosecondArray};
+        use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+        use arrow::record_batch::RecordBatch;
+        let schema = std::sync::Arc::new(Schema::new(vec![
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new(
+                "ts",
+                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+                false,
+            ),
+            Field::new("blob1", DataType::Utf8, true),
+            Field::new("double1", DataType::Float64, true),
+        ]));
+        let n = 100usize;
+        let batch = RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                std::sync::Arc::new(StringArray::from(vec!["t1"; n])),
+                std::sync::Arc::new(
+                    TimestampNanosecondArray::from((0..n as i64).collect::<Vec<_>>())
+                        .with_timezone("UTC"),
+                ),
+                std::sync::Arc::new(StringArray::from(
+                    (0..n).map(|i| format!("k{i:03}")).collect::<Vec<_>>(),
+                )),
+                std::sync::Arc::new(Float64Array::from(vec![Some(1.0); n])),
+            ],
+        )
+        .unwrap();
+        let mut buf = Vec::new();
+        {
+            let mut w = parquet::arrow::ArrowWriter::try_new(&mut buf, schema, None).unwrap();
+            w.write(&batch).unwrap();
+            w.close().unwrap();
+        }
+        let store: std::sync::Arc<dyn of_objstore::ObjectStore> =
+            std::sync::Arc::new(of_objstore::MemoryStore::new());
+        let seg = of_securefs::segment_encode("t1");
+        store
+            .put(
+                &format!("ae/{seg}/weather/dt=2026-01-02/part-abc-0.parquet"),
+                &buf,
+            )
+            .await
+            .unwrap();
+        let out = run_query(
+            store,
+            "t1",
+            "weather",
+            "SELECT a.blob1 AS a, b.blob1 AS b, c.blob1 AS c, d.blob1 AS d \
+             FROM weather a CROSS JOIN weather b CROSS JOIN weather c \
+             CROSS JOIN weather d",
+        )
+        .await
+        .expect("streamed query truncates at the cap instead of collecting 100M rows");
+        assert_eq!(out.rows, MAX_RESULT_ROWS);
+        assert!(out.truncated);
+    }
+
+    #[tokio::test]
+    async fn streaming_poll_past_deadline_is_timeout() {
+        let stream = futures::stream::once(futures::future::pending::<
+            Result<
+                datafusion::arrow::record_batch::RecordBatch,
+                datafusion::error::DataFusionError,
+            >,
+        >());
+        let err = stream_to_query_output(
+            stream,
+            tokio::time::Instant::now() + std::time::Duration::from_millis(10),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, QueryFail::Timeout),
+            "a batch that never arrives past the deadline is a timeout: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_error_before_cap_fails_query() {
+        // An executor error before any cap trips must fail the query
+        // (fail closed, no partial rows) with the execute prefix the
+        // old collect() path used.
+        let stream = futures::stream::iter([Err::<
+            datafusion::arrow::record_batch::RecordBatch,
+            datafusion::error::DataFusionError,
+        >(
+            datafusion::error::DataFusionError::Internal("boom".into()),
+        )]);
+        let err = stream_to_query_output(
+            stream,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(&err, QueryFail::Failed(m) if m.contains("execute:") && m.contains("boom")),
+            "stream error surfaces as an execution failure: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn streaming_empty_batches_do_not_truncate() {
+        // Executors may emit zero-row batches around real ones; they
+        // carry no rows, so they must neither truncate nor end the
+        // drain early.
+        let stream = futures::stream::iter([
+            Ok::<_, datafusion::error::DataFusionError>(blob_batch(0, "x")),
+            Ok(blob_batch(3, "x")),
+            Ok(blob_batch(0, "x")),
+        ]);
+        let out = stream_to_query_output(
+            stream,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.rows, 3);
+        assert!(!out.truncated);
+        assert_eq!(
+            out.rows_json,
+            r#"[{"blob1":"x"},{"blob1":"x"},{"blob1":"x"}]"#
+        );
     }
 
     #[test]
