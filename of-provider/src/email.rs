@@ -371,6 +371,15 @@ pub fn validate_send(body: &[u8]) -> Result<NormalizedEmail, EmailError> {
     let mut total_bytes = req.subject.len()
         + req.html.as_deref().map_or(0, str::len)
         + req.text.as_deref().map_or(0, str::len);
+    // Enforce the cap on the body alone too: with no attachments the
+    // per-attachment check below never runs, and an oversized
+    // text/html-only send would otherwise bypass the 25MiB bound.
+    if total_bytes > EMAIL_MAX_MESSAGE_BYTES {
+        return Err(EmailError::code(
+            "E_CONTENT_TOO_LARGE",
+            "message exceeds 25MiB",
+        ));
+    }
     if req.to.len() + req.cc.len() + req.bcc.len() == 0 {
         return Err(EmailError::code(
             "E_VALIDATION_ERROR",
@@ -1062,6 +1071,28 @@ mod tests {
         let m = validate(&base()).unwrap();
         assert_eq!(m.attachments[0].content_id.as_deref(), Some("logo@x"));
         assert_eq!(m.attachments[0].content, b"abc");
+    }
+
+    /// Regression (#951): the 25MiB cap must apply to subject+text+html
+    /// even when there are no attachments — previously the only check
+    /// sat inside the attachment loop, so a ~35MB text-only send was
+    /// accepted and amplified downstream.
+    #[test]
+    fn oversized_text_only_message_is_rejected_without_attachments() {
+        let mut v = base();
+        v["attachments"] = serde_json::json!([]);
+        v["text"] = serde_json::Value::String("a".repeat(EMAIL_MAX_MESSAGE_BYTES));
+        // subject ("hello") pushes the total one past the cap.
+        let err = validate(&v).expect_err("oversized text-only message accepted");
+        assert_eq!(err.code, "E_CONTENT_TOO_LARGE");
+
+        // Exactly at the cap still passes ("hello" subject + sized text).
+        let mut v = base();
+        v["attachments"] = serde_json::json!([]);
+        v["text"] = serde_json::Value::String(
+            "a".repeat(EMAIL_MAX_MESSAGE_BYTES - "hello".len()),
+        );
+        assert!(validate(&v).is_ok(), "at-cap message rejected");
     }
 
     #[test]

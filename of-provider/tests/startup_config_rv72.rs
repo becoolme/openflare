@@ -156,6 +156,45 @@ fn kvrocks_sweep_batch_must_be_positive_and_bounded() {
 }
 
 #[test]
+fn sweep_intervals_must_be_zero_disable_or_at_least_1000ms() {
+    // Regression (#963): a 0 or tiny sweep/GC interval used to
+    // busy-loop full sweeps on the blocking pool. 0 remains the
+    // documented disable; enabled intervals floor at 1000 ms.
+    let kv = |ms: u64| format!("[kv]\ndir = \"/tmp/kv\"\nsweepIntervalMs = {ms}");
+    for bad in [1, 60, 999] {
+        assert!(
+            err("", &kv(bad)).contains("kv.sweepIntervalMs"),
+            "kv {bad} accepted"
+        );
+    }
+    parse("", &kv(0)).validate().unwrap();
+    parse("", &kv(1_000)).validate().unwrap();
+    parse("", &kv(60_000)).validate().unwrap();
+
+    let kvrocks = |ms: u64| format!("[kvrocks]\nurlEnv = \"U\"\nsweepIntervalMs = {ms}");
+    for bad in [1, 999] {
+        assert!(
+            err("", &kvrocks(bad)).contains("kvrocks.sweepIntervalMs"),
+            "kvrocks {bad} accepted"
+        );
+    }
+    parse("", &kvrocks(0)).validate().unwrap();
+    parse("", &kvrocks(1_000)).validate().unwrap();
+
+    let r2 = |ms: u64| format!("[r2]\ndir = \"/tmp/r2\"\nstagingGcIntervalMs = {ms}");
+    for bad in [1, 60, 999] {
+        assert!(
+            err("", &r2(bad)).contains("r2.stagingGcIntervalMs"),
+            "r2 staging gc {bad} accepted"
+        );
+    }
+    // 0 disables the staging GC sweeper; the default (unset) is valid.
+    parse("", &r2(0)).validate().unwrap();
+    parse("", &r2(1_000)).validate().unwrap();
+    parse("", "[r2]\ndir = \"/tmp/r2\"").validate().unwrap();
+}
+
+#[test]
 fn s3_endpoint_requires_https_unless_loopback_or_dev_switch() {
     let s3 = |ep: &str| format!("[s3]\nendpoint = \"{ep}\"\n{S3}");
     parse("", &s3("https://s3.example.com")).validate().unwrap();

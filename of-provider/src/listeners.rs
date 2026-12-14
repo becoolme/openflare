@@ -160,6 +160,18 @@ impl ListenerSet {
     }
 }
 
+/// Whether an initial (startup) reconcile bind failure is fatal.
+///
+/// Per-tenant isolation: one tenant's failed bind must never take
+/// down tenants that bound fine — the caller logs the failures and
+/// the reload tick retries them. Fatal only when the wanted set was
+/// non-empty, at least one bind failed, and NOTHING bound: then the
+/// provider would serve nobody, and exiting fails fast instead of
+/// idling with zero listeners.
+pub fn startup_failure_is_fatal(wanted: usize, bound: usize, failed: usize) -> bool {
+    wanted > 0 && bound == 0 && failed > 0
+}
+
 /// Socket unlink for a removed tenant — idempotent.
 pub fn cleanup_socket(dir: &std::path::Path, tenant_id: &str) {
     let _ = std::fs::remove_file(crate::unixsock::socket_path(dir, tenant_id));

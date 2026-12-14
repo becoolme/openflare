@@ -8,7 +8,8 @@ use chrono::{DateTime, Utc};
 use snapshot_protocol::compute_desired::{
     verify_compute_desired, ComputeDesired, ComputeDesiredError,
 };
-use snapshot_protocol::envelope::{RevisionGuard, TrustedKey};
+use snapshot_protocol::envelope::{RevisionGuard, TrustedKey, MAX_SNAPSHOT_BYTES};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -52,17 +53,41 @@ impl FileDesiredStore {
     /// Verify and install one snapshot document. Fails closed: any
     /// verification error leaves the previous snapshot in place.
     pub fn load_bytes(&self, raw: &[u8], now: DateTime<Utc>) -> Result<u64, ComputeDesiredError> {
+        // The guard lock serializes loaders (revision fencing order);
+        // tenant authorizations only need the state lock, so the
+        // expensive view build below must not hold it.
         let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
         let verified =
             verify_compute_desired(raw, &self.cell_id, &self.trusted_keys, &mut guard, now)?;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let revision = verified.payload.revision;
+        // Unchanged snapshot (the steady-state reload tick): the
+        // verified revision, payload digest, and expiry match what is
+        // already serving, so the views are identical by construction
+        // — skip the rebuild and the state swap entirely. Otherwise
+        // clone the previous views (Arc-valued map) and build outside
+        // the state lock; the guard lock still held here guarantees
+        // no other loader swaps state between the clone and the swap.
+        let previous_views = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            match state.as_ref() {
+                Some(current)
+                    if current.revision == revision
+                        && current.payload_digest == verified.payload_digest
+                        && current.expires_at == verified.expires_at =>
+                {
+                    return Ok(revision);
+                }
+                Some(current) => Some(current.views.clone()),
+                None => None,
+            }
+        };
         let views = build_views(
             &verified.payload,
             verified.expires_at,
-            state.as_ref().map(|s| &s.views),
+            previous_views.as_ref(),
             self.grace_cap,
         );
-        let revision = verified.payload.revision;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *state = Some(StoreState {
             views,
             expires_at: verified.expires_at,
@@ -76,7 +101,22 @@ impl FileDesiredStore {
     /// Read the configured file and attempt [`load_bytes`](Self::load_bytes).
     /// Errors are returned for logging; the old snapshot is kept.
     pub fn reload(&self, now: DateTime<Utc>) -> Result<u64, FileLoadError> {
-        let raw = std::fs::read(&self.path).map_err(FileLoadError::Io)?;
+        // Read with a hard cap (MAX_SNAPSHOT_BYTES + 1, like the
+        // assets store): an oversized or still-growing file at the
+        // snapshot path must be rejected on length before it can
+        // allocate unbounded memory on every reload tick — the
+        // verification cap would only apply after a whole-file read.
+        let file = std::fs::File::open(&self.path).map_err(FileLoadError::Io)?;
+        let mut raw = Vec::new();
+        file.take(MAX_SNAPSHOT_BYTES as u64 + 1)
+            .read_to_end(&mut raw)
+            .map_err(FileLoadError::Io)?;
+        if raw.len() > MAX_SNAPSHOT_BYTES {
+            return Err(FileLoadError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "snapshot file exceeds the maximum size",
+            )));
+        }
         self.load_bytes(&raw, now).map_err(FileLoadError::Verify)
     }
 
@@ -146,7 +186,7 @@ impl DesiredStore for FileDesiredStore {
 /// [`FileDesiredStore::reload`] failure modes.
 #[derive(Debug, thiserror::Error)]
 pub enum FileLoadError {
-    /// Snapshot file could not be read.
+    /// Snapshot file could not be read, or exceeds the size cap.
     #[error("read snapshot file: {0}")]
     Io(#[source] std::io::Error),
     /// Snapshot verification failed.
@@ -154,11 +194,59 @@ pub enum FileLoadError {
     Verify(#[source] ComputeDesiredError),
 }
 
+/// Minimum spacing between repeated warnings for the same reload
+/// failure. A persistently broken snapshot file otherwise emits one
+/// identical warning on every reload tick forever, burying every
+/// other log line.
+const RELOAD_WARN_THROTTLE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Decides when a repeated reload failure is worth another warning:
+/// the first occurrence always warns, repeats of the same error are
+/// suppressed until the throttle window elapses (the next warning
+/// reports how many were suppressed), and a different error or a
+/// success resets the state immediately.
+#[derive(Debug, Default)]
+struct ReloadWarnThrottle {
+    last_error: Option<String>,
+    last_warned: Option<std::time::Instant>,
+    suppressed: u64,
+}
+
+impl ReloadWarnThrottle {
+    /// Record one failure; returns `Some(suppressed)` when the caller
+    /// should log a warning now, `None` when it is throttled.
+    fn record_failure(
+        &mut self,
+        error: &str,
+        now: std::time::Instant,
+    ) -> Option<u64> {
+        let throttled = self.last_error.as_deref() == Some(error)
+            && self
+                .last_warned
+                .is_some_and(|t| now.duration_since(t) < RELOAD_WARN_THROTTLE);
+        if throttled {
+            self.suppressed += 1;
+            return None;
+        }
+        self.last_error = Some(error.to_string());
+        self.last_warned = Some(now);
+        let suppressed = std::mem::take(&mut self.suppressed);
+        Some(suppressed)
+    }
+
+    fn record_success(&mut self) {
+        self.last_error = None;
+        self.last_warned = None;
+        self.suppressed = 0;
+    }
+}
+
 /// Spawn the periodic snapshot-reload loop used by the binary.
 ///
 /// Ticks `store.reload` every `interval` (failures keep the last good
-/// snapshot — logged, never fatal) and exits as soon as `shutdown`
-/// resolves, so listener draining is never blocked by this task.
+/// snapshot — logged throttled, never fatal) and exits as soon as
+/// `shutdown` resolves, so listener draining is never blocked by
+/// this task.
 pub fn spawn_reload_task(
     store: Arc<FileDesiredStore>,
     interval: std::time::Duration,
@@ -167,15 +255,21 @@ pub fn spawn_reload_task(
     let interval = interval.max(std::time::Duration::from_millis(100));
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(interval);
+        let mut throttle = ReloadWarnThrottle::default();
         loop {
             tokio::select! {
                 _ = ticks.tick() => {
                     match store.reload(chrono::Utc::now()) {
                         Ok(revision) => {
+                            throttle.record_success();
                             tracing::debug!(revision, "desired snapshot reloaded")
                         }
                         Err(error) => {
-                            tracing::warn!(%error, "desired snapshot reload failed; keeping previous")
+                            if let Some(suppressed) =
+                                throttle.record_failure(&error.to_string(), std::time::Instant::now())
+                            {
+                                tracing::warn!(%error, suppressed, "desired snapshot reload failed; keeping previous")
+                            }
                         }
                     }
                 }
@@ -183,4 +277,34 @@ pub fn spawn_reload_task(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reload_warn_throttle_suppresses_repeats_and_reports_them_later() {
+        let t0 = std::time::Instant::now();
+        let mut throttle = ReloadWarnThrottle::default();
+        // First occurrence always warns, nothing suppressed yet.
+        assert_eq!(throttle.record_failure("boom", t0), Some(0));
+        // Identical repeats inside the window are suppressed.
+        assert_eq!(throttle.record_failure("boom", t0), None);
+        assert_eq!(
+            throttle.record_failure("boom", t0 + RELOAD_WARN_THROTTLE / 2),
+            None
+        );
+        // After the window the warning fires again and reports the
+        // two suppressed repeats.
+        assert_eq!(
+            throttle.record_failure("boom", t0 + RELOAD_WARN_THROTTLE),
+            Some(2)
+        );
+        // A different error warns immediately.
+        assert_eq!(throttle.record_failure("other", t0), Some(0));
+        // Success resets: the next failure of either error warns.
+        throttle.record_success();
+        assert_eq!(throttle.record_failure("boom", t0), Some(0));
+    }
 }

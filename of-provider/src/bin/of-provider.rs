@@ -420,8 +420,13 @@ async fn run() -> ExitCode {
                 .map(|f| f.staging_gc_interval_ms)
                 .unwrap_or(600_000),
         );
-        let mut gc_shutdown = shutdown_rx.clone();
-        tokio::spawn(async move {
+        // `0` disables the sweeper (like the KV sweepers below);
+        // startup validation rejects nonzero intervals below 1000 ms,
+        // so this loop can neither busy-loop on sleep(0) nor spin on
+        // a tiny interval, starving the shared blocking pool.
+        if !interval.is_zero() {
+            let mut gc_shutdown = shutdown_rx.clone();
+            tokio::spawn(async move {
             // P2: pairs seen last round but gone now (tenant/bucket
             // removed or fully drained) must be removed — a set-only
             // gauge leaks stale bytes forever, and zeroing would
@@ -453,10 +458,27 @@ async fn run() -> ExitCode {
                             );
                         }
                     }
-                    Ok(Err(_)) | Err(_) => tracing::warn!("r2 staging gc sweep failed"),
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "r2 staging gc sweep failed")
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "r2 staging gc sweep task failed")
+                    }
                 }
                 let p = fs_provider.clone();
-                if let Ok(Ok(rows)) = tokio::task::spawn_blocking(move || p.staging_bytes()).await {
+                let staging_bytes = tokio::task::spawn_blocking(move || p.staging_bytes()).await;
+                let rows = match staging_bytes {
+                    Ok(Ok(rows)) => Some(rows),
+                    Ok(Err(e)) => {
+                        tracing::warn!(error = %e, "r2 staging bytes scan failed");
+                        None
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "r2 staging bytes scan task failed");
+                        None
+                    }
+                };
+                if let Some(rows) = rows {
                     let mut current = std::collections::HashSet::new();
                     for (tenant, bucket, bytes) in rows {
                         current.insert((tenant.clone(), bucket.clone()));
@@ -481,7 +503,8 @@ async fn run() -> ExitCode {
                     _ = gc_shutdown.changed() => break,
                 }
             }
-        });
+            });
+        }
     }
     // #399: bounded background expiry sweep for the fs KV backend.
     // Entries written with `expirationTtl` (sessions, caches, rate-limit
@@ -514,7 +537,12 @@ async fn run() -> ExitCode {
                                 );
                             }
                         }
-                        Ok(Err(_)) | Err(_) => tracing::warn!("kv expiry sweep failed"),
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "kv expiry sweep failed")
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "kv expiry sweep task failed")
+                        }
                     }
                     tokio::select! {
                         _ = tokio::time::sleep(interval) => {}
@@ -553,7 +581,9 @@ async fn run() -> ExitCode {
                                 );
                             }
                         }
-                        Err(_) => tracing::warn!("kvrocks index sweep failed"),
+                        Err(e) => {
+                            tracing::warn!(error = %e, "kvrocks index sweep failed")
+                        }
                     }
                     tokio::select! {
                         _ = tokio::time::sleep(interval) => {}
@@ -706,8 +736,24 @@ async fn run() -> ExitCode {
         tracing::info!(tenant = %t, "tenant listener bound");
     }
     if !failed.is_empty() {
-        tracing::error!(tenants = ?failed, "refusing to start: tenant listener bind failed");
-        return ExitCode::FAILURE;
+        // Per-tenant isolation (listeners.rs): a failed bind for one
+        // tenant must not crash-loop the whole provider and take the
+        // tenants that bound fine down with it. Only an initial
+        // reconcile where NOTHING bound is fatal; otherwise log the
+        // failures and let the reload tick below retry them, exactly
+        // like the reload path.
+        if of_provider::listeners::startup_failure_is_fatal(
+            tenants.len(),
+            added.len(),
+            failed.len(),
+        ) {
+            tracing::error!(tenants = ?failed, "refusing to start: no tenant listener could be bound");
+            return ExitCode::FAILURE;
+        }
+        tracing::error!(
+            tenants = ?failed,
+            "tenant listener bind failed at startup; serving bound tenants and retrying on reload"
+        );
     }
 
     // Snapshot reload loop — observes the same shutdown signal so the

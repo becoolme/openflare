@@ -321,18 +321,21 @@ impl D1Client {
         // `OF_REPLICA_READ_ONLY` and we retry here (the replica never executes it).
         if op == "query" && !self.replicas.is_empty() && !first_primary {
             let start = self.replica_cursor.fetch_add(1, Ordering::Relaxed) as usize;
+            // Reserve at least half the budget for the writer fallback:
+            // cap CUMULATIVE replica time at budget/2 (one deadline for
+            // the whole replica loop), so several hung replicas cannot
+            // jointly consume the half each was individually allowed
+            // and starve the writer attempt below.
+            let replica_deadline = std::time::Instant::now() + budget / 2;
             for i in 0..self.replicas.len() {
                 let addr = &self.replicas[(start + i) % self.replicas.len()];
-                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-                if remaining.is_zero() {
+                let now = std::time::Instant::now();
+                let remaining = deadline.saturating_duration_since(now);
+                let replica_budget =
+                    replica_deadline.saturating_duration_since(now).min(remaining);
+                if replica_budget.is_zero() {
                     break;
                 }
-                // Reserve at least half the remaining budget for the writer fallback: a hung
-                // replica must not consume the entire request and turn a retryable read into 503.
-                let replica_budget = remaining
-                    .min(budget / 2)
-                    .max(Duration::from_millis(1))
-                    .min(remaining);
                 match self
                     .attempt(
                         addr,
@@ -771,6 +774,49 @@ mod tests {
             .unwrap();
         assert_eq!(&out[..], b"PRIMARY");
         assert_eq!(replica.hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// Regression (#877): replica time is capped CUMULATIVELY at
+    /// budget/2. Two replicas that hang until their attempt timeout
+    /// must not jointly consume the whole budget — the writer still
+    /// gets its reserved half and answers.
+    #[tokio::test]
+    async fn hung_replicas_cannot_consume_the_writer_reserve() {
+        async fn spawn_hanging() -> String {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = format!("http://{}", l.local_addr().unwrap());
+            tokio::spawn(async move {
+                loop {
+                    let Ok((mut s, _)) = l.accept().await else {
+                        break;
+                    };
+                    tokio::spawn(async move {
+                        let mut buf = vec![0u8; 8192];
+                        let _ = s.read(&mut buf).await;
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    });
+                }
+            });
+            addr
+        }
+
+        let primary = spawn_fake(200, "PRIMARY").await;
+        let replica_a = spawn_hanging().await;
+        let replica_b = spawn_hanging().await;
+        let c = client(&primary.addr, vec![replica_a, replica_b]);
+        let started = std::time::Instant::now();
+        let (status, _, out) = c
+            .forward(&ctx(600), "query", "", Bytes::from_static(b"[]"), vec![])
+            .await
+            .unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(&out[..], b"PRIMARY");
+        assert_eq!(primary.hits.load(Ordering::SeqCst), 1);
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "replicas consumed the writer reserve: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]
