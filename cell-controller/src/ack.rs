@@ -482,13 +482,48 @@ pub enum AckError {
 }
 
 impl AckError {
-    /// 4xx is a deterministic server verdict (digest mismatch, terminal
-    /// state conflict, auth) — retrying the SAME report cannot change it.
-    /// 5xx/timeout/transport are transient. T12/G1 uses this to latch a
-    /// terminal state instead of retrying forever.
+    /// Most 4xx are deterministic server verdicts (digest mismatch,
+    /// terminal state conflict, auth) — retrying the SAME report cannot
+    /// change them. 408 (Request Timeout) and 429 (Too Many Requests)
+    /// are transient backpressure instead: the plane was briefly unable
+    /// to accept the report, so they are treated like 5xx. 5xx,
+    /// timeout, and transport failures are transient too. T12/G1 uses
+    /// this to latch a terminal state instead of retrying forever.
     pub fn is_terminal(&self) -> bool {
-        matches!(self, AckError::Status(code) if (400..500).contains(code))
+        matches!(self, AckError::Status(code) if (400..500).contains(code) && !matches!(code, 408 | 429))
     }
+
+    /// Whether this status is transient backpressure (408/429) that the
+    /// HTTP sink retried per its [`RetryPlan`] instead of returning at
+    /// once.
+    fn is_retryable_backpressure(code: u16) -> bool {
+        matches!(code, 408 | 429)
+    }
+}
+
+/// Upper bound applied to a server-supplied `Retry-After` delay. The
+/// hint is honored up to this cap; beyond it the sink retries at the
+/// cap and the controller's bounded ack re-delivery (`ack_retry`)
+/// spaces further attempts across reconcile ticks.
+pub const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Parse a `Retry-After` header value: delay-seconds or an HTTP-date
+/// (IMF-fixdate, as sent by reqwest/chrono parsers). Returns `None`
+/// for unparsable values and past dates.
+fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<std::time::Duration> {
+    let value = value.trim();
+    if let Ok(secs) = value.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(secs).min(MAX_RETRY_AFTER));
+    }
+    let when = DateTime::parse_from_rfc2822(value).ok()?;
+    let delta = when.with_timezone(&Utc) - now;
+    let secs = delta.num_seconds();
+    if secs <= 0 {
+        // A date at or before now means "retry now" — but only when it
+        // parsed as a coherent date; sub-second deltas round to 0.
+        return Some(std::time::Duration::ZERO);
+    }
+    Some(std::time::Duration::from_secs(secs as u64).min(MAX_RETRY_AFTER))
 }
 
 /// Typed sink for acknowledgement reports.
@@ -532,11 +567,15 @@ impl AckSink for HttpAckSink {
     async fn report(&self, ack: &AckReport) -> Result<(), AckError> {
         let mut attempts = 0usize;
         let mut last = AckError::Transport;
+        let mut retry_after: Option<std::time::Duration> = None;
         while self.plan.can_retry(attempts) {
             if attempts > 0 {
-                tokio::time::sleep(self.plan.delay_for(attempts)).await;
+                let planned = self.plan.delay_for(attempts);
+                let delay = retry_after.map_or(planned, |hint| planned.max(hint));
+                tokio::time::sleep(delay).await;
             }
             attempts += 1;
+            retry_after = None;
             match self
                 .client
                 .post(&self.url)
@@ -547,12 +586,26 @@ impl AckSink for HttpAckSink {
             {
                 Ok(response) if response.status().is_success() => return Ok(()),
                 Ok(response) => {
-                    // 4xx (digest mismatch / validation) is terminal — the
-                    // report itself will never be accepted; no retry.
-                    if response.status().is_client_error() {
-                        return Err(AckError::Status(response.status().as_u16()));
+                    let code = response.status().as_u16();
+                    // 408/429 are transient backpressure: retry per the
+                    // plan (honoring Retry-After) so a briefly overloaded
+                    // plane does not latch the revision terminal. Every
+                    // other 4xx (digest mismatch / validation) is
+                    // terminal — the report itself will never be
+                    // accepted; no retry.
+                    if response.status().is_client_error()
+                        && !AckError::is_retryable_backpressure(code)
+                    {
+                        return Err(AckError::Status(code));
                     }
-                    last = AckError::Status(response.status().as_u16());
+                    if AckError::is_retryable_backpressure(code) {
+                        retry_after = response
+                            .headers()
+                            .get(reqwest::header::RETRY_AFTER)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|v| parse_retry_after(v, Utc::now()));
+                    }
+                    last = AckError::Status(code);
                 }
                 Err(e) => {
                     last = if e.is_timeout() {
@@ -774,5 +827,165 @@ mod tests {
         assert_eq!(proof.get("revision").unwrap(), 9);
         assert_eq!(proof.get("attestation").unwrap(), "c2ln");
         assert_eq!(with.get("fenceRevision").unwrap(), 9);
+    }
+
+    #[test]
+    fn backpressure_statuses_are_not_terminal() {
+        for code in [400u16, 401, 403, 404, 409, 422] {
+            assert!(
+                AckError::Status(code).is_terminal(),
+                "{code} must stay terminal"
+            );
+        }
+        for code in [408u16, 429, 500, 502, 503] {
+            assert!(
+                !AckError::Status(code).is_terminal(),
+                "{code} must be retried, not latched terminal"
+            );
+        }
+        assert!(!AckError::Timeout.is_terminal());
+        assert!(!AckError::Transport.is_terminal());
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_and_http_dates() {
+        let now = Utc::now();
+        assert_eq!(
+            parse_retry_after("120", now),
+            Some(std::time::Duration::from_secs(60)),
+            "delay-seconds are capped at MAX_RETRY_AFTER"
+        );
+        assert_eq!(
+            parse_retry_after(" 2 ", now),
+            Some(std::time::Duration::from_secs(2))
+        );
+        assert_eq!(parse_retry_after("0", now), Some(std::time::Duration::ZERO));
+        let soon = (now + chrono::Duration::seconds(10))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        let parsed = parse_retry_after(&soon, now).expect("HTTP-date parses");
+        assert!(
+            parsed >= std::time::Duration::from_secs(8)
+                && parsed <= std::time::Duration::from_secs(10),
+            "HTTP-date ~10s out, got {parsed:?}"
+        );
+        assert_eq!(parse_retry_after("not-a-date", now), None);
+        let past = (now - chrono::Duration::seconds(10))
+            .format("%a, %d %b %Y %H:%M:%S GMT")
+            .to_string();
+        assert_eq!(
+            parse_retry_after(&past, now),
+            Some(std::time::Duration::ZERO)
+        );
+    }
+
+    /// Scripted HTTP stub: one response per accepted connection.
+    async fn stub_ack_server(
+        responses: Vec<(&'static str, &'static str)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let hits2 = hits.clone();
+        let handle = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            for (status, extra) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                hits2.fetch_add(1, Ordering::SeqCst);
+                let mut buf = vec![0u8; 16384];
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf))
+                        .await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n{extra}\r\n\r\n{{}}"
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}/ack"), hits, handle)
+    }
+
+    fn fast_sink(url: String, max_attempts: usize) -> HttpAckSink {
+        HttpAckSink::new(
+            url,
+            "token",
+            std::time::Duration::from_secs(3),
+            RetryPlan {
+                max_attempts,
+                base_delay: std::time::Duration::from_millis(1),
+                max_delay: std::time::Duration::from_millis(5),
+                jitter_seed: 0,
+            },
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_429_is_retried_honoring_retry_after() {
+        let (url, hits, server) = stub_ack_server(vec![
+            ("429 Too Many Requests", "retry-after: 1\r\n"),
+            ("200 OK", ""),
+        ])
+        .await;
+        let sink = fast_sink(url, 3);
+        let started = std::time::Instant::now();
+        sink.report(&report(None)).await.unwrap();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(900),
+            "Retry-After: 1 must be honored, elapsed {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "429 then 200 = two attempts"
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_408_is_retried() {
+        let (url, hits, server) =
+            stub_ack_server(vec![("408 Request Timeout", ""), ("200 OK", "")]).await;
+        let sink = fast_sink(url, 3);
+        sink.report(&report(None)).await.unwrap();
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_429_exhaustion_returns_non_terminal_status() {
+        let (url, hits, server) = stub_ack_server(vec![
+            ("429 Too Many Requests", ""),
+            ("429 Too Many Requests", ""),
+            ("429 Too Many Requests", ""),
+        ])
+        .await;
+        let sink = fast_sink(url, 3);
+        let err = sink.report(&report(None)).await.unwrap_err();
+        assert_eq!(err, AckError::Status(429));
+        assert!(!err.is_terminal(), "exhausted 429 must not latch terminal");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 3);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn http_400_stays_terminal_and_immediate() {
+        let (url, hits, server) = stub_ack_server(vec![("400 Bad Request", "")]).await;
+        let sink = fast_sink(url, 3);
+        let err = sink.report(&report(None)).await.unwrap_err();
+        assert_eq!(err, AckError::Status(400));
+        assert!(err.is_terminal());
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "deterministic 4xx must not be retried"
+        );
+        server.await.unwrap();
     }
 }

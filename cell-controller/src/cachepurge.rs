@@ -27,6 +27,50 @@ use crate::execset::{CellOp, CellOpAck};
 
 pub const CACHE_PURGE_KIND: &str = "CACHE_PURGE";
 
+/// Cap on a pod purge response body read into memory. The host only
+/// returns a small `{purged}` count; a buggy pod streaming an
+/// unbounded body on loopback must not buffer gigabytes (OOM) before
+/// the client timeout fires. Oversize bodies are dropped unread and
+/// their `purged` count is reported as unknown (0) — the HTTP status
+/// remains the DONE/FAILED authority.
+pub const MAX_PURGE_RESPONSE_BYTES: usize = 64 * 1024;
+
+/// Read a purge success body with a hard byte cap and extract the
+/// `purged` count. Returns 0 when the body is oversize, unreadable,
+/// or not JSON — the count is informational; the status decides.
+async fn bounded_purged(mut resp: reqwest::Response) -> u64 {
+    if resp
+        .content_length()
+        .is_some_and(|n| n as usize > MAX_PURGE_RESPONSE_BYTES)
+    {
+        return 0;
+    }
+    let mut bytes = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(chunk)) => {
+                if bytes.len() + chunk.len() > MAX_PURGE_RESPONSE_BYTES {
+                    return 0;
+                }
+                bytes.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(_) => break,
+        }
+    }
+    serde_json::from_slice::<serde_json::Value>(&bytes)
+        .ok()
+        .and_then(|json| json.get("purged").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+}
+
+/// One pod's classified purge outcome.
+enum PurgeOutcome {
+    Ok(u64),
+    Rejected,
+    TransportFailed,
+}
+
 /// `[cache_purge]` — executor wiring. The token is the SAME secret the
 /// pods' of-host processes read from `OF_CACHE_PURGE_TOKEN` (in k8s
 /// one Secret mounted into both containers of the cell pod). Absent
@@ -220,13 +264,28 @@ impl CachePurgeExecutor {
             let body = body.clone();
             let id = id.clone();
             set.spawn(async move {
-                let result = http
+                let outcome = match http
                     .post(&url)
                     .header("x-of-cache-token", token.as_ref())
                     .json(&body)
                     .send()
-                    .await;
-                (id, result)
+                    .await
+                {
+                    Ok(resp) if resp.status().is_success() => {
+                        PurgeOutcome::Ok(bounded_purged(resp).await)
+                    }
+                    // A 4xx from the host means OUR validated body was
+                    // rejected — retrying cannot help, and the fixed
+                    // phrase must not leak host detail beyond the
+                    // status class.
+                    Ok(resp) if resp.status().is_client_error() => PurgeOutcome::Rejected,
+                    // 5xx / transport: retry may converge — the op
+                    // FAILEDs terminally either way (the control plane
+                    // decides on redispatch; purge is idempotent so
+                    // replay is safe).
+                    _ => PurgeOutcome::TransportFailed,
+                };
+                (id, outcome)
             });
         }
         let mut total_purged: u64 = 0;
@@ -234,33 +293,20 @@ impl CachePurgeExecutor {
         let mut transport_failed = false;
         let mut rejected = false;
         while let Some(joined) = set.join_next().await {
-            let (_id, result) = match joined {
+            let (_id, outcome) = match joined {
                 Ok(v) => v,
                 Err(_) => {
                     transport_failed = true;
                     continue;
                 }
             };
-            match result {
-                Ok(resp) if resp.status().is_success() => {
+            match outcome {
+                PurgeOutcome::Ok(purged) => {
                     pod_count += 1;
-                    if let Ok(json) = resp.json::<serde_json::Value>().await {
-                        if let Some(n) = json.get("purged").and_then(|v| v.as_u64()) {
-                            total_purged += n;
-                        }
-                    }
+                    total_purged = total_purged.saturating_add(purged);
                 }
-                // A 4xx from the host means OUR validated body was
-                // rejected — retrying cannot help, and the fixed phrase
-                // must not leak host detail beyond the status class.
-                Ok(resp) if resp.status().is_client_error() => {
-                    rejected = true;
-                }
-                // 5xx / transport: retry may converge — the op FAILEDs
-                // terminally either way (the control plane decides on
-                // redispatch; purge is idempotent so replay is safe).
-                Ok(_) => transport_failed = true,
-                Err(_) => transport_failed = true,
+                PurgeOutcome::Rejected => rejected = true,
+                PurgeOutcome::TransportFailed => transport_failed = true,
             }
         }
         if rejected {
@@ -320,6 +366,7 @@ mod tests {
         token: &'static str,
         status: StatusCode,
         hits: Arc<AtomicUsize>,
+        pad_bytes: usize,
     }
 
     async fn stub_handler(
@@ -342,16 +389,34 @@ mod tests {
             return (state.status, Json(serde_json::json!({"error":"x"})));
         }
         let _ = body;
+        if state.pad_bytes > 0 {
+            return (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "purged": 3,
+                    "pad": "x".repeat(state.pad_bytes),
+                })),
+            );
+        }
         (StatusCode::OK, Json(serde_json::json!({"purged": 3})))
     }
 
     /// Spawn a stub purge endpoint on loopback; returns its base URL.
     async fn spawn_stub(token: &'static str, status: StatusCode) -> (String, Arc<AtomicUsize>) {
+        spawn_stub_padded(token, status, 0).await
+    }
+
+    async fn spawn_stub_padded(
+        token: &'static str,
+        status: StatusCode,
+        pad_bytes: usize,
+    ) -> (String, Arc<AtomicUsize>) {
         let hits = Arc::new(AtomicUsize::new(0));
         let state = Arc::new(StubState {
             token,
             status,
             hits: hits.clone(),
+            pad_bytes,
         });
         let app = Router::new()
             .route("/internal/cache/purge", post(stub_handler))
@@ -390,6 +455,23 @@ mod tests {
         assert_eq!(ack.result.as_ref().unwrap()["pods"], 2);
         assert_eq!(hits_a.load(Ordering::SeqCst), 1);
         assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn oversize_purge_body_is_not_buffered_and_counts_as_unknown() {
+        // A success body far beyond the cap: the executor must not
+        // buffer it whole (the old `resp.json()` read it all). The pod
+        // still confirms DONE by status; the purged count is unknown.
+        let (base, _) =
+            spawn_stub_padded("test-token", StatusCode::OK, MAX_PURGE_RESPONSE_BYTES * 4).await;
+        let pods = vec![("pod-a".to_string(), base)];
+        let exec = executor(&pods);
+        let ack = exec
+            .execute(&op(serde_json::json!({"tenantId":"t1","all":true})))
+            .await;
+        assert_eq!(ack.status, "DONE");
+        assert_eq!(ack.result.as_ref().unwrap()["purged"], 0);
+        assert_eq!(ack.result.as_ref().unwrap()["pods"], 1);
     }
 
     #[tokio::test]

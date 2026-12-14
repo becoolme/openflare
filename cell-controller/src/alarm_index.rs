@@ -106,6 +106,16 @@ struct IndexState {
     /// Classes observed since this process opened the index. Deliberately
     /// in-memory: a restart must re-scan before a class can be sleep-safe.
     observed: BTreeMap<AlarmClass, u64>,
+    /// `true` when the in-memory state is ahead of the on-disk file.
+    /// `observe_class`/`mark_unknown` only set this flag; the report
+    /// tick flushes exactly once via [`AlarmIndex::flush`], so a tick
+    /// over hundreds of classes costs one fsync, not hundreds.
+    dirty: bool,
+    /// Mutation counter, bumped by every state change. A flush that
+    /// started at generation G only clears `dirty` when the state is
+    /// still at G, so a mutation that landed during the write stays
+    /// dirty for the next flush instead of being silently dropped.
+    generation: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -121,10 +131,17 @@ struct IndexDoc {
 }
 
 /// The persistent index. Cheap to share (`Arc`); every mutation is serialized
-/// under one lock and persisted with an atomic replace.
+/// under one lock. Persistence is coalesced: mutations only mark the state
+/// dirty, and a flush (once per report tick, or synchronously for a terminal
+/// entry removal) snapshots and atomically replaces the file under a
+/// dedicated persist lock so a slow write can never rename a stale snapshot
+/// over a newer one.
 pub struct AlarmIndex {
     path: Option<PathBuf>,
     state: Mutex<IndexState>,
+    /// Serializes snapshot+persist. Always acquired BEFORE `state`;
+    /// mutators take only `state`, so the lock order cannot deadlock.
+    persist_lock: Mutex<()>,
     max_entries: usize,
     /// Explicit quota override; `None` derives a fraction of `max_entries`.
     max_entries_per_tenant: Option<usize>,
@@ -213,10 +230,17 @@ impl AlarmIndex {
         // hold more entries than the caps allow. Trim it now so a restart does
         // not keep crowding out other tenants until their classes are scanned,
         // and fail closed for every class that lost entries.
+        let loaded_entries = state.entries.len();
         enforce_caps(&mut state, max_entries, tenant_quota);
+        if state.entries.len() != loaded_entries {
+            // The trimmed state is ahead of the file; the next flush
+            // rewrites the bounded version.
+            state.dirty = true;
+        }
         Self {
             path,
             state: Mutex::new(state),
+            persist_lock: Mutex::new(()),
             max_entries,
             max_entries_per_tenant,
         }
@@ -244,7 +268,9 @@ impl AlarmIndex {
     ///
     /// The observation is authoritative for the class: entries for objects no
     /// longer present (or whose alarm cleared) are dropped. Any `known:false`
-    /// object marks the whole class unknown, which blocks sleep.
+    /// object marks the whole class unknown, which blocks sleep. The change
+    /// is in-memory only until the next [`Self::flush`] (the report tick
+    /// flushes once per tick for all classes).
     pub fn observe_class(
         &self,
         class: &AlarmClass,
@@ -311,14 +337,12 @@ impl AlarmIndex {
         if truncated {
             state.truncated.insert(class.clone());
         }
-        let doc = IndexDoc {
-            v: INDEX_VERSION,
-            entries: state.entries.values().cloned().collect(),
-            unknown: state.unknown.iter().cloned().collect(),
-            truncated_classes: state.truncated.iter().cloned().collect(),
-        };
-        drop(state);
-        self.persist(&doc)
+        // Coalesced persistence: mark dirty only. The caller flushes
+        // once per report tick (see `flush`); writing the whole index
+        // here would fsync once per class per tick.
+        state.dirty = true;
+        state.generation = state.generation.saturating_add(1);
+        Ok(())
     }
 
     /// Apply the cell's authoritative class set. Classes absent from the plan
@@ -371,14 +395,9 @@ impl AlarmIndex {
         {
             return Ok(removed);
         }
-        let doc = IndexDoc {
-            v: INDEX_VERSION,
-            entries: state.entries.values().cloned().collect(),
-            unknown: state.unknown.iter().cloned().collect(),
-            truncated_classes: state.truncated.iter().cloned().collect(),
-        };
-        drop(state);
-        self.persist(&doc).map(|_| removed)
+        state.dirty = true;
+        state.generation = state.generation.saturating_add(1);
+        Ok(removed)
     }
 
     /// Remove one entry only when it is still the exact index generation that
@@ -397,14 +416,14 @@ impl AlarmIndex {
             return Ok(false);
         }
         state.entries.remove(&key);
-        let doc = IndexDoc {
-            v: INDEX_VERSION,
-            entries: state.entries.values().cloned().collect(),
-            unknown: state.unknown.iter().cloned().collect(),
-            truncated_classes: state.truncated.iter().cloned().collect(),
-        };
+        state.dirty = true;
+        state.generation = state.generation.saturating_add(1);
         drop(state);
-        self.persist(&doc).map(|_| true)
+        // Terminal removals persist synchronously: a crash must not
+        // resurrect an entry the wake path already settled. The persist
+        // snapshots fresh state under the persist lock, so a concurrent
+        // flush can never rename an older snapshot over this removal.
+        self.persist_current(true).map(|_| true)
     }
 
     /// Mark a class unreadable without replacing its known entries. Used when
@@ -415,14 +434,9 @@ impl AlarmIndex {
         state.unknown.insert(class.clone());
         state.observed.insert(class.clone(), now_ms);
         state.truncated.remove(class);
-        let doc = IndexDoc {
-            v: INDEX_VERSION,
-            entries: state.entries.values().cloned().collect(),
-            unknown: state.unknown.iter().cloned().collect(),
-            truncated_classes: state.truncated.iter().cloned().collect(),
-        };
-        drop(state);
-        self.persist(&doc)
+        state.dirty = true;
+        state.generation = state.generation.saturating_add(1);
+        Ok(())
     }
 
     /// Earliest alarm across the whole cell (None when no object has one).
@@ -555,27 +569,63 @@ impl AlarmIndex {
             .is_empty()
     }
 
-    /// Persist the current state (used when the path was set after opening).
-    pub fn save(&self) -> Result<(), String> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let doc = IndexDoc {
-            v: INDEX_VERSION,
-            entries: state.entries.values().cloned().collect(),
-            unknown: state.unknown.iter().cloned().collect(),
-            truncated_classes: state.truncated.iter().cloned().collect(),
-        };
-        drop(state);
-        self.persist(&doc)
+    /// Persist mutations since the last flush, if any. The report tick
+    /// calls this exactly once after folding in every class scan, so a
+    /// tick costs one fsync instead of one per class. A failed flush
+    /// leaves the state dirty: the next flush retries the write. The
+    /// write itself is synchronous file IO — async callers should run
+    /// it via `spawn_blocking` to keep it off a tokio worker.
+    pub fn flush(&self) -> Result<(), String> {
+        self.persist_current(false)
     }
 
-    fn persist(&self, doc: &IndexDoc) -> Result<(), String> {
+    /// Persist the current state (used when the path was set after opening).
+    pub fn save(&self) -> Result<(), String> {
+        self.persist_current(true)
+    }
+
+    /// Snapshot-and-write under the persist lock. The snapshot is taken
+    /// AFTER the lock is acquired, so writes reach the disk in the order
+    /// their snapshots were taken: a slow writer can never rename a
+    /// stale snapshot over a newer state another caller persisted in
+    /// between. `dirty` is cleared only when no mutation landed while
+    /// the write was in flight (generation unchanged); a failed write
+    /// leaves `dirty` set for the next retry.
+    fn persist_current(&self, force: bool) -> Result<(), String> {
+        let _persist_guard = self.persist_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (doc, generation) = {
+            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !force && !state.dirty {
+                return Ok(());
+            }
+            (doc_from(&state), state.generation)
+        };
         let Some(path) = &self.path else {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.generation == generation {
+                state.dirty = false;
+            }
             return Ok(());
         };
         let bytes =
-            serde_json::to_vec_pretty(doc).map_err(|e| format!("alarm index encode: {e}"))?;
+            serde_json::to_vec_pretty(&doc).map_err(|e| format!("alarm index encode: {e}"))?;
         of_securefs::atomic_write(path, &bytes, 0o600)
-            .map_err(|e| format!("alarm index write {}: {e}", path.display()))
+            .map_err(|e| format!("alarm index write {}: {e}", path.display()))?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.generation == generation {
+            state.dirty = false;
+        }
+        Ok(())
+    }
+}
+
+/// Build the on-disk document from the in-memory state.
+fn doc_from(state: &IndexState) -> IndexDoc {
+    IndexDoc {
+        v: INDEX_VERSION,
+        entries: state.entries.values().cloned().collect(),
+        unknown: state.unknown.iter().cloned().collect(),
+        truncated_classes: state.truncated.iter().cloned().collect(),
     }
 }
 
@@ -672,6 +722,7 @@ mod tests {
         assert!(index.due(100).iter().any(|e| e.object_id == "02"));
         assert!(index.due(99).is_empty());
 
+        index.flush().unwrap();
         let reopened = AlarmIndex::open(Some(path));
         assert_eq!(reopened.earliest().unwrap().at_ms, 100);
         assert_eq!(reopened.snapshot().len(), 2);
@@ -708,6 +759,7 @@ mod tests {
         assert_eq!(index.snapshot().len(), 0);
         assert!(!index.observed(&class()));
 
+        index.flush().unwrap();
         let reopened = AlarmIndex::open(Some(path));
         assert_eq!(reopened.snapshot().len(), 0);
     }
@@ -897,6 +949,7 @@ mod tests {
                 .map(|n| obs(&format!("{n:02}"), Some(10 + n)))
                 .collect();
             index.observe_class(&attacker, &entries, 0).unwrap();
+            index.flush().unwrap();
             assert_eq!(index.snapshot().len(), 4);
         }
 
@@ -915,6 +968,102 @@ mod tests {
     }
 
     #[test]
+    fn mutations_coalesce_until_one_flush_writes_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = index_path(tmp.path());
+        let index = AlarmIndex::open(Some(path.clone()));
+        // Two fold-ins in one "tick": neither writes the file.
+        index
+            .observe_class(&class(), &[obs("01", Some(100))], 0)
+            .unwrap();
+        index
+            .observe_class(&other_class(), &[obs("02", Some(200))], 0)
+            .unwrap();
+        index.mark_unknown(&other_class(), 1).unwrap();
+        assert!(
+            !path.exists(),
+            "observe/mark_unknown must not persist per class"
+        );
+        assert_eq!(index.snapshot().len(), 2);
+
+        index.flush().unwrap();
+        let reopened = AlarmIndex::open(Some(path));
+        assert_eq!(reopened.snapshot().len(), 2);
+        assert_eq!(reopened.unknown_classes(), vec![other_class()]);
+        // A clean flush is a no-op success.
+        index.flush().unwrap();
+    }
+
+    #[test]
+    fn failed_flush_stays_dirty_and_the_next_flush_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = index_path(tmp.path());
+        let index = AlarmIndex::open(Some(path.clone()));
+        index
+            .observe_class(&class(), &[obs("01", Some(100))], 0)
+            .unwrap();
+        index.flush().unwrap();
+
+        // Block the target path with a directory so the atomic rename
+        // over it fails, then observe a new entry.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        index
+            .observe_class(&other_class(), &[obs("02", Some(200))], 1)
+            .unwrap();
+        assert!(index.flush().is_err(), "rename onto a directory fails");
+
+        std::fs::remove_dir(&path).unwrap();
+        index.flush().unwrap();
+        let reopened = AlarmIndex::open(Some(path));
+        assert_eq!(
+            reopened.snapshot().len(),
+            2,
+            "the mutation behind the failed flush must be retried, not dropped"
+        );
+    }
+
+    #[test]
+    fn concurrent_flush_and_terminal_remove_converge_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = index_path(tmp.path());
+        let index = std::sync::Arc::new(AlarmIndex::open(Some(path.clone())));
+        index
+            .observe_class(&class(), &[obs("01", Some(100))], 0)
+            .unwrap();
+        index
+            .observe_class(&other_class(), &[obs("02", Some(200))], 0)
+            .unwrap();
+        index.flush().unwrap();
+
+        // Writers flushing while a terminal removal persists: the
+        // persist lock serializes snapshot+write, so the file must end
+        // up equal to the final in-memory state — never a stale
+        // snapshot renamed over a newer one.
+        let writer = {
+            let index = index.clone();
+            std::thread::spawn(move || {
+                for now in 1..40u64 {
+                    let _ = index.observe_class(&class(), &[obs("01", Some(100 + now))], now);
+                    let _ = index.flush();
+                }
+            })
+        };
+        for _ in 0..40 {
+            if let Some(entry) = index.earliest_for_class(&other_class()) {
+                let _ = index.remove_entry_if_current(&entry);
+            }
+            let _ = index.flush();
+        }
+        writer.join().unwrap();
+        index.flush().unwrap();
+
+        let reopened = AlarmIndex::open(Some(path));
+        assert_eq!(reopened.snapshot(), index.snapshot());
+        assert_eq!(reopened.unknown_classes(), index.unknown_classes());
+    }
+
+    #[test]
     fn corrupt_state_starts_empty_and_the_next_observation_rewrites_it() {
         let tmp = tempfile::tempdir().unwrap();
         let path = index_path(tmp.path());
@@ -924,6 +1073,7 @@ mod tests {
         index
             .observe_class(&class(), &[obs("01", Some(7))], 0)
             .unwrap();
+        index.flush().unwrap();
         let raw = std::fs::read(&path).unwrap();
         let doc: IndexDoc = serde_json::from_slice(&raw).unwrap();
         assert_eq!(doc.v, INDEX_VERSION);

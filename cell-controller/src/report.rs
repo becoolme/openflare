@@ -1575,7 +1575,7 @@ impl<T: ReportIo> Reporter<T> {
                     .collect();
                 if let Err(e) = index.observe_class(&class, &observations, now) {
                     tracing::warn!(tenant = %class.tenant_id, class = %class.class_key,
-                        error = %e, "do alarm index persist failed");
+                        error = %e, "do alarm index observe failed");
                 }
             }
             Ok(view) => {
@@ -1588,7 +1588,7 @@ impl<T: ReportIo> Reporter<T> {
                 );
                 if let Err(e) = index.mark_unknown(&class, now) {
                     tracing::warn!(tenant = %class.tenant_id, class = %class.class_key,
-                        error = %e, "do alarm index persist failed");
+                        error = %e, "do alarm index mark-unknown failed");
                 }
             }
             Err(e) => {
@@ -1596,7 +1596,7 @@ impl<T: ReportIo> Reporter<T> {
                     error = %e, "do alarm scan failed; marking class unknown");
                 if let Err(e) = index.mark_unknown(&class, now) {
                     tracing::warn!(tenant = %class.tenant_id, class = %class.class_key,
-                        error = %e, "do alarm index persist failed");
+                        error = %e, "do alarm index mark-unknown failed");
                 }
             }
         }
@@ -1847,6 +1847,21 @@ impl<T: ReportIo> Reporter<T> {
             self.observe_alarms(&pod, target, now_ms).await;
         }
         self.do_usage.retain_plan(&plan.do_classes);
+        // One coalesced index flush per tick (all observe/mark-unknown
+        // fold-ins above only marked the state dirty). The synchronous
+        // fsync runs on a blocking thread, not a tokio worker.
+        if let Some(index) = &self.alarm_index {
+            let index = index.clone();
+            match tokio::task::spawn_blocking(move || index.flush()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(error = %e, "do alarm index flush failed; next tick retries");
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "do alarm index flush task failed");
+                }
+            }
+        }
         self.publish_alarm_gates(&plan, assignments, now_ms).await;
         if let Some(index) = &self.alarm_index {
             if let Err(e) = self.io.push_alarms(&index.export()).await {

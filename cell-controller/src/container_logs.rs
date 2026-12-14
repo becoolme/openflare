@@ -58,6 +58,12 @@ struct InstanceCursor {
     /// alone is not enough: a recreated instance may replace a deleted spool
     /// with a new file of exactly the same length.
     shipped_fingerprint: Option<SpoolFingerprint>,
+    /// Consecutive push failures for THIS instance. Backoff is
+    /// per-instance so one poison instance cannot starve every later
+    /// instance behind a single global backoff.
+    failures: u32,
+    /// Earliest instant this instance may be retried after a failure.
+    not_before: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -90,8 +96,6 @@ pub struct ContainerLogShipper<K: LogSink> {
     dir: PathBuf,
     sink: K,
     cursors: BTreeMap<String, InstanceCursor>,
-    failures: u32,
-    not_before: Option<Instant>,
 }
 
 impl<K: LogSink> ContainerLogShipper<K> {
@@ -100,17 +104,11 @@ impl<K: LogSink> ContainerLogShipper<K> {
             dir: standalone_dir.join(LOGS_DIR),
             sink,
             cursors: BTreeMap::new(),
-            failures: 0,
-            not_before: None,
         }
     }
 
     pub async fn tick(&mut self, now: Instant) -> TickReport {
         let mut report = TickReport::default();
-        if self.not_before.is_some_and(|at| now < at) {
-            report.backing_off = true;
-            return report;
-        }
         let instances = match list_instances(&self.dir) {
             Ok(instances) => instances,
             Err(error) => {
@@ -120,20 +118,40 @@ impl<K: LogSink> ContainerLogShipper<K> {
         };
         self.cursors.retain(|name, _| instances.contains(name));
         for instance in instances {
+            // Per-instance backoff: a failing instance is skipped
+            // until its own retry instant, but later instances are
+            // still attempted this tick. The old global backoff let
+            // one poison instance block all shipping until its spool
+            // rotated away (losing blocked instances' older records).
+            if self
+                .cursors
+                .get(&instance)
+                .and_then(|cursor| cursor.not_before)
+                .is_some_and(|at| now < at)
+            {
+                report.backing_off = true;
+                continue;
+            }
             match self.ship_instance(&instance).await {
-                Ok(shipped) => report.shipped += shipped,
+                Ok(shipped) => {
+                    report.shipped += shipped;
+                    if let Some(cursor) = self.cursors.get_mut(&instance) {
+                        cursor.failures = 0;
+                        cursor.not_before = None;
+                    }
+                }
                 Err(error) => {
                     tracing::warn!(instance = %instance, %error, "standalone logs push failed");
-                    self.failures = self.failures.saturating_add(1);
-                    let factor = 1u32 << self.failures.min(8).saturating_sub(1);
-                    self.not_before = Some(now + (BACKOFF_BASE * factor).min(BACKOFF_MAX));
+                    let cursor = self.cursors.entry(instance.clone()).or_default();
+                    cursor.failures = cursor.failures.saturating_add(1);
+                    let factor = 1u32 << cursor.failures.min(8).saturating_sub(1);
+                    cursor.not_before = Some(now + (BACKOFF_BASE * factor).min(BACKOFF_MAX));
                     report.failed = true;
-                    return report;
+                    // Continue with the remaining instances: their
+                    // pushes are independent and their spools rotate.
                 }
             }
         }
-        self.failures = 0;
-        self.not_before = None;
         report
     }
 
@@ -361,12 +379,21 @@ mod tests {
     struct Sink {
         pushes: Pushes,
         fail: Arc<Mutex<bool>>,
+        /// Boots whose pushes fail individually (poison instance).
+        fail_boots: Arc<Mutex<std::collections::BTreeSet<String>>>,
+        /// Every attempted boot id, including failures.
+        attempts: Arc<Mutex<Vec<String>>>,
     }
 
     #[async_trait]
     impl LogSink for Sink {
         async fn push(&self, batch: &PushBatch<'_>) -> Result<crate::logs::PushAck, String> {
-            if *self.fail.lock().unwrap() {
+            self.attempts
+                .lock()
+                .unwrap()
+                .push(batch.boot_id.to_string());
+            if *self.fail.lock().unwrap() || self.fail_boots.lock().unwrap().contains(batch.boot_id)
+            {
                 return Err("down".into());
             }
             assert_eq!(batch.pod_id, POD_ID);
@@ -623,6 +650,50 @@ mod tests {
                 Some("new")
             );
         }
+    }
+
+    #[tokio::test]
+    async fn one_failing_instance_does_not_block_later_instances() {
+        let (root, logs) = setup();
+        // Alphabetical order: the poison instance comes FIRST, so
+        // shipping it must not stop the later instance being attempted.
+        let bad = "ofc-aaaa-bbbb-r0-g1";
+        let good = "ofc-zzzz-yyyy-r0-g1";
+        write(&logs, &format!("{bad}{SPOOL_SUFFIX}"), 1..=2);
+        write(&logs, &format!("{good}{SPOOL_SUFFIX}"), 1..=3);
+        let sink = Sink::default();
+        sink.fail_boots.lock().unwrap().insert(bad.to_string());
+        let mut shipper = ContainerLogShipper::new(root.path(), sink.clone());
+        let t0 = Instant::now();
+
+        let report = shipper.tick(t0).await;
+        assert!(report.failed, "the poison instance failed");
+        assert_eq!(report.shipped, 3, "the later instance still shipped");
+        assert_eq!(
+            *sink.pushes.lock().unwrap(),
+            vec![(good.to_string(), vec![1, 2, 3])]
+        );
+
+        // Inside the bad instance's backoff only the good instance is
+        // attempted (new records ship despite the poison instance).
+        write(&logs, &format!("{good}{SPOOL_SUFFIX}"), 1..=4);
+        let report = shipper.tick(t0 + Duration::from_secs(1)).await;
+        assert!(report.backing_off);
+        assert!(!report.failed);
+        assert_eq!(report.shipped, 1);
+        let attempts_after = sink.attempts.lock().unwrap().clone();
+        assert_eq!(
+            attempts_after.iter().filter(|b| *b == bad).count(),
+            1,
+            "bad instance not retried during its backoff: {attempts_after:?}"
+        );
+
+        // After the bad instance's backoff expires it is retried (and
+        // fails again without affecting the good instance's shipping).
+        sink.fail_boots.lock().unwrap().clear();
+        let report = shipper.tick(t0 + BACKOFF_BASE).await;
+        assert!(!report.failed);
+        assert_eq!(report.shipped, 2, "bad instance ships once healthy");
     }
 
     #[tokio::test]

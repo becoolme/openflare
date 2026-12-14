@@ -142,9 +142,14 @@ pub trait TriggerLog: Send + Sync {
     /// Claim the slot BEFORE dispatch. Must ignore regressions
     /// (`scheduled_time <=` current watermark) so an out-of-order late
     /// claim can never move it backwards. The claim is durable for
-    /// `FileTriggerLog` — after `claim` returns, a crash still never
-    /// re-fires the minute.
-    fn claim(&mut self, key: &TriggerKey);
+    /// `FileTriggerLog` — after `claim` returns `Ok`, a crash still
+    /// never re-fires the minute. On `Err` (the durable persist
+    /// failed) the caller MUST skip dispatch for this slot: firing
+    /// without the durable watermark would break at-most-once across
+    /// a crash. The in-memory watermark stays advanced, so the slot
+    /// is consumed this process either way and the whole map
+    /// (including this claim) is retried on the next claim's persist.
+    fn claim(&mut self, key: &TriggerKey) -> Result<(), String>;
 }
 
 /// In-memory watermark log.
@@ -194,7 +199,7 @@ impl TriggerLog for MemoryTriggerLog {
             ))
             .cloned()
     }
-    fn claim(&mut self, key: &TriggerKey) {
+    fn claim(&mut self, key: &TriggerKey) -> Result<(), String> {
         let mut guard = self.watermarks.lock().unwrap_or_else(|e| e.into_inner());
         let slot = guard
             .entry((
@@ -206,6 +211,7 @@ impl TriggerLog for MemoryTriggerLog {
         if key.scheduled_time > *slot {
             *slot = key.scheduled_time.clone();
         }
+        Ok(())
     }
 }
 
@@ -281,6 +287,12 @@ pub struct CronTickOutcome {
     /// passed mid-tick. A trigger already handed to the invoker may
     /// complete; no new send starts after authority expired.
     pub skipped_config_expired: usize,
+    /// Due triggers not dispatched because the durable claim persist
+    /// failed (`FileTriggerLog`): dispatching without the watermark
+    /// on disk would break at-most-once across a crash, so the slot
+    /// is skipped this tick and the claim is retried (as part of the
+    /// whole-map persist) on the next claim.
+    pub skipped_claim_persist: usize,
     /// MIG-11: retry attempts issued this tick after a host-confirmed
     /// non-delivery (`CronError::NotDelivered`). Counts ATTEMPTS, not
     /// triggers — a trigger retried twice contributes 2.
@@ -556,8 +568,24 @@ impl<L: LeaseStore> CronRunner<L> {
                     // T21/F2 — DURABLE CLAIM BEFORE DISPATCH: the slot
                     // is consumed now (persisted for FileTriggerLog).
                     // Whatever happens next — delivery failure, crash —
-                    // this minute never fires again. At-most-once.
-                    self.log.claim(&key);
+                    // this minute never fires again. At-most-once. If
+                    // the durable persist FAILS, dispatch must NOT
+                    // proceed: firing without the watermark on disk
+                    // would double-fire after a crash. Skip this slot
+                    // (the in-memory watermark still consumes it here)
+                    // and let the next claim retry the whole-map write.
+                    if let Err(error) = self.log.claim(&key) {
+                        tracing::error!(
+                            tenant = %tenant.tenant_id,
+                            worker = %worker.worker_id,
+                            schedule_id = %cron.schedule_id,
+                            scheduled_time = %key.scheduled_time,
+                            error = %error,
+                            "cron claim persist failed; skipping dispatch to preserve at-most-once"
+                        );
+                        outcome.skipped_claim_persist += 1;
+                        continue;
+                    }
                     let trigger = CronTrigger {
                         tenant_id: tenant.tenant_id.clone(),
                         worker_id: worker.worker_id.clone(),
@@ -904,30 +932,57 @@ impl FileTriggerLog {
     }
 
     fn persist(&self) -> Result<(), String> {
-        let guard = self
-            .inner
-            .watermarks
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let mut streams = serde_json::Map::new();
-        // Bound the file: drop the oldest claimed times first.
-        let mut entries: Vec<(&(String, String, String), &String)> = guard.iter().collect();
-        if entries.len() > MAX_CLAIM_STREAMS {
-            entries.sort_by(|a, b| a.1.cmp(b.1));
-            let drop = entries.len() - MAX_CLAIM_STREAMS;
-            entries.drain(..drop);
-        }
-        for ((w, v, s), t) in entries {
-            streams.insert(
-                format!("{w}\u{1f}{v}\u{1f}{s}"),
-                serde_json::Value::String(t.clone()),
-            );
-        }
-        let body = serde_json::json!({ "schemaVersion": 1, "streams": streams });
+        // Snapshot the newest MAX_CLAIM_STREAMS streams (oldest claimed
+        // times dropped first). The in-memory guard is evicted to the
+        // same set — but only AFTER the write succeeds: if the persist
+        // fails, the guard keeps every stream so the next claim's
+        // retry still covers them (the caller skips dispatch on Err,
+        // so no slot in the dropped set can fire unrecorded).
+        // Evicting in memory bounds both memory and the per-claim
+        // sort: without it the guard (and every over-cap claim's
+        // sort) grows with total historical streams forever.
+        let (body, evict) = {
+            let guard = self
+                .inner
+                .watermarks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut entries: Vec<((String, String, String), String)> = guard
+                .iter()
+                .map(|(key, claimed)| (key.clone(), claimed.clone()))
+                .collect();
+            let mut evict: Vec<(String, String, String)> = Vec::new();
+            if entries.len() > MAX_CLAIM_STREAMS {
+                entries.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                let drop = entries.len() - MAX_CLAIM_STREAMS;
+                evict = entries.drain(..drop).map(|(key, _)| key).collect();
+            }
+            let mut streams = serde_json::Map::new();
+            for ((w, v, s), t) in &entries {
+                streams.insert(
+                    format!("{w}\u{1f}{v}\u{1f}{s}"),
+                    serde_json::Value::String(t.clone()),
+                );
+            }
+            (
+                serde_json::json!({ "schemaVersion": 1, "streams": streams }),
+                evict,
+            )
+        };
         let bytes = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-        drop(guard);
         of_securefs::atomic_write(&self.path, &bytes, 0o600)
-            .map_err(|e| format!("cron claims persist failed: {e}"))
+            .map_err(|e| format!("cron claims persist failed: {e}"))?;
+        if !evict.is_empty() {
+            let mut guard = self
+                .inner
+                .watermarks
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for key in evict {
+                guard.remove(&key);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -935,15 +990,13 @@ impl TriggerLog for FileTriggerLog {
     fn watermark(&self, worker_id: &str, version_id: &str, schedule_id: &str) -> Option<String> {
         self.inner.watermark(worker_id, version_id, schedule_id)
     }
-    fn claim(&mut self, key: &TriggerKey) {
-        self.inner.claim(key);
-        if let Err(e) = self.persist() {
-            // Persist failure is NOT silent — the claim is only in
-            // memory now. A crash could re-fire the minute. Log it
-            // loudly; the next claim will retry the write (the file
-            // self-heals on the next successful persist).
-            tracing::error!(error = %e, "cron claim persistence failed — at-most-once degraded for this slot");
-        }
+    fn claim(&mut self, key: &TriggerKey) -> Result<(), String> {
+        let _ = self.inner.claim(key);
+        // Fallible: on Err the caller skips dispatch for this slot
+        // (at-most-once beats delivery), the in-memory watermark
+        // stays advanced for this process, and the next claim retries
+        // the whole-map write (the file self-heals then).
+        self.persist()
     }
 }
 
@@ -1502,7 +1555,7 @@ mod tests {
                     ))
                     .cloned()
             }
-            fn claim(&mut self, key: &TriggerKey) {
+            fn claim(&mut self, key: &TriggerKey) -> Result<(), String> {
                 let mut g = self.0.lock().unwrap();
                 let slot = g
                     .entry((
@@ -1514,6 +1567,7 @@ mod tests {
                 if key.scheduled_time > *slot {
                     *slot = key.scheduled_time.clone();
                 }
+                Ok(())
             }
         }
         let sent = std::sync::Arc::new(Mutex::new(Vec::new()));
@@ -1773,8 +1827,9 @@ mod tests {
             fn watermark(&self, w: &str, v: &str, s: &str) -> Option<String> {
                 self.0.watermark(w, v, s)
             }
-            fn claim(&mut self, key: &TriggerKey) {
-                self.0.claim_shared(key)
+            fn claim(&mut self, key: &TriggerKey) -> Result<(), String> {
+                self.0.claim_shared(key);
+                Ok(())
             }
         }
         // c-2 fails permanently; c-1 must still fire.
@@ -1921,8 +1976,8 @@ mod tests {
             scheduled_time: "2026-11-08T12:34:00Z".into(),
             ..later.clone()
         };
-        log.claim(&later);
-        log.claim(&earlier); // late/duplicated claim must not regress
+        log.claim(&later).unwrap();
+        log.claim(&earlier).unwrap(); // late/duplicated claim must not regress
         assert_eq!(
             log.watermark("w", "v", "c").as_deref(),
             Some("2026-11-08T12:35:00Z")
@@ -2135,6 +2190,179 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Persist failure must surface as `Err` from `claim` (so the tick
+    /// skips dispatch), and the next claim retries the whole-map
+    /// write including the failed slot.
+    #[test]
+    fn file_log_claim_persist_failure_is_reported_and_retried() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = FileTriggerLog::open(dir.path()).unwrap();
+        // Block the target with a directory: the atomic rename fails.
+        std::fs::create_dir(dir.path().join("cron-claims.json")).unwrap();
+        let key = TriggerKey {
+            worker_id: "w1".into(),
+            version_id: "of_v1".into(),
+            schedule_id: "c1".into(),
+            scheduled_time: "2026-11-08T12:40:00Z".into(),
+        };
+        let err = log.claim(&key).unwrap_err();
+        assert!(err.contains("persist failed"), "got: {err}");
+        // In-memory watermark still advanced (slot consumed here).
+        assert_eq!(
+            log.watermark("w1", "of_v1", "c1").as_deref(),
+            Some("2026-11-08T12:40:00Z")
+        );
+
+        std::fs::remove_dir(dir.path().join("cron-claims.json")).unwrap();
+        log.claim(&key).unwrap();
+        let reopened = FileTriggerLog::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.watermark("w1", "of_v1", "c1").as_deref(),
+            Some("2026-11-08T12:40:00Z"),
+            "retry persists the previously failed claim"
+        );
+    }
+
+    /// End-to-end at-most-once: with the claim persist failing, the
+    /// tick must NOT dispatch. The slot stays consumed in memory;
+    /// once the disk recovers, the next minute fires and its persist
+    /// carries the skipped slot's watermark to disk too.
+    #[tokio::test]
+    async fn runner_skips_dispatch_when_claim_persist_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let desired = desired_with_cron();
+        let expires = at("2026-11-09T00:00:00Z");
+        let assigns = assignments();
+        let inv = std::sync::Arc::new(MemoryCronInvoker::default());
+        struct Inv(std::sync::Arc<MemoryCronInvoker>);
+        #[async_trait::async_trait]
+        impl CronInvoker for Inv {
+            async fn trigger(&self, pod: &str, t: &CronTrigger) -> Result<(), CronError> {
+                self.0.trigger(pod, t).await
+            }
+        }
+        let mut r = runner(
+            MemoryLeaseStore::default(),
+            Box::new(FileTriggerLog::open(dir.path()).unwrap()),
+            Box::new(Inv(inv.clone())),
+        );
+        // Warm leadership (takeover minute blackout, no claims yet).
+        r.tick(
+            Some(&desired),
+            Some(expires),
+            &assigns,
+            at("2026-11-08T12:33:00Z"),
+        )
+        .await;
+        // Disk breaks before the due minute.
+        std::fs::create_dir(dir.path().join("cron-claims.json")).unwrap();
+        let o = r
+            .tick(
+                Some(&desired),
+                Some(expires),
+                &assigns,
+                at("2026-11-08T12:34:00Z"),
+            )
+            .await;
+        assert_eq!(o.skipped_claim_persist, 1);
+        assert!(o.fired.is_empty() && o.failed.is_empty());
+        assert_eq!(
+            inv.sent.lock().unwrap().len(),
+            0,
+            "must not dispatch without a durable claim"
+        );
+
+        // Same minute again (disk still broken): the in-memory
+        // watermark consumes the slot — still no dispatch.
+        let o = r
+            .tick(
+                Some(&desired),
+                Some(expires),
+                &assigns,
+                at("2026-11-08T12:34:30Z"),
+            )
+            .await;
+        assert!(o.fired.is_empty() && o.skipped_claim_persist == 0);
+        assert_eq!(inv.sent.lock().unwrap().len(), 0);
+
+        // Disk recovers: the NEXT minute fires, and its persist
+        // carries both minutes' watermarks to disk.
+        std::fs::remove_dir(dir.path().join("cron-claims.json")).unwrap();
+        let o = r
+            .tick(
+                Some(&desired),
+                Some(expires),
+                &assigns,
+                at("2026-11-08T12:35:00Z"),
+            )
+            .await;
+        assert_eq!(o.fired.len(), 1);
+        assert_eq!(inv.sent.lock().unwrap().len(), 1);
+        assert_eq!(
+            inv.sent.lock().unwrap()[0].1.scheduled_time,
+            "2026-11-08T12:35:00Z"
+        );
+        let reopened = FileTriggerLog::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.watermark("w1", "of_v1", "c1").as_deref(),
+            Some("2026-11-08T12:35:00Z")
+        );
+    }
+
+    /// Over the stream cap, `persist` evicts the oldest streams from
+    /// the IN-MEMORY guard too (not just the serialized copy), keeping
+    /// memory and the per-claim sort bounded.
+    #[test]
+    fn file_log_evicts_oldest_streams_from_memory_over_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut log = FileTriggerLog::open(dir.path()).unwrap();
+        {
+            let mut guard = log.inner.watermarks.lock().unwrap();
+            for i in 0..(MAX_CLAIM_STREAMS + 10) {
+                guard.insert(
+                    ("w".to_string(), "v".to_string(), format!("s{i:05}")),
+                    format!("t{i:05}"),
+                );
+            }
+        }
+        // One real claim triggers the persist + eviction pass.
+        log.claim(&TriggerKey {
+            worker_id: "w".into(),
+            version_id: "v".into(),
+            schedule_id: "s-new".into(),
+            scheduled_time: "t99999".into(),
+        })
+        .unwrap();
+
+        let guard = log.inner.watermarks.lock().unwrap();
+        assert_eq!(
+            guard.len(),
+            MAX_CLAIM_STREAMS,
+            "in-memory map is evicted back to the cap"
+        );
+        assert!(
+            guard
+                .get(&("w".into(), "v".into(), "s00000".into()))
+                .is_none(),
+            "oldest stream evicted from memory"
+        );
+        assert!(guard.contains_key(&("w".into(), "v".into(), "s-new".into())));
+        drop(guard);
+
+        // The file holds exactly the retained set, and a reopen
+        // agrees (evicted streams stay evicted).
+        let reopened = FileTriggerLog::open(dir.path()).unwrap();
+        assert_eq!(
+            reopened.inner.watermarks.lock().unwrap().len(),
+            MAX_CLAIM_STREAMS
+        );
+        assert_eq!(
+            reopened.watermark("w", "v", "s-new").as_deref(),
+            Some("t99999")
+        );
+        assert_eq!(reopened.watermark("w", "v", "s00000"), None);
+    }
+
     /// HttpCronInvoker rejects non-loopback bases at construction.
     #[test]
     fn http_invoker_rejects_non_loopback_base() {
@@ -2240,8 +2468,9 @@ mod tests {
             fn watermark(&self, w: &str, v: &str, s: &str) -> Option<String> {
                 self.0.watermark(w, v, s)
             }
-            fn claim(&mut self, key: &TriggerKey) {
-                self.0.claim_shared(key)
+            fn claim(&mut self, key: &TriggerKey) -> Result<(), String> {
+                self.0.claim_shared(key);
+                Ok(())
             }
         }
         let mut r = runner(
@@ -2275,9 +2504,10 @@ mod tests {
             fn watermark(&self, w: &str, v: &str, s: &str) -> Option<String> {
                 self.0.watermark(w, v, s)
             }
-            fn claim(&mut self, key: &TriggerKey) {
+            fn claim(&mut self, key: &TriggerKey) -> Result<(), String> {
                 std::thread::sleep(std::time::Duration::from_millis(1300));
-                self.0.claim_shared(key)
+                self.0.claim_shared(key);
+                Ok(())
             }
         }
         struct RecordingInv(std::sync::Arc<std::sync::Mutex<Vec<String>>>);

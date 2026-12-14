@@ -128,6 +128,11 @@ pub struct ContainerUsageReader {
     last_sampled_at_ms: Option<i64>,
     /// instance (Docker container name) → (docker id, last counters).
     baselines: BTreeMap<String, (String, Counters)>,
+    /// (fnv1a hash, len) of the last `usage.json` bytes that failed to
+    /// parse and were already warned about. A corrupt file re-read
+    /// every tick warns once per distinct corrupt content, not once
+    /// per tick; the parse-error metric still counts every failure.
+    parse_error_warned: Option<(u64, usize)>,
 }
 
 impl ContainerUsageReader {
@@ -136,6 +141,7 @@ impl ContainerUsageReader {
             dir,
             last_sampled_at_ms: None,
             baselines: BTreeMap::new(),
+            parse_error_warned: None,
         }
     }
 
@@ -143,9 +149,27 @@ impl ContainerUsageReader {
         let Some(bytes) = read_usage_file(&self.dir.join(USAGE_FILE)) else {
             return Vec::new();
         };
-        let Ok(file) = serde_json::from_slice::<UsageFile>(&bytes) else {
-            return Vec::new();
+        let file = match serde_json::from_slice::<UsageFile>(&bytes) {
+            Ok(file) => file,
+            Err(error) => {
+                // A corrupt usage.json must not look like "no
+                // containers": warn (once per distinct corrupt
+                // content) and count every failed parse, mirroring
+                // the open/read/oversize warnings in read_usage_file.
+                crate::metrics::container_usage_parse_error();
+                let signature = (fnv1a(&bytes), bytes.len());
+                if self.parse_error_warned != Some(signature) {
+                    self.parse_error_warned = Some(signature);
+                    tracing::warn!(
+                        error = %error,
+                        bytes = bytes.len(),
+                        "usage.json failed to parse; ignoring this tick"
+                    );
+                }
+                return Vec::new();
+            }
         };
+        self.parse_error_warned = None;
         if self
             .last_sampled_at_ms
             .is_some_and(|last| file.sampled_at_ms <= last)
@@ -204,6 +228,17 @@ impl ContainerUsageReader {
         }
         out
     }
+}
+
+/// Deterministic FNV-1a hash for corrupt-content signatures (the
+/// std hasher's random keys would make the signature thread-dependent).
+fn fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in bytes {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 /// Read `usage.json` with a hard cap. Missing, unreadable, or oversize files
@@ -408,6 +443,39 @@ mod tests {
         assert!(reader.read(1000).is_empty());
         put(&dir, &file(1000, "d1", 1, 1));
         assert_eq!(reader.read(1000).len(), 1);
+    }
+
+    #[test]
+    fn corrupt_usage_is_warned_once_per_distinct_content_and_recovers() {
+        let (dir, mut reader) = setup();
+        let corrupt = r#"{"sampledAtMs": 1000, "instances": [{"tenan"#;
+        put(&dir, corrupt);
+        assert!(reader.read(1000).is_empty());
+        let warned = reader.parse_error_warned.expect("parse failure recorded");
+        assert_eq!(warned.1, corrupt.len());
+        assert_eq!(warned.0, fnv1a(corrupt.as_bytes()));
+
+        // Same corrupt bytes again: still empty, signature unchanged
+        // (the warn is sampled by content, not repeated per tick),
+        // and the baseline is not poisoned.
+        assert!(reader.read(2000).is_empty());
+        assert_eq!(reader.parse_error_warned, Some(warned));
+        assert_eq!(reader.last_sampled_at_ms, None);
+
+        // Different corrupt content re-arms the warning signature.
+        let corrupt2 = r#"{"sampledAtMs":"soon","instances":[]}"#;
+        put(&dir, corrupt2);
+        assert!(reader.read(3000).is_empty());
+        assert_eq!(
+            reader.parse_error_warned,
+            Some((fnv1a(corrupt2.as_bytes()), corrupt2.len()))
+        );
+
+        // A valid file afterwards parses normally and clears the
+        // signature (a later corruption warns again).
+        put(&dir, &file(4000, "d1", 1, 1));
+        assert_eq!(reader.read(4000).len(), 1);
+        assert_eq!(reader.parse_error_warned, None);
     }
 
     #[test]
