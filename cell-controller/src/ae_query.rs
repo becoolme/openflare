@@ -594,7 +594,7 @@ pub struct QueryOutput {
 /// Caps: QUERY_TIMEOUT wall clock for the whole query, and
 /// MAX_RESULT_ROWS / MAX_RESULT_BYTES on the output (truncation reported,
 /// never silent). Execution is streamed batch by batch and stopped as
-/// soon as a cap is reached — see `stream_to_query_output` — so the
+/// soon as a cap is reached (see `stream_to_query_output`), so the
 /// result is never materialized in full before the caps apply.
 pub async fn run_query(
     store: std::sync::Arc<dyn of_objstore::ObjectStore>,
@@ -725,15 +725,15 @@ async fn run_query_inner(
 /// Drain a result stream into JSON rows, stopping at the row/byte caps.
 ///
 /// Batches are consumed one at a time and the stream is dropped as soon
-/// as a cap is reached, so retained rows are only the capped prefix —
+/// as a cap is reached, so retained rows are only the capped prefix,
 /// never the whole result. (Batches the executor already produced but
 /// that were not retained are freed with the batch in hand and, on
 /// multi-partition plans, DataFusion's bounded coalescing channel.)
 /// Row conversion between polls is likewise bounded: the loop breaks
 /// at the caps, so at most the retained rows plus one crossing row are
 /// ever converted. `bytes_used` counts the final
-/// `rows_json` encoding exactly — the surrounding `[`/`]` plus one `,`
-/// separator per row after the first — and a row that would push the
+/// `rows_json` encoding exactly (the surrounding `[`/`]` plus one `,`
+/// separator per row after the first), and a row that would push the
 /// total past `MAX_RESULT_BYTES` is excluded and reported as truncation
 /// rather than included over the cap. A result that exactly fills a cap
 /// and then ends is not truncated: truncation is only reported once a
@@ -1339,8 +1339,7 @@ mod tests {
         datafusion::arrow::record_batch::RecordBatch::try_new(
             std::sync::Arc::new(Schema::new(vec![Field::new("blob1", DataType::Utf8, true)])),
             vec![std::sync::Arc::new(StringArray::from(vec![
-                value
-                    .to_string();
+                Some(value);
                 n_rows
             ]))],
         )
@@ -1445,6 +1444,39 @@ mod tests {
         .unwrap();
         assert_eq!(out.rows, MAX_RESULT_ROWS);
         assert!(!out.truncated);
+    }
+
+    #[tokio::test]
+    async fn streaming_exact_byte_cap_fit_and_one_more_row() {
+        // A row whose JSON is exactly MAX_RESULT_BYTES - 2 (the brackets):
+        // `{"blob1":"..."}` has 12 bytes of syntax around the value. It
+        // fills the cap exactly, so alone it is not truncated, and with
+        // a second row behind it the second row truncates. This pins
+        // the byte accounting at the boundary, not just near it.
+        let exact = "x".repeat(MAX_RESULT_BYTES - 14);
+        let fitted = stream_to_query_output(
+            futures::stream::iter([Ok::<_, datafusion::error::DataFusionError>(blob_batch(
+                1, &exact,
+            ))]),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(fitted.rows, 1);
+        assert!(!fitted.truncated);
+        assert_eq!(fitted.rows_json.len(), MAX_RESULT_BYTES);
+
+        let overflowed = stream_to_query_output(
+            futures::stream::iter([Ok::<_, datafusion::error::DataFusionError>(blob_batch(
+                2, &exact,
+            ))]),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(overflowed.rows, 1);
+        assert!(overflowed.truncated);
+        assert_eq!(overflowed.rows_json.len(), MAX_RESULT_BYTES);
     }
 
     #[tokio::test]
