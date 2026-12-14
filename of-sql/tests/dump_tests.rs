@@ -222,6 +222,24 @@ fn oversized_blob_result_is_rejected_from_its_raw_length() {
 }
 
 #[test]
+fn repeated_wide_text_result_is_rejected_before_duplicate_collapse() {
+    // Four references to one 13 MB TEXT value are more than the 50 MB
+    // statement budget before JSON serialization. In ARRAY_OF_OBJECTS the
+    // duplicate `x` keys collapse to one final copy, so this regression test
+    // only passes when every repeated column is charged before it is cloned;
+    // the old post-serialization check saw just the collapsed row and
+    // returned success after materializing every duplicate.
+    let tmp = tempfile::tempdir().unwrap();
+    let e = open(&tmp);
+    let sql = "WITH c(x) AS (SELECT replace(hex(zeroblob(13000000)), '00', 'a')) \
+               SELECT x, x, x, x FROM c";
+    let err = e
+        .query_batch_sync(&[stmt(sql)], &ctx(), ResultsFormat::ArrayOfObjects)
+        .unwrap_err();
+    assert_eq!(err.wire_message(), D1_RESULT_TOO_LARGE);
+}
+
+#[test]
 fn batch_result_cap_is_cumulative_across_statements() {
     // The 50 MB response limit bounds the whole batch response, not
     // each statement: two statements that each fit under the
