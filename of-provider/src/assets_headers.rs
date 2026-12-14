@@ -57,19 +57,21 @@ pub const MAX_FORWARDED_NAME_BYTES: usize = 4096;
 /// check could run, and the first write to a name had no joined-size
 /// check at all.
 pub const MAX_JOINED_VALUE_BYTES: usize = 8 * 1024;
-/// Bound on the total bytes of `Set-Cookie` values appended by one
-/// [`apply_headers`] call. `Set-Cookie` writes append instead of
-/// joining, so the joined bound above never applied to them: up to
-/// [`MAX_OPS`] appends of a placeholder-amplified value each would be
-/// retained in the response header map. An append that would push
-/// the total past this bound is skipped, as is any append once the
-/// budget is spent, without expanding its placeholders.
+/// Bound on the total bytes of `Set-Cookie` values retained in one
+/// response. `Set-Cookie` writes append instead of joining, so the
+/// joined bound above never applied to them: up to [`MAX_OPS`]
+/// appends of a placeholder-amplified value each would be retained
+/// in the response header map. An append that would push the
+/// retained total past this bound is skipped, as is any append once
+/// the budget is spent, without expanding its placeholders. A
+/// `! Set-Cookie` detach removes the retained values and frees the
+/// budget again; each freed cycle is still per-value capped above.
 pub const MAX_SET_COOKIE_TOTAL_BYTES: usize = MAX_JOINED_VALUE_BYTES;
-/// Bound on the number of `Set-Cookie` values appended by one
-/// [`apply_headers`] call (the same 256-value bound the rest of the
-/// platform applies to one header's value list). Tiny values would
-/// otherwise fit under [`MAX_SET_COOKIE_TOTAL_BYTES`] in unbounded
-/// numbers, one header-map entry per operation.
+/// Bound on the number of `Set-Cookie` values retained in one
+/// response (the same 256-value bound the rest of the platform
+/// applies to one header's value list). Tiny values would otherwise
+/// fit under [`MAX_SET_COOKIE_TOTAL_BYTES`] in unbounded numbers,
+/// one header-map entry per operation.
 pub const MAX_SET_COOKIE_VALUES: usize = 256;
 
 /// Deployment-time validation for `/_headers`.
@@ -311,12 +313,17 @@ pub fn apply_headers<'a>(
 ) -> Vec<String> {
     let mut touched: Vec<&'a str> = Vec::new();
     let mut seen: std::collections::HashSet<&'a str> = std::collections::HashSet::new();
-    // `Set-Cookie` spend for this call: bytes appended successfully
-    // and how many values were appended. A detach does not refund
-    // the budget — it bounds total expansion work for the response,
-    // not only what survives to the end.
+    // `Set-Cookie` retained state: values/bytes currently in the
+    // map (seeded from any pre-existing values, incremented on a
+    // successful append, reset by a `! Set-Cookie` detach that
+    // removes them), so the total bound covers what the response
+    // actually carries.
     let mut set_cookie_bytes = 0usize;
     let mut set_cookie_values = 0usize;
+    for existing in headers.get_all("set-cookie").iter() {
+        set_cookie_bytes = set_cookie_bytes.saturating_add(existing.len());
+        set_cookie_values += 1;
+    }
     for rule in rules {
         let Some(captures) = match_pattern(&rule.source, path) else {
             continue;
@@ -328,6 +335,10 @@ pub fn apply_headers<'a>(
                         continue;
                     }
                     headers.remove(name.as_str());
+                    if name == "set-cookie" {
+                        set_cookie_bytes = 0;
+                        set_cookie_values = 0;
+                    }
                 }
                 HeaderOp::Set { name, value } => {
                     let Ok(header_name) = axum::http::HeaderName::from_bytes(name.as_bytes())
@@ -807,6 +818,17 @@ mod tests {
     }
 
     #[test]
+    fn invalid_first_write_does_not_join_the_default() {
+        // Deferred advertisement covers validity failures too: a
+        // captured control byte makes the expanded value an invalid
+        // header value, so the write is skipped and the next write
+        // still replaces the provider default.
+        let text = "/:a\n  Cache-Control: :a\n  Cache-Control: replacement\n";
+        let h = headers(text, "/\u{1}");
+        assert_eq!(h.get("cache-control").unwrap(), "replacement");
+    }
+
+    #[test]
     fn placeholder_expansion_at_cap_applies_over_cap_skips() {
         // 128 tokens x a 64-byte capture is exactly the per-value cap.
         let token = ":a";
@@ -881,6 +903,35 @@ mod tests {
             h.get_all("set-cookie").iter().count(),
             MAX_SET_COOKIE_VALUES
         );
+
+        // Pre-existing values count toward the retained total.
+        let mut h = HeaderMap::new();
+        h.insert(
+            "set-cookie",
+            HeaderValue::from_str(&"a".repeat(MAX_SET_COOKIE_TOTAL_BYTES - 2)).unwrap(),
+        );
+        let _ = apply_headers(&parse_headers("/*\n  Set-Cookie: a=b\n"), "/x", &mut h);
+        assert_eq!(h.get_all("set-cookie").iter().count(), 1);
+        assert_eq!(
+            h.get_all("set-cookie").iter().next().unwrap().len(),
+            MAX_SET_COOKIE_TOTAL_BYTES - 2
+        );
+
+        // A detach removes the retained values and frees the budget
+        // for a later append in the same call.
+        let mut text = String::from("/*\n");
+        for _ in 0..20 {
+            text.push_str(&format!("  Set-Cookie: {chunk}\n"));
+        }
+        text.push_str("\n/x\n  ! Set-Cookie\n  Set-Cookie: final=ok\n");
+        let mut h = HeaderMap::new();
+        let _ = apply_headers(&parse_headers(&text), "/x", &mut h);
+        let cookies: Vec<_> = h
+            .get_all("set-cookie")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_string())
+            .collect();
+        assert_eq!(cookies, vec!["final=ok".to_string()]);
     }
 
     #[test]
