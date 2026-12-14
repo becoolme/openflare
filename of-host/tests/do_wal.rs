@@ -1267,6 +1267,18 @@ async fn wal_r2_snapshot_begin_respects_upload_budget() {
         old_label, 0,
         "snapshot begin must leave queued segments for later ticks"
     );
+    assert!(rep.flush_before_replace(&sc));
+    let drained_old_label = seg_keys(
+        &store,
+        &format!("do/{CK}/wal/obj1/0000000000000005/0000000000000005/"),
+    )
+    .into_iter()
+    .filter(|k| k.ends_with(".seg"))
+    .count();
+    assert!(
+        drained_old_label > 0,
+        "leftover segments must keep their old-label keys"
+    );
     conn.close().ok();
 }
 
@@ -1304,6 +1316,18 @@ async fn wal_r2_snapshot_image_taken_respects_upload_budget() {
     assert_eq!(
         new_label, 0,
         "snapshot image-taken must leave queued segments for later ticks"
+    );
+    assert!(rep.flush_before_replace(&sc));
+    let drained_new_label = seg_keys(
+        &store,
+        &format!("do/{CK}/wal/obj1/0000000000000005/0000000000000006/"),
+    )
+    .into_iter()
+    .filter(|k| k.ends_with(".seg"))
+    .count();
+    assert!(
+        drained_new_label > 0,
+        "leftover segments must keep their new-label keys"
     );
     conn.close().ok();
 }
