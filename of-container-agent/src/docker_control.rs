@@ -606,7 +606,10 @@ impl DockerControl {
 
     /// Stop a container. 204 means stopped, 304 means it was already stopped,
     /// and 404 means the object is gone; all three satisfy the reaper's desired
-    /// postcondition. Other statuses are ambiguous and therefore errors.
+    /// postcondition. Other statuses are ambiguous and therefore errors. The
+    /// request waits out the full `grace_seconds` grace (plus a margin)
+    /// because Docker sends no stop response until the container exits or
+    /// the grace elapses.
     pub async fn stop_container(&mut self, name: &str, grace_seconds: u64) -> io::Result<()> {
         let path = format!(
             "/containers/{}/stop?t={grace_seconds}",
