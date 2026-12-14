@@ -251,8 +251,8 @@ pub struct CronRunner<L: LeaseStore> {
     leader_since: Option<(u64, DateTime<Utc>)>,
     /// MIG-11: per-trigger switching-retry backoff — bounded delays
     /// between `NotDelivered` retries (default 1s/2s/4s ⇒ up to 3
-    /// retries). Every retry re-checks the tick deadline and the live
-    /// lease hold before dispatching.
+    /// retries). Every retry re-checks the desired expiry, tick deadline
+    /// and live lease hold before dispatching.
     retry_backoff: Vec<std::time::Duration>,
 }
 
@@ -2342,6 +2342,58 @@ mod tests {
         assert!(o.fired.is_empty());
         assert!(o.failed.is_empty());
         assert_eq!(o.skipped_config_expired, 1);
+        assert_eq!(o.retried_switching, 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn lease_loss_during_not_delivered_backoff_is_classified() {
+        struct ExpireLeaseOnReject {
+            lease: MemoryLeaseStore,
+            calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        }
+        #[async_trait::async_trait]
+        impl CronInvoker for ExpireLeaseOnReject {
+            async fn trigger(&self, _pod: &str, _t: &CronTrigger) -> Result<(), CronError> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.lease.expire_now(at("2026-11-08T12:34:00Z"));
+                Err(CronError::NotDelivered)
+            }
+        }
+
+        let desired = desired_with_cron();
+        let expires = at("2026-11-09T00:00:00Z");
+        let assigns = assignments();
+        let lease = MemoryLeaseStore::default();
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut r = runner(
+            lease.clone(),
+            Box::new(MemoryTriggerLog::default()),
+            Box::new(ExpireLeaseOnReject {
+                lease,
+                calls: calls.clone(),
+            }),
+        );
+        r.set_retry_backoff(vec![std::time::Duration::from_millis(1)]);
+        r.tick(
+            Some(&desired),
+            Some(expires),
+            &assigns,
+            at("2026-11-08T12:33:00Z"),
+        )
+        .await;
+        let o = r
+            .tick(
+                Some(&desired),
+                Some(expires),
+                &assigns,
+                at("2026-11-08T12:34:00Z"),
+            )
+            .await;
+        assert!(o.fired.is_empty());
+        assert!(o.failed.is_empty());
+        assert_eq!(o.skipped_lease_lost, 1);
+        assert_eq!(o.skipped_config_expired, 0);
         assert_eq!(o.retried_switching, 0);
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
