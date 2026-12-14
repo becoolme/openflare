@@ -185,8 +185,39 @@ fn fake_redis_with_corrupt_page(corrupt_page: bool) -> FakeRedis {
                 Err(_) => continue,
             };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut in_multi = false;
+            let mut queued: Vec<Vec<Vec<u8>>> = Vec::new();
             while let Some(args) = read_command(&mut reader) {
                 seen2.lock().unwrap().push(args.clone());
+                let cmd = String::from_utf8_lossy(args.first().map_or(b"", |a| a))
+                    .to_ascii_uppercase();
+                if cmd == "MULTI" {
+                    in_multi = true;
+                    queued.clear();
+                    stream.write_all(b"+OK\r\n").unwrap();
+                    continue;
+                }
+                if cmd == "EXEC" {
+                    write!(stream, "*{}\r\n", queued.len()).unwrap();
+                    for queued_cmd in queued.drain(..) {
+                        let mut response = Vec::new();
+                        handle_command(
+                            &mut response,
+                            &queued_cmd,
+                            &next_batch2,
+                            &scanned2,
+                            corrupt_page,
+                        );
+                        stream.write_all(&response).unwrap();
+                    }
+                    in_multi = false;
+                    continue;
+                }
+                if in_multi {
+                    queued.push(args.clone());
+                    stream.write_all(b"+QUEUED\r\n").unwrap();
+                    continue;
+                }
                 handle_command(&mut stream, &args, &next_batch2, &scanned2, corrupt_page);
             }
         }
@@ -336,5 +367,17 @@ async fn list_skips_a_corrupt_member_and_removes_it_from_both_indexes() {
     assert!(
         zrem_keys.contains(&b"of:ke:team-1:ns-9f8e7d6c".to_vec()),
         "expiry index cleanup missing: {zrem_keys:?}"
+    );
+
+    assert!(
+        seen.windows(4).any(|window| {
+            window[0].first().is_some_and(|a| a == b"MULTI")
+                && window[1].first().is_some_and(|a| a == b"ZREM")
+                && window[1].get(1).is_some_and(|a| a == b"of:kx:team-1:ns-9f8e7d6c")
+                && window[2].first().is_some_and(|a| a == b"ZREM")
+                && window[2].get(1).is_some_and(|a| a == b"of:ke:team-1:ns-9f8e7d6c")
+                && window[3].first().is_some_and(|a| a == b"EXEC")
+        }),
+        "both index removals are inside one MULTI/EXEC transaction"
     );
 }

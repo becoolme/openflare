@@ -304,6 +304,17 @@ fn prepare_backup(path: &Path) -> io::Result<(PathBuf, bool)> {
 /// Undo the filesystem half of a failed mutation, preserving `primary`
 /// unless the restore itself fails too (in which case the operator must
 /// know the state is worse than the original error).
+/// Commit `tx` without consuming it. `rusqlite::Transaction::commit`
+/// is consuming: when the commit itself fails, its drop rollback runs
+/// before the caller sees the error. The file/row mutation pairs below
+/// must restore the filesystem half while the failed transaction still
+/// holds the namespace write lock, so they use the same `COMMIT`
+/// statement through this non-consuming helper and let the transaction
+/// roll back on drop after that restore.
+fn commit_in_place(tx: &rusqlite::Transaction<'_>) -> io::Result<()> {
+    tx.execute_batch("COMMIT").map_err(sqlite_io)
+}
+
 fn restore_after_error(
     path: &Path,
     backup: &Path,
@@ -468,15 +479,12 @@ impl Index {
         if let Err(primary) = result {
             return Err(restore_after_error(path, &backup, had_file, primary));
         }
-        match tx.commit() {
+        match commit_in_place(&tx) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&backup);
                 Ok(())
             }
-            Err(e) => {
-                let primary = sqlite_io(e);
-                Err(restore_after_error(path, &backup, had_file, primary))
-            }
+            Err(primary) => Err(restore_after_error(path, &backup, had_file, primary)),
         }
     }
 
@@ -508,15 +516,12 @@ impl Index {
         if let Err(primary) = result {
             return Err(restore_after_error(path, &backup, had_file, primary));
         }
-        match tx.commit() {
+        match commit_in_place(&tx) {
             Ok(()) => {
                 let _ = std::fs::remove_file(&backup);
                 Ok(())
             }
-            Err(e) => {
-                let primary = sqlite_io(e);
-                Err(restore_after_error(path, &backup, had_file, primary))
-            }
+            Err(primary) => Err(restore_after_error(path, &backup, had_file, primary)),
         }
     }
 
@@ -1216,19 +1221,20 @@ mod tests {
             .unwrap();
         let target = dir.path().join("entry");
         index
-            .upsert_with(b"key", None, &target, || {
+            .upsert_with(b"key", Some(1_000), &target, || {
                 of_securefs::atomic_write(&target, b"old", 0o600)
             })
             .unwrap();
         index
             .conn
             .execute_batch(
-                "CREATE TRIGGER fail_entries_insert BEFORE INSERT ON entries                  BEGIN SELECT RAISE(FAIL, 'injected insert failure'); END;",
+                "CREATE TRIGGER fail_entries_insert BEFORE INSERT ON entries
+                 BEGIN SELECT RAISE(FAIL, 'injected insert failure'); END;",
             )
             .unwrap();
 
         let err = index
-            .upsert_with(b"key", None, &target, || {
+            .upsert_with(b"key", Some(2_000), &target, || {
                 of_securefs::atomic_write(&target, b"new", 0o600)
             })
             .unwrap_err();
@@ -1238,10 +1244,112 @@ mod tests {
             b"old",
             "the acknowledged value survives the failed overwrite"
         );
+        let indexed_expiry: Option<i64> = index
+            .conn
+            .query_row(
+                "SELECT expires_at_ms FROM entries WHERE key = ?1",
+                rusqlite::params![b"key"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            indexed_expiry,
+            Some(1_000),
+            "the acknowledged row survives the failed overwrite"
+        );
         assert!(
             !dir.path().join(".entry.index-backup").exists(),
             "a successful restore removes the backup link"
         );
+    }
+
+    /// With no previous file, restoring the pre-write state means the
+    /// newly renamed entry must disappear again when its row fails.
+    #[test]
+    fn upsert_removes_a_new_entry_when_the_row_insert_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let parse = |_path: &std::path::Path| Ok(None);
+        let mut index = Index::open_with(dir.path(), &parse, None)
+            .unwrap()
+            .unwrap();
+        index
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_entries_insert BEFORE INSERT ON entries
+                 BEGIN SELECT RAISE(FAIL, 'injected insert failure'); END;",
+            )
+            .unwrap();
+        let target = dir.path().join("entry");
+
+        let err = index
+            .upsert_with(b"key", None, &target, || {
+                of_securefs::atomic_write(&target, b"new", 0o600)
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(
+            !target.exists(),
+            "an unacknowledged first write does not remain as an orphan"
+        );
+        let row_count: i64 = index
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE key = ?1",
+                rusqlite::params![b"key"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_count, 0);
+    }
+
+    /// Commit is a distinct failure point from the row mutation: a
+    /// deferred constraint fails only there. The same restore contract
+    /// applies after the entry file has already been replaced.
+    #[test]
+    fn upsert_restores_the_previous_entry_when_the_commit_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let parse = |_path: &std::path::Path| Ok(None);
+        let mut index = Index::open_with(dir.path(), &parse, None)
+            .unwrap()
+            .unwrap();
+        let target = dir.path().join("entry");
+        index
+            .upsert_with(b"key", Some(1_000), &target, || {
+                of_securefs::atomic_write(&target, b"old", 0o600)
+            })
+            .unwrap();
+        index
+            .conn
+            .execute_batch(
+                "PRAGMA foreign_keys = ON;
+                 CREATE TABLE commit_parent (id INTEGER PRIMARY KEY);
+                 CREATE TABLE commit_child (
+                     id INTEGER PRIMARY KEY,
+                     parent_id INTEGER REFERENCES commit_parent(id)
+                         DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER fail_entries_commit AFTER INSERT ON entries
+                 BEGIN INSERT INTO commit_child (parent_id) VALUES (1); END;",
+            )
+            .unwrap();
+
+        let err = index
+            .upsert_with(b"key", Some(2_000), &target, || {
+                of_securefs::atomic_write(&target, b"new", 0o600)
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(std::fs::read(&target).unwrap(), b"old");
+        let indexed_expiry: Option<i64> = index
+            .conn
+            .query_row(
+                "SELECT expires_at_ms FROM entries WHERE key = ?1",
+                rusqlite::params![b"key"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(indexed_expiry, Some(1_000));
+        assert!(!dir.path().join(".entry.index-backup").exists());
     }
 
     /// The delete half of the same contract: a row-delete failure must
@@ -1262,7 +1370,8 @@ mod tests {
         index
             .conn
             .execute_batch(
-                "CREATE TRIGGER fail_entries_delete BEFORE DELETE ON entries                  BEGIN SELECT RAISE(FAIL, 'injected delete failure'); END;",
+                "CREATE TRIGGER fail_entries_delete BEFORE DELETE ON entries
+                 BEGIN SELECT RAISE(FAIL, 'injected delete failure'); END;",
             )
             .unwrap();
 
@@ -1275,6 +1384,15 @@ mod tests {
             b"value",
             "the value is restored when its row delete fails"
         );
+        let row_count: i64 = index
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM entries WHERE key = ?1",
+                rusqlite::params![b"key"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_count, 1, "the row survives the failed delete");
         assert!(!dir.path().join(".entry.index-backup").exists());
     }
 

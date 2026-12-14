@@ -69,38 +69,44 @@ impl ListenerSet {
             .filter(|(_, entry)| entry.task.is_finished())
             .map(|(tenant, _)| tenant.clone())
             .collect();
+        let mut removed = Vec::new();
         for tenant in stopped {
             let Some(entry) = self.live.remove(&tenant) else {
                 continue;
             };
+            let respawning = want.contains(tenant.as_str());
             let mut task = entry.task;
             let waker = std::task::Waker::noop().clone();
             let mut cx = Context::from_waker(&waker);
             match Pin::new(&mut task).poll(&mut cx) {
                 Poll::Ready(Ok(Ok(()))) => {
-                    tracing::warn!(tenant = %tenant, "tenant listener stopped; respawning")
+                    tracing::warn!(tenant = %tenant, respawning, "tenant listener stopped")
                 }
                 Poll::Ready(Ok(Err(e))) => {
-                    tracing::warn!(tenant = %tenant, error = %e, "tenant listener failed; respawning")
+                    tracing::warn!(tenant = %tenant, error = %e, respawning, "tenant listener failed")
                 }
                 Poll::Ready(Err(e)) => {
-                    tracing::warn!(tenant = %tenant, error = %e, "tenant listener task failed; respawning")
+                    tracing::warn!(tenant = %tenant, error = %e, respawning, "tenant listener task failed")
                 }
                 // `is_finished` was observed first, so this is not
                 // expected. Drop the handle rather than keeping the
                 // tenant unreachable behind a zombie live entry.
                 Poll::Pending => {
-                    tracing::warn!(tenant = %tenant, "tenant listener state changed during reconcile; respawning")
+                    tracing::warn!(tenant = %tenant, respawning, "tenant listener state changed during reconcile")
                 }
+            }
+            if !respawning {
+                cleanup(&tenant);
+                removed.push(tenant);
             }
         }
 
-        let removed: Vec<String> = self
-            .live
-            .keys()
-            .filter(|t| !want.contains(t.as_str()))
-            .cloned()
-            .collect();
+        removed.extend(
+            self.live
+                .keys()
+                .filter(|t| !want.contains(t.as_str()))
+                .cloned(),
+        );
         for tenant in &removed {
             let Some(entry) = self.live.remove(tenant) else {
                 continue;
