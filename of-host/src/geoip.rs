@@ -19,7 +19,10 @@
 //! reader is heap-backed (`Vec<u8>`, deliberately NOT mmap — an
 //! in-place truncate of a mapped file is UB) and swaps on mtime
 //! change; [`sync`]
-//! refreshes the file in the background. Every failure mode degrades
+//! refreshes the file in the background. A detected mtime change only
+//! schedules a background reload — the request that noticed it keeps
+//! serving the previous reader instead of blocking on a ~100 MB read.
+//! Every failure mode degrades
 //! to "no geo data" — a missing/corrupt/stale database never blocks
 //! or poisons a request, matching the trust-store precedent.
 //!
@@ -32,7 +35,7 @@ use arc_swap::ArcSwapOption;
 use serde::Deserialize;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 /// How often `lookup` may stat the database path for an out-of-band
@@ -91,6 +94,13 @@ pub struct GeoRecord {
 /// (one `Arc`); lookups are `O(prefix)` trie walks with no
 /// allocation beyond the small fixed record decode.
 pub struct GeoIp {
+    inner: Arc<GeoIpInner>,
+}
+
+/// Shared state behind [`GeoIp`]. Split into its own `Arc` so a
+/// background reload can own the state (without an `Arc<GeoIp>`)
+/// while requests keep serving the current reader.
+struct GeoIpInner {
     /// `None` = no usable database right now (absent, corrupt, or not
     /// yet downloaded). Requests degrade to upstream-verified fields.
     /// `Vec<u8>` backing, NOT mmap: `open_mmap` is `unsafe` because an
@@ -105,6 +115,14 @@ pub struct GeoIp {
     /// unix secs of the last path stat (throttles the syscall to
     /// [`RELOAD_CHECK_SECS`]).
     checked_at: AtomicU64,
+    /// A background reload task currently owns reload duty. SeqCst:
+    /// it pairs with `reload_dirty` for the no-lost-wakeup handshake
+    /// in `run_background_reload`.
+    reload_in_flight: AtomicBool,
+    /// A change was detected that no finished reload has consumed
+    /// yet. Set by `maybe_reload` before scheduling, cleared by the
+    /// background loop as it starts each reload pass.
+    reload_dirty: AtomicBool,
 }
 
 /// Read-only lookup surface used by ingress: [`GeoIp`] in production,
@@ -124,35 +142,58 @@ impl GeoLookup for GeoIp {
 
 impl GeoIp {
     /// Open `path` if a valid database is already there; absent or
-    /// unreadable starts empty (the sync task will fill it).
+    /// unreadable starts empty (the sync task will fill it). The
+    /// initial load is synchronous: it runs once at startup, before
+    /// requests are served.
     pub fn open(path: PathBuf) -> Arc<Self> {
         let geo = Arc::new(Self {
-            reader: ArcSwapOption::from(None),
-            path,
-            mtime_secs: AtomicU64::new(u64::MAX),
-            checked_at: AtomicU64::new(0),
+            inner: Arc::new(GeoIpInner {
+                reader: ArcSwapOption::from(None),
+                path,
+                mtime_secs: AtomicU64::new(u64::MAX),
+                checked_at: AtomicU64::new(0),
+                reload_in_flight: AtomicBool::new(false),
+                reload_dirty: AtomicBool::new(false),
+            }),
         });
         geo.reload();
         geo
     }
 
     /// Look up `ip`. `None` when no database is loaded or the address
-    /// has no geo record — never an error on the request path.
+    /// has no geo record — never an error on the request path. A
+    /// database replaced out-of-band is reloaded in the background;
+    /// this call never waits for that read and answers from the
+    /// previous reader meanwhile.
     pub fn lookup(&self, ip: IpAddr) -> Option<GeoRecord> {
-        self.maybe_reload();
-        let reader = self.reader.load_full()?;
+        self.inner.maybe_reload();
+        let reader = self.inner.reader.load_full()?;
         let result = reader.lookup(ip).ok()?;
         let record: Option<MmdbRecord> = result.decode().ok().flatten();
         record.map(|r| r.into_geo())
     }
 
-    /// Re-open the database file and swap the reader. Called by the
-    /// sync task after a successful download and lazily by `lookup`.
+    /// Re-open the database file and swap the reader, synchronously.
+    /// This reads the whole (~100 MB) database on the calling
+    /// thread: use it at startup or from a blocking task (the sync
+    /// task wraps it in `spawn_blocking`), never on the request
+    /// path — `lookup` schedules this in the background instead.
     /// An atomic rename means an open either sees the whole old file
     /// or the whole new file; an open error keeps the CURRENT reader
     /// (stale geo beats none), except ENOENT which drops it — a
     /// deliberate removal is honored.
     pub fn reload(&self) {
+        self.inner.reload_inner();
+    }
+
+    /// Database path — the sync task writes its atomic rename here.
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+}
+
+impl GeoIpInner {
+    fn reload_inner(&self) {
         match self.path.metadata() {
             Ok(md) => {
                 let mtime = md
@@ -187,10 +228,13 @@ impl GeoIp {
         }
     }
 
-    /// Stat the path at most once per [`RELOAD_CHECK_SECS`]; reload
-    /// when the mtime moved. One `AtomicU64` load per request, one
-    /// stat per minute — the reader swap itself is lock-free.
-    fn maybe_reload(&self) {
+    /// Stat the path at most once per [`RELOAD_CHECK_SECS`]; when the
+    /// mtime moved, flag the change dirty and schedule a background
+    /// reload — the calling request answers from the previous reader
+    /// immediately instead of blocking on the ~100 MB read. One
+    /// `AtomicU64` load per request, one stat per minute — the
+    /// reader swap itself is lock-free.
+    fn maybe_reload(self: &Arc<Self>) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -213,16 +257,95 @@ impl GeoIp {
             .and_then(|md| md.modified().ok())
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs());
-        match (mtime, self.mtime_secs.load(Ordering::Relaxed)) {
-            (Some(m), cur) if m != cur => self.reload(),
-            (None, cur) if cur != u64::MAX => self.reload(),
-            _ => {}
+        let changed = match (mtime, self.mtime_secs.load(Ordering::Relaxed)) {
+            (Some(m), cur) => m != cur,
+            (None, cur) => cur != u64::MAX,
+        };
+        if changed {
+            self.reload_dirty.store(true, Ordering::SeqCst);
+            self.schedule_reload();
         }
     }
 
-    /// Database path — the sync task writes its atomic rename here.
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// Spawn the single background reload flight if none is running.
+    /// A second spawn attempt while one is in flight is a no-op: the
+    /// running loop re-reads `reload_dirty` and takes another pass.
+    fn schedule_reload(self: &Arc<Self>) {
+        if self
+            .reload_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let spawned = if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let inner = self.clone();
+            // `spawn_blocking` can panic if the runtime starts
+            // shutting down between `try_current` and here; recover
+            // so the in-flight flag is cleared below instead of
+            // sticking forever.
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                handle.spawn_blocking(move || run_background_reload_guarded(inner))
+            }))
+            .is_ok()
+        } else {
+            // No runtime on this thread (tests, embeddings): a plain
+            // scoped-by-Arc thread still keeps the read off the
+            // caller's thread.
+            let inner = self.clone();
+            std::thread::Builder::new()
+                .name("of-geoip-reload".to_string())
+                .spawn(move || run_background_reload_guarded(inner))
+                .is_ok()
+        };
+        if !spawned {
+            // `reload_dirty` stays set; the next throttle-expired
+            // check retries the schedule.
+            self.reload_in_flight.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+/// One background reload flight: reload once per dirty flagging, so
+/// a change landing mid-read is picked up by a second pass instead
+/// of being lost. The in-flight flag is released only when no dirty
+/// flag arrived after the last check; between the release and the
+/// recheck a concurrent `schedule_reload` may claim the flight and
+/// spawn its own pass — either way exactly one loop consumes the
+/// flag, and no wakeup is lost.
+fn run_background_reload(inner: Arc<GeoIpInner>) {
+    loop {
+        inner.reload_dirty.store(false, Ordering::SeqCst);
+        inner.reload_inner();
+        if inner.reload_dirty.load(Ordering::SeqCst) {
+            continue;
+        }
+        inner.reload_in_flight.store(false, Ordering::SeqCst);
+        if !inner.reload_dirty.load(Ordering::SeqCst) {
+            return;
+        }
+        if inner
+            .reload_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return; // another flight claimed it and will consume the flag
+        }
+        // We reclaimed the flight on this thread; loop for the pass.
+    }
+}
+
+/// `run_background_reload` with a panic guard: a panicking reload
+/// must not leave `reload_in_flight` stuck at true (which would
+/// disable background reloads for the process lifetime).
+fn run_background_reload_guarded(inner: Arc<GeoIpInner>) {
+    let guard = inner.clone();
+    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_background_reload(inner)
+    }))
+    .is_err()
+    {
+        guard.reload_in_flight.store(false, Ordering::SeqCst);
     }
 }
 
@@ -489,6 +612,68 @@ mod tests {
         assert!(geo
             .lookup(IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)))
             .is_none());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// Regression (#941): a database replaced out-of-band must not
+    /// make the noticing request block on the reload read. The
+    /// database path is a FIFO with no writer, so a synchronous
+    /// reload would block in `open` until a writer appears; the
+    /// lookup must instead return at once (previous reader: none)
+    /// while the background flight owns the blocked read.
+    #[cfg(unix)]
+    #[test]
+    fn detected_change_reloads_in_background_not_on_the_lookup() {
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("of-geoip-fifo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("fifo.mmdb");
+        // Open while the path is absent (reader `None`, mtime MAX),
+        // then replace it out-of-band with the FIFO.
+        let geo = GeoIp::open(path.clone());
+        let status = match std::process::Command::new("mkfifo").arg(&path).status() {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("skipping: mkfifo unavailable: {e}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        };
+        assert!(status.success(), "mkfifo failed: {status}");
+
+        // Expire the stat throttle so the next lookup notices.
+        geo.inner.checked_at.store(0, Ordering::Relaxed);
+        let ip = IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8));
+        let t0 = Instant::now();
+        assert!(geo.lookup(ip).is_none(), "previous (empty) reader serves");
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "lookup must not wait for the background reload: {:?}",
+            t0.elapsed()
+        );
+        assert!(
+            geo.inner.reload_in_flight.load(Ordering::SeqCst),
+            "a background reload flight owns the blocked read"
+        );
+
+        // Feed the FIFO garbage: the blocked open completes, the
+        // reload fails validation and keeps the previous reader.
+        let mut writer = std::fs::File::create(&path).unwrap();
+        writer.write_all(b"not an mmdb").unwrap();
+        drop(writer);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while geo.inner.reload_in_flight.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < deadline,
+                "background reload must finish once the FIFO unblocks"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(geo.lookup(ip).is_none());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_dir(&dir);
     }

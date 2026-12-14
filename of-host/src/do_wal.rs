@@ -918,15 +918,26 @@ impl DoWalReplicator {
             // is still requested (rate-limited) and count it as
             // uncovered. `wants_baseline` clears only when every
             // tracked db holds seq's anchor.
+            // The in-flight begin this commit concludes can no
+            // longer be rolled back to its prev label.
+            t.prev_seq_label = None;
             let mut uncovered = 0u64;
             for d in t.dbs.values_mut() {
-                // MIG-17d-r2: labels < the committed seq can never
-                // be rolled back — prune the byte-continuity map.
-                // (`lsn_by_seq` is deliberately NOT pruned: it feeds
-                // `dead_labels`, whose superset-of-emitted-labels
-                // semantic seals rediscovered stems — shrinking it
-                // would weaken that guard for zero benefit.)
+                // Labels < the committed seq can never be rolled
+                // back (rollback only undoes a failed in-flight
+                // begin, whose target is the last committed seq —
+                // retained here) and can never collide with a
+                // rediscovered tail, which starts at
+                // `labeled_seq >= seq_label >= seq` — the same
+                // rationale as the retired-stem prune above. Prune
+                // every per-seq map so a long-lived same-epoch tail
+                // does not grow them without bound across periodic
+                // snapshots. `dead_labels` (the reap-time superset)
+                // loses only labels no future emission can reach.
                 d.chain_bytes_by_seq.retain(|s, _| *s >= seq);
+                d.lsn_by_seq.retain(|s, _| *s >= seq);
+                d.anchor_written.retain(|s| *s >= seq);
+                d.sealed.retain(|s| *s >= seq);
                 if d.anchor_written.contains(&seq) {
                     d.needs_baseline = false;
                 } else {
@@ -2798,6 +2809,90 @@ mod r5_tests {
             at_ms: 0,
             kind: crate::do_placement_store::SnapKind::Periodic,
         }
+    }
+
+    /// Per-seq maps must not grow forever on a long-lived tail:
+    /// each commit prunes labels below the committed seq from
+    /// `lsn_by_seq`/`anchor_written`/`sealed` (and clears the
+    /// rollback target). The committed label's own `lsn_by_seq`
+    /// entry is written by the NEXT begin (which records the
+    /// outgoing label before switching), so a failed next begin
+    /// still rolls back onto it with its lsn continuity intact.
+    #[test]
+    fn committed_seq_prunes_per_seq_maps_and_clears_rollback_target() {
+        let dir = tmpdir("seqprune");
+        let cls = dir.join("cls");
+        std::fs::create_dir_all(&cls).unwrap();
+        let conn = mk_db(&cls, "obj1");
+        put(&conn, "a", "1");
+        let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+        let (_t, ck) = clock();
+        let rep = DoWalReplicator::new(cfg(), store.clone(), dir.join("tmp"), ck);
+        let sc = scope(cls.clone());
+        rep.start(&sc, 5, 0);
+        rep.tick(&sc.class_key);
+        for seq in [10u64, 20, 30] {
+            put(&conn, &format!("k{seq}"), "v");
+            rep.tick(&sc.class_key);
+            rep.on_snapshot_begin(&sc.class_key, seq);
+            rep.on_snapshot_image_taken(&sc.class_key, seq);
+            rep.on_snapshot_committed(&sc.class_key, seq);
+        }
+        {
+            let g = rep.inner.lock().unwrap();
+            let t = g.get(&sc.class_key).unwrap();
+            assert_eq!(t.prev_seq_label, None, "commit clears the rollback target");
+            assert_eq!(t.seq_label, 30);
+            let d = t.dbs.get("obj1").unwrap();
+            assert!(
+                d.lsn_by_seq.keys().all(|s| *s >= 30),
+                "lsn_by_seq pruned below the committed label: {:?}",
+                d.lsn_by_seq.keys().collect::<Vec<_>>()
+            );
+            assert_eq!(
+                d.anchor_written.iter().copied().collect::<Vec<_>>(),
+                vec![30],
+                "only the committed anchor remains"
+            );
+            assert!(
+                d.chain_bytes_by_seq.keys().all(|s| *s >= 30),
+                "chain_bytes_by_seq pruned: {:?}",
+                d.chain_bytes_by_seq.keys().collect::<Vec<_>>()
+            );
+            assert!(
+                d.sealed.iter().all(|s| *s >= 30),
+                "sealed pruned to the committed label: {:?}",
+                d.sealed
+            );
+        }
+        // The next failed begin still rolls back onto the committed
+        // label with its lsn continuity (not a reset to 1): begin(40)
+        // records label 30's lsn in `lsn_by_seq` before switching,
+        // and the rollback resumes it.
+        let lsn_at_30 = {
+            let g = rep.inner.lock().unwrap();
+            let d = g.get(&sc.class_key).unwrap().dbs.get("obj1").unwrap();
+            assert_eq!(d.labeled_seq, 30);
+            d.lsn
+        };
+        rep.on_snapshot_begin(&sc.class_key, 40);
+        rep.on_snapshot_failed(&sc.class_key);
+        let g = rep.inner.lock().unwrap();
+        let t = g.get(&sc.class_key).unwrap();
+        assert_eq!(t.seq_label, 30);
+        let d = t.dbs.get("obj1").unwrap();
+        assert_eq!(d.labeled_seq, 30);
+        assert_eq!(
+            d.lsn_by_seq.get(&30),
+            Some(&lsn_at_30),
+            "next begin re-recorded the committed label's lsn"
+        );
+        assert_eq!(
+            d.lsn, lsn_at_30,
+            "rollback resumes the committed label's lsn"
+        );
+        conn.close().ok();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// P0-1: pin acquire failure during image_taken → NO anchor,

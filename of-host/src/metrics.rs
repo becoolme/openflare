@@ -416,6 +416,16 @@ fn declare_all(r: &Registry) {
         "of_host_do_snapshots_total",
         "DO snapshot commit attempts by outcome (ok/failed/final/final-          failed/final-retry-failed/final-retried-ok/final-fenced/            final-exhausted/final-dir-missing).",
     );
+    r.declare_counter(
+        "of_host_do_replaced_backup_prune_failures_total",
+        "Replaced-backup generations skipped during pruning because \
+         removal or sizing failed (retried on the next rotation pass).",
+    );
+    r.declare_counter(
+        "of_host_do_restore_deadline_total",
+        "Snapshot restores aborted because the restore deadline passed \
+         during the download stage (local dir untouched).",
+    );
     r.declare_histogram(
         "of_host_do_snapshot_seconds",
         "DO snapshot commit wall time.",
@@ -1150,6 +1160,22 @@ mod tests {
             text.contains("# TYPE of_host_isolation_uid_refusals gauge"),
             "isolation refusal guard missing/wrong type"
         );
+    }
+
+    #[test]
+    fn do_prune_and_restore_deadline_series_are_exported() {
+        // The replaced-backup prune and the restore deadline record
+        // these names — undeclared they silently drop from /metrics.
+        let text = super::registry().render();
+        for name in [
+            "of_host_do_replaced_backup_prune_failures_total",
+            "of_host_do_restore_deadline_total",
+        ] {
+            assert!(
+                text.contains(&format!("# TYPE {name} counter")),
+                "{name} missing/wrong type in /metrics"
+            );
+        }
     }
 
     #[test]

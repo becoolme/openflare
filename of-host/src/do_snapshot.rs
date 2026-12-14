@@ -38,6 +38,11 @@ pub enum DoSnapOp {
     /// A stale-provenance hint collides with local data that cannot be
     /// proven stale. Neither serving nor replacing is provably safe.
     AmbiguousLocal(String),
+    /// The caller's restore deadline passed before the download
+    /// finished. The stage is discarded and the local dir is
+    /// untouched (the deadline is checked before `pre_place` and
+    /// before any placement), so the caller can retry cleanly.
+    Timeout,
 }
 
 impl std::fmt::Display for DoSnapOp {
@@ -49,6 +54,7 @@ impl std::fmt::Display for DoSnapOp {
             Self::Fenced => write!(f, "placement fenced"),
             Self::Corrupt(e) => write!(f, "corrupt: {e}"),
             Self::AmbiguousLocal(e) => write!(f, "ambiguous local data: {e}"),
+            Self::Timeout => write!(f, "restore deadline exceeded"),
         }
     }
 }
@@ -239,6 +245,26 @@ pub fn restore_snapshot(
     allow_replace: bool,
     pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
 ) -> Result<bool, DoSnapOp> {
+    restore_snapshot_with_deadline(store, snap, scope, allow_replace, pre_place, None)
+}
+
+/// [`restore_snapshot`] with a total deadline for the download
+/// stage: checked between files and again before verify/place, so
+/// a store degraded to a slow trickle aborts the restore at the
+/// deadline instead of pinning the caller (the switch pipeline's
+/// actor turn) indefinitely. Aborting is safe at every check
+/// point: the stage is discarded and `pre_place` has not run, so
+/// the local dir is untouched for the retry. A single in-flight
+/// `get_to_file` call cannot be interrupted — the deadline bounds
+/// the total across files, plus at most one file's transfer.
+pub fn restore_snapshot_with_deadline(
+    store: &Arc<dyn ObjectStore>,
+    snap: &SnapRef,
+    scope: &PlacementScope,
+    allow_replace: bool,
+    pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
+    deadline: Option<std::time::Instant>,
+) -> Result<bool, DoSnapOp> {
     let local_nonempty = scope.class_dir.exists()
         && std::fs::read_dir(&scope.class_dir)
             .map(|mut d| d.next().is_some())
@@ -338,7 +364,16 @@ pub fn restore_snapshot(
         .with_extension(crate::do_placement::RESTORE_STAGE_SUFFIX.trim_start_matches('.'));
     let _ = std::fs::remove_dir_all(&stage);
     std::fs::create_dir_all(&stage).map_err(DoSnapOp::Io)?;
-    let res = stage_and_place(store, snap, scope, &meta, &stage, local_nonempty, pre_place);
+    let res = stage_and_place(
+        store,
+        snap,
+        scope,
+        &meta,
+        &stage,
+        local_nonempty,
+        pre_place,
+        deadline,
+    );
     // The stage is a scratch copy — `place_verified` copies out of it
     // — so it never outlives the attempt, success or failure.
     let _ = std::fs::remove_dir_all(&stage);
@@ -459,6 +494,11 @@ fn remove_replaced_backup(scope: &PlacementScope, path: &Path) -> bool {
             true
         }
         Err(e) => {
+            crate::metrics::registry().inc(
+                "of_host_do_replaced_backup_prune_failures_total",
+                &[],
+                1.0,
+            );
             tracing::warn!(
                 tenant = %scope.tenant,
                 class_key = %scope.class_key,
@@ -481,23 +521,43 @@ fn prune_replaced_backups(
     keep: usize,
     max_total_bytes: u64,
 ) {
+    // Per-entry failures (a generation that became undeletable, an
+    // unreadable tree) must not abandon the whole rotation: every
+    // other generation is still attempted, and the loop stops only
+    // when no removable non-protected generation remains. Failed
+    // paths are remembered for this pass so the oldest-first scan
+    // cannot spin on the same entry.
+    let mut failed: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
     let mut entries = scan_replaced_backups(scope);
     while entries.len() > keep {
-        let Some(pos) = entries.iter().position(|(path, _)| path != protect) else {
+        let Some(pos) = entries
+            .iter()
+            .position(|(path, _)| path != protect && !failed.contains(path))
+        else {
             break;
         };
         let (path, _) = entries[pos].clone();
         if !remove_replaced_backup(scope, &path) {
-            return;
+            failed.insert(path);
+            continue;
         }
         entries.remove(pos);
     }
 
+    // Entries whose size cannot be read are skipped for the byte
+    // cap (logged + counted) instead of aborting it: the cap is
+    // judged over the readable generations, and the unreadable one
+    // is retried on the next rotation.
     let mut sized = Vec::with_capacity(entries.len());
     for (path, generation) in entries {
         match tree_size(&path) {
             Ok(size) => sized.push((path, generation, size)),
             Err(e) => {
+                crate::metrics::registry().inc(
+                    "of_host_do_replaced_backup_prune_failures_total",
+                    &[],
+                    1.0,
+                );
                 tracing::warn!(
                     tenant = %scope.tenant,
                     class_key = %scope.class_key,
@@ -505,7 +565,6 @@ fn prune_replaced_backups(
                     %e,
                     "do replaced-backup size cap skipped: backup size unreadable"
                 );
-                return;
             }
         }
     }
@@ -513,18 +572,31 @@ fn prune_replaced_backups(
         .iter()
         .fold(0u64, |acc, (_, _, size)| acc.saturating_add(*size));
     while sized.len() > 1 && total > max_total_bytes {
-        let Some(pos) = sized.iter().position(|(path, _, _)| path != protect) else {
+        let Some(pos) = sized
+            .iter()
+            .position(|(path, _, _)| path != protect && !failed.contains(path))
+        else {
             break;
         };
         let (path, _, size) = sized[pos].clone();
         if !remove_replaced_backup(scope, &path) {
-            return;
+            failed.insert(path);
+            continue;
         }
         sized.remove(pos);
         total = total.saturating_sub(size);
     }
 }
 
+fn check_restore_deadline(deadline: Option<std::time::Instant>) -> Result<(), DoSnapOp> {
+    if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+        crate::metrics::registry().inc("of_host_do_restore_deadline_total", &[], 1.0);
+        return Err(DoSnapOp::Timeout);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn stage_and_place(
     store: &Arc<dyn ObjectStore>,
     snap: &SnapRef,
@@ -533,8 +605,13 @@ fn stage_and_place(
     stage: &Path,
     local_nonempty: bool,
     pre_place: Option<&dyn Fn() -> std::io::Result<()>>,
+    deadline: Option<std::time::Instant>,
 ) -> Result<bool, DoSnapOp> {
     for f in &meta.files {
+        // Total deadline across the whole download, checked
+        // between files: a slow-trickle store must not pin the
+        // caller past its restore budget file after file.
+        check_restore_deadline(deadline)?;
         if !of_sql::do_snap::valid_relpath_pub(&f.path) {
             return Err(DoSnapOp::Corrupt(format!("unsafe path {}", f.path)));
         }
@@ -555,6 +632,10 @@ fn stage_and_place(
             )));
         }
     }
+    // Final check before verify/place (and therefore before
+    // `pre_place`): an overrun here still leaves the local dir
+    // untouched for the retry.
+    check_restore_deadline(deadline)?;
     do_snap::verify_snapshot_files(meta, stage).map_err(DoSnapOp::Snap)?;
     // 3. atomic install: place_verified copies stage → class_dir.
     //    Replacing keeps the old dir until the verified one lands —
@@ -1408,6 +1489,290 @@ mod tests {
         assert!(
             !is_inert_sidecar_file(dir, "b.sqlite-wal"),
             "an unreadable wal is never inert"
+        );
+    }
+
+    fn set_perm(path: &Path, mode: u32) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    /// True when `dir`'s permission bits actually deny file
+    /// creation. Root (and some CI containers) bypass permission
+    /// bits, which would make the undeletable/unreadable fixtures
+    /// below silently deletable — those tests skip instead.
+    fn write_denied(dir: &Path) -> bool {
+        match std::fs::File::create(dir.join(".probe")) {
+            Ok(_) => {
+                let _ = std::fs::remove_file(dir.join(".probe"));
+                false
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// An undeletable oldest generation (read-only tree) must not
+    /// abandon the count rotation: the other over-keep generations
+    /// are still removed, down to the keep bound.
+    #[test]
+    fn replaced_backup_count_rotation_continues_past_undeletable_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let scope = test_scope(tmp.path(), &key);
+        let broken = write_backup(tmp.path(), &key, "1-1", 1);
+        let sub = broken.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inner"), b"x").unwrap();
+        set_perm(&sub, 0o500);
+        set_perm(&broken, 0o500);
+        if !write_denied(&broken) {
+            // Permission bits are bypassed (e.g. running as root):
+            // the generation is in fact deletable, nothing to prove.
+            set_perm(&broken, 0o700);
+            set_perm(&sub, 0o700);
+            return;
+        }
+        let middle = write_backup(tmp.path(), &key, "1-2", 1);
+        let newer = write_backup(tmp.path(), &key, "1-3", 1);
+        let protect = write_backup(tmp.path(), &key, "1-4", 1);
+
+        prune_replaced_backups(&scope, &protect, 2, u64::MAX);
+        // Restore writability so the tempdir can clean up even if an
+        // assert below fails.
+        set_perm(&broken, 0o700);
+        set_perm(&sub, 0o700);
+
+        assert!(
+            broken.exists(),
+            "undeletable generation stays for the next pass"
+        );
+        assert!(
+            !middle.exists(),
+            "rotation continues past the broken generation"
+        );
+        assert!(
+            !newer.exists(),
+            "rotation reaches the keep bound despite the failure"
+        );
+        assert!(protect.exists());
+    }
+
+    /// A generation whose tree size cannot be read must not abort
+    /// the byte-cap loop: readable generations over the cap are
+    /// still pruned.
+    #[test]
+    fn replaced_backup_size_cap_continues_past_unreadable_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let scope = test_scope(tmp.path(), &key);
+        let unreadable = write_backup(tmp.path(), &key, "1-1", 10);
+        let sub = unreadable.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("inner"), b"x").unwrap();
+        set_perm(&sub, 0o000);
+        if !write_denied(&sub) {
+            set_perm(&sub, 0o700);
+            return;
+        }
+        let old = write_backup(tmp.path(), &key, "1-2", 80);
+        let protect = write_backup(tmp.path(), &key, "1-3", 80);
+
+        // keep=10 disables the count loop; cap=100 over the two
+        // readable generations (160 known bytes).
+        prune_replaced_backups(&scope, &protect, 10, 100);
+        set_perm(&sub, 0o700);
+
+        assert!(
+            !old.exists(),
+            "readable generation pruned to the cap despite unreadable sibling"
+        );
+        assert!(protect.exists());
+        assert!(
+            unreadable.exists(),
+            "unreadable generation is skipped, not deleted blind"
+        );
+    }
+
+    /// Restore deadline: a store that trickles (25ms per file)
+    /// against a 90ms total deadline aborts between files with
+    /// `Timeout`, places nothing, never runs `pre_place`, and
+    /// discards the stage — while the same restore with a generous
+    /// deadline succeeds. (90ms ≈ 3–4 files: enough slack that a
+    /// loaded runner cannot eat the whole budget before the first
+    /// between-files check, itself a `Timeout` abort.)
+    #[test]
+    fn restore_deadline_aborts_between_files_leaving_local_dir_untouched() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
+        use std::time::Duration as StdDuration;
+
+        struct SlowFileStore {
+            inner: of_objstore::MemoryStore,
+            calls: Arc<AtomicUsize>,
+            delay: StdDuration,
+        }
+        #[async_trait::async_trait]
+        impl ObjectStore for SlowFileStore {
+            async fn get(
+                &self,
+                k: &str,
+            ) -> Result<Option<of_objstore::StoredObject>, of_objstore::StoreError> {
+                self.inner.get(k).await
+            }
+            async fn head(
+                &self,
+                k: &str,
+            ) -> Result<Option<of_objstore::ObjectMeta>, of_objstore::StoreError> {
+                self.inner.head(k).await
+            }
+            async fn put_if_none_match(
+                &self,
+                k: &str,
+                b: &[u8],
+            ) -> Result<String, of_objstore::StoreError> {
+                self.inner.put_if_none_match(k, b).await
+            }
+            async fn put_if_match(
+                &self,
+                k: &str,
+                e: &str,
+                b: &[u8],
+            ) -> Result<String, of_objstore::StoreError> {
+                self.inner.put_if_match(k, e, b).await
+            }
+            async fn put(&self, k: &str, b: &[u8]) -> Result<String, of_objstore::StoreError> {
+                self.inner.put(k, b).await
+            }
+            async fn list(
+                &self,
+                p: &str,
+            ) -> Result<of_objstore::ListPage, of_objstore::StoreError> {
+                self.inner.list(p).await
+            }
+            async fn delete(&self, k: &str) -> Result<(), of_objstore::StoreError> {
+                self.inner.delete(k).await
+            }
+            async fn get_to_file(
+                &self,
+                k: &str,
+                dest: &Path,
+            ) -> Result<Option<of_objstore::FileGetOutcome>, of_objstore::StoreError> {
+                self.calls.fetch_add(1, AtomicOrdering::SeqCst);
+                std::thread::sleep(self.delay);
+                self.inner.get_to_file(k, dest).await
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let key = "a".repeat(64);
+        let scope = test_scope(tmp.path(), &key);
+        let epoch = 3;
+        let seq = 9;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let store: Arc<dyn ObjectStore> = Arc::new(SlowFileStore {
+            inner: of_objstore::MemoryStore::new(),
+            calls: calls.clone(),
+            delay: StdDuration::from_millis(25),
+        });
+        let mut files = Vec::new();
+        let mut total_bytes = 0u64;
+        for i in 0..8 {
+            let path = format!("f{i}.txt");
+            let body = format!("content-{i}");
+            let sha = {
+                use sha2::{Digest, Sha256};
+                Sha256::digest(body.as_bytes())
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect()
+            };
+            total_bytes += body.len() as u64;
+            files.push(do_snap::SnapFile {
+                path: path.clone(),
+                sha256: sha,
+                size: body.len() as u64,
+                sqlite: false,
+            });
+            of_objstore::block_on_store(
+                store.put(&snap_file_key(&key, epoch, seq, &path), body.as_bytes()),
+            )
+            .unwrap();
+        }
+        let meta = SnapshotMeta {
+            v: 1,
+            created_ms: 0,
+            epoch,
+            seq,
+            files,
+        };
+        let snap = SnapRef {
+            manifest_key: snap_manifest_key(&key, epoch, seq),
+            epoch,
+            seq,
+            files: 8,
+            bytes: total_bytes,
+            at_ms: 0,
+            kind: crate::do_placement_store::SnapKind::Periodic,
+        };
+        of_objstore::block_on_store(
+            store.put(&snap.manifest_key, &serde_json::to_vec(&meta).unwrap()),
+        )
+        .unwrap();
+
+        let placed = Arc::new(AtomicBool::new(false));
+        let placed2 = placed.clone();
+        let hook = move || {
+            placed2.store(true, AtomicOrdering::SeqCst);
+            Ok(())
+        };
+        let deadline = std::time::Instant::now() + StdDuration::from_millis(90);
+        let err = restore_snapshot_with_deadline(
+            &store,
+            &snap,
+            &scope,
+            false,
+            Some(&hook as &dyn Fn() -> std::io::Result<()>),
+            Some(deadline),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, DoSnapOp::Timeout),
+            "expired deadline must abort with Timeout, got {err:?}"
+        );
+        let calls_at_abort = calls.load(AtomicOrdering::SeqCst);
+        assert!(
+            calls_at_abort >= 1 && calls_at_abort < 8,
+            "download must stop between files, not fetch all 8: {calls_at_abort} calls"
+        );
+        assert!(
+            !placed.load(AtomicOrdering::SeqCst),
+            "pre_place must not run on abort"
+        );
+        assert!(!scope.class_dir.exists(), "local dir untouched on abort");
+        assert!(
+            !tmp.path().join(format!("{key}.restore-tmp")).exists(),
+            "stage discarded on abort"
+        );
+
+        // Same store, generous deadline: the restore completes.
+        let placed3 = placed.clone();
+        let hook2 = move || {
+            placed3.store(true, AtomicOrdering::SeqCst);
+            Ok(())
+        };
+        let far = std::time::Instant::now() + StdDuration::from_secs(60);
+        assert!(restore_snapshot_with_deadline(
+            &store,
+            &snap,
+            &scope,
+            false,
+            Some(&hook2 as &dyn Fn() -> std::io::Result<()>),
+            Some(far),
+        )
+        .unwrap());
+        assert!(placed.load(AtomicOrdering::SeqCst));
+        assert_eq!(
+            std::fs::read_to_string(scope.class_dir.join("f3.txt")).unwrap(),
+            "content-3"
         );
     }
 }
