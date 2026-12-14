@@ -259,3 +259,32 @@ fn native_of_toml_stays_unbundled_without_bundle_key() {
     assert_eq!(names, vec!["helper.js".to_string(), "index.js".to_string()]);
     let _ = fs::remove_dir_all(&d);
 }
+
+#[test]
+fn hidden_rule_typed_import_fails_closed() {
+    let d = dir("hidden-rule");
+    fs::create_dir_all(d.join(".of/keys")).unwrap();
+    fs::write(d.join(".of/keys/signing.seed"), b"ED25519-SEED").unwrap();
+    fs::write(
+        d.join("wrangler.toml"),
+        "name = \"w\"\nmain = \"index.js\"\ncompatibility_date = \"2026-01-01\"\nrules = [{type = \"Text\", globs = [\"**/*.seed\"]}]\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("index.js"),
+        "import seed from './.of/keys/signing.seed';\nexport default { fetch() { return new Response(seed) } };\n",
+    )
+    .unwrap();
+    let err = match gather_dir_for_env(&d, None) {
+        Ok(g) => panic!(
+            "hidden signing seed must never enter the bundle: {:?}",
+            g.files.keys().collect::<Vec<_>>()
+        ),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("hidden module path"),
+        "unexpected error: {err}"
+    );
+    let _ = fs::remove_dir_all(&d);
+}

@@ -24,6 +24,8 @@ use rolldown_common::{ImportKind, ModuleType, Output, ResolvedExternal};
 mod spec;
 #[path = "../../of-local/src/glob.rs"]
 mod glob;
+#[path = "../../of-local/src/module_path.rs"]
+mod module_path;
 mod unenv;
 
 use spec::{BundleSpec, BundledSpec, BundleOutcome};
@@ -301,6 +303,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     let rule_prefix = spec.rule_prefix.clone();
     let rule_globs: Arc<Vec<String>> = Arc::new(spec.rule_globs.clone());
     let globs = rule_globs.clone();
+    let dot_roots: Arc<Vec<String>> = Arc::new(module_path::dot_roots_for_main(&spec.entry));
     let date = spec.opts.compatibility_date.as_str();
     let flags = &spec.opts.compatibility_flags;
     let (nodejs_by_date, nodejs_v2) = unenv::nodejs_compat(date, flags);
@@ -319,6 +322,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     };
     let vendor_dir = unenv_ctx.as_ref().map(|u| u.root.clone());
     let root_cb = root_c.clone();
+    let dot_roots_cb = dot_roots.clone();
     let is_rule = move |rel: &str| -> bool {
         // Rule globs evaluate the module-root-relative path, but a
         // rule file can escape the module root (`../index_bg.wasm`
@@ -337,6 +341,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
         let tr = tr.clone();
         let rule = rule.clone();
         let root_cb = root_cb.clone();
+        let dot_roots = dot_roots_cb.clone();
         Box::pin(async move {
             // Runtime built-ins are decided by `RuntimeBuiltins`,
             // which sees the import kind (this hook does not).
@@ -380,6 +385,13 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
             let Some(rel) = rel_norm(&root_cb, &abs) else {
                 return Ok(false);
             };
+            // The module scan never enters hidden trees outside the
+            // framework root `main` opened. Fail instead of returning
+            // `Ok(false)`: non-external would let rolldown read and
+            // inline the same file.
+            if !module_path::dot_file_path_allowed(&rel, dot_roots.as_slice()) {
+                return Err(anyhow::anyhow!("hidden module path forbidden"));
+            }
             if !rule(&rel) {
                 return Ok(false);
             }
@@ -1043,5 +1055,66 @@ mod tests {
         assert!(!src.contains("globalThis[\"process\"]"), "{src}");
         // npm shims apply regardless of date (wrangler parity).
         assert!(!src.contains("from \"node-fetch\""), "{src}");
+    }
+
+    #[test]
+    fn main_dot_root_can_use_hidden_build_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".open-next/.build")).unwrap();
+        fs::write(dir.path().join(".open-next/.build/data.txt"), "framework data").unwrap();
+        fs::write(
+            dir.path().join(".open-next/worker.js"),
+            "import text from './.build/data.txt';\nexport default { fetch() { return new Response(text) } };",
+        )
+        .unwrap();
+        let spec = BundleSpec {
+            root: dir.path().to_string_lossy().into_owned(),
+            entry: ".open-next/worker.js".into(),
+            main_dir: ".open-next".into(),
+            rule_prefix: ".open-next/".into(),
+            rule_globs: vec!["**/*.txt".to_string()],
+            opts: BundleOptsSpec::default(),
+        };
+        let b = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(&spec))
+            .unwrap();
+        assert!(
+            b.externals
+                .iter()
+                .any(|(_, rel)| rel == ".open-next/.build/data.txt"),
+            "{:?}",
+            b.externals
+        );
+    }
+
+    #[test]
+    fn hidden_rule_external_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".of/keys")).unwrap();
+        fs::write(dir.path().join(".of/keys/signing.seed"), b"ED25519-SEED").unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import seed from './.of/keys/signing.seed';\nexport default { fetch() { return new Response(seed) } };",
+        )
+        .unwrap();
+        let spec = BundleSpec {
+            root: dir.path().to_string_lossy().into_owned(),
+            entry: "index.js".into(),
+            main_dir: "".into(),
+            rule_prefix: String::new(),
+            rule_globs: vec!["**/*.seed".to_string()],
+            opts: BundleOptsSpec::default(),
+        };
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(&spec))
+            .err()
+            .expect("a hidden rule-typed import must fail closed");
+        assert!(err.contains("hidden module path"), "{err}");
     }
 }
