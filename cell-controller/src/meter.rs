@@ -10,10 +10,20 @@
 //! - **Delta, not cumulative**: counters are process-local and reset on
 //!   of-host restart. A sample lower than the previous one is treated as a
 //!   reset and its full value becomes the delta; otherwise `new - old`.
+//! - **First scrape is baseline-only** (issue #958): a fresh shipper has no
+//!   previous sample for a pod, so the first scrape only establishes the
+//!   baseline and emits nothing — the pod's lifetime counters must never
+//!   be re-billed as one giant window after a controller restart.
 //! - **Commit-on-push**: the previous sample is only advanced after the
-//!   control plane accepts the batch. A failed push replays the same delta on
-//!   the next tick with the SAME `(bootId, seq)`; the control plane dedupes by
-//!   that key, so a partially-delivered tick can never double count.
+//!   control plane accepts the batch. A failed push keeps the whole
+//!   pending batch per pod and replays it byte-identical (same entries,
+//!   same `(bootId, seq)`) on the next tick; the control plane dedupes
+//!   by that key, so a partially-delivered tick can never double count.
+//! - **Unique seq allocation** (issue #959): `seq` is drawn from one
+//!   monotonic allocator at batch-build time and never reused for
+//!   different data — a failed push for pod A can therefore never
+//!   squat on the `(bootId, seq)` key pod B's batch needs. Reuse
+//!   happens only for the identical pending batch being retried.
 //! - **Bounded**: one scrape + one push per pod per tick, body capped, no
 //!   unbounded retry queue. Scrape/push failures only move counters.
 //! - **Fail soft**: nothing here touches the tenant request path.
@@ -200,7 +210,7 @@ pub struct WorkerUsage {
     pub errors: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeterEntry {
     pub worker_id: String,
@@ -212,7 +222,7 @@ pub struct MeterEntry {
     pub errors: u64,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeterBatch {
     pub schema_version: u32,
@@ -447,6 +457,17 @@ pub struct TickResult {
     pub pushed: bool,
 }
 
+/// A built batch whose push has not been accepted yet (issue #959).
+/// Retried byte-identical — same entries, same `(bootId, seq)` — so
+/// the control-plane dedupe key still matches the original attempt;
+/// `current` is the scrape snapshot the batch's deltas were computed
+/// against and becomes the baseline only when the retry lands.
+#[derive(Clone)]
+struct PendingBatch {
+    batch: MeterBatch,
+    current: BTreeMap<String, f64>,
+}
+
 /// Per-pod delta shipper with commit-on-push semantics.
 pub struct MeterShipper<S: MeterSource, K: MeterSink> {
     source: S,
@@ -454,7 +475,11 @@ pub struct MeterShipper<S: MeterSource, K: MeterSink> {
     pods: Vec<String>,
     prev: BTreeMap<String, BTreeMap<String, f64>>,
     boot_id: String,
-    seq: u64,
+    /// Monotonic seq allocator (issue #959): drawn once per built
+    /// batch and never reused for different data — across pods or
+    /// across attempts. Entries stay in `pending` until accepted.
+    next_seq: u64,
+    pending: BTreeMap<String, PendingBatch>,
 }
 
 impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
@@ -465,15 +490,45 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
             pods,
             prev: BTreeMap::new(),
             boot_id,
-            seq: 0,
+            next_seq: 0,
+            pending: BTreeMap::new(),
         }
     }
 
     /// Scrape every pod, push one batch per pod that produced deltas. The
-    /// previous sample and `seq` advance only after a successful push.
+    /// previous sample advances only after a successful push; a batch
+    /// that failed (or whose acceptance is ambiguous) stays pending
+    /// per pod and is retried byte-identical before any fresher delta
+    /// for that pod is built (issue #959).
     pub async fn tick(&mut self, window_start_ms: i64, window_end_ms: i64) -> TickResult {
         let mut result = TickResult::default();
         for pod in self.pods.clone() {
+            // Issue #959: land this pod's pending batch FIRST. The
+            // retry carries the identical entries and (bootId, seq),
+            // so a control plane that actually accepted the original
+            // attempt dedupes it — and on acceptance the baseline
+            // advances to the pending snapshot, keeping the fresh
+            // scrape below an exact incremental delta.
+            if let Some(pending) = self.pending.get(&pod).cloned() {
+                match self.sink.push(&pending.batch).await {
+                    Ok(()) => {
+                        self.prev.insert(pod.clone(), pending.current);
+                        self.pending.remove(&pod);
+                        result.entries += pending.batch.entries.len();
+                        result.pushed = true;
+                        crate::metrics::meter_event("pushed", pending.batch.entries.len());
+                    }
+                    Err(e) => {
+                        // Keep the pending batch untouched: same
+                        // entries, same seq, next tick. This pod's
+                        // fresh counters keep accumulating into the
+                        // delta computed once the pending batch lands.
+                        tracing::warn!(pod = %pod, error = %e, "meter pending push retry failed");
+                        crate::metrics::meter_event("push_failed", 0);
+                        continue;
+                    }
+                }
+            }
             let samples = match self.source.scrape(&pod).await {
                 Ok(s) => s,
                 Err(e) => {
@@ -485,6 +540,11 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
             };
             result.scraped += 1;
 
+            // Issue #958: no baseline for this pod yet (fresh shipper,
+            // e.g. after a controller restart while pods kept running)
+            // — this scrape only establishes the baseline. Emitting
+            // `full - 0` here would re-bill the pod's whole lifetime.
+            let has_baseline = self.prev.contains_key(&pod);
             let prev = self.prev.get(&pod).cloned().unwrap_or_default();
             let mut current = BTreeMap::new();
             let mut usage: BTreeMap<String, WorkerUsage> = BTreeMap::new();
@@ -503,6 +563,9 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
                     overflow_dropped += 1;
                     continue;
                 }
+                if !has_baseline {
+                    continue;
+                }
                 let old = prev.get(&key).copied().unwrap_or(0.0);
                 let delta = if sample.value >= old {
                     sample.value - old
@@ -516,7 +579,8 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
                 crate::metrics::meter_overflow_dropped(overflow_dropped);
             }
             if usage.is_empty() {
-                // No deltas: advance the baseline without pushing.
+                // No deltas (including the baseline-only first
+                // scrape): advance the baseline without pushing.
                 self.prev.insert(pod.clone(), current);
                 continue;
             }
@@ -534,7 +598,12 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
                 })
                 .collect();
 
-            let seq = self.seq + 1;
+            // Issue #959: allocate from the monotonic allocator NOW
+            // and never hand this seq to different data again. The
+            // pending entry below is the only reuse path, and it
+            // replays the identical batch.
+            self.next_seq = self.next_seq.saturating_add(1);
+            let seq = self.next_seq;
             let batch = MeterBatch {
                 schema_version: 1,
                 pod_id: pod.clone(),
@@ -544,18 +613,25 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
                 window_end: rfc3339_ms(window_end_ms),
                 entries,
             };
+            self.pending.insert(
+                pod.clone(),
+                PendingBatch {
+                    batch: batch.clone(),
+                    current: current.clone(),
+                },
+            );
             match self.sink.push(&batch).await {
                 Ok(()) => {
                     // Commit: the same deltas must never be pushed again.
                     self.prev.insert(pod.clone(), current);
-                    self.seq = seq;
+                    self.pending.remove(&pod);
                     result.entries += batch.entries.len();
                     result.pushed = true;
                     crate::metrics::meter_event("pushed", batch.entries.len());
                 }
                 Err(e) => {
-                    // Keep the old baseline and seq: the next tick re-sends the
-                    // same (larger) delta with the same idempotency key.
+                    // Pending batch stays for an identical retry next
+                    // tick; the baseline does not advance.
                     tracing::warn!(pod = %pod, error = %e, "meter push failed");
                     crate::metrics::meter_event("push_failed", 0);
                 }
@@ -631,53 +707,52 @@ of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
     }
 
     struct FakeSource {
-        samples: Mutex<Vec<Vec<Sample>>>,
+        samples: Mutex<BTreeMap<String, Vec<Vec<Sample>>>>,
+    }
+
+    fn fake_source(pods: Vec<(&str, Vec<Vec<Sample>>)>) -> FakeSource {
+        FakeSource {
+            samples: Mutex::new(
+                pods.into_iter()
+                    .map(|(pod, v)| (pod.to_string(), v))
+                    .collect(),
+            ),
+        }
     }
 
     #[async_trait]
     impl MeterSource for FakeSource {
-        async fn scrape(&self, _pod: &str) -> Result<Vec<Sample>, String> {
+        async fn scrape(&self, pod: &str) -> Result<Vec<Sample>, String> {
             let mut g = self.samples.lock().unwrap();
-            if g.is_empty() {
-                Ok(vec![])
-            } else {
-                Ok(g.remove(0))
+            match g.get_mut(pod) {
+                Some(queue) if !queue.is_empty() => Ok(queue.remove(0)),
+                _ => Ok(vec![]),
             }
         }
     }
 
     struct FakeSink {
         fail: Mutex<bool>,
+        fail_pods: Mutex<std::collections::BTreeSet<String>>,
         batches: Mutex<Vec<MeterBatch>>,
+    }
+
+    fn fake_sink() -> FakeSink {
+        FakeSink {
+            fail: Mutex::new(false),
+            fail_pods: Mutex::new(std::collections::BTreeSet::new()),
+            batches: Mutex::new(vec![]),
+        }
     }
 
     #[async_trait]
     impl MeterSink for FakeSink {
         async fn push(&self, batch: &MeterBatch) -> Result<(), String> {
-            if *self.fail.lock().unwrap() {
+            if *self.fail.lock().unwrap() || self.fail_pods.lock().unwrap().contains(&batch.pod_id)
+            {
                 return Err("down".into());
             }
-            self.batches.lock().unwrap().push(MeterBatch {
-                schema_version: batch.schema_version,
-                pod_id: batch.pod_id.clone(),
-                boot_id: batch.boot_id.clone(),
-                seq: batch.seq,
-                window_start: batch.window_start.clone(),
-                window_end: batch.window_end.clone(),
-                entries: batch
-                    .entries
-                    .iter()
-                    .map(|e| MeterEntry {
-                        worker_id: e.worker_id.clone(),
-                        requests: e.requests,
-                        request_bytes: e.request_bytes,
-                        response_bytes: e.response_bytes,
-                        subrequests: e.subrequests.clone(),
-                        cron_invocations: e.cron_invocations,
-                        errors: e.errors,
-                    })
-                    .collect(),
-            });
+            self.batches.lock().unwrap().push(batch.clone());
             Ok(())
         }
     }
@@ -691,65 +766,156 @@ of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
     }
 
     #[tokio::test]
-    async fn first_scrape_sends_full_value_then_only_the_delta() {
-        let src = FakeSource {
-            samples: Mutex::new(vec![vec![sample("w1", 10.0)], vec![sample("w1", 14.0)]]),
-        };
-        let sink = FakeSink {
-            fail: Mutex::new(false),
-            batches: Mutex::new(vec![]),
-        };
-        let mut shipper = MeterShipper::new(src, sink, vec!["p1".into()], "boot".into());
+    async fn first_scrape_is_baseline_only_then_sends_the_delta() {
+        // Issue #958: a fresh shipper must NOT bill the pod's lifetime
+        // counters. The first scrape only establishes the baseline;
+        // usage is billed from the second scrape on, as deltas.
+        let src = fake_source(vec![(
+            "p1",
+            vec![vec![sample("w1", 10.0)], vec![sample("w1", 14.0)]],
+        )]);
+        let mut shipper = MeterShipper::new(src, fake_sink(), vec!["p1".into()], "boot".into());
         let r1 = shipper.tick(0, 1000).await;
-        assert!(r1.pushed);
-        let r2 = shipper.tick(1000, 2000).await;
-        assert!(r2.pushed);
-        let batches = shipper.sink.batches.lock().unwrap();
-        assert_eq!(batches.len(), 2);
-        assert_eq!(batches[0].entries[0].requests, 10);
-        assert_eq!(batches[1].entries[0].requests, 4);
-        assert_eq!(batches[1].seq, 2);
-    }
-
-    #[tokio::test]
-    async fn counter_reset_sends_the_new_value_once() {
-        let src = FakeSource {
-            samples: Mutex::new(vec![vec![sample("w1", 50.0)], vec![sample("w1", 3.0)]]),
-        };
-        let sink = FakeSink {
-            fail: Mutex::new(false),
-            batches: Mutex::new(vec![]),
-        };
-        let mut shipper = MeterShipper::new(src, sink, vec!["p1".into()], "boot".into());
-        shipper.tick(0, 1000).await;
-        shipper.tick(1000, 2000).await;
-        let batches = shipper.sink.batches.lock().unwrap();
-        assert_eq!(batches[0].entries[0].requests, 50);
-        assert_eq!(batches[1].entries[0].requests, 3);
-    }
-
-    #[tokio::test]
-    async fn failed_push_keeps_baseline_and_seq_for_replay() {
-        let src = FakeSource {
-            samples: Mutex::new(vec![vec![sample("w1", 10.0)], vec![sample("w1", 10.0)]]),
-        };
-        let sink = FakeSink {
-            fail: Mutex::new(true),
-            batches: Mutex::new(vec![]),
-        };
-        let mut shipper = MeterShipper::new(src, sink, vec!["p1".into()], "boot".into());
-        let r1 = shipper.tick(0, 1000).await;
-        assert!(!r1.pushed);
-        // First scrape delivered 10 but the push failed; the second scrape is
-        // identical, so replaying with the unchanged baseline still yields 10.
-        *shipper.sink.fail.lock().unwrap() = false;
+        assert!(!r1.pushed, "first scrape is baseline-only");
+        assert!(shipper.sink.batches.lock().unwrap().is_empty());
         let r2 = shipper.tick(1000, 2000).await;
         assert!(r2.pushed);
         let batches = shipper.sink.batches.lock().unwrap();
         assert_eq!(batches.len(), 1);
-        assert_eq!(batches[0].entries[0].requests, 10);
-        // seq never advanced across the failure, so the retry is idempotent.
+        assert_eq!(batches[0].entries[0].requests, 4);
         assert_eq!(batches[0].seq, 1);
+    }
+
+    #[tokio::test]
+    async fn counter_reset_sends_the_new_value_once() {
+        let src = fake_source(vec![(
+            "p1",
+            vec![vec![sample("w1", 50.0)], vec![sample("w1", 3.0)]],
+        )]);
+        let mut shipper = MeterShipper::new(src, fake_sink(), vec!["p1".into()], "boot".into());
+        shipper.tick(0, 1000).await; // baseline 50 (not billed)
+        shipper.tick(1000, 2000).await;
+        let batches = shipper.sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].entries[0].requests, 3);
+    }
+
+    #[tokio::test]
+    async fn failed_push_replays_identical_pending_batch() {
+        // Baseline 10; tick 2 builds delta 5 (15) but the push fails;
+        // tick 3 replays the IDENTICAL pending batch — same entries,
+        // same (bootId, seq) — so control-plane dedupe still matches.
+        let src = fake_source(vec![(
+            "p1",
+            vec![
+                vec![sample("w1", 10.0)],
+                vec![sample("w1", 15.0)],
+                vec![sample("w1", 15.0)],
+            ],
+        )]);
+        let mut shipper = MeterShipper::new(src, fake_sink(), vec!["p1".into()], "boot".into());
+        shipper.tick(0, 1000).await; // baseline
+        *shipper.sink.fail.lock().unwrap() = true;
+        let r2 = shipper.tick(1000, 2000).await;
+        assert!(!r2.pushed);
+        assert!(shipper.sink.batches.lock().unwrap().is_empty());
+        *shipper.sink.fail.lock().unwrap() = false;
+        let r3 = shipper.tick(2000, 3000).await;
+        assert!(r3.pushed);
+        let batches = shipper.sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].entries[0].requests, 5);
+        assert_eq!(batches[0].seq, 1);
+    }
+
+    #[tokio::test]
+    async fn pending_retry_then_fresh_delta_in_same_tick() {
+        // Counters keep growing while a push is failing. When the
+        // pending batch finally lands, the same tick bills only the
+        // increment since the pending snapshot — nothing lost, and
+        // the fresh batch gets the NEXT seq (never the pending one).
+        let src = fake_source(vec![(
+            "p1",
+            vec![
+                vec![sample("w1", 10.0)],
+                vec![sample("w1", 15.0)],
+                vec![sample("w1", 20.0)],
+            ],
+        )]);
+        let mut shipper = MeterShipper::new(src, fake_sink(), vec!["p1".into()], "boot".into());
+        shipper.tick(0, 1000).await; // baseline 10
+        *shipper.sink.fail.lock().unwrap() = true;
+        shipper.tick(1000, 2000).await; // builds 5 @seq1, push fails
+        *shipper.sink.fail.lock().unwrap() = false;
+        shipper.tick(2000, 3000).await; // retry 5 @seq1, then fresh 5 @seq2
+        let batches = shipper.sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0].entries[0].requests, 5);
+        assert_eq!(batches[0].seq, 1);
+        assert_eq!(batches[1].entries[0].requests, 5);
+        assert_eq!(batches[1].seq, 2);
+    }
+
+    #[tokio::test]
+    async fn failed_push_for_one_pod_never_reuses_its_seq_for_another() {
+        // Issue #959 regression: pod A's push fails (ambiguously),
+        // pod B builds its batch in the same tick. B must NOT be
+        // handed A's seq — the control plane dedupes by (bootId, seq)
+        // without the pod, so B would be dropped as a replay.
+        let src = fake_source(vec![
+            (
+                "p1",
+                vec![
+                    vec![sample("w1", 10.0)],
+                    vec![sample("w1", 20.0)],
+                    vec![sample("w1", 20.0)],
+                ],
+            ),
+            (
+                "p2",
+                vec![
+                    vec![sample("w1", 5.0)],
+                    vec![sample("w1", 30.0)],
+                    vec![sample("w1", 30.0)],
+                ],
+            ),
+        ]);
+        let mut shipper = MeterShipper::new(
+            src,
+            fake_sink(),
+            vec!["p1".into(), "p2".into()],
+            "boot".into(),
+        );
+        shipper.tick(0, 1000).await; // baselines for both pods
+        shipper
+            .sink
+            .fail_pods
+            .lock()
+            .unwrap()
+            .insert("p1".to_string());
+        let r2 = shipper.tick(1000, 2000).await;
+        assert!(r2.pushed, "p2 still pushes");
+        {
+            let batches = shipper.sink.batches.lock().unwrap();
+            assert_eq!(batches.len(), 1);
+            assert_eq!(batches[0].pod_id, "p2");
+            assert_eq!(batches[0].entries[0].requests, 25);
+            assert_ne!(
+                batches[0].seq, 1,
+                "p1 allocated seq 1 first; p2 must differ"
+            );
+        }
+        shipper.sink.fail_pods.lock().unwrap().clear();
+        shipper.tick(2000, 3000).await; // p1 pending retry lands
+        let batches = shipper.sink.batches.lock().unwrap();
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[1].pod_id, "p1");
+        assert_eq!(batches[1].entries[0].requests, 10);
+        assert_eq!(batches[1].seq, 1);
+        assert_ne!(
+            batches[0].seq, batches[1].seq,
+            "no seq ever shared across pods"
+        );
     }
 
     #[tokio::test]
@@ -759,30 +925,30 @@ of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
             labels: BTreeMap::from([("worker_id".to_string(), "_overflow".to_string())]),
             value: 9.0,
         };
-        let src = FakeSource {
-            samples: Mutex::new(vec![
+        let src = fake_source(vec![(
+            "p1",
+            vec![
                 vec![sample("w1", 4.0), overflow.clone()],
-                vec![sample("w1", 4.0), overflow],
-            ]),
-        };
-        let sink = FakeSink {
-            fail: Mutex::new(false),
-            batches: Mutex::new(vec![]),
-        };
-        let mut shipper = MeterShipper::new(src, sink, vec!["p1".into()], "boot".into());
+                vec![sample("w1", 9.0), overflow.clone()],
+                vec![sample("w1", 9.0), overflow],
+            ],
+        )]);
+        let mut shipper = MeterShipper::new(src, fake_sink(), vec!["p1".into()], "boot".into());
 
         let r1 = shipper.tick(0, 1_000).await;
-        assert!(r1.pushed);
+        assert!(!r1.pushed, "first scrape is baseline-only (issue #958)");
+        let r2 = shipper.tick(1_000, 2_000).await;
+        assert!(r2.pushed);
         {
             let batches = shipper.sink.batches.lock().unwrap();
             assert_eq!(batches.len(), 1);
             assert_eq!(batches[0].entries.len(), 1);
             assert_eq!(batches[0].entries[0].worker_id, "w1");
-            assert_eq!(batches[0].entries[0].requests, 4);
+            assert_eq!(batches[0].entries[0].requests, 5);
         }
         // Same counters next tick: the overflow baseline advanced, so nothing
         // is re-reported and no push happens.
-        let r2 = shipper.tick(1_000, 2_000).await;
-        assert!(!r2.pushed);
+        let r3 = shipper.tick(2_000, 3_000).await;
+        assert!(!r3.pushed);
     }
 }
