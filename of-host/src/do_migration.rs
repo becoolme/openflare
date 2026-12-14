@@ -219,8 +219,14 @@ impl Migrator {
     /// epoch numbering). `freeze_notify` runs right after the fence
     /// CAS lands — the local path uses it to stop the writer
     /// immediately instead of waiting out a renew cadence (P0-2).
-    /// On any failure BEFORE commit the caller may `rollback_source`;
-    /// after commit the snapshot IS the restore baseline.
+    /// On any failure AFTER the fence CAS lands but BEFORE commit,
+    /// `migrate` best-effort rolls the fence back itself (guarded
+    /// release + source re-acquire at epoch+1, issue #886) and
+    /// returns the ORIGINAL error — a failed migration must never
+    /// wedge the class behind its dead-marker reservation until
+    /// `reserve_until_ms` lapses. Failures before the fence CAS
+    /// (precondition / fence errors) touch nothing. After commit
+    /// the snapshot IS the restore baseline.
     pub fn migrate(
         &self,
         scope: &PlacementScope,
@@ -258,23 +264,131 @@ impl Migrator {
         let epoch = rec.epoch;
         freeze_notify();
         let deadline = t0 + self.stage_timeout;
-        self.wait_writer_dead(alive, deadline)?;
-        let seq = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-        let snap = self.snapshot_commit(
-            scope,
-            epoch,
-            seq,
-            crate::do_placement_store::SnapKind::Final,
-        )?;
-        Ok(MigrationOutcome {
-            stage: MigStage::Committed,
-            fenced_epoch: epoch,
-            snapshot: Some(snap),
-            freeze_ms: t0.elapsed().as_millis() as u64,
-        })
+        // The fence CAS has landed: the class is now a dead-marker
+        // reserved for `reserved_for`, and the local writer has been
+        // told to stop. Any failure from here to commit must roll
+        // that fence back before returning (issue #886) — otherwise
+        // every acquire is Reserved/Fenced-rejected until the
+        // reservation lapses, even though nothing was committed and
+        // the source could simply keep serving epoch+1.
+        let drive = self.wait_writer_dead(alive, deadline).and_then(|()| {
+            let seq = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            self.snapshot_commit(
+                scope,
+                epoch,
+                seq,
+                crate::do_placement_store::SnapKind::Final,
+            )
+            .map(|snap| MigrationOutcome {
+                stage: MigStage::Committed,
+                fenced_epoch: epoch,
+                snapshot: Some(snap),
+                freeze_ms: t0.elapsed().as_millis() as u64,
+            })
+        });
+        match drive {
+            Ok(out) => Ok(out),
+            Err(e) => {
+                self.rollback_after_failed_migration(scope, epoch, reserved_for, &e);
+                Err(e)
+            }
+        }
+    }
+
+    /// Best-effort rollback of a fence whose migration failed before
+    /// commit (issue #886): release OUR reservation — guarded in the
+    /// placement CAS to the dead-marker at the fenced epoch reserved
+    /// for `reserved_for`, so a record that has since moved on (a
+    /// foreign live holder at epoch+1, or another drive's
+    /// reservation) is left completely untouched — then re-acquire
+    /// epoch+1 so the source resumes from its untouched local dir.
+    /// Never masks the original migration error: rollback failures
+    /// are logged (the reservation expiry remains the backstop) and
+    /// the caller still receives `cause`.
+    fn rollback_after_failed_migration(
+        &self,
+        scope: &PlacementScope,
+        epoch: u64,
+        reserved_for: &str,
+        cause: &MigError,
+    ) {
+        match self
+            .placement
+            .release_reservation_for(scope, epoch, reserved_for)
+        {
+            Ok(true) => match self.placement.acquire(scope) {
+                Ok(lease) => {
+                    crate::metrics::registry().inc(
+                        "of_do_migration_rollbacks_total",
+                        &[("outcome", "rolled-back")],
+                        1.0,
+                    );
+                    tracing::warn!(
+                        tenant = %scope.tenant,
+                        worker = %scope.worker,
+                        class = %scope.class_key,
+                        fenced_epoch = epoch,
+                        resumed_epoch = lease.epoch.0,
+                        reserved_for = %reserved_for,
+                        error = %cause,
+                        "do migration failed before commit; fence rolled back, source re-acquired and resumes"
+                    );
+                }
+                Err(e) => {
+                    crate::metrics::registry().inc(
+                        "of_do_migration_rollbacks_total",
+                        &[("outcome", "released")],
+                        1.0,
+                    );
+                    tracing::warn!(
+                        tenant = %scope.tenant,
+                        worker = %scope.worker,
+                        class = %scope.class_key,
+                        fenced_epoch = epoch,
+                        reserved_for = %reserved_for,
+                        error = %cause,
+                        rollback_error = %e,
+                        "do migration failed before commit; reservation released but source re-acquire failed — converge will retry"
+                    );
+                }
+            },
+            Ok(false) => {
+                crate::metrics::registry().inc(
+                    "of_do_migration_rollbacks_total",
+                    &[("outcome", "skipped")],
+                    1.0,
+                );
+                tracing::warn!(
+                    tenant = %scope.tenant,
+                    worker = %scope.worker,
+                    class = %scope.class_key,
+                    fenced_epoch = epoch,
+                    reserved_for = %reserved_for,
+                    error = %cause,
+                    "do migration failed before commit; record is no longer our reserved dead-marker — leaving it untouched"
+                );
+            }
+            Err(e) => {
+                crate::metrics::registry().inc(
+                    "of_do_migration_rollbacks_total",
+                    &[("outcome", "failed")],
+                    1.0,
+                );
+                tracing::warn!(
+                    tenant = %scope.tenant,
+                    worker = %scope.worker,
+                    class = %scope.class_key,
+                    fenced_epoch = epoch,
+                    reserved_for = %reserved_for,
+                    error = %cause,
+                    rollback_error = %e,
+                    "do migration failed before commit; guarded rollback release failed — reservation remains until expiry"
+                );
+            }
+        }
     }
 
     /// Rollback / standalone-resume — release the reservation and

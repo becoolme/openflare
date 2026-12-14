@@ -495,8 +495,14 @@ fn migration_state_machine_and_rollback() {
         .migrate(&sc2, || true, 2, "cell-dst", || {})
         .expect_err("live writer must time out");
     assert!(matches!(err, of_host::do_migration::MigError::Timeout(_)));
-    // Rollback: release the reservation, source re-acquires (epoch+1)
-    // and keeps serving.
+    // Issue #886: migrate already rolled the fence back itself —
+    // the source re-acquired epoch+1 before returning the error, so
+    // no manual rollback is needed to unwedge the class.
+    let rec = src.record(&sc2).unwrap().expect("placement record");
+    assert_eq!(rec.epoch, 2);
+    assert_eq!(rec.holder, "cell-src");
+    assert!(rec.reserved_for.is_none());
+    // A manual rollback afterwards stays idempotent.
     assert!(mig2.rollback_source(&sc2, 1).is_ok());
     let _ = std::fs::remove_dir_all(&tmp);
 }
