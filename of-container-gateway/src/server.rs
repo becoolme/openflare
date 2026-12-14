@@ -45,6 +45,34 @@ const MAX_CONNECTIONS_PER_NETWORK: usize = MAX_CONNECTIONS / 4;
 const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(3);
 const TCP_DNS_IDLE: Duration = Duration::from_secs(10);
 const HTTP_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Pause before retrying a listener that failed to accept or receive. Without
+/// it a persistent error (for example fd exhaustion) spins a runtime worker at
+/// 100% CPU and starves the other listeners.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Logs a repeated listener failure once per distinct error: a persistent
+/// accept/receive error stays operator-visible without flooding every retry.
+#[derive(Default)]
+struct RetryLog {
+    last: Option<String>,
+}
+
+impl RetryLog {
+    /// Whether this error is new since the last logged one.
+    fn should_log(&mut self, error: &std::io::Error) -> bool {
+        let text = error.to_string();
+        if self.last.as_deref() == Some(text.as_str()) {
+            return false;
+        }
+        self.last = Some(text);
+        true
+    }
+
+    /// A success followed the failure; a recurrence is worth logging again.
+    fn recovered(&mut self) {
+        self.last = None;
+    }
+}
 
 /// A network's share of the process-wide connection budget.
 ///
@@ -205,9 +233,20 @@ fn peer_v4(addr: SocketAddr) -> Option<Ipv4Addr> {
 pub async fn serve_dns_udp(socket: UdpSocket, gateway: Ipv4Addr, shared: Arc<Shared>) {
     let socket = Arc::new(socket);
     let mut buf = vec![0u8; 4096];
+    let mut retry = RetryLog::default();
     loop {
-        let Ok((n, peer)) = socket.recv_from(&mut buf).await else {
-            continue;
+        let (n, peer) = match socket.recv_from(&mut buf).await {
+            Ok(received) => {
+                retry.recovered();
+                received
+            }
+            Err(error) => {
+                if retry.should_log(&error) {
+                    tracing::warn!(%gateway, %error, "gateway dns udp receive failed; retrying");
+                }
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
         };
         let Some(peer_ip) = peer_v4(peer) else {
             continue;
@@ -280,9 +319,20 @@ pub async fn serve_dns_tcp(
     shared: Arc<Shared>,
     budget: Arc<ConnectionBudget>,
 ) {
+    let mut retry = RetryLog::default();
     loop {
-        let Ok((stream, peer)) = listener.accept().await else {
-            continue;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => {
+                retry.recovered();
+                accepted
+            }
+            Err(error) => {
+                if retry.should_log(&error) {
+                    tracing::warn!(%gateway, %error, "gateway dns tcp accept failed; retrying");
+                }
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
         };
         let Some(peer) = peer_v4(peer) else {
             continue;
@@ -305,9 +355,20 @@ pub async fn serve_http(
     shared: Arc<Shared>,
     budget: Arc<ConnectionBudget>,
 ) {
+    let mut retry = RetryLog::default();
     loop {
-        let Ok((stream, peer)) = listener.accept().await else {
-            continue;
+        let (stream, peer) = match listener.accept().await {
+            Ok(accepted) => {
+                retry.recovered();
+                accepted
+            }
+            Err(error) => {
+                if retry.should_log(&error) {
+                    tracing::warn!(%gateway, %error, "gateway http accept failed; retrying");
+                }
+                tokio::time::sleep(ACCEPT_BACKOFF).await;
+                continue;
+            }
         };
         let Some(peer) = peer_v4(peer) else {
             continue;
@@ -896,6 +957,19 @@ mod tests {
             .ok()?
             .ok()?;
         std::str::from_utf8(&head[9..12]).ok()?.parse().ok()
+    }
+
+    /// A persistent listener error is logged once, not on every retry, and a
+    /// recurrence after recovery is logged again.
+    #[test]
+    fn retry_log_dedupes_repeated_errors() {
+        let mut retry = RetryLog::default();
+        let error = std::io::Error::other("fd exhaustion");
+        assert!(retry.should_log(&error));
+        assert!(!retry.should_log(&error));
+        assert!(retry.should_log(&std::io::Error::other("other failure")));
+        retry.recovered();
+        assert!(retry.should_log(&error));
     }
 
     /// A network's share of the process budget is bounded, so the permits it
