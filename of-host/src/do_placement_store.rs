@@ -283,6 +283,35 @@ impl ManifestDoPlacement {
         rec.expires_at_ms.saturating_add(self.margin_ms) > (self.now_ms)() && !rec.holder.is_empty()
     }
 
+    /// Verdict for a `renew` whose CAS retries all lost to
+    /// precondition races, judged from a fresh re-read: `Fenced`
+    /// only when the record provably moved on (holder/epoch changed
+    /// or the record vanished); an unchanged record is a transient
+    /// store failure, which the supervisor retries until `kill_due`
+    /// instead of treating as a terminal fence.
+    fn renew_exhaustion_error(
+        rec: Option<&PlacementRecord>,
+        holder: &str,
+        epoch: PlacementEpoch,
+    ) -> PlacementError {
+        match rec {
+            Some(rec) if rec.holder == holder && rec.epoch == epoch.0 => {
+                PlacementError::Store(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "renew CAS retries exhausted with holder/epoch unchanged",
+                ))
+            }
+            Some(rec) => PlacementError::Fenced {
+                current: rec.epoch,
+                until_ms: 0,
+            },
+            None => PlacementError::Fenced {
+                current: 0,
+                until_ms: 0,
+            },
+        }
+    }
+
     /// Defensive SnapRef checks (P2): the ref must claim the SAME
     /// epoch the commit targets and live under that epoch's snapshot
     /// keyspace (`do/{key}/{epoch}/snap-`) — a mismatched ref is a
@@ -991,9 +1020,7 @@ impl ManifestDoPlacement {
             if rec.epoch != at_epoch || !rec.holder.is_empty() || rec.reserved_for.is_none() {
                 return Ok(false); // moved on / never reserved — nothing to do
             }
-            if expected_reserved_for
-                .is_some_and(|t| rec.reserved_for.as_deref() != Some(t))
-            {
+            if expected_reserved_for.is_some_and(|t| rec.reserved_for.as_deref() != Some(t)) {
                 return Ok(false); // another drive's reservation — untouched
             }
             rec.reserved_for = None;
@@ -1251,10 +1278,20 @@ impl DoPlacement for ManifestDoPlacement {
                 Err(e) => return Err(PlacementError::Store(io(e))),
             }
         }
-        Err(PlacementError::Fenced {
-            current: epoch.0,
-            until_ms: 0,
-        })
+        // CAS retries exhausted — a burst of unrelated writes to the
+        // same record (snapshot commit, claim_writer, ...) can fail
+        // every attempt while holder/epoch never move. Reporting
+        // that as `Fenced` would make the supervisor kill a healthy
+        // writer immediately, so re-read the record and only call it
+        // fenced when holder/epoch actually changed; otherwise
+        // surface a transient store error and let the supervisor
+        // retry within the kill margin.
+        let rec = self.get(scope)?.map(|(rec, _etag)| rec);
+        Err(Self::renew_exhaustion_error(
+            rec.as_ref(),
+            &self.holder,
+            epoch,
+        ))
     }
 
     fn fence(&self, scope: &PlacementScope, epoch: PlacementEpoch) -> Result<(), PlacementError> {
@@ -1624,6 +1661,87 @@ mod tests {
         assert_eq!(a.acquire(&sc).unwrap().epoch.0, 1);
         // Same holder re-acquires its own live lease (cell restart).
         assert_eq!(a.acquire(&sc).unwrap().epoch.0, 1);
+    }
+
+    /// Exhaustion verdict, judged from a fresh re-read: unchanged
+    /// holder/epoch is transient (Store/TimedOut — the supervisor
+    /// retries until kill_due); a moved-on or vanished record is
+    /// the terminal Fenced verdict.
+    #[test]
+    fn renew_exhaustion_verdict_distinguishes_contention_from_fence() {
+        let rec = |epoch: u64, holder: &str| PlacementRecord {
+            v: 1,
+            epoch,
+            holder: holder.to_string(),
+            expires_at_ms: 9_999,
+            snapshot: None,
+            reserved_for: None,
+            reserve_until_ms: 0,
+            accepted_baseline: None,
+            writer_epoch: 0,
+        };
+        match ManifestDoPlacement::renew_exhaustion_error(
+            Some(&rec(1, "cell-a")),
+            "cell-a",
+            PlacementEpoch(1),
+        ) {
+            PlacementError::Store(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+            }
+            other => panic!("unchanged record must be transient, got {other:?}"),
+        }
+        // Holder moved on at a newer epoch → terminal fence naming it.
+        match ManifestDoPlacement::renew_exhaustion_error(
+            Some(&rec(2, "cell-b")),
+            "cell-a",
+            PlacementEpoch(1),
+        ) {
+            PlacementError::Fenced { current, .. } => assert_eq!(current, 2),
+            other => panic!("moved-on record must fence, got {other:?}"),
+        }
+        // Same epoch but a foreign holder (fenced dead-marker wrote
+        // holder away) → also terminal.
+        assert!(matches!(
+            ManifestDoPlacement::renew_exhaustion_error(
+                Some(&rec(1, "")),
+                "cell-a",
+                PlacementEpoch(1),
+            ),
+            PlacementError::Fenced { current: 1, .. }
+        ));
+        // Vanished record → terminal, current 0 (matches the
+        // in-loop missing-record verdict).
+        assert!(matches!(
+            ManifestDoPlacement::renew_exhaustion_error(None, "cell-a", PlacementEpoch(1)),
+            PlacementError::Fenced { current: 0, .. }
+        ));
+    }
+
+    /// End to end: every renew CAS loses to an injected
+    /// precondition failure (a burst of unrelated writes to the
+    /// same record) while holder/epoch stay put — the verdict must
+    /// be transient Store, NOT the terminal Fenced that would make
+    /// the supervisor kill a healthy writer.
+    #[test]
+    fn renew_cas_exhaustion_with_unchanged_record_is_transient_not_fenced() {
+        let s = Arc::new(of_objstore::MemoryStore::new());
+        let a = ManifestDoPlacement::new(s.clone(), "cell-a", 10_000, 1_000);
+        let sc = scope();
+        let lease = a.acquire(&sc).unwrap();
+        // retries == 4: fail every put_if_match the renew loop tries.
+        s.inject_put_failures(
+            (0..a.retries)
+                .map(|_| of_objstore::StoreError::PreconditionFailed)
+                .collect(),
+        );
+        match a.renew(&sc, lease.epoch) {
+            Err(PlacementError::Store(e)) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+            }
+            other => panic!("contention exhaustion must be transient Store, got {other:?}"),
+        }
+        // The lease itself is untouched and the next renew lands.
+        assert!(a.renew(&sc, lease.epoch).unwrap() >= lease.expires_at_ms);
     }
 
     // ---- MIG-17: `reaffirm` — the serialized-switch carried-lease
