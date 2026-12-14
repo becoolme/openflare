@@ -463,7 +463,6 @@ async fn trigger(
                         "cron facade response exceeded the byte cap; treating as delivery failure"
                     );
                 }
-                ()
             })?
             .to_bytes();
         let json: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
