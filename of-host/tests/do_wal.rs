@@ -1232,16 +1232,18 @@ async fn wal_r2_upload_budget_bounds_tick_time() {
 async fn wal_r2_snapshot_begin_respects_upload_budget() {
     // A zero tick upload budget drains nothing during ticks. The
     // snapshot-begin hook must use the same deadline instead of
-    // flushing the whole backlog while holding the class lock.
+    // flushing the whole backlog while holding the class lock — both
+    // in its explicit drain and in the re-tail after an idle release.
     let dir = tmpdir("snapshot-begin-budget");
     let class_dir = dir.join("cls");
     std::fs::create_dir_all(&class_dir).unwrap();
     let conn = mk_db(&class_dir, "obj1");
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
-    let (_t, clock) = now_cell();
+    let (tclk, clock) = now_cell();
     let mut c = cfg();
     c.max_segment_bytes = 1; // one segment per frame
     c.tick_upload_budget_ms = 0;
+    c.idle_stop_ms = 0;
     let rep = DoWalReplicator::new(c, store.clone(), dir.join("tmp"), clock);
     let sc = scope(class_dir.clone());
     rep.start(&sc, 5, 0);
@@ -1251,6 +1253,8 @@ async fn wal_r2_snapshot_begin_respects_upload_budget() {
         put(&conn, &format!("k{i}"), "v");
     }
     rep.tick(&sc.class_key); // cuts a backlog but cannot upload it
+    bump(&tclk, 1);
+    rep.tick(&sc.class_key); // idle-release the pin with the queue intact
     rep.on_snapshot_begin(&sc.class_key, 6);
     let old_label = seg_keys(
         &store,
