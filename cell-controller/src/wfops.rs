@@ -989,22 +989,7 @@ pub const CELL_OPS_ACK_BATCH_BYTES: usize = 12 * 1024 * 1024;
 /// `budget`. A single ack is always its own batch (each result is
 /// already capped well below the budget by its executor).
 pub fn ack_batches(acks: &[CellOpAck], budget: usize) -> Vec<std::ops::Range<usize>> {
-    let mut out = Vec::new();
-    let mut start = 0;
-    let mut used = 0usize;
-    for (i, a) in acks.iter().enumerate() {
-        let sz = serde_json::to_vec(a).map(|v| v.len()).unwrap_or(budget) + 1;
-        if i > start && used + sz > budget {
-            out.push(start..i);
-            start = i;
-            used = 0;
-        }
-        used += sz;
-    }
-    if start < acks.len() {
-        out.push(start..acks.len());
-    }
-    out
+    crate::execset::ack_batches(acks, budget)
 }
 
 #[cfg(test)]
