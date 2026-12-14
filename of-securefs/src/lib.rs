@@ -238,45 +238,20 @@ pub fn check_socket_path_len(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Ancestor check: an existing parent dir must not be replaceable by
-/// another local principal — refuse when it is world-writable without
-/// the sticky bit (a sticky world-writable dir like `/tmp` still cannot
-/// have its entries renamed by non-owners). The strict 0700+owner rule
-/// applies only to the leaf, which we own.
+/// Ancestor check: `dir` and every existing parent dir must not be
+/// replaceable by another local principal — refuse group/world-writable
+/// directories unless they are sticky (a sticky world-writable dir like
+/// `/tmp` still cannot have its entries renamed by non-owners). The strict
+/// 0700+owner rule applies only to the leaf in [`validate_secure_dir`].
 ///
-/// Public for callers that manage an existing private leaf (for example
-/// `of-local`'s runtime-pack cache): [`ensure_secure_dir`] only validates
-/// ancestors when it creates the leaf, so a leaf that already exists
-/// must check its own parent chain before being trusted.
+/// The chain is walked with the same `openat(2)`/`O_NOFOLLOW` rules as
+/// [`validate_secure_dir`], so a symlink planted in the chain is refused
+/// rather than resolved. Public for callers that manage an existing private
+/// leaf (for example `of-local`'s runtime-pack cache) and must check its
+/// parent chain before trusting it.
 pub fn validate_ancestors(dir: &Path) -> io::Result<()> {
-    for ancestor in dir.ancestors() {
-        // Relative paths end at "" — nothing to validate.
-        if ancestor.as_os_str().is_empty() {
-            break;
-        }
-        validate_ancestor(ancestor)?;
-    }
-    Ok(())
-}
-
-fn validate_ancestor(dir: &Path) -> io::Result<()> {
-    let meta = std::fs::metadata(dir)?;
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "ancestor path is not a directory",
-        ));
-    }
-    let mode = meta.permissions().mode() & 0o7777;
-    let world_writable = mode & 0o002 != 0;
-    let sticky = mode & 0o1000 != 0;
-    if world_writable && !sticky {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "ancestor directory is world-writable",
-        ));
-    }
-    Ok(())
+    let fd = open_dir_chain(dir, None)?;
+    ensure_safe_ancestor(&fd)
 }
 
 fn euid() -> u32 {
@@ -462,27 +437,15 @@ fn symlink_meta(parent: &DirFd, name: &CStr) -> io::Result<NodeMeta> {
     })
 }
 
-/// An existing ancestor must be owned by us or root: a directory owned by
-/// another local principal can be renamed by its owner, which would let that
-/// owner swap a component we validated for their own after the fact. Root
-/// (`/`, `/tmp`, `/var`) is outside the threat model; its directories are
-/// writable only by root unless sticky, and a sticky directory does not let
-/// other principals remove or rename entries they do not own.
-fn ensure_ancestor_owner(dir: &DirFd) -> io::Result<()> {
-    let meta = dir.meta()?;
-    if meta.uid != euid() && meta.uid != 0 {
-        return Err(denied("ancestor directory is owned by another uid"));
-    }
-    Ok(())
-}
-
-/// Require `dir` to be safe as the parent of a directory we are about to
-/// create. Another principal must not be able to rename or replace the new
-/// entry, so the parent must be ours or root's and must not be writable by
-/// group/world unless it is sticky (`/tmp`): in a sticky directory only the
-/// entry owner can remove it, and a foreign pre-created entry is rejected
-/// when we re-open and validate it.
-fn ensure_creatable_parent(dir: &DirFd) -> io::Result<()> {
+/// Require `dir` to be safe as an ancestor of a private directory. Another
+/// principal must not be able to rename or replace entries in it, so it must
+/// be ours or root's and must not be writable by group/world unless it is
+/// sticky (`/tmp`): in a sticky directory only the entry owner (or the
+/// directory owner/root) can remove it, and a foreign pre-created entry is
+/// rejected when we re-open and validate it. Root (`/`, `/var`) is outside
+/// the threat model; a directory owned by another local principal can be
+/// renamed by its owner even when its mode looks narrow.
+fn ensure_safe_ancestor(dir: &DirFd) -> io::Result<()> {
     let meta = dir.meta()?;
     if meta.uid != euid() && meta.uid != 0 {
         return Err(denied("ancestor directory is owned by another uid"));
@@ -528,7 +491,7 @@ fn open_component(parent: &DirFd, name: &CStr, leaf: bool) -> io::Result<DirFd> 
             if meta.uid != 0 {
                 return Err(denied("path component is a symlink owned by another uid"));
             }
-            ensure_creatable_parent(parent)?;
+            ensure_safe_ancestor(parent)?;
             parent.open_follow(name)
         }
         Err(error) => Err(error),
@@ -576,7 +539,7 @@ fn open_dir_chain(path: &Path, create_mode: Option<libc::mode_t>) -> io::Result<
             Err(_) => open_component(&fd, &name, leaf)?,
         };
         if !leaf {
-            ensure_ancestor_owner(&fd)?;
+            ensure_safe_ancestor(&fd)?;
         }
     }
     Ok(fd)
@@ -593,7 +556,7 @@ fn create_component(
     leaf: bool,
     mode: libc::mode_t,
 ) -> io::Result<DirFd> {
-    ensure_creatable_parent(parent)?;
+    ensure_safe_ancestor(parent)?;
     parent.mkdir(name, mode)?;
     let child = open_component(parent, name, leaf)?;
     let meta = child.meta()?;
@@ -947,29 +910,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An ancestor that is world-writable WITHOUT sticky (emptyDir root
-    /// 0777+setgid) must still refuse creation — init pre-creates leaves.
+    /// An ancestor that is group/world-writable WITHOUT sticky (an emptyDir
+    /// root can be 02777) is unsafe even when the leaf itself already exists
+    /// with the right owner and mode: anyone who can write the ancestor can
+    /// rename the leaf aside and put their own directory at the path.
     #[test]
-    fn ensure_secure_dir_refuses_world_writable_ancestor_but_accepts_precreated_leaf() {
-        let root = unique_test_dir("ww-anc");
+    fn secure_dir_helpers_refuse_precreated_leaf_under_writable_ancestor() {
+        for (tag, ancestor_mode, message) in [
+            ("ww", 0o2777, "world-writable"),
+            ("gw", 0o2770, "group-writable"),
+        ] {
+            let root = unique_test_dir(&format!("writable-anc-{tag}"));
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(ancestor_mode))
+                .unwrap();
+            let err = ensure_secure_dir(&root.join("listeners")).unwrap_err();
+            assert!(err.to_string().contains(message), "{tag}: {err}");
+
+            // What of-init does: mkdir + chmod 0700 + chmod g-s. Even this
+            // fully valid pre-created leaf must be refused while its parent
+            // remains replaceable by another principal.
+            let leaf = root.join("listeners");
+            std::fs::create_dir(&leaf).unwrap();
+            std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+            for result in [
+                ensure_secure_dir(&leaf),
+                ensure_private_dir(&leaf),
+                ensure_socket_dir(&leaf, false),
+                validate_secure_dir(&leaf),
+            ] {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(message), "{tag}: {err}");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    /// The sticky exception is deliberate: a sticky world-writable ancestor
+    /// such as `/tmp` lets others create their own entries but not rename or
+    /// remove ours, so an owned 0700 leaf below it is still safe.
+    #[test]
+    fn secure_dir_helpers_accept_leaf_under_sticky_world_writable_ancestor() {
+        let root = unique_test_dir("sticky-anc");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o2777)).unwrap();
-        let err = ensure_secure_dir(&root.join("listeners")).unwrap_err();
-        assert!(err.to_string().contains("world-writable"), "{err}");
-        // What of-init does: mkdir + chmod 0700 + chmod g-s.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o1777)).unwrap();
         let leaf = root.join("listeners");
         std::fs::create_dir(&leaf).unwrap();
         std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
         ensure_secure_dir(&leaf).unwrap();
         ensure_socket_dir(&leaf, false).unwrap();
+        validate_secure_dir(&leaf).unwrap();
+        ensure_private_dir(&leaf).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// `validate_ancestors` fails closed on a world-writable,
+    /// `validate_ancestors` fails closed on a group/world-writable,
     /// non-sticky directory anywhere above the path, and accepts the
     /// usual owner-controlled chain.
     #[test]
-    fn validate_ancestors_refuses_world_writable_nonsticky() {
+    fn validate_ancestors_refuses_writable_nonsticky() {
         let root = unique_test_dir("anc-check");
         let child = root.join("a/b");
         std::fs::create_dir_all(&child).unwrap();
@@ -979,10 +978,37 @@ mod tests {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
         validate_ancestors(&child).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
-        let err = validate_ancestors(&child).unwrap_err();
-        assert!(err.to_string().contains("world-writable"), "{err}");
+        for (mode, message) in [(0o777, "world-writable"), (0o770, "group-writable")] {
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+            let err = validate_ancestors(&child).unwrap_err();
+            assert!(err.to_string().contains(message), "{mode:04o}: {err}");
+        }
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The public ancestor validator must use the same no-follow walk as the
+    /// secure-dir helpers: a symlinked component is not resolved even when
+    /// every directory behind it would pass the owner and mode checks.
+    #[test]
+    fn validate_ancestors_refuses_symlinked_component() {
+        let root = unique_test_dir("anc-symlink");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let outside = root.join("outside");
+        let target_leaf = outside.join("leaf");
+        std::fs::create_dir_all(&target_leaf).unwrap();
+        for p in [&outside, &target_leaf] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let link = root.join("link");
+        if !plant_foreign_symlink(&outside, &link) {
+            eprintln!("SKIP: cannot re-own the planted symlink on this host");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        let err = validate_ancestors(&link.join("leaf")).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
