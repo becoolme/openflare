@@ -49,6 +49,16 @@ pub const MAX_VARY: usize = 16;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 /// Accounting overhead per entry (key + metadata).
 const ENTRY_OVERHEAD: usize = 256;
+/// Whole-pod bound on bytes buffered by concurrent cache fills. The
+/// store's own caps are only consulted at `put` time, after a fill has
+/// the complete body resident, so they bound what is STORED, not what
+/// transiently sits in memory: a burst of distinct large keys (or a
+/// worker that sends headers then stalls its body) would otherwise grow
+/// RSS with concurrency. Two worst-case entries, or many small ones.
+pub const MAX_COLLECT_BYTES: usize = 2 * MAX_ENTRY_BYTES;
+/// Per-tenant share of [`MAX_COLLECT_BYTES`]: one worst-case entry, so
+/// no single tenant can hold the pod-wide budget on its own.
+pub const MAX_TENANT_COLLECT_BYTES: usize = MAX_ENTRY_BYTES;
 
 /// `Cf-Cache-Status` values emitted by the host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,6 +146,13 @@ pub struct KeyPlan {
     /// Base key (all variants share it).
     pub key: String,
     pub head: bool,
+}
+
+impl KeyPlan {
+    /// Tenant segment of the base key (the fill-budget charge target).
+    pub fn tenant(&self) -> &str {
+        self.key.split('\u{1f}').next().unwrap_or("")
+    }
 }
 
 /// Public HTTP requests always target the default export.
@@ -639,11 +656,79 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+/// In-flight byte budget for cache fills. A fill reserves the response's
+/// declared length before buffering the body and releases it when the
+/// response is stored or streamed on; an exhausted budget means the
+/// response bypasses the cache (it is never buffered on speculation).
+#[derive(Clone, Default)]
+pub struct CollectBudget {
+    inner: Arc<Mutex<CollectInner>>,
+}
+
+#[derive(Default)]
+struct CollectInner {
+    global: usize,
+    tenants: HashMap<String, usize>,
+}
+
+/// RAII reservation of fill-buffer bytes; released on drop, including a
+/// cancelled request or a panicking task.
+pub struct CollectPermit {
+    budget: CollectBudget,
+    tenant: String,
+    bytes: usize,
+}
+
+impl CollectBudget {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reserve `bytes` for one fill, or `None` when either the tenant or
+    /// the pod budget would be exceeded.
+    pub fn try_reserve(&self, tenant: &str, bytes: usize) -> Option<CollectPermit> {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let used = inner.tenants.get(tenant).copied().unwrap_or(0);
+        if used.saturating_add(bytes) > MAX_TENANT_COLLECT_BYTES
+            || inner.global.saturating_add(bytes) > MAX_COLLECT_BYTES
+        {
+            return None;
+        }
+        inner.global += bytes;
+        *inner.tenants.entry(tenant.to_string()).or_insert(0) += bytes;
+        Some(CollectPermit {
+            budget: self.clone(),
+            tenant: tenant.to_string(),
+            bytes,
+        })
+    }
+
+    /// Bytes currently reserved (diagnostics/tests).
+    pub fn in_flight(&self) -> usize {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).global
+    }
+}
+
+impl Drop for CollectPermit {
+    fn drop(&mut self) {
+        let mut inner = self.budget.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.global = inner.global.saturating_sub(self.bytes);
+        if let Some(used) = inner.tenants.get_mut(&self.tenant) {
+            *used = used.saturating_sub(self.bytes);
+            if *used == 0 {
+                inner.tenants.remove(&self.tenant);
+            }
+        }
+    }
+}
+
 /// Bounded per-pod store.
 pub struct Store {
     inner: Mutex<Inner>,
     /// Optional cross-pod upper tier (A4); absent = local-only.
     shared: OnceLock<Arc<dyn crate::wc_shared::SharedTier>>,
+    /// Bounded transient memory for in-flight fills.
+    collect: CollectBudget,
 }
 
 /// Hashmap-linked LRU list: touch/remove are O(1) (no scan and no
@@ -749,6 +834,7 @@ impl Default for Store {
                 tenant_lru: HashMap::new(),
             }),
             shared: OnceLock::new(),
+            collect: CollectBudget::default(),
         }
     }
 }
@@ -756,6 +842,18 @@ impl Default for Store {
 impl Store {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reserve `bytes` of the pod-wide fill budget before buffering a
+    /// response body. `None` means the caller must stream the response
+    /// instead of collecting it. The permit releases on drop.
+    pub fn try_reserve_collect(&self, tenant: &str, bytes: usize) -> Option<CollectPermit> {
+        self.collect.try_reserve(tenant, bytes)
+    }
+
+    /// Bytes currently reserved for in-flight fills (diagnostics/tests).
+    pub fn collect_in_flight(&self) -> usize {
+        self.collect.in_flight()
     }
 
     /// Attach the optional cross-pod upper tier (A4). Tests/control-plane use
@@ -1329,6 +1427,51 @@ mod tests {
             );
         }
         h
+    }
+
+    #[test]
+    fn collect_budget_bounds_per_tenant_and_pod_wide() {
+        let budget = CollectBudget::new();
+        // One worst-case entry per tenant; two tenants fill the pod.
+        let a = budget
+            .try_reserve("a", MAX_TENANT_COLLECT_BYTES)
+            .expect("tenant share");
+        assert!(budget.try_reserve("a", 1).is_none(), "tenant cap holds");
+        let b = budget
+            .try_reserve("b", MAX_TENANT_COLLECT_BYTES)
+            .expect("second tenant share");
+        assert_eq!(budget.in_flight(), MAX_COLLECT_BYTES);
+        assert!(
+            budget.try_reserve("c", 1).is_none(),
+            "the pod budget is exhausted"
+        );
+        // Small fills share what is left; release is exact.
+        drop(b);
+        assert_eq!(budget.in_flight(), MAX_TENANT_COLLECT_BYTES);
+        let small = budget.try_reserve("c", 1024).expect("room after release");
+        assert_eq!(budget.in_flight(), MAX_TENANT_COLLECT_BYTES + 1024);
+        drop(small);
+        drop(a);
+        assert_eq!(budget.in_flight(), 0);
+        assert!(budget.try_reserve("c", MAX_TENANT_COLLECT_BYTES).is_some());
+    }
+
+    #[test]
+    fn key_plan_reports_its_tenant_segment() {
+        let uri = "/x".parse::<axum::http::Uri>().unwrap();
+        let plan = key_plan(
+            "tenant-1",
+            "w",
+            "v",
+            false,
+            "default",
+            &[],
+            &[],
+            &uri,
+            &Method::GET,
+        )
+        .unwrap();
+        assert_eq!(plan.tenant(), "tenant-1");
     }
 
     #[test]

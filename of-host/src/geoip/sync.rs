@@ -345,18 +345,12 @@ async fn fetch_and_install(
     // prove the data section decodes. A truncated or HTML error page
     // can never reach the heap-backed reader.
     let probe = tmp.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
-        let reader =
-            maxminddb::Reader::open_readfile(&probe).map_err(|e| format!("mmdb validate: {e}"))?;
-        // A real lookup exercises the search tree + data section.
-        let _ = reader.lookup(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)));
-        Ok(())
-    })
-    .await
-    .map_err(|e| format!("validate task: {e}"))?
-    .inspect_err(|_| {
-        let _ = std::fs::remove_file(&tmp);
-    })?;
+    tokio::task::spawn_blocking(move || validate_mmdb(&probe))
+        .await
+        .map_err(|e| format!("validate task: {e}"))?
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })?;
     tokio::fs::rename(&tmp, &cfg.mmdb_path)
         .await
         .map_err(|e| format!("rename: {e}"))?;
@@ -379,6 +373,29 @@ async fn fetch_and_install(
         "geoip: database updated"
     );
     Ok("updated")
+}
+
+/// Open `path` as MMDB and prove a real lookup decodes. Opening alone
+/// only validates the metadata and the search-tree layout: a file whose
+/// tree points at an undecodable record would still be renamed over the
+/// live database, and every request would then silently lose its geo
+/// fields until the upstream tag moves. Both the tree walk and the
+/// record decode must succeed.
+fn validate_mmdb(path: &std::path::Path) -> Result<(), String> {
+    let reader =
+        maxminddb::Reader::open_readfile(path).map_err(|e| format!("mmdb validate: {e}"))?;
+    // 8.8.8.8 is a stable public address present in the merged database;
+    // the probe only needs the walk and decode to be error-free, so a
+    // database without a record for it still passes.
+    let found = reader
+        .lookup(std::net::IpAddr::V4(std::net::Ipv4Addr::new(8, 8, 8, 8)))
+        .map_err(|e| format!("mmdb probe: {e}"))?;
+    // The value itself is not inspected: the probe only proves that the
+    // record the tree points at decodes with the schema ingress uses.
+    let _decoded: Option<super::MmdbRecord> = found
+        .decode()
+        .map_err(|e| format!("mmdb probe record: {e}"))?;
+    Ok(())
 }
 
 /// Stream-hash an on-disk file with SHA-256. Blocking on purpose —
@@ -472,6 +489,119 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         assert!(file_sha256(&dir.join("missing")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- minimal MMDB writer, enough to exercise the install probe ----
+
+    /// Control byte(s) for `ty` with `size` payload units. Types above 7
+    /// use the extended form (control type 0 + `ty - 7` byte).
+    fn ctl(ty: u8, size: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        let (hi, ext) = if ty > 7 {
+            (0u8, Some(ty - 7))
+        } else {
+            (ty, None)
+        };
+        let size_field = if size < 29 { size as u8 } else { 29 };
+        out.push((hi << 5) | size_field);
+        if let Some(ext) = ext {
+            out.push(ext);
+        }
+        if size >= 29 {
+            out.push((size - 29) as u8);
+        }
+        out
+    }
+
+    fn mmdb_str(s: &str) -> Vec<u8> {
+        let mut out = ctl(2, s.len());
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+
+    /// Big-endian unsigned integer, minimal length (type 5/6/9).
+    fn mmdb_uint(ty: u8, value: u64) -> Vec<u8> {
+        let be = value.to_be_bytes();
+        let len = be.iter().position(|b| *b != 0).map(|i| 8 - i).unwrap_or(1);
+        let mut out = ctl(ty, len);
+        out.extend_from_slice(&be[8 - len..]);
+        out
+    }
+
+    fn mmdb_map(entries: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut out = ctl(7, entries.len());
+        for (key, value) in entries {
+            out.extend(mmdb_str(key));
+            out.extend_from_slice(value);
+        }
+        out
+    }
+
+    fn mmdb_array(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut out = ctl(11, items.len());
+        for item in items {
+            out.extend_from_slice(item);
+        }
+        out
+    }
+
+    /// A one-node MMDB whose left record (the first bit of 8.8.8.8)
+    /// points at `record` in the data section. Opening it validates the
+    /// metadata and layout, so only the probe's lookup/decode decides
+    /// whether the record is usable.
+    fn encode_mmdb(record: &[u8]) -> Vec<u8> {
+        let metadata = mmdb_map(&[
+            ("binary_format_major_version", mmdb_uint(5, 2)),
+            ("binary_format_minor_version", mmdb_uint(5, 0)),
+            ("build_epoch", mmdb_uint(9, 0)),
+            ("database_type", mmdb_str("of-test")),
+            ("description", mmdb_map(&[("en", mmdb_str("of-test"))])),
+            ("ip_version", mmdb_uint(5, 4)),
+            ("languages", mmdb_array(&[mmdb_str("en")])),
+            ("node_count", mmdb_uint(6, 1)),
+            ("record_size", mmdb_uint(5, 24)),
+        ]);
+        let mut out = Vec::new();
+        // One 24-bit-record node: left = data pointer (node_count + the
+        // 16-byte separator + offset 0), right = empty.
+        let pointer = 1 + 16;
+        out.extend_from_slice(&[0, 0, pointer as u8]);
+        out.extend_from_slice(&[0, 0, 0]);
+        out.extend_from_slice(&[0u8; 16]);
+        out.extend_from_slice(record);
+        out.extend_from_slice(b"\xab\xcd\xefMaxMind.com");
+        out.extend_from_slice(&metadata);
+        out
+    }
+
+    fn write_probe(dir: &std::path::Path, name: &str, bytes: &[u8]) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    #[test]
+    fn install_probe_requires_the_record_to_decode() {
+        let dir = std::env::temp_dir().join(format!("of-geoip-probe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // A record the ingress schema can decode passes the probe.
+        let good = mmdb_map(&[("country", mmdb_map(&[("iso_code", mmdb_str("US"))]))]);
+        let path = write_probe(&dir, "good.mmdb", &encode_mmdb(&good));
+        validate_mmdb(&path).expect("a decodable record must install");
+
+        // The file opens (metadata + tree layout are valid) but the
+        // record the tree points at is truncated: the install must fail
+        // instead of swapping in a database every request cannot read.
+        let corrupt = write_probe(&dir, "corrupt.mmdb", &encode_mmdb(&[0xe2]));
+        let err = validate_mmdb(&corrupt).expect_err("an undecodable record must fail");
+        assert!(err.contains("mmdb probe"), "{err}");
+
+        // Not an MMDB at all: rejected at open.
+        let junk = write_probe(&dir, "junk.mmdb", b"<html>error</html>");
+        assert!(validate_mmdb(&junk).is_err());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

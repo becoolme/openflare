@@ -315,16 +315,15 @@ fn scan_response(
                         Ok(Some(state)) => states.observe(state),
                         Ok(None) => live[index] = false,
                         Err(e) => {
-                            return (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                Json(serde_json::json!({
-                                    "error": {
-                                        "code": "workflow_state_unavailable",
-                                        "message": e,
-                                    }
-                                })),
-                            )
-                                .into_response()
+                            // One unreadable instance (deleted mid-scan,
+                            // busy past the 100 ms timeout, corrupt) must
+                            // not fail the whole listing: report the
+                            // view as incomplete and keep the file list,
+                            // exactly like an exhausted deadline.
+                            tracing::debug!(path = %path.display(), error = %e,
+                                "workflow state read failed; reporting listing as incomplete");
+                            complete = false;
+                            break;
                         }
                     }
                 }

@@ -28,15 +28,23 @@ fn probe_once(store: &Arc<dyn ObjectStore>) -> Result<(), StoreError> {
             .as_nanos()
     );
     of_objstore::block_on_store(store.put_if_none_match(&probe_key, b"p"))?;
-    let read = of_objstore::block_on_store(store.get(&probe_key))?;
-    if read.map(|o| o.body) != Some(b"p".to_vec()) {
-        let _ = of_objstore::block_on_store(store.delete(&probe_key));
-        return Err(StoreError::Corrupt(
-            "placement self-check read-back mismatch".into(),
-        ));
-    }
-    of_objstore::block_on_store(store.delete(&probe_key))?;
-    Ok(())
+    // The probe key exists from here on, so every exit must try to
+    // remove it: a transient read failure (or a failed delete) on a
+    // half-broken store would otherwise orphan one 1-byte object per
+    // attempt under do/_self-check/, and the retry loop mints a fresh
+    // key each time. The read-back result is the one that is reported;
+    // on success the delete result is.
+    let checked = (|| {
+        let read = of_objstore::block_on_store(store.get(&probe_key))?;
+        if read.map(|o| o.body) != Some(b"p".to_vec()) {
+            return Err(StoreError::Corrupt(
+                "placement self-check read-back mismatch".into(),
+            ));
+        }
+        Ok(())
+    })();
+    let deleted = of_objstore::block_on_store(store.delete(&probe_key));
+    checked.and(deleted)
 }
 
 /// Run the bounded retry. `log(attempt, elapsed, next_backoff, err)`
@@ -147,6 +155,45 @@ mod tests {
         let e = run(&store, &plan(60_000), |_, _, _, _| {}).unwrap_err();
         assert!(matches!(e, StoreError::PreconditionFailed));
         assert_eq!(mem.put_calls(), 1);
+    }
+
+    #[test]
+    fn failed_read_back_removes_the_probe_key() {
+        let (mem, store) = mem();
+        // Put succeeds, the read-back fails transiently: the key was
+        // already created, so the attempt must not abandon it.
+        mem.inject_get_failures(vec![StoreError::unavailable(true, "read lag")]);
+        let e = probe_once(&store).unwrap_err();
+        assert!(matches!(
+            e,
+            StoreError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            mem.len(),
+            0,
+            "a failed read-back must not orphan the probe key: {:?}",
+            mem.keys()
+        );
+    }
+
+    #[test]
+    fn failed_delete_still_reports_the_delete_error() {
+        let (mem, store) = mem();
+        // Put and read-back succeed, the delete fails: the round really
+        // failed, so the error must be reported (not swallowed by the
+        // unconditional cleanup).
+        mem.inject_delete_failures(vec![StoreError::unavailable(true, "delete lag")]);
+        let e = probe_once(&store).unwrap_err();
+        assert!(matches!(
+            e,
+            StoreError::Unavailable {
+                retryable: true,
+                ..
+            }
+        ));
     }
 
     #[test]

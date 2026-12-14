@@ -155,6 +155,11 @@ fn declare_all(r: &Registry) {
         "of_host_ws_bytes_total",
         "WebSocket tunnel bytes by direction (client_to_worker, worker_to_client).",
     );
+    // ---- network ingress (container -> Worker sockets) ----
+    r.declare_counter(
+        "of_host_network_ingress_connection_rejected_total",
+        "Container-network ingress connections closed immediately because the listener was at its connection cap.",
+    );
     r.declare_counter(
         "of_worker_exceptions_total",
         "Worker-surfaced errors by reason.",
@@ -1160,5 +1165,16 @@ mod tests {
         ] {
             assert!(text.contains(name), "{name} missing from /metrics");
         }
+    }
+
+    #[test]
+    fn network_ingress_rejection_series_is_exported() {
+        // The accept loop records this name; undeclared it never reaches
+        // /metrics, hiding that a listener is shedding connections.
+        let text = super::registry().render();
+        assert!(
+            text.contains("of_host_network_ingress_connection_rejected_total"),
+            "network ingress rejection counter missing from /metrics"
+        );
     }
 }

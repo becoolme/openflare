@@ -129,6 +129,7 @@ impl NetworkIngress {
                         key.clone(),
                         self.state.clone(),
                         self.routes.clone(),
+                        Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS_PER_LISTENER)),
                     ));
                     tracing::info!(tenant = %key.0, network = %key.1, "network ingress listening");
                     listeners.insert(key, Listener { path, task });
@@ -175,11 +176,20 @@ fn bind(path: &Path) -> std::io::Result<tokio::net::UnixListener> {
     tokio::net::UnixListener::from_std(listener)
 }
 
+/// Concurrent connections one network listener serves. Every accepted
+/// connection holds a socket FD for its whole lifetime, and the header
+/// read timeout only bounds its first phase: a wedged worker (gateway
+/// retries, responses that never arrive) would otherwise grow tasks and
+/// FDs until the pod's descriptor limit is hit, starving every other
+/// listener. At the cap a new connection is closed immediately instead.
+const MAX_CONNECTIONS_PER_LISTENER: usize = 256;
+
 async fn serve(
     listener: tokio::net::UnixListener,
     key: NetworkKey,
     state: Arc<IngressState>,
     routes: Arc<ArcSwap<NetworkRoutes>>,
+    permits: Arc<tokio::sync::Semaphore>,
 ) {
     let key = Arc::new(key);
     loop {
@@ -191,8 +201,28 @@ async fn serve(
                 continue;
             }
         };
+        // The permit is held for the life of the connection task, so the
+        // accept loop never has more than the cap in flight. Dropping the
+        // stream closes it: backpressure at the socket, not a task that
+        // would only wait for a permit.
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            crate::metrics::registry().inc(
+                "of_host_network_ingress_connection_rejected_total",
+                &[],
+                1.0,
+            );
+            tracing::debug!(
+                tenant = %key.0,
+                network = %key.1,
+                cap = MAX_CONNECTIONS_PER_LISTENER,
+                "network ingress connection cap reached"
+            );
+            drop(stream);
+            continue;
+        };
         let (key, state, routes) = (key.clone(), state.clone(), routes.clone());
         tokio::spawn(async move {
+            let _permit = permit;
             let service =
                 hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                     let (key, state, routes) = (key.clone(), state.clone(), routes.clone());
@@ -300,5 +330,65 @@ mod tests {
         for bad in ["worker:api", "container:", "container:A", "container:a.b"] {
             assert!(!valid_caller(&HeaderValue::from_static(bad)), "{bad}");
         }
+    }
+
+    /// Issue #961: the accept loop must not spawn an unbounded task (and
+    /// hold a socket FD) per connection. At the cap a new connection is
+    /// closed immediately; releasing a permit admits the next one.
+    #[tokio::test]
+    async fn connection_cap_closes_over_limit_connections() {
+        use tokio::io::AsyncReadExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("net.sock");
+        let listener = bind(&path).unwrap();
+        let state = IngressState::new(
+            crate::supervisor::TenantRegistry::new(),
+            std::time::Duration::from_secs(5),
+            std::time::Duration::from_millis(500),
+            1024,
+        );
+        let routes = Arc::new(ArcSwap::from_pointee(NetworkRoutes::default()));
+        let permits = Arc::new(tokio::sync::Semaphore::new(1));
+        let task = tokio::spawn(serve(
+            listener,
+            ("t1".to_string(), "n1".to_string()),
+            state,
+            routes,
+            permits,
+        ));
+
+        let first = tokio::net::UnixStream::connect(&path).await.unwrap();
+        // Let the accept loop take the only permit.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let mut second = tokio::net::UnixStream::connect(&path).await.unwrap();
+        let mut buf = [0u8; 1];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), second.read(&mut buf))
+            .await
+            .expect("an over-cap connection must be closed, not left waiting")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "an over-cap connection must see EOF");
+
+        // Dropping the first connection releases its permit; a new
+        // connection is then served (it stays open instead of EOF).
+        drop(first);
+        let mut admitted = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            let mut third = tokio::net::UnixStream::connect(&path).await.unwrap();
+            match tokio::time::timeout(std::time::Duration::from_millis(100), third.read(&mut buf))
+                .await
+            {
+                // Still open: the permit was released and this
+                // connection is waiting for a request head.
+                Err(_) => {
+                    admitted = true;
+                    break;
+                }
+                Ok(_) => continue,
+            }
+        }
+        assert!(admitted, "a released permit must admit a new connection");
+        task.abort();
     }
 }
