@@ -43,6 +43,15 @@ struct MockState {
     /// When set, complete-multipart answers HTTP 200 with an `<Error>` body
     /// (some S3-compatible backends report failures that way).
     complete_error: bool,
+    /// When set, complete-multipart commits the object but answers malformed
+    /// XML (with an ETag header, so a parse failure must still fail closed).
+    complete_malformed_xml: bool,
+    /// When set, complete-multipart answers an empty body with only the ETag
+    /// header, the one legitimate no-XML success shape.
+    complete_empty_body: bool,
+    /// When set, complete-multipart answers well-formed XML that contains no
+    /// ETag and sends no ETag header either.
+    complete_without_etag: bool,
     /// Full record of (method, path+query, headers, body).
     requests: Vec<(String, String, Vec<(String, String)>, Vec<u8>)>,
     /// list behavior: true -> always IsTruncated+token (probes truncation reporting).
@@ -251,6 +260,9 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
             st.objects.insert(key.clone(), assembled);
             st.object_etags.insert(key, etag.clone());
             let slow = st.slow_complete;
+            let malformed_xml = st.complete_malformed_xml;
+            let empty_body = st.complete_empty_body;
+            let without_etag = st.complete_without_etag;
             drop(st);
             // A slow backend commits the object and only then holds the
             // connection open while finalizing; the client may time out
@@ -259,18 +271,41 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
                 std::thread::sleep(delay);
             }
             let quoted = format!("\"{etag}\"");
-            let xml = format!(
-                    "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><ETag>\"{etag}\"</ETag></CompleteMultipartUploadResult>"
+            if malformed_xml {
+                let xml = "<CompleteMultipartUploadResult><ETag>truncated";
+                let _ = try_respond(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("etag", quoted.as_str()),
+                        ("content-type", "application/xml"),
+                    ],
+                    xml.as_bytes(),
                 );
-            let _ = try_respond(
-                &mut stream,
-                "200 OK",
-                &[
-                    ("etag", quoted.as_str()),
-                    ("content-type", "application/xml"),
-                ],
-                xml.as_bytes(),
-            );
+            } else if empty_body {
+                let _ = try_respond(&mut stream, "200 OK", &[("etag", quoted.as_str())], b"");
+            } else if without_etag {
+                let xml = "<?xml version=\"1.0\"?><CompleteMultipartUploadResult/>";
+                let _ = try_respond(
+                    &mut stream,
+                    "200 OK",
+                    &[("content-type", "application/xml")],
+                    xml.as_bytes(),
+                );
+            } else {
+                let xml = format!(
+                        "<?xml version=\"1.0\"?><CompleteMultipartUploadResult><ETag>\"{etag}\"</ETag></CompleteMultipartUploadResult>"
+                    );
+                let _ = try_respond(
+                    &mut stream,
+                    "200 OK",
+                    &[
+                        ("etag", quoted.as_str()),
+                        ("content-type", "application/xml"),
+                    ],
+                    xml.as_bytes(),
+                );
+            }
         }
     } else if method == "DELETE" && query_param(&query, "uploadId").is_some() {
         let id = query_param(&query, "uploadId").unwrap();
@@ -1029,6 +1064,80 @@ fn put_file_multipart_maps_error_body_on_complete() {
     assert!(st.objects.is_empty(), "a failed complete stores nothing");
 }
 
+/// Malformed or truncated XML in a 200 complete response is not a success,
+/// even when the response also carries an ETag header: the body parse failure
+/// means the backend's completion state cannot be trusted.
+#[test]
+fn put_file_multipart_rejects_malformed_complete_xml() {
+    let (store, state) = spawn_mock_with(MockState {
+        complete_malformed_xml: true,
+        ..Default::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    std::fs::write(&src, vec![7u8; 8 * 1024 * 1024 + 1]).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(err, of_objstore::StoreError::Corrupt(_)),
+        "malformed complete XML must be corrupt, not success: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("complete multipart xml"),
+        "reason: {err}"
+    );
+    assert_eq!(
+        state.lock().unwrap().aborted_uploads,
+        vec!["u1".to_string()]
+    );
+}
+
+/// A well-formed complete response without an ETag anywhere must fail closed;
+/// returning `Ok("")` would let the caller record a commit it cannot identify.
+#[test]
+fn put_file_multipart_rejects_complete_without_etag() {
+    let (store, state) = spawn_mock_with(MockState {
+        complete_without_etag: true,
+        ..Default::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    std::fs::write(&src, vec![7u8; 8 * 1024 * 1024 + 1]).unwrap();
+
+    let err = block(store.put_file("w/snap-big.snap", &src, true)).unwrap_err();
+    assert!(
+        matches!(err, of_objstore::StoreError::Corrupt(_)),
+        "an ETag-less complete must be corrupt, not Ok(empty): {err:?}"
+    );
+    assert!(err.to_string().contains("has no etag"), "reason: {err}");
+    assert_eq!(
+        state.lock().unwrap().aborted_uploads,
+        vec!["u1".to_string()]
+    );
+}
+
+/// The narrow compatibility exception: a backend that legitimately sends no
+/// XML document at all can still succeed when it provides a header ETag.
+#[test]
+fn put_file_multipart_accepts_empty_complete_body_with_header_etag() {
+    let (store, state) = spawn_mock_with(MockState {
+        complete_empty_body: true,
+        ..Default::default()
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("big.snap");
+    let payload = vec![7u8; 8 * 1024 * 1024 + 1];
+    std::fs::write(&src, &payload).unwrap();
+
+    let out = block(store.put_file("w/snap-big.snap", &src, true)).unwrap();
+    assert_eq!(out.etag, "final-u1");
+    assert_eq!(out.len, payload.len() as u64);
+    assert_eq!(
+        state.lock().unwrap().objects.get("w/snap-big.snap"),
+        Some(&payload)
+    );
+}
+
 #[test]
 fn put_file_multipart_enforces_if_none_match_on_complete() {
     let (store, state) = spawn_mock(false);
@@ -1066,9 +1175,10 @@ fn put_file_multipart_enforces_if_none_match_on_complete() {
 }
 
 /// A snapshot download may legitimately take far longer than one HTTP request
-/// timeout: the configured timeout has to bound an idle read, not the whole
-/// body. With a total-request timeout a multi-GiB restore fails once the body
-/// takes longer than `timeout`, even while bytes keep arriving.
+/// timeout: the configured timeout bounds an idle read, while the size-scaled
+/// overall budget is generous enough for sustained progress. With an ordinary
+/// total-request timeout a large restore would fail once the body took longer
+/// than `timeout`, even while bytes kept arriving.
 #[test]
 fn get_to_file_completes_when_download_exceeds_request_timeout() {
     let timeout = Duration::from_millis(500);
@@ -1079,7 +1189,10 @@ fn get_to_file_completes_when_download_exceeds_request_timeout() {
         },
         timeout,
     );
-    let payload: Vec<u8> = (0u8..=255).cycle().take(8_000).collect();
+    // One MiB spreads the size-scaled budget over about one second at the
+    // conservative throughput floor, so this slow but sustained transfer fits
+    // even though it outlasts the per-request timeout.
+    let payload: Vec<u8> = (0u8..=255).cycle().take(1024 * 1024).collect();
     block(store.put("w/slow.bin", &payload)).unwrap();
 
     let dir = tempfile::tempdir().unwrap();
@@ -1096,6 +1209,49 @@ fn get_to_file_completes_when_download_exceeds_request_timeout() {
     assert_eq!(std::fs::read(&dst).unwrap(), payload);
     assert_eq!(got.len, payload.len() as u64);
     assert_eq!(got.sha256, sha256_hex(&payload));
+}
+
+/// A backend can otherwise keep every individual read below the idle timeout
+/// while dripping bytes forever. The overall deadline must stop that attempt
+/// and remove the partial destination so a retried restore never consumes a
+/// torn file or leaves unbounded bytes behind.
+#[test]
+fn get_to_file_overall_deadline_stops_byte_dripping_and_removes_partial() {
+    let timeout = Duration::from_millis(200);
+    let (store, _state) = spawn_mock_with_timeout(
+        MockState {
+            // Eight chunks at 150 ms each: every read is faster than the
+            // 200 ms idle timeout, but the 1.2 s body far exceeds the
+            // size-scaled budget for this small object (about 416 ms).
+            slow_body_chunk_delay: Some(Duration::from_millis(150)),
+            ..Default::default()
+        },
+        timeout,
+    );
+    let payload: Vec<u8> = (0u8..=255).cycle().take(16 * 1024).collect();
+    block(store.put("w/drip.bin", &payload)).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("dst.bin");
+    std::fs::write(&dst, b"preexisting").unwrap();
+    let started = Instant::now();
+    let err = block(store.get_to_file("w/drip.bin", &dst)).unwrap_err();
+    match err {
+        of_objstore::StoreError::Unavailable { retryable, reason } => {
+            assert!(retryable, "overall timeout is retryable: {reason}");
+            assert!(reason.contains("overall deadline"), "reason: {reason}");
+        }
+        other => panic!("expected overall deadline error, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the drip must stop at the scaled deadline, took {:?}",
+        started.elapsed()
+    );
+    assert!(
+        !dst.exists(),
+        "a failed streaming download must remove its partial destination"
+    );
 }
 
 /// CompleteMultipartUpload can outlive the regular request timeout while the
