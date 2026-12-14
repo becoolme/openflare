@@ -241,9 +241,14 @@ fn connect_unix_bounded(path: &Path, deadline: Instant) -> Option<std::os::unix:
     if path_bytes.len() >= addr.sun_path.len() {
         return None;
     }
+    // addrlen = family prefix + path + NUL terminator (the portable
+    // form; passing the whole struct also works on Linux but macOS
+    // wants sun_len == addrlen).
+    let addr_len = (std::mem::offset_of!(libc::sockaddr_un, sun_path) + path_bytes.len() + 1)
+        as libc::socklen_t;
     #[cfg(target_os = "macos")]
     {
-        addr.sun_len = std::mem::size_of::<libc::sockaddr_un>() as u8;
+        addr.sun_len = addr_len as u8;
     }
     addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
     for (dst, src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
@@ -267,7 +272,7 @@ fn connect_unix_bounded(path: &Path, deadline: Instant) -> Option<std::os::unix:
         libc::connect(
             raw_fd,
             &addr as *const libc::sockaddr_un as *const libc::sockaddr,
-            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+            addr_len,
         )
     };
     if rc != 0 {

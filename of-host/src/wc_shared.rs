@@ -445,11 +445,21 @@ impl From<&Entry> for SharedMeta {
 
 impl SharedMeta {
     fn expired(&self, now: SystemTime) -> bool {
-        let stored_at = UNIX_EPOCH + Duration::from_millis(self.stored_at_ms);
+        // Checked arithmetic throughout: the metadata is parsed from
+        // Redis on every lookup, so a corrupt/hostile timestamp must
+        // read as "expired", never overflow-panic the request path.
+        let Some(stored_at) = UNIX_EPOCH.checked_add(Duration::from_millis(self.stored_at_ms))
+        else {
+            return true;
+        };
         let age = now.duration_since(stored_at).unwrap_or_default();
         let extra =
             Duration::from_millis(self.stale_for_ms).max(Duration::from_millis(self.swr_for_ms));
-        age >= Duration::from_millis(self.fresh_for_ms) + extra
+        match Duration::from_millis(self.fresh_for_ms).checked_add(extra) {
+            Some(window) => age >= window,
+            // Absurd-but-valid durations mean "lives forever", not crash.
+            None => false,
+        }
     }
 
     fn matches(&self, req: &HeaderMap) -> bool {
@@ -1541,6 +1551,26 @@ mod tests {
         let mut stale = entry();
         stale.stored_at = SystemTime::now() - Duration::from_secs(3600);
         assert!(SharedMeta::from(&stale).expired(SystemTime::now()));
+    }
+
+    #[test]
+    fn shared_meta_expired_tolerates_absurd_timestamps() {
+        // Metadata is parsed from Redis per lookup: absurd values
+        // must classify, never overflow-panic.
+        let mut meta = SharedMeta::from(&entry());
+        meta.stored_at_ms = u64::MAX;
+        // Representable-but-absurd: a far-future stored_at clamps the
+        // age to zero (the Redis TTL still bounds the entry itself);
+        // the point is classification without overflow-panic.
+        assert!(!meta.expired(SystemTime::now()));
+        meta.stored_at_ms = 0;
+        meta.fresh_for_ms = u64::MAX;
+        meta.stale_for_ms = u64::MAX;
+        meta.swr_for_ms = u64::MAX;
+        assert!(
+            !meta.expired(SystemTime::now()),
+            "absurd fresh window reads as never-expiring"
+        );
     }
 
     #[test]

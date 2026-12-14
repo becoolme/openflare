@@ -93,6 +93,17 @@ fn retryable(code: &'static str, msg: &'static str) -> Response {
         .into_response()
 }
 
+/// Bound an upstream error string for the host log: at most 200
+/// bytes, cut on a char boundary (`truncate` would panic there —
+/// error text may carry multi-byte UTF-8 paths/messages).
+fn shorten_error(mut s: String) -> String {
+    const MAX: usize = 200;
+    while s.len() > MAX {
+        s.pop();
+    }
+    s
+}
+
 async fn dispatch(State(state): State<Arc<WfopsState>>, body: Bytes) -> Response {
     if body.len() > MAX_WFOPS_BODY {
         return err(
@@ -315,13 +326,6 @@ async fn dispatch(State(state): State<Arc<WfopsState>>, body: Bytes) -> Response
         stage: Stage,
         detail: String,
     }
-    fn shorten(mut s: String) -> String {
-        const MAX: usize = 200;
-        if s.len() > MAX {
-            s.truncate(MAX);
-        }
-        s
-    }
     let tenant_for_log = body.tenant_id.clone();
     let worker_for_log = body.worker_id.clone();
     let log_failure = |stage: Stage, detail: &str| {
@@ -342,7 +346,7 @@ async fn dispatch(State(state): State<Arc<WfopsState>>, body: Bytes) -> Response
     let upstream = tokio::time::timeout(upstream_timeout, async move {
         let io = endpoint.connect().await.map_err(|e| UpstreamFailure {
             stage: Stage::Connect,
-            detail: shorten(e.to_string()),
+            detail: shorten_error(e.to_string()),
         })?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake::<
             _,
@@ -351,21 +355,21 @@ async fn dispatch(State(state): State<Arc<WfopsState>>, body: Bytes) -> Response
         .await
         .map_err(|e| UpstreamFailure {
             stage: Stage::Handshake,
-            detail: shorten(e.to_string()),
+            detail: shorten_error(e.to_string()),
         })?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
         sender.ready().await.map_err(|e| UpstreamFailure {
             stage: Stage::Ready,
-            detail: shorten(e.to_string()),
+            detail: shorten_error(e.to_string()),
         })?;
         let resp = sender
             .send_request(req)
             .await
             .map_err(|e| UpstreamFailure {
                 stage: Stage::Send,
-                detail: shorten(e.to_string()),
+                detail: shorten_error(e.to_string()),
             })?;
         let status = resp.status();
         // Bound the facade answer while streaming it.
@@ -384,7 +388,7 @@ async fn dispatch(State(state): State<Arc<WfopsState>>, body: Bytes) -> Response
                     } else {
                         Stage::Body
                     },
-                    detail: shorten(e.to_string()),
+                    detail: shorten_error(e.to_string()),
                 })
             }
         };
@@ -432,5 +436,26 @@ async fn dispatch(State(state): State<Arc<WfopsState>>, body: Bytes) -> Response
                 "wfops facade call timed out",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shorten_error;
+
+    #[test]
+    fn shorten_error_bounds_and_respects_char_boundaries() {
+        assert_eq!(shorten_error("short".to_string()), "short");
+        // 150 two-byte chars = 300 bytes; cutting at exactly 200 is
+        // on a boundary here, with an odd offset it must not panic.
+        let s = "\u{00e9}".repeat(150);
+        let out = shorten_error(s);
+        assert!(out.len() <= 200);
+        assert_eq!(out.len() % 2, 0);
+        // 3-byte chars: a naive truncate(200) would land mid-char.
+        let s = "\u{20ac}".repeat(100);
+        let out = shorten_error(s);
+        assert!(out.len() <= 200);
+        assert!(out.ends_with('\u{20ac}'));
     }
 }
