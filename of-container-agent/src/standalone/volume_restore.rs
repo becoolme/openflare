@@ -629,13 +629,13 @@ pub fn decrypt_sanitize(
         if entry_count > MAX_FILES {
             return Err(invalid_archive("tar contains too many entries"));
         }
+        payload_bytes = payload_bytes.saturating_add(entry.size());
+        if payload_bytes > MAX_PAYLOAD_BYTES {
+            return Err(invalid_archive("tar plaintext exceeds the restore bound"));
+        }
         let raw_path = entry.path_bytes().into_owned();
         let components = sanitize_components(&raw_path).map_err(invalid_archive)?;
         if components.len() <= 1 {
-            payload_bytes = payload_bytes.saturating_add(entry.size());
-            if payload_bytes > MAX_PAYLOAD_BYTES {
-                return Err(invalid_archive("tar plaintext exceeds the restore bound"));
-            }
             // The archive root itself (the mounted directory's entry) strips
             // to nothing. Its ownership/mode are still restore-critical
             // metadata: capture the first directory root best-effort so apply
@@ -714,10 +714,6 @@ pub fn decrypt_sanitize(
             // output size.
             let size = entry.size();
             header.set_size(size);
-            payload_bytes = payload_bytes.saturating_add(size);
-            if payload_bytes > MAX_PAYLOAD_BYTES {
-                return Err(invalid_archive("tar plaintext exceeds the restore bound"));
-            }
             stats.bytes = stats.bytes.saturating_add(size);
             if stripped == b"PG_VERSION" {
                 pg_version = true;
@@ -2019,6 +2015,15 @@ mod tests {
         out
     }
 
+    fn pax_size_record(size: u64) -> Vec<u8> {
+        let suffix = format!(" size={size}\n");
+        let mut record_len = suffix.len() + 1;
+        while record_len.to_string().len() + suffix.len() != record_len {
+            record_len = record_len.to_string().len() + suffix.len();
+        }
+        format!("{record_len} size={size}\n").into_bytes()
+    }
+
     fn output_entries(tar: &[u8]) -> Vec<(String, tar::EntryType, Option<String>)> {
         let mut archive = tar::Archive::new(tar);
         archive
@@ -2108,16 +2113,22 @@ mod tests {
 
     #[test]
     fn sanitize_counts_single_component_file_size_toward_payload_bound() {
-        let size = MAX_PAYLOAD_BYTES + 1;
-        let suffix = format!(" size={size}\n");
-        let mut record_len = suffix.len() + 1;
-        while record_len.to_string().len() + suffix.len() != record_len {
-            record_len = record_len.to_string().len() + suffix.len();
-        }
-        let record = format!("{record_len} size={size}\n");
+        let record = pax_size_record(MAX_PAYLOAD_BYTES + 1);
         let mut input = raw_header("data/././@PaxHeader", b'x', record.len(), "");
-        input.extend(padded(record.as_bytes()));
+        input.extend(padded(&record));
         input.extend(raw_header("root", b'0', 0, ""));
+        input.extend([0u8; 1024]);
+        let tmp = tempfile::tempdir().unwrap();
+        let error = sanitize_tar(&tmp, &input).unwrap_err();
+        assert!(error.to_string().contains("plaintext exceeds"), "{error}");
+    }
+
+    #[test]
+    fn sanitize_counts_non_file_entry_data_toward_payload_bound() {
+        let record = pax_size_record(MAX_PAYLOAD_BYTES + 1);
+        let mut input = raw_header("data/././@PaxHeader", b'x', record.len(), "");
+        input.extend(padded(&record));
+        input.extend(raw_header("data/d/", b'5', 0, ""));
         input.extend([0u8; 1024]);
         let tmp = tempfile::tempdir().unwrap();
         let error = sanitize_tar(&tmp, &input).unwrap_err();

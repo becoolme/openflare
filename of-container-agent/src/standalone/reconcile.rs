@@ -2178,7 +2178,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 }
             }
         } else if missing.is_empty() {
-            state.error = None;
+            state.error = Self::retiring_error(&state);
         }
 
         // Switch: once every desired replica of the target is ready, the

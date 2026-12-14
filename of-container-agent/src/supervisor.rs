@@ -849,6 +849,24 @@ impl Supervisor {
         true
     }
 
+    fn log_tenant_outcome(tenant: &str, outcome: &TenantTaskOutcome, clean_is_error: bool) {
+        match outcome {
+            TenantTaskOutcome::Completed(Ok(())) if clean_is_error => {
+                tracing::warn!(tenant = %tenant, "container tenant agent exited cleanly")
+            }
+            TenantTaskOutcome::Completed(Ok(())) => {}
+            TenantTaskOutcome::Completed(Err(error)) => {
+                tracing::warn!(tenant = %tenant, error = %error, "container tenant agent exited with an error")
+            }
+            TenantTaskOutcome::JoinFailed(error) => {
+                tracing::warn!(tenant = %tenant, error = %error, "container tenant agent task failed")
+            }
+            TenantTaskOutcome::ShutdownTimedOut => {
+                tracing::warn!(tenant = %tenant, "container tenant agent needed abort after exiting")
+            }
+        }
+    }
+
     async fn stop_tenant(runtime: TenantRuntime, shutdown_timeout: Duration) -> TenantTaskOutcome {
         let _ = runtime.shutdown.send(true);
         let mut task = runtime.task;
@@ -1061,7 +1079,8 @@ impl Supervisor {
             if let Some(runtime) = self.tenants.remove(&tenant) {
                 tracing::info!(tenant = %tenant, "container tenant agent stopping");
                 self.restart_backoff.remove(&tenant);
-                Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
+                let outcome = Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
+                Self::log_tenant_outcome(&tenant, &outcome, false);
                 if !desired.contains_key(&tenant) {
                     // The tenant left the desired set, so no agent (and no
                     // reaper) will own its session again: stop its running
@@ -1203,20 +1222,7 @@ impl Supervisor {
             if let Some(runtime) = self.tenants.remove(&tenant) {
                 let observed_alive = runtime.observed_alive;
                 let outcome = Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
-                match &outcome {
-                    TenantTaskOutcome::Completed(Ok(())) => {
-                        tracing::warn!(tenant = %tenant, "container tenant agent exited cleanly")
-                    }
-                    TenantTaskOutcome::Completed(Err(error)) => {
-                        tracing::warn!(tenant = %tenant, error = %error, "container tenant agent exited with an error")
-                    }
-                    TenantTaskOutcome::JoinFailed(error) => {
-                        tracing::warn!(tenant = %tenant, error = %error, "container tenant agent task failed")
-                    }
-                    TenantTaskOutcome::ShutdownTimedOut => {
-                        tracing::warn!(tenant = %tenant, "container tenant agent needed abort after exiting")
-                    }
-                }
+                Self::log_tenant_outcome(&tenant, &outcome, true);
                 if let Some(provision) = desired.get(&tenant) {
                     // The stale scan above has already proven that this runtime
                     // still matches the current descriptor/secret fingerprint.
@@ -2203,7 +2209,8 @@ mod tests {
     #[tokio::test]
     async fn repeated_immediate_tenant_crash_backs_off_restart() {
         let root = of_securefs::ShortRoot::new("of-agent-crash-backoff").unwrap();
-        let config = test_config(root.path());
+        let mut config = test_config(root.path());
+        config.scan_interval = Duration::from_secs(30);
         of_securefs::ensure_secure_dir(&config.tenant_config_dir).unwrap();
         of_securefs::ensure_secure_dir(&config.secret_dir).unwrap();
         let digest = format!("sha256:{}", "e".repeat(64));
