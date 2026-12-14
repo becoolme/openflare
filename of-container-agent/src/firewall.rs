@@ -212,17 +212,16 @@ impl HostFirewall {
     }
 
     async fn run(&self, program: &PathBuf, args: &[String]) -> io::Result<std::process::Output> {
-        tokio::time::timeout(
-            self.command_timeout,
-            Command::new(program).args(args).output(),
-        )
-        .await
-        .map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "timed out executing iptables reconciliation",
-            )
-        })?
+        let mut command = Command::new(program);
+        command.args(args).kill_on_drop(true);
+        tokio::time::timeout(self.command_timeout, command.output())
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out executing iptables reconciliation",
+                )
+            })?
     }
 }
 
@@ -528,5 +527,58 @@ mod tests {
         );
         let ipv6_specs = desired_ipv6_rule_specs(&interfaces());
         assert!(ipv6_specs.contains(&input_drop_rule_spec("br-0123456789ab")));
+    }
+
+    #[tokio::test]
+    async fn timed_out_command_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_path = dir.path().join("child.pid");
+        let script_pid_path = pid_path.to_string_lossy().into_owned();
+        let firewall = HostFirewall {
+            command_timeout: Duration::from_millis(250),
+            ..HostFirewall::new()
+        };
+        let program = PathBuf::from("/bin/sh");
+        let args = vec![
+            "-c".to_string(),
+            "echo $$ > \"$1\"; exec sleep 30".to_string(),
+            "sh".to_string(),
+            script_pid_path,
+        ];
+        let error = firewall.run(&program, &args).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        let pid: u32 = std::fs::read_to_string(&pid_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+
+        let mut alive = true;
+        for _ in 0..40 {
+            alive = process_is_live(pid);
+            if !alive {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        if alive {
+            let _ = std::process::Command::new("kill")
+                .arg(pid.to_string())
+                .status();
+        }
+        assert!(!alive, "timed-out child process must be killed");
+    }
+
+    fn process_is_live(pid: u32) -> bool {
+        let output = std::process::Command::new("ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .expect("ps should be available");
+        if !output.status.success() {
+            return false;
+        }
+        let state = String::from_utf8_lossy(&output.stdout);
+        let state = state.trim_start();
+        !state.is_empty() && !state.starts_with('Z')
     }
 }

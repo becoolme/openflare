@@ -18,7 +18,8 @@
 //! Values are never formatted into logs (no `Debug` on value-carrying types).
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use base64::Engine as _;
@@ -74,11 +75,23 @@ struct RegistryCredentialWire {
 }
 
 fn read_private(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+    // O_NONBLOCK: the file type is only checked after `open`, and a
+    // blocking open of a FIFO (or some device nodes) at an input path waits
+    // for a writer forever, wedging the runner. A non-blocking open returns
+    // at once so the `is_file` check below rejects it; it has no effect on
+    // reads from a regular file.
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(format!("{} unreadable", path.display())),
     };
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("{} unreadable", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
@@ -91,9 +104,14 @@ fn read_private(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
     if meta.len() > max {
         return Err(format!("{} exceeds size bound", path.display()));
     }
-    std::fs::read(path)
-        .map(Some)
-        .map_err(|_| format!("{} unreadable", path.display()))
+    let mut bytes = Vec::with_capacity(meta.len().min(max) as usize);
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("{} unreadable", path.display()))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("{} exceeds size bound", path.display()));
+    }
+    Ok(Some(bytes))
 }
 
 impl Inputs {
@@ -298,5 +316,41 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let inputs = Inputs::load(dir.path()).unwrap();
         assert!(inputs.secret("t", "r").is_none());
+    }
+
+    #[test]
+    fn fifo_input_is_rejected_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RENDER_INPUTS_FILE);
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call's duration.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // A blocking open would wait for a writer forever; bound the probe
+        // so a regression fails instead of hanging the test run.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_private(&path, 1024));
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a FIFO input must not block");
+        assert!(res.unwrap_err().contains("not a regular file"));
+    }
+
+    #[test]
+    fn bytes_read_after_metadata_are_still_bounded() {
+        // Linux procfs files often report st_size zero even though the opened
+        // snapshot yields bytes. That shape reproduces the metadata-then-read
+        // race deterministically: the old unbounded read accepted those bytes,
+        // while the bounded reader must reject them. The probe is absent on
+        // other Unix systems, where this regression is not exercisable.
+        let path = Path::new("/proc/self/environ");
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            return;
+        };
+        if !meta.file_type().is_file() || meta.mode() & 0o077 != 0 {
+            return;
+        }
+        assert!(read_private(path, 1).is_err());
     }
 }

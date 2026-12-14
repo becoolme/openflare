@@ -162,7 +162,10 @@ impl Ipam {
             .find(|subnet| !used.contains(subnet))
             .ok_or_else(|| "subnet pool exhausted".to_string())?;
         self.state.networks.insert(network_id.to_string(), subnet);
-        self.persist()?;
+        if let Err(error) = self.persist() {
+            self.state.networks.remove(network_id);
+            return Err(error);
+        }
         Ok(subnet)
     }
 
@@ -177,8 +180,11 @@ impl Ipam {
         {
             return Err("network still has leases".into());
         }
-        if self.state.networks.remove(network_id).is_some() {
-            self.persist()?;
+        if let Some(subnet) = self.state.networks.remove(network_id) {
+            if let Err(error) = self.persist() {
+                self.state.networks.insert(network_id.to_string(), subnet);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -215,13 +221,19 @@ impl Ipam {
                 ip,
             },
         );
-        self.persist()?;
+        if let Err(error) = self.persist() {
+            self.state.instances.remove(instance);
+            return Err(error);
+        }
         Ok(ip)
     }
 
     pub fn release(&mut self, instance: &str) -> Result<(), String> {
-        if self.state.instances.remove(instance).is_some() {
-            self.persist()?;
+        if let Some(lease) = self.state.instances.remove(instance) {
+            if let Err(error) = self.persist() {
+                self.state.instances.insert(instance.to_string(), lease);
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -301,5 +313,76 @@ mod tests {
         for bad in ["10.0.0.0", "10.0.0.1/16", "10.0.0.0/25", "x/16"] {
             assert!(Pool::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn failed_network_persist_rolls_back_and_can_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let missing_parent = root.path().join("missing");
+        let path = missing_parent.join("ipam.json");
+        let mut ipam = Ipam::load(Pool::default(), &path).unwrap();
+        assert!(ipam.ensure_network("n").is_err());
+        assert!(ipam.network_subnet("n").is_none());
+
+        std::fs::create_dir(&missing_parent).unwrap();
+        assert!(ipam.ensure_network("n").is_ok());
+        assert!(Ipam::load(Pool::default(), &path)
+            .unwrap()
+            .network_subnet("n")
+            .is_some());
+    }
+
+    #[test]
+    fn failed_lease_persist_rolls_back_and_can_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let path = state_dir.join("ipam.json");
+        let mut ipam = Ipam::load(Pool::default(), &path).unwrap();
+        ipam.ensure_network("n").unwrap();
+
+        std::fs::remove_dir_all(&state_dir).unwrap();
+        assert!(ipam.allocate("i", "n").is_err());
+        assert!(ipam.lease("i").is_none());
+        std::fs::create_dir(&state_dir).unwrap();
+        let ip = ipam.allocate("i", "n").unwrap();
+        assert_eq!(
+            Ipam::load(Pool::default(), &path)
+                .unwrap()
+                .lease("i")
+                .unwrap()
+                .ip,
+            ip
+        );
+
+        std::fs::remove_dir_all(&state_dir).unwrap();
+        assert!(ipam.release("i").is_err());
+        assert_eq!(ipam.lease("i").unwrap().ip, ip);
+        std::fs::create_dir(&state_dir).unwrap();
+        ipam.release("i").unwrap();
+        assert!(Ipam::load(Pool::default(), &path)
+            .unwrap()
+            .lease("i")
+            .is_none());
+    }
+
+    #[test]
+    fn failed_network_release_persist_rolls_back_and_can_retry() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("state");
+        std::fs::create_dir(&state_dir).unwrap();
+        let path = state_dir.join("ipam.json");
+        let mut ipam = Ipam::load(Pool::default(), &path).unwrap();
+        ipam.ensure_network("n").unwrap();
+
+        std::fs::remove_dir_all(&state_dir).unwrap();
+        assert!(ipam.release_network("n").is_err());
+        assert!(ipam.network_subnet("n").is_some());
+        std::fs::create_dir(&state_dir).unwrap();
+        ipam.release_network("n").unwrap();
+        assert!(Ipam::load(Pool::default(), &path)
+            .unwrap()
+            .network_subnet("n")
+            .is_none());
     }
 }

@@ -12,6 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
+use tokio::time::Instant;
 
 use crate::control_auth::{verify_activity_claim, ControlAuthConfig, ControlAuthError};
 use crate::lease::now_unix_ms;
@@ -19,6 +20,7 @@ use crate::reaper::ActivityTracker;
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_REQUEST_READ_TIME: Duration = Duration::from_secs(10);
 const MAX_CONTROL_CONNECTIONS: usize = 32;
 
 pub async fn serve_control(
@@ -42,6 +44,10 @@ pub async fn serve_control(
                     Ok((stream, _)) => {
                         if tasks.len() >= MAX_CONTROL_CONNECTIONS {
                             drop(stream);
+                            tracing::warn!(
+                                max_connections = MAX_CONTROL_CONNECTIONS,
+                                "control connection dropped: connection limit reached"
+                            );
                             continue;
                         }
                         let tracker = tracker.clone();
@@ -91,7 +97,8 @@ async fn handle_connection(
     auth: ControlAuthConfig,
     session_id: String,
 ) -> io::Result<()> {
-    let (head, head_len, initial) = read_head(&mut stream).await?;
+    let read_deadline = Instant::now() + MAX_REQUEST_READ_TIME;
+    let (head, head_len, initial) = read_head(&mut stream, read_deadline).await?;
     let mut headers = [httparse::EMPTY_HEADER; 32];
     let mut request = httparse::Request::new(&mut headers);
     request
@@ -133,9 +140,13 @@ async fn handle_connection(
     let mut body = initial;
     while body.len() < content_length {
         let mut chunk = [0u8; 4096];
-        let read = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control body read timeout"))??;
+        let read = read_with_timeouts(
+            &mut stream,
+            &mut chunk,
+            read_deadline,
+            "control body read timeout",
+        )
+        .await?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -186,7 +197,23 @@ async fn handle_connection(
     write_json(&mut stream, 200, "{\"ok\":true}").await
 }
 
-async fn read_head(stream: &mut UnixStream) -> io::Result<(Vec<u8>, usize, Vec<u8>)> {
+async fn read_with_timeouts(
+    stream: &mut UnixStream,
+    chunk: &mut [u8],
+    deadline: Instant,
+    timeout_message: &'static str,
+) -> io::Result<usize> {
+    let per_read_deadline = std::cmp::min(Instant::now() + IO_TIMEOUT, deadline);
+    match tokio::time::timeout_at(per_read_deadline, stream.read(chunk)).await {
+        Ok(result) => result,
+        Err(_) => Err(io::Error::new(io::ErrorKind::TimedOut, timeout_message)),
+    }
+}
+
+async fn read_head(
+    stream: &mut UnixStream,
+    deadline: Instant,
+) -> io::Result<(Vec<u8>, usize, Vec<u8>)> {
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
@@ -204,9 +231,8 @@ async fn read_head(stream: &mut UnixStream) -> io::Result<(Vec<u8>, usize, Vec<u
                 "control request head too large",
             ));
         }
-        let read = tokio::time::timeout(IO_TIMEOUT, stream.read(&mut chunk))
-            .await
-            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "control head read timeout"))??;
+        let read =
+            read_with_timeouts(stream, &mut chunk, deadline, "control head read timeout").await?;
         if read == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -346,5 +372,65 @@ mod tests {
             assert!(String::from_utf8_lossy(&response).starts_with("HTTP/1.1 400"));
             assert_eq!(tracker.len(), 0);
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_drip_head_hits_absolute_deadline() {
+        let (mut server, mut client) = UnixStream::pair().unwrap();
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let reader = tokio::spawn(async move { read_head(&mut server, deadline).await });
+        let writer = tokio::spawn(async move {
+            for _ in 0..8 {
+                if client.write_u8(b'x').await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        });
+
+        let joined = tokio::time::timeout(Duration::from_secs(1), reader)
+            .await
+            .expect("slow-drip read should finish");
+        let error = joined
+            .expect("read task should join")
+            .expect_err("slow-drip read must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        writer.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_drip_body_hits_absolute_request_deadline() {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        let handler = tokio::spawn(async move {
+            handle_connection(
+                server,
+                ActivityTracker::default(),
+                4096,
+                auth(),
+                SESSION.to_string(),
+            )
+            .await
+        });
+        client
+            .write_all(b"POST /v1/activity HTTP/1.1\r\nHost: control\r\nContent-Length: 5\r\n\r\n")
+            .await
+            .unwrap();
+        let writer = tokio::spawn(async move {
+            for _ in 0..5 {
+                if client.write_u8(b'x').await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2_900)).await;
+            }
+        });
+
+        let joined = tokio::time::timeout(Duration::from_secs(15), handler)
+            .await
+            .expect("slow-drip request should finish");
+        let error = joined
+            .expect("handler task should join")
+            .expect_err("slow-drip body must hit the absolute deadline");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        writer.await.unwrap();
     }
 }

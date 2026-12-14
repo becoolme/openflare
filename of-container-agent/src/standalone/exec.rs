@@ -167,7 +167,12 @@ pub fn pending_requests(dir: &Path) -> Vec<String> {
         for entry in entries.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             if let Some(id) = name.strip_suffix(REQUEST_SUFFIX) {
-                if safe_id(id) {
+                let result_path = dir.join(format!("{id}{RESULT_SUFFIX}"));
+                let result_missing = matches!(
+                    std::fs::symlink_metadata(result_path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                );
+                if safe_id(id) && result_missing {
                     out.push(id.to_string());
                 }
             }
@@ -453,5 +458,14 @@ mod tests {
             c.database = Some(bad.into());
             assert!(c.validate().is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn pending_requests_skip_ids_that_already_have_results() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.request.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("a.result.json"), b"{}").unwrap();
+        std::fs::write(dir.path().join("b.request.json"), b"{}").unwrap();
+        assert_eq!(pending_requests(dir.path()), vec!["b".to_string()]);
     }
 }
