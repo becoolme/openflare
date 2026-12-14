@@ -4595,6 +4595,32 @@ mod dot_dir_scan_tests {
     }
 
     #[test]
+    fn read_confined_external_reads_the_pnpm_store() {
+        // Bundled externals from a pnpm install arrive as the resolver's
+        // real path inside node_modules/.pnpm.
+        let proj = tempfile::tempdir().unwrap();
+        let pkg = proj.path().join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
+        std::fs::create_dir_all(pkg.join(".of")).unwrap();
+        std::fs::write(pkg.join("x.wasm"), b"wasm").unwrap();
+        std::fs::write(pkg.join(".of/x.wasm"), b"hidden").unwrap();
+        assert_eq!(
+            read_confined_external(
+                proj.path(),
+                "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/x.wasm",
+                &[]
+            )
+            .unwrap(),
+            b"wasm"
+        );
+        assert!(read_confined_external(
+            proj.path(),
+            "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/.of/x.wasm",
+            &[]
+        )
+        .is_err());
+    }
+
+    #[test]
     fn read_confined_external_rejects_hidden_paths_even_through_symlinked_dirs() {
         let proj = tempfile::tempdir().unwrap();
         for d in [".of/keys", ".open-next/.build", "node_modules/pkg"] {

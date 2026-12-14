@@ -10,6 +10,11 @@
 /// Dot-directories never scanned, even under a [`dot_roots_for_main`] subtree.
 pub(crate) const NEVER_SCANNED_DOT_DIRS: &[&str] = &[".git", ".of"];
 
+/// pnpm's package store. `node_modules/<pkg>` is a symlink into
+/// `node_modules/.pnpm/...`, and resolvers report that real path, so the
+/// store holds ordinary dependency code rather than a hidden tree.
+const PNPM_STORE_DIR: &str = ".pnpm";
+
 /// `.`-prefixed directory subtrees the module scan must enter because
 /// `main` explicitly lives inside one. The root is the OUTERMOST dot
 /// component of `main`'s directory; inside it, nested dot-dirs are
@@ -43,8 +48,10 @@ pub(crate) fn under_dot_root(rel: &str, roots: &[String]) -> bool {
 /// Does a normalized project-relative file path obey the module scan's
 /// hidden-tree policy? Every dot-prefixed directory must be at/under a
 /// root opened by `main`, `.git`/`.of` are never allowed, and a
-/// dot-prefixed leaf is always a dotfile (never a module). Empty,
-/// current-directory and parent-directory components fail closed.
+/// dot-prefixed leaf is always a dotfile (never a module). The pnpm store
+/// directly under `node_modules` is ordinary dependency code, though
+/// dot-dirs inside it stay hidden. Empty, current-directory and
+/// parent-directory components fail closed.
 pub(crate) fn dot_file_path_allowed(rel: &str, dot_roots: &[String]) -> bool {
     if rel.is_empty() || rel.contains('\\') || rel.contains('\0') {
         return false;
@@ -58,6 +65,9 @@ pub(crate) fn dot_file_path_allowed(rel: &str, dot_roots: &[String]) -> bool {
     }
     let last = comps.len() - 1;
     for (i, c) in comps.iter().enumerate() {
+        if *c == PNPM_STORE_DIR && i != last && i > 0 && comps[i - 1] == "node_modules" {
+            continue;
+        }
         if c.starts_with('.')
             && (i == last
                 || NEVER_SCANNED_DOT_DIRS.contains(c)
@@ -86,10 +96,18 @@ mod tests {
         assert!(!dot_file_path_allowed(".open-next/.git/config", &roots));
         assert!(!dot_file_path_allowed(".open-next/.env", &roots));
         assert!(!dot_file_path_allowed("src/.cache/x.js", &roots));
-        assert!(!dot_file_path_allowed(
-            "node_modules/.pnpm/pkg/x.wasm",
+        assert!(dot_file_path_allowed(
+            "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/x.wasm",
             &roots
         ));
+        assert!(dot_file_path_allowed("node_modules/.pnpm/pkg/x.wasm", &[]));
+        assert!(!dot_file_path_allowed(
+            "node_modules/.pnpm/pkg/.of/x.wasm",
+            &roots
+        ));
+        assert!(!dot_file_path_allowed("node_modules/.pnpm", &roots));
+        assert!(!dot_file_path_allowed(".pnpm/pkg/x.wasm", &roots));
+        assert!(!dot_file_path_allowed("src/.pnpm/pkg/x.wasm", &roots));
         assert!(!dot_file_path_allowed(".open-nextx/x.js", &roots));
         assert!(!dot_file_path_allowed("../.of/key", &roots));
     }

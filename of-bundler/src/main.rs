@@ -1099,6 +1099,48 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn pnpm_store_dependencies_still_bundle() {
+        // pnpm links node_modules/<pkg> into node_modules/.pnpm/...; the
+        // resolver reports the real path, so the store must not count as
+        // a hidden tree.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir
+            .path()
+            .join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(
+            store.join("package.json"),
+            r#"{"name":"pkg","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            store.join("index.js"),
+            "import data from './data.txt';\nexport default data;\n",
+        )
+        .unwrap();
+        fs::write(store.join("data.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(
+            "./.pnpm/pkg@1.0.0/node_modules/pkg",
+            dir.path().join("node_modules/pkg"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import data from 'pkg';\nexport default { fetch() { return new Response(data) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &["**/*.txt"]);
+        assert!(
+            b.externals
+                .iter()
+                .any(|(_, rel)| rel == "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/data.txt"),
+            "{:?}",
+            b.externals
+        );
+    }
+
     #[test]
     fn resolved_hidden_package_module_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
