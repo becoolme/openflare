@@ -67,6 +67,13 @@ pub struct DoPurge {
     store: Arc<dyn ObjectStore>,
     placement: Arc<crate::do_placement_store::ManifestDoPlacement>,
     inner: Mutex<BTreeMap<String, PurgeEntry>>,
+    /// Rotating drain cursor: the last class key the previous
+    /// `drain` attempted. Selection resumes after it (wrapping to
+    /// the head), so permanently skipped/failed entries at the
+    /// lexicographic head cannot starve later pending purges.
+    /// In-memory only — a restart rescans from the head and then
+    /// rotates as usual.
+    drain_cursor: Mutex<Option<String>>,
     now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
 }
 
@@ -133,6 +140,7 @@ impl DoPurge {
             store,
             placement,
             inner: Mutex::new(entries),
+            drain_cursor: Mutex::new(None),
             now_ms,
         }
     }
@@ -171,10 +179,35 @@ impl DoPurge {
     /// drop out durably; everything else stays queued for the next
     /// pass (converge tick, restart resume).
     pub fn drain(&self, max_entries: usize, max_keys: usize) -> PurgeDrain {
+        // Rotating selection: resume after the previous drain's last
+        // attempted key, wrapping to the head to fill the bound.
+        // Without the cursor, `keys().take(max_entries)` would
+        // re-select the same lexicographic head forever when those
+        // entries stay queued (foreign-held Skip, transient Fail,
+        // Partial), starving every later pending purge.
         let keys: Vec<String> = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            inner.keys().take(max_entries).cloned().collect()
+            let cursor = self
+                .drain_cursor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let all: Vec<String> = inner.keys().cloned().collect();
+            // First index past the cursor (the cursor key was last
+            // pass's tail; it is reached again only after wrapping
+            // through every other pending key).
+            let start = match &cursor {
+                Some(cursor) => all.partition_point(|k| k.as_str() <= cursor.as_str()),
+                None => 0,
+            };
+            let take = max_entries.min(all.len());
+            (0..take)
+                .map(|i| all[(start + i) % all.len()].clone())
+                .collect()
         };
+        if let Some(last) = keys.last() {
+            *self.drain_cursor.lock().unwrap_or_else(|e| e.into_inner()) = Some(last.clone());
+        }
         let mut out = PurgeDrain::default();
         for key in keys {
             let done = match self.clean_one(&key, max_keys) {
@@ -335,6 +368,62 @@ mod tests {
             purge.drain(32, 2);
         }
         assert!(store.keys().iter().all(|k| !k.starts_with("do/")));
+    }
+
+    /// The lexicographic head is permanently foreign-held (Skip):
+    /// with a drain bound of 2 and two such entries, later pending
+    /// purges must still be attempted on later passes (rotating
+    /// cursor) instead of starving behind the head forever.
+    #[test]
+    fn drain_rotates_past_permanently_skipped_head_entries() {
+        use crate::do_placement::DoPlacement;
+        let dir = tempfile::tempdir().unwrap();
+        let (store, placement, purge) = fixture(dir.path());
+        // Foreign holder pod-b owns the `a…` and `b…` classes.
+        let foreign = crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "pod-b",
+            60_000,
+            5_000,
+        );
+        for ch in ['a', 'b'] {
+            let sc = crate::do_placement::PlacementScope {
+                tenant: "t1".into(),
+                worker: "w1".into(),
+                class_key: key(ch),
+                class_dir: dir.path().join(key(ch)),
+            };
+            foreign.acquire(&sc).unwrap();
+        }
+        for ch in ['a', 'b', 'c', 'd', 'e'] {
+            of_objstore::block_on_store(store.put(&format!("do/{}/snap", key(ch)), b"x")).unwrap();
+            purge.queue("t1", "w1", &key(ch));
+        }
+        assert_eq!(purge.pending(), 5);
+        let _ = placement;
+        // Bound 2: without rotation every pass re-selects a…, b…
+        // (both Skip) and c…/d…/e… objects leak indefinitely.
+        for _ in 0..6 {
+            purge.drain(2, 100);
+        }
+        assert_eq!(
+            purge.pending(),
+            2,
+            "only the foreign-held head entries remain"
+        );
+        for ch in ['c', 'd', 'e'] {
+            assert!(
+                !store.keys().iter().any(|k| k.contains(&key(ch))),
+                "objects for {ch}… must be purged despite the skipped head: {:?}",
+                store.keys()
+            );
+        }
+        for ch in ['a', 'b'] {
+            assert!(
+                store.keys().iter().any(|k| k.contains(&key(ch))),
+                "foreign-held {ch}… class must NOT be purged by this pod"
+            );
+        }
     }
 
     #[test]
