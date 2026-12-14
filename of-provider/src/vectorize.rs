@@ -35,6 +35,23 @@ const MAX_NAMESPACE_BYTES: usize = 63;
 /// `topK` bound — CF documents a max well above this; we bound the
 /// result set since our scans are exact.
 const MAX_TOP_K: u32 = 10_000;
+/// Largest serialized JSON response a vectorize read (`query` /
+/// `getByIds`) may build. The cap mirrors the 8 MiB request-body cap
+/// on the same route: a tenant asking for `topK` matches of
+/// `returnValues` on a 1536-dimension index would otherwise expand
+/// 10000 sparse blobs into hundreds of megabytes of `serde_json`
+/// numbers plus a full response string in the shared provider.
+/// Oversized expansions are rejected with code 3015 before the scan
+/// (worst-case estimate) and again while matches are built
+/// (cumulative actual bytes), so a successful payload always fits.
+pub const MAX_VECTORIZE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+/// Bytes charged per returned float: the longest finite f32
+/// `serde_json` (ryu) spellings (`-3.4028235e38`, `-1.1754944e-38`)
+/// plus the separating comma, with slack.
+const MAX_SERIALIZED_F32_BYTES: usize = 16;
+/// Per-match skeleton charged against the response budget: object
+/// keys, punctuation, the score number and array brackets.
+const MATCH_OVERHEAD_BYTES: usize = 128;
 /// Bounded conn cache: one index db per entry, closed on store drop.
 const MAX_OPEN_CONNS: usize = 64;
 /// sqlite-vec caps a single KNN query at 4096 rows.
@@ -330,6 +347,80 @@ fn check_deadline(deadline: Instant) -> Result<(), (u16, Value)> {
     } else {
         Ok(())
     }
+}
+
+/// Serialized response would exceed [`MAX_VECTORIZE_RESPONSE_BYTES`].
+/// Status 413 mirrors the request-oversize shape (`3001`); code 3015
+/// is the next free per-op code after the capacity code (3014).
+fn response_too_large_err() -> (u16, Value) {
+    (
+        413,
+        json!({
+            "code": 3015,
+            "error": "vectorize response too large; reduce topK, disable returnValues, or split the request"
+        }),
+    )
+}
+
+/// Worst-case serialized bytes for `rows` matches of `dims` floats.
+/// Charged nominal per-row fields (max id, max metadata) before any
+/// scan: it rejects `topK x dims x returnValues` expansions that
+/// cannot fit the response budget, without first reading the
+/// index rows into heap blobs.
+fn response_estimate(rows: usize, dims: u32, return_values: bool, return_metadata: bool) -> usize {
+    let per_row = MATCH_OVERHEAD_BYTES
+        .saturating_add(MAX_ID_BYTES)
+        .saturating_add(if return_values {
+            (dims as usize).saturating_mul(MAX_SERIALIZED_F32_BYTES)
+        } else {
+            0
+        })
+        .saturating_add(if return_metadata { MAX_META_BYTES } else { 0 });
+    per_row
+        .saturating_mul(rows)
+        .saturating_add(MATCH_OVERHEAD_BYTES)
+}
+
+fn ensure_response_estimate_fits(
+    rows: usize,
+    dims: u32,
+    return_values: bool,
+    return_metadata: bool,
+) -> Result<(), (u16, Value)> {
+    if response_estimate(rows, dims, return_values, return_metadata) > MAX_VECTORIZE_RESPONSE_BYTES
+    {
+        Err(response_too_large_err())
+    } else {
+        Ok(())
+    }
+}
+
+/// Charged bytes for one match before its values are decoded and
+/// expanded into JSON numbers. The id is charged at the worst JSON
+/// escape (`\u00XX`, six bytes per input byte); metadata at its
+/// stored length plus slack for its keys and punctuation; floats at
+/// [`MAX_SERIALIZED_F32_BYTES`] each.
+fn row_response_estimate(
+    vid_len: usize,
+    meta_len: usize,
+    float_count: usize,
+    return_values: bool,
+    return_metadata: bool,
+) -> usize {
+    MATCH_OVERHEAD_BYTES
+        .saturating_add(vid_len.saturating_mul(6))
+        .saturating_add(if return_values {
+            float_count
+                .saturating_mul(MAX_SERIALIZED_F32_BYTES)
+                .saturating_add(2)
+        } else {
+            0
+        })
+        .saturating_add(if return_metadata {
+            meta_len.saturating_add(64)
+        } else {
+            0
+        })
 }
 
 impl VectorizeStore {
@@ -675,6 +766,54 @@ fn sort_scored(metric: Metric, scored: &mut [ScoredRow]) {
     }
 }
 
+/// Expand scored rows into match objects under the response budget
+/// and the request deadline. Cumulative bytes are charged (before
+/// decoding each row's values) so a row whose actual metadata or
+/// blob is larger than the nominal pre-scan estimate aborts the
+/// response instead of growing it past
+/// [`MAX_VECTORIZE_RESPONSE_BYTES`]; the deadline is rechecked per
+/// row so match building cannot outlive the operation budget the
+/// way the scan check alone would allow.
+fn build_matches(
+    scored: Vec<ScoredRow>,
+    return_values: bool,
+    return_metadata: &str,
+    deadline: Instant,
+) -> Result<Vec<Value>, (u16, Value)> {
+    let mut matches = Vec::with_capacity(scored.len());
+    let mut response_bytes = MATCH_OVERHEAD_BYTES;
+    for (score, _rowid, vid, meta, vals) in scored {
+        check_deadline(deadline)?;
+        let want_metadata = return_metadata != "none";
+        let float_count = if return_values { vals.len() / 4 } else { 0 };
+        let row_bytes = row_response_estimate(
+            vid.len(),
+            meta.len(),
+            float_count,
+            return_values,
+            want_metadata,
+        );
+        response_bytes = response_bytes
+            .checked_add(row_bytes)
+            .ok_or_else(response_too_large_err)?;
+        if response_bytes > MAX_VECTORIZE_RESPONSE_BYTES {
+            return Err(response_too_large_err());
+        }
+        let mut m = Map::new();
+        m.insert("id".into(), json!(vid));
+        m.insert("score".into(), json!(score));
+        if return_values {
+            m.insert("values".into(), json!(decode_vals(&vals)));
+        }
+        if want_metadata {
+            let meta: Value = serde_json::from_str(&meta).unwrap_or_else(|_| json!({}));
+            m.insert("metadata".into(), meta);
+        }
+        matches.push(Value::Object(m));
+    }
+    Ok(matches)
+}
+
 fn parse_vec(v: &Value, dims: u32) -> Result<Vec<f32>, (u16, Value)> {
     let arr = v
         .as_array()
@@ -872,6 +1011,8 @@ impl Index {
         &self,
         qvec: &[f32],
         top_k: usize,
+        return_values: bool,
+        return_metadata: bool,
         deadline: Instant,
     ) -> Result<Vec<ScoredRow>, (u16, Value)> {
         let query_json = serde_json::to_string(qvec).unwrap();
@@ -902,6 +1043,11 @@ impl Index {
                 )
                 .map_err(|_| vec_err(3100, "index read failed"))?;
             let decoded = decode_vals(&vals);
+            // Retain payloads only when the caller asked for them:
+            // the top-k set is the transient allocation this bounds,
+            // exactly as the exact-scan path already drops.
+            let vals = if return_values { vals } else { Vec::new() };
+            let meta = if return_metadata { meta } else { String::new() };
             scored.push((
                 vector_score(self.metric, qvec, &decoded),
                 rowid,
@@ -1002,6 +1148,11 @@ impl Index {
         if !matches!(return_metadata, "none" | "all" | "indexed") {
             return Err(vec_err(3000, "bad returnMetadata"));
         }
+        // Reject expansions that cannot fit the response budget
+        // before scanning: at topK=10000 on a 1536-dimension index
+        // with returnValues the heap plus JSON expansion would be
+        // hundreds of megabytes for a single query.
+        ensure_response_estimate_fits(top_k, self.dims, return_values, return_metadata != "none")?;
         let ns = parsed.get("namespace").and_then(|v| v.as_str());
         let filter = parsed.get("filter");
         let use_vec0 = self.metric != Metric::DotProduct
@@ -1028,7 +1179,13 @@ impl Index {
         };
 
         let mut scored = if use_vec0 {
-            self.vec0_candidates(&qvec, top_k, deadline)?
+            self.vec0_candidates(
+                &qvec,
+                top_k,
+                return_values,
+                return_metadata != "none",
+                deadline,
+            )?
         } else {
             self.exact_candidates(
                 &qvec,
@@ -1045,22 +1202,7 @@ impl Index {
         sort_scored(self.metric, &mut scored);
         scored.truncate(top_k);
         let count = scored.len();
-        let matches: Vec<Value> = scored
-            .into_iter()
-            .map(|(score, _, vid, meta, vals)| {
-                let mut m = Map::new();
-                m.insert("id".into(), json!(vid));
-                m.insert("score".into(), json!(score));
-                if return_values {
-                    m.insert("values".into(), json!(decode_vals(&vals)));
-                }
-                if return_metadata != "none" {
-                    let meta: Value = serde_json::from_str(&meta).unwrap_or_else(|_| json!({}));
-                    m.insert("metadata".into(), meta);
-                }
-                Value::Object(m)
-            })
-            .collect();
+        let matches = build_matches(scored, return_values, return_metadata, deadline)?;
         Ok((200, json!({ "count": count, "matches": matches })))
     }
 
@@ -1074,7 +1216,13 @@ impl Index {
         if ids.is_empty() || ids.len() > MAX_VECTORS_PER_BATCH {
             return Err(vec_err(3000, "ids out of bounds"));
         }
+        // Same expansion hazard as query: a full batch at 1536
+        // dimensions expands to tens of megabytes of JSON numbers.
+        // Reject batches whose worst case cannot fit the response
+        // budget up front; callers split the id list instead.
+        ensure_response_estimate_fits(ids.len(), self.dims, true, true)?;
         let mut out = Vec::with_capacity(ids.len());
+        let mut response_bytes = MATCH_OVERHEAD_BYTES;
         for id in ids {
             check_deadline(deadline)?;
             let id = id
@@ -1090,6 +1238,17 @@ impl Index {
                 .optional()
                 .map_err(|_| vec_err(3100, "index read failed"))?;
             if let Some((vid, meta, vals)) = row {
+                // Charge before decoding this row's values, as in
+                // `build_matches`, so an oversized stored row aborts
+                // the response instead of expanding into it.
+                let row_bytes =
+                    row_response_estimate(vid.len(), meta.len(), vals.len() / 4, true, true);
+                response_bytes = response_bytes
+                    .checked_add(row_bytes)
+                    .ok_or_else(response_too_large_err)?;
+                if response_bytes > MAX_VECTORIZE_RESPONSE_BYTES {
+                    return Err(response_too_large_err());
+                }
                 out.push(json!({
                     "id": vid,
                     "values": decode_vals(&vals),
@@ -2470,5 +2629,248 @@ mod tests {
         );
         assert_eq!(s, 200, "{out}");
         assert_eq!(out["count"], 0);
+    }
+
+    #[test]
+    fn serialized_f32_charge_covers_extreme_spellings() {
+        for f in [
+            f32::MAX,
+            -f32::MAX,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            -f32::from_bits(1),
+            0.0,
+            -0.0,
+            123_456_789.0,
+            0.000_001_234_567_89,
+        ] {
+            let s = serde_json::to_string(&f).unwrap();
+            assert!(
+                s.len() + 1 <= MAX_SERIALIZED_F32_BYTES,
+                "{f} spelled {s:?} exceeds the per-float charge"
+            );
+        }
+    }
+
+    #[test]
+    fn query_return_values_expansion_is_rejected_by_response_budget() {
+        let (_dir, store) = store();
+        const IDX: &str = "abcdefghijklmnopqrstuvwxyz";
+        let mut values = vec![0.0f32; 1536];
+        values[0] = 1.0;
+        let (s, e) = store.op(
+            "t1",
+            IDX,
+            1536,
+            "cosine",
+            "insert",
+            &body(json!({"vectors":[{"id":"a","values":values}]})),
+            far_deadline(),
+        );
+        assert_eq!(s, 200, "{e}");
+
+        // topK=10000 with returnValues at 1536 dimensions cannot fit
+        // the response budget even though the index holds one row:
+        // the worst-case estimate rejects it before any scan.
+        let (s, e) = store.op(
+            "t1",
+            IDX,
+            1536,
+            "cosine",
+            "query",
+            &body(json!({"vector":values,"topK":10000,"returnValues":true})),
+            far_deadline(),
+        );
+        assert_eq!(s, 413, "{e}");
+        assert_eq!(e["code"], 3015, "{e}");
+
+        // The same topK without returned values fits: per-match
+        // bytes are only the id and score.
+        let (s, out) = store.op(
+            "t1",
+            IDX,
+            1536,
+            "cosine",
+            "query",
+            &body(json!({"vector":values,"topK":10000})),
+            far_deadline(),
+        );
+        assert_eq!(s, 200, "{out}");
+        assert_eq!(out["count"], 1);
+        assert!(out["matches"][0].get("values").is_none());
+
+        // A topK whose expansion fits still returns full values.
+        let (s, out) = store.op(
+            "t1",
+            IDX,
+            1536,
+            "cosine",
+            "query",
+            &body(json!({"vector":values,"topK":2,"returnValues":true})),
+            far_deadline(),
+        );
+        assert_eq!(s, 200, "{out}");
+        assert_eq!(out["matches"][0]["values"].as_array().unwrap().len(), 1536);
+        assert_eq!(out["matches"][0]["values"][0], 1.0);
+    }
+
+    #[test]
+    fn query_cumulative_metadata_bytes_abort_past_response_budget() {
+        let (_dir, store) = store();
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        // Seed directly (bypassing insert-time metadata validation):
+        // 5000 rows whose stored metadata is ~2 KB each. The nominal
+        // pre-scan estimate charges MAX_META_BYTES per row and so
+        // passes; only the cumulative actual accounting can stop
+        // this response (~10 MiB of metadata) from being built.
+        let meta = format!("{{\"k\":\"{}\"}}", "x".repeat(2000));
+        let blob = encode_vals(&[1.0, 0.0, 0.0]);
+        {
+            let ix = lock_recoverable(&ix.inner);
+            assert!(
+                response_estimate(5000, 3, false, true) <= MAX_VECTORIZE_RESPONSE_BYTES,
+                "precondition: nominal estimate must pass"
+            );
+            for i in 0..5000 {
+                ix.conn
+                    .execute(
+                        "INSERT INTO ids(vid, meta, vals) VALUES(?1, ?2, ?3)",
+                        params![format!("v{i}"), meta, blob],
+                    )
+                    .unwrap();
+            }
+        }
+
+        let (s, e) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "query",
+            &body(json!({
+                "vector":[1.0,0.0,0.0],
+                "topK":5000,
+                "returnMetadata":"all",
+            })),
+            far_deadline(),
+        );
+        assert_eq!(s, 413, "{e}");
+        assert_eq!(e["code"], 3015, "{e}");
+
+        // A small page of the same rows still succeeds. The empty
+        // filter forces the exact-scan path over `ids` (the seeded
+        // rows have no `vecs` counterparts for the vec0 fast path).
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "query",
+            &body(json!({
+                "vector":[1.0,0.0,0.0],
+                "topK":10,
+                "filter":{},
+                "returnMetadata":"all",
+            })),
+            far_deadline(),
+        );
+        assert_eq!(s, 200, "{out}");
+        assert_eq!(out["count"], 10);
+        assert_eq!(
+            out["matches"][0]["metadata"]["k"].as_str().unwrap().len(),
+            2000
+        );
+    }
+
+    #[test]
+    fn get_by_ids_batch_is_rejected_by_response_budget() {
+        let (_dir, store) = store();
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 1536, Metric::Cosine)
+            .unwrap();
+        let blob = encode_vals(&vec![0.0f32; 1536]);
+        {
+            let ix = lock_recoverable(&ix.inner);
+            for i in 0..400 {
+                ix.conn
+                    .execute(
+                        "INSERT INTO ids(vid, meta, vals) VALUES(?1, '{}', ?2)",
+                        params![format!("v{i}"), blob],
+                    )
+                    .unwrap();
+            }
+        }
+        assert!(
+            response_estimate(400, 1536, true, true) > MAX_VECTORIZE_RESPONSE_BYTES,
+            "precondition: 400 rows at 1536 dimensions exceed the budget"
+        );
+
+        let ids: Vec<String> = (0..400).map(|i| format!("v{i}")).collect();
+        let (s, e) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            1536,
+            "cosine",
+            "getByIds",
+            &body(json!({"ids":ids})),
+            far_deadline(),
+        );
+        assert_eq!(s, 413, "{e}");
+        assert_eq!(e["code"], 3015, "{e}");
+
+        let ids: Vec<String> = (0..10).map(|i| format!("v{i}")).collect();
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            1536,
+            "cosine",
+            "getByIds",
+            &body(json!({"ids":ids})),
+            far_deadline(),
+        );
+        assert_eq!(s, 200, "{e}");
+        assert_eq!(out.as_array().unwrap().len(), 10);
+        assert_eq!(out[0]["values"].as_array().unwrap().len(), 1536);
+    }
+
+    #[test]
+    fn build_matches_checks_deadline_and_cumulative_bytes() {
+        let scored: Vec<ScoredRow> = (0..3)
+            .map(|i| {
+                (
+                    1.0,
+                    i,
+                    format!("v{i}"),
+                    "{}".to_string(),
+                    encode_vals(&[1.0, 0.0]),
+                )
+            })
+            .collect();
+
+        // An expired budget aborts match building itself, not just
+        // the preceding scan.
+        let (s, e) = build_matches(scored.clone(), true, "none", expired_deadline()).unwrap_err();
+        assert_eq!(s, 504, "{e}");
+        assert_eq!(e["code"], 3059, "{e}");
+
+        // One row claiming 600k floats charges past the budget
+        // before its values are decoded.
+        let oversized: Vec<ScoredRow> = vec![(
+            1.0,
+            0,
+            "v".to_string(),
+            "{}".to_string(),
+            encode_vals(&vec![0.0f32; 600_000]),
+        )];
+        let (s, e) = build_matches(oversized, true, "none", far_deadline()).unwrap_err();
+        assert_eq!(s, 413, "{e}");
+        assert_eq!(e["code"], 3015, "{e}");
+
+        let matches = build_matches(scored, true, "none", far_deadline()).unwrap();
+        assert_eq!(matches.len(), 3);
+        assert_eq!(matches[0]["values"], json!([1.0, 0.0]));
     }
 }

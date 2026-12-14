@@ -120,6 +120,14 @@ export default {
 | Metadata per vector | ≤ ~1 KB; values: string, number, boolean, `string[]` |
 | Namespace | ≤ 63 bytes |
 | Request body | 8 MiB |
+| Serialized `query` / `getByIds` response | 8 MiB |
+
+A `query` whose worst-case expansion (`topK` × dimensions ×
+`returnValues`, plus per-match metadata) exceeds the response cap is
+rejected with `3015` before the scan runs; actual encoded bytes are
+also tracked while matches are built, so an oversized stored row
+aborts the response instead of expanding past the cap. Reduce `topK`
+or disable `returnValues` (or split a `getByIds` batch) to fit.
 
 Logical index bytes are the stored id, namespace, metadata JSON and f32
 vector payload bytes. SQLite pages, indexes and WAL overhead are additional,
@@ -163,9 +171,10 @@ recall is always exact. Exact scans stream SQLite rows and retain only a
 top-k heap, so candidate memory does not scale with index size. Every op
 also runs under the provider operation budget (`operationTimeoutMs`): the
 blocking store checks the deadline before starting and periodically while
-scanning or applying a batch, and dispatch times out the blocking await,
-so a long exact scan cannot hold the shared dispatch permits past the
-budget. `[vectorize] dir`
+scanning or applying a batch, dispatch times out the blocking await, and
+the deadline is rechecked before the response is serialized inside that
+same timed call, so a long exact scan cannot hold the shared dispatch
+permits past the budget. `[vectorize] dir`
 on the provider config enables the backend; absent → ops fail closed
 (`code: 3100`). The same section accepts `maxVectorsPerIndex` and
 `maxBytesPerIndex` resource ceilings (defaults in *Limits*).
@@ -182,7 +191,9 @@ on the provider config enables the backend; absent → ops fail closed
 - At runtime, ops map to typed errors: bad route/body → `3000`,
   oversize body → `3001`, dims mismatch → `3010`, invalid id → `3012`,
   namespace too long → `3013`, per-index count/byte capacity exceeded
-  → `3014`, duplicate id on `insert` → `3020`, unknown `vectorId` →
+  → `3014`, serialized response over the 8 MiB cap → `3015` (HTTP 413;
+  reduce `topK`, disable `returnValues`, or split the request),
+  duplicate id on `insert` → `3020`, unknown `vectorId` →
   `3030`, permission denied → `3004`, backend unavailable → `3100`,
   spec drift → `3101`, operation budget exceeded → `3059` (HTTP 504;
   an expired batch applies nothing).
