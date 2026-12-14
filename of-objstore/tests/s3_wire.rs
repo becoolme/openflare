@@ -417,7 +417,8 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
             for (k, size) in items {
                 match size {
                     Some(size) => body.push_str(&format!(
-                        "<Contents><Key>{k}</Key><Size>{size}</Size></Contents>"
+                        "<Contents><Key>{k}</Key><Size>{size}</Size>\
+                         <LastModified>2026-01-02T03:04:05.000Z</LastModified></Contents>"
                     )),
                     None => body.push_str(&format!(
                         "<CommonPrefixes><Prefix>{k}</Prefix></CommonPrefixes>"
@@ -772,6 +773,15 @@ fn list_complete_page_is_not_truncated() {
     let page = block(store.list("w/")).unwrap();
     assert!(!page.truncated);
     assert_eq!(page.entries.len(), 2);
+    // The mock's fixed LastModified (2026-01-02T03:04:05Z) must reach
+    // the caller parsed, not dropped: age-based sweeps (AE retention
+    // of dt=_invalid objects) gate deletion on this field, and an
+    // unparsed timestamp would silently exempt every S3 object from
+    // ageing. 1767323045 = that instant's Unix seconds.
+    let expected = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1767323045);
+    for entry in &page.entries {
+        assert_eq!(entry.last_modified, Some(expected), "{}", entry.key);
+    }
 }
 
 #[test]

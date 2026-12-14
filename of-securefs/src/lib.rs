@@ -833,17 +833,36 @@ pub fn atomic_write_ephemeral(path: &Path, bytes: &[u8], mode: u32) -> io::Resul
 /// concurrent writer racing the same path.
 pub fn atomic_write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     if let Ok(meta) = std::fs::symlink_metadata(path) {
+        // Compare the full permission set (setuid/setgid/sticky
+        // included): a mode-0o777-only match must not skip a repair
+        // `atomic_write` would have made.
         if meta.is_file()
             && meta.len() as usize == bytes.len()
-            && meta.permissions().mode() & 0o777 == mode & 0o777
+            && meta.permissions().mode() & 0o7777 == mode & 0o7777
         {
-            let mut existing = Vec::with_capacity(bytes.len());
-            let read_ok = std::fs::File::open(path)
-                .and_then(|f| f.take(bytes.len() as u64 + 1).read_to_end(&mut existing))
-                .is_ok();
-            if read_ok && existing.as_slice() == bytes {
+            // Open without following a symlink swapped in after the
+            // metadata check, and verify the opened handle is the
+            // same file (device+inode) that was measured — a
+            // replacement raced in between must fall through to the
+            // durable rewrite, never be trusted by content alone.
+            let unchanged = (|| -> io::Result<bool> {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)?;
+                let opened = file.metadata()?;
+                if opened.dev() != meta.dev() || opened.ino() != meta.ino() || !opened.is_file() {
+                    return Ok(false);
+                }
+                let mut existing = Vec::with_capacity(bytes.len());
+                file.take(bytes.len() as u64 + 1)
+                    .read_to_end(&mut existing)?;
+                Ok(existing.as_slice() == bytes)
+            })()
+            .unwrap_or(false);
+            if unchanged {
                 return Ok(());
             }
         }
@@ -1472,6 +1491,18 @@ mod tests {
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        // A symlink whose target happens to hold the wanted bytes is
+        // not the wanted file: it is replaced by a regular file and
+        // the target is left untouched.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, b"two").unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
+        atomic_write_if_changed(&target, b"two", 0o600).unwrap();
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert!(meta.is_file(), "symlink must be replaced by a regular file");
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

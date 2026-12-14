@@ -920,19 +920,22 @@ fn flush_one_with_budget(
         // bytes lands on the same part files (idempotent rewrite).
         for (i, chunk) in events.chunks(MAX_ROWS_PER_PART).enumerate() {
             let part = out_dir.join(format!("part-{}-{i}.parquet", hex::encode(&digest[..8])));
-            if let Some(existing) = invalid_bytes.as_mut() {
-                if let Ok(m) = std::fs::symlink_metadata(&part) {
-                    if m.is_file() {
-                        // A retried flush rewrites this same
-                        // content-derived name; the seeded total already
-                        // counts the old copy, so don't double-count it
-                        // past the rewrite below.
-                        *existing = existing.saturating_sub(m.len());
-                    }
-                }
-            }
-            if let Some(existing) = invalid_bytes {
-                if invalid_over_cap(existing, inner.limits.max_spool_bytes) {
+            // A retried flush rewrites this same content-derived
+            // name; the seeded total already counts the old copy, so
+            // the cap check compares against the total minus the
+            // copy about to be replaced. The deduction is only
+            // committed once the chunk is actually written — a
+            // dropped chunk leaves the old file (and its bytes) in
+            // place, so later chunks must still count it.
+            let invalid_effective = invalid_bytes.map(|existing| {
+                let replaced_len = match std::fs::symlink_metadata(&part) {
+                    Ok(m) if m.is_file() => m.len(),
+                    _ => 0,
+                };
+                existing.saturating_sub(replaced_len)
+            });
+            if let Some(effective) = invalid_effective {
+                if invalid_over_cap(effective, inner.limits.max_spool_bytes) {
                     crate::metrics::registry().inc(
                         "of_host_ae_invalid_overflow_total",
                         &[("tenant", tenant), ("dataset", dataset)],
@@ -942,7 +945,7 @@ fn flush_one_with_budget(
                     if !invalid_logged {
                         invalid_logged = true;
                         tracing::warn!(%tenant, %dataset,
-                            existing_bytes = existing,
+                            existing_bytes = effective,
                             cap_bytes = inner.limits.max_spool_bytes,
                             "ae dt=_invalid partition at cap; dropping out-of-window events");
                     }
@@ -951,9 +954,16 @@ fn flush_one_with_budget(
             }
             write_parquet(&part, tenant, dataset, chunk)?;
             written += chunk.len();
-            if let Some(existing) = invalid_bytes.as_mut() {
-                let part_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-                *existing = existing.saturating_add(part_len);
+            // Commit the replaced-copy deduction only now that the
+            // rewrite landed (see above): the running total becomes
+            // the effective total plus the new part's size. The
+            // check precedes each part, so the partition can exceed
+            // the cap by at most one part already in flight.
+            if let Some(effective) = invalid_effective {
+                let part_len = std::fs::symlink_metadata(&part)
+                    .map(|m| m.len())
+                    .unwrap_or(0);
+                invalid_bytes = Some(effective.saturating_add(part_len));
             }
             crate::metrics::registry().inc(
                 "of_host_ae_parquet_files_total",

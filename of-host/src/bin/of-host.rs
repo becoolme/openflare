@@ -993,12 +993,19 @@ async fn run_async(
     // never silently discarded while exiting 0 with workerd children
     // possibly never signalled.
     let tenant_budget = drain_timeout + wait_until_grace + kill_grace;
-    // Small fixed margin over the tenant budget for shutdown_all's
-    // own abort-and-join tail (and, for ingress, its in-flight
-    // requests draining in parallel).
+    // Fixed margin for ingress in-flight requests draining in parallel.
     let margin = Duration::from_secs(5);
+    // ...and a tenant margin that scales with the abort-and-join
+    // tail inside shutdown_all: every tenant still wedged when the
+    // shared deadline passes costs up to 500 ms there, so a fixed
+    // margin would cancel shutdown_all mid-sequence (some tenants
+    // never signalled) once more than a handful are wedged.
+    let tenant_margin = margin.saturating_add(
+        Duration::from_millis(500)
+            .saturating_mul(u32::try_from(host.supervisor_count()).unwrap_or(u32::MAX)),
+    );
     let (tenant_result, ingress_result) = tokio::join!(
-        tokio::time::timeout(margin + tenant_budget, async {
+        tokio::time::timeout(tenant_margin + tenant_budget, async {
             host.shutdown_all(tenant_budget).await;
         }),
         tokio::time::timeout(margin + tenant_budget, ingress_task),
@@ -1007,7 +1014,7 @@ async fn run_async(
     if tenant_result.is_err() {
         shutdown_failed = true;
         tracing::error!(
-            budget_secs = (margin + tenant_budget).as_secs(),
+            budget_secs = (tenant_margin + tenant_budget).as_secs(),
             "tenant shutdown exceeded its budget; some tenants may not have stopped cleanly"
         );
     }
