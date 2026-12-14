@@ -37,6 +37,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
+const ACCEPT_BACKOFF_MIN_MS: u64 = 10;
+const ACCEPT_BACKOFF_MAX_MS: u64 = 100;
+
 mod control_api;
 mod control_auth;
 mod docker_control;
@@ -227,6 +230,7 @@ where
     );
 
     let semaphore = Arc::new(Semaphore::new(config.max_connections));
+    let mut accept_failures = 0u32;
     let mut tasks = JoinSet::new();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let _shutdown_broadcast = BroadcastShutdownOnDrop(shutdown_tx);
@@ -282,6 +286,7 @@ where
             accept_result = listener.accept() => {
                 match accept_result {
                     Ok((client, _address)) => {
+                        accept_failures = 0;
                         let permit = match semaphore.clone().try_acquire_owned() {
                             Ok(permit) => permit,
                             Err(_) => {
@@ -305,8 +310,18 @@ where
                                 .await;
                         });
                     }
+                    Err(error) if is_transient_accept_error(&error) => {
+                        accept_failures = accept_failures.saturating_add(1);
+                        let backoff_ms = accept_backoff_ms(accept_failures);
+                        tracing::warn!(
+                            error = %error,
+                            backoff_ms,
+                            "transient accept failure; retrying listener accept"
+                        );
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                    }
                     Err(error) => {
-                        tracing::error!(error = %error, "accept failed");
+                        tracing::error!(error = %error, "unrecoverable accept failure");
                         return Err(error.into());
                     }
                 }
@@ -475,6 +490,27 @@ async fn proxy_connection_with_policy_and_ownership(
     }
 }
 
+fn accept_backoff_ms(failures: u32) -> u64 {
+    let shift = failures.saturating_sub(1).min(4);
+    (ACCEPT_BACKOFF_MIN_MS << shift).min(ACCEPT_BACKOFF_MAX_MS)
+}
+
+fn is_transient_accept_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::OutOfMemory
+    ) {
+        return true;
+    }
+    matches!(
+        error.raw_os_error(),
+        Some(code) if matches!(code, libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
+}
+
 fn is_expected_disconnect(error: &io::Error) -> bool {
     matches!(
         error.kind(),
@@ -483,4 +519,36 @@ fn is_expected_disconnect(error: &io::Error) -> bool {
             | io::ErrorKind::UnexpectedEof
             | io::ErrorKind::NotConnected
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_accept_errors_cover_connection_and_fd_pressure() {
+        for code in [
+            libc::ECONNABORTED,
+            libc::EMFILE,
+            libc::ENFILE,
+            libc::ENOBUFS,
+        ] {
+            assert!(
+                is_transient_accept_error(&io::Error::from_raw_os_error(code)),
+                "os error {code}"
+            );
+        }
+        assert!(!is_transient_accept_error(&io::Error::from_raw_os_error(
+            libc::EBADF
+        )));
+    }
+
+    #[test]
+    fn accept_backoff_is_capped() {
+        assert_eq!(accept_backoff_ms(1), 10);
+        assert_eq!(accept_backoff_ms(2), 20);
+        assert_eq!(accept_backoff_ms(4), 80);
+        assert_eq!(accept_backoff_ms(5), 100);
+        assert_eq!(accept_backoff_ms(u32::MAX), 100);
+    }
 }

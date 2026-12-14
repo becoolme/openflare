@@ -220,11 +220,19 @@ impl StandaloneFirewall {
                 format!("spawn {}: {error}", program.display()),
             )
         })?;
-        if let (Some(input), Some(mut pipe)) = (stdin, child.stdin.take()) {
-            pipe.write_all(input.as_bytes()).await?;
-            drop(pipe);
-        }
-        let output = tokio::time::timeout(self.timeout, child.wait_with_output())
+        let pipe = child.stdin.take();
+        let write_stdin = async move {
+            if let (Some(input), Some(mut pipe)) = (stdin, pipe) {
+                pipe.write_all(input.as_bytes()).await?;
+                drop(pipe);
+            }
+            Ok::<(), io::Error>(())
+        };
+        let operation = async move {
+            let (_written, output) = tokio::try_join!(write_stdin, child.wait_with_output())?;
+            Ok::<std::process::Output, io::Error>(output)
+        };
+        let output = tokio::time::timeout(self.timeout, operation)
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "firewall command timed out"))??;
         if output.status.success() {
@@ -370,5 +378,26 @@ pub mod tests {
             error.to_string().contains(missing.to_str().unwrap()),
             "error names the program: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn stdin_write_is_inside_command_timeout() {
+        let firewall = StandaloneFirewall {
+            timeout: Duration::from_millis(100),
+            ..StandaloneFirewall::default()
+        };
+        let input = "x".repeat(1024 * 1024);
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            firewall.run(
+                &PathBuf::from("/bin/sh"),
+                &["-c", "exec sleep 30"],
+                Some(&input),
+            ),
+        )
+        .await
+        .expect("stdin delivery itself must be bounded");
+        let error = result.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 }

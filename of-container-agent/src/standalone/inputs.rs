@@ -18,7 +18,8 @@
 //! Values are never formatted into logs (no `Debug` on value-carrying types).
 
 use std::collections::BTreeMap;
-use std::os::unix::fs::MetadataExt;
+use std::io::Read;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
 use base64::Engine as _;
@@ -74,11 +75,18 @@ struct RegistryCredentialWire {
 }
 
 fn read_private(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err(format!("{} unreadable", path.display())),
     };
+    let meta = file
+        .metadata()
+        .map_err(|_| format!("{} unreadable", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!("{} is not a regular file", path.display()));
     }
@@ -91,9 +99,14 @@ fn read_private(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
     if meta.len() > max {
         return Err(format!("{} exceeds size bound", path.display()));
     }
-    std::fs::read(path)
-        .map(Some)
-        .map_err(|_| format!("{} unreadable", path.display()))
+    let mut bytes = Vec::with_capacity(meta.len().min(max) as usize);
+    file.take(max + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| format!("{} unreadable", path.display()))?;
+    if bytes.len() as u64 > max {
+        return Err(format!("{} exceeds size bound", path.display()));
+    }
+    Ok(Some(bytes))
 }
 
 impl Inputs {

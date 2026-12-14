@@ -478,11 +478,7 @@ impl DockerControl {
             } else {
                 let detail = String::from_utf8_lossy(&body);
                 let detail = detail.trim();
-                if detail.len() > 512 {
-                    detail[..512].to_string()
-                } else {
-                    detail.to_string()
-                }
+                truncate_utf8_bytes(detail, 512).to_string()
             };
             return Err(io::Error::other(format!(
                 "Docker image pull returned status {status}: {detail}"
@@ -1089,6 +1085,17 @@ fn decode_chunked_body(input: &[u8]) -> io::Result<Vec<u8>> {
     }
 }
 
+fn truncate_utf8_bytes(input: &str, max_bytes: usize) -> &str {
+    if input.len() <= max_bytes {
+        return input;
+    }
+    let mut end = max_bytes;
+    while !input.is_char_boundary(end) {
+        end -= 1;
+    }
+    &input[..end]
+}
+
 pub(crate) fn percent_encode(input: &[u8]) -> String {
     let mut out = String::new();
     for byte in input {
@@ -1406,5 +1413,38 @@ mod tests {
         docker.stop_container("of-test", 10).await.unwrap();
         let request = server.await.unwrap();
         assert!(request.starts_with("POST /containers/of-test/stop?t=10 "));
+    }
+
+    #[tokio::test]
+    async fn multibyte_pull_error_truncates_without_panicking() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let mut detail = "x".repeat(511);
+        detail.push('\u{1000}');
+        detail.push_str("tail");
+        let server = tokio::spawn(async move {
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _ = read_request_head(&mut stream).await;
+                let response = if index == 0 {
+                    fixed_response(404, "{}")
+                } else {
+                    fixed_response(500, &detail)
+                };
+                stream.write_all(&response).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        let error = docker
+            .ensure_image(&image_reference(), Duration::from_secs(1), None)
+            .await
+            .unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains("status 500"));
+        assert!(!text.contains('\u{1000}'));
+        server.await.unwrap();
     }
 }

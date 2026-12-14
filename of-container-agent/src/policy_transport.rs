@@ -435,7 +435,6 @@ async fn relay_response(
     ownership: Option<OwnershipGuard>,
 ) -> io::Result<Relayed> {
     let client_keep_alive = request_wants_keep_alive(request);
-    let propagate_eof = ownership.is_some();
     let mut ownership = ownership;
     let mut release_after_head = release_after_head;
 
@@ -451,7 +450,7 @@ async fn relay_response(
                 // The client is no longer observed (gone, or not read until
                 // this response is done): it cannot keep owning a container.
                 ownership.take();
-                if *client_eof && propagate_eof {
+                if *client_eof {
                     let _ = upstream_write.shutdown().await;
                 }
                 return std::future::pending::<io::Error>().await;
@@ -1910,6 +1909,52 @@ mod tests {
             !ownership.is_owned("app"),
             "ownership must follow client EOF even while upstream Docker wait remains open"
         );
+
+        drop(upstream);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn client_eof_halfcloses_upstream_for_non_monitor_streaming_request() {
+        let ownership = OwnershipTracker::default();
+        let (agent_client, mut client) = UnixStream::pair().unwrap();
+        let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
+        let task = tokio::spawn({
+            let ownership = ownership.clone();
+            async move {
+                proxy_with_policy(
+                    agent_client,
+                    agent_upstream,
+                    &policy(),
+                    &ownership,
+                    PathBuf::from("/nonexistent-docker.sock"),
+                    Duration::from_millis(10),
+                )
+                .await
+            }
+        });
+        client
+            .write_all(
+                b"GET /containers/app/logs?follow=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            assert!(upstream.read_buf(&mut head).await.unwrap() > 0);
+        }
+
+        client.shutdown().await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_millis(500), upstream.read(&mut byte))
+            .await
+            .expect("client EOF must half-close the upstream request")
+            .unwrap();
+        assert_eq!(read, 0);
 
         drop(upstream);
         tokio::time::timeout(Duration::from_secs(1), task)
