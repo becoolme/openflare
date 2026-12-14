@@ -330,15 +330,26 @@ async fn sse_translate_stops_consuming_upstream_after_downstream_drop_on_no_outp
 
     struct EndlessNoOutput {
         polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        // Yield Pending on alternate polls: a stream that is always
+        // Ready would spin the producer without ever yielding to the
+        // (current-thread) executor, starving the test task that drops
+        // the downstream side. Real network streams go Pending between
+        // chunks.
+        yielded: bool,
     }
     impl Stream for EndlessNoOutput {
         type Item = Result<bytes::Bytes, AiStreamError>;
         fn poll_next(
-            self: Pin<&mut Self>,
-            _cx: &mut Context<'_>,
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
         ) -> Poll<Option<Self::Item>> {
-            self.polls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.yielded {
+                self.yielded = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.yielded = true;
             // `event:` lines are dropped by the translator, so `out`
             // stays empty and no send is ever attempted.
             Poll::Ready(Some(Ok(bytes::Bytes::from_static(b"event: ping\n"))))
@@ -348,6 +359,7 @@ async fn sse_translate_stops_consuming_upstream_after_downstream_drop_on_no_outp
     let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let upstream: ByteStream = Box::pin(EndlessNoOutput {
         polls: polls.clone(),
+        yielded: false,
     });
     let out = sse_translate(upstream, Duration::from_secs(5));
     // Let the producer consume some no-output lines, then drop the

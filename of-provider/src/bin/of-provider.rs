@@ -427,82 +427,84 @@ async fn run() -> ExitCode {
         if !interval.is_zero() {
             let mut gc_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
-            // P2: pairs seen last round but gone now (tenant/bucket
-            // removed or fully drained) must be removed — a set-only
-            // gauge leaks stale bytes forever, and zeroing would
-            // keep the series (and its cap slot) alive forever.
-            let mut last_pairs: std::collections::HashSet<(String, String)> =
-                std::collections::HashSet::new();
-            loop {
-                // fs scans + dir removals are blocking IO — keep them
-                // off the runtime worker (spawn_blocking, same
-                // discipline as the provider's own ops).
-                let p = fs_provider.clone();
-                match tokio::task::spawn_blocking(move || p.sweep_staging()).await {
-                    Ok(Ok(report)) => {
-                        for (reason, n) in [("expired", report.expired), ("orphan", report.orphans)]
-                        {
-                            if n > 0 {
+                // P2: pairs seen last round but gone now (tenant/bucket
+                // removed or fully drained) must be removed — a set-only
+                // gauge leaks stale bytes forever, and zeroing would
+                // keep the series (and its cap slot) alive forever.
+                let mut last_pairs: std::collections::HashSet<(String, String)> =
+                    std::collections::HashSet::new();
+                loop {
+                    // fs scans + dir removals are blocking IO — keep them
+                    // off the runtime worker (spawn_blocking, same
+                    // discipline as the provider's own ops).
+                    let p = fs_provider.clone();
+                    match tokio::task::spawn_blocking(move || p.sweep_staging()).await {
+                        Ok(Ok(report)) => {
+                            for (reason, n) in
+                                [("expired", report.expired), ("orphan", report.orphans)]
+                            {
+                                if n > 0 {
+                                    of_provider::metrics::registry().inc(
+                                        "of_provider_r2_staging_gc_uploads_reclaimed_total",
+                                        &[("reason", reason)],
+                                        n as f64,
+                                    );
+                                }
+                            }
+                            if report.bytes_freed > 0 {
                                 of_provider::metrics::registry().inc(
-                                    "of_provider_r2_staging_gc_uploads_reclaimed_total",
-                                    &[("reason", reason)],
-                                    n as f64,
+                                    "of_provider_r2_staging_gc_bytes_freed_total",
+                                    &[],
+                                    report.bytes_freed as f64,
                                 );
                             }
                         }
-                        if report.bytes_freed > 0 {
-                            of_provider::metrics::registry().inc(
-                                "of_provider_r2_staging_gc_bytes_freed_total",
-                                &[],
-                                report.bytes_freed as f64,
-                            );
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "r2 staging gc sweep failed")
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "r2 staging gc sweep task failed")
                         }
                     }
-                    Ok(Err(e)) => {
-                        tracing::warn!(error = %e, "r2 staging gc sweep failed")
+                    let p = fs_provider.clone();
+                    let staging_bytes =
+                        tokio::task::spawn_blocking(move || p.staging_bytes()).await;
+                    let rows = match staging_bytes {
+                        Ok(Ok(rows)) => Some(rows),
+                        Ok(Err(e)) => {
+                            tracing::warn!(error = %e, "r2 staging bytes scan failed");
+                            None
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "r2 staging bytes scan task failed");
+                            None
+                        }
+                    };
+                    if let Some(rows) = rows {
+                        let mut current = std::collections::HashSet::new();
+                        for (tenant, bucket, bytes) in rows {
+                            current.insert((tenant.clone(), bucket.clone()));
+                            of_provider::metrics::registry().set(
+                                "of_provider_r2_staging_bytes",
+                                &[("tenant", &tenant), ("bucket", &bucket)],
+                                bytes as f64,
+                            );
+                        }
+                        for (tenant, bucket) in
+                            of_provider::metrics::vanished_series(&last_pairs, &current)
+                        {
+                            of_provider::metrics::registry().remove_series(
+                                "of_provider_r2_staging_bytes",
+                                &[("tenant", &tenant), ("bucket", &bucket)],
+                            );
+                        }
+                        last_pairs = current;
                     }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "r2 staging gc sweep task failed")
+                    tokio::select! {
+                        _ = tokio::time::sleep(interval) => {}
+                        _ = gc_shutdown.changed() => break,
                     }
                 }
-                let p = fs_provider.clone();
-                let staging_bytes = tokio::task::spawn_blocking(move || p.staging_bytes()).await;
-                let rows = match staging_bytes {
-                    Ok(Ok(rows)) => Some(rows),
-                    Ok(Err(e)) => {
-                        tracing::warn!(error = %e, "r2 staging bytes scan failed");
-                        None
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "r2 staging bytes scan task failed");
-                        None
-                    }
-                };
-                if let Some(rows) = rows {
-                    let mut current = std::collections::HashSet::new();
-                    for (tenant, bucket, bytes) in rows {
-                        current.insert((tenant.clone(), bucket.clone()));
-                        of_provider::metrics::registry().set(
-                            "of_provider_r2_staging_bytes",
-                            &[("tenant", &tenant), ("bucket", &bucket)],
-                            bytes as f64,
-                        );
-                    }
-                    for (tenant, bucket) in
-                        of_provider::metrics::vanished_series(&last_pairs, &current)
-                    {
-                        of_provider::metrics::registry().remove_series(
-                            "of_provider_r2_staging_bytes",
-                            &[("tenant", &tenant), ("bucket", &bucket)],
-                        );
-                    }
-                    last_pairs = current;
-                }
-                tokio::select! {
-                    _ = tokio::time::sleep(interval) => {}
-                    _ = gc_shutdown.changed() => break,
-                }
-            }
             });
         }
     }

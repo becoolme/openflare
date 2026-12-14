@@ -942,11 +942,7 @@ impl ProviderConfig {
                 of_securefs::limits::TTL_MS_MAX,
                 err
             );
-            validate_sweep_interval(
-                r2.staging_gc_interval_ms,
-                "r2.stagingGcIntervalMs",
-                err,
-            )?;
+            validate_sweep_interval(r2.staging_gc_interval_ms, "r2.stagingGcIntervalMs", err)?;
         }
         if let Some(sql) = &self.of_sql {
             ensure_timeout_ms!(sql.timeout_ms, "ofSql.timeoutMs", err);

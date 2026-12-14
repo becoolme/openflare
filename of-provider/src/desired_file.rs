@@ -215,11 +215,7 @@ struct ReloadWarnThrottle {
 impl ReloadWarnThrottle {
     /// Record one failure; returns `Some(suppressed)` when the caller
     /// should log a warning now, `None` when it is throttled.
-    fn record_failure(
-        &mut self,
-        error: &str,
-        now: std::time::Instant,
-    ) -> Option<u64> {
+    fn record_failure(&mut self, error: &str, now: std::time::Instant) -> Option<u64> {
         let throttled = self.last_error.as_deref() == Some(error)
             && self
                 .last_warned

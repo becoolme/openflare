@@ -1089,9 +1089,7 @@ mod tests {
         // Exactly at the cap still passes ("hello" subject + sized text).
         let mut v = base();
         v["attachments"] = serde_json::json!([]);
-        v["text"] = serde_json::Value::String(
-            "a".repeat(EMAIL_MAX_MESSAGE_BYTES - "hello".len()),
-        );
+        v["text"] = serde_json::Value::String("a".repeat(EMAIL_MAX_MESSAGE_BYTES - "hello".len()));
         assert!(validate(&v).is_ok(), "at-cap message rejected");
     }
 

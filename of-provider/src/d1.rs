@@ -331,8 +331,9 @@ impl D1Client {
                 let addr = &self.replicas[(start + i) % self.replicas.len()];
                 let now = std::time::Instant::now();
                 let remaining = deadline.saturating_duration_since(now);
-                let replica_budget =
-                    replica_deadline.saturating_duration_since(now).min(remaining);
+                let replica_budget = replica_deadline
+                    .saturating_duration_since(now)
+                    .min(remaining);
                 if replica_budget.is_zero() {
                     break;
                 }
