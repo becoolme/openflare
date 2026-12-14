@@ -14,6 +14,21 @@ use tokio::net::UnixStream;
 
 const MAX_CONTROL_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
 
+/// Extra time allowed, beyond the stop grace itself, for Docker to answer a
+/// stop request. Docker holds the stop response until the container exits or
+/// the grace elapses and it is killed, so the client timeout must cover the
+/// full grace plus a margin for the daemon to reply afterwards.
+const STOP_TIMEOUT_MARGIN: Duration = Duration::from_secs(30);
+
+/// Request timeout for a stop with `grace_seconds` of grace: the grace plus
+/// [`STOP_TIMEOUT_MARGIN`], but never below the ordinary request timeout.
+/// Saturates instead of overflowing on an absurd grace.
+fn stop_request_timeout(grace_seconds: u64, request_timeout: Duration) -> Duration {
+    Duration::from_secs(grace_seconds)
+        .saturating_add(STOP_TIMEOUT_MARGIN)
+        .max(request_timeout)
+}
+
 #[derive(Clone, Debug)]
 pub struct DockerControl {
     upstream_path: PathBuf,
@@ -591,13 +606,24 @@ impl DockerControl {
 
     /// Stop a container. 204 means stopped, 304 means it was already stopped,
     /// and 404 means the object is gone; all three satisfy the reaper's desired
-    /// postcondition. Other statuses are ambiguous and therefore errors.
+    /// postcondition. Other statuses are ambiguous and therefore errors. The
+    /// request waits out the full `grace_seconds` grace (plus a margin)
+    /// because Docker sends no stop response until the container exits or
+    /// the grace elapses.
     pub async fn stop_container(&mut self, name: &str, grace_seconds: u64) -> io::Result<()> {
         let path = format!(
             "/containers/{}/stop?t={grace_seconds}",
             percent_encode(name.as_bytes())
         );
-        let (status, _body) = self.request("POST", &path).await?;
+        // Docker does not answer until the container has exited or the grace
+        // has elapsed, so the fixed request timeout would spuriously fail
+        // every stop whose shutdown outlasts it (and the caller would then
+        // force-remove a still-shutting-down container). Wait out the grace
+        // plus a margin instead.
+        let timeout = stop_request_timeout(grace_seconds, self.request_timeout);
+        let (status, _body) = self
+            .request_typed("POST", &path, "application/json", &[], timeout)
+            .await?;
         if matches!(status, 204 | 304 | 404) {
             return Ok(());
         }
@@ -1336,5 +1362,49 @@ mod tests {
     fn rejects_conflicting_content_lengths() {
         let wire = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 3\r\n\r\n{}";
         assert!(parse_response(wire).is_err());
+    }
+
+    #[test]
+    fn stop_timeout_covers_the_whole_grace_plus_a_margin() {
+        let base = Duration::from_secs(5);
+        // The stop defaults (10s, and 60s for volume containers) and larger
+        // operator-configured graces must all outwait the old fixed 5s.
+        assert_eq!(stop_request_timeout(0, base), Duration::from_secs(30));
+        assert_eq!(stop_request_timeout(10, base), Duration::from_secs(40));
+        assert_eq!(stop_request_timeout(60, base), Duration::from_secs(90));
+        assert_eq!(stop_request_timeout(120, base), Duration::from_secs(150));
+        // A longer ordinary request timeout is never shortened.
+        assert_eq!(
+            stop_request_timeout(0, Duration::from_secs(45)),
+            Duration::from_secs(45)
+        );
+        // An absurd grace saturates instead of overflowing.
+        assert_eq!(stop_request_timeout(u64::MAX, base), Duration::MAX);
+    }
+
+    #[tokio::test]
+    async fn stop_waits_out_a_grace_longer_than_the_request_timeout() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("docker.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let request = read_request_head(&mut stream).await;
+            // Docker holds the stop response while the container shuts down.
+            // Answer well after the (deliberately tiny, see below) fixed
+            // request timeout, but comfortably within grace plus margin.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            stream.write_all(&fixed_response(204, "")).await.unwrap();
+            request
+        });
+
+        let mut docker = DockerControl::new(socket, Duration::from_millis(100));
+        // Shrink the ordinary timeout so the test does not have to outwait
+        // the production 5s: the old fixed-timeout path would give up long
+        // before the delayed 204 arrives.
+        docker.request_timeout = Duration::from_millis(100);
+        docker.stop_container("of-test", 10).await.unwrap();
+        let request = server.await.unwrap();
+        assert!(request.starts_with("POST /containers/of-test/stop?t=10 "));
     }
 }
