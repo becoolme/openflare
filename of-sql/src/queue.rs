@@ -398,7 +398,10 @@ CREATE TABLE IF NOT EXISTS _of_q_dispatch(
 /// range counts before any mutation in a transaction; the triggers then
 /// classify affected rows at `now_ms`, which `advance_counters` sets to the
 /// transaction clock. Retention is reconciled at read time by subtracting
-/// the expired-but-not-yet-purged prefix (see `metrics_of`).
+/// the expired-but-not-yet-purged prefix (see `metrics_of`). Dead-letter
+/// inserts therefore use upserts (`ON CONFLICT(id) DO UPDATE`) instead of
+/// `INSERT OR REPLACE`: a REPLACE conflict deletion does not fire the
+/// AFTER DELETE trigger, which would drift `dead_count` by one per replace.
 const COUNTERS_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS _of_q_counters(
   id INTEGER PRIMARY KEY CHECK(id=1),
@@ -413,6 +416,8 @@ CREATE TABLE IF NOT EXISTS _of_q_counters(
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS _of_q_msgs_metrics
   ON _of_q_messages(created_at, visible_at, lease_expiry, lease_id, (LENGTH(body)));
+CREATE INDEX IF NOT EXISTS _of_q_lease_expiry
+  ON _of_q_messages(lease_expiry, visible_at, lease_id);
 CREATE TRIGGER IF NOT EXISTS _of_q_msgs_ai AFTER INSERT ON _of_q_messages BEGIN
   UPDATE _of_q_counters SET
     msg_count = msg_count + 1,
@@ -1252,9 +1257,11 @@ impl SqliteQueueBackend {
             run_internal(engine,ctx,move |tx| {
                 ensure_queue_db(tx)?;
                 advance_counters(tx, now)?;
-                tx.execute("INSERT OR REPLACE INTO _of_q_dead SELECT \
+                tx.execute("INSERT INTO _of_q_dead SELECT \
                     id,body,content_type,created_at,attempts,?3,'http-dlq' FROM _of_q_messages WHERE \
-                    id=?1 AND EXISTS(SELECT 1 FROM _of_q_http_outbox WHERE message_id=?1 AND target=?2)",params![id,target,now])?;
+                    id=?1 AND EXISTS(SELECT 1 FROM _of_q_http_outbox WHERE message_id=?1 AND target=?2) \
+                    ON CONFLICT(id) DO UPDATE SET body=excluded.body,content_type=excluded.content_type,\
+                    created_at=excluded.created_at,attempts=excluded.attempts,dead_at=excluded.dead_at,reason=excluded.reason",params![id,target,now])?;
                 tx.execute("DELETE FROM _of_q_messages WHERE id=?1 AND EXISTS(SELECT 1 FROM _of_q_http_outbox \
                     WHERE message_id=?1 AND target=?2)",params![id,target])?;
                 tx.execute("DELETE FROM _of_q_http_outbox WHERE message_id=?1 AND target=?2",params![id,target])?;
@@ -1453,7 +1460,7 @@ fn http_transaction(
                             params![id, target],
                         )?;
                     } else {
-                        tx.execute("INSERT OR REPLACE INTO _of_q_dead SELECT id,body,content_type,created_at,attempts,?2,'HTTP pull cannot decode v8 messages' FROM _of_q_messages WHERE id=?1", params![id,now])?;
+                        tx.execute("INSERT INTO _of_q_dead SELECT id,body,content_type,created_at,attempts,?2,'HTTP pull cannot decode v8 messages' FROM _of_q_messages WHERE id=?1 ON CONFLICT(id) DO UPDATE SET body=excluded.body,content_type=excluded.content_type,created_at=excluded.created_at,attempts=excluded.attempts,dead_at=excluded.dead_at,reason=excluded.reason", params![id,now])?;
                         tx.execute("DELETE FROM _of_q_messages WHERE id=?1", params![id])?;
                     }
                     continue;
@@ -1471,7 +1478,7 @@ fn http_transaction(
                         )?;
                         continue;
                     }
-                    tx.execute("INSERT OR REPLACE INTO _of_q_dead SELECT id,body,content_type,created_at,attempts,?2,'HTTP pull retries exhausted' FROM _of_q_messages WHERE id=?1", params![id,now])?;
+                    tx.execute("INSERT INTO _of_q_dead SELECT id,body,content_type,created_at,attempts,?2,'HTTP pull retries exhausted' FROM _of_q_messages WHERE id=?1 ON CONFLICT(id) DO UPDATE SET body=excluded.body,content_type=excluded.content_type,created_at=excluded.created_at,attempts=excluded.attempts,dead_at=excluded.dead_at,reason=excluded.reason", params![id,now])?;
                     tx.execute("DELETE FROM _of_q_messages WHERE id=?1", params![id])?;
                     continue;
                 }
@@ -2499,11 +2506,14 @@ impl QueueBackend for SqliteQueueBackend {
             let mut settled = 0usize;
             {
                 let mut ins = tx.prepare(
-                    "INSERT OR REPLACE INTO _of_q_dead\
+                    "INSERT INTO _of_q_dead\
                          (id,body,content_type,created_at,attempts,dead_at,reason)\
                          SELECT id,body,content_type,created_at,attempts,?1,?2\
                          FROM _of_q_messages WHERE id=?3\
-                         AND lease_id=?4 AND lease_expiry>?1",
+                         AND lease_id=?4 AND lease_expiry>?1\
+                         ON CONFLICT(id) DO UPDATE SET body=excluded.body,\
+                         content_type=excluded.content_type,created_at=excluded.created_at,\
+                         attempts=excluded.attempts,dead_at=excluded.dead_at,reason=excluded.reason",
                 )?;
                 let mut del = tx.prepare(
                     "DELETE FROM _of_q_messages WHERE id=?1\
@@ -3667,6 +3677,29 @@ mod counters_tests {
         let sent = be.send(&q, &[msg("fresh".into(), 0)], later).await.unwrap();
         assert_eq!(sent.metrics.backlog_count, 1);
         assert_eq!(sent.metrics.visible_count, 1);
+    }
+
+    /// Dead-lettering the same message id twice replaces the audit row
+    /// (`INSERT OR REPLACE`); the maintained dead counter must still count
+    /// the single present row, not both writes.
+    #[tokio::test]
+    async fn counters_survive_dead_letter_replace() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg);
+        let q = QueueId::parse(&"f".repeat(26)).unwrap();
+        let now = 1_800_000_000_000i64;
+        for round in 0..2 {
+            let t = now + round * 10;
+            be.send(&q, &[msg("m1".into(), 0)], t).await.unwrap();
+            let batch = be.claim(&q, "h", 10_000, 1, None, 10_000, t).await.unwrap();
+            be.dead_letter(&q, &batch.lease_id, &["m1".to_string()], "test", t)
+                .await
+                .unwrap();
+            let m = be.metrics(&q, t).await.unwrap();
+            assert_eq!(m.dead_count, 1, "round {round}: one present dead row");
+            assert_eq!(m.backlog_count, 0);
+        }
     }
 }
 
