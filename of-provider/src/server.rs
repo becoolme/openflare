@@ -3105,7 +3105,12 @@ async fn vectorize_dispatch(svc: Arc<TenantService>, request: Request) -> Respon
     // is already spent, pass the same deadline into the store so the
     // scan itself aborts cooperatively, and time out the await so a
     // non-cooperative phase (sqlite-internal work) cannot pin the
-    // permits past the budget either.
+    // permits past the budget either. Serialization runs inside the
+    // same timed blocking call: the deadline is rechecked before it
+    // and the encoded length is checked against the vectorize
+    // response budget, so a large `Value` cannot turn into an
+    // unbounded string outside the budget (the dispatch byte budget
+    // in the body guard would otherwise abort the stream mid-body).
     let remaining = ctx.remaining();
     if remaining.is_zero() {
         return vectorize_wire_error(
@@ -3120,7 +3125,7 @@ async fn vectorize_dispatch(svc: Arc<TenantService>, request: Request) -> Respon
     let result = tokio::time::timeout(
         remaining,
         tokio::task::spawn_blocking(move || {
-            store.op(
+            let (status, value) = store.op(
                 &tenant,
                 &index_id,
                 dimensions,
@@ -3128,16 +3133,47 @@ async fn vectorize_dispatch(svc: Arc<TenantService>, request: Request) -> Respon
                 &op_owned,
                 &body,
                 deadline,
-            )
+            );
+            if std::time::Instant::now() >= deadline {
+                return (
+                    504,
+                    serde_json::json!({
+                        "code": 3059,
+                        "error": "vectorize operation timed out; retry"
+                    })
+                    .to_string(),
+                );
+            }
+            let encoded = value.to_string();
+            if encoded.len() > crate::vectorize::MAX_VECTORIZE_RESPONSE_BYTES {
+                return (
+                    413,
+                    serde_json::json!({
+                        "code": 3015,
+                        "error": "vectorize response too large; reduce topK, disable returnValues, or split the request"
+                    })
+                    .to_string(),
+                );
+            }
+            (status, encoded)
         }),
     )
     .await;
     match result {
-        Ok(Ok((status, value))) => Response::builder()
-            .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(value.to_string()))
-            .unwrap(),
+        Ok(Ok((status, encoded))) => {
+            if encoded.len() as u64 > dispatch_response_budget(&svc) {
+                return vectorize_wire_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    3015,
+                    "vectorize response too large; reduce topK, disable returnValues, or split the request",
+                );
+            }
+            Response::builder()
+                .status(StatusCode::from_u16(status).unwrap_or(StatusCode::OK))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(encoded))
+                .unwrap()
+        }
         Ok(Err(_)) => vectorize_wire_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             3058,
