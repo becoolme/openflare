@@ -440,7 +440,10 @@ pub struct Runner<D, F, P> {
     backups: BTreeMap<String, BackupJob>,
     /// In-flight mediated exec jobs by op id.
     execs: BTreeMap<String, ExecJob>,
+    /// Helper containers whose removal failed; retried by the sweep.
     backup_helper_cleanup: BTreeSet<String>,
+    /// When the helper sweep may run next; `None` until a helper backup or
+    /// a failed removal first arms it.
     backup_helper_sweep_at: Option<Instant>,
     free_space: volume_backup::FreeSpace,
     /// How old a file of an op without a live job must be before
@@ -488,7 +491,13 @@ struct BackupJob {
     started: Instant,
     /// Instances this job stopped (and must start again).
     stopped: Vec<String>,
+    /// While set, reconcile must not supervise or roll this container: a
+    /// `stopContainer` backup holds what it stopped, and a helper backup of
+    /// an instance-less volume must not race the business process writing
+    /// to the volume mid-archive.
     hold: bool,
+    /// Helper container this job archives through, removed when the job
+    /// ends however it ends.
     helper: Option<String>,
     handle: tokio::task::JoinHandle<Result<Archived, (String, String)>>,
 }
@@ -1079,7 +1088,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         }
     }
 
-    /// A `stopContainer` backup is running for this container.
+    /// A backup holding this container is running (see [`BackupJob::hold`]).
     fn held(&self, key: &Key) -> bool {
         self.backups.values().any(|job| job.hold && &job.key == key)
     }
@@ -2212,6 +2221,17 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             });
             if in_use {
                 tracing::warn!(volume = %name, "purge skipped: volume still mounted by a desired container");
+                continue;
+            }
+            // A live backup reads the volume even while nothing mounts it
+            // yet: a stopped container has no instance, and its archive
+            // helper may still be waiting on the image pull. Purging now
+            // would make the helper create re-create an empty volume and
+            // report an empty archive as a successful backup.
+            if self.backups.values().any(|job| {
+                job.request.tenant == deletion.tenant_id && &job.request.volume_id == volume_id
+            }) {
+                tracing::warn!(volume = %name, "purge skipped: volume backup in flight");
                 continue;
             }
             match self.docker.remove_volume(&name).await {
@@ -5885,6 +5905,73 @@ mod tests {
         let result = settle(&mut h, &dir, "op_1").await;
         assert_eq!(result.status, "FAILED", "{result:?}");
         assert!(!h.docker.state().containers.contains_key(&helper));
+    }
+
+    /// A volume tombstone must not purge a volume whose backup is in
+    /// flight: the stopped container has no instance protecting it and the
+    /// helper may not exist yet.
+    #[tokio::test]
+    async fn backup_blocks_volume_purge() {
+        let (mut h, _, _, id) = backup_harness().await;
+        let mut spec = container("c1", "d1");
+        spec.volumes.push(VolumeMountDesired {
+            volume_id: "vol_1".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+        });
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.docker.state().archive_hang = true;
+        let dir = drop_request(&h, &request("op_1", false, &id));
+        h.runner.tick_backups(h.now).await;
+        for _ in 0..100 {
+            if h.docker
+                .state()
+                .calls
+                .iter()
+                .any(|call| call.starts_with("archive-get"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // The deletion lands mid-backup: the purge skips the volume.
+        let mut next = assignment(vec![]);
+        next.container_deletions = vec![
+            ContainerDeletion {
+                tenant_id: "t1".into(),
+                container_id: "c1".into(),
+                volume_id: None,
+                revision: 2,
+            },
+            ContainerDeletion {
+                tenant_id: "t1".into(),
+                container_id: "c1".into(),
+                volume_id: Some("vol_1".into()),
+                revision: 2,
+            },
+        ];
+        h.runner.set_assignment(next, Inputs::default());
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert!(
+            !calls.iter().any(|c| c.starts_with("volume-remove")),
+            "purged mid-backup: {calls:?}"
+        );
+        assert!(!h.docker.state().volumes.is_empty());
+
+        // Once the backup ends the tombstone purge proceeds.
+        h.runner.backups.get_mut("op_1").unwrap().handle.abort();
+        let result = settle(&mut h, &dir, "op_1").await;
+        assert_eq!(result.status, "FAILED", "{result:?}");
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert!(
+            calls.iter().any(|c| c.starts_with("volume-remove")),
+            "purge never resumed: {calls:?}"
+        );
+        assert!(h.docker.state().volumes.is_empty());
     }
 
     #[tokio::test]
