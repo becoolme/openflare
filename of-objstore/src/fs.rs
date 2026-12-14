@@ -5,10 +5,11 @@
 //! Conditional writes are a **real CAS**:
 //! 1. In-process `cas_lock` Mutex exclusion (**required** -- macOS/BSD flock locks are merged
 //!    per process, so LOCK_EX on multiple fds in one process does not exclude; on Linux only per-fd does).
-//! 2. Open the `{key}.lock` lock file -> `flock(LOCK_EX)` for cross-process exclusion.
-//! 2. Under the lock read the current content -> compare etag (sha256) -> write `.{name}.tmp-{pid}-{nonce}`
+//! 2. Open the `{key}.lock` lock file -> `flock(LOCK_EX|LOCK_NB)` with a bounded
+//!    polling deadline for cross-process exclusion.
+//! 3. Under the lock read the current content -> compare etag (sha256) -> write `.{name}.tmp-{pid}-{nonce}`
 //!    -> fsync -> atomic rename -> fsync the directory.
-//! 3. flock is released automatically when the fd closes.
+//! 4. flock is released automatically when the fd closes.
 //!
 //! Not "read then write" -- check and commit both happen entirely inside the exclusive lock.
 
@@ -20,6 +21,7 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 static NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -31,6 +33,13 @@ static NONCE: AtomicU64 = AtomicU64::new(0);
 /// bound: the fs layout lets the walk stop at the bound instead of collecting
 /// every key first.
 const LIST_ITEM_BOUND: usize = 65_536;
+/// Maximum time spent acquiring a key lock. A peer process can legitimately
+/// hold the lock across a commit, but a stopped peer must not pin the small
+/// store runtime forever: the caller receives a retryable error instead.
+const LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+/// First poll interval for a contended lock; doubled up to the cap below.
+const LOCK_POLL_INITIAL: Duration = Duration::from_millis(5);
+const LOCK_POLL_MAX: Duration = Duration::from_millis(50);
 
 fn etag_of(body: &[u8]) -> String {
     hex::encode(Sha256::digest(body))
@@ -99,6 +108,10 @@ impl FsStore {
     }
 
     /// Exclusive-lock guard: the flock file + released when the fd closes.
+    /// Acquisition is polled with LOCK_NB under a bounded deadline. A peer
+    /// stopped while holding the lock therefore produces a retryable error
+    /// instead of wedging this synchronous call (and the store runtime worker
+    /// it is running on) forever.
     fn lock_key(&self, key: &str) -> Result<std::fs::File, StoreError> {
         let lp = self.lock_path_of(key)?;
         if let Some(d) = lp.parent() {
@@ -111,15 +124,33 @@ impl FsStore {
             .write(true)
             .open(&lp)
             .map_err(|e| StoreError::unavailable(true, format!("lock open: {e}")))?;
-        // SAFETY: flock(2) only requires an fd open on the lock file; the fd is a live owned or borrowed File.
-        let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(StoreError::unavailable(
-                true,
-                format!("flock: {}", std::io::Error::last_os_error()),
-            ));
+        let deadline = Instant::now() + LOCK_ACQUIRE_TIMEOUT;
+        let mut poll = LOCK_POLL_INITIAL;
+        loop {
+            // SAFETY: flock(2) only requires an fd open on the lock file; the fd is a live owned or borrowed File.
+            let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+            if rc == 0 {
+                return Ok(f);
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINTR)
+                && err.raw_os_error() != Some(libc::EWOULDBLOCK)
+            {
+                return Err(StoreError::unavailable(true, format!("flock: {err}")));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(StoreError::unavailable(
+                    true,
+                    format!(
+                        "flock timeout after {} ms",
+                        LOCK_ACQUIRE_TIMEOUT.as_millis()
+                    ),
+                ));
+            }
+            std::thread::sleep(poll.min(remaining));
+            poll = (poll * 2).min(LOCK_POLL_MAX);
         }
-        Ok(f)
     }
 
     fn read_current(&self, path: &Path) -> Result<Option<Vec<u8>>, StoreError> {
@@ -303,6 +334,15 @@ impl FsStore {
         })
     }
 
+    /// fsync a directory after a rename/unlink in it (called under the lock).
+    fn sync_dir(dir: &Path) -> Result<(), StoreError> {
+        let d = std::fs::File::open(dir)
+            .map_err(|e| StoreError::unavailable(true, format!("dir open: {e}")))?;
+        d.sync_all()
+            .map_err(|e| StoreError::unavailable(true, format!("dir fsync: {e}")))?;
+        Ok(())
+    }
+
     /// tmp write + fsync + rename + directory fsync (called under the lock).
     fn atomic_commit(&self, path: &Path, body: &[u8]) -> Result<String, StoreError> {
         let dir = path
@@ -326,11 +366,7 @@ impl FsStore {
             std::fs::rename(&tmp, path)
                 .map_err(|e| StoreError::unavailable(true, format!("rename: {e}")))?;
             // directory fsync: persists the rename.
-            let d = std::fs::File::open(dir)
-                .map_err(|e| StoreError::unavailable(true, format!("dir open: {e}")))?;
-            d.sync_all()
-                .map_err(|e| StoreError::unavailable(true, format!("dir fsync: {e}")))?;
-            Ok(())
+            Self::sync_dir(dir)
         })();
         if res.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -566,10 +602,7 @@ impl ObjectStore for FsStore {
             return Err(StoreError::unavailable(true, format!("rename: {e}")));
         }
         // directory fsync: persists the rename (same convention as atomic_commit).
-        let d = std::fs::File::open(dir)
-            .map_err(|e| StoreError::unavailable(true, format!("dir open: {e}")))?;
-        d.sync_all()
-            .map_err(|e| StoreError::unavailable(true, format!("dir fsync: {e}")))?;
+        Self::sync_dir(dir)?;
         // fs backend etag = content sha256 (same convention as etag_of).
         Ok(FilePutOutcome {
             etag: sha256.clone(),
@@ -629,11 +662,22 @@ impl ObjectStore for FsStore {
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         let path = self.path_of(key)?;
+        let dir = path
+            .parent()
+            .ok_or_else(|| StoreError::unavailable(false, "key path has no parent"))?;
+        let _guard = self.cas_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _lock = self.lock_key(key)?;
         match std::fs::remove_file(&path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(StoreError::unavailable(true, format!("delete: {e}"))),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::unavailable(true, format!("delete: {e}"))),
         }
+        // Whether this call removed the entry or an earlier delete already
+        // did, flush the directory before reporting success: a retry after a
+        // failed first delete must not skip the fsync that makes the absence
+        // durable.
+        Self::sync_dir(dir)?;
+        Ok(())
     }
 }
 

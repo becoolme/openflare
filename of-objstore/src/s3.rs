@@ -3,7 +3,9 @@
 //! `put_file` streams files above a small threshold through CreateMultipartUpload /
 //! UploadPart / CompleteMultipartUpload (conditional completion for CAS), so a snapshot
 //! upload never buffers the whole object. `get_to_file` streams the body with a per-read
-//! idle timeout, so restoring a snapshot is not capped by the per-request timeout.
+//! idle timeout plus an overall deadline scaled by the declared Content-Length
+//! (or, without one, by the bytes received so far), so restoring a snapshot is not capped at one per-request timeout but also
+//! cannot drip bytes forever.
 //!
 //! Compatibility (section 12 unproven item): S3 conditional-write semantics differ across backends (R2/MinIO/newer AWS);
 //! when `conditional_writes=false`, CAS calls return
@@ -16,7 +18,7 @@ use super::{
 use crate::xml::from_str_bounded as xml_from_str;
 use reqwest::Client;
 use serde::Deserialize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// S3 store configuration.
 #[derive(Clone)]
@@ -32,8 +34,9 @@ pub struct S3StoreConfig {
     /// Secret access key.
     pub secret_key: SecretString,
     /// Per-request timeout for ordinary (non-streaming) calls. A streaming
-    /// download applies it per read instead, so a large snapshot may take
-    /// longer than this overall as long as bytes keep arriving.
+    /// download applies it per read and also has an overall deadline scaled by
+    /// the declared Content-Length, so a large snapshot may take
+    /// longer than this while a stalled or byte-dripping body remains bounded.
     pub timeout: Duration,
     /// The backend supports S3 conditional-write headers; `false` -> CAS fails closed.
     pub conditional_writes: bool,
@@ -129,7 +132,14 @@ const MULTIPART_MAX_PARTS: u64 = 10_000;
 /// a backend finalizing a multi-GiB object can legitimately keep the connection
 /// open longer than that. It gets this multiple of the configured timeout.
 const COMPLETE_TIMEOUT_FACTOR: u32 = 6;
-
+/// Conservative sustained-throughput floor used to scale one streaming
+/// download's overall deadline by its declared size. 256 KiB/s is far below a
+/// healthy object-store path (and below a slow cross-region link), so
+/// legitimate large snapshots retain a generous budget -- a restore that
+/// times out restarts from byte zero, so a too-tight floor would never
+/// finish -- while a byte-at-a-time backend cannot reset the per-read idle
+/// timeout forever.
+const DOWNLOAD_MIN_BYTES_PER_SEC: u64 = 256 * 1024;
 /// Part size that keeps `len` within the S3 part-count limit while never going
 /// below [`MULTIPART_PART_BYTES`]. Rounded up to whole MiB.
 fn multipart_part_size(len: u64) -> u64 {
@@ -160,6 +170,61 @@ fn proven_multipart_etag(parts: &[(u32, String)]) -> Option<String> {
     Some(format!("{:x}-{}", md5::compute(&concat), parts.len()))
 }
 
+/// Overall budget for one download attempt. The floor is two idle-timeout
+/// slices (even a small object can require a slow first read plus trailing
+/// reads); when the backend declares a length, the budget grows linearly at a
+/// very conservative sustained-throughput floor. The download loop passes
+/// the bytes received so far when no length is declared, so an EOF-delimited
+/// (chunked) body keeps a budget that grows with real progress instead of a
+/// hard two-slice cap that would fail every large chunked restore.
+fn streaming_download_budget(per_read_timeout: Duration, declared_len: Option<u64>) -> Duration {
+    let mut budget = per_read_timeout.saturating_mul(2);
+    if let Some(bytes) = declared_len {
+        let millis = (bytes as u128)
+            .saturating_mul(1000)
+            .saturating_add((DOWNLOAD_MIN_BYTES_PER_SEC - 1) as u128)
+            / DOWNLOAD_MIN_BYTES_PER_SEC as u128;
+        let millis = u64::try_from(millis).unwrap_or(u64::MAX);
+        budget = budget.saturating_add(Duration::from_millis(millis));
+    }
+    budget
+}
+
+/// Remaining wait for the next read, or `None` once the overall budget is
+/// exhausted. The idle timeout can shrink to the remaining budget, but it never
+/// grows to the whole (potentially enormous) scaled budget: tokio only ever
+/// receives a duration at most `per_read_timeout` long.
+fn streaming_read_wait(
+    per_read_timeout: Duration,
+    budget: Duration,
+    elapsed: Duration,
+) -> Option<Duration> {
+    let remaining = budget.saturating_sub(elapsed);
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(per_read_timeout.min(remaining))
+}
+
+fn overall_download_error(budget: Duration) -> StoreError {
+    StoreError::unavailable(
+        true,
+        format!(
+            "get_to_file overall deadline after {} ms",
+            budget.as_millis()
+        ),
+    )
+}
+
+fn validate_download_len(declared: u64, actual: u64) -> Result<(), StoreError> {
+    if actual != declared {
+        return Err(StoreError::Corrupt(format!(
+            "get_to_file content-length mismatch: declared {declared}, received {actual}"
+        )));
+    }
+    Ok(())
+}
+
 impl S3Store {
     /// Build (timeout is enforced at the client level).
     pub fn new(cfg: S3StoreConfig) -> Result<Self, StoreError> {
@@ -170,8 +235,8 @@ impl S3Store {
             return Err(StoreError::unavailable(false, "s3 endpoint has no host"));
         }
         // No client-wide total timeout: each request below applies one, except
-        // streaming downloads, which must be allowed to outlive it (a snapshot
-        // download is bounded by progress, not by wall-clock time).
+        // streaming downloads, whose body is bounded per read and by an
+        // overall deadline scaled to the declared object size.
         let client = Client::builder()
             .connect_timeout(cfg.timeout.min(Duration::from_secs(5)))
             // Redirects are never followed: a backend (or an intermediary that
@@ -218,8 +283,8 @@ impl S3Store {
     }
 
     /// Send one signed request with an optional total timeout. `None` is only
-    /// for streaming downloads, where the caller bounds each read instead so
-    /// the whole body is not capped at the per-request timeout.
+    /// for streaming downloads, where the caller bounds each read and applies
+    /// its own size-scaled overall deadline instead.
     async fn send_with_timeout(
         &self,
         req: SignedRequest,
@@ -463,11 +528,20 @@ impl S3Store {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim_matches('"').to_string());
         let bytes = read_body_bounded(resp, MAX_XML_BYTES, "complete multipart body").await?;
+        // Some backends omit the XML document entirely and return only the
+        // header ETag. That is the only empty-body success shape; malformed or
+        // truncated XML must fail closed rather than be treated as a successful
+        // completion with an empty ETag.
+        if bytes.is_empty() {
+            return header_etag.filter(|e| !e.is_empty()).ok_or_else(|| {
+                StoreError::Corrupt("complete multipart empty body without etag".into())
+            });
+        }
         let parsed: CompleteMultipartUploadResult = xml_from_str(
             std::str::from_utf8(&bytes)
                 .map_err(|_| StoreError::Corrupt("complete multipart xml not utf8".into()))?,
         )
-        .unwrap_or_default();
+        .map_err(|_| StoreError::Corrupt("complete multipart xml parse".into()))?;
         if let Some(code) = parsed.code {
             let reason = format!(
                 "complete multipart: {code} {}",
@@ -478,9 +552,10 @@ impl S3Store {
                 _ => Err(StoreError::unavailable(false, reason)),
             };
         }
-        Ok(header_etag
+        header_etag
             .or_else(|| parsed.etag.map(|e| e.trim_matches('"').to_string()))
-            .unwrap_or_default())
+            .filter(|e| !e.is_empty())
+            .ok_or_else(|| StoreError::Corrupt("complete multipart has no etag".into()))
     }
 
     /// Abort an upload (`DELETE ?uploadId=...`), best effort: it only releases
@@ -599,7 +674,9 @@ impl S3Store {
 
 impl S3Store {
     /// One streaming download attempt: the response headers and every read are
-    /// bounded by the configured timeout, but the body as a whole is not.
+    /// bounded by the configured timeout, and the body also has an overall
+    /// deadline scaled by its declared Content-Length. A partial destination
+    /// file is removed before the attempt returns an error.
     async fn get_to_file_once(
         &self,
         key: &str,
@@ -613,8 +690,9 @@ impl S3Store {
             headers: Vec::new(),
             body: Vec::new(),
         };
-        // No total timeout on the request: only the wait for the response head
-        // uses the configured timeout, the body below is timed per read.
+        // No client-level total timeout on the request: the wait for the
+        // response head uses the configured timeout, and the body below is
+        // bounded per read plus by the size-scaled overall deadline.
         let resp = tokio::time::timeout(self.cfg.timeout, self.send_with_timeout(req, None))
             .await
             .map_err(|_| StoreError::unavailable(true, "get_to_file headers timeout"))??;
@@ -625,6 +703,7 @@ impl S3Store {
         if !(200..300).contains(&status) {
             return Err(status_err(status));
         }
+        let declared = content_length_of(resp.headers());
         let etag = resp
             .headers()
             .get("etag")
@@ -640,29 +719,68 @@ impl S3Store {
         let mut hasher = sha2::Sha256::new();
         let mut len = 0u64;
         let mut stream = resp.bytes_stream();
-        loop {
-            let next = match tokio::time::timeout(self.cfg.timeout, stream.next()).await {
-                Ok(next) => next,
-                Err(_) => {
-                    return Err(StoreError::unavailable(
-                        true,
-                        "get_to_file body read timeout",
-                    ))
-                }
-            };
-            match next {
-                None => break,
-                Some(Err(e)) => {
-                    return Err(StoreError::unavailable(true, format!("body stream: {e}")))
-                }
-                Some(Ok(c)) => {
-                    hasher.update(&c);
-                    w.write_all(&c).map_err(|e| {
-                        StoreError::unavailable(true, format!("get_to_file write: {e}"))
-                    })?;
-                    len += c.len() as u64;
+        let started = Instant::now();
+        let result = async {
+            loop {
+                // Without a declared length the budget scales with the bytes
+                // received so far: sustained progress at the throughput floor
+                // keeps the attempt alive, a drip below it still times out.
+                let budget =
+                    streaming_download_budget(self.cfg.timeout, Some(declared.unwrap_or(len)));
+                // Never hand the potentially enormous whole-body budget to
+                // tokio's timer: this read wait is bounded by both the idle
+                // timeout and the overall time left, so backend-controlled
+                // lengths cannot overflow deadline arithmetic away.
+                let Some(read_wait) =
+                    streaming_read_wait(self.cfg.timeout, budget, started.elapsed())
+                else {
+                    return Err(overall_download_error(budget));
+                };
+                let next = match tokio::time::timeout(read_wait, stream.next()).await {
+                    Ok(next) => next,
+                    Err(_) => {
+                        if started.elapsed() >= budget {
+                            return Err(overall_download_error(budget));
+                        }
+                        return Err(StoreError::unavailable(
+                            true,
+                            "get_to_file body read timeout",
+                        ));
+                    }
+                };
+                match next {
+                    None => break,
+                    Some(Err(e)) => {
+                        return Err(StoreError::unavailable(true, format!("body stream: {e}")))
+                    }
+                    Some(Ok(c)) => {
+                        if let Some(cl) = declared {
+                            if len.saturating_add(c.len() as u64) > cl {
+                                return Err(StoreError::Corrupt(format!(
+                                    "get_to_file body exceeds content-length {cl}"
+                                )));
+                            }
+                        }
+                        hasher.update(&c);
+                        w.write_all(&c).map_err(|e| {
+                            StoreError::unavailable(true, format!("get_to_file write: {e}"))
+                        })?;
+                        len = len.saturating_add(c.len() as u64);
+                    }
                 }
             }
+            if let Some(cl) = declared {
+                validate_download_len(cl, len)?;
+            }
+            Ok::<(), StoreError>(())
+        }
+        .await;
+        if let Err(e) = result {
+            // Drop the handle before unlinking (required on some platforms);
+            // cleanup is best effort and must not mask the original error.
+            drop(w);
+            let _ = std::fs::remove_file(dest);
+            return Err(e);
         }
         Ok(Some(FileGetOutcome {
             etag,
@@ -1102,11 +1220,12 @@ impl ObjectStore for S3Store {
         key: &str,
         dest: &std::path::Path,
     ) -> Result<Option<FileGetOutcome>, StoreError> {
-        // Downloads are not bounded by a total-request timeout: a multi-GiB
-        // snapshot cannot finish within one request timeout even on a healthy
-        // link, and failing it after `gc_orphans` removed older segments would
-        // lose the database. Each read is bounded by the configured timeout
-        // instead, so the download only fails when it stops making progress.
+        // Downloads are not bounded by the ordinary total-request timeout: a
+        // multi-GiB snapshot cannot finish within one request timeout even on
+        // a healthy link, and failing it after `gc_orphans` removed older
+        // segments would lose the database. Each read is bounded by the
+        // configured timeout and the whole body by a deadline scaled to the
+        // declared length, so a download fails when it stalls or drips bytes.
         let plan = super::deadline::RetryPlan {
             max_attempts: self.cfg.retries.max(1),
             ..super::deadline::RetryPlan::default()
@@ -1277,5 +1396,58 @@ impl ObjectStore for S3Store {
             }
         })
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_download_budget_is_bounded_and_scales_with_length() {
+        let per_read = Duration::from_secs(10);
+        assert_eq!(streaming_download_budget(per_read, None), per_read * 2);
+        assert_eq!(streaming_download_budget(per_read, Some(0)), per_read * 2);
+        assert_eq!(
+            streaming_download_budget(per_read, Some(DOWNLOAD_MIN_BYTES_PER_SEC)),
+            per_read * 2 + Duration::from_secs(1)
+        );
+        assert!(
+            streaming_download_budget(per_read, Some(10 * DOWNLOAD_MIN_BYTES_PER_SEC))
+                > streaming_download_budget(per_read, Some(DOWNLOAD_MIN_BYTES_PER_SEC))
+        );
+        assert!(
+            streaming_download_budget(per_read, Some(u64::MAX))
+                > Duration::from_secs(365 * 24 * 60 * 60),
+            "very large declared lengths still scale instead of collapsing the budget"
+        );
+    }
+
+    #[test]
+    fn streaming_read_wait_is_never_larger_than_the_idle_timeout() {
+        let per_read = Duration::from_secs(10);
+        let budget = streaming_download_budget(per_read, Some(u64::MAX));
+        assert_eq!(
+            streaming_read_wait(per_read, budget, Duration::ZERO),
+            Some(per_read)
+        );
+        assert_eq!(
+            streaming_read_wait(per_read, Duration::from_secs(30), Duration::from_secs(25)),
+            Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            streaming_read_wait(per_read, Duration::from_secs(30), Duration::from_secs(30)),
+            None
+        );
+    }
+
+    #[test]
+    fn download_length_must_match_the_declared_length_exactly() {
+        validate_download_len(10, 10).unwrap();
+        for actual in [0, 9, 11] {
+            let err = validate_download_len(10, actual).unwrap_err();
+            assert!(matches!(err, StoreError::Corrupt(_)), "{err:?}");
+            assert!(err.to_string().contains("content-length mismatch"));
+        }
     }
 }
