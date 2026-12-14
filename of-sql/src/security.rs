@@ -497,6 +497,24 @@ fn authorize_internal(ctx: AuthContext) -> Authorization {
         {
             Authorization::Allow
         }
+        // Engine-created counter-maintenance triggers on internal queue
+        // tables (queue.rs `ensure_counters`): the trigger name must carry
+        // the reserved `_of_` prefix and the target table must be internal,
+        // so user SQL still cannot attach a trigger to an internal table
+        // (the user-surface authorizer above denies every `_of_` trigger).
+        // The trigger bodies only update the engine's own counter row.
+        AuthAction::CreateTrigger {
+            trigger_name,
+            table_name,
+        }
+        | AuthAction::DropTrigger {
+            trigger_name,
+            table_name,
+        } if is_internal_table(table_name)
+            && trigger_name.to_ascii_lowercase().starts_with("_of_") =>
+        {
+            Authorization::Allow
+        }
         AuthAction::Select | AuthAction::Transaction { .. } | AuthAction::Recursive => {
             Authorization::Allow
         }

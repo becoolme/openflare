@@ -484,6 +484,14 @@ async fn run_time_travel(args: &[String]) -> ExitCode {
                 if let Some(bm) = &o.new_bookmark {
                     println!("new bookmark: {bm}");
                 }
+                if o.lease_release_pending {
+                    println!(
+                        "warning: lease release failed; the restore lease remains held until {} ms",
+                        o.lease_release_expires_at_ms
+                            .map(|n| n.to_string())
+                            .unwrap_or_else(|| "unknown".into())
+                    );
+                }
             }
             ExitCode::SUCCESS
         }

@@ -70,6 +70,13 @@ pub struct TimeTravelOutcome {
     pub previous_bookmark: Option<String>,
     pub new_bookmark: Option<String>,
     pub dry_run: bool,
+    /// The restore published, but releasing its lease failed twice, so the
+    /// claimed lease stays held until `lease_release_expires_at_ms`. The next
+    /// writer sees `HeldByOther` until then; surfacing it beats a silent
+    /// lockout window (issue #957). Always false for dry runs.
+    pub lease_release_pending: bool,
+    /// Manifest expiry of the unreleased lease, when `lease_release_pending`.
+    pub lease_release_expires_at_ms: Option<u64>,
 }
 
 /// Restore `database_id` to `target_ms` (or a signed `bookmark`).
@@ -172,6 +179,8 @@ pub fn restore(
             previous_bookmark,
             new_bookmark: None,
             dry_run: true,
+            lease_release_pending: false,
+            lease_release_expires_at_ms: None,
         });
     }
 
@@ -184,6 +193,10 @@ pub fn restore(
         crate::persist::ClaimOutcome::Tombstoned => return Err(TimeTravelError::Tombstoned),
     };
     let new_epoch = handle.epoch;
+    // Expiry of the claimed lease in the manifest, captured before release
+    // winds the local handle copy back: if release fails, this is when the
+    // next writer can take over.
+    let claimed_expires_at_ms = handle.expires_at_ms;
 
     // Rebuild the historical image into the local db, then publish it as a new commit.
     // The first manifest read is necessarily outside the lease. If a remote writer
@@ -205,8 +218,27 @@ pub fn restore(
         persister.publish_restored_state(database_id, &mut handle, &db_file, new_lsn)?;
         Ok(new_lsn)
     })();
-    let now = persister.clock().now_ms();
-    let _ = persister.release(database_id, &mut handle, now);
+    // Release the claim so the next writer can start at once. One immediate
+    // retry absorbs a transient object-store error; a second failure is
+    // logged and reported on the outcome instead of being discarded: the
+    // publish already landed, so the restore is a success, but its lease
+    // stays held until expiry and the next writer claim fails fenced-side
+    // (`HeldByOther`) until then (issue #957).
+    let release_outcome = persister
+        .release(database_id, &mut handle, persister.clock().now_ms())
+        .or_else(|_| persister.release(database_id, &mut handle, persister.clock().now_ms()));
+    let lease_release_pending = match &release_outcome {
+        Ok(()) => false,
+        Err(error) => {
+            tracing::warn!(
+                db = %database_id,
+                error = %error,
+                lease_expires_at_ms = claimed_expires_at_ms,
+                "time-travel lease release failed; lease remains held until expiry"
+            );
+            true
+        }
+    };
     let new_lsn = result?;
 
     Ok(TimeTravelOutcome {
@@ -224,6 +256,8 @@ pub fn restore(
         previous_bookmark,
         new_bookmark: signer.map(|s| s.sign(database_id, new_epoch, new_lsn)),
         dry_run: false,
+        lease_release_pending,
+        lease_release_expires_at_ms: lease_release_pending.then_some(claimed_expires_at_ms),
     })
 }
 

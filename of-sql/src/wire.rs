@@ -1231,6 +1231,13 @@ struct StatsRequest {
 }
 
 const STATS_MAX_IDS: usize = 500;
+/// Overall wall-clock bound for one stats collection (issue #999). The
+/// handler holds a writer permit for the whole collection, so the bound
+/// (further shrunk by the configured transaction budget) is what stops a
+/// diagnostics call naming hundreds of databases -- one of them
+/// cold-opening, restoring, or busy -- from draining the writer pool while
+/// the collector retries. Unfinished ids return per-id timeout errors.
+const STATS_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// `POST /internal/stats` -- read-only size/shape for the D1 databases and
 /// queue metrics the control plane asked about. Same ServiceAuth model and
@@ -1321,6 +1328,9 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
             )
         }
     };
+    let budget = state.txn_budget.min(STATS_TOTAL_TIMEOUT);
+    let deadline_std = Instant::now() + budget;
+    let deadline = tokio::time::Instant::from_std(deadline_std);
     let mut databases = Vec::with_capacity(req.d1.len());
     // Expiry is independent of whether this particular collection names any
     // databases at all: even a database that was unbound entirely must not
@@ -1331,55 +1341,83 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
         let ids = req.d1.clone();
         let include_shapes = req.include_shapes;
         let shape_d1: std::collections::HashSet<String> = req.shape_d1.into_iter().collect();
-        let joined = tokio::task::spawn_blocking(move || {
-            let mut out = Vec::with_capacity(ids.len());
+        // Entries stream back one by one so a deadline cut keeps the
+        // completed prefix: the blocking collector checks the deadline
+        // between ids (and inside `get_until`/`stats_sync_until`), and the
+        // receive loop stops at the overall deadline even if the collector
+        // is stuck in a cold-open restore -- the permit is then released
+        // on schedule instead of after the slowest database (issue #999).
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<serde_json::Value>(ids.len());
+        tokio::task::spawn_blocking(move || {
             for id in ids {
-                if crate::paths::validate_database_id(&id).is_err() {
-                    out.push(json!({"databaseId": id, "error": {"code": "OF_INVALID_REQUEST"}}));
-                    continue;
+                if Instant::now() >= deadline_std {
+                    break;
                 }
-                match registry.get(crate::paths::ResourceKind::D1, &id) {
-                    Ok(engine) => match engine.stats_sync() {
-                        Ok(s) => {
-                            let mut stats = serde_json::to_value(&s).unwrap_or_else(|_| json!({}));
-                            // Cumulative per-process query counters. Absent
-                            // (never observed a statement) is distinct from
-                            // zero: the consumer treats absence as "no data".
-                            if let Some(q) = crate::qstats::snapshot(&id) {
-                                stats["queries"] =
-                                    serde_json::to_value(&q).unwrap_or_else(|_| json!(null));
+                let entry = if crate::paths::validate_database_id(&id).is_err() {
+                    json!({"databaseId": id, "error": {"code": "OF_INVALID_REQUEST"}})
+                } else {
+                    match registry.get_until(crate::paths::ResourceKind::D1, &id, deadline_std) {
+                        Ok(engine) => match engine.stats_sync_until(Some(deadline_std)) {
+                            Ok(s) => {
+                                let mut stats =
+                                    serde_json::to_value(&s).unwrap_or_else(|_| json!({}));
+                                // Cumulative per-process query counters. Absent
+                                // (never observed a statement) is distinct from
+                                // zero: the consumer treats absence as "no data".
+                                if let Some(q) = crate::qstats::snapshot(&id) {
+                                    stats["queries"] =
+                                        serde_json::to_value(&q).unwrap_or_else(|_| json!(null));
+                                }
+                                if include_shapes || shape_d1.contains(&id) {
+                                    crate::qstats::enable_shape_capture(&id);
+                                    stats["queryShapes"] =
+                                        serde_json::to_value(crate::qstats::shapes_snapshot(&id))
+                                            .unwrap_or_else(|_| json!(null));
+                                }
+                                json!({"databaseId": id, "stats": stats})
                             }
-                            if include_shapes || shape_d1.contains(&id) {
-                                crate::qstats::enable_shape_capture(&id);
-                                stats["queryShapes"] =
-                                    serde_json::to_value(crate::qstats::shapes_snapshot(&id))
-                                        .unwrap_or_else(|_| json!(null));
-                            }
-                            out.push(json!({"databaseId": id, "stats": stats}));
-                        }
-                        Err(e) => out.push(json!({"databaseId": id, "error": error_body(&e)})),
-                    },
-                    Err(e) => out.push(json!({"databaseId": id, "error": error_body(&e)})),
+                            Err(e) => json!({"databaseId": id, "error": error_body(&e)}),
+                        },
+                        Err(e) => json!({"databaseId": id, "error": error_body(&e)}),
+                    }
+                };
+                // Bounded channel sized for every id: this never blocks;
+                // a send error means the handler already gave up.
+                if tx.blocking_send(entry).is_err() {
+                    break;
                 }
             }
-            out
-        })
-        .await;
-        match joined {
-            Ok(v) => databases = v,
-            Err(_) => {
-                return fail(
-                    "error",
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    json!({"success": false, "error": "stats task failed"}),
-                )
+        });
+        while databases.len() < req.d1.len() {
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(entry)) => databases.push(entry),
+                // Sender finished (all ids reported or stopped at the
+                // deadline) or the overall deadline elapsed.
+                Ok(None) | Err(_) => break,
             }
+        }
+        drop(rx);
+        for id in req.d1.iter().skip(databases.len()) {
+            databases.push(json!({
+                "databaseId": id,
+                "error": error_body(&EngineError::DeadlineExceeded),
+            }));
         }
     }
     let mut queues = Vec::with_capacity(req.queues.len());
-    let backend = crate::queue::SqliteQueueBackend::new(state.registry.clone());
-    for id in req.queues {
-        let queue = match crate::queue::QueueId::parse(&id) {
+    let queue_ids = req.queues;
+    let mut queue_iter = queue_ids.iter().enumerate();
+    while let Some((idx, id)) = queue_iter.next() {
+        if Instant::now() >= deadline_std {
+            for rest in &queue_ids[idx..] {
+                queues.push(json!({
+                    "queueId": rest,
+                    "error": {"code": "OF_SQL_TIMEOUT", "error": "stats deadline exceeded", "retryable": true},
+                }));
+            }
+            break;
+        }
+        let queue = match crate::queue::QueueId::parse(id) {
             Ok(q) => q,
             Err(e) => {
                 queues.push(json!({
@@ -1389,12 +1427,28 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
                 continue;
             }
         };
-        match backend.metrics(&queue, now_ms()).await {
-            Ok(m) => queues.push(json!({"queueId": id, "metrics": m})),
-            Err(e) => queues.push(json!({
+        let remaining = deadline_std.saturating_duration_since(Instant::now());
+        let backend = crate::queue::SqliteQueueBackend::new(state.registry.clone())
+            .with_op_budget_ms((remaining.as_millis() as u64).max(1));
+        match tokio::time::timeout_at(deadline, backend.metrics(&queue, now_ms())).await {
+            Ok(Ok(m)) => queues.push(json!({"queueId": id, "metrics": m})),
+            Ok(Err(e)) => queues.push(json!({
                 "queueId": id,
                 "error": {"code": e.code(), "error": e.to_string()},
             })),
+            Err(_) => {
+                queues.push(json!({
+                    "queueId": id,
+                    "error": {"code": "OF_SQL_TIMEOUT", "error": "stats deadline exceeded", "retryable": true},
+                }));
+                for rest in &queue_ids[idx + 1..] {
+                    queues.push(json!({
+                        "queueId": rest,
+                        "error": {"code": "OF_SQL_TIMEOUT", "error": "stats deadline exceeded", "retryable": true},
+                    }));
+                }
+                break;
+            }
         }
     }
     crate::metrics::query(label, "ok", started.elapsed().as_secs_f64());
@@ -1814,6 +1868,47 @@ fn tt_id_from_path(path: &str) -> Option<(String, Option<String>)> {
     Some((id.to_string(), Some(restore_id.to_string())))
 }
 
+/// Panic guard for the detached restore job (issue #1001): if the blocking
+/// closure panics before recording its outcome, the status would otherwise
+/// stay `Running` forever and pollers would spin indefinitely. Dropping
+/// unfinished writes the terminal `Failed` state (only over a still-running
+/// entry) and always ungates the database so it can cold-open again.
+struct TtRestoreGuard {
+    registry: Arc<EngineRegistry>,
+    db: String,
+    tt_status: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), TtStatus>>>,
+    rid: String,
+    finished: bool,
+}
+
+impl TtRestoreGuard {
+    /// Mark the outcome recorded; drop then only ungates.
+    fn finish(&mut self) {
+        self.finished = true;
+    }
+}
+
+impl Drop for TtRestoreGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            tracing::warn!(
+                db = %self.db,
+                restore_id = %self.rid,
+                "time-travel restore task panicked; recording failed status"
+            );
+            let mut map = self.tt_status.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = map
+                .entry((self.db.clone(), self.rid.clone()))
+                .or_insert(TtStatus::Failed("restore task panicked".into()));
+            if matches!(entry, TtStatus::Running) {
+                *entry = TtStatus::Failed("restore task panicked".into());
+            }
+        }
+        self.registry
+            .end_time_travel(crate::paths::ResourceKind::D1, &self.db);
+    }
+}
+
 fn tt_outcome_json(o: &crate::time_travel::TimeTravelOutcome) -> serde_json::Value {
     json!({
         "databaseId": o.database_id,
@@ -1830,6 +1925,8 @@ fn tt_outcome_json(o: &crate::time_travel::TimeTravelOutcome) -> serde_json::Val
         "previousBookmark": o.previous_bookmark,
         "newBookmark": o.new_bookmark,
         "dryRun": o.dry_run,
+        "leaseReleasePending": o.lease_release_pending,
+        "leaseReleaseExpiresAtMs": o.lease_release_expires_at_ms,
     })
 }
 
@@ -1916,6 +2013,31 @@ async fn time_travel_handler(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "time travel requires object-store persistence"}),
         );
+    };
+
+    // Bounded concurrency (issue #1000): try-acquire a drain slot and a
+    // writer permit before either branch, mirroring the transfer handlers.
+    // A dry run holds them for its awaited preview; a real restore moves
+    // them into the detached job. Neither branch previously counted
+    // against any bound, so preview polling or a bulk restore script could
+    // saturate the blocking pool and object-store bandwidth unboundedly.
+    let tt_inflight = match state.inflight.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return tt_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "of-sql draining"}),
+            )
+        }
+    };
+    let tt_permit = match state.permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return tt_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error": "of-sql overloaded"}),
+            )
+        }
     };
 
     if parsed.dry_run {
@@ -2005,20 +2127,17 @@ async fn time_travel_handler(
     let bookmark = parsed.bookmark.clone();
     let at_ms = parsed.at_ms;
     tokio::task::spawn_blocking(move || {
-        // Panic-safe gate release: whatever happens below, the database must cold-open again.
-        struct EndGuard {
-            registry: Arc<EngineRegistry>,
-            db: String,
-        }
-        impl Drop for EndGuard {
-            fn drop(&mut self) {
-                self.registry
-                    .end_time_travel(crate::paths::ResourceKind::D1, &self.db);
-            }
-        }
-        let _guard = EndGuard {
+        let _inflight = tt_inflight;
+        let _permit = tt_permit;
+        // Panic-safe gate release + status recording: whatever happens
+        // below, the database must cold-open again and the tracked status
+        // must reach a terminal state (issue #1001).
+        let mut guard = TtRestoreGuard {
             registry: registry.clone(),
             db: db.clone(),
+            tt_status: tt_status.clone(),
+            rid: rid.clone(),
+            finished: false,
         };
         if let Some(e) = evicted {
             // Flush the timeline tail + release the lease + force-fence: new writes fail fast,
@@ -2045,6 +2164,7 @@ async fn time_travel_handler(
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert((db, rid), status);
+        guard.finish();
     });
 
     tt_json(
@@ -2404,6 +2524,73 @@ fn transfer_status_json(job: &TransferJob) -> serde_json::Value {
     }
 }
 
+/// Panic guard for detached transfer jobs (issue #1001): export/import run
+/// in `spawn_blocking` closures that record completion on the normal path
+/// only, so a panic would leak the job in `Running` forever -- permanently
+/// counting against the per-database/per-tenant job and byte caps until
+/// restart. Dropping unfinished finishes the job as failed (which also
+/// deletes import scripts) and removes any stranded export spool files;
+/// a normal finish disarms the guard and keeps the export artifact.
+struct TransferFinishGuard {
+    jobs: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<(String, &'static str, String), TransferJob>,
+        >,
+    >,
+    key: (String, &'static str, String),
+    cleanup_paths: Vec<std::path::PathBuf>,
+    finished: bool,
+}
+
+impl TransferFinishGuard {
+    fn new(
+        jobs: Arc<
+            std::sync::Mutex<
+                std::collections::HashMap<(String, &'static str, String), TransferJob>,
+            >,
+        >,
+        key: (String, &'static str, String),
+        cleanup_paths: Vec<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            jobs,
+            key,
+            cleanup_paths,
+            finished: false,
+        }
+    }
+
+    fn finish(&mut self, status: TransferStatus) {
+        transfer_finish(
+            &self.jobs,
+            (self.key.0.clone(), self.key.1, self.key.2.clone()),
+            status,
+        );
+        self.finished = true;
+    }
+}
+
+impl Drop for TransferFinishGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            tracing::warn!(
+                db = %self.key.0,
+                kind = %self.key.1,
+                job_id = %self.key.2,
+                "transfer task panicked; recording failed job status"
+            );
+            transfer_finish(
+                &self.jobs,
+                (self.key.0.clone(), self.key.1, self.key.2.clone()),
+                TransferStatus::Failed("transfer task panicked".into()),
+            );
+            for path in &self.cleanup_paths {
+                transfer_remove_spool(path);
+            }
+        }
+    }
+}
+
 /// Finish a job terminally, deleting import ingress scripts (they are
 /// never needed again — a redelivered op re-uploads through the deduped
 /// engine path).
@@ -2742,14 +2929,21 @@ async fn transfer_export_handler(
     tokio::task::spawn_blocking(move || {
         let _inflight = job_inflight;
         let _permit = job_permit;
+        let part_path = spool_dir.join(format!("{job_id}.export.sql.part"));
+        let final_path = spool_dir.join(format!("{job_id}.export.sql"));
+        // Panic guard (issue #1001): a panic below must still finish the
+        // job terminally and remove the partial spool.
+        let mut guard = TransferFinishGuard::new(
+            jobs.clone(),
+            job_key.clone(),
+            vec![part_path.clone(), final_path.clone()],
+        );
         let result = (|| -> Result<serde_json::Value, EngineError> {
             use sha2::Digest as _;
             let engine = registry.get_until(crate::paths::ResourceKind::D1, &db_id, deadline)?;
             if of_securefs::ensure_secure_dir(&spool_dir).is_err() {
                 return Err(EngineError::Unavailable("transfer spool dir unusable"));
             }
-            let part_path = spool_dir.join(format!("{job_id}.export.sql.part"));
-            let final_path = spool_dir.join(format!("{job_id}.export.sql"));
             let file = transfer_open_spool_write(&part_path)
                 .map_err(|_| EngineError::Unavailable("transfer spool file create failed"))?;
             let mut sink = HashingWriter {
@@ -2807,7 +3001,7 @@ async fn transfer_export_handler(
             Ok(outcome) => TransferStatus::Done(outcome),
             Err(e) => TransferStatus::Failed(e.wire_message().to_string()),
         };
-        transfer_finish(&jobs, job_key, status);
+        guard.finish(status);
     });
 
     tt_json(
@@ -3096,6 +3290,9 @@ async fn transfer_import_handler(
     tokio::task::spawn_blocking(move || {
         let _inflight = job_inflight;
         let _permit = job_permit;
+        // Panic guard (issue #1001): a panic below must still finish the
+        // job terminally (which deletes the import spool script).
+        let mut guard = TransferFinishGuard::new(jobs.clone(), job_key.clone(), Vec::new());
         let result = (|| -> Result<serde_json::Value, EngineError> {
             let engine = registry.get_until(crate::paths::ResourceKind::D1, &db_id, deadline)?;
             // Memory = script size bounded by the transfer cap: the
@@ -3125,7 +3322,7 @@ async fn transfer_import_handler(
             Ok(outcome) => TransferStatus::Done(outcome),
             Err(e) => TransferStatus::Failed(e.wire_message().to_string()),
         };
-        transfer_finish(&jobs, job_key, status);
+        guard.finish(status);
     });
 
     tt_json(
@@ -3774,5 +3971,110 @@ mod tests {
         assert!(reassemble_execute_batch(vec![stmt("select 1"), bad]).is_err());
         // The parameterized single entry never reaches reassembly semantics.
         assert!(reassemble_execute_batch(vec![parameterized]).is_ok());
+    }
+
+    fn running_job(
+        jobs: &Arc<std::sync::Mutex<std::collections::HashMap<(String, &'static str, String), TransferJob>>>,
+        key: &(String, &'static str, String),
+        spool_path: std::path::PathBuf,
+    ) {
+        jobs.lock().unwrap().insert(
+            key.clone(),
+            TransferJob {
+                status: TransferStatus::Running,
+                fingerprint: "fp".into(),
+                tenant: "tenant".into(),
+                charge_bytes: 10,
+                spool_path,
+                terminal_at: None,
+            },
+        );
+    }
+
+    /// Issue #1001: a transfer guard dropped without `finish` (the panic
+    /// path) must terminally fail the job and remove stranded spool files,
+    /// instead of leaking `Running` against the job/byte caps.
+    #[test]
+    fn transfer_guard_drop_fails_unfinished_job_and_cleans_spool() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let part = dir.path().join("job1.export.sql.part");
+        let fin = dir.path().join("job1.export.sql");
+        std::fs::write(&part, b"partial").unwrap();
+        std::fs::write(&fin, b"final").unwrap();
+        let jobs = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let key = ("db".to_string(), "export", "job1".to_string());
+        running_job(&jobs, &key, fin.clone());
+        {
+            let _guard =
+                TransferFinishGuard::new(jobs.clone(), key.clone(), vec![part.clone(), fin.clone()]);
+            // No finish: this is exactly the state a panicking closure drops in.
+        }
+        let map = jobs.lock().unwrap();
+        let job = &map[&key];
+        assert!(matches!(&job.status, TransferStatus::Failed(msg) if msg.contains("panicked")));
+        assert!(job.terminal_at.is_some(), "terminal jobs are evictable again");
+        assert_eq!(job.charge_bytes, 0);
+        assert!(!part.exists() && !fin.exists(), "stranded spool must be removed");
+    }
+
+    /// The normal path keeps its artifact: a finished guard changes nothing
+    /// on drop.
+    #[test]
+    fn transfer_guard_finished_job_keeps_artifact() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fin = dir.path().join("job2.export.sql");
+        std::fs::write(&fin, b"final").unwrap();
+        let jobs = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let key = ("db".to_string(), "export", "job2".to_string());
+        running_job(&jobs, &key, fin.clone());
+        {
+            let mut guard = TransferFinishGuard::new(jobs.clone(), key.clone(), vec![fin.clone()]);
+            guard.finish(TransferStatus::Done(json!({"bytes": 5})));
+        }
+        let map = jobs.lock().unwrap();
+        assert!(matches!(map[&key].status, TransferStatus::Done(_)));
+        assert!(fin.exists(), "finished export artifact must be kept for download");
+    }
+
+    /// Issue #1001: a time-travel guard dropped unfinished must record a
+    /// terminal failure instead of leaving the status `Running` forever;
+    /// a finished guard leaves the recorded outcome alone.
+    #[test]
+    fn tt_guard_drop_fails_unfinished_restore() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let registry = Arc::new(EngineRegistry::new(dir.path().join("dbs")));
+        let tt_status = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let key = ("db".to_string(), "restore1".to_string());
+        tt_status.lock().unwrap().insert(key.clone(), TtStatus::Running);
+        {
+            let _guard = TtRestoreGuard {
+                registry: registry.clone(),
+                db: "db".into(),
+                tt_status: tt_status.clone(),
+                rid: "restore1".into(),
+                finished: false,
+            };
+        }
+        let map = tt_status.lock().unwrap();
+        assert!(matches!(&map[&key], TtStatus::Failed(msg) if msg.contains("panicked")));
+
+        // Finished: a recorded Done survives the drop.
+        drop(map);
+        tt_status
+            .lock()
+            .unwrap()
+            .insert(key.clone(), TtStatus::Done(json!({"ok": true})));
+        {
+            let mut guard = TtRestoreGuard {
+                registry,
+                db: "db".into(),
+                tt_status: tt_status.clone(),
+                rid: "restore1".into(),
+                finished: false,
+            };
+            guard.finish();
+        }
+        let map = tt_status.lock().unwrap();
+        assert!(matches!(map[&key], TtStatus::Done(_)));
     }
 }

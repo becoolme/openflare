@@ -54,6 +54,25 @@ pub fn is_chunk_key(key: &str) -> bool {
     key.contains("/timeline/") && key.ends_with(".json")
 }
 
+/// Parse the `last_lsn` a chunk key encodes (`{last_lsn:016x}.json` under a
+/// `timeline/` prefix). `None` for any other key shape.
+pub fn parse_chunk_lsn(key: &str) -> Option<u64> {
+    let name = key.rsplit('/').next()?;
+    let parent = key.rsplit_once('/')?.0;
+    if !parent.ends_with("/timeline") {
+        return None;
+    }
+    let lsn = name.strip_suffix(".json")?;
+    u64::from_str_radix(lsn, 16).ok()
+}
+
+/// Object-key prefix listing every chunk of a database. Scoping listings to
+/// it keeps timeline reads off the whole-database prefix (whose bounded
+/// listing truncates as segments/snapshots accumulate).
+pub fn chunk_prefix(kind: ResourceKind, database_id: &str) -> String {
+    format!("{}/{database_id}/timeline/", kind.object_prefix())
+}
+
 /// Encode a chunk (compact JSON).
 pub fn encode_chunk(database_id: &str, entries: &[TimelineEntry]) -> Vec<u8> {
     serde_json::to_vec(&TimelineChunk {
@@ -171,6 +190,18 @@ mod tests {
         let mut conflict = e(1, 101);
         conflict.epoch = 2;
         assert!(idx.insert(conflict).is_err());
+    }
+
+    #[test]
+    fn chunk_lsn_parses_from_its_key() {
+        let key = chunk_key(ResourceKind::Queue, "abc", 0x1234);
+        assert_eq!(key, "q/abc/timeline/0000000000001234.json");
+        assert_eq!(parse_chunk_lsn(&key), Some(0x1234));
+        assert_eq!(chunk_prefix(ResourceKind::Queue, "abc"), "q/abc/timeline/");
+        // Snapshot sidecars and foreign keys are not timeline chunks.
+        assert_eq!(parse_chunk_lsn("db/abc/0000000000000001/snap-0000000000000001.json"), None);
+        assert_eq!(parse_chunk_lsn("db/abc/timeline/nothex.json"), None);
+        assert_eq!(parse_chunk_lsn("db/abc/timeline/000000000000002a.json.bak"), None);
     }
 
     #[test]
