@@ -11820,6 +11820,15 @@ impl SupervisorHost {
         }
     }
 
+    /// Number of live tenant supervisors. Callers sizing an outer
+    /// teardown timeout around [`Self::shutdown_all`] need this: each
+    /// wedged tenant adds up to a 500 ms abort-and-join tail AFTER
+    /// the shared `deadline` has passed, so the tail grows with the
+    /// tenant count, not with any fixed margin.
+    pub fn supervisor_count(&self) -> usize {
+        self.supervisors.len()
+    }
+
     /// Stop every tenant and join all actors; each tenant's own drain cap
     /// applies, bounded globally by `deadline` (excess tenants are
     /// force-killed by their drain deadlines — the bound is structural).

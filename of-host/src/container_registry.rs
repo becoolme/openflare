@@ -243,7 +243,9 @@ pub fn write_runtime_credentials(
                 "container registry credential runtime file outside bounded size",
             ));
         }
-        of_securefs::atomic_write(
+        // Rotation changes the bytes and rewrites; an unchanged tick
+        // skips the fsync pair.
+        of_securefs::atomic_write_if_changed(
             &dir.join(of_securefs::segment_encode(credential_ref)),
             &bytes,
             0o600,

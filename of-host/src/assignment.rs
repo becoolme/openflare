@@ -85,17 +85,24 @@ pub fn load_assignment(
     desired: &ComputeDesired,
     payload_digest: &str,
 ) -> Result<PodAssignment, AssignmentError> {
-    let meta = std::fs::metadata(path).map_err(|e| {
+    // Open once and read at most MAX+1 bytes: a metadata pre-check
+    // followed by an unbounded read would allocate whatever the file
+    // grew to between the two calls (poll ticks repeat this).
+    use std::io::Read;
+    let file = std::fs::File::open(path).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
             AssignmentError::Incomplete
         } else {
             AssignmentError::Malformed
         }
     })?;
-    if meta.len() as usize > MAX_ASSIGNMENT_BYTES {
+    let mut raw = Vec::new();
+    file.take(MAX_ASSIGNMENT_BYTES as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| AssignmentError::Malformed)?;
+    if raw.len() > MAX_ASSIGNMENT_BYTES {
         return Err(AssignmentError::Malformed);
     }
-    let raw = std::fs::read(path).map_err(|_| AssignmentError::Malformed)?;
     let a: PodAssignment = serde_json::from_slice(&raw).map_err(|_| AssignmentError::Malformed)?;
     if a.pod_id != pod_id {
         return Err(AssignmentError::WrongPod);
@@ -320,5 +327,40 @@ mod tests {
                 .is_empty(),
             "a dangling preview id assigns nothing"
         );
+    }
+
+    /// The size bound is enforced on the bytes actually read (capped
+    /// at MAX+1), not on a metadata snapshot taken before the read:
+    /// a valid assignment loads, and the same JSON padded past the
+    /// bound is `Malformed` even though it would still parse.
+    #[test]
+    fn load_assignment_enforces_the_read_size_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("assignment.json");
+        let mut raw = serde_json::to_vec(&serde_json::json!({
+            "podId": "pod-0",
+            "revision": 2,
+            "payloadDigest": "d",
+            "envelopeDigest": "",
+            "generatedAt": "",
+            "workers": [{"tenantId": "t1", "workerId": "w1"}],
+        }))
+        .unwrap();
+        std::fs::write(&path, &raw).unwrap();
+        let loaded = load_assignment(&path, "pod-0", &desired(), "d").expect("valid assignment");
+        assert_eq!(loaded.workers.len(), 1);
+
+        raw.resize(MAX_ASSIGNMENT_BYTES + 1, b' ');
+        std::fs::write(&path, &raw).unwrap();
+        assert!(matches!(
+            load_assignment(&path, "pod-0", &desired(), "d"),
+            Err(AssignmentError::Malformed)
+        ));
+
+        // Missing file stays the retryable Incomplete, not Malformed.
+        assert!(matches!(
+            load_assignment(&dir.path().join("nope.json"), "pod-0", &desired(), "d"),
+            Err(AssignmentError::Incomplete)
+        ));
     }
 }

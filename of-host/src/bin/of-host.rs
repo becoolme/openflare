@@ -985,16 +985,60 @@ async fn run_async(
 
     tracing::info!("shutdown: draining tenants and ingress");
     let _ = shutdown_tx.send(true);
-    // Bound the whole teardown: per-tenant drain cap + waitUntil
-    // grace + kill grace, plus a fixed margin for ingress in-flight
-    // HTTP requests.
-    let budget = drain_timeout + wait_until_grace + kill_grace + Duration::from_secs(5);
-    let _ = tokio::time::timeout(budget, async {
-        let _ = ingress_task.await;
-        host.shutdown_all(drain_timeout + wait_until_grace + kill_grace)
-            .await;
-    })
-    .await;
+    // Tenant shutdown and ingress drain run CONCURRENTLY, each under
+    // its own budget: a slow ingress drain (long-lived/stalled
+    // connections) must not subtract from the per-tenant drain budget
+    // sized to need all of it, and a timeout in either arm is a
+    // shutdown failure — logged and reflected in the exit code —
+    // never silently discarded while exiting 0 with workerd children
+    // possibly never signalled.
+    let tenant_budget = drain_timeout + wait_until_grace + kill_grace;
+    // Fixed margin for ingress in-flight requests draining in parallel.
+    let margin = Duration::from_secs(5);
+    // ...and a tenant margin that scales with the abort-and-join
+    // tail inside shutdown_all: every tenant still wedged when the
+    // shared deadline passes costs up to 500 ms there, so a fixed
+    // margin would cancel shutdown_all mid-sequence (some tenants
+    // never signalled) once more than a handful are wedged.
+    let tenant_margin = margin.saturating_add(
+        Duration::from_millis(500)
+            .saturating_mul(u32::try_from(host.supervisor_count()).unwrap_or(u32::MAX)),
+    );
+    let (tenant_result, ingress_result) = tokio::join!(
+        tokio::time::timeout(tenant_margin + tenant_budget, async {
+            host.shutdown_all(tenant_budget).await;
+        }),
+        tokio::time::timeout(margin + tenant_budget, ingress_task),
+    );
+    let mut shutdown_failed = false;
+    if tenant_result.is_err() {
+        shutdown_failed = true;
+        tracing::error!(
+            budget_secs = (tenant_margin + tenant_budget).as_secs(),
+            "tenant shutdown exceeded its budget; some tenants may not have stopped cleanly"
+        );
+    }
+    match ingress_result {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(e))) => {
+            shutdown_failed = true;
+            tracing::error!(error = %e, "ingress serve failed during shutdown");
+        }
+        Ok(Err(e)) => {
+            shutdown_failed = true;
+            tracing::error!(error = %e, "ingress task failed during shutdown");
+        }
+        Err(_) => {
+            shutdown_failed = true;
+            tracing::error!(
+                budget_secs = (margin + tenant_budget).as_secs(),
+                "ingress drain exceeded its budget; in-flight requests may not have finished"
+            );
+        }
+    }
+    if shutdown_failed {
+        return Err(ExitCode::from(1));
+    }
     tracing::info!("of-host stopped");
     Ok(())
 }

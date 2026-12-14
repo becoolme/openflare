@@ -925,6 +925,20 @@ impl S3Store {
             key: String,
             #[serde(rename = "Size", default)]
             size: u64,
+            #[serde(rename = "LastModified", default)]
+            last_modified: Option<String>,
+        }
+        fn parse_last_modified(raw: Option<&str>) -> Option<std::time::SystemTime> {
+            let raw = raw?;
+            let dt = chrono::DateTime::parse_from_rfc3339(raw).ok()?;
+            let unix = dt.timestamp();
+            if unix >= 0 {
+                std::time::SystemTime::UNIX_EPOCH
+                    .checked_add(std::time::Duration::from_secs(unix as u64))
+            } else {
+                std::time::SystemTime::UNIX_EPOCH
+                    .checked_sub(std::time::Duration::from_secs(unix.unsigned_abs()))
+            }
         }
         let full_prefix = if self.cfg.prefix.is_empty() {
             prefix.to_string()
@@ -999,6 +1013,7 @@ impl S3Store {
                     out.push(ListEntry {
                         key: logical,
                         size: c.size,
+                        last_modified: parse_last_modified(c.last_modified.as_deref()),
                     });
                 }
                 if out.len() + commons.len() >= bounds.items {

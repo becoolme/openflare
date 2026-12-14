@@ -10,6 +10,10 @@ struct Entry {
     body: Vec<u8>,
     /// etag = sha256(body) hex -- CAS uses the content hash as the version.
     etag: String,
+    /// Wall-clock time of the last put — surfaced as
+    /// `ListEntry::last_modified` so age-based sweeps can be tested
+    /// against the memory backend.
+    modified: std::time::SystemTime,
 }
 
 /// In-memory store. `Clone` shares the same table (the two-registry sharing scenario).
@@ -73,11 +77,24 @@ impl MemoryStore {
     /// Test tampering port: directly overwrite object content (bypasses CAS, to manufacture a bad segment).
     pub fn corrupt(&self, key: &str, body: Vec<u8>) {
         let etag = etag_of(&body);
-        self.inner
-            .lock()
-            .unwrap()
-            .objs
-            .insert(key.to_string(), Entry { body, etag });
+        self.inner.lock().unwrap().objs.insert(
+            key.to_string(),
+            Entry {
+                body,
+                etag,
+                modified: std::time::SystemTime::now(),
+            },
+        );
+    }
+
+    /// Test tampering port: rewrite one object's last-modified time so
+    /// age-based retention sweeps can be exercised against the memory
+    /// backend without waiting for real time to pass. No-op for an
+    /// absent key.
+    pub fn set_last_modified_for_test(&self, key: &str, t: std::time::SystemTime) {
+        if let Some(e) = self.inner.lock().unwrap().objs.get_mut(key) {
+            e.modified = t;
+        }
     }
 }
 
@@ -129,6 +146,7 @@ impl ObjectStore for MemoryStore {
             Entry {
                 body: body.to_vec(),
                 etag: etag.clone(),
+                modified: std::time::SystemTime::now(),
             },
         );
         Ok(etag)
@@ -154,6 +172,7 @@ impl ObjectStore for MemoryStore {
                     Entry {
                         body: body.to_vec(),
                         etag: etag.clone(),
+                        modified: std::time::SystemTime::now(),
                     },
                 );
                 Ok(etag)
@@ -176,6 +195,7 @@ impl ObjectStore for MemoryStore {
             Entry {
                 body: body.to_vec(),
                 etag: etag.clone(),
+                modified: std::time::SystemTime::now(),
             },
         );
         Ok(etag)
@@ -193,6 +213,7 @@ impl ObjectStore for MemoryStore {
             .map(|(k, e)| ListEntry {
                 key: k.clone(),
                 size: e.body.len() as u64,
+                last_modified: Some(e.modified),
             })
             .collect();
         Ok(ListPage {

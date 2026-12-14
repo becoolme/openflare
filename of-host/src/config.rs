@@ -672,7 +672,9 @@ pub struct AnalyticsEngineConfig {
     /// Day-partition retention in days — partitions strictly older than
     /// `now - retentionDays` are deleted both locally and from the
     /// object-store mirror. Default 92 (CF's ~3-month semantics);
-    /// clamped to [1, 3650]. `dt=_invalid` is never auto-deleted.
+    /// clamped to [1, 3650]. `dt=_invalid` parts are swept by age
+    /// (modification time older than the same cutoff) and byte-capped
+    /// at flush time, so the fold-in partition cannot grow forever.
     #[serde(default = "default_ae_retention_days")]
     pub retention_days: u32,
 }

@@ -12,8 +12,10 @@
 //!   `sha256(body)` — only `VersionBundle::parse_stored` can check it.
 //!   `BundleCache::write_verified` re-derives it on write and deletes
 //!   mismatches, so a forged body can never be cached or launched.
-//! - Retries are bounded: exponential backoff, transport errors and
-//!   5xx/429 only — 4xx answers are authoritative and never retried.
+//! - Retries are bounded: full-jitter exponential backoff and a
+//!   per-attempt timeout clamped to the remaining deadline, transport
+//!   errors and 5xx/429 only — 4xx answers are authoritative and
+//!   never retried.
 //!   `404` maps to `Missing`; other 4xx to `Unauthorized`.
 //!
 //! `BundleSource::fetch` is synchronous; the reqwest call is async. On
@@ -73,7 +75,18 @@ impl HttpBundleSource {
         Ok(Self { client, config })
     }
 
-    async fn fetch_once(&self, digest: &str) -> Result<Vec<u8>, FetchOutcome> {
+    /// Per-attempt timeout clamped to the remaining overall deadline,
+    /// so an attempt started just before the deadline cannot overrun
+    /// it by a full `request_timeout`.
+    fn attempt_timeout(&self, remaining: Duration) -> Duration {
+        self.config.request_timeout.min(remaining)
+    }
+
+    async fn fetch_once(
+        &self,
+        digest: &str,
+        attempt_timeout: Duration,
+    ) -> Result<Vec<u8>, FetchOutcome> {
         let url = format!("{}/of/bundles/{digest}", self.config.base_url);
         let res = self
             .client
@@ -83,7 +96,7 @@ impl HttpBundleSource {
                 format!("Bearer {}", self.config.token),
             )
             .header(reqwest::header::ACCEPT, "application/octet-stream")
-            .timeout(self.config.request_timeout)
+            .timeout(attempt_timeout)
             .send()
             .await
             .map_err(|e| {
@@ -124,10 +137,14 @@ impl HttpBundleSource {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
-            if Instant::now() >= deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
                 return Err(ArtifactError::Unavailable("deadline exceeded".into()));
             }
-            match self.fetch_once(digest).await {
+            match self
+                .fetch_once(digest, self.attempt_timeout(remaining))
+                .await
+            {
                 Ok(bytes) => return Ok(bytes),
                 Err(FetchOutcome::TooLarge) => return Err(ArtifactError::TooLarge),
                 Err(FetchOutcome::Missing) => return Err(ArtifactError::Missing),
@@ -138,15 +155,33 @@ impl HttpBundleSource {
                     if attempt >= self.config.max_attempts {
                         return Err(ArtifactError::Unavailable("attempts exhausted".into()));
                     }
-                    // Exponential backoff bounded by the deadline —
-                    // never sleep past it.
-                    let backoff = Duration::from_millis(100 << attempt.saturating_sub(1).min(4))
+                    // Full-jitter exponential backoff bounded by the
+                    // deadline — never sleep past it, and never retry
+                    // in lockstep with every other fetcher that hit
+                    // the same outage tick.
+                    let ceiling_ms = backoff_ceiling_ms(attempt);
+                    let jitter_ms = crate::backoff::random_below(ceiling_ms);
+                    let backoff = backoff_delay(attempt, jitter_ms)
                         .min(deadline.saturating_duration_since(Instant::now()));
                     tokio::time::sleep(backoff).await;
                 }
             }
         }
     }
+}
+
+/// Exponential backoff ceiling for a 1-based attempt: 100, 200, 400,
+/// 800, then capped at 1600 ms.
+fn backoff_ceiling_ms(attempt: u32) -> u64 {
+    100u64 << attempt.saturating_sub(1).min(4)
+}
+
+/// The actual sleep for one retry: the jitter draw clamped to the
+/// attempt ceiling. Callers draw uniformly from `[0, ceiling]` (full
+/// jitter, see `crate::backoff::random_below`) so concurrent fetchers
+/// decorrelate instead of retrying in synchronized waves.
+fn backoff_delay(attempt: u32, jitter_ms: u64) -> Duration {
+    Duration::from_millis(jitter_ms.min(backoff_ceiling_ms(attempt)))
 }
 
 /// Internal attempt classification.
@@ -205,5 +240,66 @@ impl BundleSource for HttpBundleSource {
             return Err(ArtifactError::BadDigest);
         }
         run_blocking(self.fetch_bounded(digest))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source(request_timeout: Duration) -> HttpBundleSource {
+        HttpBundleSource {
+            client: reqwest::Client::new(),
+            config: HttpBundleConfig {
+                base_url: "http://127.0.0.1:1".into(),
+                token: "t".into(),
+                request_timeout,
+                deadline: Duration::from_secs(30),
+                max_attempts: 3,
+                max_bytes: 1024,
+            },
+        }
+    }
+
+    /// An attempt near the deadline gets only the remaining time, not
+    /// the full per-request timeout (which would let one fetch block
+    /// the synchronous converge caller for ~2x the deadline).
+    #[test]
+    fn attempt_timeout_is_clamped_to_remaining_deadline() {
+        let src = source(Duration::from_secs(30));
+        assert_eq!(
+            src.attempt_timeout(Duration::from_secs(2)),
+            Duration::from_secs(2)
+        );
+        assert_eq!(
+            src.attempt_timeout(Duration::from_secs(90)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(src.attempt_timeout(Duration::ZERO), Duration::ZERO);
+    }
+
+    /// Backoff ceilings double 100 -> 1600 and cap; the slept delay
+    /// honors a jitter draw inside the ceiling and never exceeds it,
+    /// so fetchers sharing a ceiling spread over `[0, ceiling]`
+    /// instead of waking in lockstep.
+    #[test]
+    fn backoff_is_full_jitter_within_a_capped_ceiling() {
+        let ceilings: Vec<u64> = (1..=8).map(backoff_ceiling_ms).collect();
+        assert_eq!(ceilings, vec![100, 200, 400, 800, 1600, 1600, 1600, 1600]);
+        assert_eq!(backoff_delay(1, 0), Duration::ZERO);
+        assert_eq!(backoff_delay(1, 42), Duration::from_millis(42));
+        assert_eq!(backoff_delay(1, u64::MAX), Duration::from_millis(100));
+        assert_eq!(backoff_delay(6, u64::MAX), Duration::from_millis(1600));
+        // Real draws at one ceiling spread instead of clustering.
+        let mut lo = u64::MAX;
+        let mut hi = 0u64;
+        for _ in 0..256 {
+            let d = backoff_delay(4, crate::backoff::random_below(backoff_ceiling_ms(4)))
+                .as_millis() as u64;
+            assert!(d <= 800);
+            lo = lo.min(d);
+            hi = hi.max(d);
+        }
+        assert!(hi - lo >= 600, "jitter draws clustered: [{lo}, {hi}]");
     }
 }

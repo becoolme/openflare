@@ -818,6 +818,58 @@ pub fn atomic_write_ephemeral(path: &Path, bytes: &[u8], mode: u32) -> io::Resul
     write_replace(path, bytes, mode, false)
 }
 
+/// [`atomic_write`] that skips the rewrite when the destination is
+/// already a regular file with exactly `bytes` and `mode`.
+///
+/// Reconcile loops that re-derive the same content on every tick
+/// (container tenant descriptors, registry credential files) would
+/// otherwise pay two fsyncs per file per tick for bytes nobody
+/// changed. The comparison is bounded by the length check first: a
+/// size mismatch never reads the file, and a matching read is capped
+/// at `bytes.len() + 1`. A symlink, directory, wrong mode, changed
+/// content, or unreadable file all fall through to [`atomic_write`],
+/// so a tampered or drifted destination is always repaired. Like
+/// `atomic_write`, this is not a read-modify-write guard against a
+/// concurrent writer racing the same path.
+pub fn atomic_write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        // Compare the full permission set (setuid/setgid/sticky
+        // included): a mode-0o777-only match must not skip a repair
+        // `atomic_write` would have made.
+        if meta.is_file()
+            && meta.len() as usize == bytes.len()
+            && meta.permissions().mode() & 0o7777 == mode & 0o7777
+        {
+            // Open without following a symlink swapped in after the
+            // metadata check, and verify the opened handle is the
+            // same file (device+inode) that was measured — a
+            // replacement raced in between must fall through to the
+            // durable rewrite, never be trusted by content alone.
+            let unchanged = (|| -> io::Result<bool> {
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)?;
+                let opened = file.metadata()?;
+                if opened.dev() != meta.dev() || opened.ino() != meta.ino() || !opened.is_file() {
+                    return Ok(false);
+                }
+                let mut existing = Vec::with_capacity(bytes.len());
+                file.take(bytes.len() as u64 + 1)
+                    .read_to_end(&mut existing)?;
+                Ok(existing.as_slice() == bytes)
+            })()
+            .unwrap_or(false);
+            if unchanged {
+                return Ok(());
+            }
+        }
+    }
+    atomic_write(path, bytes, mode)
+}
+
 fn write_replace(path: &Path, bytes: &[u8], mode: u32, durable: bool) -> io::Result<()> {
     use std::io::Write;
     let dir = path.parent().ok_or_else(|| {
@@ -1409,6 +1461,48 @@ mod tests {
         atomic_write(&target, b"a", 0o600).unwrap();
         atomic_write(&target, b"b", 0o600).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `atomic_write_if_changed`: identical bytes+mode keep the same
+    /// inode (no rename, hence no fsync pair); changed bytes or a
+    /// drifted mode rewrite through the durable path.
+    #[test]
+    fn atomic_write_if_changed_skips_identical_rewrites() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = unique_test_dir("atomic-if-changed");
+        ensure_secure_dir(&dir).unwrap();
+        let target = dir.join("doc");
+        atomic_write_if_changed(&target, b"one", 0o600).unwrap();
+        let ino = std::fs::metadata(&target).unwrap().ino();
+        atomic_write_if_changed(&target, b"one", 0o600).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().ino(),
+            ino,
+            "identical rewrite must not replace the file"
+        );
+        // Changed bytes rewrite.
+        atomic_write_if_changed(&target, b"two", 0o600).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        assert_ne!(std::fs::metadata(&target).unwrap().ino(), ino);
+        // Mode drift rewrites and restores the requested mode.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write_if_changed(&target, b"two", 0o600).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        // A symlink whose target happens to hold the wanted bytes is
+        // not the wanted file: it is replaced by a regular file and
+        // the target is left untouched.
+        let elsewhere = dir.join("elsewhere");
+        std::fs::write(&elsewhere, b"two").unwrap();
+        std::fs::remove_file(&target).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &target).unwrap();
+        atomic_write_if_changed(&target, b"two", 0o600).unwrap();
+        let meta = std::fs::symlink_metadata(&target).unwrap();
+        assert!(meta.is_file(), "symlink must be replaced by a regular file");
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
