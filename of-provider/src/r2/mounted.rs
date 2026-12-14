@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 pub fn is_mount(id: &str) -> bool {
@@ -47,7 +47,20 @@ pub struct MountedR2 {
     max_object_bytes: u64,
     /// Connect-time guard for tenant-supplied mount endpoints.
     resolver: Arc<PublicOnlyResolver>,
+    /// How long a cached mount incarnation may serve before its version
+    /// is refreshed against the mount service.
+    refresh_ttl: Duration,
 }
+
+/// Mounted incarnations are revalidated at most this often. Five seconds
+/// keeps control-plane lookup traffic independent of data-plane QPS while
+/// still picking up credential or endpoint rotations promptly.
+const MOUNT_REFRESH_TTL: Duration = Duration::from_secs(5);
+
+/// After a failed refresh, serve the cached incarnation briefly before
+/// paying for another control-plane attempt. This bounds lookup traffic
+/// during an outage without hiding recovery for long.
+const MOUNT_FAILURE_RETRY: Duration = Duration::from_secs(1);
 
 /// Most mounted-bucket clients cached on one host.
 const MAX_CACHED_CLIENTS: usize = 1024;
@@ -76,6 +89,8 @@ struct CachedClient<T> {
     version: String,
     client: T,
     last_used: u64,
+    refreshed_at: Instant,
+    failed_at: Option<Instant>,
 }
 
 impl<T> Default for ClientCache<T> {
@@ -112,6 +127,42 @@ impl<T: Clone> ClientCache<T> {
         }
         entry.last_used = tick;
         Some(entry.client.clone())
+    }
+
+    /// The cached client regardless of its version. Resolution uses this
+    /// before the lookup: a fresh entry can serve without contacting the
+    /// mount service, and a stale one is an availability fallback when
+    /// that service is unreachable.
+    fn get_any(&mut self, owner: &str, mount: &str) -> Option<(T, Instant, Option<Instant>)> {
+        let tick = self.next_tick();
+        let entry = self
+            .entries
+            .get_mut(&(owner.to_string(), mount.to_string()))?;
+        entry.last_used = tick;
+        Some((entry.client.clone(), entry.refreshed_at, entry.failed_at))
+    }
+
+    /// A successful control-plane refresh validates this entry's freshness
+    /// even when the mount version did not change.
+    fn mark_refreshed(&mut self, owner: &str, mount: &str) {
+        if let Some(entry) = self
+            .entries
+            .get_mut(&(owner.to_string(), mount.to_string()))
+        {
+            entry.refreshed_at = Instant::now();
+            entry.failed_at = None;
+        }
+    }
+
+    /// Rate-limit retries while a cached client serves through a
+    /// control-plane outage.
+    fn mark_failed(&mut self, owner: &str, mount: &str) {
+        if let Some(entry) = self
+            .entries
+            .get_mut(&(owner.to_string(), mount.to_string()))
+        {
+            entry.failed_at = Some(Instant::now());
+        }
     }
 
     fn owner_len(&self, owner: &str) -> usize {
@@ -161,6 +212,8 @@ impl<T: Clone> ClientCache<T> {
                 version,
                 client,
                 last_used: tick,
+                refreshed_at: Instant::now(),
+                failed_at: None,
             },
         );
     }
@@ -195,6 +248,7 @@ impl MountedR2 {
             upload_keys: Arc::default(),
             max_object_bytes: DEFAULT_MOUNT_MAX_OBJECT_BYTES,
             resolver: Arc::new(PublicOnlyResolver::system()),
+            refresh_ttl: MOUNT_REFRESH_TTL,
         }
     }
 
@@ -213,6 +267,12 @@ impl MountedR2 {
         self
     }
 
+    #[cfg(test)]
+    fn with_mount_refresh_ttl(mut self, refresh_ttl: Duration) -> Self {
+        self.refresh_ttl = refresh_ttl;
+        self
+    }
+
     async fn resolve(&self, ctx: &BindingContext) -> Result<Arc<dyn R2Provider>, ProviderError> {
         let BindingResource::R2Bucket { name } = ctx.resource() else {
             return Err(ProviderError::Internal);
@@ -221,6 +281,27 @@ impl MountedR2 {
             return Ok(self.default.clone());
         }
         let unavailable = || ProviderError::R2ProviderUnavailable(None);
+        let owner = ctx.tenant_id();
+        let probe = name.starts_with("ofp_probe_");
+
+        // Probe records are single-use and never cached. For ordinary
+        // mounts, consult the cache before the network: fresh entries do
+        // not turn data-plane QPS into mount-service QPS, and stale
+        // entries remain available if that control-plane service is down.
+        let cached = if probe {
+            None
+        } else {
+            let mut cache = self.clients.lock().map_err(|_| unavailable())?;
+            cache.get_any(owner, name)
+        };
+        if let Some((provider, refreshed_at, failed_at)) = &cached {
+            let retrying_too_soon =
+                failed_at.is_some_and(|failed_at| failed_at.elapsed() < MOUNT_FAILURE_RETRY);
+            if refreshed_at.elapsed() < self.refresh_ttl || retrying_too_soon {
+                return Ok(provider.clone());
+            }
+        }
+
         let url = self.url.as_ref().ok_or_else(unavailable)?;
         let base = reqwest::Url::parse(url).map_err(|_| unavailable())?;
         if base.scheme() != "https"
@@ -235,22 +316,55 @@ impl MountedR2 {
         )
         .map_err(|_| unavailable())?;
         let token = std::str::from_utf8(token.as_bytes()).map_err(|_| unavailable())?;
-        let res = self
+        let response = self
             .http
             .get(format!("{url}/{name}"))
             .query(&[("team", ctx.tenant_id())])
             .bearer_auth(token.trim())
             .timeout(ctx.remaining())
             .send()
-            .await
-            .map_err(|_| unavailable())?;
-        if !res.status().is_success() {
+            .await;
+
+        // Only control-plane unavailability falls back to a stale cached
+        // incarnation. A definitive authorization/not-found response, or
+        // a syntactically valid but unusable mount record below, fails
+        // closed so deleting or replacing a mount cannot be bypassed by
+        // its old client.
+        let lookup_error = |response: Option<&reqwest::Response>| {
+            if let Some((provider, _, _)) = &cached {
+                let hard_rejection = response
+                    .is_some_and(|response| matches!(response.status().as_u16(), 401 | 403 | 404));
+                if !hard_rejection {
+                    if let Ok(mut cache) = self.clients.lock() {
+                        cache.mark_failed(owner, name);
+                    }
+                    return Some(provider.clone());
+                }
+            }
+            None
+        };
+        let response = match response {
+            Ok(response) => response,
+            Err(_) => {
+                if let Some(provider) = lookup_error(None) {
+                    return Ok(provider);
+                }
+                return Err(unavailable());
+            }
+        };
+        if !response.status().is_success() {
+            if let Some(provider) = lookup_error(Some(&response)) {
+                return Ok(provider);
+            }
             return Err(unavailable());
         }
-        let m: Mount = res.json().await.map_err(|_| unavailable())?;
-        let owner = ctx.tenant_id();
+        let m: Mount = match response.json().await {
+            Ok(mount) => mount,
+            Err(_) => return Err(unavailable()),
+        };
         let mut cache = self.clients.lock().map_err(|_| unavailable())?;
         if let Some(provider) = cache.get(owner, name, &m.version) {
+            cache.mark_refreshed(owner, name);
             return Ok(provider);
         }
         let operator_endpoint = if m.kind == "s3" {
@@ -298,7 +412,7 @@ impl MountedR2 {
         .with_upload_keys(self.upload_keys.clone());
         let provider = Arc::new(provider);
         // Probe ids are single-use and carry candidate credentials.
-        if !name.starts_with("ofp_probe_") {
+        if !probe {
             cache.insert(owner, name, m.version, provider.clone());
         }
         Ok(provider)
@@ -490,6 +604,13 @@ mod tests {
     /// Local mount service returning one record for every lookup. The
     /// returned counter is the number of mount-record lookups.
     fn mount_service(endpoint: &str) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        mount_service_with_status(endpoint, "200 OK")
+    }
+
+    fn mount_service_with_status(
+        endpoint: &str,
+        status: &str,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{Read, Write};
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -505,6 +626,7 @@ mod tests {
             "version": "v1",
         })
         .to_string();
+        let status = status.to_string();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let lookups = Arc::new(AtomicUsize::new(0));
@@ -516,7 +638,7 @@ mod tests {
                 let mut request = [0u8; 4096];
                 let _ = stream.read(&mut request);
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
                     record.len()
                 );
                 let _ = stream.write_all(head.as_bytes());
@@ -540,6 +662,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_cached_mount_survives_a_mount_service_outage() {
+        use std::sync::atomic::Ordering;
+
+        let token = mount_token();
+        let token_path = token.path().to_path_buf();
+        let backend: Arc<dyn R2Provider> = Arc::new(super::super::memory::MemoryR2Provider::new());
+        let (url, lookups) = mount_service("https://s3.example.com");
+        let mut mounted = MountedR2::new(backend)
+            .with_mounts_service(url, token_path)
+            .with_mount_refresh_ttl(Duration::ZERO);
+        let ctx = mount_ctx("ofp-00000000000000000000000003");
+        let first = mounted.resolve(&ctx).await.expect("initial mount resolves");
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+
+        // Replace the service address with a closed localhost port. The
+        // next refresh cannot connect, but the already validated client
+        // continues to serve the data plane instead of failing every op.
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = closed.local_addr().unwrap();
+        drop(closed);
+        mounted.url = Some(format!("http://{closed_addr}"));
+        let second = mounted
+            .resolve(&ctx)
+            .await
+            .expect("stale cached client survives lookup outage");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn failed_mount_refresh_is_rate_limited_while_cached_client_serves() {
+        use std::sync::atomic::Ordering;
+
+        let token = mount_token();
+        let token_path = token.path().to_path_buf();
+        let backend: Arc<dyn R2Provider> = Arc::new(super::super::memory::MemoryR2Provider::new());
+        let (initial_url, _) = mount_service("https://s3.example.com");
+        let (outage_url, outage_lookups) =
+            mount_service_with_status("https://s3.example.com", "500 Internal Server Error");
+        let mut mounted = MountedR2::new(backend)
+            .with_mounts_service(initial_url, token_path)
+            .with_mount_refresh_ttl(Duration::ZERO);
+        let ctx = mount_ctx("ofp-00000000000000000000000004");
+        let first = mounted.resolve(&ctx).await.expect("initial mount resolves");
+
+        mounted.url = Some(outage_url);
+        let second = mounted
+            .resolve(&ctx)
+            .await
+            .expect("cached client serves through the failed refresh");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(outage_lookups.load(Ordering::SeqCst), 1);
+
+        // Retry backoff keeps the outage from turning every data-plane op
+        // back into a mount-service connection attempt. The cached client
+        // is still the exact validated incarnation.
+        let third = mounted
+            .resolve(&ctx)
+            .await
+            .expect("retry backoff serves the cached client immediately");
+        assert!(Arc::ptr_eq(&first, &third));
+        assert_eq!(outage_lookups.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn definite_mount_removal_does_not_fall_back_to_the_stale_client() {
+        let token = mount_token();
+        let token_path = token.path().to_path_buf();
+        let backend: Arc<dyn R2Provider> = Arc::new(super::super::memory::MemoryR2Provider::new());
+        let (initial_url, _) = mount_service("https://s3.example.com");
+        let (removed_url, _) = mount_service_with_status("https://s3.example.com", "404 Not Found");
+        let mut mounted = MountedR2::new(backend)
+            .with_mounts_service(initial_url, token_path)
+            .with_mount_refresh_ttl(Duration::ZERO);
+        let ctx = mount_ctx("ofp-00000000000000000000000005");
+        mounted.resolve(&ctx).await.expect("initial mount resolves");
+
+        mounted.url = Some(removed_url);
+        assert!(matches!(
+            mounted.resolve(&ctx).await,
+            Err(ProviderError::R2ProviderUnavailable(_))
+        ));
+    }
+
+    #[tokio::test]
     async fn tenant_mount_endpoint_must_be_https_before_a_client_is_built() {
         use std::sync::atomic::Ordering;
 
@@ -557,6 +764,14 @@ mod tests {
             .await
             .expect("https endpoint accepted");
         assert_eq!(mounted.clients.lock().unwrap().len(), 1);
+        assert_eq!(lookups.load(Ordering::SeqCst), 1);
+        // A fresh cache entry serves without another mount-service
+        // lookup, so data-plane operation rates do not become
+        // control-plane lookup rates.
+        mounted
+            .resolve(&ctx)
+            .await
+            .expect("fresh cached client serves without a lookup");
         assert_eq!(lookups.load(Ordering::SeqCst), 1);
 
         // A tenant-supplied cleartext endpoint is refused before a client

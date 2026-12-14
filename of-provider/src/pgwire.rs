@@ -592,6 +592,13 @@ pub async fn read_until_ready<R: AsyncRead + Unpin>(rd: &mut R) -> Result<Ready,
     }
 }
 
+/// Bound on `ParameterStatus` reports collected while pinning a
+/// read-only upstream. A normal `SET` round reports a handful of small
+/// parameters; anything beyond these caps is protocol abuse, not a
+/// status set worth remembering.
+const PARAMETER_STATUS_MAX_REPORTS: usize = 64;
+const PARAMETER_STATUS_MAX_BYTES: usize = 64 * 1024;
+
 /// Like [`read_until_ready`], but also returns every `ParameterStatus`
 /// report (name, value) seen before the ready frame.
 pub async fn read_until_ready_reports<R: AsyncRead + Unpin>(
@@ -599,6 +606,7 @@ pub async fn read_until_ready_reports<R: AsyncRead + Unpin>(
 ) -> Result<(Ready, Vec<(Vec<u8>, Vec<u8>)>), WireError> {
     let mut errored = false;
     let mut reports = Vec::new();
+    let mut report_bytes = 0usize;
     loop {
         let msg = read_message(rd).await?;
         match msg.tag {
@@ -611,6 +619,12 @@ pub async fn read_until_ready_reports<R: AsyncRead + Unpin>(
                 let mut parts = msg.body.split(|b| *b == 0);
                 let name = parts.next().ok_or(WireError::Protocol)?.to_vec();
                 let value = parts.next().ok_or(WireError::Protocol)?.to_vec();
+                report_bytes = report_bytes.saturating_add(name.len() + value.len());
+                if reports.len() >= PARAMETER_STATUS_MAX_REPORTS
+                    || report_bytes > PARAMETER_STATUS_MAX_BYTES
+                {
+                    return Err(WireError::Protocol);
+                }
                 reports.push((name, value));
             }
             _ => {}
@@ -1320,6 +1334,48 @@ mod tests {
             }
         );
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn parameter_status_reports_are_bounded_by_count_and_bytes() {
+        let report = frame(b'S', b"a\0b\0");
+        let ready = frame(b'Z', b"I");
+
+        // 64 small reports are legitimate input and are returned.
+        let mut bytes = Vec::new();
+        for _ in 0..64 {
+            bytes.extend_from_slice(&report);
+        }
+        bytes.extend_from_slice(&ready);
+        let mut rd = &bytes[..];
+        let (_, reports) = read_until_ready_reports(&mut rd).await.unwrap();
+        assert_eq!(reports.len(), 64);
+
+        // The 65th report fails the pin instead of growing the Vec
+        // without bound while ReadyForQuery never arrives.
+        let mut bytes = Vec::new();
+        for _ in 0..65 {
+            bytes.extend_from_slice(&report);
+        }
+        bytes.extend_from_slice(&ready);
+        let mut rd = &bytes[..];
+        assert_eq!(
+            read_until_ready_reports(&mut rd).await.unwrap_err(),
+            WireError::Protocol
+        );
+
+        // One large value below the per-frame cap still fails once the
+        // aggregate report bytes cross 64 KiB.
+        let mut large = b"a\0".to_vec();
+        large.extend_from_slice(&vec![b'x'; 64 * 1024]);
+        large.push(0);
+        let mut bytes = frame(b'S', &large);
+        bytes.extend_from_slice(&ready);
+        let mut rd = &bytes[..];
+        assert_eq!(
+            read_until_ready_reports(&mut rd).await.unwrap_err(),
+            WireError::Protocol
+        );
     }
 
     #[tokio::test]

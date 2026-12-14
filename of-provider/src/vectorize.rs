@@ -14,7 +14,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Once};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::purge::PurgeOutcome;
 
@@ -129,6 +129,32 @@ struct CachedIndex {
 
 fn lock_recoverable<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Take an index mutex without letting a queued request outlive its
+/// operation budget on a blocking-pool thread. `std::sync::Mutex` has
+/// no timed lock, so poll `try_lock` with a short bounded backoff —
+/// the same pattern the SQL engine uses for its single-writer lock.
+fn lock_recoverable_until<T>(
+    mutex: &Mutex<T>,
+    deadline: Instant,
+) -> Result<MutexGuard<'_, T>, (u16, Value)> {
+    let mut pause = Duration::from_micros(200);
+    loop {
+        check_deadline(deadline)?;
+        match mutex.try_lock() {
+            Ok(guard) => return Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(error)) => return Ok(error.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(deadline_err());
+                }
+                std::thread::sleep(pause.min(deadline - now));
+                pause = (pause * 2).min(Duration::from_millis(5));
+            }
+        }
+    }
 }
 
 fn cached_index(
@@ -494,10 +520,10 @@ impl VectorizeStore {
             Ok(ix) => ix,
             Err(e) => return e,
         };
-        let mut ix = lock_recoverable(&ix.inner);
-        if let Err(e) = check_deadline(deadline) {
-            return e;
-        }
+        let mut ix = match lock_recoverable_until(&ix.inner, deadline) {
+            Ok(ix) => ix,
+            Err(e) => return e,
+        };
         let r = match op {
             "info" => ix.info(),
             "query" => ix.query(body, deadline),
@@ -693,9 +719,8 @@ fn validate_meta(meta: &Value) -> Result<(), (u16, Value)> {
     Ok(())
 }
 
-fn new_mutation(ix: &Index) -> Result<String, (u16, Value)> {
-    let seq: i64 = ix
-        .conn
+fn new_mutation(tx: &rusqlite::Transaction<'_>) -> Result<String, (u16, Value)> {
+    let seq: i64 = tx
         .query_row(
             "UPDATE meta SET value=CAST(value AS INTEGER)+1 WHERE key='mut_seq' \
              RETURNING CAST(value AS INTEGER)",
@@ -834,9 +859,9 @@ impl Index {
             }
         }
         enforce_index_limits(&tx, self.max_vectors, self.max_bytes)?;
+        let mutation_id = new_mutation(&tx)?;
         tx.commit()
             .map_err(|_| vec_err(3100, "index write failed"))?;
-        let mutation_id = new_mutation(self)?;
         Ok((200, json!({ "mutationId": mutation_id })))
     }
 
@@ -1108,9 +1133,9 @@ impl Index {
                     .map_err(|_| vec_err(3100, "index write failed"))?;
             }
         }
+        let mutation_id = new_mutation(&tx)?;
         tx.commit()
             .map_err(|_| vec_err(3100, "index write failed"))?;
-        let mutation_id = new_mutation(self)?;
         Ok((200, json!({ "mutationId": mutation_id })))
     }
 }
@@ -2273,6 +2298,111 @@ mod tests {
         assert_eq!(s, 200);
         assert_eq!(out.as_array().unwrap().len(), 1);
         assert_eq!(out[0]["id"], "a");
+    }
+
+    #[test]
+    fn index_lock_wait_stops_at_the_request_deadline() {
+        let (_dir, store) = store();
+        assert_eq!(
+            insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}])).0,
+            200
+        );
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        let _held = lock_recoverable(&ix.inner);
+
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let started = Instant::now();
+        let (status, error) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "insert",
+            &body(json!({"vectors":[{"id":"b","values":[0.0,1.0,0.0]}]})),
+            deadline,
+        );
+        assert_eq!(status, 504, "{error}");
+        assert_eq!(error["code"], 3059, "{error}");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "lock wait outlived the request deadline"
+        );
+        drop(_held);
+
+        // The timed-out waiter did not perform its mutation after the
+        // holder released the lock.
+        let (status, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "info",
+            b"",
+            far_deadline(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(out["vectorCount"], 1);
+    }
+
+    #[test]
+    fn mutation_sequence_failure_rolls_back_the_batch() {
+        let (_dir, store) = store();
+        assert_eq!(
+            insert(&store, json!([{"id":"a","values":[1.0,0.0,0.0]}])).0,
+            200
+        );
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        lock_recoverable(&ix.inner)
+            .conn
+            .execute("DELETE FROM meta WHERE key='mut_seq'", [])
+            .unwrap();
+
+        // Insert must not commit its vector when advancing mut_seq
+        // fails: sequence and batch are one transaction.
+        let (status, error) = insert(&store, json!([{"id":"b","values":[0.0,1.0,0.0]}]));
+        assert_eq!(status, 400);
+        assert_eq!(error["code"], 3100);
+        let (status, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "getByIds",
+            &body(json!({"ids":["a", "b"]})),
+            far_deadline(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(out.as_array().unwrap().len(), 1);
+        assert_eq!(out[0]["id"], "a");
+
+        // The delete path is atomic the same way: the failed sequence
+        // update must not report a committed delete as failed.
+        let (status, error) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "deleteByIds",
+            &body(json!({"ids":["a"]})),
+            far_deadline(),
+        );
+        assert_eq!(status, 400);
+        assert_eq!(error["code"], 3100);
+        let (status, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "getByIds",
+            &body(json!({"ids":["a"]})),
+            far_deadline(),
+        );
+        assert_eq!(status, 200);
+        assert_eq!(out.as_array().unwrap().len(), 1);
     }
 
     #[test]
