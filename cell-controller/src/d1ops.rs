@@ -188,6 +188,99 @@ pub fn is_d1_kind(kind: &str) -> bool {
     )
 }
 
+/// Long-poll kinds (issue #880): TIME_TRAVEL polls the writer-side
+/// restore for up to 15 min and EXPORT/IMPORT poll the transfer job
+/// for up to 20 min. Run inline they freeze the serial ops loop and
+/// expire every op queued behind them, so both channels spawn them
+/// (see [`D1LongOpTracker`]) instead of awaiting them in the loop.
+pub fn is_d1_long_kind(kind: &str) -> bool {
+    matches!(kind, "TIME_TRAVEL" | "EXPORT" | "IMPORT")
+}
+
+impl D1OpKind {
+    pub fn is_long_poll(self) -> bool {
+        matches!(
+            self,
+            D1OpKind::TimeTravel | D1OpKind::Export | D1OpKind::Import
+        )
+    }
+}
+
+/// Cap on concurrently spawned long-poll ops per channel.
+const D1_LONG_OP_CONCURRENCY: usize = 4;
+
+struct LongInflight {
+    db: String,
+    seq: i64,
+    handle: tokio::task::JoinHandle<D1OpAck>,
+}
+
+/// Spawned long-poll ops (issue #880), owned by ONE ops loop (legacy
+/// or generic) and passed to every tick. Tasks only EXECUTE — the
+/// owning loop journals and acks the outcome when it polls the
+/// tracker at the start of a tick, so journal/seen/order ownership
+/// stays single-threaded with the short ops. While a long op is in
+/// flight, its op id is skipped on redelivery (never double-spawned)
+/// and other ops for the SAME database defer (per-database order);
+/// ops for other databases proceed in the same tick.
+#[derive(Default)]
+pub struct D1LongOpTracker {
+    inflight: std::collections::BTreeMap<String, LongInflight>,
+}
+
+impl D1LongOpTracker {
+    pub fn is_inflight(&self, op_id: &str) -> bool {
+        self.inflight.contains_key(op_id)
+    }
+
+    pub fn db_inflight(&self, db: &str) -> bool {
+        self.inflight.values().any(|v| v.db == db)
+    }
+
+    /// Spawn `op` if it is not already running and the concurrency
+    /// cap allows. `false` = leave the op pending for a later tick.
+    pub fn try_spawn(&mut self, exec: &D1OpsExecutor, op: &D1Op) -> bool {
+        if self.inflight.contains_key(&op.id) || self.inflight.len() >= D1_LONG_OP_CONCURRENCY {
+            return false;
+        }
+        let exec = exec.clone();
+        let op = op.clone();
+        let (db, seq, id) = (op.database_id.clone(), op.seq, op.id.clone());
+        let handle = tokio::spawn(async move { exec.execute(&op).await });
+        self.inflight.insert(id, LongInflight { db, seq, handle });
+        true
+    }
+
+    /// Drain finished tasks as `(op_id, database_id, ack)`. A
+    /// panicked task surfaces as a FAILED ack for its op rather than
+    /// vanishing (the op must reach a terminal state).
+    pub async fn poll_completed(&mut self) -> Vec<(String, String, D1OpAck)> {
+        let ready: Vec<String> = self
+            .inflight
+            .iter()
+            .filter(|(_, v)| v.handle.is_finished())
+            .map(|(id, _)| id.clone())
+            .collect();
+        let mut out = Vec::with_capacity(ready.len());
+        for id in ready {
+            let Some(entry) = self.inflight.remove(&id) else {
+                continue;
+            };
+            let ack = match entry.handle.await {
+                Ok(ack) => ack,
+                Err(_) => D1OpAck {
+                    seq: entry.seq,
+                    status: "FAILED",
+                    result: None,
+                    error: Some("long op task failed".into()),
+                },
+            };
+            out.push((id, entry.db, ack));
+        }
+        out
+    }
+}
+
 /// K2 stream data ops on the generic channel — payload
 /// `{op, args}` forwarded to `/streams/{resourceKey}/{op}`.
 pub fn is_k2_kind(kind: &str) -> bool {
@@ -435,7 +528,9 @@ pub struct D1OpsExecutor {
     http: reqwest::Client,
     endpoint: String,
     promote_endpoint: Option<String>,
-    signer: of_provider::d1::SqlAuthSigner,
+    /// `Arc` so the executor is cheaply `Clone` — long-poll ops run
+    /// in spawned tasks that own a clone (issue #880).
+    signer: std::sync::Arc<of_provider::d1::SqlAuthSigner>,
     timeout: Duration,
     /// Control-plane transfer artifact channel. Present exactly when the
     /// cell claims the `d1Transfer` capability: EXPORT/IMPORT ops can only
@@ -449,6 +544,21 @@ impl std::fmt::Debug for D1OpsExecutor {
         f.debug_struct("D1OpsExecutor")
             .field("endpoint", &self.endpoint)
             .finish_non_exhaustive()
+    }
+}
+
+/// Cheap clone for spawned long-poll tasks (issue #880): the HTTP
+/// client and signer are shared, only the config strings copy.
+impl Clone for D1OpsExecutor {
+    fn clone(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            endpoint: self.endpoint.clone(),
+            promote_endpoint: self.promote_endpoint.clone(),
+            signer: self.signer.clone(),
+            timeout: self.timeout,
+            transfer_plane: self.transfer_plane.clone(),
+        }
     }
 }
 
@@ -484,7 +594,7 @@ impl D1OpsExecutor {
             http,
             endpoint,
             promote_endpoint,
-            signer: of_provider::d1::SqlAuthSigner::new(secret),
+            signer: std::sync::Arc::new(of_provider::d1::SqlAuthSigner::new(secret)),
             timeout,
             transfer_plane: None,
         })
@@ -1292,10 +1402,13 @@ impl HttpD1OpsSource {
         if !resp.status().is_success() {
             return Err(format!("ops pull status {}", resp.status()));
         }
-        let bytes = resp.bytes().await.map_err(|e| format!("ops body: {e}"))?;
-        if bytes.len() > MAX_OPS_PAGE_BYTES {
-            return Err("ops page too large".into());
-        }
+        // Issue #879: stream the page under the size cap — buffering
+        // the whole body first would let an unbounded chunked stream
+        // OOM the controller before the cap ever fires.
+        let bytes = match read_body_capped(resp, MAX_OPS_PAGE_BYTES).await? {
+            CappedBody::Complete(bytes) => bytes,
+            CappedBody::Oversized { .. } => return Err("ops page too large".into()),
+        };
         let page: OpsPage =
             serde_json::from_slice(&bytes).map_err(|_| "ops page invalid".to_string())?;
         Ok(page.data.ops)
@@ -1366,6 +1479,7 @@ pub use crate::execset::{SeenSet, SEEN_CAP};
 /// several results each just under `MAX_RESULT_BYTES`, and one
 /// oversized POST would otherwise fail identically on every tick and
 /// poison the whole page (issue #881).
+#[allow(clippy::too_many_arguments)]
 pub async fn ops_tick(
     source: &HttpD1OpsSource,
     sink: &HttpD1OpsAckSink,
@@ -1373,11 +1487,48 @@ pub async fn ops_tick(
     seen: &mut SeenSet,
     executed: &mut crate::execset::ExecutedSet,
     order: &D1OrderGuard,
+    long_ops: &mut D1LongOpTracker,
     limit: u32,
 ) -> Result<usize, String> {
+    // Issue #880: land finished long-poll ops first — journal, then
+    // ack, then release the order block — so this tick (and the page
+    // below) sees their databases free again.
+    let mut acked = 0usize;
+    let completed = long_ops.poll_completed().await;
+    if !completed.is_empty() {
+        let mut cacks: Vec<D1OpAck> = Vec::with_capacity(completed.len());
+        let mut cids: Vec<String> = Vec::with_capacity(completed.len());
+        let mut cdbs: Vec<(String, String)> = Vec::with_capacity(completed.len());
+        for (id, db, ack) in completed {
+            let cell_ack = crate::execset::CellOpAck {
+                seq: ack.seq,
+                status: ack.status,
+                result: ack.result.clone(),
+                error: ack.error.clone(),
+            };
+            executed.record(&id, &cell_ack);
+            cacks.push(ack);
+            cids.push(id.clone());
+            cdbs.push((db, id));
+        }
+        let budget = MAX_ACK_BODY_BYTES.saturating_sub(ACK_BODY_OVERHEAD_BYTES);
+        for range in crate::execset::ack_batches(&cacks, budget) {
+            sink.ack(&cacks[range.clone()]).await?;
+            for i in range {
+                seen.insert(cids[i].clone(), ());
+                order.release(&cdbs[i].0, &cdbs[i].1);
+                acked += 1;
+            }
+        }
+        while seen.len() > SEEN_CAP {
+            if let Some(k) = seen.keys().next().cloned() {
+                seen.remove(&k);
+            }
+        }
+    }
     let ops = source.fetch(limit).await?;
     if ops.is_empty() {
-        return Ok(0);
+        return Ok(acked);
     }
     let mut acks = Vec::with_capacity(ops.len());
     let mut done_ids: Vec<String> = Vec::with_capacity(ops.len());
@@ -1390,6 +1541,21 @@ pub async fn ops_tick(
         // for the whole pull→ack span — generic-channel same-db ops
         // defer until release().
         order.block(&op.database_id, &op.id, op.expires_at);
+        // Issue #880: a long-poll op already running in a spawned
+        // task is never re-spawned or executed inline — its outcome
+        // lands via the completion drain at the top of a later tick.
+        // Any other op for the same database defers behind it
+        // (per-database order); other databases are unaffected.
+        if long_ops.is_inflight(&op.id) || long_ops.db_inflight(&op.database_id) {
+            continue;
+        }
+        if executed.get(&op.id).is_none() && op.kind.is_long_poll() {
+            // Spawn and move on: the serial loop stays free for the
+            // short ops queued behind this one in the same page.
+            // (Cap saturated → try_spawn false → stays pending.)
+            let _ = long_ops.try_spawn(exec, op);
+            continue;
+        }
         let ack = if let Some(rec) = executed.get(&op.id) {
             crate::execset::CellOpAck {
                 seq: op.seq,
@@ -1443,7 +1609,7 @@ pub async fn ops_tick(
             }
         }
     }
-    Ok(acks.len())
+    Ok(acked + acks.len())
 }
 
 #[cfg(test)]
@@ -2831,6 +2997,7 @@ mod tests {
                 &mut seen,
                 &mut fx.executed,
                 &fx.guard,
+                &mut D1LongOpTracker::default(),
                 8
             )
             .await
@@ -2871,6 +3038,7 @@ mod tests {
             &mut seen,
             &mut fx.executed,
             &fx.guard,
+            &mut D1LongOpTracker::default(),
             8,
         )
         .await
@@ -2900,6 +3068,7 @@ mod tests {
                 &mut seen,
                 &mut fx.executed,
                 &fx.guard,
+                &mut D1LongOpTracker::default(),
                 8
             )
             .await
@@ -2955,6 +3124,7 @@ mod tests {
                 &mut seen,
                 &mut fx.executed,
                 &fx.guard,
+                &mut D1LongOpTracker::default(),
                 8
             )
             .await
@@ -3015,6 +3185,7 @@ mod tests {
                 &mut seen,
                 &mut executed,
                 &D1OrderGuard::default(),
+                &mut D1LongOpTracker::default(),
                 8
             )
             .await
@@ -3037,6 +3208,7 @@ mod tests {
                 &mut seen2,
                 &mut executed2,
                 &D1OrderGuard::default(),
+                &mut D1LongOpTracker::default(),
                 8
             )
             .await
@@ -3088,13 +3260,278 @@ mod tests {
         assert!(!guard.is_blocked(&"z".repeat(26)));
         // Running the legacy tick blocks→executes→acks→releases.
         assert_eq!(
-            ops_tick(&src, &sink, &exec, &mut seen, &mut executed, &guard, 8)
-                .await
-                .unwrap(),
+            ops_tick(
+                &src,
+                &sink,
+                &exec,
+                &mut seen,
+                &mut executed,
+                &guard,
+                &mut D1LongOpTracker::default(),
+                8,
+            )
+            .await
+            .unwrap(),
             1
         );
         assert!(!guard.is_blocked(&db), "op acked — order released");
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Stub plane for the issue #880 long-op test: TIME_TRAVEL polls
+    /// twice "running" (the executor's 250 ms→500 ms→1 s backoff puts
+    /// completion ~1.75 s out), EXECUTE hits a counter, acks record
+    /// their seqs.
+    async fn stub_d1_plane_long_op(
+        ops_json: String,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ack_seqs: std::sync::Arc<std::sync::Mutex<Vec<Vec<i64>>>>,
+        polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let ops = ops_json.clone();
+                let hits = hits.clone();
+                let ack_seqs = ack_seqs.clone();
+                let polls = polls.clone();
+                tokio::spawn(async move {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_pos = loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break Some(pos);
+                                }
+                            }
+                        }
+                    };
+                    let Some(pos) = header_pos else { return };
+                    let header_text = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                    let content_len = header_text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let target = pos + 4 + content_len;
+                    while buf.len() < target {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body: Vec<u8> = buf[pos + 4..target.min(buf.len())].to_vec();
+                    let line = header_text.lines().next().unwrap_or("").to_string();
+                    let (status, resp_body) = if line.starts_with("POST /dbs/") {
+                        hits.fetch_add(1, SeqCst);
+                        ("200 OK", r#"{"success":true}"#.to_string())
+                    } else if line.starts_with("POST ") && line.contains("-ops/ack") {
+                        let seqs = serde_json::from_slice::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("acks")?.as_array().map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|a| a.get("seq").and_then(|s| s.as_i64()))
+                                        .collect::<Vec<i64>>()
+                                })
+                            })
+                            .unwrap_or_default();
+                        ack_seqs.lock().unwrap().push(seqs);
+                        ("200 OK", "{}".to_string())
+                    } else if line.starts_with("POST ") && line.contains("/time-travel") {
+                        ("202 Accepted", r#"{"restoreId":"r1"}"#.to_string())
+                    } else if line.starts_with("GET ") && line.contains("/time-travel/r1") {
+                        let n = polls.fetch_add(1, SeqCst) + 1;
+                        if n <= 2 {
+                            ("200 OK", r#"{"status":"running"}"#.to_string())
+                        } else {
+                            (
+                                "200 OK",
+                                r#"{"status":"done","outcome":{"restored":true}}"#.to_string(),
+                            )
+                        }
+                    } else if line.starts_with("GET ") && line.contains("/d1-ops") {
+                        ("200 OK", ops)
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), h)
+    }
+
+    #[tokio::test]
+    async fn long_poll_op_does_not_block_short_ops_in_same_page() {
+        // Issue #880: TIME_TRAVEL (seq 1) heads the page; the EXECUTE
+        // for a DIFFERENT db (seq 3) must ack in the same tick —
+        // inline execution held it ~1.75 s behind the restore poll.
+        // The EXECUTE for the SAME db (seq 2) defers until the long
+        // op lands (per-database order), then runs on a later tick.
+        let db_a = "e".repeat(26);
+        let db_b = "f".repeat(26);
+        let ops = serde_json::json!({
+            "data": {"ops": [
+                {"id":"tt-1","seq":1,"kind":"TIME_TRAVEL","databaseId":db_a,
+                 "payload":{"atMs":1700000000},"expiresAt":9999999999i64},
+                {"id":"ex-a","seq":2,"kind":"EXECUTE","databaseId":db_a,
+                 "payload":{"sql":"select 1"},"expiresAt":9999999999i64},
+                {"id":"ex-b","seq":3,"kind":"EXECUTE","databaseId":db_b,
+                 "payload":{"sql":"select 1"},"expiresAt":9999999999i64}
+            ]}
+        })
+        .to_string();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ack_seqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, _h) =
+            stub_d1_plane_long_op(ops, hits.clone(), ack_seqs.clone(), polls.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: base.clone(),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 5,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let src =
+            HttpD1OpsSource::new(&base, "cell-1", "t".into(), Duration::from_secs(5)).unwrap();
+        let sink =
+            HttpD1OpsAckSink::new(&base, "cell-1", "t".into(), Duration::from_secs(5)).unwrap();
+        let mut seen = SeenSet::default();
+        let mut executed = crate::execset::ExecutedSet::memory();
+        let guard = D1OrderGuard::default();
+        let mut tracker = D1LongOpTracker::default();
+
+        let started = std::time::Instant::now();
+        let n1 = ops_tick(
+            &src,
+            &sink,
+            &exec,
+            &mut seen,
+            &mut executed,
+            &guard,
+            &mut tracker,
+            8,
+        )
+        .await
+        .unwrap();
+        let tick1_elapsed = started.elapsed();
+        assert_eq!(n1, 1, "only the other-db EXECUTE acks in tick 1");
+        assert!(
+            tick1_elapsed < Duration::from_millis(1200),
+            "tick 1 must not await the restore poll (~1.75 s): {tick1_elapsed:?}"
+        );
+        assert_eq!(*ack_seqs.lock().unwrap(), vec![vec![3]]);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(tracker.is_inflight("tt-1"), "long op running spawned");
+        assert!(
+            guard.is_blocked(&db_a),
+            "same-db ops stay ordered behind it"
+        );
+        assert!(!guard.is_blocked(&db_b));
+
+        // Let the spawned restore finish (~1.75 s of poll backoff).
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        let n2 = ops_tick(
+            &src,
+            &sink,
+            &exec,
+            &mut seen,
+            &mut executed,
+            &guard,
+            &mut tracker,
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(n2, 2, "completion ack + deferred same-db EXECUTE");
+        assert_eq!(
+            *ack_seqs.lock().unwrap(),
+            vec![vec![3], vec![1], vec![2]],
+            "long op acks on completion, same-db EXECUTE after it"
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(!tracker.is_inflight("tt-1"));
+        assert!(!guard.is_blocked(&db_a), "released after completion acks");
+    }
+
+    #[tokio::test]
+    async fn oversized_ops_page_aborts_at_cap_without_buffering() {
+        // Issue #879: a chunked page far over the cap, then a stall —
+        // fetch must fail at the cap promptly, not buffer until EOF
+        // or the request timeout.
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            // No content-length: the body is close-delimited and the
+            // peer keeps it open after crossing the cap.
+            if sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n")
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..48 {
+                // ~3 MiB — over the 2 MiB cap — then stall.
+                if sock.write_all(&chunk).await.is_err() {
+                    return;
+                }
+            }
+            for _ in 0..100 {
+                if sock.write_all(b"x").await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        });
+        let src = HttpD1OpsSource::new(
+            &format!("http://127.0.0.1:{port}"),
+            "cell-1",
+            "t".into(),
+            Duration::from_secs(15),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        let err = src.fetch(8).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(err.contains("too large"), "cap error, got: {err}");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "fetch must abort at the cap, not at EOF/timeout: {elapsed:?}"
+        );
+        server.abort();
     }
 
     #[tokio::test]
@@ -3172,6 +3609,7 @@ mod tests {
                 None,
                 None,
                 &guard,
+                &mut D1LongOpTracker::default(),
                 8
             )
             .await
@@ -3210,6 +3648,7 @@ mod tests {
                 None,
                 None,
                 &guard,
+                &mut D1LongOpTracker::default(),
                 8
             )
             .await

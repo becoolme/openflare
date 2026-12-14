@@ -741,6 +741,7 @@ pub async fn wfops_tick(
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
     desired_expires_at: Option<DateTime<Utc>>,
     order: &crate::d1ops::D1OrderGuard,
+    d1_long_ops: &mut crate::d1ops::D1LongOpTracker,
     limit: u32,
 ) -> Result<usize, String> {
     // Volume uploads keep running after their op leaves the pending page
@@ -752,9 +753,39 @@ pub async fn wfops_tick(
     if let Some(exec) = volume_restore_exec {
         exec.reap().await;
     }
+    // Issue #880: land finished D1 long-poll ops (TIME_TRAVEL /
+    // EXPORT / IMPORT run in spawned tasks so their 15–20 min polls
+    // cannot freeze this serial loop) — journal, ack, release the
+    // per-database order block. A failed ack leaves the journaled
+    // outcome to replay on redelivery via the executed path below.
+    let mut acked = 0usize;
+    let completed = d1_long_ops.poll_completed().await;
+    if !completed.is_empty() {
+        let mut cacks: Vec<CellOpAck> = Vec::with_capacity(completed.len());
+        let mut cdbs: Vec<(String, String)> = Vec::with_capacity(completed.len());
+        for (id, db, ack) in completed {
+            let cell_ack = CellOpAck {
+                seq: ack.seq,
+                status: ack.status,
+                result: ack.result,
+                error: ack.error,
+            };
+            executed.record(&id, &cell_ack);
+            cdbs.push((db, id.clone()));
+            cacks.push(cell_ack);
+        }
+        for range in ack_batches(&cacks, CELL_OPS_ACK_BATCH_BYTES) {
+            sink.ack(&cacks[range.clone()]).await?;
+            for i in range {
+                acked += 1;
+                seen.insert(cdbs[i].1.clone(), ());
+                order.release(&cdbs[i].0, &cdbs[i].1);
+            }
+        }
+    }
     let ops = source.fetch(limit).await?;
     if ops.is_empty() {
-        return Ok(0);
+        return Ok(acked);
     }
     let mut acks = Vec::with_capacity(ops.len());
     let mut done_ids: Vec<String> = Vec::with_capacity(ops.len());
@@ -781,6 +812,20 @@ pub async fn wfops_tick(
                 error: rec.error.clone(),
             }
         } else {
+            // Issue #880: a D1 long-poll op already running in a
+            // spawned task stays pending (never re-spawned, never run
+            // inline); a short D1 op for the same database defers
+            // behind it. The completion drain at the top of a later
+            // tick journals + acks the long op.
+            if crate::d1ops::is_d1_kind(&op.kind) && d1_long_ops.is_inflight(&op.id) {
+                continue;
+            }
+            if crate::d1ops::is_d1_kind(&op.kind)
+                && !crate::d1ops::is_d1_long_kind(&op.kind)
+                && d1_long_ops.db_inflight(&op.resource_key)
+            {
+                continue;
+            }
             // W4-r2: same-database cross-channel ordering — while a
             // legacy-channel op for this database is unfinished on
             // this cell, defer (no record, no seen mark): the op stays
@@ -803,6 +848,24 @@ pub async fn wfops_tick(
             let ack = match op.kind.as_str() {
                 k if crate::d1ops::is_d1_kind(k) => match d1_exec {
                     Some(d) => {
+                        // Issue #880: TIME_TRAVEL/EXPORT/IMPORT poll
+                        // for up to 15–20 minutes — spawn them so the
+                        // serial loop keeps serving short ops. The
+                        // order block holds the database (cross-channel
+                        // and same-db short ops defer) until the
+                        // completion drain acks the outcome.
+                        if crate::d1ops::is_d1_long_kind(k) {
+                            if d1_long_ops.db_inflight(&op.resource_key) {
+                                continue;
+                            }
+                            let Some(dop) = crate::d1ops::D1Op::from_cell_op(op) else {
+                                continue;
+                            };
+                            if d1_long_ops.try_spawn(d, &dop) {
+                                order.block(&op.resource_key, &op.id, op.expires_at);
+                            }
+                            continue;
+                        }
                         let a = d.execute_cell(op).await;
                         CellOpAck {
                             seq: a.seq,
@@ -978,7 +1041,7 @@ pub async fn wfops_tick(
             }
         }
     }
-    Ok(acks.len())
+    Ok(acked + acks.len())
 }
 
 /// Byte budget for one cell-ops ack POST — headroom under the control
@@ -1138,6 +1201,7 @@ mod tests {
             None,
             None,
             &guard,
+            &mut crate::d1ops::D1LongOpTracker::default(),
             8,
         )
         .await
