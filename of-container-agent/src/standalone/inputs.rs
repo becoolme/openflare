@@ -75,9 +75,14 @@ struct RegistryCredentialWire {
 }
 
 fn read_private(path: &Path, max: u64) -> Result<Option<Vec<u8>>, String> {
+    // O_NONBLOCK: the file type is only checked after `open`, and a
+    // blocking open of a FIFO (or some device nodes) at an input path waits
+    // for a writer forever, wedging the runner. A non-blocking open returns
+    // at once so the `is_file` check below rejects it; it has no effect on
+    // reads from a regular file.
     let file = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(path)
     {
         Ok(file) => file,
@@ -311,6 +316,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let inputs = Inputs::load(dir.path()).unwrap();
         assert!(inputs.secret("t", "r").is_none());
+    }
+
+    #[test]
+    fn fifo_input_is_rejected_without_blocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(RENDER_INPUTS_FILE);
+        let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` is a valid NUL-terminated path for the call's duration.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        // A blocking open would wait for a writer forever; bound the probe
+        // so a regression fails instead of hanging the test run.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_private(&path, 1024));
+        });
+        let res = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a FIFO input must not block");
+        assert!(res.unwrap_err().contains("not a regular file"));
     }
 
     #[test]
