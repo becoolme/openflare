@@ -146,11 +146,19 @@ export default {
       // Tenant forgery attempts: reach the counters through the
       // platform modules (specifiers assembled at runtime) and
       // through globals. None of this may read, reset, or move
-      // the platform counts.
+      // the platform counts. The metering helpers are private
+      // entry-module code (#592), so the prelude namespace must
+      // not expose them at all; the probe source must not embed
+      // the token; and a tenant-constructed probe (real or
+      // fake-props ctx) must not read usage, because its
+      // ctx.props cannot carry the token the aggregate probe's
+      // binding props deliver.
       const out = { globalType: typeof globalThis.__doUsage };
       try {
         const m = await import("./of-wu-" + "prelude.mjs");
         out.preludeKeys = Object.keys(m);
+        out.preludeUsageType = typeof m.__doUsage;
+        out.preludeRequestType = typeof m.__doRequest;
         out.noArg = m.__doUsage ? m.__doUsage() : null;
         out.wrongArg = m.__doUsage ? m.__doUsage("wrong-token") : null;
         if (m.__doRequest) {
@@ -164,9 +172,21 @@ export default {
       try {
         const em = await import("./of-wu-" + "entry.mjs");
         out.entryKeys = Object.keys(em);
+        out.probeFetchSource = String(em.OfWaituntilProbe.prototype.fetch);
         const probe = new em.OfWaituntilProbe(ctx, env);
         const r = await probe.fetch(new Request("http://of-wu/of/do-usage"));
         out.probeBody = await r.json();
+        try {
+          const fakeCtx = Object.create(ctx);
+          Object.defineProperty(fakeCtx, "props", {
+            value: { ofDoUsageToken: "wrong-token" },
+          });
+          const fakeProbe = new em.OfWaituntilProbe(fakeCtx, env);
+          const fr = await fakeProbe.fetch(new Request("http://of-wu/of/do-usage"));
+          out.fakeProbeBody = await fr.json();
+        } catch (e) {
+          out.fakeProbeErr = String((e && e.message) || e);
+        }
       } catch (e) {
         out.entryErr = String((e && e.message) || e);
       }
@@ -727,34 +747,73 @@ async fn do_usage_counts_sql_kv_alarm_and_requests_by_kind() {
 
     // Tenant forgery: computed-specifier imports of the platform
     // modules plus global probes must neither read nor move the
-    // counters; a wrong-token snapshot is empty.
+    // counters (#592: metering helpers are entry-private and the
+    // prelude exposes none of them; the probe source embeds no
+    // token; tenant-constructed probes, real or fake-props ctx,
+    // read nothing because their props cannot carry the token).
     let (st, body) = get(p_w1, "/forge").await.expect("forge reply");
     assert_eq!(st, 200, "forge handler must answer: {body}");
     let forge: serde_json::Value = serde_json::from_str(&body).expect("forge json");
     assert_eq!(forge["globalType"], "undefined", "{forge}");
-    if let Some(no_arg) = forge.get("noArg") {
-        assert!(
-            no_arg.as_object().is_some_and(|o| o.is_empty()),
-            "tokenless prelude snapshot must be empty: {forge}"
+    if forge.get("preludeErr").is_none() {
+        assert_eq!(
+            forge["preludeUsageType"], "undefined",
+            "prelude must not export the usage reader: {forge}"
+        );
+        assert_eq!(
+            forge["preludeRequestType"], "undefined",
+            "prelude must not export the request counter: {forge}"
         );
     }
-    if let Some(wrong) = forge.get("wrongArg") {
-        assert!(
-            wrong.as_object().is_some_and(|o| o.is_empty()),
-            "wrong-token prelude snapshot must be empty: {forge}"
-        );
+    for key in ["noArg", "wrongArg", "afterWrong"] {
+        match forge.get(key) {
+            None | Some(serde_json::Value::Null) => {}
+            Some(v) => assert!(
+                v.as_object().is_some_and(|o| o.is_empty()),
+                "{key} must be absent or empty: {forge}"
+            ),
+        }
     }
+    let usage_empty = |body: &serde_json::Value| {
+        body.get("usage")
+            .is_some_and(|u| u.as_object().is_some_and(|o| o.is_empty()))
+    };
     let entry_blocked = forge
         .get("entryErr")
         .is_some_and(|e| e.as_str().is_some_and(|s| !s.is_empty()))
-        || forge
-            .get("probeBody")
-            .and_then(|b| b.get("usage"))
-            .is_some_and(|u| u.as_object().is_some_and(|o| o.is_empty()));
+        || forge.get("probeBody").is_some_and(usage_empty);
     assert!(
         entry_blocked,
         "tenant-constructed probe must not read usage: {forge}"
     );
+    let fake_blocked = forge.get("entryErr").is_some()
+        || forge.get("fakeProbeErr").is_some()
+        || forge.get("fakeProbeBody").is_some_and(usage_empty);
+    assert!(
+        fake_blocked,
+        "fake-props probe must not read usage: {forge}"
+    );
+    // The extracted probe source must carry no token (the #592
+    // path): only the authorization hash may appear.
+    let do_token = of_config::waituntil::do_usage_token("do-usage-pepper", "t1");
+    let probe_src = forge
+        .get("probeFetchSource")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if forge.get("entryErr").is_none() {
+        assert!(
+            !probe_src.is_empty(),
+            "probe fetch source must be captured: {forge}"
+        );
+        assert!(
+            !probe_src.contains(&do_token),
+            "probe fetch source embeds the DO-usage token: {probe_src}"
+        );
+        assert!(
+            !probe_src.contains("x-of-do-usage"),
+            "probe fetch source carries the stale token header: {probe_src}"
+        );
+    }
 
     // Counts are untouched by every forgery attempt above.
     let after_forge = poll_usage(p_wu, "post-forge").await;

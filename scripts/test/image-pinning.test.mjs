@@ -16,6 +16,17 @@ const pins = {
     "sha256:54676dc11dfe323d8b015a6fa8730b7e24bf8ba5a49b0fd8ad80212602e7fc9b",
 };
 
+const dockerfilePins = {
+  "debian:bookworm-slim":
+    "sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
+  "rust:1.93.0-bookworm":
+    "sha256:d0a4aa3ca2e1088ac0c81690914a0d810f2eee188197034edf366ed010a2b382",
+  "rust:1.97.0-bookworm":
+    "sha256:8fa55b2f3ddf97471ab6a767bfa3f37e6bad0986ba823e75fea57e2a2a5c3073",
+  "docker:29.10-dind":
+    "sha256:4dda1d83098d4c558ba4699e172b396c85b8c1f93e2f7bd8ad58ab266d902b34",
+};
+
 function imageBasename(reference) {
   const noDigest = reference.split("@")[0];
   const base = noDigest.slice(noDigest.lastIndexOf("/") + 1);
@@ -116,4 +127,126 @@ test("every compose third-party image default is digest-pinned", () => {
       `compose inventory lost the exact pin ${reference}@${digest}`,
     );
   }
+});
+
+function collectDockerfiles(directory) {
+  return readdirSync(directory, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.startsWith("Dockerfile"))
+    .map((entry) => join(directory, entry.name))
+    .sort((a, b) => a.localeCompare(b));
+}
+
+function parseFromLine(line) {
+  const match = line.match(
+    /^FROM\s+(?:--platform=\S+\s+)?(\S+)(?:\s+AS\s+(\S+))?\s*(?:#.*)?$/i,
+  );
+  if (!match) return null;
+  return { reference: match[1], stage: match[2] };
+}
+
+function exactArgName(reference) {
+  const match = reference.match(/^\$\{([A-Za-z_][A-Za-z0-9_]*)\}$/);
+  return match ? match[1] : null;
+}
+
+test("production dockerfile base image defaults are digest-pinned", () => {
+  const directory = join(root, "deploy", "docker");
+  const files = collectDockerfiles(directory);
+  assert.ok(
+    files.some((file) => relative(root, file) === "deploy/docker/Dockerfile.container-runtime"),
+    "Dockerfile discovery must include the container runtime image",
+  );
+
+  const seen = [];
+  for (const file of files) {
+    const displayPath = relative(root, file);
+    const lines = readFileSync(file, "utf8").split("\n");
+    const args = new Map();
+    const stages = new Set(["scratch"]);
+    const froms = [];
+
+    for (const [index, line] of lines.entries()) {
+      const arg = line.match(/^ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(\S+)\s*(?:#.*)?$/);
+      if (arg) args.set(arg[1], arg[2]);
+      const from = parseFromLine(line);
+      if (from) {
+        froms.push({ ...from, line: index + 1 });
+        if (from.stage) stages.add(from.stage.toLowerCase());
+      }
+    }
+
+    for (const [name, value] of args.entries()) {
+      if (!name.endsWith("_IMAGE")) continue;
+      assert.match(
+        value,
+        /@sha256:[0-9a-f]{64}$/,
+        `${displayPath} ARG ${name} has a mutable image default: ${value}`,
+      );
+    }
+
+    for (const from of froms) {
+      let image = from.reference;
+      const argName = exactArgName(image);
+      if (argName !== null) {
+        assert.ok(
+          args.has(argName),
+          `${displayPath}:${from.line} FROM uses unbound ARG ${argName}`,
+        );
+        image = args.get(argName);
+      }
+
+      if (stages.has(image.toLowerCase())) continue;
+      if (/^workerd-\$\{WORKERD_SOURCE\}$/.test(from.reference)) continue;
+
+      assert.ok(
+        !image.includes("${"),
+        `${displayPath}:${from.line} base image has an unproven interpolation: ${image}`,
+      );
+      assert.match(
+        image,
+        /@sha256:[0-9a-f]{64}$/,
+        `${displayPath}:${from.line} base image is mutable: ${image}`,
+      );
+      seen.push(image);
+    }
+  }
+
+  for (const [reference, digest] of Object.entries(dockerfilePins)) {
+    assert.ok(
+      seen.some((image) => image === `${reference}@${digest}`),
+      `Dockerfile inventory lost the exact pin ${reference}@${digest}`,
+    );
+  }
+});
+
+test("compose build image defaults are digest-pinned", () => {
+  const files = collectComposeFiles(root);
+  const seen = [];
+
+  for (const file of files) {
+    const displayPath = relative(root, file);
+    const lines = readFileSync(file, "utf8").split("\n");
+    for (const [index, line] of lines.entries()) {
+      const match = line.match(/^\s*[A-Z][A-Z0-9_]*_IMAGE:\s*([^\s#]+)\s*(?:#.*)?$/);
+      if (!match || !match[1].includes(":-")) continue;
+      const image = defaultInterpolated(match[1]);
+      assert.ok(
+        !image.includes("${"),
+        `${displayPath}:${index + 1} build image has an unproven interpolation: ${image}`,
+      );
+      assert.match(
+        image,
+        /@sha256:[0-9a-f]{64}$/,
+        `${displayPath}:${index + 1} build image default is mutable: ${image}`,
+      );
+      seen.push(image);
+    }
+  }
+
+  const reference = "debian:bookworm-slim";
+  const digest = dockerfilePins[reference];
+  assert.ok(
+    seen.some((image) => image === `${reference}@${digest}`),
+    `compose build inventory lost the exact pin ${reference}@${digest}`,
+  );
 });

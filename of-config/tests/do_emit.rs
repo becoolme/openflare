@@ -217,6 +217,43 @@ fn do_usage_probe_path_in_aggregate() {
     assert!(out.contains("w-alpha-2"), "{out}");
 }
 
+/// #592: the per-tenant DO-usage token is rendered only into the
+/// aggregate probe's service-binding props (one per wrapped
+/// worker) -- never into tenant-reachable module source, where
+/// `Function.prototype.toString()` could extract it. The entry
+/// carries only the token's SHA-256 hex.
+#[test]
+fn do_usage_token_only_in_probe_binding_props() {
+    let tenant = tenant_with_do();
+    let mut params = runtime_params();
+    params.waituntil_socket = "sock/of-wu.sock".into();
+    let out = render_tenant_config(&input(&tenant, &bs(), &params))
+        .unwrap()
+        .text;
+    let token = of_config::waituntil::do_usage_token("of-config-test-pepper", &tenant.tenant_id);
+    // Exactly one occurrence per probe binding (two workers); any
+    // further occurrence would mean a tenant module embeds it.
+    assert_eq!(
+        out.matches(&token).count(),
+        tenant.workers.len(),
+        "token must appear only in probe binding props:\n{out}"
+    );
+    let hash = of_config::waituntil::do_usage_token_hash(&token);
+    assert_ne!(token, hash);
+    assert!(
+        out.contains(&hash),
+        "entry must carry the token hash:\n{out}"
+    );
+    assert!(
+        out.contains(of_config::waituntil::DO_USAGE_PROPS_KEY),
+        "probe bindings must carry the token under the props key:\n{out}"
+    );
+    assert!(
+        !out.contains("x-of-do-usage"),
+        "no token header may remain in the render:\n{out}"
+    );
+}
+
 /// #463: the rendered wrapper carries the per-class
 /// `activeSeconds` / `complete` metering hooks.
 #[test]

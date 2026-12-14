@@ -25,6 +25,7 @@ struct MemInner {
     inject_get: Vec<StoreError>,
     inject_put: Vec<StoreError>,
     inject_list: Vec<StoreError>,
+    inject_delete: Vec<StoreError>,
     /// T36b: put* call counter (observation port for backoff/throttle tests).
     put_calls: usize,
 }
@@ -50,6 +51,10 @@ impl MemoryStore {
     /// Inject: the next `n` list calls return this error.
     pub fn inject_list_failures(&self, errs: Vec<StoreError>) {
         self.inner.lock().unwrap().inject_list = errs;
+    }
+    /// Inject: the next `n` delete calls return this error (the objects stay in place).
+    pub fn inject_delete_failures(&self, errs: Vec<StoreError>) {
+        self.inner.lock().unwrap().inject_delete = errs;
     }
 
     /// Test observation port: cumulative put* call count (including injected failures).
@@ -198,7 +203,11 @@ impl ObjectStore for MemoryStore {
 
     async fn delete(&self, key: &str) -> Result<(), StoreError> {
         super::validate_key(key)?;
-        self.inner.lock().unwrap().objs.remove(key);
+        let mut g = self.inner.lock().unwrap();
+        if let Some(e) = g.inject_delete.pop() {
+            return Err(e);
+        }
+        g.objs.remove(key);
         Ok(())
     }
 }

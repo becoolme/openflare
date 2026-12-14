@@ -3,6 +3,9 @@
 use of_provider::config::ProviderConfig;
 use std::path::{Path, PathBuf};
 
+#[path = "../../test-support/example_trusted_keys.rs"]
+mod example_trusted_keys;
+
 /// T37b: drop guard — no fixture-root litter under target/tmp.
 struct TmpDir(PathBuf);
 
@@ -29,19 +32,18 @@ fn platform_and_standalone_provider_examples_validate() {
                 .join(name),
         )
         .unwrap();
-        let text = raw
+        example_trusted_keys::assert_example_key_placeholders(name, &raw);
+        let text = example_trusted_keys::substitute_operator_key(&raw)
             .replace("__OF_ROOT__", &root.to_string_lossy())
-            .replace("__OF_KEY_ID__", "example-key")
             // RV-R72: every placeholder `of init` renders must be
             // substituted — an unparseable address now fails validate.
             .replace("__OF_CELL__", "cell-example-1")
             .replace("__OF_PROVIDER_METRICS__", "127.0.0.1:9100")
-            .replace("__OF_SQL_ADDR__", "http://127.0.0.1:8082")
-            .replace(
-                "__OF_PUBKEY__",
-                "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=",
-            );
+            .replace("__OF_SQL_ADDR__", "http://127.0.0.1:8082");
         let cfg: ProviderConfig = toml::from_str(&text).unwrap_or_else(|e| panic!("{name}: {e}"));
         cfg.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+        if name == "platform-of-provider.toml" {
+            example_trusted_keys::assert_fixture_envelope_rejected(&cfg.desired.trusted_keys);
+        }
     }
 }

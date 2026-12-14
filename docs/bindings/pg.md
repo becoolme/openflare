@@ -53,6 +53,31 @@ The provider posts Neon-compatible SQL requests to
 `pg-credentials.json`. `readOnly` is enforced database-side by issuing the
 batch with `neon-batch-read-only: true`; it is not a SQL-text filter.
 
+Batch transaction headers are forwarded only after value validation: the
+provider re-emits `neon-batch-isolation-level` only for the four canonical
+isolation levels (`read uncommitted`, `read committed`, `repeatable read`,
+`serializable`; the compact driver spellings such as `ReadCommitted` are
+accepted and normalized to these), and `neon-batch-deferrable` /
+`neon-batch-read-only` only for `true`/`false`. Any other value is dropped
+rather than forwarded to the gateway, including under a read-only grant.
+
+The endpoint is tenant-chosen credential material, so the provider always
+resolves it under the public-only egress policy: loopback, private,
+link-local (cloud metadata) and other non-public addresses are refused at
+request time and again at connect time. An operator that terminates the
+platform tenant gateway at a cluster-internal address pins that exact base
+URL in provider configuration:
+
+```toml
+[pg]
+credentialsFile = "/run/of/render-inputs/pg-credentials.json"
+tenantGatewayEndpoint = "http://pg-gateway.openflare-data.svc:8080"
+```
+
+Only a credential endpoint that exactly matches the pin may use the
+non-public path; every other endpoint remains public-only. Do not disable
+the guard process-wide for a tenant-chosen endpoint.
+
 ## Backends
 
 The backend is a Neon-compatible tenant HTTP gateway endpoint
@@ -146,6 +171,10 @@ without leaking the token.
 
 ## Changelog
 
+- 2026-12-13: Validate `neon-batch-isolation-level`, `neon-batch-deferrable`
+  and `neon-batch-read-only` header values against their fixed vocabularies
+  provider-side (dropping invalid values) so caller text cannot reach the
+  gateway's transaction setup.
 - 2026-12-02: Control-plane deploy/resource management: team/cell-scoped
   plane PG tenant resolution, write-only token rotation, credential
   fail-closed validation, and referenced-resource delete protection.

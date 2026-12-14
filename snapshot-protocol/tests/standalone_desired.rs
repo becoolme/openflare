@@ -365,6 +365,37 @@ fn worker_network_must_be_declared() {
 }
 
 #[test]
+fn network_ids_are_unique_across_tenants() {
+    // A network id maps both tenants onto one runner bridge, so the runner
+    // would refuse the whole assignment and block every tenant's containers
+    // on the cell. The snapshot itself must be refused.
+    let mut p = payload();
+    p["tenants"].as_array_mut().unwrap().push(json!({
+        "tenantId": "t2",
+        "workers": [],
+        "networks": [{"networkId": "env_a", "egress": "none"}]
+    }));
+    assert_eq!(check(&p).unwrap_err(), "DESIRED_DUPLICATE");
+
+    // A duplicate inside one tenant is refused as well.
+    let mut p = payload();
+    p["tenants"][0]["networks"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"networkId": "env_a", "egress": "none"}));
+    assert_eq!(check(&p).unwrap_err(), "DESIRED_DUPLICATE");
+
+    // Distinct ids across tenants stay valid.
+    let mut p = payload();
+    p["tenants"].as_array_mut().unwrap().push(json!({
+        "tenantId": "t2",
+        "workers": [],
+        "networks": [{"networkId": "env_c", "egress": "none"}]
+    }));
+    check(&p).unwrap();
+}
+
+#[test]
 fn container_service_binding_scope() {
     // Worker without a network.
     let mut p = payload();

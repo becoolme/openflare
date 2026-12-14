@@ -113,6 +113,58 @@ pub const D1_RESULT_MAX_BYTES: usize = 50_000_000;
 pub const D1_RESULT_TOO_LARGE: &str =
     "D1 query result exceeded the maximum response size limit of 50 MB";
 
+/// Cumulative cap on the serialized results of one whole batch: every
+/// statement's counted result bytes (plus a conservative per-statement
+/// envelope reserve) are summed as the batch runs, and the statement
+/// that would push the running total over this bound fails the whole
+/// batch with [`D1_RESULT_TOO_LARGE`] before the excess rows are
+/// materialized. The wire response and the dedup ledger both serialize
+/// the whole batch, so the response-size limit applies to the batch
+/// total, not to each statement separately -- without this, a small
+/// request body repeating a just-under-the-cap statement could grow
+/// the shared of-sql process heap without bound.
+pub const D1_BATCH_RESULT_MAX_BYTES: usize = D1_RESULT_MAX_BYTES;
+
+/// Conservative reserve (bytes) for one statement's `QueryResult`
+/// envelope (success flag, keys, and meta) in the serialized batch.
+/// Deliberately larger than the real envelope (~200 bytes) so the
+/// counted batch total never undercounts the serialized length; this
+/// is the length the dedup-ledger cap below is decided on.
+const RESULT_ENVELOPE_RESERVE_BYTES: usize = 512;
+
+/// Process-wide SQLite heap backstop set with
+/// `PRAGMA hard_heap_limit` on every engine connection. SQLite heap
+/// limits are process-global (the pragma can only lower the limit,
+/// never raise it), so this is a generous backstop against any
+/// remaining in-heap allocation path -- 2 GiB is far above the
+/// per-connection caches and the largest single value the length
+/// limit allows -- while the primary per-connection bounds are the
+/// file temp store, cache spill, and the explicit cache sizes in
+/// `sqlite_memory_pragmas_sql`.
+pub const SQLITE_HARD_HEAP_LIMIT_BYTES: i64 = 2_147_483_648;
+
+/// Explicit per-connection page-cache size in KiB (negative form:
+/// 2000 KiB = 2 MiB, SQLite's default made explicit so a compile-time
+/// default change cannot silently unbound the temp-store cache).
+const SQLITE_CACHE_KIB: i64 = -2000;
+
+/// Connection pragmas that bound SQLite heap growth from
+/// tenant-controlled auxiliary storage: temporary B-trees go to temp
+/// files (in the standalone deployment a size-bounded tmpfs) instead
+/// of the process heap, the main and temp page caches are capped, and
+/// cache spill is on so both caches spill to file rather than growing
+/// past their budgets. Users cannot change any of these (the pragma
+/// authorizer allowlist does not include them).
+fn sqlite_memory_pragmas_sql() -> String {
+    format!(
+        "PRAGMA temp_store=FILE; PRAGMA cache_size={cache_kib}; \
+         PRAGMA temp.cache_size={cache_kib}; PRAGMA cache_spill=ON; \
+         PRAGMA hard_heap_limit={heap_bytes};",
+        cache_kib = SQLITE_CACHE_KIB,
+        heap_bytes = SQLITE_HARD_HEAP_LIMIT_BYTES,
+    )
+}
+
 /// In-process ceiling for `dump()`: unlike query results, D1 export is
 /// documented as *not* subject to the 50 MB query-result limit, but the
 /// provider's transport cap is 64 MiB and the whole export is buffered
@@ -671,20 +723,23 @@ impl RusqliteEngine {
         // WAL tail is lost while the marker remains -> at claim time the missing data is trusted (fail
         // closed: switched to FULL; the cost is one fsync per commit, far below the object-store RTT of
         // synchronously uploading a segment). Dbs without persistence make no such promise and are untouched.
-        // Bound database growth and keep temporary B-trees in memory so a
-        // malicious query (e.g. zeroblob/recursive CTE) cannot exhaust host disk.
+        // Bound database growth. Temporary B-trees (sorters,
+        // materialized CTEs, temp tables) spill to temp files instead
+        // of growing the process heap without limit; see
+        // `sqlite_memory_pragmas_sql`.
         let max_pages: u32 = std::env::var("OF_SQL_MAX_PAGE_COUNT")
             .ok()
             .and_then(|v| v.parse::<u32>().ok())
             .filter(|&n| n >= 16)
             .unwrap_or(D1_DEFAULT_MAX_PAGE_COUNT);
+        let memory_pragmas = sqlite_memory_pragmas_sql();
         let init_sql = if wal_capture {
             format!(
-                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"
+                "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; PRAGMA synchronous=FULL; {memory_pragmas} PRAGMA max_page_count={max_pages};"
             )
         } else {
             format!(
-                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA temp_store=MEMORY; PRAGMA max_page_count={max_pages};"
+                "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; {memory_pragmas} PRAGMA max_page_count={max_pages};"
             )
         };
         let init = conn
@@ -767,6 +822,13 @@ impl RusqliteEngine {
                 | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
         )?;
         let internal = security::configure(&conn)?;
+        // Same heap bounds as the writable open path: a read-only
+        // replica still runs tenant SQL (sorters, materialized CTEs)
+        // whose temp B-trees must spill to file, not the heap.
+        internal.set(true);
+        let init = conn.execute_batch(&sqlite_memory_pragmas_sql());
+        internal.set(false);
+        init?;
         let page_size = conn
             .query_row("PRAGMA page_size", [], |r| r.get::<_, u32>(0))
             .unwrap_or(4096);
@@ -1041,42 +1103,59 @@ impl RusqliteEngine {
         };
         let take = last_commit + 1;
         let frames_before = inner.wal_frames;
-        let frames: Vec<crate::seg::SegFrame> = heads[..take]
-            .iter()
-            .enumerate()
-            .map(|(i, h)| {
-                let off = i * fsz as usize + crate::wal::WAL_FRAME_HDR;
-                crate::seg::SegFrame {
-                    page_no: h.page_no,
-                    commit_db_size: h.commit_db_size,
-                    data: buf[off..off + ps as usize].to_vec(),
-                }
-            })
-            .collect();
+        // Issue #626: one commit may hold more page images than fit in a single `of-seg` object
+        // (seg::SEG_MAX_BYTES); the decoder rejects an oversized segment, so a follower would stall
+        // and restore would fail forever. Split the captured frames into contiguous segments, each
+        // within the cap, and publish them as one lsn chain in a single manifest advance.
+        let max_segment_bytes = inner
+            .persist
+            .as_ref()
+            .map(|s| s.persister.max_segment_bytes())
+            .unwrap_or(crate::seg::SEG_MAX_BYTES);
+        let chunks = crate::seg::chunk_ranges(ps, take, max_segment_bytes);
+        let mut new_lsn = prev_lsn;
+        let mut segments: Vec<(u64, Vec<u8>)> = Vec::with_capacity(chunks.len());
+        for (start, len) in chunks {
+            new_lsn += 1;
+            let frames: Vec<crate::seg::SegFrame> = heads[start..start + len]
+                .iter()
+                .enumerate()
+                .map(|(i, h)| {
+                    let off = (start + i) * fsz as usize + crate::wal::WAL_FRAME_HDR;
+                    crate::seg::SegFrame {
+                        page_no: h.page_no,
+                        commit_db_size: h.commit_db_size,
+                        data: buf[off..off + ps as usize].to_vec(),
+                    }
+                })
+                .collect();
+            let segment = crate::seg::Segment {
+                database_id: self.database_id.clone(),
+                epoch: slot_epoch,
+                lsn: new_lsn,
+                prev_lsn: new_lsn - 1,
+                page_size: ps,
+                wal_begin: frames_before + start as u64,
+                frames,
+            };
+            segments.push((new_lsn, crate::seg::encode(&segment)));
+        }
         inner.wal_frames += take as u64;
         inner.wal_salt = Some(salt);
         inner.wal_cksum = heads[last_commit].cksum;
         inner.wal_be = be;
-        let new_lsn = prev_lsn + 1;
-        let segment = crate::seg::Segment {
-            database_id: self.database_id.clone(),
-            epoch: slot_epoch,
-            lsn: new_lsn,
-            prev_lsn,
-            page_size: ps,
-            wal_begin: frames_before,
-            frames,
-        };
-        let bytes = crate::seg::encode(&segment);
         // The sidecar records the WAL physical frame count (including the dead-frame tail) -- the baseline for
         // the local-file integrity check at claim time (truncation / junk bytes both deviate from it).
         let file_frames = (wal_len - crate::wal::WAL_HDR as u64) / fsz;
         let slot = inner.persist.as_mut().expect("persist slot");
         let p = slot.persister.clone();
-        match p.publish_until(
+        let batch: Vec<(u64, &[u8])> = segments
+            .iter()
+            .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
+            .collect();
+        match p.publish_batch_until(
             &self.database_id,
-            &bytes,
-            new_lsn,
+            &batch,
             file_frames,
             &mut slot.handle,
             Some(deadline),
@@ -1383,6 +1462,12 @@ impl RusqliteEngine {
         security::arm_deadline(&tx, deadline);
 
         let mut out = Vec::with_capacity(stmts.len());
+        // Running serialized size of the whole batch result (the two
+        // brackets of the `Vec<QueryResult>` array included; each
+        // statement adds its counted result bytes plus the envelope
+        // reserve and a separator). This is the cumulative bound the
+        // wire response and the dedup ledger are sized by.
+        let mut batch_result_bytes: usize = 2;
         let mut failed: Option<EngineError> = None;
 
         // Returns the result plus SQLite's own readonly verdict for the
@@ -1390,8 +1475,9 @@ impl RusqliteEngine {
         // decision (dedup ledger, persist, lsn) keys off whether any
         // statement was NOT readonly, never off the endpoint used.
         let run_statement = |sql: &str,
-                             params_input: Option<&[SqlValue]>|
-         -> Result<(QueryResult, bool), EngineError> {
+                             params_input: Option<&[SqlValue]>,
+                             stmt_limit: usize|
+         -> Result<(QueryResult, bool, usize), EngineError> {
             if is_transaction_control_statement(sql) {
                 // Engine policy rejection before execution: counted as an
                 // errored statement of class `other` (the client did send a
@@ -1411,7 +1497,7 @@ impl RusqliteEngine {
             let before_size = Self::size_after(&tx, &internal);
             let before_rowid = tx.last_insert_rowid();
 
-            let run = (|| -> Result<(serde_json::Value, i64, bool), EngineError> {
+            let run = (|| -> Result<(serde_json::Value, i64, bool, usize), EngineError> {
                 let mut st = tx.prepare(sql).map_err(EngineError::Sqlite)?;
                 // sqlite3_stmt_readonly: false covers INSERT/UPDATE/DELETE,
                 // DDL and write-pragmas — the write side of the read/write
@@ -1426,9 +1512,11 @@ impl RusqliteEngine {
                 let mut rows_cur = st
                     .query(params_from_iter(params.iter()))
                     .map_err(EngineError::Sqlite)?;
-                // D1's documented 50 MB cap is per statement result. Count
-                // the serialized shape while rows are produced so a huge
-                // result fails closed before the whole set is materialized.
+                // D1's documented 50 MB cap bounds one statement's
+                // result and the batch total (the caller folds both
+                // into `stmt_limit`). Count the serialized shape while
+                // rows are produced so a huge result fails closed
+                // before the whole set is materialized.
                 let mut result_bytes: usize = match format {
                     ResultsFormat::RowsAndColumns => serde_json::to_vec(&cols)
                         .map_err(|e| EngineError::Message(e.to_string()))?
@@ -1439,8 +1527,16 @@ impl RusqliteEngine {
                 let mut rows: Vec<serde_json::Value> = Vec::new();
                 while let Some(row) = rows_cur.next().map_err(EngineError::Sqlite)? {
                     let mut r = Vec::with_capacity(cols.len());
+                    // Serialized headroom left for this row. BLOBs are
+                    // charged their exact expanded width below before
+                    // `value_to_json` builds the per-byte array, so a
+                    // large BLOB can never be amplified past the
+                    // statement budget on its way to the same check.
+                    let mut remaining = stmt_limit.saturating_sub(result_bytes);
                     for i in 0..cols.len() {
-                        r.push(value_to_json(row.get_ref(i)?)?);
+                        let (value, charged) = value_to_json(row.get_ref(i)?, remaining)?;
+                        remaining = remaining.saturating_sub(charged);
+                        r.push(value);
                     }
                     let row_value = format_row(format, &cols, r);
                     result_bytes = result_bytes.saturating_add(
@@ -1449,7 +1545,7 @@ impl RusqliteEngine {
                             .len()
                             .saturating_add(1),
                     );
-                    if result_bytes > D1_RESULT_MAX_BYTES {
+                    if result_bytes > stmt_limit {
                         return Err(EngineError::Message(D1_RESULT_TOO_LARGE.into()));
                     }
                     rows.push(row_value);
@@ -1461,10 +1557,10 @@ impl RusqliteEngine {
                     }
                     _ => serde_json::Value::Array(rows),
                 };
-                Ok((results, nrows, readonly))
+                Ok((results, nrows, readonly, result_bytes))
             })();
 
-            let (results, nrows, readonly) = match run {
+            let (results, nrows, readonly, result_bytes) = match run {
                 Ok(v) => v,
                 Err(e) => {
                     // The statement did not complete: one error observation
@@ -1513,6 +1609,7 @@ impl RusqliteEngine {
                     },
                 },
                 readonly,
+                result_bytes,
             ))
         };
 
@@ -1598,10 +1695,35 @@ impl RusqliteEngine {
                     ));
                     break 'batch;
                 }
-                match run_statement(statement_sql, q.params.as_deref()) {
-                    Ok((result, readonly)) => {
+                // One statement may use at most the remaining batch
+                // budget (and never more than the per-statement cap);
+                // the envelope reserve keeps the counted total an
+                // overestimate of the serialized batch.
+                let stmt_limit = D1_RESULT_MAX_BYTES
+                    .min(D1_BATCH_RESULT_MAX_BYTES.saturating_sub(batch_result_bytes))
+                    .saturating_sub(RESULT_ENVELOPE_RESERVE_BYTES);
+                match run_statement(statement_sql, q.params.as_deref(), stmt_limit) {
+                    Ok((result, readonly, result_bytes)) => {
                         if !readonly {
                             batch_wrote = true;
+                        }
+                        batch_result_bytes = batch_result_bytes
+                            .saturating_add(result_bytes)
+                            .saturating_add(RESULT_ENVELOPE_RESERVE_BYTES)
+                            .saturating_add(1);
+                        if batch_result_bytes > D1_BATCH_RESULT_MAX_BYTES {
+                            // Backstop for a result whose counted rows
+                            // fit the remaining budget but whose
+                            // envelope does not: fail the whole batch
+                            // (rolled back below) without pushing it.
+                            crate::qstats::record_error_sourced(
+                                &self.database_id,
+                                statement_sql,
+                                ctx.query_source,
+                                crate::qstats::ErrorClass::Other,
+                            );
+                            failed = Some(EngineError::Message(D1_RESULT_TOO_LARGE.into()));
+                            break 'batch;
                         }
                         out.push(result);
                     }
@@ -1619,7 +1741,10 @@ impl RusqliteEngine {
                 // Preserve SQLite's established no-statement error shape for a
                 // comment that the miniflare-compatible filter intentionally
                 // did not remove before execution.
-                match run_statement(&q.sql, q.params.as_deref()) {
+                let stmt_limit = D1_RESULT_MAX_BYTES
+                    .min(D1_BATCH_RESULT_MAX_BYTES.saturating_sub(batch_result_bytes))
+                    .saturating_sub(RESULT_ENVELOPE_RESERVE_BYTES);
+                match run_statement(&q.sql, q.params.as_deref(), stmt_limit) {
                     Err(e) => failed = Some(self.normalize_error(e)),
                     Ok(_) => {
                         failed = Some(EngineError::Message("No SQL statements detected.".into()))
@@ -1653,16 +1778,23 @@ impl RusqliteEngine {
                 } else {
                     // The dedup ledger commits in the same transaction as the business writes
                     if let Some((depoch, dseq)) = ctx.dedup {
-                        let result_json = serde_json::to_string(&out)
-                            .map_err(|e| EngineError::Message(e.to_string()))?;
+                        // `batch_result_bytes` is the conservative
+                        // (overcounting) serialized length accumulated
+                        // as each statement ran, so an oversize result
+                        // never pays for serializing the whole batch
+                        // (up to the batch cap) just to discard the
+                        // string. Only an under-cap result -- whose
+                        // exact serialization is no larger than the
+                        // counted length -- is serialized here.
                         // Oversize results commit the writes exactly
                         // once but keep only the marker: replaying the
                         // seq then fails closed (see the lookup above)
                         // instead of storing megabytes per ledger row.
-                        let result_json = if result_json.len() > DEDUP_RESULT_MAX_BYTES {
+                        let result_json = if batch_result_bytes > DEDUP_RESULT_MAX_BYTES {
                             DEDUP_RESULT_OVERSIZE_MARKER.to_string()
                         } else {
-                            result_json
+                            serde_json::to_string(&out)
+                                .map_err(|e| EngineError::Message(e.to_string()))?
                         };
                         internal.set(true);
                         let r = tx.execute(
@@ -2765,15 +2897,55 @@ fn dump_quote(text: &str) -> String {
     segments.join("||")
 }
 
-fn value_to_json(v: rusqlite::types::ValueRef) -> Result<serde_json::Value, EngineError> {
+/// Exact serialized width of a BLOB rendered in the D1/miniflare
+/// byte-array shape (`[0,1,255]`), computed from the raw bytes without
+/// materializing the array: each byte contributes its decimal digits
+/// plus one separating comma, with the two array brackets.
+fn blob_json_width(bytes: &[u8]) -> usize {
+    let mut width = 2usize;
+    for (i, byte) in bytes.iter().enumerate() {
+        width += match byte {
+            0..=9 => 1,
+            10..=99 => 2,
+            _ => 3,
+        };
+        if i != 0 {
+            width += 1;
+        }
+    }
+    width
+}
+
+/// Convert one SQLite value into its wire JSON shape.
+///
+/// `budget` is the serialized headroom left for the rest of the row.
+/// A BLOB expands to one JSON number per byte, so its exact expanded
+/// width is checked against `budget` *before* the array is materialized:
+/// a 32 MiB BLOB would otherwise build ~33.5 million
+/// `serde_json::Value` numbers (hundreds of megabytes of heap) only to
+/// be rejected by the serialized-size check afterwards. The returned
+/// `usize` is the width already charged against `budget` (zero for
+/// non-BLOB values, whose exact serialized length is counted after the
+/// row is built).
+fn value_to_json(
+    v: rusqlite::types::ValueRef,
+    budget: usize,
+) -> Result<(serde_json::Value, usize), EngineError> {
     Ok(match v {
-        rusqlite::types::ValueRef::Null => serde_json::Value::Null,
-        rusqlite::types::ValueRef::Integer(i) => serde_json::json!(i),
-        rusqlite::types::ValueRef::Real(f) => serde_json::json!(f),
-        rusqlite::types::ValueRef::Text(t) => serde_json::json!(String::from_utf8_lossy(t)),
+        rusqlite::types::ValueRef::Null => (serde_json::Value::Null, 0),
+        rusqlite::types::ValueRef::Integer(i) => (serde_json::json!(i), 0),
+        rusqlite::types::ValueRef::Real(f) => (serde_json::json!(f), 0),
+        rusqlite::types::ValueRef::Text(t) => (serde_json::json!(String::from_utf8_lossy(t)), 0),
         rusqlite::types::ValueRef::Blob(b) => {
             // miniflare convertRows: BLOB -> byte array
-            serde_json::json!(b.iter().map(|x| *x).collect::<Vec<u8>>())
+            let width = blob_json_width(b);
+            if width > budget {
+                return Err(EngineError::Message(D1_RESULT_TOO_LARGE.into()));
+            }
+            (
+                serde_json::json!(b.iter().map(|x| *x).collect::<Vec<u8>>()),
+                width,
+            )
         }
     })
 }
@@ -3132,6 +3304,20 @@ impl EngineRegistry {
             .engines
             .keys()
             .filter(|(kind, _)| *kind == crate::paths::ResourceKind::Queue)
+            .map(|(_, id)| id.clone())
+            .collect()
+    }
+
+    /// Issue #625: K2 stream engines currently owned by this service. The
+    /// periodic TTL reaper reaps exactly these streams; a stream that has not
+    /// been opened since restart is reaped after its next open, and an idle
+    /// stream cannot grow.
+    pub fn k2_ids(&self) -> Vec<String> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .engines
+            .keys()
+            .filter(|(kind, _)| *kind == crate::paths::ResourceKind::K2)
             .map(|(_, id)| id.clone())
             .collect()
     }
@@ -3675,5 +3861,118 @@ impl EngineRegistry {
         let state = self.state.lock().unwrap();
         state.tombstones.contains(&(kind, database_id.into()))
             || paths::marker_exists(self.root_for(kind), database_id).unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod memory_pragma_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn stmt(sql: &str) -> SqlStmt {
+        SqlStmt {
+            sql: sql.into(),
+            params: None,
+        }
+    }
+
+    fn ctx() -> TxnCtx {
+        TxnCtx {
+            epoch: 1,
+            deadline: Instant::now() + Duration::from_secs(30),
+            dedup: None,
+            query_source: crate::qstats::QuerySource::Worker,
+        }
+    }
+
+    /// (temp_store, cache_size, temp.cache_size, cache_spill, hard_heap_limit)
+    /// read directly off the connection under the internal bypass.
+    /// SQLite pragma codes: temp_store 1 = FILE, 2 = MEMORY.
+    fn pragma_values(e: &RusqliteEngine) -> (i64, i64, i64, i64, i64) {
+        let inner = e.inner.lock().unwrap();
+        inner.internal.set(true);
+        let read = |sql: &str| {
+            inner
+                .conn
+                .query_row(sql, [], |r| r.get::<_, i64>(0))
+                .unwrap_or_else(|err| panic!("{sql}: {err}"))
+        };
+        let values = (
+            read("PRAGMA temp_store"),
+            read("PRAGMA cache_size"),
+            read("PRAGMA temp.cache_size"),
+            read("PRAGMA cache_spill"),
+            read("PRAGMA hard_heap_limit"),
+        );
+        inner.internal.set(false);
+        values
+    }
+
+    fn assert_memory_pragmas(e: &RusqliteEngine) {
+        let (temp_store, cache_size, temp_cache_size, cache_spill, hard_heap_limit) =
+            pragma_values(e);
+        assert_eq!(temp_store, 1, "temp_store must be FILE, not MEMORY");
+        assert_eq!(cache_size, SQLITE_CACHE_KIB);
+        assert_eq!(temp_cache_size, SQLITE_CACHE_KIB);
+        assert_ne!(cache_spill, 0, "cache spill must be on");
+        assert_eq!(hard_heap_limit, SQLITE_HARD_HEAP_LIMIT_BYTES);
+    }
+
+    #[test]
+    fn writable_open_bounds_temp_btrees_to_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = RusqliteEngine::open_file(&tmp.path().join("db.sqlite"), "db").unwrap();
+        assert_memory_pragmas(&e);
+    }
+
+    #[test]
+    fn immutable_open_bounds_temp_btrees_to_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("db.sqlite");
+        {
+            let e = RusqliteEngine::open_file(&path, "db").unwrap();
+            e.query_batch_sync(
+                &[stmt("CREATE TABLE t(a)")],
+                &ctx(),
+                ResultsFormat::ArrayOfObjects,
+            )
+            .unwrap();
+        }
+        let e = RusqliteEngine::open_immutable(&path, "db", 1, 1).unwrap();
+        assert_memory_pragmas(&e);
+    }
+}
+
+#[cfg(test)]
+mod blob_budget_tests {
+    use super::*;
+
+    #[test]
+    fn blob_width_projection_matches_serialized_array() {
+        assert_eq!(blob_json_width(&[]), 2);
+        for bytes in [vec![0u8], vec![9, 10, 99, 100, 255], vec![255u8; 1024]] {
+            let actual = serde_json::to_vec(&bytes).unwrap().len();
+            assert_eq!(blob_json_width(&bytes), actual);
+        }
+        // The issue's worst case: a maximum-length (32 MiB) BLOB cannot
+        // fit the 50 MB result cap once expanded, so the raw bytes are
+        // enough to reject it without building the number array.
+        assert!(blob_json_width(&vec![0u8; 32 * 1024 * 1024]) > D1_RESULT_MAX_BYTES);
+    }
+
+    #[test]
+    fn blob_over_budget_is_rejected_before_expansion() {
+        let blob = vec![0u8; 1024];
+        let err = value_to_json(rusqlite::types::ValueRef::Blob(&blob), 10).unwrap_err();
+        assert_eq!(err.wire_message(), D1_RESULT_TOO_LARGE);
+    }
+
+    #[test]
+    fn blob_within_budget_is_charged_its_projected_width() {
+        let blob = vec![0u8, 1, 2, 255];
+        let (value, charged) =
+            value_to_json(rusqlite::types::ValueRef::Blob(&blob), usize::MAX).unwrap();
+        assert_eq!(value, serde_json::json!([0, 1, 2, 255]));
+        assert_eq!(charged, blob_json_width(&blob));
     }
 }

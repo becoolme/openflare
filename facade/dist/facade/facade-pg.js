@@ -2,10 +2,12 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 import { bindingError } from "../third_party/open-compute/facade/loader/shared.js";
 import { BACKEND_TIMEOUT, PG_BACKEND_TIMEOUT_MS, backendCallWithTimeout } from "./deadline.js";
 import { resourceProps, wrapBindingBackend } from "./props.js";
+import { drainToBuffer } from "./queue-wire.js";
 const PG_PROVIDER_PREFIX = "/internal/bindings/v1/pg/";
 const OPEN_COMPUTE_PREFIX = "x-open-compute-";
 const OF_PREFIX = "x-of-";
 const MAX_BODY_BYTES = 256 * 1024;
+const PG_DRAIN_MAX_BYTES = MAX_BODY_BYTES * 4;
 const MAX_SQL_CHARS = 64 * 1024;
 const MAX_PARAMS = 255;
 const MAX_STATEMENTS = 64;
@@ -132,14 +134,21 @@ export class PgTransport extends WorkerEntrypoint {
         return resp.json();
     }
     async fetch(request) {
+        let drained;
+        try {
+            drained = await drainToBuffer(request.body, MAX_BODY_BYTES, PG_DRAIN_MAX_BYTES);
+        } catch  {
+            return pgError("BINDING_PROTOCOL_ERROR");
+        }
         if (request.method !== "POST") {
             return pgError("BINDING_PROTOCOL_ERROR");
         }
+        if (!drained.ok) {
+            return pgError("BINDING_LIMIT_EXCEEDED");
+        }
         let body;
         try {
-            const text = await request.text();
-            if (text.length > MAX_BODY_BYTES) return pgError("BINDING_LIMIT_EXCEEDED");
-            body = JSON.parse(text);
+            body = JSON.parse(new TextDecoder().decode(drained.body));
         } catch  {
             return pgError("BINDING_PROTOCOL_ERROR");
         }

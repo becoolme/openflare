@@ -67,6 +67,10 @@ pub struct D1Op {
     pub kind: D1OpKind,
     pub database_id: String,
     pub payload: serde_json::Value,
+    /// Control-plane-attested tenant. Present on the generic cell-ops wire;
+    /// EXPORT/IMPORT require it for signed of-sql quota attribution.
+    #[serde(default)]
+    pub tenant_id: Option<String>,
     /// Unix seconds; ops past this are EXPIRED — never executed (T35b).
     /// Absent on DROP ops (cleanup must not be abandoned).
     #[serde(default)]
@@ -226,6 +230,7 @@ impl D1Op {
             kind,
             database_id: op.resource_key.clone(),
             payload: op.payload.clone(),
+            tenant_id: op.tenant_id.clone(),
             expires_at: op.expires_at,
             chan: CELL_OPS_SEQ_FLAG,
         })
@@ -279,6 +284,50 @@ const MAX_RESULT_BYTES: usize = 192 * 1024;
 const MAX_ACK_BODY_BYTES: usize = 1024 * 1024;
 const DATABASE_ID_LEN: usize = 26;
 
+/// Outcome of reading a response body under a hard byte cap.
+enum CappedBody {
+    /// The whole body arrived within the cap.
+    Complete(Vec<u8>),
+    /// The body exceeds the cap and the read was aborted (issue #661).
+    /// `observed` is a lower bound on the full size: the bytes seen when
+    /// the cap was crossed. `declared` is the peer's Content-Length when
+    /// it sent one (exact total; the read never starts in that case).
+    Oversized {
+        observed: u64,
+        declared: Option<u64>,
+    },
+}
+
+/// Stream a response body with a hard `cap` and abort as soon as it is
+/// exceeded, instead of buffering the whole body first (issue #661).
+/// A truthful Content-Length over the cap is refused before any body
+/// byte is read; a missing or lying one is still caught by the
+/// streaming bound, so memory stays at `cap` plus one chunk.
+async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> Result<CappedBody, String> {
+    let declared = resp.content_length();
+    if let Some(len) = declared {
+        if len > cap as u64 {
+            return Ok(CappedBody::Oversized {
+                observed: 0,
+                declared,
+            });
+        }
+    }
+    // Never reserve more than the cap, even for a declared length.
+    let mut bytes = Vec::with_capacity(declared.unwrap_or(0).min(cap as u64) as usize);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("read body: {e}"))? {
+        let total = bytes.len().saturating_add(chunk.len());
+        if total > cap {
+            return Ok(CappedBody::Oversized {
+                observed: total as u64,
+                declared,
+            });
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(CappedBody::Complete(bytes))
+}
+
 fn valid_database_id(id: &str) -> bool {
     id.len() == DATABASE_ID_LEN
         && id
@@ -317,7 +366,8 @@ fn engine_seq(op_seq: i64, stmt_idx: usize, chan: u64) -> u64 {
 ///   `<svc>.<ns>.svc.cluster.local`, every label a DNS-1123 label.
 ///
 /// Why this is safe: requests carry an HMAC (`v1:<ts>:<mac>` over
-/// ts|method|path|body-sha256|epoch|seq, +-30 s window) keyed by the shared
+/// ts|method|path|body-sha256|epoch|seq (plus the transfer tenant as a
+/// final field when present), +-30 s window) keyed by the shared
 /// `of-sql-auth-secret`, which is never sent on the wire; of-sql rejects
 /// unsigned/stale requests. Transport is cleartext in-cluster, exactly like
 /// the provider->of-sql hop. Bare IPs (other than loopback), public DNS
@@ -489,27 +539,35 @@ impl D1OpsExecutor {
     /// a typed `{success:false,...}` body is an OUTCOME, not a
     /// transport failure — its `code`/`retryable` semantics must reach
     /// the control plane (OF_UNAVAILABLE rides HTTP 503; RV-R68).
-    /// Oversize bodies collapse to a `{truncated,bytes}` marker;
-    /// untyped bodies stay fail-closed.
+    /// Oversize bodies collapse to a `{truncated,bytes}` marker; the
+    /// body is streamed and cut at [`MAX_RESULT_BYTES`], never buffered
+    /// in full (issue #661). Untyped bodies stay fail-closed.
     async fn read_engine_body(resp: reqwest::Response) -> Result<serde_json::Value, String> {
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
+        let body = read_body_capped(resp, MAX_RESULT_BYTES).await?;
         if !status.is_success() {
-            if bytes.len() <= MAX_RESULT_BYTES {
-                if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                    if body.get("success") == Some(&serde_json::json!(false)) {
-                        return Ok(normalize_execute_body(body));
+            if let CappedBody::Complete(bytes) = &body {
+                if let Ok(typed) = serde_json::from_slice::<serde_json::Value>(bytes) {
+                    if typed.get("success") == Some(&serde_json::json!(false)) {
+                        return Ok(normalize_execute_body(typed));
                     }
                 }
             }
             return Err(format!("of-sql status {status}"));
         }
-        if bytes.len() > MAX_RESULT_BYTES {
-            return Ok(serde_json::json!({ "truncated": true, "bytes": bytes.len() }));
+        match body {
+            CappedBody::Complete(bytes) => {
+                let body: serde_json::Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| "of-sql non-JSON response".to_string())?;
+                Ok(normalize_execute_body(body))
+            }
+            // `bytes` is exact when the peer declared a truthful length and
+            // a lower bound otherwise (the read aborted at the cap).
+            CappedBody::Oversized { observed, declared } => Ok(serde_json::json!({
+                "truncated": true,
+                "bytes": declared.unwrap_or(observed),
+            })),
         }
-        let body: serde_json::Value =
-            serde_json::from_slice(&bytes).map_err(|_| "of-sql non-JSON response".to_string())?;
-        Ok(normalize_execute_body(body))
     }
 
     /// K2 stream op: `POST /streams/{id}/{op}` — same signed data
@@ -645,12 +703,16 @@ impl D1OpsExecutor {
         .map_err(|_| "stats request timeout".to_string())?
         .map_err(|e| format!("stats transport: {e}"))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| format!("stats body: {e}"))?;
+        // Stream with the result cap: an oversized stats reply is cut at
+        // the cap and refused, never buffered in full (issue #661).
+        let bytes = match read_body_capped(resp, MAX_RESULT_BYTES).await? {
+            CappedBody::Complete(bytes) => bytes,
+            CappedBody::Oversized { .. } => {
+                return Err("of-sql stats body too large".into());
+            }
+        };
         if !status.is_success() {
             return Err(format!("of-sql stats status {status}"));
-        }
-        if bytes.len() > MAX_RESULT_BYTES {
-            return Err("of-sql stats body too large".into());
         }
         serde_json::from_slice(&bytes).map_err(|_| "of-sql stats non-JSON response".into())
     }
@@ -738,25 +800,10 @@ impl D1OpsExecutor {
                         // unavailable) means the statement did NOT
                         // apply — never claim it (RV-R68).
                         Ok(v) if v.get("success") == Some(&serde_json::json!(false)) => {
-                            return D1OpAck {
-                                seq: op.seq,
-                                status: "FAILED",
-                                result: Some(serde_json::json!({ "applied": applied })),
-                                error: Some(format!(
-                                    "migration '{name}': {}",
-                                    engine_error_text(&v)
-                                )),
-                            }
+                            return migration_failed(op, name, &applied, &engine_error_text(&v))
                         }
                         Ok(_) => applied.push(name.to_string()),
-                        Err(e) => {
-                            return D1OpAck {
-                                seq: op.seq,
-                                status: "FAILED",
-                                result: Some(serde_json::json!({ "applied": applied })),
-                                error: Some(format!("migration '{name}': {e}")),
-                            }
-                        }
+                        Err(e) => return migration_failed(op, name, &applied, &e),
                     }
                 }
                 done(op, serde_json::json!({ "applied": applied }))
@@ -1015,7 +1062,13 @@ impl D1OpsExecutor {
         .map_err(|_| "request timeout".to_string())?
         .map_err(|e| format!("transport: {e}"))?;
         let status = resp.status();
-        let bytes = resp.bytes().await.map_err(|e| format!("read body: {e}"))?;
+        // The drop reply is a tiny `{success,dropped}` object; a body over
+        // the result cap is aborted at the cap (issue #661) and fails the
+        // op rather than riding through the ACK.
+        let bytes = match read_body_capped(resp, MAX_RESULT_BYTES).await? {
+            CappedBody::Complete(bytes) => bytes,
+            CappedBody::Oversized { .. } => return Err("of-sql drop response too large".into()),
+        };
         if !status.is_success() {
             return Err(format!("of-sql drop status {status}"));
         }
@@ -1124,9 +1177,11 @@ pub fn normalize_execute_body(body: serde_json::Value) -> serde_json::Value {
     }
 }
 
-/// Bounded human-readable rendering of a `{success:false}` engine body
-/// for an op's `error` field — `error` plus the typed `code` when the
-/// engine provided one (kept so FAILED ops stay diagnosable).
+/// Human-readable rendering of a `{success:false}` engine body for an
+/// op's `error` field — `error` plus the typed `code` when the engine
+/// provided one (kept so FAILED ops stay diagnosable). The result is
+/// NOT bounded: callers must run it through [`fail`] or another
+/// [`crate::execset::truncate_utf16`] wrapper before it becomes an ACK.
 fn engine_error_text(v: &serde_json::Value) -> String {
     let err = v
         .get("error")
@@ -1146,12 +1201,36 @@ fn done(op: &D1Op, result: serde_json::Value) -> D1OpAck {
         error: None,
     }
 }
+
+/// H-009 bound on the free-text `error` carried by a FAILED/EXPIRED ACK.
+const MAX_ACK_ERROR_CHARS: usize = 500;
+
 fn fail(op: &D1Op, error: &str) -> D1OpAck {
     D1OpAck {
         seq: op.seq,
         status: "FAILED",
         result: None,
-        error: Some(crate::execset::truncate_utf16(error, 500).0),
+        error: Some(crate::execset::truncate_utf16(error, MAX_ACK_ERROR_CHARS).0),
+    }
+}
+
+/// FAILED ack for a migration statement, keeping the migrations that DID
+/// apply. The engine's message is tenant-influenced (a SQLite error can
+/// echo an arbitrary table/column name), so the composed error is bounded
+/// exactly like [`fail`] — an oversized error would otherwise fail the
+/// ack POST and leave the op re-delivered every tick.
+fn migration_failed(op: &D1Op, name: &str, applied: &[String], error: &str) -> D1OpAck {
+    D1OpAck {
+        seq: op.seq,
+        status: "FAILED",
+        result: Some(serde_json::json!({ "applied": applied })),
+        error: Some(
+            crate::execset::truncate_utf16(
+                &format!("migration '{name}': {error}"),
+                MAX_ACK_ERROR_CHARS,
+            )
+            .0,
+        ),
     }
 }
 
@@ -1400,6 +1479,7 @@ mod tests {
             kind,
             database_id: db.to_string(),
             payload,
+            tenant_id: None,
             expires_at: None,
         }
     }
@@ -1741,6 +1821,93 @@ mod tests {
         }
     }
 
+    /// #682: a migration's engine error is tenant-influenced and must be
+    /// bounded before it reaches the ACK; the FAILED branch returns
+    /// `{success:false,error:<huge>}` straight through otherwise.
+    #[tokio::test]
+    async fn migration_failure_error_is_bounded_before_ack() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls2 = calls.clone();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/dbs/{id}/execute",
+                    axum::routing::post(move || {
+                        let calls = calls2.clone();
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            (
+                                axum::http::StatusCode::BAD_REQUEST,
+                                axum::Json(serde_json::json!({
+                                    "success": false,
+                                    "code": "SQLITE_ERROR",
+                                    "error": "no such column: ".to_string() + &"x".repeat(20_000),
+                                })),
+                            )
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: format!("http://{addr}"),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 2,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let ack = exec
+            .execute(&op(
+                1,
+                D1OpKind::MigrationsApply,
+                &"a".repeat(26),
+                serde_json::json!({
+                    "migrations": [{"name": "m", "sql": "alter table t add column c"}]
+                }),
+            ))
+            .await;
+        assert_eq!(ack.status, "FAILED");
+        let err = ack.error.as_deref().unwrap();
+        assert!(err.starts_with("migration 'm': SQLITE_ERROR: "), "{err}");
+        assert!(
+            err.encode_utf16().count() <= MAX_ACK_ERROR_CHARS,
+            "ack error must be bounded, got {} UTF-16 units",
+            err.encode_utf16().count()
+        );
+        assert_eq!(
+            ack.result.as_ref().unwrap()["applied"],
+            serde_json::json!([])
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Truncation must not split a multi-byte character (invalid UTF-8
+    /// would make the whole ACK JSON unencodable).
+    #[test]
+    fn migration_failure_truncates_multibyte_error_on_char_boundary() {
+        let o = op(
+            1,
+            D1OpKind::MigrationsApply,
+            &"a".repeat(26),
+            serde_json::json!({}),
+        );
+        let ack = migration_failed(&o, "m", &[], &"\u{8868}".repeat(1000));
+        let err = ack.error.unwrap();
+        assert!(err.encode_utf16().count() <= MAX_ACK_ERROR_CHARS);
+        assert!(err.starts_with("migration 'm': "));
+    }
+
     #[test]
     fn endpoint_must_be_loopback() {
         let cfg = D1SqlConfig {
@@ -1873,6 +2040,240 @@ mod tests {
         // DROP ops carry no expiry (cleanup must not be abandoned).
         let o = op(2, D1OpKind::Drop, &"a".repeat(26), serde_json::json!({}));
         assert!(o.expires_at.is_none());
+    }
+
+    /// Executor against a local stub endpoint, with the RV-R72 secret
+    /// fixture. The stub is the only peer; nothing leaves loopback.
+    fn exec_at(endpoint: &str, dir: &tempfile::TempDir, timeout_secs: u64) -> D1OpsExecutor {
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: endpoint.to_string(),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap()
+    }
+
+    /// Local of-sql stand-in that answers every request with headers and
+    /// no body, declaring `content_length` bytes and holding the socket
+    /// open. A client that tries to read the body stalls until its
+    /// timeout, so a prompt return proves the read was refused before
+    /// any buffering.
+    async fn declared_length_engine(
+        content_length: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {content_length}\r\ncontent-type: application/json\r\n\r\n"
+                    );
+                    if sock.write_all(head.as_bytes()).await.is_ok() {
+                        // Never send the body: a reader would block here.
+                        tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// Issue #661: a reply declaring more than the result cap is refused
+    /// BEFORE the body is read. The stub sends no body at all, so an
+    /// implementation that buffered would stall into the request timeout
+    /// instead of returning the truncation marker.
+    #[tokio::test]
+    async fn execute_refuses_oversized_engine_content_length_before_reading() {
+        let (base, server) = declared_length_engine(MAX_RESULT_BYTES + 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&base, &dir, 2);
+        let ack = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            exec.execute(&op(
+                1,
+                D1OpKind::Execute,
+                &"a".repeat(26),
+                serde_json::json!({"sql": "select 1"}),
+            )),
+        )
+        .await
+        .expect("oversized engine reply must be refused without reading the body");
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        assert_eq!(
+            ack.result,
+            Some(serde_json::json!({
+                "truncated": true,
+                "bytes": MAX_RESULT_BYTES + 1
+            }))
+        );
+        server.abort();
+    }
+
+    /// Issue #661: without a Content-Length (chunked), only the streaming
+    /// cap can stop the read. The stub offers several MiB; the client must
+    /// cut at the cap, return the marker, and drop the connection so the
+    /// writer stops early instead of the body landing in memory.
+    #[tokio::test]
+    async fn execute_aborts_chunked_engine_body_at_the_cap() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        const CHUNK: usize = 8 * 1024;
+        const OFFERED: usize = 8 * 1024 * 1024;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let written = Arc::new(AtomicUsize::new(0));
+        let closed = Arc::new(tokio::sync::Notify::new());
+        let written2 = written.clone();
+        let closed2 = closed.clone();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let head = b"HTTP/1.1 200 OK\r\ntransfer-encoding: chunked\r\ncontent-type: application/json\r\n\r\n";
+            if sock.write_all(head).await.is_err() {
+                closed2.notify_one();
+                return;
+            }
+            let frame_header = format!("{CHUNK:x}\r\n");
+            let payload = vec![b'a'; CHUNK];
+            let mut sent = 0usize;
+            while sent < OFFERED {
+                let ok = sock.write_all(frame_header.as_bytes()).await.is_ok()
+                    && sock.write_all(&payload).await.is_ok()
+                    && sock.write_all(b"\r\n").await.is_ok();
+                if !ok {
+                    break; // client aborted at the cap
+                }
+                sent += CHUNK;
+                written2.store(sent, Ordering::SeqCst);
+            }
+            closed2.notify_one();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&format!("http://{addr}"), &dir, 2);
+        let ack = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            exec.execute(&op(
+                1,
+                D1OpKind::Execute,
+                &"a".repeat(26),
+                serde_json::json!({"sql": "select 1"}),
+            )),
+        )
+        .await
+        .expect("chunked engine reply must abort at the cap");
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        let result = ack.result.unwrap();
+        assert_eq!(result["truncated"], serde_json::json!(true));
+        let reported = result["bytes"].as_u64().unwrap();
+        assert!(
+            reported > MAX_RESULT_BYTES as u64 && (reported as usize) < OFFERED,
+            "reported {reported} must be a bound near the cap"
+        );
+        // The writer observes the client drop instead of streaming the rest.
+        tokio::time::timeout(std::time::Duration::from_secs(2), closed.notified())
+            .await
+            .expect("client must drop the oversized connection");
+        let sent = written.load(Ordering::SeqCst);
+        assert!(sent < OFFERED, "client consumed the whole stream: {sent}");
+        server.abort();
+    }
+
+    /// Issue #661: DROP used to read the engine reply with no cap at all.
+    /// An oversized reply now fails the op at the cap, before the body is
+    /// parsed or acked.
+    #[tokio::test]
+    async fn drop_refuses_oversized_engine_reply_without_buffering() {
+        let (base, server) = declared_length_engine(MAX_RESULT_BYTES + 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&base, &dir, 2);
+        let ack = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            exec.execute(&op(
+                2,
+                D1OpKind::Drop,
+                &"a".repeat(26),
+                serde_json::json!({}),
+            )),
+        )
+        .await
+        .expect("oversized drop reply must be refused without reading the body");
+        assert_eq!(ack.status, "FAILED");
+        assert_eq!(ack.error.as_deref(), Some("of-sql drop response too large"));
+        server.abort();
+    }
+
+    /// Issue #661: stats already had a cap, but only after the whole body
+    /// was buffered. It is now refused at read time.
+    #[tokio::test]
+    async fn stats_refuses_oversized_engine_reply_without_buffering() {
+        let (base, server) = declared_length_engine(MAX_RESULT_BYTES + 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&base, &dir, 2);
+        let err =
+            tokio::time::timeout(std::time::Duration::from_secs(1), exec.stats(&[], &[], &[]))
+                .await
+                .expect("oversized stats reply must be refused without reading the body")
+                .unwrap_err();
+        assert_eq!(err, "of-sql stats body too large");
+        server.abort();
+    }
+
+    /// RV-R68 must survive the capped read: a typed `{success:false}`
+    /// body on a 5xx is an OUTCOME the op carries, not a transport error.
+    #[tokio::test]
+    async fn typed_engine_failure_survives_the_capped_read() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/dbs/{id}/execute",
+                    axum::routing::post(|| async {
+                        (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            axum::Json(serde_json::json!({
+                                "success": false,
+                                "error": "writer unavailable",
+                                "code": "OF_UNAVAILABLE",
+                                "retryable": true
+                            })),
+                        )
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&format!("http://{addr}"), &dir, 2);
+        let ack = exec
+            .execute(&op(
+                1,
+                D1OpKind::Execute,
+                &"a".repeat(26),
+                serde_json::json!({"sql": "select 1"}),
+            ))
+            .await;
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        let result = ack.result.unwrap();
+        assert_eq!(result["success"], serde_json::json!(false));
+        assert_eq!(result["code"], serde_json::json!("OF_UNAVAILABLE"));
+        assert_eq!(result["retryable"], serde_json::json!(true));
+        server.abort();
     }
 
     #[tokio::test]
@@ -2050,10 +2451,12 @@ mod tests {
             worker_id: "w1".into(),
             resource_key: "a".repeat(26),
             payload: serde_json::json!({"sql":"select 1"}),
+            tenant_id: Some("tenant-a".to_string()),
             expires_at: Some(9_999_999),
         };
         let d = D1Op::from_cell_op(&cell_op).unwrap();
         assert_eq!(d.database_id, "a".repeat(26));
+        assert_eq!(d.tenant_id.as_deref(), Some("tenant-a"));
         assert_eq!(d.kind, D1OpKind::Execute);
         assert_eq!(d.chan, CELL_OPS_SEQ_FLAG);
         // Non-D1 kinds refuse.
@@ -2470,6 +2873,30 @@ fn valid_digest_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// Tenant attribution the control plane attested on the cell-op row. It is
+/// required for transfer submission because of-sql uses it as the fairness
+/// quota key; a missing or malformed value fails before any artifact or
+/// database work starts.
+fn valid_transfer_tenant(id: &str) -> bool {
+    // Same identifier shape compute.desired validates for tenantId. The
+    // transfer path uses it only as a signed quota key, never as a path.
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.len() <= 128
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+        })
+}
+
+fn transfer_op_tenant(op: &D1Op) -> Result<String, String> {
+    op.tenant_id
+        .as_deref()
+        .filter(|t| valid_transfer_tenant(t))
+        .map(str::to_string)
+        .ok_or_else(|| "transfer op tenantId missing or invalid".to_string())
+}
+
 /// Temp spool guard — the file is deleted when the guard drops, whatever
 /// path the execution takes.
 struct TempSpool(std::path::PathBuf);
@@ -2652,14 +3079,18 @@ impl D1TransferPlane {
 }
 
 impl D1OpsExecutor {
-    /// Signed JSON POST to an of-sql internal endpoint (epoch/seq 0 — the
-    /// internal no-dedup contract time travel uses).
+    /// Signed JSON POST to an of-sql transfer endpoint (epoch/seq 0 — the
+    /// internal no-dedup contract). The tenant attribution is both sent and
+    /// covered by the signature; of-sql uses it as the quota key.
     async fn transfer_sql_post(
         &self,
         path_query: &str,
         body: &[u8],
+        tenant: &str,
     ) -> Result<(u16, serde_json::Value), String> {
-        let auth = self.signer.sign("POST", path_query, body, 0, 0);
+        let auth = self
+            .signer
+            .sign_with_tenant("POST", path_query, body, 0, 0, Some(tenant));
         let resp = tokio::time::timeout(
             self.timeout,
             self.http
@@ -2667,6 +3098,7 @@ impl D1OpsExecutor {
                 .header(of_provider::d1::SQL_AUTH_HEADER, auth)
                 .header(of_provider::d1::SQL_EPOCH_HEADER, "0")
                 .header(of_provider::d1::SQL_SEQ_HEADER, "0")
+                .header(of_provider::d1::SQL_TRANSFER_TENANT_HEADER, tenant)
                 .header("content-type", "application/json")
                 .body(body.to_vec())
                 .send(),
@@ -2757,6 +3189,7 @@ impl D1OpsExecutor {
         let Some(plane) = &self.transfer_plane else {
             return Err("d1 transfer artifact channel not wired".into());
         };
+        let tenant = transfer_op_tenant(op)?;
         // Payload validation mirrors the wire contract exactly — a malformed
         // op fails here, before any of-sql work starts.
         let obj = op
@@ -2790,7 +3223,9 @@ impl D1OpsExecutor {
         }
         let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("export body: {e}"))?;
         let base_path = format!("/internal/dbs/{}/export", op.database_id);
-        let (status, value) = self.transfer_sql_post(&base_path, &body_bytes).await?;
+        let (status, value) = self
+            .transfer_sql_post(&base_path, &body_bytes, &tenant)
+            .await?;
         // A terminal job state can come back inline when the jobId replays.
         let outcome = match (status, value.get("status").and_then(|v| v.as_str())) {
             (_, Some("done")) => value.get("outcome").cloned().unwrap_or(value),
@@ -2880,6 +3315,7 @@ impl D1OpsExecutor {
         let Some(plane) = &self.transfer_plane else {
             return Err("d1 transfer artifact channel not wired".into());
         };
+        let tenant = transfer_op_tenant(op)?;
         let obj = op
             .payload
             .as_object()
@@ -2919,9 +3355,14 @@ impl D1OpsExecutor {
         // second pass and never in memory.
         let seq = engine_seq(op.seq, 0, op.chan);
         let path_query = format!("/internal/dbs/{}/import?jobId={}", op.database_id, op.id);
-        let auth = self
-            .signer
-            .sign_with_digest("POST", &path_query, &sha256, 1, seq);
+        let auth = self.signer.sign_with_digest_and_tenant(
+            "POST",
+            &path_query,
+            &sha256,
+            1,
+            seq,
+            Some(&tenant),
+        );
         let file = tokio::fs::File::open(spool.path())
             .await
             .map_err(|e| format!("import spool open: {e}"))?;
@@ -2932,6 +3373,7 @@ impl D1OpsExecutor {
                 .header(of_provider::d1::SQL_AUTH_HEADER, auth)
                 .header(of_provider::d1::SQL_EPOCH_HEADER, "1")
                 .header(of_provider::d1::SQL_SEQ_HEADER, seq.to_string())
+                .header(of_provider::d1::SQL_TRANSFER_TENANT_HEADER, tenant)
                 .header("content-type", "application/octet-stream")
                 .body(reqwest::Body::from(file))
                 .send(),
@@ -2966,6 +3408,17 @@ impl D1OpsExecutor {
 #[cfg(test)]
 mod temp_spool_security_tests {
     use super::*;
+
+    #[test]
+    fn transfer_tenant_matches_the_control_plane_identifier_shape() {
+        assert!(valid_transfer_tenant("team-alpha"));
+        assert!(valid_transfer_tenant("tenant.with.dots:and-colons"));
+        assert!(valid_transfer_tenant(&"t".repeat(128)));
+        for bad in ["", ".", "..", "tenant/with-slash", "tenant with space"] {
+            assert!(!valid_transfer_tenant(bad), "{bad:?}");
+        }
+        assert!(!valid_transfer_tenant(&"t".repeat(129)));
+    }
 
     #[test]
     fn temp_spool_uses_private_directory_and_unique_path() {

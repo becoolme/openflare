@@ -83,6 +83,22 @@ fn reg() -> &'static Registry {
             "of_sql_orphan_gc_requeued_total",
             "Databases left queued for a later orphan-GC round because the per-round bound was reached (issue #394).",
         );
+        r.declare_counter(
+            "of_sql_k2_reap_rounds_total",
+            "Periodic K2 TTL reaper rounds (issue #625).",
+        );
+        r.declare_counter(
+            "of_sql_k2_records_reaped_total",
+            "Expired K2 records physically deleted by the periodic reaper (issue #625).",
+        );
+        r.declare_counter(
+            "of_sql_k2_coverage_rows_reaped_total",
+            "K2 delivery-coverage rows deleted with their expired records (issue #625).",
+        );
+        r.declare_counter(
+            "of_sql_k2_reap_failures_total",
+            "Per-stream K2 reaper failures (isolated, retried next round; issue #625).",
+        );
         r
     })
 }
@@ -209,6 +225,21 @@ pub fn lease_renew_failure(stage: &'static str) {
         &[("stage", stage)],
         1.0,
     );
+}
+
+/// Issue #625: one periodic K2 TTL reaper round's counters.
+pub fn k2_reap_round(records: u64, coverage: u64, failures: usize) {
+    let r = reg();
+    r.inc("of_sql_k2_reap_rounds_total", &[], 1.0);
+    if records > 0 {
+        r.inc("of_sql_k2_records_reaped_total", &[], records as f64);
+    }
+    if coverage > 0 {
+        r.inc("of_sql_k2_coverage_rows_reaped_total", &[], coverage as f64);
+    }
+    if failures > 0 {
+        r.inc("of_sql_k2_reap_failures_total", &[], failures as f64);
+    }
 }
 
 /// Fenced-db counter inc/dec (fence +1; the caller adds -1 on recovery/removal).

@@ -23,6 +23,7 @@ use of_local::cli::vectorize::cmd_vectorize;
 use of_local::cli::wfop::cmd_wfop_plane;
 use of_local::cli::worker_lifecycle::{cmd_rollback_plane, cmd_versions_plane};
 use of_local::cli::workflows::cmd_workflows_plane;
+use of_local::terminal_text::sanitize_terminal_text;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -142,7 +143,7 @@ USAGE:
   of containers build-env set <name> KEY --secret [--profile <name>]   (secret value on stdin)
   of containers build-env delete <name> KEY [--profile <name>]
   of containers create <name> --image <ref> --port <name:port[:http|tcp]>...
-           [--env K=V]... [--var K=V]... [--secret K=V]... [--instance <preset>] [--replicas <n>]
+           [--env K=V]... [--var K=V]... [--secret-file <path|->] [--instance <preset>] [--replicas <n>]
            [--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>]
            [--restart-policy always|onFailure] [--auto-domain] [--credential <ref>] [--profile <name>]
            (or: of containers create <name> --file <json|-> [--profile <name>])   (control plane)
@@ -276,7 +277,10 @@ async fn main() -> ExitCode {
     let code = match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("of: {e}");
+            eprintln!(
+                "of: {}",
+                of_local::terminal_text::sanitize_terminal_text(&e)
+            );
             ExitCode::FAILURE
         }
     };
@@ -452,21 +456,10 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 serde_json::to_value(l.status()?).map_err(|_| LocalError::State("serde"))
             })?;
             // T25/M2: merge the host supervisor's on-disk status
-            // (<root>/work/host-status.json, written atomically by
-            // of-host each converge tick) — tenant state, last
-            // failure reason and circuit state become visible without
-            // reaching the host control listener. Absent file → the
-            // host isn't running (or hasn't ticked yet), report that
-            // explicitly rather than silently omitting.
-            let host_status = of_local::sockroot::SockTree::paths(&root)
-                .work_dir(&root)
-                .join("host-status.json");
-            let host = match std::fs::read(&host_status) {
-                Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-                    .map(|v| serde_json::json!({"running": true, "status": v}))
-                    .unwrap_or_else(|_| serde_json::json!({"running": false, "error": "host-status.json unreadable"})),
-                Err(_) => serde_json::json!({"running": false}),
-            };
+            // (see `host_status_view`) — tenant state, last failure
+            // reason and circuit state become visible without
+            // reaching the host control listener.
+            let host = host_status_view(&root);
             // B12: metrics summary — best-effort fetch from the host
             // control listener (`null` when controlListen is unset).
             let metrics = of_local::serve::metrics_summary(&root)
@@ -842,10 +835,43 @@ where
     f(&l).map_err(|e| e.to_string())
 }
 
+/// Host-supervisor status merged into `of status`: the on-disk
+/// `<workDir>/host-status.json` written atomically by of-host each
+/// converge tick (tenant state, last failure reason, circuit
+/// state), without reaching the host control listener. Absent file
+/// means the host isn't running (or hasn't ticked yet) — reported
+/// explicitly rather than silently omitted.
+///
+/// In the relocated layout the file lives under the shared-`/tmp`
+/// runtime base, whose name another local user can compute and
+/// squat while the real base is absent. Validate the base first
+/// (`paths_checked`) and never read the file through an unvalidated
+/// base: a refusal reports `running: false` with the reason and
+/// surfaces nothing from the planted file.
+fn host_status_view(root: &Path) -> serde_json::Value {
+    let tree = match of_local::sockroot::SockTree::paths_checked(root) {
+        Ok(tree) => tree,
+        Err(e) => return serde_json::json!({"running": false, "error": e.to_string()}),
+    };
+    let host_status = tree.work_dir(root).join("host-status.json");
+    match std::fs::read(&host_status) {
+        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
+            .map(|v| serde_json::json!({"running": true, "status": v}))
+            .unwrap_or_else(|_| {
+                serde_json::json!({"running": false, "error": "host-status.json unreadable"})
+            }),
+        Err(_) => serde_json::json!({"running": false}),
+    }
+}
+
 /// `of health` — management /healthz over the unix socket; exit 0
 /// iff the control plane reports healthy. Compose healthcheck.
 fn cmd_health(root: &Path) -> Result<(), String> {
-    let sock = of_local::mgmt::socket_path(root);
+    // Validate the (possibly relocated, shared-/tmp) socket base
+    // BEFORE reading the management token, let alone sending it:
+    // an unvalidated base may be another local user's squat with a
+    // planted listener harvesting the bearer token (#599).
+    let sock = of_local::mgmt::socket_path_checked(root).map_err(|e| e.to_string())?;
     let token =
         std::fs::read(of_local::keys::mgmt_token_path(root)).map_err(|e| format!("token: {e}"))?;
     let token = String::from_utf8(token).map_err(|_| "token utf8")?;
@@ -861,7 +887,9 @@ fn cmd_health(root: &Path) -> Result<(), String> {
 /// `of metrics` — Prometheus text off the mgmt socket (queue
 /// dispatcher + renewal counters; empty registry while serve is down).
 fn cmd_metrics(root: &Path) -> Result<(), String> {
-    let sock = of_local::mgmt::socket_path(root);
+    // Same checked dial as `of health`: never send the management
+    // token to a socket under an unvalidated runtime base (#599).
+    let sock = of_local::mgmt::socket_path_checked(root).map_err(|e| e.to_string())?;
     let token =
         std::fs::read(of_local::keys::mgmt_token_path(root)).map_err(|e| format!("token: {e}"))?;
     let token = String::from_utf8(token).map_err(|_| "token utf8")?;
@@ -937,10 +965,10 @@ fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
     if status != 200 {
         return Err(format!(
             "queue-metrics status {status}: {}",
-            &body[..body.len().min(200)]
+            sanitize_terminal_text(&body[..body.len().min(200)])
         ));
     }
-    println!("{body}");
+    println!("{}", sanitize_terminal_text(body));
     Ok(())
 }
 
@@ -1052,11 +1080,14 @@ fn cmd_wfop(args: &[String]) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let body_out = text.split("\r\n\r\n").nth(1).unwrap_or("");
-    println!("{body_out}");
+    println!("{}", sanitize_terminal_text(body_out));
     if (200..300).contains(&status) {
         Ok(())
     } else {
-        Err(format!("wfop status {status}: {body_out}"))
+        Err(format!(
+            "wfop status {status}: {}",
+            sanitize_terminal_text(body_out)
+        ))
     }
 }
 
@@ -2408,9 +2439,28 @@ where
     of_local::plane::validate_token(&token)?;
     eprintln!(
         "Authorized. API key expires {}.",
-        body["data"]["expiresAt"].as_str().unwrap_or("?")
+        sanitize_terminal_text(body["data"]["expiresAt"].as_str().unwrap_or("?"))
     );
     Ok(token)
+}
+
+/// One-off client for a validated plane URL. Loopback targets bypass
+/// system proxies, exactly as in `PlaneClient`: the login exchange
+/// below posts a one-time code and PKCE verifier to this URL, and a
+/// plaintext loopback profile routed through `HTTP_PROXY`/`ALL_PROXY`
+/// would hand both to the proxy, where they can be redeemed for a
+/// bearer token. Remote HTTPS targets keep the system proxy.
+fn plane_one_off_client(
+    plane_url: &str,
+    timeout: std::time::Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(timeout);
+    if of_local::plane::plane_url_is_loopback(plane_url) {
+        builder = builder.no_proxy();
+    }
+    builder.build().map_err(|e| e.to_string())
 }
 
 /// Redeem the browser login's one-time code. Redirects are never
@@ -2421,11 +2471,7 @@ async fn cli_auth_exchange(
     code: &str,
     verifier: &str,
 ) -> Result<serde_json::Value, String> {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http = plane_one_off_client(plane_url, std::time::Duration::from_secs(30))?;
     let resp = http
         .post(format!("{plane_url}/api/v1/cli-auth/exchange"))
         .json(&serde_json::json!({"code": code, "verifier": verifier}))
@@ -2453,11 +2499,7 @@ async fn cli_auth_exchange(
 
 /// Reachability probe for the plane before a browser login starts.
 async fn plane_preflight(plane_url: &str) -> Result<(), String> {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(10))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let http = plane_one_off_client(plane_url, std::time::Duration::from_secs(10))?;
     let resp = http
         .get(format!("{plane_url}/healthz"))
         .send()
@@ -5435,7 +5477,7 @@ const CONTAINERS_USAGE: &str = concat!(
     "build-env list <name>|build-env set <name> KEY=VALUE|build-env set <name> KEY --secret|",
     "build-env delete <name> KEY|",
     "create <name> --image <ref> --port <name:port[:http|tcp]>... [--env K=V]... ",
-    "[--secret K=V]... [--instance <preset>] [--replicas <n>] ",
+    "[--secret-file <path|->] [--instance <preset>] [--replicas <n>] ",
     "[--volume <name:mount:sizeGb[:ro]>]... [--project <slug>] [--environment <slug>] ",
     "[--restart-policy always|onFailure] [--auto-domain] [--credential <ref>]|",
     "create <name> --file <json|->|delete <name> [--purge-volumes]|restart <name>|",
@@ -5486,7 +5528,8 @@ fn parse_container_port(spec: &str) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// repeatable `--env`/`--secret` KEY=VALUE.
+/// repeatable `--env`/`--var` KEY=VALUE. Secret values use
+/// `--secret-file` instead so they never appear in argv.
 fn parse_container_env(spec: &str, flag: &str) -> Result<serde_json::Value, String> {
     let Some((name, value)) = spec.split_once('=') else {
         return Err(format!("{flag} '{spec}' must be KEY=VALUE"));
@@ -5495,6 +5538,74 @@ fn parse_container_env(spec: &str, flag: &str) -> Result<serde_json::Value, Stri
         return Err(format!("{flag} '{spec}' has an empty key"));
     }
     Ok(serde_json::json!({ "name": name, "value": value }))
+}
+
+const CONTAINER_SECRET_MAX_ENTRIES: usize = 256;
+const CONTAINER_SECRET_VALUE_MAX_BYTES: usize = 32 * 1024;
+
+fn parse_container_secret_entries(text: &str) -> Result<Vec<serde_json::Value>, String> {
+    let entries = of_local::devvars::parse(text)
+        .map_err(|e| format!("container secret file is invalid: {e}"))?;
+    if entries.is_empty() {
+        return Err("container secret file must contain at least one KEY=VALUE entry".into());
+    }
+    if entries.len() > CONTAINER_SECRET_MAX_ENTRIES {
+        return Err(format!(
+            "container secret file accepts at most {CONTAINER_SECRET_MAX_ENTRIES} entries"
+        ));
+    }
+    let mut out = Vec::with_capacity(entries.len());
+    for (name, value) in entries {
+        if name.len() > 128 {
+            return Err("container secret names must be at most 128 bytes".into());
+        }
+        if value.is_empty() {
+            return Err(format!("container secret '{name}' has an empty value"));
+        }
+        if value.len() > CONTAINER_SECRET_VALUE_MAX_BYTES || value.contains('\0') {
+            return Err(format!(
+                "container secret '{name}' value must be at most {CONTAINER_SECRET_VALUE_MAX_BYTES} bytes without NUL"
+            ));
+        }
+        out.push(serde_json::json!({ "name": name, "value": value }));
+    }
+    Ok(out)
+}
+
+fn read_container_secret_file(path: &str) -> Result<Vec<serde_json::Value>, String> {
+    let text = if path == "-" {
+        read_bounded_stdin_utf8(
+            PLANE_JSON_BODY_MAX_BYTES,
+            "container secret file from stdin",
+        )?
+    } else {
+        read_bounded_file_utf8(
+            Path::new(path),
+            PLANE_JSON_BODY_MAX_BYTES,
+            "container secret file",
+        )?
+    };
+    parse_container_secret_entries(&text)
+}
+
+fn reject_container_create_argv_secret(args: &[String]) -> Result<(), String> {
+    if resource_option_args(args)
+        .iter()
+        .any(|token| token.as_str() == "--secret" || token.starts_with("--secret="))
+    {
+        return Err(
+            "container secret values must not be passed in argv; use --secret-file <path|->".into(),
+        );
+    }
+    Ok(())
+}
+
+fn redact_container_create_error(error: String, secret_values: &[String]) -> String {
+    let mut redacted = error;
+    for value in secret_values.iter().filter(|value| !value.is_empty()) {
+        redacted = redacted.replace(value, "<redacted>");
+    }
+    redacted
 }
 
 fn parse_container_build_arg(spec: &str) -> Result<(String, String), String> {
@@ -5548,15 +5659,21 @@ fn valid_github_repository(value: &str) -> bool {
     valid_owner && valid_name && !name.contains('/')
 }
 
+/// Strict subset of the `git check-ref-format --branch` grammar, without
+/// shelling out to Git. The leading-dash rejection stops an option-like value
+/// from reaching a downstream Git command that forgot a `--` separator; the
+/// rest mirrors Git's ref grammar so the CLI never forwards a name Git rejects.
 fn valid_container_git_branch(value: &str) -> bool {
     if value.is_empty()
         || value.encode_utf16().count() > 255
+        || value.starts_with('-')
         || value.chars().any(|c| c.is_whitespace() || c.is_control())
         || value
             .chars()
             .any(|c| matches!(c, '~' | '^' | ':' | '?' | '*' | '[' | ']' | '\\'))
         || value.starts_with('/')
         || value.ends_with('/')
+        || value.ends_with('.')
         || value.contains("//")
         || value.contains("..")
         || value.contains("@{")
@@ -5822,6 +5939,24 @@ fn container_build_stage_fields(stage: &serde_json::Value) -> Result<(u32, Strin
     Ok((attempt, name.to_string()))
 }
 
+/// Build stdout and stderr are tenant-controlled text returned by the control
+/// plane. Escape terminal control characters before writing them for an
+/// operator, while preserving newline and tab as ordinary log layout. The
+/// escaped form keeps the evidence visible without letting ESC, C0, or C1
+/// characters drive the terminal.
+fn escape_build_log_control_chars(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '\n' | '\t' => out.push(ch),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 fn container_build_stage_sort_key(stage: &serde_json::Value) -> (u64, String, u8) {
     let attempt = stage
         .get("attempt")
@@ -5861,10 +5996,11 @@ fn print_container_build_stage(stage: &serde_json::Value) -> Result<(), String> 
         write!(out, " (truncated)").map_err(|e| format!("write build log: {e}"))?;
     }
     writeln!(out).map_err(|e| format!("write build log: {e}"))?;
-    for text in [stdout, stderr] {
-        if text.is_empty() {
+    for raw in [stdout, stderr] {
+        if raw.is_empty() {
             continue;
         }
+        let text = escape_build_log_control_chars(raw);
         out.write_all(text.as_bytes())
             .map_err(|e| format!("write build log: {e}"))?;
         if !text.ends_with('\n') {
@@ -6322,6 +6458,13 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
     if action == "build-env" {
         return cmd_containers_build_env(args).await;
     }
+    // Refuse secret values in argv before any other parsing, including the
+    // arity check, so every `create` invocation gets the same actionable
+    // error and no request can be attempted with a value typed on the
+    // command line.
+    if action == "create" {
+        reject_container_create_argv_secret(args)?;
+    }
     let arity_ok = match action {
         "list" | "ls" | "templates" => pos.len() == 1,
         "info" | "delete" | "rm" | "restart" | "deployments" | "logs" => pos.len() == 2,
@@ -6351,7 +6494,7 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                 "--port",
                 "--env",
                 "--var",
-                "--secret",
+                "--secret-file",
                 "--instance",
                 "--replicas",
                 "--volume",
@@ -6389,14 +6532,7 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         value_options,
         bare_options,
         "of containers",
-        &[
-            "--port",
-            "--env",
-            "--var",
-            "--secret",
-            "--volume",
-            "--build-arg",
-        ],
+        &["--port", "--env", "--var", "--volume", "--build-arg"],
     )?;
     let (client, cell, team) = plane_context(args).await?;
     let base = format!("/api/v1/cells/{cell}/teams/{team}/containers");
@@ -6472,7 +6608,7 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                     "--port",
                     "--env",
                     "--var",
-                    "--secret",
+                    "--secret-file",
                     "--instance",
                     "--replicas",
                     "--volume",
@@ -6527,10 +6663,10 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                     .chain(repeated_flags(args, "--var"))
                     .map(|spec| parse_container_env(spec, "--env"))
                     .collect::<Result<_, _>>()?;
-                let secrets: Vec<serde_json::Value> = repeated_flags(args, "--secret")
-                    .into_iter()
-                    .map(|spec| parse_container_env(spec, "--secret"))
-                    .collect::<Result<_, _>>()?;
+                let secrets = match arg(args, "--secret-file") {
+                    Some(path) => read_container_secret_file(path)?,
+                    None => Vec::new(),
+                };
                 let volumes: Vec<serde_json::Value> = repeated_flags(args, "--volume")
                     .into_iter()
                     .map(parse_container_volume)
@@ -6580,7 +6716,23 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
                 }
                 body
             };
-            print_json(&client.post(&base, body).await?)
+            let secret_values: Vec<String> = body
+                .get("secrets")
+                .and_then(|entries| entries.as_array())
+                .map(|entries| {
+                    entries
+                        .iter()
+                        .filter_map(|entry| entry.get("value").and_then(|value| value.as_str()))
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            print_json(
+                &client
+                    .post(&base, body)
+                    .await
+                    .map_err(|e| redact_container_create_error(e, &secret_values))?,
+            )
         }
         "source" => {
             let subaction = pos.get(1).expect("arity checked").as_str();
@@ -7784,7 +7936,7 @@ async fn cmd_deploy_plane_inner(
         } else {
             println!("✓ Uploaded {name} (not activated)");
         }
-        println!("  version    {version}");
+        println!("  version    {}", sanitize_terminal_text(version));
         for url in &urls {
             println!("  url        {url}");
         }
@@ -7910,9 +8062,12 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
         let wire = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
         let (status, text) = http_post_json(url, "/v1/deploy/upload", &token, &wire)?;
         if status != 200 {
-            return Err(format!("deploy rejected ({status}): {text}"));
+            return Err(format!(
+                "deploy rejected ({status}): {}",
+                sanitize_terminal_text(&text)
+            ));
         }
-        println!("{text}");
+        println!("{}", sanitize_terminal_text(&text));
         return Ok(());
     }
 
@@ -8690,11 +8845,14 @@ fn cmd_do_admin(args: &[String], op: &str) -> Result<(), String> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
     let body_out = text.split("\r\n\r\n").nth(1).unwrap_or("");
-    println!("{body_out}");
+    println!("{}", sanitize_terminal_text(body_out));
     if (200..300).contains(&status) {
         Ok(())
     } else {
-        Err(format!("do-{op} status {status}: {body_out}"))
+        Err(format!(
+            "do-{op} status {status}: {}",
+            sanitize_terminal_text(body_out)
+        ))
     }
 }
 
@@ -9001,6 +9159,56 @@ mod tests {
     }
 
     #[test]
+    fn container_source_connect_rejects_option_like_and_malformed_branches() {
+        let connect = |branch: &str| {
+            container_source_connect_body(&argv(&[
+                "source",
+                "connect",
+                "web",
+                "--installation",
+                "1",
+                "--repo",
+                "owner/repo",
+                "--branch",
+                branch,
+            ]))
+        };
+
+        // A branch beginning with '-' is read as a Git option by any
+        // downstream command that does not put the value after '--'. The
+        // body builder must fail before the request is sent, so no binding
+        // is created, replaced or looked up for these values.
+        for branch in [
+            "-main",
+            "--upload-pack=evil",
+            "-",
+            "release/topic.",
+            "feature/.hidden",
+            "feature/topic.lock",
+            "feature/topic.lock/sub",
+            "feature/topic@{1}",
+        ] {
+            let err = connect(branch).expect_err(branch);
+            assert!(err.contains("--branch"), "{branch}: {err}");
+        }
+
+        for branch in [
+            "main",
+            "release/2026-12",
+            "feature/login",
+            "refs/heads/main",
+            "v1.0",
+            "a-",
+        ] {
+            let body = connect(branch).unwrap_or_else(|err| panic!("{branch}: {err}"));
+            assert_eq!(
+                body.get("branch").and_then(serde_json::Value::as_str),
+                Some(branch)
+            );
+        }
+    }
+
+    #[test]
     fn container_source_error_mapping_is_actionable() {
         let err = map_container_source_error(
             "plane API HTTP 403 [OF_GIT_INSTALLATION_NOT_OWNED]: GitHub installation is not owned by this team".to_string(),
@@ -9112,6 +9320,28 @@ mod tests {
         assert!(valid_container_build_id("bld_aaaaaaaaaaaaaaaaaaaaaaaa"));
         assert!(!valid_container_build_id(""));
         assert!(!valid_container_build_id("bld/other"));
+    }
+
+    #[test]
+    fn build_log_control_characters_are_escaped() {
+        for value in (0u32..=0x1f).chain(0x7f..=0x9f) {
+            let ch = char::from_u32(value).unwrap();
+            let raw = format!("before{ch}after");
+            let safe = escape_build_log_control_chars(&raw);
+            if matches!(ch, '\n' | '\t') {
+                assert_eq!(safe, raw);
+            } else {
+                assert!(!safe.contains(ch), "U+{value:04X} was not escaped");
+            }
+        }
+        assert_eq!(
+            escape_build_log_control_chars("red: \u{1b}[31mhidden\u{1b}[0m"),
+            "red: \\u{1b}[31mhidden\\u{1b}[0m"
+        );
+        assert_eq!(
+            escape_build_log_control_chars("line one\rline two\n\tindent"),
+            "line one\\rline two\n\tindent"
+        );
     }
 
     #[test]
@@ -9905,6 +10135,168 @@ mod tests {
         }
     }
 
+    /// #599 regression (attack): another local user squats the
+    /// deterministic relocated runtime base in the shared /tmp and
+    /// plants a listener at the management socket. `of health`
+    /// must refuse before connecting, so the planted listener
+    /// receives nothing -- in particular not the bearer token.
+    #[test]
+    fn health_refuses_to_send_token_to_squatted_relocated_socket() {
+        use std::io::Read;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let guard = match of_securefs::ShortRoot::new("of599h") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(root.join("mgmt")).unwrap();
+        let token = "dummy-health-token-0123456789abcdef";
+        std::fs::write(root.join("mgmt/token"), token).unwrap();
+        let base = of_local::sockroot::SockTree::paths(&root)
+            .runtime_base()
+            .expect("deep root relocates")
+            .to_path_buf();
+        if base.exists() {
+            eprintln!("SKIP: runtime base already exists");
+            return;
+        }
+        // The squat: a loose base (no marker) with a listener at
+        // the deterministic management socket path.
+        let sock = base.join("m/of.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let server = std::thread::spawn(move || -> Option<String> {
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream
+                            .set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let _ = stream.read_to_end(&mut buf);
+                        return Some(String::from_utf8_lossy(&buf).into_owned());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stop_thread.load(Ordering::SeqCst) {
+                            return None;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            }
+        });
+        let err = cmd_health(&root).unwrap_err();
+        stop.store(true, Ordering::SeqCst);
+        let captured = server.join().unwrap();
+        assert!(
+            captured.is_none(),
+            "squatted listener must receive nothing, got {captured:?}"
+        );
+        assert!(err.contains("socket runtime dir"), "{err}");
+        assert!(!err.contains(token), "token must not leak into error: {err}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #599 regression (legitimate path): with a properly
+    /// setup-created base (`0700`, correct marker), `of health`
+    /// still dials the relocated socket and sends the token.
+    #[test]
+    fn health_sends_token_to_validated_relocated_socket() {
+        use std::io::{Read, Write};
+        use std::os::unix::fs::PermissionsExt;
+        let guard = match of_securefs::ShortRoot::new("of599ok") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(root.join("mgmt")).unwrap();
+        let token = "dummy-health-token-0123456789abcdef";
+        std::fs::write(root.join("mgmt/token"), token).unwrap();
+        let base = of_local::sockroot::SockTree::paths(&root)
+            .runtime_base()
+            .expect("deep root relocates")
+            .to_path_buf();
+        if base.exists() {
+            eprintln!("SKIP: runtime base already exists");
+            return;
+        }
+        let sock = base.join("m/of.sock");
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let marker = root.canonicalize().unwrap().display().to_string();
+        std::fs::write(base.join(".of-root"), marker).unwrap();
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_millis(300)));
+            let mut buf = Vec::new();
+            let _ = stream.read_to_end(&mut buf);
+            let body = "{\"healthy\":true}";
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            String::from_utf8_lossy(&buf).into_owned()
+        });
+        let result = cmd_health(&root);
+        let captured = server.join().unwrap();
+        assert!(result.is_ok(), "{result:?}");
+        assert!(captured.contains("/healthz"), "{captured}");
+        assert!(
+            captured.contains(&format!("Bearer {token}")),
+            "validated socket must still receive the token: {captured}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// #599 regression (forged status): `of status` must not read
+    /// `host-status.json` through a squatted runtime base.
+    #[test]
+    fn host_status_view_ignores_forged_status_in_squatted_base() {
+        use std::os::unix::fs::PermissionsExt;
+        let guard = match of_securefs::ShortRoot::new("of599s") {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("SKIP: /tmp not writable ({e})");
+                return;
+            }
+        };
+        let root = guard.path().join("deep").join("x".repeat(100));
+        std::fs::create_dir_all(&root).unwrap();
+        let base = of_local::sockroot::SockTree::paths(&root)
+            .runtime_base()
+            .expect("deep root relocates")
+            .to_path_buf();
+        if base.exists() {
+            eprintln!("SKIP: runtime base already exists");
+            return;
+        }
+        std::fs::create_dir_all(base.join("w")).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(base.join("w/host-status.json"), "{\"forged\":true}").unwrap();
+        let view = host_status_view(&root);
+        assert_eq!(view["running"], false, "{view}");
+        let err = view["error"].as_str().expect("refusal reason");
+        assert!(err.contains("socket runtime dir"), "{err}");
+        assert!(
+            !view.to_string().contains("forged"),
+            "planted status must not surface: {view}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn container_wiring_requires_digest_image_and_enable_flag() {
         let root = of_securefs::ShortRoot::new("of-of-init-bad").unwrap();
@@ -9927,13 +10319,103 @@ mod tests {
 
     #[test]
     fn container_build_env_secret_is_an_action_local_bare_flag() {
-        let create = argv(&["create", "web", "--secret", "TOKEN=value"]);
+        let create = argv(&["create", "web", "--secret-file", "-"]);
         assert_eq!(positional(&create), vec!["create", "web"]);
         let build_env = argv(&["build-env", "set", "web", "NPM_TOKEN", "--secret"]);
         assert_eq!(
             positional_with_bare(&build_env, &["--secret"]),
             vec!["build-env", "set", "web", "NPM_TOKEN"]
         );
+    }
+
+    #[test]
+    fn container_create_secret_file_entries_are_bounded_without_value_leaks() {
+        let entries =
+            parse_container_secret_entries("TOKEN=shh\nexport SECOND='two words'\n").unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                serde_json::json!({"name": "SECOND", "value": "two words"}),
+                serde_json::json!({"name": "TOKEN", "value": "shh"}),
+            ]
+        );
+        assert!(parse_container_secret_entries("# no entries\n")
+            .unwrap_err()
+            .contains("at least one"));
+        let malformed = parse_container_secret_entries("TOKEN=shh\nBROKEN\n").unwrap_err();
+        assert!(malformed.contains("line 2"), "{malformed}");
+        assert!(!malformed.contains("shh"), "{malformed}");
+        assert!(parse_container_secret_entries("TOKEN=\n")
+            .unwrap_err()
+            .contains("empty value"));
+        assert!(parse_container_secret_entries("TOKEN=a\0b\n")
+            .unwrap_err()
+            .contains("without NUL"));
+        let oversized = format!(
+            "TOKEN={}\n",
+            "x".repeat(CONTAINER_SECRET_VALUE_MAX_BYTES + 1)
+        );
+        assert!(parse_container_secret_entries(&oversized)
+            .unwrap_err()
+            .contains("at most"));
+        let redacted = redact_container_create_error(
+            "plane echoed shh back".to_string(),
+            &["shh".to_string()],
+        );
+        assert_eq!(redacted, "plane echoed <redacted> back");
+    }
+
+    #[test]
+    fn container_create_rejects_legacy_secret_argv_without_echoing_it() {
+        for args in [
+            argv(&["create", "web", "--secret", "TOKEN=needless-secret"]),
+            argv(&["create", "web", "--secret=TOKEN=needless-secret"]),
+        ] {
+            let err = reject_container_create_argv_secret(&args).unwrap_err();
+            assert!(err.contains("must not be passed in argv"), "{err}");
+            assert!(!err.contains("needless-secret"), "{err}");
+        }
+        assert!(reject_container_create_argv_secret(&argv(&[
+            "create",
+            "web",
+            "--secret-file",
+            "-",
+        ]))
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn container_create_refuses_argv_secret_before_plane_context() {
+        for args in [
+            argv(&[
+                "create",
+                "web",
+                "--image",
+                "nginx:latest",
+                "--port",
+                "http:80",
+                "--secret",
+                "TOKEN=dispatch-secret",
+            ]),
+            argv(&[
+                "create",
+                "web",
+                "--image",
+                "nginx:latest",
+                "--port",
+                "http:80",
+                "--secret=TOKEN=dispatch-secret",
+            ]),
+            // Malformed arity must not fall back to a usage error that hides
+            // the argv exposure.
+            argv(&["create", "--secret", "TOKEN=dispatch-secret"]),
+        ] {
+            let err = cmd_containers(&args)
+                .await
+                .expect_err("secret values in argv must be refused");
+            assert!(err.contains("must not be passed in argv"), "{err}");
+            assert!(!err.contains("dispatch-secret"), "{err}");
+        }
     }
 
     #[test]

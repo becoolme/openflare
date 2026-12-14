@@ -163,7 +163,11 @@ Legend for the injection column:
   image or tenant input. The agent removes workerd's `PublishAllPorts` and
   replaces it with an explicit `39001/tcp` binding on `127.0.0.1` with an empty
   `HostPort`; Docker therefore allocates an ephemeral loopback-only host port
-  whose inspect shape remains exactly what workerd parses. The supervisor also
+  whose inspect shape remains exactly what workerd parses. For every other
+  container, `PublishAllPorts=true` is rejected like non-empty `PortBindings`
+  and any remaining `PublishAllPorts` value is stripped before forwarding, so
+  a tenant cannot publish its exposed ports on host interfaces by combining
+  top-level `ExposedPorts` with `PublishAllPorts`. The supervisor also
   pre-creates a session-scoped bridge network labelled with the exact workerd
   session and agent ownership. The agent rewrites the sidecar onto that network
   and maps workerd's hard-coded `GET /networks/bridge` probe to it, preserving
@@ -998,15 +1002,27 @@ different credentialRef uses fail closed because the shared image store and
 singleflight cannot distinguish them. cell-controller materializes the
 control plane's host-only `containerRegistry` render-inputs projection into
 `container-registry-credentials.json` (0600, atomic, separate from the
-isolate-facing render-inputs file), preserving `repositoryPrefix` and
-`credentialRevision` as distribution metadata. of-host re-reads that artifact
-on every reconcile, requires the artifact registry plus `/`-terminated
-repository prefix to cover each signed reference, writes only the narrow
-runtime schema into the supervisor's dedicated credential directory, emits
-descriptor `imageCredentials` solely from signed provenance, and prunes stale
+isolate-facing render-inputs file), preserving `tenantId`, `repositoryPrefix`
+and `credentialRevision` as distribution metadata. `tenantId` is the owning
+tenant, not a hint: of-host authorizes a signed credential reference only for
+that tenant, and the standalone runner keys its lookup by tenant plus
+credentialRef. cell-controller does not redistribute an entry without ownership
+evidence, and consumers treat such an entry in a pre-existing artifact as
+unusable rather than cell-global. of-host re-reads that artifact on every
+reconcile, requires the artifact registry plus `/`-terminated repository
+prefix to cover each signed reference, writes only the narrow runtime schema
+into the supervisor's dedicated credential directory, emits descriptor
+`imageCredentials` solely from signed provenance, and prunes stale
 credentialRef files only after descriptor reconciliation succeeds. Missing,
-malformed, out-of-scope, or unsigned credential use blocks provisioning before
-snapshot adoption; the previous generation keeps serving.
+malformed, wrongly owned, out-of-scope, or unsigned credential use rejects
+provisioning for that tenant only: its existing descriptor, secret, and runtime
+credential files are retained, so the container agent keeps the previously
+provisioned image, while every other tenant still adopts the new snapshot. The
+refused tenant's workers still converge to the new snapshot; if they depend on
+a container change from that snapshot, that tenant's containers stay on the old
+descriptor (fail-closed, scoped to that tenant) until a valid declaration is
+published. Host-local failures such as an unwritable descriptor directory still
+block the whole reconcile.
 
 `deploy/standalone/e2e-private-registry-pull.sh` is the live preparation
 acceptance for this contract. It uses a digest-pinned local registry with
@@ -1041,7 +1057,13 @@ mismatch, invalid digest shape, capacity overflow, invalid or missing control
 secrets, and tenants without a registered isolation uid remove or refuse the affected tenant
 instead of keeping a stale authority boundary. Descriptor digest changes and
 control-secret content rotation rekey the tenant agent. Descriptor removal
-stops it and removes both sockets. Tenant tasks that exit are restarted on the
+stops it, removes both sockets, and stops the tenant session's running
+containers (best-effort, scoped by the exact session label re-checked
+client-side) so a revoked tenant keeps no unattended workload after its
+agent and reaper are gone. The same session stop runs when a tenant agent
+fails to start or restart, because then no agent owns the session either; a
+successful rekey instead hands the session to the new agent's reaper.
+Tenant tasks that exit are restarted on the
 bounded scan cadence; a hung shutdown is aborted after the configured grace.
 
 When of-host per-tenant uid isolation is enabled, the supervisor must be
@@ -1154,7 +1176,70 @@ agent socket runtime triple is provisioned. A false/absent bit makes
 control-plane container deploys fail closed instead of rendering an inert
 declaration on a host without its data plane.
 
+## Standalone runner image authority
+
+The standalone runner (`of-container-runner`) shares one node-local Docker
+image store across tenants. Local presence of an image is therefore never
+treated as permission to run it.
+
+Docker does not report which credential pulled a local image, so the runner
+keeps `<standalone.dir>/image-authority.json` (owner-only `0600`, atomic). It
+maps each image, keyed by its Docker-normalized `registry/repository@digest`
+identity so alias spellings share one entry, to the set of credential
+authorities whose own registry pull succeeded (`null` = an anonymous pull;
+a credentialed pull is recorded as `tenantId/credentialRef`, because a
+credentialRef is owned by one tenant and the same name in another tenant is a
+different authority).
+A container reuses a local copy only when its declared authority (its
+`imageCredentialRef`, or anonymous) is already in that set. Otherwise the
+runner forces a registry pull with exactly that authority before the first
+start, and records it only when the pull succeeds. A tenant that cannot pull
+the image itself gets a status error; other tenants' running containers are
+not affected.
+
+Within one tenant, declaring the same image under different authorities is
+ambiguous and fails closed for that tenant's affected containers, mirroring
+the supervisor's per-tenant rule.
+
+A missing state file (a runner upgraded from an older generation) starts empty:
+existing containers keep running, and each new instance start re-verifies
+access with a fresh pull, so public images keep working. An unreadable or
+invalid state file disables image preparation entirely rather than forgetting
+recorded authority.
+
 ## Changelog
+- 2026-12-13: scope host-only registry credentials to their owning tenant.
+  The distribution artifact carries `tenantId` as ownership evidence, of-host
+  authorizes signed image credential use only for that tenant, and the
+  standalone runner resolves credentials through the tenant plus credentialRef
+  key. Entries without ownership evidence are not redistributed and fail closed
+  instead of becoming cell-global capabilities. The runner's image authority
+  record is tenant-qualified too, so a same-named credentialRef in another
+  tenant must prove registry access itself.
+- 2026-12-13: stop a removed tenant's session containers. Descriptor removal
+  previously stopped only the tenant agent, leaving its running containers
+  executing with no inactivity or lease reaper behind. The supervisor now
+  stops the exact session's running containers on removal and when a tenant
+  agent fails to start or restart, reusing the label-scoped list/stop the
+  firewall quarantine uses.
+- 2026-12-12: isolate container provisioning failures per tenant. A tenant
+  whose signed image reference or registry credential provenance cannot be
+  validated is now reported and skipped by itself; its previously written
+  descriptor, secret, and required runtime credential files are retained. Other
+  tenants adopt the same snapshot, so one malformed tenant declaration no
+  longer blocks the pod-wide control plane. Host-local I/O failures still fail
+  the whole reconcile.
+- 2026-12-12: reject tenant `PublishAllPorts=true` at container create. The
+  default-policy create path now rejects any `PublishAllPorts=true` outside
+  the exact platform sidecar shape and platform image digest, and strips any
+  remaining `PublishAllPorts` value before forwarding, closing the bypass of
+  the host port-binding prohibition via top-level `ExposedPorts`. The exact
+  sidecar keeps its stripped `PublishAllPorts` plus explicit loopback-only
+  `39001/tcp` binding rewrite.
+- 2026-12-12: enforce standalone image credential authority. The runner
+  records which registry authorities proved access to each locally present
+  image in `image-authority.json` and forces a pull with the requested
+  authority before any other authority may use a local copy.
 - 2026-12-10: paginate object listings and make placement-lease reaping require
   a complete lease view. `ObjectStore::list_children_complete` pages through S3
   continuation tokens (bounded by an explicit item limit that errors instead of

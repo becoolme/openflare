@@ -31,7 +31,12 @@ import avifDecWasmBytes from "../third_party/jsquash/avif/avif_dec.wasm";
 import avifEncFactory from "../third_party/jsquash/avif/avif_enc.js";
 import avifEncWasmBytes from "../third_party/jsquash/avif/avif_enc.wasm";
 import { decodeBmp, decodeGif } from "./images-decode.js";
-import { EngineError, type ImageDataLike } from "./images-wire.js";
+import {
+  EngineError,
+  IMAGES_TRANSFORM_MAX_PIXELS,
+  sniffImage,
+  type ImageDataLike,
+} from "./images-wire.js";
 
 export { EngineError };
 export type { ImageDataLike };
@@ -117,8 +122,29 @@ function frame(data: Uint8ClampedArray | Uint8Array, width: number, height: numb
 
 // ---- decode ----------------------------------------------------------
 /** Decode a full container to RGBA. `format` is the sniffer result —
- * decode trusts it (the wire layer already rejected unknowns). */
-export async function decodeImage(bytes: Uint8Array, format: string): Promise<ImageDataLike> {
+ * decode trusts it (the wire layer already rejected unknowns).
+ *
+ * Every codec allocates a `width*height*4` RGBA frame as its first
+ * step, so the declared container dimensions are checked against
+ * `maxPixels` before the decode call: a small compressed file claiming
+ * huge dimensions must be refused before the allocation, not after. A
+ * header that carries no usable dimensions fails closed instead of
+ * running the codec unbounded, and the decoded frame is checked once
+ * more as a backstop. */
+export async function decodeImage(
+  bytes: Uint8Array,
+  format: string,
+  maxPixels: number = IMAGES_TRANSFORM_MAX_PIXELS,
+): Promise<ImageDataLike> {
+  const declared = sniffImage(bytes);
+  if (declared && declared.format === format) {
+    if (declared.width <= 0 || declared.height <= 0) {
+      throw new EngineError(9420, `images: ${format} header has no usable dimensions`);
+    }
+    if (declared.width * declared.height > maxPixels) {
+      throw new EngineError(9401, `images: ${format} source exceeds the transform pixel cap`);
+    }
+  }
   await ensureEngine();
   let out: ImageDataLike | null | undefined;
   switch (format) {
@@ -136,10 +162,10 @@ export async function decodeImage(bytes: Uint8Array, format: string): Promise<Im
       break;
     case "gif":
       // First frame only — multi-frame `anim` is rejected upstream.
-      out = decodeGif(bytes);
+      out = decodeGif(bytes, maxPixels);
       break;
     case "bmp":
-      out = decodeBmp(bytes);
+      out = decodeBmp(bytes, maxPixels);
       break;
     default:
       // svg has no vendored decoder — fail closed upstream of
@@ -148,6 +174,12 @@ export async function decodeImage(bytes: Uint8Array, format: string): Promise<Im
   }
   if (!out || !(out.data instanceof Uint8ClampedArray)) {
     throw new EngineError(9420, `images: ${format} decode failed (corrupt or unsupported variant)`);
+  }
+  if (!out.width || !out.height) {
+    throw new EngineError(9420, `images: ${format} decode produced an empty frame`);
+  }
+  if (out.width * out.height > maxPixels) {
+    throw new EngineError(9401, `images: ${format} decoded frame exceeds the transform pixel cap`);
   }
   return out;
 }

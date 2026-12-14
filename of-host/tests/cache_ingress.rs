@@ -8,7 +8,9 @@
 //!   the `*` key;
 //! - `stale-if-error` serves the stored copy on an upstream 5xx (`STALE`);
 //! - `stale-while-revalidate` serves the stored copy immediately
-//!   (`UPDATING`) and refreshes it in the background.
+//!   (`UPDATING`) and refreshes it in the background;
+//! - Cache Deception Armor refuses heuristic storage for unknown or missing
+//!   extensions while still caching genuine static assets.
 
 mod common;
 
@@ -178,6 +180,69 @@ async fn vary_variants_are_isolated_and_purged() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deception_armor_refuses_unknown_or_missing_extension() {
+    let h = CacheHarness::new("v1", false).await;
+    let html = ("x-stub-emit-header", "content-type=text/html");
+
+    // A private page requested through an attacker-chosen static-looking
+    // extension is never stored: no Cache-Control, so heuristics would
+    // otherwise admit it and serve the copy to the attacker later.
+    for _ in 0..2 {
+        let (status, headers, body) =
+            http_get(h.addr(), "app.example.com", "/account/avatar.woff", &[html]).await;
+        assert_eq!(status, 200);
+        assert_eq!(status_of(&headers), "BYPASS", "{headers:?}");
+        assert!(body.contains("stub ok"), "{body}");
+    }
+    // Extensionless private paths (a trailing slash) are refused too.
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/account/", &[html]).await;
+    assert_eq!(status_of(&headers), "BYPASS", "{headers:?}");
+    assert!(
+        purge(&h, r#"{"tenantId":"t1","workerId":"w1"}"#)
+            .await
+            .contains("\"purged\":0"),
+        "a deception mismatch must never be stored"
+    );
+
+    // A genuine static asset with a matching MIME still uses heuristics.
+    let css = ("x-stub-emit-header", "content-type=text/css");
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/style.css", &[css]).await;
+    assert_eq!(status_of(&headers), "MISS", "{headers:?}");
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/style.css", &[css]).await;
+    assert_eq!(status_of(&headers), "HIT", "{headers:?}");
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn multiple_vary_field_lines_isolate_cookie_variants() {
+    let h = CacheHarness::new("v1", false).await;
+    let emit = "cache-control=max-age=60,vary=accept-encoding,vary=cookie";
+    let req = |cookie: &'static str| {
+        [
+            ("accept-encoding", "gzip"),
+            ("cookie", cookie),
+            ("x-stub-emit-header", emit),
+        ]
+    };
+
+    let (status, headers, _) = http_get(h.addr(), "app.example.com", "/", &req("user=a")).await;
+    assert_eq!(status, 200);
+    assert_eq!(status_of(&headers), "MISS", "{headers:?}");
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/", &req("user=a")).await;
+    assert_eq!(status_of(&headers), "HIT", "{headers:?}");
+
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/", &req("user=b")).await;
+    assert_eq!(
+        status_of(&headers),
+        "MISS",
+        "the second Vary field line must keep cookie variants isolated: {headers:?}"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn set_cookie_bypasses_and_never_stores() {
     let h = CacheHarness::new("v1", false).await;
     let emit = "cache-control=max-age=60,set-cookie=a=b";
@@ -198,6 +263,50 @@ async fn set_cookie_bypasses_and_never_stores() {
             .await
             .contains("\"purged\":0"),
         "a bypassed response must never be stored"
+    );
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_no_store_never_stores_but_no_cache_remains_storable() {
+    let h = CacheHarness::new("v1", false).await;
+    let emit = ("x-stub-emit-header", "cache-control=max-age=60");
+
+    // A client-controlled request no-store must prevent storage even when the
+    // tenant response is explicitly cacheable. Repeat it to prove neither the
+    // first nor a later response enters the store.
+    let no_store = [emit, ("cache-control", "no-store")];
+    for _ in 0..2 {
+        let (status, headers, body) =
+            http_get(h.addr(), "app.example.com", "/no-store", &no_store).await;
+        assert_eq!(status, 200);
+        assert_eq!(status_of(&headers), "BYPASS", "{headers:?}");
+        assert!(body.contains("stub ok"), "{body}");
+        assert_eq!(
+            h.state.cache_store().stats().0,
+            0,
+            "request no-store must stop before put_tiered"
+        );
+    }
+
+    // no-cache has weaker semantics: it bypasses lookup and forces a fresh
+    // upstream response, but that response is still storable for later clients.
+    let no_cache = [emit, ("cache-control", "no-cache")];
+    let (status, headers, _) = http_get(h.addr(), "app.example.com", "/no-cache", &no_cache).await;
+    assert_eq!(status, 200);
+    assert_eq!(status_of(&headers), "BYPASS", "{headers:?}");
+    assert_eq!(
+        h.state.cache_store().stats().0,
+        1,
+        "request no-cache must remain storable"
+    );
+
+    let (_, headers, _) = http_get(h.addr(), "app.example.com", "/no-cache", &[emit]).await;
+    assert_eq!(
+        status_of(&headers),
+        "HIT",
+        "the response revalidated under request no-cache should serve later: {headers:?}"
     );
 
     h.stop().await;
@@ -298,6 +407,31 @@ async fn swr_serves_updating_then_background_refreshes() {
     }
     let refreshed = refreshed.expect("background refresh must update the stored copy");
     assert!(refreshed.contains("stub ok"), "{refreshed}");
+
+    h.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_cache_swr_refreshes_instead_of_serving_stale() {
+    let h = CacheHarness::new("v1", false).await;
+    let emit = (
+        "x-stub-emit-raw",
+        "cache-control: no-cache, max-age=1, stale-while-revalidate=60",
+    );
+
+    let (status, headers, cold) = http_get(h.addr(), "app.example.com", "/", &[emit]).await;
+    assert_eq!(status, 200);
+    assert_eq!(status_of(&headers), "MISS", "{headers:?}");
+
+    tokio::time::sleep(Duration::from_millis(1_100)).await;
+
+    let (status, headers, refreshed) = http_get(h.addr(), "app.example.com", "/", &[emit]).await;
+    assert_eq!(status, 200);
+    assert_eq!(status_of(&headers), "MISS", "{headers:?}");
+    assert_ne!(
+        refreshed, cold,
+        "no-cache must not replay the stored response from the SWR window"
+    );
 
     h.stop().await;
 }

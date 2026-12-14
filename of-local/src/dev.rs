@@ -7,14 +7,16 @@
 //! child down gracefully (SIGTERM → SIGKILL).
 //!
 //! Dev-only behaviors (never reachable from a production config):
-//! - `ingress.devCatchAll` routes ANY Host to the single deployed
-//!   worker so `curl http://127.0.0.1:8787/` works without a Host.
+//! - `ingress.devCatchAll` routes the explicit loopback/dev.host
+//!   allow-list to the single deployed worker so
+//!   `curl http://127.0.0.1:8787/` works without a configured route.
 //! - `.dev.vars` is loaded per deploy: keys declared in `of.toml`
 //!   `[secrets]` fill their secret refs; the rest merge into vars.
 
 use crate::LocalError;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Default ingress bind — IPv4 loopback only; dev never listens
@@ -350,7 +352,13 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     // env-resolved config (wrangler sources); a native `of.toml`
     // carries `dev` inside `WorkerToml` instead.
     let dev_cfg = session_dev_table(&config_dir, opts.env_name.as_deref(), &src, &meta)?;
-    let ports = DevPorts::alloc(&opts, dev_cfg.as_ref())?;
+    // Hold the allocation gate only while drawing ports; the probe
+    // listeners returned alongside them keep the numbers reserved
+    // through the (potentially slow) config write and deploy below.
+    let (ports, held) = {
+        let _gate = acquire_launch_gate().await;
+        DevPorts::alloc(&opts, dev_cfg.as_ref())?
+    };
 
     // wrangler `[build] command` custom builds run before dev/deploy.
     // Vite-plugin projects are documented as not applicable, and the
@@ -366,7 +374,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
     } else {
         None
     };
-    write_dev_configs(&root, &key, &runtime, &ports)?;
+    write_dev_configs(&root, &key, &runtime, &ports, dev_cfg.as_ref())?;
     // Framework adapters outside the vite-plugin family point `main`
     // into build output (opennext `.open-next/worker.js`, astro
     // `dist/_worker.js`) or at a source shim importing it (remix
@@ -484,6 +492,12 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         },
     };
     let serve_root = root.clone();
+    // Handoff under the launch gate: close the probe listeners and
+    // spawn the supervised children immediately, then hold the gate
+    // until the host answers `/readyz`. That way no sibling session can
+    // draw these ports between the close and the child's bind.
+    let handoff = acquire_launch_gate().await;
+    drop(held);
     let mut serve_task =
         tokio::spawn(async move { crate::serve::run(&serve_root, &serve_opts).await });
 
@@ -494,7 +508,20 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
         let _ = serve_task.await;
         return Err(e);
     }
+    drop(handoff);
     clock.mark("children ready");
+    // Snapshot the watch baseline here, before `start` returns. Taken
+    // later inside the loop task, an edit the caller makes right after
+    // `start` would be folded into the baseline and never redeploy.
+    // After ready, so whatever the children write during boot stays out
+    // of the diff, as before.
+    let watch_baseline = (!(opts.no_watch || opts.test_mode)).then(|| {
+        WatchBaseline::take(
+            &worker_dir,
+            opts.env_name.as_deref(),
+            watch_build.as_ref().map(|wb| wb.exclude.as_str()),
+        )
+    });
 
     // Live worker logs on the terminal (`--no-logs` disables) —
     // starts only after ready so the control listener exists. Test
@@ -539,6 +566,7 @@ pub async fn start(opts: DevOptions) -> Result<DevSession, LocalError> {
             root,
             worker_dir,
             watch_build,
+            watch_baseline.unwrap_or_default(),
             serve_task,
             loop_stop,
             opts.no_watch || opts.test_mode,
@@ -614,11 +642,36 @@ struct WatchBuild {
     custom: Option<crate::custombuild::CustomBuild>,
 }
 
+/// The watcher's starting point: the dot-dir roots `main` lives in and
+/// the filtered tree signature, both taken when the session starts.
+#[derive(Default)]
+struct WatchBaseline {
+    dot_roots: Vec<String>,
+    sig: BTreeMap<String, (u128, u64)>,
+}
+
+impl WatchBaseline {
+    fn take(worker_dir: &Path, env_name: Option<&str>, exclude: Option<&str>) -> Self {
+        let dot_roots = watch_dot_roots(worker_dir, env_name);
+        let sig = sig_filtered(worker_dir, &dot_roots, exclude);
+        WatchBaseline { dot_roots, sig }
+    }
+}
+
+/// Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`), watched
+/// so a framework rebuild redeploys.
+fn watch_dot_roots(dir: &Path, env_name: Option<&str>) -> Vec<String> {
+    crate::project_cfg::load_worker_meta_for_local_dev(dir, env_name)
+        .map(|(m, _, _)| crate::worker_pkg::dot_roots(&m))
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_loop(
     root: PathBuf,
     worker_dir: PathBuf,
     watch_build: Option<WatchBuild>,
+    baseline: WatchBaseline,
     mut serve_task: tokio::task::JoinHandle<Result<(), LocalError>>,
     mut stop_rx: tokio::sync::watch::Receiver<bool>,
     no_watch: bool,
@@ -627,21 +680,14 @@ async fn run_loop(
     verbose: bool,
     extra_vars: &BTreeMap<String, String>,
 ) -> Result<(), LocalError> {
-    // Dot-dir subtrees `main` lives in (`.output/`, `.open-next/`) are
-    // watched too, so a framework rebuild redeploys. Re-derived only
-    // when the signature moves (a config edit is itself a trigger) —
-    // a `cloudflare.config.ts` load is too heavy for every poll.
-    let dot_roots_of = |dir: &Path| {
-        crate::project_cfg::load_worker_meta_for_local_dev(dir, env_name.as_deref())
-            .map(|(m, _, _)| crate::worker_pkg::dot_roots(&m))
-            .unwrap_or_default()
-    };
-    let mut dot_roots = dot_roots_of(&worker_dir);
-    let mut sig = sig_filtered(
-        &worker_dir,
-        &dot_roots,
-        watch_build.as_ref().map(|wb| wb.exclude.as_str()),
-    );
+    // Dot roots are re-derived only when the signature moves (a config
+    // edit is itself a trigger) — a `cloudflare.config.ts` load is too
+    // heavy for every poll.
+    let dot_roots_of = |dir: &Path| watch_dot_roots(dir, env_name.as_deref());
+    let WatchBaseline {
+        mut dot_roots,
+        mut sig,
+    } = baseline;
     let mut changed_at: Option<Instant> = None;
     // First sighting of the current change burst — the edit→serving
     // clock starts here, before the debounce.
@@ -1027,9 +1073,9 @@ fn ensure_root(
 }
 
 /// Facade dist for capnp renders: `--facade-dist`, `OF_FACADE_DIST`,
-/// the release runtime pack, a `facade/` dir found by walking up from
-/// the of executable (repo `target/<profile>/of` → repo root), or the
-/// baked image copy. Required for real workerd; optional under the stub.
+/// the release runtime pack, a trusted `facade/` dir found by walking up
+/// from the of executable (repo `target/<profile>/of` → repo root), or
+/// the baked image copy. Required for real workerd; optional under the stub.
 fn resolve_facade(
     opts: &DevOptions,
     runtime: &DevRuntime,
@@ -1046,10 +1092,17 @@ fn resolve_facade(
     }
     let has_manifest = |d: &Path| d.join("manifest.json").is_file();
     if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let cand = anc.join("facade");
-            if has_manifest(&cand) {
-                return Ok(Some(cand));
+        match find_facade_near_exe(&exe) {
+            Ok(Some(cand)) => return Ok(Some(cand)),
+            Ok(None) => {}
+            Err(reason) => {
+                return Err(LocalError::Op(
+                    "dev",
+                    format!(
+                        "refusing facade directory discovered from {}: {reason}",
+                        exe.display()
+                    ),
+                ));
             }
         }
     }
@@ -1068,6 +1121,245 @@ fn resolve_facade(
                 .into(),
         )),
     }
+}
+
+/// Which trust rule a directory plays in the executable-adjacent facade
+/// search. The leaf and the path span shared by the executable and the
+/// candidate are private to this user; shared system ancestors only need
+/// the sticky/rename rules that keep another local principal from
+/// replacing a component.
+/// The identity the facade trust rules are evaluated for: the effective
+/// uid and, when it has one, that user's private group.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct FacadeUser {
+    euid: u32,
+    private_gid: Option<u32>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FacadeDirRole {
+    Leaf,
+    OwnedPath,
+    SharedAncestor,
+}
+
+/// Trust predicate for one directory in the executable-adjacent facade
+/// search, split out so ownership cases that cannot be portably created
+/// in a unit fixture are still directly testable.
+///
+/// `Leaf` and `OwnedPath` are deliberately stricter than shared system
+/// ancestors: they must be owned by the effective uid and must not be
+/// world writable, nor group writable unless the group is this user's
+/// private group (`private_gid`, see `user_private_group`) — the umask
+/// 0002 layout of distributions that give every user their own group, in
+/// which group write admits no other principal. `SharedAncestor` may be
+/// root-owned (the unprivileged local attacker in the threat model cannot
+/// write root's directories), and a group/world-writable ancestor is acceptable only
+/// when sticky — `/tmp` is the model: another user can create entries
+/// there, but cannot rename or delete this user's entries. Any created
+/// substitute is then rejected by the stricter ownership check on the
+/// candidate or executable path itself.
+fn facade_dir_problem(
+    is_dir: bool,
+    is_symlink: bool,
+    uid: u32,
+    gid: u32,
+    mode: u32,
+    user: FacadeUser,
+    role: FacadeDirRole,
+) -> Option<&'static str> {
+    let FacadeUser { euid, private_gid } = user;
+    if is_symlink {
+        return Some("is a symlink");
+    }
+    if !is_dir {
+        return Some("is not a directory");
+    }
+    match role {
+        FacadeDirRole::Leaf | FacadeDirRole::OwnedPath => {
+            if uid != euid {
+                return Some("is owned by another user");
+            }
+            let group_write_shared = mode & 0o020 != 0 && private_gid != Some(gid);
+            if mode & 0o002 != 0 || group_write_shared {
+                return Some("is group- or world-writable");
+            }
+        }
+        FacadeDirRole::SharedAncestor => {
+            if uid != euid && uid != 0 {
+                return Some("is owned by another user");
+            }
+            if mode & 0o022 != 0 && mode & 0o1000 == 0 {
+                return Some("is group- or world-writable without the sticky bit");
+            }
+        }
+    }
+    None
+}
+
+fn current_euid() -> u32 {
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+/// The effective user's private group: the primary group, named after the
+/// user, with no other listed members (the "user private group" scheme of
+/// Debian, Ubuntu and Fedora). `None` when the primary group is shared or
+/// cannot be read, which keeps the strict no-group-write rule.
+fn user_private_group(euid: u32) -> Option<u32> {
+    use std::ffi::CStr;
+    let mut pw_buf = vec![0 as libc::c_char; 16 * 1024];
+    // SAFETY: an all-zero `passwd` is a valid out-parameter value.
+    let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut pw_out: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: every pointer refers to a live local, and the length is the
+    // buffer's real size; getpwuid_r writes only within them.
+    let rc = unsafe {
+        libc::getpwuid_r(
+            euid,
+            &mut pwd,
+            pw_buf.as_mut_ptr(),
+            pw_buf.len(),
+            &mut pw_out,
+        )
+    };
+    if rc != 0 || pw_out.is_null() || pwd.pw_name.is_null() {
+        return None;
+    }
+    // SAFETY: on success pw_name is a NUL-terminated string inside pw_buf,
+    // which outlives `user`.
+    let user = unsafe { CStr::from_ptr(pwd.pw_name) }.to_bytes();
+    let gid = pwd.pw_gid;
+    let mut gr_buf = vec![0 as libc::c_char; 64 * 1024];
+    // SAFETY: an all-zero `group` is a valid out-parameter value.
+    let mut grp: libc::group = unsafe { std::mem::zeroed() };
+    let mut gr_out: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: as for getpwuid_r above.
+    let rc = unsafe {
+        libc::getgrgid_r(
+            gid,
+            &mut grp,
+            gr_buf.as_mut_ptr(),
+            gr_buf.len(),
+            &mut gr_out,
+        )
+    };
+    if rc != 0 || gr_out.is_null() || grp.gr_name.is_null() {
+        return None;
+    }
+    // SAFETY: on success gr_name and the NULL-terminated gr_mem array (and
+    // each member string) live inside gr_buf for the rest of this function.
+    unsafe {
+        if CStr::from_ptr(grp.gr_name).to_bytes() != user {
+            return None;
+        }
+        let mut member = grp.gr_mem;
+        while !member.is_null() && !(*member).is_null() {
+            if CStr::from_ptr(*member).to_bytes() != user {
+                return None;
+            }
+            member = member.add(1);
+        }
+    }
+    Some(gid)
+}
+
+fn validate_facade_dir(path: &Path, role: FacadeDirRole, user: FacadeUser) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+    let mode = meta.permissions().mode() & 0o7777;
+    if let Some(problem) = facade_dir_problem(
+        meta.is_dir(),
+        meta.file_type().is_symlink(),
+        meta.uid(),
+        meta.gid(),
+        mode,
+        user,
+        role,
+    ) {
+        return Err(format!("{} {problem}", path.display()));
+    }
+    Ok(())
+}
+
+/// Validate a candidate `base/facade` discovered for an executable in
+/// `exe_dir`. Three invariants make the path non-substitutable by another
+/// local user before the facade manifest or modules are read:
+///
+/// - the candidate leaf is a real directory owned by this user and not
+///   group/world writable;
+/// - every directory in the span from `base` through `exe_dir` meets the
+///   same private-owner rule, because those names are the ones the search
+///   result depends on;
+/// - the remaining ancestors above `base` are root/user-owned and are not
+///   replaceable in a shared writable directory, closing rename races
+///   outside the private span.
+///
+/// Symlinks fail closed even when they currently point at a benign tree:
+/// the path, not the target a symlink happens to name today, is what the
+/// later module loads will resolve.
+fn validate_facade_candidate(candidate: &Path, base: &Path, exe_dir: &Path) -> Result<(), String> {
+    let euid = current_euid();
+    let user = FacadeUser {
+        euid,
+        private_gid: user_private_group(euid),
+    };
+    validate_facade_dir(candidate, FacadeDirRole::Leaf, user)?;
+    let rel = exe_dir.strip_prefix(base).map_err(|_| {
+        format!(
+            "{} is not an ancestor of the executable directory {}",
+            base.display(),
+            exe_dir.display()
+        )
+    })?;
+    let mut cursor = base.to_path_buf();
+    validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, user)?;
+    for component in rel.components() {
+        match component {
+            Component::Normal(part) => cursor.push(part),
+            _ => {
+                return Err(format!(
+                    "executable directory {} contains a non-normal path component",
+                    exe_dir.display()
+                ));
+            }
+        }
+        validate_facade_dir(&cursor, FacadeDirRole::OwnedPath, user)?;
+    }
+    for ancestor in base.ancestors().skip(1) {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
+        validate_facade_dir(ancestor, FacadeDirRole::SharedAncestor, user)?;
+    }
+    Ok(())
+}
+
+/// The implicit executable-adjacent lookup, separated from
+/// `std::env::current_exe` so tests can exercise hostile layouts locally.
+/// Only candidates with a manifest are considered; a candidate that exists
+/// but fails the trust check is a hard error rather than a skip, because
+/// silently searching outward could turn a planted directory into a
+/// surprising fallback to a different installation.
+fn find_facade_near_exe(exe: &Path) -> Result<Option<PathBuf>, String> {
+    let Some(exe_dir) = exe.parent() else {
+        return Ok(None);
+    };
+    if !exe_dir.is_absolute()
+        || exe_dir
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        return Ok(None);
+    }
+    for base in exe_dir.ancestors() {
+        let candidate = base.join("facade");
+        if candidate.join("manifest.json").is_file() {
+            validate_facade_candidate(&candidate, base, exe_dir)?;
+            return Ok(Some(candidate));
+        }
+    }
+    Ok(None)
 }
 
 fn check_facade_dir(dir: &Path) -> Result<Option<PathBuf>, LocalError> {
@@ -1362,10 +1654,15 @@ struct DevPorts {
 }
 
 impl DevPorts {
+    /// Allocate every listener address and return them together with
+    /// the probe listeners, which stay bound until the handoff in
+    /// [`start`]. Keeping them open makes the numbers unique within a
+    /// session and stops a parallel `of dev` from drawing the same
+    /// ephemeral port before the child binds it.
     fn alloc(
         opts: &DevOptions,
         dev: Option<&crate::worker_pkg::DevToml>,
-    ) -> Result<Self, LocalError> {
+    ) -> Result<(Self, PortHold), LocalError> {
         // `--listen` wins over `[dev]` (same precedence as wrangler's
         // `--ip`/`--port` flags over the config table); `[dev]` wins
         // over the default.
@@ -1393,19 +1690,21 @@ impl DevPorts {
         let explicit = opts.listen.is_some() || (!opts.test_mode && dev_listen.is_some());
         let requested = match (&opts.listen, opts.test_mode) {
             (Some(l), _) => l.clone(),
-            (None, true) => ephemeral_addr_for(DEFAULT_IP)?,
+            (None, true) => std::net::SocketAddr::new(DEFAULT_IP, 0).to_string(),
             (None, false) => dev_listen.unwrap_or_else(default_listen),
         };
+        let mut hold = PortHold::default();
         let mut listen_addr: std::net::SocketAddr = requested
             .parse()
             .map_err(|_| LocalError::Op("dev", "--listen must be ip:port".into()))?;
         // Port 0 means "any free port" — resolve it now so the
         // summary URL names the port the host will actually bind.
-        if listen_addr.port() == 0 {
-            listen_addr = ephemeral_addr_for(listen_addr.ip())?
-                .parse()
-                .map_err(|_| LocalError::Op("dev", "--listen must be ip:port".into()))?;
-        }
+        let listen_held = if listen_addr.port() == 0 {
+            listen_addr = hold.bind_any(listen_addr.ip())?;
+            true
+        } else {
+            false
+        };
         let requested = listen_addr.to_string();
         if !listen_addr.ip().is_loopback() {
             return Err(LocalError::Op(
@@ -1413,73 +1712,193 @@ impl DevPorts {
                 "of dev binds loopback only — use 127.0.0.1:<port>".into(),
             ));
         }
-        let listen = if port_free(listen_addr) {
+        let listen = if listen_held {
             requested
-        } else if explicit {
-            return Err(LocalError::Op(
-                "dev",
-                format!("port {requested} in use — stop the process holding it or pass --listen 127.0.0.1:<port>"),
-            ));
         } else {
-            let addr = next_free_port(listen_addr).ok_or_else(|| {
-                LocalError::Op(
-                    "dev",
-                    format!("port {requested} in use and no free port nearby — pass --listen 127.0.0.1:<port>"),
-                )
-            })?;
-            eprintln!("dev: port {requested} in use, using {addr}");
-            addr.to_string()
+            match hold.bind(listen_addr) {
+                Ok(_) => requested,
+                Err(_) if explicit => {
+                    return Err(LocalError::Op(
+                        "dev",
+                        format!("port {requested} in use — stop the process holding it or pass --listen 127.0.0.1:<port>"),
+                    ));
+                }
+                Err(_) => {
+                    let addr = next_free_held(&mut hold, listen_addr).ok_or_else(|| {
+                        LocalError::Op(
+                            "dev",
+                            format!("port {requested} in use and no free port nearby — pass --listen 127.0.0.1:<port>"),
+                        )
+                    })?;
+                    eprintln!("dev: port {requested} in use, using {addr}");
+                    addr.to_string()
+                }
+            }
         };
-        Ok(Self {
-            listen,
-            control: ephemeral_addr()?,
-            metrics: ephemeral_addr()?,
-            sql_listen: ephemeral_addr()?,
-            sql_metrics: ephemeral_addr()?,
-            provider_metrics: ephemeral_addr()?,
-        })
+        Ok((
+            Self {
+                listen,
+                control: hold.bind_any(DEFAULT_IP)?.to_string(),
+                metrics: hold.bind_any(DEFAULT_IP)?.to_string(),
+                sql_listen: hold.bind_any(DEFAULT_IP)?.to_string(),
+                sql_metrics: hold.bind_any(DEFAULT_IP)?.to_string(),
+                provider_metrics: hold.bind_any(DEFAULT_IP)?.to_string(),
+            },
+            hold,
+        ))
+    }
+}
+
+/// Probe listeners held from allocation until the child handoff.
+/// `bind(0)` only reserves a number while the listener lives: closing it
+/// immediately lets a parallel session draw the same number before
+/// either child binds. Binding every candidate up front also guarantees
+/// the addresses inside one session differ.
+#[derive(Default)]
+struct PortHold(Vec<std::net::TcpListener>);
+
+impl PortHold {
+    fn bind(&mut self, addr: std::net::SocketAddr) -> std::io::Result<std::net::SocketAddr> {
+        let listener = std::net::TcpListener::bind(addr)?;
+        let bound = listener.local_addr()?;
+        self.0.push(listener);
+        Ok(bound)
+    }
+
+    /// Bind an ephemeral port on `ip` (the kernel picks it).
+    fn bind_any(&mut self, ip: std::net::IpAddr) -> Result<std::net::SocketAddr, LocalError> {
+        self.bind(std::net::SocketAddr::new(ip, 0))
+            .map_err(|_| LocalError::Op("dev", "ephemeral port".into()))
     }
 }
 
 /// How many ports after the default `of dev` tries before giving up.
 const PORT_FALLBACK_SPAN: u16 = 32;
 
-fn port_free(addr: std::net::SocketAddr) -> bool {
-    std::net::TcpListener::bind(addr).is_ok()
-}
-
 /// First free port after `addr` (same IP), probing a small window so the
-/// URL stays predictable (8788, 8789, …).
-fn next_free_port(addr: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
+/// URL stays predictable (8788, 8789, …). The chosen listener joins
+/// `hold`, so the next allocation in the session cannot pick it.
+fn next_free_held(hold: &mut PortHold, addr: std::net::SocketAddr) -> Option<std::net::SocketAddr> {
     (1..=PORT_FALLBACK_SPAN)
         .filter_map(|i| addr.port().checked_add(i))
         .map(|port| std::net::SocketAddr::new(addr.ip(), port))
-        .find(|candidate| port_free(*candidate))
+        .find_map(|candidate| hold.bind(candidate).ok())
 }
 
-/// `127.0.0.1:0` → bound → released. The tiny bind window is a
-/// loopback-only risk accepted for dev ergonomics.
-fn ephemeral_addr() -> Result<String, LocalError> {
-    ephemeral_addr_for(DEFAULT_IP)
+/// Serializes the two windows where a dev listener is not yet bound by
+/// the child: drawing ephemeral ports (the probe listeners are then
+/// closed) and the handoff that follows. In-process dev sessions take a
+/// tokio mutex; sibling processes (`of dev --test` spawned by a test, or
+/// a second terminal) take the same `flock`. The handoff gate is held
+/// until `/readyz` answers, so the previous child is bound before the
+/// next session releases its probes.
+struct LaunchGate {
+    _local: tokio::sync::OwnedMutexGuard<()>,
+    /// `None` when the lock file cannot be opened — the in-process gate
+    /// still applies, and a dev start must not fail for it.
+    _cross_process: Option<std::fs::File>,
 }
 
-/// The same bind-and-release on a caller-chosen loopback IP.
-fn ephemeral_addr_for(ip: std::net::IpAddr) -> Result<String, LocalError> {
-    let l = std::net::TcpListener::bind((ip, 0))
-        .map_err(|_| LocalError::Op("dev", "ephemeral port".into()))?;
-    Ok(l.local_addr()
-        .map_err(|_| LocalError::Op("dev", "addr".into()))?
-        .to_string())
+/// A stuck sibling must not block a new dev session forever; after this
+/// the gate degrades to the in-process mutex.
+const LAUNCH_LOCK_TIMEOUT: Duration = Duration::from_secs(120);
+
+async fn acquire_launch_gate() -> LaunchGate {
+    static LOCAL: std::sync::OnceLock<std::sync::Arc<tokio::sync::Mutex<()>>> =
+        std::sync::OnceLock::new();
+    let local = LOCAL
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let guard = local.lock_owned().await;
+    let file = open_launch_lock();
+    if let Some(f) = &file {
+        lock_launch_file(f).await;
+    }
+    LaunchGate {
+        _local: guard,
+        _cross_process: file,
+    }
+}
+
+/// Open the cross-process lock file. It lives in the per-user private
+/// temp dir, is created 0600 and refuses a symlink so another local user
+/// cannot redirect the lock.
+fn open_launch_lock() -> Option<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // SAFETY: geteuid(2) has no preconditions and cannot fail.
+    let uid = unsafe { libc::geteuid() };
+    let dir = std::env::temp_dir().join(format!("openflare-{uid}"));
+    std::fs::create_dir_all(&dir).ok()?;
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+        return None;
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).ok()?;
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+        .open(dir.join("dev-launch.lock"))
+        .ok()
+}
+
+async fn lock_launch_file(file: &std::fs::File) {
+    use std::os::unix::io::AsRawFd;
+    let deadline = Instant::now() + LAUNCH_LOCK_TIMEOUT;
+    loop {
+        // SAFETY: `file` owns a valid descriptor; flock(2) only installs
+        // an advisory lock on it and has no other preconditions.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            // Unsupported filesystem or another lock error: the
+            // in-process gate still serializes this process.
+            return;
+        }
+        if Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn dev_allowed_hosts(ports: &DevPorts, dev: Option<&crate::worker_pkg::DevToml>) -> Vec<String> {
+    let mut out = vec![
+        "127.0.0.1".to_string(),
+        "localhost".to_string(),
+        "::1".to_string(),
+    ];
+    if let Ok(addr) = ports.listen.parse::<std::net::SocketAddr>() {
+        let ip = addr.ip();
+        if ip.is_loopback() && !out.iter().any(|host| host == &ip.to_string()) {
+            out.push(ip.to_string());
+        }
+    }
+    if let Some(host) = dev.and_then(|d| d.host.as_ref()) {
+        if snapshot_protocol::compute_desired::valid_hostname(host)
+            && !out.iter().any(|candidate| candidate == host)
+        {
+            out.push(host.clone());
+        }
+    }
+    out
 }
 
 /// Render dev configs from the SAME standalone templates `of init`
-/// uses, with dev-only deltas: catch-all ingress routing, ephemeral
-/// internal listeners, and stub render mode when applicable.
+/// uses, with dev-only deltas: allow-listed catch-all ingress routing,
+/// ephemeral internal listeners, and stub render mode when applicable.
 fn write_dev_configs(
     root: &Path,
     key: &snapshot_protocol::TrustedKey,
     runtime: &DevRuntime,
     ports: &DevPorts,
+    dev: Option<&crate::worker_pkg::DevToml>,
 ) -> Result<(), LocalError> {
     const HOST_T: &str = include_str!("../../examples/standalone-of-host.toml");
     const PROVIDER_T: &str = include_str!("../../examples/standalone-of-provider.toml");
@@ -1544,10 +1963,16 @@ fn write_dev_configs(
     if runtime.kind == WorkerdKind::Stub {
         host = host.replacen("mode = \"capnp\"", "mode = \"stub\"", 1);
     }
-    // Dev-only: any Host routes to the single deployed worker.
+    let allowed_hosts = dev_allowed_hosts(ports, dev)
+        .iter()
+        .map(|host| format!("\"{host}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
     host = host.replacen(
         "[ingress]\n",
-        "[ingress]\n# `of dev` only — never set in production.\ndevCatchAll = true\n",
+        &format!(
+            "[ingress]\n# `of dev` only — never set in production.\ndevCatchAll = true\ndevAllowedHosts = [{allowed_hosts}]\n"
+        ),
         1,
     );
     // Dev-only: poll the desired envelope faster so an edit is picked up
@@ -1737,6 +2162,33 @@ mod tests {
     }
 
     #[test]
+    fn dev_allowed_hosts_cover_loopback_and_dev_host() {
+        let ports = DevPorts {
+            listen: "127.0.0.2:8787".into(),
+            control: "127.0.0.1:40001".into(),
+            metrics: "127.0.0.1:40002".into(),
+            sql_listen: "127.0.0.1:40003".into(),
+            sql_metrics: "127.0.0.1:40004".into(),
+            provider_metrics: "127.0.0.1:40005".into(),
+        };
+        let dev = crate::worker_pkg::DevToml {
+            ip: None,
+            port: None,
+            host: Some("dev.example.test".into()),
+        };
+        assert_eq!(
+            dev_allowed_hosts(&ports, Some(&dev)),
+            [
+                "127.0.0.1".to_string(),
+                "localhost".to_string(),
+                "::1".to_string(),
+                "127.0.0.2".to_string(),
+                "dev.example.test".to_string(),
+            ]
+        );
+    }
+
+    #[test]
     fn dev_configs_render_and_set_catch_all() {
         // Socket-path budget needs a ~35B root — `test_short_root`
         // uses /tmp; denied sandboxes get the SKIP contract instead.
@@ -1765,14 +2217,35 @@ mod tests {
             kind: WorkerdKind::Stub,
             pinned: false,
         };
-        write_dev_configs(&root, &trusted_key(), &rt, &ports).unwrap();
+        let dev = crate::worker_pkg::DevToml {
+            ip: None,
+            port: None,
+            host: Some("dev.example.test".into()),
+        };
+        write_dev_configs(&root, &trusted_key(), &rt, &ports, Some(&dev)).unwrap();
         let host = std::fs::read_to_string(root.join("config/of-host.toml")).unwrap();
         assert!(host.contains("devCatchAll = true"), "{host}");
+        assert!(
+            host.contains(
+                "devAllowedHosts = [\"127.0.0.1\", \"localhost\", \"::1\", \"dev.example.test\"]"
+            ),
+            "{host}"
+        );
         assert!(host.contains("mode = \"stub\""), "{host}");
         assert!(!host.contains("__OF_"), "unsubstituted placeholder: {host}");
         // It must still be valid TOML with the expected keys.
         let parsed: toml::Value = toml::from_str(&host).unwrap();
         assert_eq!(parsed["ingress"]["devCatchAll"].as_bool(), Some(true));
+        let allowed: Vec<&str> = parsed["ingress"]["devAllowedHosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|host| host.as_str().unwrap())
+            .collect();
+        assert_eq!(
+            allowed,
+            ["127.0.0.1", "localhost", "::1", "dev.example.test"]
+        );
         assert_eq!(parsed["desired"]["reloadMs"].as_integer(), Some(250));
         assert_eq!(parsed["listenAddr"].as_str(), Some("127.0.0.1:8787"));
         let provider = std::fs::read_to_string(root.join("config/of-provider.toml")).unwrap();
@@ -1819,7 +2292,7 @@ mod tests {
             kind: WorkerdKind::Stub,
             pinned: false,
         };
-        write_dev_configs(&root, &trusted_key(), &rt, &ports).unwrap();
+        write_dev_configs(&root, &trusted_key(), &rt, &ports, None).unwrap();
         let tree = crate::sockroot::SockTree::paths(&root);
         let base = tree.runtime_base().unwrap().to_path_buf();
 
@@ -1976,6 +2449,255 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn fake_exe_facade_tree(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let repo = root.join("repo");
+        let exe_dir = repo.join("target/debug");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("of");
+        std::fs::write(&exe, "fake executable").unwrap();
+        let facade = repo.join("facade");
+        std::fs::create_dir_all(&facade).unwrap();
+        std::fs::write(facade.join("manifest.json"), "{}").unwrap();
+        (exe, facade, repo)
+    }
+
+    #[test]
+    fn facade_trust_rules_cover_owner_mode_and_symlinks() {
+        let euid = 1234;
+        const PRIVATE_GID: u32 = 1234;
+        const OTHER_GID: u32 = 100;
+        let user = FacadeUser {
+            euid,
+            private_gid: Some(PRIVATE_GID),
+        };
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::Leaf
+            ),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid + 1,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::Leaf
+            ),
+            Some("is owned by another user")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                OTHER_GID,
+                0o775,
+                user,
+                FacadeDirRole::OwnedPath
+            ),
+            Some("is group- or world-writable")
+        );
+        // Group write is fine only when the group is this user's private
+        // group; world write never is.
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                PRIVATE_GID,
+                0o775,
+                user,
+                FacadeDirRole::OwnedPath
+            ),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                PRIVATE_GID,
+                0o775,
+                FacadeUser {
+                    private_gid: None,
+                    ..user
+                },
+                FacadeDirRole::Leaf
+            ),
+            Some("is group- or world-writable")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid,
+                PRIVATE_GID,
+                0o777,
+                user,
+                FacadeDirRole::Leaf
+            ),
+            Some("is group- or world-writable")
+        );
+        // Root-owned system directories are valid shared ancestors, as is
+        // a sticky shared directory; a non-sticky writable one is not.
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                0,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                0,
+                OTHER_GID,
+                0o1777,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
+            None
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                0,
+                OTHER_GID,
+                0o777,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
+            Some("is group- or world-writable without the sticky bit")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                true,
+                false,
+                euid + 1,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::SharedAncestor
+            ),
+            Some("is owned by another user")
+        );
+        assert_eq!(
+            facade_dir_problem(
+                false,
+                true,
+                euid,
+                OTHER_GID,
+                0o755,
+                user,
+                FacadeDirRole::Leaf
+            ),
+            Some("is a symlink")
+        );
+    }
+
+    /// The private-group lookup reads the real account databases; it must
+    /// fail closed for an unknown uid and, for this user, return either
+    /// nothing or the primary group.
+    #[test]
+    fn user_private_group_is_the_primary_group_or_none() {
+        assert_eq!(user_private_group(u32::MAX - 7), None);
+        let euid = current_euid();
+        if let Some(gid) = user_private_group(euid) {
+            // SAFETY: getegid(2) has no preconditions and cannot fail.
+            let egid = unsafe { libc::getegid() };
+            assert_eq!(gid, egid, "private group must be the primary group");
+        }
+    }
+
+    #[test]
+    fn exe_facade_search_accepts_a_user_owned_checkout() {
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let (exe, facade, _repo) = fake_exe_facade_tree(&root);
+        assert_eq!(find_facade_near_exe(&exe).unwrap(), Some(facade));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression for #622's untrusted-search-path finding: a facade found
+    /// through the executable's ancestors is never handed to init when a
+    /// directory in the private path span can be written by another local
+    /// principal. The fixture is local and uses only this user's files.
+    #[test]
+    fn exe_facade_search_refuses_writable_checkout_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let (exe, facade, repo) = fake_exe_facade_tree(&root);
+
+        // Even the sticky shape of `/tmp` is too shared when it is the
+        // private span itself: another user could create the facade entry
+        // there before the victim did.
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o1777)).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(
+            err.contains("group- or world-writable"),
+            "sticky writable repo must refuse: {err}"
+        );
+        std::fs::set_permissions(&repo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::set_permissions(&facade, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(
+            err.contains("group- or world-writable"),
+            "writable facade must refuse: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The private span alone is not enough: a writable ancestor above it
+    /// could otherwise rename the whole checkout after validation. Sticky
+    /// shared roots are allowed, but non-sticky writable ones fail closed.
+    #[test]
+    fn exe_facade_search_refuses_a_writable_shared_ancestor() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let shared = root.join("shared");
+        std::fs::create_dir_all(&shared).unwrap();
+        let (exe, _facade, _repo) = fake_exe_facade_tree(&shared);
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(
+            err.contains("without the sticky bit"),
+            "writable shared ancestor must refuse: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exe_facade_search_refuses_a_symlinked_candidate() {
+        let dir = tmpdir();
+        let root = dir.canonicalize().unwrap();
+        let (exe, facade, _repo) = fake_exe_facade_tree(&root);
+        let real = root.join("real-facade");
+        std::fs::rename(&facade, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &facade).unwrap();
+        let err = find_facade_near_exe(&exe).unwrap_err();
+        assert!(err.contains("symlink"), "symlink must refuse: {err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn unpinned_platform_requires_explicit_opt_out() {
         // A fake binary is refused either way: on a platform the
@@ -2070,7 +2792,7 @@ mod tests {
             test_mode: true,
             ..DevOptions::default()
         };
-        let ports = DevPorts::alloc(&opts, None).expect("test-mode alloc");
+        let (ports, _hold) = DevPorts::alloc(&opts, None).expect("test-mode alloc");
         let addr: std::net::SocketAddr = ports.listen.parse().unwrap();
         assert!(addr.ip().is_loopback(), "{}", ports.listen);
         assert_ne!(addr.port(), 0, "ephemeral must resolve to a real port");
@@ -2082,7 +2804,8 @@ mod tests {
             port: Some(8787),
             host: None,
         };
-        let ports = DevPorts::alloc(&opts, Some(&dev)).expect("test-mode alloc with [dev]");
+        let (ports, _hold) =
+            DevPorts::alloc(&opts, Some(&dev)).expect("test-mode alloc with [dev]");
         let addr: std::net::SocketAddr = ports.listen.parse().unwrap();
         assert_ne!(addr.port(), 8787, "[dev] port must not pin a test server");
         assert_ne!(addr.port(), 0);
@@ -2092,7 +2815,7 @@ mod tests {
             listen: Some("127.0.0.1:0".into()),
             ..DevOptions::default()
         };
-        let ports = DevPorts::alloc(&opts, None).expect("explicit :0 alloc");
+        let (ports, _hold) = DevPorts::alloc(&opts, None).expect("explicit :0 alloc");
         let addr: std::net::SocketAddr = ports.listen.parse().unwrap();
         assert_ne!(addr.port(), 0);
     }
@@ -2110,15 +2833,69 @@ mod tests {
     }
 
     #[test]
-    fn next_free_port_skips_busy_ports() {
-        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let busy = held.local_addr().unwrap();
-        assert!(!port_free(busy));
-        let next = next_free_port(busy).expect("a free port nearby");
-        assert_eq!(next.ip(), busy.ip());
-        assert!(next.port() > busy.port());
-        assert!(next.port() <= busy.port() + PORT_FALLBACK_SPAN);
-        assert!(port_free(next));
+    fn port_hold_skips_busy_ports_and_reserves_choices() {
+        let busy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_addr = busy.local_addr().unwrap();
+        let mut hold = PortHold::default();
+        let next = next_free_held(&mut hold, busy_addr).expect("a free port nearby");
+        assert_eq!(next.ip(), busy_addr.ip());
+        assert!(next.port() > busy_addr.port());
+        assert!(next.port() <= busy_addr.port() + PORT_FALLBACK_SPAN);
+        // The chosen listener is held: the session's next allocation,
+        // and any sibling that binds the same address, sees it busy.
+        assert!(hold.bind(next).is_err(), "held port must not be reused");
+        let other = hold.bind_any(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+        assert!(other.is_ok());
+        drop(busy);
+    }
+
+    /// Regression for #694: a burst of parallel allocations must never
+    /// hand two sessions the same listener address, even before either
+    /// releases its probe listeners.
+    #[test]
+    fn parallel_allocations_hold_distinct_ports() {
+        let opts = DevOptions {
+            test_mode: true,
+            ..DevOptions::default()
+        };
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let mut threads = Vec::new();
+        for _ in 0..8 {
+            let barrier = barrier.clone();
+            let opts = DevOptions {
+                test_mode: opts.test_mode,
+                ..DevOptions::default()
+            };
+            threads.push(std::thread::spawn(move || {
+                barrier.wait();
+                let (ports, hold) = DevPorts::alloc(&opts, None).expect("parallel alloc");
+                (
+                    vec![
+                        ports.listen,
+                        ports.control,
+                        ports.metrics,
+                        ports.sql_listen,
+                        ports.sql_metrics,
+                        ports.provider_metrics,
+                    ],
+                    hold,
+                )
+            }));
+        }
+        let mut all = Vec::new();
+        let mut holds = Vec::new();
+        for t in threads {
+            let (ports, hold) = t.join().expect("alloc thread");
+            all.extend(ports);
+            holds.push(hold);
+        }
+        let unique: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(
+            unique.len(),
+            all.len(),
+            "parallel dev allocations collided: {all:?}"
+        );
+        drop(holds);
     }
 
     #[test]
@@ -2133,7 +2910,7 @@ mod tests {
         };
         let opts = DevOptions::default();
         // `[dev]` wins over the default.
-        let ports = DevPorts::alloc(&opts, dev(None, Some(0)).as_ref())
+        let (ports, _hold) = DevPorts::alloc(&opts, dev(None, Some(0)).as_ref())
             .expect("dev port-only must allocate");
         assert!(ports.listen.starts_with("127.0.0.1:"), "{}", ports.listen);
         // `--listen` wins over `[dev]` (wrangler flag-over-config order).
@@ -2141,7 +2918,7 @@ mod tests {
             listen: Some("127.0.0.1:0".into()),
             ..DevOptions::default()
         };
-        let ports = DevPorts::alloc(&opts, dev(Some("127.0.0.2"), Some(9999)).as_ref())
+        let (ports, _hold) = DevPorts::alloc(&opts, dev(Some("127.0.0.2"), Some(9999)).as_ref())
             .expect("explicit --listen must allocate");
         assert!(ports.listen.starts_with("127.0.0.1:"), "{}", ports.listen);
         // A `[dev]` public bind is refused by the same loopback gate.
@@ -2150,8 +2927,9 @@ mod tests {
         );
         // IPv6 loopback binds as a bracketed SocketAddr, not the
         // unparseable `::1:PORT` a naive `format!("{ip}:{port}")` made.
-        let ports = DevPorts::alloc(&DevOptions::default(), dev(Some("::1"), None).as_ref())
-            .expect("v6 loopback must allocate");
+        let (ports, _hold) =
+            DevPorts::alloc(&DevOptions::default(), dev(Some("::1"), None).as_ref())
+                .expect("v6 loopback must allocate");
         assert!(ports.listen.starts_with("[::1]:"), "{}", ports.listen);
     }
 

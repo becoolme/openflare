@@ -19,6 +19,7 @@ pub mod memory;
 pub mod s3;
 pub mod self_check;
 pub mod sigv4;
+pub mod xml;
 
 pub use deadline::{retry_until, Deadline, RetryPlan};
 pub use drive::block_on_store;
@@ -71,11 +72,17 @@ pub struct ListChildrenPage {
     pub truncated: bool,
 }
 
+/// Upper bound for one object's bytes held in memory by a buffered read or
+/// write. Ranged reads return a `Vec`, so implementations reject a requested
+/// length past this bound even when the object itself is smaller; streaming
+/// paths (`get_to_file`, multipart `put_file`) are not subject to it.
+pub const MAX_BUFFERED_OBJECT_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Upper bound of the default `put_file` implementation (whole-file buffering) -- larger files must first be
 /// rejected by the caller's own `snapshot_max_bytes` limit; this fails closed here
 /// as a backstop, to avoid reading a whole file into memory (RV-R8 #7). Streaming backends (fs, S3
 /// multipart) override that method and are not subject to this bound.
-pub const MAX_PUT_FILE_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_PUT_FILE_BYTES: u64 = MAX_BUFFERED_OBJECT_BYTES;
 
 /// Storage error classification (the basis for section 4 decisions).
 #[derive(Debug, thiserror::Error)]
@@ -130,16 +137,26 @@ pub trait ObjectStore: Send + Sync {
     async fn get(&self, key: &str) -> Result<Option<StoredObject>, StoreError>;
     /// Read `[start, start+len)` of an object; returns `Ok(None)` if the key
     /// does not exist. A range reaching past the end returns the short tail
-    /// (HTTP Range semantics) — never an error, never zero-fill. The default
-    /// reads the whole object and slices; backends override with native range
-    /// reads (S3 `Range` header, fs seek) — parquet query execution depends on
-    /// the override being real, the default is a correctness floor only.
+    /// (HTTP Range semantics) -- never an error, never zero-fill. Because the
+    /// result is buffered in memory, implementations reject a requested length
+    /// past [`MAX_BUFFERED_OBJECT_BYTES`] before reading. The default reads
+    /// the whole object and slices; backends override with native range reads
+    /// (S3 `Range` header, fs seek) -- parquet query execution depends on the
+    /// override being real, the default is a correctness floor only.
     async fn get_range(
         &self,
         key: &str,
         start: u64,
         len: u64,
     ) -> Result<Option<Vec<u8>>, StoreError> {
+        if len > MAX_BUFFERED_OBJECT_BYTES {
+            return Err(StoreError::unavailable(
+                false,
+                format!(
+                    "range too large: requested {len} bytes exceeds {MAX_BUFFERED_OBJECT_BYTES} bytes"
+                ),
+            ));
+        }
         let Some(obj) = self.get(key).await? else {
             return Ok(None);
         };
@@ -320,6 +337,13 @@ pub(crate) fn ensure_complete_listing(
 /// supported filesystem, and Hive-style partition layouts (`dt=2026-01-02`) need
 /// it -- the Analytics Engine object-store mirror uses that layout verbatim. It
 /// carries no traversal or interpretation risk beyond the existing charset.
+///
+/// The fs backend keeps commit metadata beside the object (`{key}.lock` and
+/// `.{name}.tmp-*`). Those names are therefore reserved in the shared key
+/// space: a segment ending `.lock` would either be the lock file itself or
+/// force that lock-file path to be a directory, and `.tmp-` is the temporary
+/// write marker. Accepting them lets an object replace another key's lock file
+/// or disappear from fs listings, so every backend rejects them uniformly.
 pub fn validate_key(key: &str) -> Result<(), StoreError> {
     let ok = !key.is_empty()
         && key.len() <= 1024
@@ -329,7 +353,8 @@ pub fn validate_key(key: &str) -> Result<(), StoreError> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'='))
         && !key
             .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..");
+            .any(|seg| seg.is_empty() || seg == "." || seg == ".." || seg.ends_with(".lock"))
+        && !key.contains(".tmp-");
     if ok {
         Ok(())
     } else {
@@ -394,6 +419,29 @@ mod tests {
         .unwrap();
     }
 
+    /// The default ranged read applies the same buffered-object bound as the
+    /// native backends, even though its slicing does not allocate by length.
+    #[test]
+    fn default_get_range_enforces_the_buffered_object_bound() {
+        let store = mem();
+        block_on_store(async {
+            store.put("w/small", b"abc").await?;
+            assert_eq!(
+                store
+                    .get_range("w/small", 1, MAX_BUFFERED_OBJECT_BYTES)
+                    .await?,
+                Some(b"bc".to_vec())
+            );
+            let err = store
+                .get_range("w/small", 1, MAX_BUFFERED_OBJECT_BYTES + 1)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("range too large"), "{err}");
+            Ok::<(), StoreError>(())
+        })
+        .unwrap();
+    }
+
     /// The default complete listing returns the whole set when it fits and
     /// errors, rather than returning a partial set, when it does not.
     #[test]
@@ -413,5 +461,37 @@ mod tests {
             Ok::<(), StoreError>(())
         })
         .unwrap();
+    }
+
+    /// Keys in the filesystem backend's lock/temp artifact namespace are
+    /// invalid everywhere, rather than being silently hidden or able to
+    /// replace a lock file on that backend. The `.lock` rule applies to every
+    /// path segment: a child below `k.lock/` still forces `k.lock` to be a
+    /// directory, colliding with the lock file for `k`.
+    #[test]
+    fn validate_key_rejects_lock_and_tmp_artifact_names() {
+        for key in [
+            "k.lock",
+            "dir/k.lock",
+            "k.lock/child",
+            "dir/k.lock/child",
+            "k.tmp-1",
+            "dir/.k.tmp-1-0",
+            "dir.tmp-incoming/k",
+        ] {
+            assert!(validate_key(key).is_err(), "{key} must be rejected");
+        }
+
+        for key in [
+            "k",
+            "k.locks",
+            "k.locks/child",
+            "tmp-1",
+            "k.tmp",
+            "dir/k.tmp",
+            "dt=2026-01-02/part-1.parquet",
+        ] {
+            assert!(validate_key(key).is_ok(), "{key} must remain valid");
+        }
     }
 }

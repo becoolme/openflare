@@ -22,6 +22,11 @@ export const IMAGES_BODY_MAX_BYTES = 64 * 1024 * 1024;
 /** Pixel bound across decode/transform (CF ~70MP). */
 export const IMAGES_MAX_PIXELS = 70_000_000;
 
+/** Decode/transform pixel bound — decoded RGBA needs headroom inside the
+ * worker memory limit (70MP would be ~280MB). The container header is
+ * checked against this before a codec allocates the frame. */
+export const IMAGES_TRANSFORM_MAX_PIXELS = 16_000_000;
+
 /** Decoded RGBA frame — jSquash codecs return `ImageData` instances;
  * workerd has no DOM `ImageData` global, so the engine carries this
  * structural twin. */
@@ -66,16 +71,25 @@ export function sniffImage(buf: Uint8Array): { format: ImageFormat; width: numbe
       (dv.getUint32(8) === 0x61766966 || dv.getUint32(8) === 0x61766973)) {
     // Dims live in the meta box's `ispe` property: 4-byte size, 'ispe',
     // 4-byte version/flags, then u32 width/height. Scan the head — the
-    // box sits early in every encoder's output.
-    const scanEnd = Math.min(buf.length - 16, 65536);
+    // box sits early in every encoder's output. Take the LARGEST match:
+    // a grid image carries tile `ispe`s next to the full-canvas one, and
+    // a decoy `ispe` (e.g. in a `free` box) must not understate what the
+    // decoder will allocate — the pre-decode pixel cap relies on this.
+    let width = 0;
+    let height = 0;
+    // off + 20 <= length: the u32 height ends at off + 20.
+    const scanEnd = Math.min(buf.length - 19, 65536);
     for (let off = 12; off < scanEnd; off++) {
       if (dv.getUint32(off + 4) === 0x69737065) {
         const w = dv.getUint32(off + 12);
         const h = dv.getUint32(off + 16);
-        if (w > 0 && h > 0) return { format: "avif", width: w, height: h };
+        if (w > 0 && h > 0) {
+          width = Math.max(width, w);
+          height = Math.max(height, h);
+        }
       }
     }
-    return { format: "avif", width: 0, height: 0 };
+    return { format: "avif", width, height };
   }
   // WebP: "RIFF".."WEBP" — VP8/VP8L/VP8X dimension forms.
   if (buf.length >= 30 && dv.getUint32(0) === 0x52494646 && dv.getUint32(8) === 0x57454250) {

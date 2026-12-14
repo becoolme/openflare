@@ -6,6 +6,9 @@
 use of_host::config::{params_json_from_manifest, HostConfig};
 use std::path::{Path, PathBuf};
 
+#[path = "../../test-support/example_trusted_keys.rs"]
+mod example_trusted_keys;
+
 /// T37b: drop guard — target/tmp must not accumulate fixture roots.
 struct TmpDir(PathBuf);
 
@@ -49,6 +52,8 @@ fn substitute(name: &str, root: &Path, workerd: &Path) -> String {
             .join(name),
     )
     .unwrap();
+    example_trusted_keys::assert_example_key_placeholders(name, &raw);
+    let raw = example_trusted_keys::substitute_operator_key(&raw);
     // Deep worktree paths exceed the 104-byte unix-socket bound —
     // substitute a short literal socket path (validation only needs
     // the policy check, never an actual bind). The platform example
@@ -82,11 +87,6 @@ fn substitute(name: &str, root: &Path, workerd: &Path) -> String {
         .replace("__OF_CONTROL__", "127.0.0.1:9091")
         .replace("__OF_METRICS__", "127.0.0.1:9494")
         .replace("__OF_PROVIDER_METRICS__", "127.0.0.1:9493")
-        .replace("__OF_KEY_ID__", "example-key")
-        .replace(
-            "__OF_PUBKEY__",
-            "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=",
-        )
 }
 
 fn write(root: &Path, name: &str, text: &str) -> PathBuf {
@@ -126,6 +126,9 @@ fn platform_and_standalone_host_examples_validate_and_emit() {
         let cfg_path = write(&root, name, &text);
         let config =
             HostConfig::load(&cfg_path).unwrap_or_else(|e| panic!("{name} failed validation: {e}"));
+        if name == "platform-of-host.toml" {
+            example_trusted_keys::assert_fixture_envelope_rejected(&config.desired.trusted_keys);
+        }
         // emit_mode exercises the manifest → RuntimeParams derive path
         // (the same code `render-params` and startup use).
         let mode = config

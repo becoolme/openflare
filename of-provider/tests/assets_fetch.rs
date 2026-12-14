@@ -635,6 +635,58 @@ async fn can_fetch_respects_routes_policy() {
     assert!(can_fetch_body(&e.app, &e.digest, "https://w.test/index.html", true).await);
 }
 
+/// Regression for the encoded-path bypass (#555): `_routes.json` must be
+/// matched against the normalized (percent-decoded) path used for the
+/// manifest lookup, not the raw spelling. `/ad%6din/secret.txt` decodes
+/// to the Worker-gated `/admin/secret.txt`; matching the raw path would
+/// miss the `/admin/*` include rule and report the static file under it
+/// as asset-fetchable, bypassing the Worker. The same applies to an
+/// encoded separator (`%2F`) and to repeated slashes, while an encoded
+/// spelling of an *excluded* prefix must still reach assets.
+#[tokio::test]
+async fn can_fetch_matches_routes_against_normalized_path() {
+    let e = env(
+        &[
+            ("/index.html", b"i"),
+            ("/admin/secret.txt", b"secret"),
+            (
+                "/_routes.json",
+                br#"{"version":1,"include":["/admin/*","/api/*"],"exclude":["/api/public/*"]}"#,
+            ),
+        ],
+        "none",
+        TENANT,
+    );
+    // Plain spelling: the include rule invokes the Worker.
+    assert!(!can_fetch_body(&e.app, &e.digest, "https://w.test/admin/secret.txt", false).await);
+    // Percent-encoded spellings of the gated prefix decode to the same
+    // normalized path and must get the same Worker-first decision.
+    for url in [
+        "https://w.test/ad%6din/secret.txt",
+        "https://w.test/%61dmin/secret.txt",
+        "https://w.test/admin%2Fsecret.txt",
+        "https://w.test//admin/secret.txt",
+    ] {
+        assert!(
+            !can_fetch_body(&e.app, &e.digest, url, false).await,
+            "{url} must not be served as a static asset"
+        );
+    }
+    // An encoded spelling of an excluded prefix matches the exclude rule
+    // after decoding, so it stays on the assets side.
+    assert!(
+        can_fetch_body(
+            &e.app,
+            &e.digest,
+            "https://w.test/api/%70ublic/data.txt",
+            false
+        )
+        .await
+    );
+    // A path matching neither list is unaffected by encoding.
+    assert!(can_fetch_body(&e.app, &e.digest, "https://w.test/%69ndex.html", false).await);
+}
+
 /// `_routes.json` only decides which side answers a path; the asset side
 /// still applies `html_handling`. `/` and `/index.html` both match
 /// neither list, so both are served by assets — but only `/` is the
@@ -1294,4 +1346,61 @@ async fn base_path_proxy_destinations_recheck_the_base() {
     // even though the same string would resolve asset-side.
     let res = fetch(&e.app, &e.digest, "GET", "https://x/blog/bad", &[]).await;
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+/// Regression for #587: with `assets.base_path` mounted under `/blog/`,
+/// the configuration files must still be excluded. The exclusion has
+/// to apply to the asset-relative path (`/_headers` after stripping
+/// `/blog/`), not only to the full public path (`/blog/_headers`) —
+/// otherwise `/_headers`, `/_redirects` and `/_routes.json` are served
+/// as ordinary manifest files under the mount.
+#[tokio::test]
+async fn config_files_are_never_served_under_base_path() {
+    let e = env_with_base(
+        &[
+            ("/index.html", b"root-index"),
+            ("/x.txt", b"inside"),
+            ("/_headers", b"/*\n  X-Secret: headers-secret\n"),
+            ("/_redirects", b"/blog/old /blog/new 301\n"),
+            ("/_routes.json", br#"{"version":1,"include":["/*"]}"#),
+        ],
+        "none",
+        TENANT,
+        Some("/blog/"),
+    );
+
+    // Positive control: an ordinary file under the mount still serves.
+    let res = fetch(&e.app, &e.digest, "GET", "https://x/blog/x.txt", &[]).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_of(res).await, b"inside");
+
+    for url in [
+        "https://x/blog/_headers",
+        "https://x/blog/_redirects",
+        "https://x/blog/_routes.json",
+        // Percent-encoded spelling decodes to the same config path.
+        "https://x/blog/%5Fheaders",
+    ] {
+        let res = fetch(&e.app, &e.digest, "GET", url, &[]).await;
+        assert_eq!(res.status(), StatusCode::NOT_FOUND, "{url}");
+        assert_eq!(code_of(&res), "ASSET_NOT_FOUND", "{url}");
+        let body = body_of(res).await;
+        assert!(
+            !body
+                .windows(b"headers-secret".len())
+                .any(|w| w == b"headers-secret"),
+            "{url} must not serve _headers contents"
+        );
+        assert!(
+            !body.windows(b"include".len()).any(|w| w == b"include"),
+            "{url} must not serve _routes.json contents"
+        );
+    }
+
+    // can-fetch already refuses config paths under a mount; fetch must
+    // agree with it instead of serving the bytes.
+    assert!(
+        !can_fetch_body(&e.app, &e.digest, "https://x/blog/_headers", false).await,
+        "can-fetch must refuse /blog/_headers"
+    );
 }

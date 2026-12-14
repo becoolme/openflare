@@ -140,6 +140,9 @@ async fn run() -> ExitCode {
         .with_auth(ServiceAuth::new(auth_secret))
         .with_permits(config.global_concurrency)
         .with_body_max(config.body_max_bytes)
+        .with_body_read_timeout(std::time::Duration::from_millis(
+            config.body_read_timeout_ms,
+        ))
         .with_transfer(
             std::time::Duration::from_millis(config.transfer_deadline_ms),
             config.transfer_max_bytes,
@@ -169,6 +172,12 @@ async fn run() -> ExitCode {
     let state = std::sync::Arc::new(state);
     let _http_dlq_sweeper =
         of_sql::queue::spawn_http_dlq_sweeper(state.registry.clone(), config.db_root.clone());
+
+    // Issue #625: K2 records are only deleted when `reap` is called, and no
+    // scheduler did. Reap the registered streams on a fixed cadence, bounded
+    // per round and under the normal K2 write budget, so one tenant's expired
+    // records cannot grow the shared volume forever.
+    let _k2_reaper = of_sql::k2::spawn_k2_reaper(state.registry.clone());
 
     // RV-R53.3: periodic bounded tombstone GC — every GC_SWEEP_INTERVAL
     // reclaims object-store data for `.dropped` markers past retention.

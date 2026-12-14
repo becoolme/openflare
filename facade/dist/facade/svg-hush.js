@@ -1120,6 +1120,7 @@ const MAX_ATTRIBUTES = 200;
 const MAX_NAME_LENGTH = 1000;
 const MAX_DATA_LENGTH = 1 << 28;
 const MAX_ENTITY_DEPTH = 3;
+const MAX_ENTITY_EXPANSION = 1 << 20;
 function isNameStart(c) {
     return c === 0x3a || c === 0x5f || c >= 0x61 && c <= 0x7a || c >= 0x41 && c <= 0x5a || c >= 0x80;
 }
@@ -1141,6 +1142,7 @@ class XmlPull {
     pos = 0;
     entities = new Map();
     externalEntities = new Set();
+    expandedBytes = 0;
     nsStack = [
         new Map()
     ];
@@ -1233,32 +1235,47 @@ class XmlPull {
         if (declared === undefined) this.fail(`unresolved entity &${ref};`);
         return this.expandRefs(declared, depth + 1);
     }
+    chargeExpansion(len) {
+        this.expandedBytes += len;
+        if (this.expandedBytes > MAX_ENTITY_EXPANSION) {
+            this.fail("entity expansion too large");
+        }
+    }
     expandRefs(s, depth) {
         let out = "";
-        for(let i = 0; i < s.length; i++){
-            if (s[i] === "&") {
-                const end = s.indexOf(";", i);
-                if (end === -1) this.fail("unterminated entity reference");
-                const ref = s.slice(i + 1, end);
-                i = end;
-                if (ref.startsWith("#")) {
-                    const hex = ref.startsWith("#x") || ref.startsWith("#X");
-                    const cp = parseInt(ref.slice(hex ? 2 : 1), hex ? 16 : 10);
-                    if (!isXmlChar(cp)) this.fail("character reference out of range");
-                    out += String.fromCodePoint(cp);
-                } else if (depth >= MAX_ENTITY_DEPTH) {
-                    this.fail("entity expansion too deep");
-                } else if (ref in PREDEFINED_ENTITIES) {
-                    out += PREDEFINED_ENTITIES[ref];
-                } else if (this.externalEntities.has(ref)) {} else {
-                    const declared = this.entities.get(ref);
-                    if (declared === undefined) {
-                        this.fail(`unresolved entity &${ref};`);
-                    }
-                    out += this.expandRefs(declared, depth + 1);
+        let i = 0;
+        while(i < s.length){
+            const amp = s.indexOf("&", i);
+            if (amp === -1) {
+                this.chargeExpansion(s.length - i);
+                out += s.slice(i);
+                break;
+            }
+            if (amp > i) {
+                this.chargeExpansion(amp - i);
+                out += s.slice(i, amp);
+            }
+            const end = s.indexOf(";", amp);
+            if (end === -1) this.fail("unterminated entity reference");
+            const ref = s.slice(amp + 1, end);
+            i = end + 1;
+            if (ref.startsWith("#")) {
+                const hex = ref.startsWith("#x") || ref.startsWith("#X");
+                const cp = parseInt(ref.slice(hex ? 2 : 1), hex ? 16 : 10);
+                if (!isXmlChar(cp)) this.fail("character reference out of range");
+                this.chargeExpansion(1);
+                out += String.fromCodePoint(cp);
+            } else if (depth >= MAX_ENTITY_DEPTH) {
+                this.fail("entity expansion too deep");
+            } else if (ref in PREDEFINED_ENTITIES) {
+                this.chargeExpansion(1);
+                out += PREDEFINED_ENTITIES[ref];
+            } else if (this.externalEntities.has(ref)) {} else {
+                const declared = this.entities.get(ref);
+                if (declared === undefined) {
+                    this.fail(`unresolved entity &${ref};`);
                 }
-            } else {
-                out += s[i];
+                out += this.expandRefs(declared, depth + 1);
             }
         }
         return out;

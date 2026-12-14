@@ -679,3 +679,72 @@ fn preview_refuses_durable_objects_and_workflows() {
     assert_eq!(st.workers[0].versions.len(), 1);
     assert!(st.workers[0].active_version_id.is_some());
 }
+
+/// Tenant secrets are not version-scoped: both `secret` and `secretsStore`
+/// bindings resolve the same tenant secret map, so a preview declaring
+/// either must be refused before anything is persisted (and before a
+/// renderer could resolve the value into the preview worker).
+#[test]
+fn preview_refuses_secret_and_secrets_store_bindings() {
+    let root = root();
+    let local = init(&root);
+    let base = worker_dir(&root, "secret-guard", "export default {}\n");
+    local.deploy(&base, &DeployOverrides::default()).unwrap();
+
+    // The direct secret binding is admitted by pack, but the preview
+    // gate must refuse it before the version is stored.
+    local
+        .put_secret("local", "api-token", "tenant-secret-value")
+        .unwrap();
+    let secret_dir = root.join("worker-secret");
+    std::fs::create_dir_all(&secret_dir).unwrap();
+    std::fs::write(
+        secret_dir.join("of.toml"),
+        "name = \"secret-guard\"\nmainModule = \"main.js\"\n\
+         compatibilityDate = \"2024-09-25\"\n\n\
+         [secrets]\nAPI_TOKEN = \"api-token\"\n",
+    )
+    .unwrap();
+    std::fs::write(secret_dir.join("main.js"), "export default {}\n").unwrap();
+    let err = local
+        .deploy_preview(&secret_dir, &DeployOverrides::default())
+        .expect_err("secret preview must fail closed");
+    assert!(
+        matches!(err, LocalError::Preview("secretBindings")),
+        "unexpected error: {err:?}"
+    );
+
+    // The Secrets Store binding resolves the same map by `secret_ref`;
+    // make it resolvable so only the preview gate can stop the leak.
+    local
+        .put_secret(
+            "local",
+            "secrets-store:default:api-key",
+            "tenant-secret-value",
+        )
+        .unwrap();
+    let rev_before = local.status().unwrap().revision;
+    let store_dir = root.join("worker-secrets-store");
+    std::fs::create_dir_all(&store_dir).unwrap();
+    std::fs::write(
+        store_dir.join("of.toml"),
+        "name = \"secret-guard\"\nmainModule = \"main.js\"\n\
+         compatibilityDate = \"2024-09-25\"\n\n\
+         [bindings]\nsecretsStore = { SS = { storeId = \"default\", secretName = \"api-key\" } }\n",
+    )
+    .unwrap();
+    std::fs::write(store_dir.join("main.js"), "export default {}\n").unwrap();
+    let err = local
+        .deploy_preview(&store_dir, &DeployOverrides::default())
+        .expect_err("secrets-store preview must fail closed");
+    assert!(
+        matches!(err, LocalError::Preview("secretBindings")),
+        "unexpected error: {err:?}"
+    );
+
+    // Neither refusal persisted a version or touched the active pointer.
+    let st = local.status().unwrap();
+    assert_eq!(st.revision, rev_before, "a refused preview writes nothing");
+    assert_eq!(st.workers[0].versions.len(), 1);
+    assert!(st.workers[0].active_version_id.is_some());
+}

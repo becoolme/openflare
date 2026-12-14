@@ -53,6 +53,7 @@ pub mod layout;
 mod lock;
 pub mod logtail;
 pub mod mgmt;
+pub mod mgmt_tcp;
 pub mod minimatch;
 mod oplog;
 pub mod plane;
@@ -80,6 +81,7 @@ pub use state::preview_instance_id;
 pub use state::VersionStatus;
 pub mod runtime_pack;
 pub mod templates;
+pub mod terminal_text;
 pub mod update_check;
 mod wf_scan;
 pub mod worker_pkg;
@@ -170,8 +172,9 @@ pub enum LocalError {
     WrongTenant,
     /// PREVIEW: this version cannot be served as a preview (e.g. it
     /// declares durable-object classes or workflows, which are not
-    /// version-isolated yet). Fail closed instead of publishing a
-    /// preview that would silently behave like production.
+    /// version-isolated yet, or a tenant-secret binding, which is not
+    /// version-scoped). Fail closed instead of publishing a preview
+    /// that would silently behave like production.
     #[error("preview: {0}")]
     Preview(&'static str),
 }
@@ -198,6 +201,9 @@ pub fn describe_worker_error(code: &str) -> String {
         "dir read" | "read" | "stat" => "a file in the Worker directory cannot be read",
         "assets dir missing" => "the `assets.directory` folder does not exist — build your site first",
         "assets dir escapes worker dir" => "`assets.directory` must be inside the project directory",
+        "assets dir hidden" => {
+            "`assets.directory` must not point at a hidden directory such as `.git` or `.of`"
+        }
         "assets symlink rejected" => "symlinks are not allowed in the assets directory",
         "asset file too large" => "an asset file is larger than the 25 MiB per-file limit",
         "assets total too large" => "the assets directory is larger than the total size limit",
@@ -771,6 +777,13 @@ impl OfLocal {
         }
         if preview && !pkg.workflows.is_empty() {
             return Err(LocalError::Preview("workflows"));
+        }
+        // PREVIEW: tenant secrets are not version-scoped, so a preview
+        // must never receive them. Both `secret` and `secretsStore`
+        // bindings resolve the same tenant secret map, so neither may
+        // appear in a preview version.
+        if preview && pkg.bindings.iter().any(|b| b.delivers_tenant_secret()) {
+            return Err(LocalError::Preview("secretBindings"));
         }
         let mut st = state::read(&self.root)?;
         st.revision = st

@@ -6,6 +6,8 @@
 //! HMAC-SHA256 and puts it in `x-of-sql-auth: v1:<ts>:<mac-hex>`.
 //! Covering epoch/seq/query keeps a man-in-the-middle from rewriting resultsFormat and
 //! dedup semantics; the ts window is +-30s (tolerating clock drift), out-of-window requests are rejected, constant-time comparison.
+//! A transfer tenant attribution is appended as a final signed field only when
+//! `x-of-d1-tenant` is present, so the quota key cannot be rewritten either.
 //! `x-of-epoch`/`x-of-seq` are never read before the signature verifies -- these two values are only
 //! trusted after authentication (wire.rs `trusted_ctx_from_headers`).
 //!
@@ -63,6 +65,12 @@ pub struct ServiceConfig {
     /// Request body cap (bytes) -- checked before reading the body.
     #[serde(default = "default_body_max")]
     pub body_max_bytes: usize,
+    /// Wall-clock deadline for reading one request body (ms). A peer that
+    /// sends headers and then stalls or drips the body is cut off; the
+    /// deadline also bounds pre-auth requests before any writer permit or
+    /// database work is taken.
+    #[serde(default = "default_body_read_timeout_ms")]
+    pub body_read_timeout_ms: u64,
     /// D1 transfer (EXPORT/IMPORT) job deadline (ms). Deliberately generous:
     /// an import executes the whole script in ONE transaction and the SQL
     /// length limit is per-STATEMENT not per-script, so a 200 MiB script of
@@ -451,6 +459,9 @@ fn default_body_max() -> usize {
     // separately bounded by SQLITE_LIMIT_SQL_LENGTH, queue by QUEUE_BODY_MAX).
     12 * 1024 * 1024
 }
+fn default_body_read_timeout_ms() -> u64 {
+    crate::wire::DEFAULT_BODY_READ_TIMEOUT.as_millis() as u64
+}
 
 impl ServiceConfig {
     /// fail-closed validation.
@@ -464,6 +475,9 @@ impl ServiceConfig {
         }
         if self.body_max_bytes == 0 || self.body_max_bytes > 64 * 1024 * 1024 {
             return Err("bodyMaxBytes");
+        }
+        if self.body_read_timeout_ms < 100 || self.body_read_timeout_ms > 300_000 {
+            return Err("bodyReadTimeoutMs");
         }
         if !(10_000..=3_600_000).contains(&self.transfer_deadline_ms) {
             return Err("transferDeadlineMs");
@@ -524,19 +538,23 @@ impl ServiceAuth {
         Self { secret }
     }
 
-    /// The signed message (epoch/seq default to `-`).
+    /// The signed message (epoch/seq default to `-`). A tenant attribution
+    /// is appended only when the caller actually sends that header, keeping
+    /// the legacy signed surface byte-compatible for every non-transfer route.
     fn message(
         ts: i64,
         method: &str,
         path_query: &str,
-        body: &[u8],
+        body_sha256_hex: &str,
         epoch: &str,
         seq: &str,
+        tenant: Option<&str>,
     ) -> String {
-        format!(
-            "{ts}|{method}|{path_query}|{}|{epoch}|{seq}",
-            body_sha_hex(body)
-        )
+        let base = format!("{ts}|{method}|{path_query}|{body_sha256_hex}|{epoch}|{seq}");
+        match tenant {
+            Some(t) => format!("{base}|{t}"),
+            None => base,
+        }
     }
 
     /// Client signing: `v1:<ts>:<mac64>`. `epoch`/`seq` are the header values about to be sent
@@ -549,6 +567,21 @@ impl ServiceAuth {
         epoch: Option<u64>,
         seq: Option<u64>,
     ) -> String {
+        self.sign_with_tenant(method, path_query, body, epoch, seq, None)
+    }
+
+    /// Client signing with a tenant attribution header. The tenant is part
+    /// of the MAC, so a proxy cannot retarget a transfer job to another
+    /// tenant's quota without invalidating the request.
+    pub fn sign_with_tenant(
+        &self,
+        method: &str,
+        path_query: &str,
+        body: &[u8],
+        epoch: Option<u64>,
+        seq: Option<u64>,
+        tenant: Option<&str>,
+    ) -> String {
         let ts = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -557,7 +590,7 @@ impl ServiceAuth {
         let s = seq.map(|v| v.to_string()).unwrap_or_else(|| "-".into());
         let m = mac(
             &self.secret,
-            &Self::message(ts, method, path_query, body, &e, &s),
+            &Self::message(ts, method, path_query, &body_sha_hex(body), &e, &s, tenant),
         );
         format!("v1:{ts}:{}", hex::encode(m))
     }
@@ -570,6 +603,20 @@ impl ServiceAuth {
         method: &Method,
         path_query: &str,
         body: &[u8],
+    ) -> bool {
+        self.verify_body_sha256_hex(headers, method, path_query, &body_sha_hex(body))
+    }
+
+    /// Verification for callers that streamed the body to disk instead of
+    /// buffering it: identical to [`Self::verify`] but keyed on the
+    /// pre-computed lowercase hex SHA-256 of the body
+    /// (`hex::encode(sha256(body))`), so the full body is never held in memory.
+    pub fn verify_body_sha256_hex(
+        &self,
+        headers: &HeaderMap,
+        method: &Method,
+        path_query: &str,
+        body_sha256_hex: &str,
     ) -> bool {
         let Some(v) = headers.get(AUTH_HEADER).and_then(|v| v.to_str().ok()) else {
             return false;
@@ -602,9 +649,12 @@ impl ServiceAuth {
             .get(crate::wire::SEQ_HEADER)
             .and_then(|v| v.to_str().ok())
             .unwrap_or("-");
+        let tenant = headers
+            .get(crate::wire::TRANSFER_TENANT_HEADER)
+            .and_then(|v| v.to_str().ok());
         let actual = mac(
             &self.secret,
-            &Self::message(ts, method.as_str(), path_query, body, epoch, seq),
+            &Self::message(ts, method.as_str(), path_query, body_sha256_hex, epoch, seq, tenant),
         );
         let mut diff = 0u8;
         for (a, b) in actual.iter().zip(expected.iter()) {

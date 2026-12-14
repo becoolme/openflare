@@ -129,7 +129,17 @@ standalone `of serve` loop (1 s cadence).
 - Consumer field bounds (validated both at normalize and in the signed
   snapshot): `max_batch_size` 1–100, `max_batch_timeout` 0–60 s,
   `max_retries` 0–100, `retry_delay` 0–86,400 s, `max_concurrency`
-  1–1000. `dead_letter_queue` must differ from `queue`.
+  1–1000. `dead_letter_queue` must differ from `queue` and must belong to
+  the same tenant. The control plane resolves it within the consumer's
+  team; it does not have to be bound or consumed anywhere. The signed
+  `compute.desired` validation rejects a target that the snapshot shows is
+  bound, consumed or dead-lettered by another tenant, and the dispatcher
+  re-checks this before creating a lane. `of-sql` binds each queue to its
+  first authenticated tenant: a producer send, consumer claim, or
+  dead-letter forward from a different tenant is rejected instead of
+  written. A queue written before ownership existed stays unowned until its
+  first authenticated write, and an unowned source may only forward
+  dead letters into an unowned target.
 - An unset `max_concurrency` defaults to 10 in-flight batches on this
   platform (Cloudflare documents "scale to the currently supported
   maximum" instead); the standalone dispatcher runs on a fixed 1 s tick
@@ -223,7 +233,10 @@ These management operations return 202 with an `opId`. Fetch
 result. A pull returns `messages` and `message_backlog_count`.
 Messages carry `id`, `lease_id`, `attempts`, `timestamp_ms`,
 `metadata["CF-Content-Type"]`, and `body`. Text is UTF-8, JSON and
-bytes are base64. V8 messages cannot be decoded by HTTP consumers.
+bytes are base64. V8 messages cannot be decoded by HTTP consumers; a pull
+quarantines them one by one instead of failing the batch, forwarding each to
+the configured dead-letter queue or, without a target, to the local
+dead-message audit table, so a v8 row never blocks later pulls.
 
 Each message has an independent durable receipt. Unsettled messages
 become eligible for redelivery when visibility expires. Acknowledging a
@@ -243,8 +256,12 @@ Changing a consumer configuration waits for pending transfers to finish.
 
 Pull operation replay returns the recorded batch, including an empty
 batch, without consuming another batch. Receipts and results persist
-with the queue database. Replay records are retained for the message
-retention window; management operations expire after one hour.
+with the queue database. Replay records are retained for up to the message
+retention window, subject to per-queue bounds of 1,024 result rows and
+16 MiB of serialized result data; when either bound is reached the
+oldest records are evicted first. Expired receipts and results are
+purged lazily in bounded batches. Management operations expire after
+one hour.
 
 The console exposes enable/disable, pull, acknowledge and retry actions.
 The Rust CLI uses the selected control-plane profile:
@@ -261,5 +278,7 @@ Cloudflare's pull-consumer reference defines the payload and delivery
 behavior: <https://developers.cloudflare.com/queues/configuration/pull-consumers/>.
 ## Changelog
 
+- 2026-12-12: Documented bounded HTTP pull replay retention and lazy receipt cleanup.
+- 2026-12-12: Scoped dead-letter targets to the owning tenant in snapshot validation, the dispatcher and `of-sql`.
 - 2026-11-29: Documented control-plane queue update, send, stats, asynchronous send semantics, and the UTF-8 body boundary.
 - 2026-11-29: Documented control-plane deploy translation for queue consumers, including id resolution, DLQ validation, numeric bounds, and authoritative removal semantics.

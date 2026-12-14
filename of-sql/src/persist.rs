@@ -352,7 +352,7 @@ impl GcReport {
 
     /// Whether work is left for a later round (including a failed listing).
     fn has_more_work(&self) -> bool {
-        self.list_failed || self.continues_passes()
+        self.list_failed || self.failed > 0 || self.continues_passes()
     }
 }
 
@@ -397,6 +397,9 @@ pub struct Persister {
     kind: crate::paths::ResourceKind,
     /// Time Travel retention window (ms). 0 = disabled (bounded two-snapshot GC only).
     time_travel_retention_ms: u64,
+    /// Published segment cap in bytes (<= [`seg::SEG_MAX_BYTES`]). A commit whose page images
+    /// do not fit in one segment is split into a contiguous lsn chain.
+    max_segment_bytes: usize,
     /// Issue #394: databases whose post-checkpoint orphan GC is queued for the
     /// periodic sweeper. Checkpoints run under the writer lock, so they only
     /// record the id here; listing/deleting happens off that lock.
@@ -456,6 +459,7 @@ impl Persister {
             db_root,
             kind,
             time_travel_retention_ms: 0,
+            max_segment_bytes: seg::SEG_MAX_BYTES,
             pending_orphan_gc: Mutex::new(HashSet::new()),
         }
     }
@@ -465,6 +469,20 @@ impl Persister {
     pub fn with_time_travel_retention(mut self, ms: u64) -> Self {
         self.time_travel_retention_ms = ms;
         self
+    }
+
+    /// Lower the published segment cap (bytes). Producing several smaller segments per commit
+    /// trades store round trips for smaller recovery units; the value is clamped to
+    /// [`seg::SEG_MAX_BYTES`], the decoder's hard cap, so a writer can never publish a segment
+    /// that followers or restore would reject. Defaults to the hard cap.
+    pub fn with_max_segment_bytes(mut self, max_bytes: usize) -> Self {
+        self.max_segment_bytes = max_bytes.clamp(1, seg::SEG_MAX_BYTES);
+        self
+    }
+
+    /// Published segment cap in bytes (never above [`seg::SEG_MAX_BYTES`]).
+    pub fn max_segment_bytes(&self) -> usize {
+        self.max_segment_bytes
     }
 
     /// The resource kind bound to this instance (determines the object-key prefix + local root).
@@ -1038,13 +1056,50 @@ impl Persister {
         handle: &mut ManifestHandle,
         dl: Option<std::time::Instant>,
     ) -> Result<(), PersistError> {
-        let key = seg::seg_key(self.kind, database_id, handle.epoch, new_lsn);
-        self.store_put_inm_dl(&key, seg_bytes, dl)
-            .map_err(|e| match e {
-                // A segment with the same epoch+lsn already exists = we cannot collide with ourselves (serial) -> semantic conflict.
-                PersistError::Store(StoreError::PreconditionFailed) => PersistError::Fenced,
-                other => other,
-            })?;
+        self.publish_batch_until(
+            database_id,
+            &[(new_lsn, seg_bytes)],
+            wal_file_frames,
+            handle,
+            dl,
+        )
+    }
+
+    /// Publish all segments of one commit, then advance the manifest once.
+    ///
+    /// `segments` holds `(lsn, bytes)` in ascending, gap-free lsn order; the last entry is the
+    /// commit head. A transaction whose page images do not fit in one `of-seg` object is split
+    /// into several contiguous segments ([`seg::chunk_ranges`]), and the manifest only moves
+    /// after every one of them is stored: a follower or restore therefore never observes a
+    /// prefix of the commit, and the lsn chain stays exactly what restore replays.
+    pub fn publish_batch_until(
+        &self,
+        database_id: &str,
+        segments: &[(u64, &[u8])],
+        wal_file_frames: u64,
+        handle: &mut ManifestHandle,
+        dl: Option<std::time::Instant>,
+    ) -> Result<(), PersistError> {
+        let Some(&(new_lsn, _)) = segments.last() else {
+            return Err(PersistError::Corrupt("empty segment batch".into()));
+        };
+        for (offset, (lsn, _)) in segments.iter().enumerate() {
+            let expect = handle.lsn + 1 + offset as u64;
+            if *lsn != expect {
+                return Err(PersistError::Corrupt(format!(
+                    "segment batch lsn {lsn} out of order (expected {expect})"
+                )));
+            }
+        }
+        for (lsn, bytes) in segments {
+            let key = seg::seg_key(self.kind, database_id, handle.epoch, *lsn);
+            self.store_put_inm_dl(&key, bytes, dl)
+                .map_err(|e| match e {
+                    // A segment with the same epoch+lsn already exists = we cannot collide with ourselves (serial) -> semantic conflict.
+                    PersistError::Store(StoreError::PreconditionFailed) => PersistError::Fenced,
+                    other => other,
+                })?;
+        }
         let mut next = handle.clone();
         next.lsn = new_lsn;
         next.commits_since_ckpt = handle.commits_since_ckpt + 1;
@@ -1053,7 +1108,7 @@ impl Persister {
         // and necessarily yields a malformed db (integrity_check refuses to open). On publishing the first segment the current
         // db.sqlite (exactly the post-TRUNCATE baseline) is uploaded as snap-0, landing in the same batch as
         // the manifest CAS; an upload failure follows publish semantics -> Err.
-        if new_lsn == 1 && handle.snapshot.is_none() {
+        if segments[0].0 == 1 && handle.snapshot.is_none() {
             let snap = self.upload_snapshot_dl(
                 database_id,
                 handle.epoch,
@@ -1944,7 +1999,7 @@ impl Persister {
                     rep.failed += 1;
                     rep.orphan_objects += 1;
                     rep.orphan_bytes += e.size;
-                    tracing::warn!(db = %database_id, error = %err, "gc_orphans delete failed; retry next pass");
+                    tracing::warn!(db = %database_id, error = %err, "gc_orphans delete failed; retry next round");
                 }
             }
         }
@@ -2284,16 +2339,29 @@ impl Persister {
 
     /// List and delete one page of `db/{id}/` (or `q/{id}/`). A truncated listing reports a retryable error,
     /// never pretending it is all deleted.
+    ///
+    /// A failed delete also reports a retryable error instead of being counted as freed: the caller
+    /// must not write the `.gc-done` sentinel while tenant objects may still exist, otherwise the
+    /// prefix is never rescanned and the remaining snapshots/segments stay readable past retention.
     fn gc_tombstoned_prefix(
         &self,
         database_id: &str,
         manifest_absent: bool,
     ) -> Result<GcTombstonedOutcome, PersistError> {
         let mut freed = 0u64;
+        let mut failed = 0u64;
         let page = self.store_list(&format!("{}/{database_id}/", self.kind.object_prefix()))?;
         for e in page.entries {
-            let _ = self.store_delete(&e.key);
-            freed += 1;
+            match self.store_delete(&e.key) {
+                Ok(()) => freed += 1,
+                Err(err) => {
+                    // Keep trying the rest of the page: partial progress is still reclaimed,
+                    // and the next round only walks what is left.
+                    failed += 1;
+                    tracing::warn!(db = %database_id, key = %e.key, error = %err,
+                        "tombstoned gc delete failed; retry next round");
+                }
+            }
         }
         if page.truncated {
             // RV-R8 #7: one page cannot delete everything -- report progress and let the caller retry to converge,
@@ -2301,6 +2369,16 @@ impl Persister {
             return Err(PersistError::Store(StoreError::unavailable(
                 true,
                 "tombstoned gc: listing truncated — retry to converge",
+            )));
+        }
+        if failed > 0 {
+            // Not terminal: the caller retries and the object prefix keeps its id in the scan set.
+            return Err(PersistError::Store(StoreError::unavailable(
+                true,
+                format!(
+                    "tombstoned gc: {failed} of {} delete(s) failed — retry to converge",
+                    freed + failed
+                ),
             )));
         }
         if freed == 0 && manifest_absent {

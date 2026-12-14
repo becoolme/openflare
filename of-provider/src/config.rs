@@ -86,10 +86,16 @@ pub struct ProviderConfig {
     /// RV-R67: per-tenant sustained requests/second (burst 2 s).
     #[serde(default = "default_tenant_qps")]
     pub tenant_qps: u32,
-    /// RV-R67: per-tenant sustained declared request bytes/second
-    /// (burst 2 s).
+    /// RV-R67: per-tenant sustained request bytes/second (burst 2 s).
+    /// Content-Length bytes are charged at admission; streamed bytes are
+    /// charged as they are read.
     #[serde(default = "default_tenant_bytes_per_sec")]
     pub tenant_bytes_per_sec: u64,
+    /// Aggregate logical request-body bytes one tenant may have buffered
+    /// in this provider process at once. Bytes are counted as request
+    /// streams are read and held until the backend operation returns.
+    #[serde(default = "default_tenant_inflight_body_bytes")]
+    pub tenant_inflight_body_bytes: u64,
     /// T13/H3: request-body drain deadline.
     #[serde(default = "default_body_read_timeout_ms")]
     pub body_read_timeout_ms: u64,
@@ -253,6 +259,9 @@ fn default_tenant_qps() -> u32 {
 fn default_tenant_bytes_per_sec() -> u64 {
     crate::quota::DEFAULT_TENANT_BYTES_PER_SEC
 }
+fn default_tenant_inflight_body_bytes() -> u64 {
+    crate::quota::DEFAULT_TENANT_INFLIGHT_BODY_BYTES
+}
 fn default_global_concurrency() -> usize {
     512
 }
@@ -266,6 +275,18 @@ fn default_drain_timeout_ms() -> u64 {
     30_000
 }
 
+fn valid_pinned_pg_gateway(raw: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https")
+        && url.host_str().is_some_and(|host| !host.is_empty())
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+}
+
 /// P1: PG backend configuration — the ONLY secret-adjacent input is a
 /// path; tokens themselves live in the 0600 credentials file written
 /// by cell-controller from the render-inputs channel.
@@ -275,6 +296,11 @@ pub struct PgConfig {
     /// `pg-credentials.json` (0600) — `{tenantId: {credentialRef:
     /// {token, endpoint, tenantSlug, credentialVersion, readOnly}}}`.
     pub credentials_file: PathBuf,
+    /// Optional operator-pinned platform tenant-gateway base URL. Only a
+    /// credential endpoint that exactly matches this pin may resolve to a
+    /// non-public address; every tenant-chosen endpoint is public-only.
+    #[serde(default)]
+    pub tenant_gateway_endpoint: Option<String>,
 }
 
 /// MIG-15: pg-wire proxy (Hyperdrive) listener configuration.
@@ -299,6 +325,14 @@ pub struct PgProxyConfig {
     /// Per-binding concurrent session cap.
     #[serde(default = "default_pg_max_sessions_per_binding")]
     pub max_sessions_per_binding: usize,
+    /// Per-tenant concurrent session cap across all of the tenant's
+    /// bindings. Absent -> half of `max_sessions` (rounded up, at
+    /// least 1): one tenant cannot fill the global session semaphore
+    /// and deny every other tenant a session slot (#652). Reusing an
+    /// idle pooled backend connection still counts as a session here;
+    /// this cap bounds proxy sessions, not pool sockets.
+    #[serde(default)]
+    pub max_sessions_per_tenant: Option<usize>,
 }
 
 fn default_pg_connect_timeout_ms() -> u64 {
@@ -338,6 +372,16 @@ pub struct PoolConfig {
     /// Live backend connections this process may hold (idle + in use).
     #[serde(default = "default_pool_max_connections")]
     pub max_connections: usize,
+    /// Live backend connections (idle + in use) one tenant may hold
+    /// across all of its pool keys. Absent -> half of
+    /// `max_connections` (rounded up, at least 1): one binding/tenant
+    /// can then never exhaust the shared pool — with the defaults
+    /// (8 connections, 8 sessions per binding) a single tenant holds
+    /// at most 4 backend sockets and the rest stays available to
+    /// other tenants (#652). Reusing one of the tenant's own idle
+    /// sockets does not need a new slot and is not blocked by this cap.
+    #[serde(default)]
+    pub max_connections_per_tenant: Option<usize>,
     /// How long an acquisition may queue before it is denied.
     #[serde(default = "default_pool_acquire_timeout_ms")]
     pub acquire_timeout_ms: u64,
@@ -401,11 +445,62 @@ impl PoolConfig {
             2_592_000_000,
             err
         );
+        if let Some(per_tenant) = self.max_connections_per_tenant {
+            // A share above the pool itself is a typo (or a request to
+            // re-enable single-tenant exhaustion): fail closed instead
+            // of silently clamping to `max_connections`.
+            if per_tenant == 0
+                || per_tenant > POOL_MAX_CONNECTIONS_CAP
+                || per_tenant > self.max_connections
+            {
+                return Err(ConfigError::Invalid(
+                    "hyperdrive.pool.maxConnectionsPerTenant",
+                ));
+            }
+        }
         Ok(())
+    }
+
+    /// Effective per-tenant pool share: the configured value, or half
+    /// of `max_connections` rounded up (at least 1) when unset.
+    pub fn effective_max_connections_per_tenant(&self) -> usize {
+        self.max_connections_per_tenant
+            .unwrap_or_else(|| (self.max_connections.saturating_add(1)) / 2)
+            .clamp(1, self.max_connections.max(1))
     }
 }
 
 impl PgProxyConfig {
+    /// Effective per-tenant session share: the configured value, or
+    /// half of `max_sessions` rounded up (at least 1) when unset.
+    pub fn effective_max_sessions_per_tenant(&self) -> usize {
+        self.max_sessions_per_tenant
+            .unwrap_or_else(|| (self.max_sessions.saturating_add(1)) / 2)
+            .clamp(1, self.max_sessions.max(1))
+    }
+
+    /// Fail-closed bounds for the session caps. A zero cap would deny
+    /// every session; a per-tenant share above the global cap is a
+    /// typo, not a reservation.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        use of_securefs::ensure_range;
+        let err = |m: &'static str| Err(ConfigError::Invalid(m));
+        ensure_range!(self.max_sessions, "pgProxy.maxSessions", 1, 100_000, err);
+        ensure_range!(
+            self.max_sessions_per_binding,
+            "pgProxy.maxSessionsPerBinding",
+            1,
+            100_000,
+            err
+        );
+        if let Some(per_tenant) = self.max_sessions_per_tenant {
+            if per_tenant == 0 || per_tenant > self.max_sessions {
+                return Err(ConfigError::Invalid("pgProxy.maxSessionsPerTenant"));
+            }
+        }
+        Ok(())
+    }
+
     /// Loopback listen is a hard invariant — the preamble is an
     /// authenticated channel only because it can never face tenants
     /// or other pods directly.
@@ -458,6 +553,16 @@ pub struct KvrocksConfig {
     /// Disable the single bounded read retry.
     #[serde(default)]
     pub disable_read_retry: bool,
+    /// Background expired-index sweep interval. `0` disables the
+    /// sweeper (expired index members are then only reclaimed when a
+    /// `list` happens to walk over them). Default 60 s.
+    #[serde(default = "default_kv_sweep_interval_ms")]
+    pub sweep_interval_ms: u64,
+    /// Expired index members reclaimed per namespace index per sweep
+    /// pass. Larger values drain a namespace with many expired keys
+    /// faster at the cost of a longer pass. Default 1024.
+    #[serde(default = "default_kv_sweep_batch")]
+    pub sweep_batch: usize,
 }
 
 fn default_kv_timeout_ms() -> u64 {
@@ -500,6 +605,22 @@ fn default_kv_sweep_batch() -> usize {
 pub struct FsVectorizeConfig {
     /// Data root (`0700`, created if absent).
     pub dir: PathBuf,
+    /// Per-index vector-count ceiling enforced on insert/upsert
+    /// (default 100_000).
+    #[serde(default = "default_vectorize_max_vectors_per_index")]
+    pub max_vectors_per_index: u64,
+    /// Per-index logical byte ceiling over id + namespace + metadata +
+    /// vector payload bytes, enforced on insert/upsert (default 1 GiB).
+    /// Together with the count ceiling this bounds per-index growth.
+    #[serde(default = "default_vectorize_max_bytes_per_index")]
+    pub max_bytes_per_index: u64,
+}
+
+fn default_vectorize_max_vectors_per_index() -> u64 {
+    crate::vectorize::DEFAULT_MAX_VECTORS_PER_INDEX
+}
+fn default_vectorize_max_bytes_per_index() -> u64 {
+    crate::vectorize::DEFAULT_MAX_VECTOR_BYTES_PER_INDEX
 }
 
 /// Local-filesystem R2 backend configuration (standalone, T17).
@@ -673,9 +794,21 @@ impl ProviderConfig {
             }
             hd.pool.validate()?;
         }
+        if let Some(px) = &self.pg_proxy {
+            px.validate()?;
+        }
         if self.pg_proxy.is_some() && self.pg.is_none() {
             // The proxy resolves upstream credentials from `[pg]`.
             return Err(ConfigError::Invalid("pgProxy requires pg"));
+        }
+        if let Some(pg) = &self.pg {
+            if let Some(gateway) = &pg.tenant_gateway_endpoint {
+                if !valid_pinned_pg_gateway(gateway) {
+                    return Err(ConfigError::Invalid(
+                        "pg.tenantGatewayEndpoint must be an http(s) URL with a host and no credentials, query or fragment",
+                    ));
+                }
+            }
         }
         // T13/M2: same bounds as the host — uid 0 is never a tenant
         // and a zero/overflowing span could never host one.
@@ -720,6 +853,13 @@ impl ProviderConfig {
             1_099_511_627_776,
             err
         );
+        ensure_range!(
+            self.tenant_inflight_body_bytes,
+            "tenantInflightBodyBytes",
+            1,
+            1_099_511_627_776,
+            err
+        );
         if self.tenant_concurrency > self.global_concurrency {
             return Err(ConfigError::Invalid(
                 "tenantConcurrency must be <= globalConcurrency",
@@ -750,9 +890,28 @@ impl ProviderConfig {
             // still costs a pass per namespace per interval.
             ensure_range!(fs.sweep_batch, "kv.sweepBatch", 1, 100_000, err);
         }
+        if let Some(vx) = &self.vectorize {
+            ensure_range!(
+                vx.max_vectors_per_index,
+                "vectorize.maxVectorsPerIndex",
+                1,
+                10_000_000,
+                err
+            );
+            ensure_range!(
+                vx.max_bytes_per_index,
+                "vectorize.maxBytesPerIndex",
+                1,
+                1_099_511_627_776,
+                err
+            );
+        }
         if let Some(k) = &self.kvrocks {
             ensure_timeout_ms!(k.timeout_ms, "kvrocks.timeoutMs", err);
             ensure_timeout_ms!(k.connect_timeout_ms, "kvrocks.connectTimeoutMs", err);
+            // A zero batch would make the background sweep a no-op that
+            // still costs a pass per index per interval.
+            ensure_range!(k.sweep_batch, "kvrocks.sweepBatch", 1, 100_000, err);
         }
         if let Some(r2) = &self.r2 {
             ensure_range!(

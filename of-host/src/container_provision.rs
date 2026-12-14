@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::io::Read;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,10 +19,34 @@ use crate::container_registry::{
     prune_runtime_credentials, write_runtime_credentials, ContainerRegistryCredentials,
 };
 use snapshot_protocol::compute_desired::{
-    ComputeDesired, ContainerInstanceDesired, ContainerSchedulingPolicy,
+    ComputeDesired, ContainerInstanceDesired, ContainerSchedulingPolicy, TenantDesired,
 };
 
 pub const CONTAINER_TENANT_DESCRIPTOR_SCHEMA: &str = "of-container-tenant/v5";
+
+/// Maximum bytes read from an existing descriptor when a rejected tenant's
+/// stale descriptor is retained across a reconcile.
+const MAX_RETAINED_DESCRIPTOR_BYTES: u64 = 1024 * 1024;
+/// Maximum credential references retained from one stale descriptor.
+const MAX_RETAINED_CREDENTIAL_REFS: usize = 64;
+/// Maximum rejected tenants named in one warning log line.
+pub const MAX_REPORTED_REJECTED_TENANTS: usize = 32;
+
+/// Outcome of one reconcile pass.
+///
+/// Non-tenant errors (directory or secret I/O, host registry-credential
+/// configuration) still surface as `Err` and keep the previous generation.
+/// Per-tenant signed-state errors are collected here instead: that tenant's
+/// descriptor is left stale while every accepted tenant is provisioned, so a
+/// single tenant cannot block snapshot adoption for the rest of the pod.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContainerProvisionReport {
+    /// Tenants whose descriptor and secret were written this pass.
+    pub provisioned: Vec<String>,
+    /// Tenant -> bounded reason it was refused. A refused tenant keeps its
+    /// previous descriptor (when one exists) instead of being deprovisioned.
+    pub rejected: BTreeMap<String, String>,
+}
 
 #[derive(Clone, Debug)]
 pub struct ContainerProvisioner {
@@ -101,49 +125,95 @@ impl ContainerProvisioner {
     }
 
     /// Reconcile descriptors and secrets to the verified complete desired set.
-    /// Missing secrets are generated; malformed existing secrets fail closed
-    /// rather than being overwritten. Removing the last container declaration
-    /// deprovisions that tenant's descriptor and secret from these dedicated
-    /// directories.
-    pub fn reconcile(&self, desired: &ComputeDesired) -> io::Result<Vec<String>> {
+    ///
+    /// Signed-state failures are isolated per tenant: a tenant whose image
+    /// references, resource bounds, or registry credential provenance cannot
+    /// be validated is reported in [`ContainerProvisionReport::rejected`],
+    /// keeps its previously written descriptor when one exists, and does not
+    /// prevent the remaining tenants from adopting the new snapshot.
+    /// Host-local failures (dedicated directory I/O, missing runtime
+    /// credential configuration, or malformed existing secrets) still fail the
+    /// whole reconcile.
+    pub fn reconcile(&self, desired: &ComputeDesired) -> io::Result<ContainerProvisionReport> {
         of_securefs::ensure_secure_dir(&self.descriptor_dir)?;
         of_securefs::ensure_secure_dir(&self.secret_dir)?;
-        let tenant_authorities =
-            container_tenant_image_authorities(desired).map_err(io::Error::other)?;
-        let tenant_references: BTreeMap<String, BTreeMap<String, String>> = tenant_authorities
-            .iter()
-            .map(|(tenant, authority)| (tenant.clone(), authority.references.clone()))
-            .collect();
-        let required_credential_refs: BTreeSet<String> = tenant_authorities
-            .values()
-            .flat_map(|authority| authority.image_credentials.values().cloned())
-            .collect();
-        let registry_credentials = if required_credential_refs.is_empty() {
-            None
-        } else {
-            let source = self.registry_credentials_file.as_ref().ok_or_else(|| {
-                io::Error::other("signed container credentials require a credential artifact")
-            })?;
-            Some(ContainerRegistryCredentials::load(source).map_err(io::Error::other)?)
-        };
-        if let Some(credentials) = &registry_credentials {
-            for authority in tenant_authorities.values() {
-                for (digest, credential_ref) in &authority.image_credentials {
-                    let reference = authority.references.get(digest).ok_or_else(|| {
-                        io::Error::other("signed container credential missing image reference")
-                    })?;
-                    credentials
-                        .authorize_reference(credential_ref, reference)
-                        .map_err(io::Error::other)?;
+
+        let mut accepted: BTreeMap<String, ContainerTenantImageAuthority> = BTreeMap::new();
+        let mut rejected: BTreeMap<String, String> = BTreeMap::new();
+        for tenant in &desired.tenants {
+            match tenant_image_authority(tenant) {
+                Ok(Some(authority)) => {
+                    accepted.insert(tenant.tenant_id.clone(), authority);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    rejected.insert(tenant.tenant_id.clone(), error);
                 }
             }
+        }
+
+        // Registry credentials are host configuration, but a missing or
+        // out-of-scope credential is a per-tenant signed-state failure: refuse
+        // only the tenants that asked for one.
+        let registry_credentials = if accepted
+            .values()
+            .any(|authority| !authority.image_credentials.is_empty())
+        {
+            match &self.registry_credentials_file {
+                None => {
+                    reject_credentialed_tenants(
+                        &mut accepted,
+                        &mut rejected,
+                        "signed container credentials require a credential artifact",
+                    );
+                    None
+                }
+                Some(source) => match ContainerRegistryCredentials::load(source) {
+                    Ok(credentials) => Some(credentials),
+                    Err(error) => {
+                        reject_credentialed_tenants(&mut accepted, &mut rejected, &error);
+                        None
+                    }
+                },
+            }
+        } else {
+            None
+        };
+        if let Some(credentials) = &registry_credentials {
+            let mut failures = Vec::new();
+            for (tenant, authority) in &accepted {
+                for (digest, credential_ref) in &authority.image_credentials {
+                    let Some(reference) = authority.references.get(digest) else {
+                        failures.push((
+                            tenant.clone(),
+                            "signed container credential missing image reference".to_string(),
+                        ));
+                        break;
+                    };
+                    if let Err(error) =
+                        credentials.authorize_reference(tenant, credential_ref, reference)
+                    {
+                        failures.push((tenant.clone(), error));
+                        break;
+                    }
+                }
+            }
+            for (tenant, error) in failures {
+                accepted.remove(&tenant);
+                rejected.insert(tenant, error);
+            }
+        }
+
+        let required_credential_refs = accepted_credential_refs(&accepted);
+        if !required_credential_refs.is_empty() {
+            let credentials = registry_credentials.as_ref().ok_or_else(|| {
+                io::Error::other("signed container credentials require a credential artifact")
+            })?;
             let runtime_dir = self.registry_credential_dir.as_ref().ok_or_else(|| {
                 io::Error::other("signed container credentials require a runtime credential dir")
             })?;
             write_runtime_credentials(runtime_dir, credentials, &required_credential_refs)?;
         }
-        let tenant_resources = container_tenant_resources(desired).map_err(io::Error::other)?;
-        let tenant_quotas = container_tenant_quotas(desired).map_err(io::Error::other)?;
 
         let lease_holder_path = self.descriptor_dir.join("lease-holder");
         if let Some(holder) = &self.lease_holder {
@@ -152,41 +222,61 @@ impl ContainerProvisioner {
             std::fs::remove_file(&lease_holder_path)?;
         }
 
-        let mut wanted_descriptor_names = BTreeSet::new();
-        let mut wanted_secret_names = BTreeSet::new();
-        for (tenant, references) in &tenant_references {
-            let image_credentials = tenant_authorities
-                .get(tenant)
-                .map(|authority| authority.image_credentials.clone())
-                .unwrap_or_default();
-            let mut image_references = references.clone();
-            let mut digests: BTreeSet<String> = references.keys().cloned().collect();
-            if let Some((platform_digest, platform_reference)) = &self.platform_image {
-                digests.insert(platform_digest.clone());
-                if let Some(existing) = image_references.get(platform_digest) {
-                    if existing != platform_reference {
-                        return Err(io::Error::other(
-                            "platform sidecar image repository conflicts with tenant image digest",
-                        ));
+        // Resolve each accepted tenant's descriptor data independently so one
+        // malformed or conflicting declaration is refused on its own.
+        let mut prepared: BTreeMap<String, PreparedTenantDescriptor> = BTreeMap::new();
+        for tenant in &desired.tenants {
+            let Some(authority) = accepted.get(&tenant.tenant_id) else {
+                continue;
+            };
+            let descriptor = (|| -> Result<PreparedTenantDescriptor, String> {
+                let mut image_references = authority.references.clone();
+                if let Some((platform_digest, platform_reference)) = &self.platform_image {
+                    if let Some(existing) = image_references.get(platform_digest) {
+                        if existing != platform_reference {
+                            return Err(
+                                "platform sidecar image repository conflicts with tenant image digest"
+                                    .into(),
+                            );
+                        }
+                    } else {
+                        image_references
+                            .insert(platform_digest.clone(), platform_reference.clone());
                     }
-                } else {
-                    image_references.insert(platform_digest.clone(), platform_reference.clone());
+                }
+                Ok(PreparedTenantDescriptor {
+                    image_references,
+                    image_credentials: authority.image_credentials.clone(),
+                    image_resources: tenant_container_resources(tenant)?,
+                    container_quotas: tenant_container_quotas(tenant)?,
+                })
+            })();
+            match descriptor {
+                Ok(descriptor) => {
+                    prepared.insert(tenant.tenant_id.clone(), descriptor);
+                }
+                Err(error) => {
+                    rejected.insert(tenant.tenant_id.clone(), error);
                 }
             }
+        }
+
+        let mut wanted_descriptor_names = BTreeSet::new();
+        let mut wanted_secret_names = BTreeSet::new();
+        for (tenant, descriptor) in &prepared {
             let encoded = of_securefs::segment_encode(tenant);
             wanted_descriptor_names.insert(format!("{encoded}.json"));
             wanted_secret_names.insert(encoded.clone());
             self.ensure_secret(&encoded)?;
-            let resources = tenant_resources.get(tenant).cloned().unwrap_or_default();
-            let quotas = tenant_quotas.get(tenant).cloned().unwrap_or_default();
+            let digests: BTreeSet<String> = descriptor.image_references.keys().cloned().collect();
             let body = json!({
                 "schema": CONTAINER_TENANT_DESCRIPTOR_SCHEMA,
                 "tenantId": tenant,
                 "imageDigests": digests,
-                "imageReferences": image_references,
-                "imageCredentials": image_credentials,
-                "imageResources": resources,
-                "containerQuotas": quotas,
+                "imageReferences": &descriptor.image_references,
+                "imageCredentials": &descriptor.image_credentials,
+                "imageResources": &descriptor.image_resources,
+                "containerQuotas": &descriptor.container_quotas,
                 // workerd opens an automatic long-lived monitor wait after
                 // every start/adoption. The agent uses that exact connection
                 // as lifecycle ownership evidence, so the backstop can be
@@ -201,6 +291,23 @@ impl ContainerProvisioner {
                 &bytes,
                 0o600,
             )?;
+        }
+
+        // A refused tenant keeps serving its previously provisioned
+        // containers. Retain its descriptor, secret, and credential files
+        // until its signed declaration becomes valid again, rather than
+        // treating the refusal as a removal and deprovisioning it.
+        let mut retained_credential_refs = BTreeSet::new();
+        for tenant in rejected.keys() {
+            let encoded = of_securefs::segment_encode(tenant);
+            let descriptor_path = self.descriptor_dir.join(format!("{encoded}.json"));
+            if !descriptor_path.is_file() {
+                continue;
+            }
+            wanted_descriptor_names.insert(format!("{encoded}.json"));
+            wanted_secret_names.insert(encoded.clone());
+            self.ensure_secret(&encoded)?;
+            retained_credential_refs.extend(retained_descriptor_credential_refs(&descriptor_path));
         }
 
         let now = Instant::now();
@@ -249,13 +356,22 @@ impl ContainerProvisioner {
             }
         }
         retire_since.retain(|encoded, _| stale_present.contains(encoded));
-        if self.registry_credential_dir.is_some() || !required_credential_refs.is_empty() {
+        let mut retain_credential_refs = required_credential_refs;
+        retain_credential_refs.extend(retained_credential_refs);
+        if self.registry_credential_dir.is_some() || !retain_credential_refs.is_empty() {
             let runtime_dir = self.registry_credential_dir.as_ref().ok_or_else(|| {
                 io::Error::other("registry credential pruning requires a runtime credential dir")
             })?;
-            prune_runtime_credentials(runtime_dir, &required_credential_refs)?;
+            // A configured distribution surface is created even when this
+            // snapshot has no valid credential use, so pruning can still
+            // remove revoked files and the supervisor sees its dedicated dir.
+            of_securefs::ensure_secure_dir(runtime_dir)?;
+            prune_runtime_credentials(runtime_dir, &retain_credential_refs)?;
         }
-        Ok(tenant_references.keys().cloned().collect())
+        Ok(ContainerProvisionReport {
+            provisioned: prepared.keys().cloned().collect(),
+            rejected,
+        })
     }
 
     fn retirement_expired(
@@ -296,6 +412,69 @@ impl ContainerProvisioner {
     }
 }
 
+/// Descriptor input resolved for one accepted tenant.
+#[derive(Clone, Debug)]
+struct PreparedTenantDescriptor {
+    image_references: BTreeMap<String, String>,
+    image_credentials: BTreeMap<String, String>,
+    image_resources: BTreeMap<String, serde_json::Value>,
+    container_quotas: BTreeMap<String, serde_json::Value>,
+}
+
+fn reject_credentialed_tenants(
+    accepted: &mut BTreeMap<String, ContainerTenantImageAuthority>,
+    rejected: &mut BTreeMap<String, String>,
+    reason: &str,
+) {
+    let tenants: Vec<String> = accepted
+        .iter()
+        .filter(|(_, authority)| !authority.image_credentials.is_empty())
+        .map(|(tenant, _)| tenant.clone())
+        .collect();
+    for tenant in tenants {
+        accepted.remove(&tenant);
+        rejected.insert(tenant, reason.to_string());
+    }
+}
+
+fn accepted_credential_refs(
+    accepted: &BTreeMap<String, ContainerTenantImageAuthority>,
+) -> BTreeSet<String> {
+    accepted
+        .values()
+        .flat_map(|authority| authority.image_credentials.values().cloned())
+        .collect()
+}
+
+/// Credential references used by a rejected tenant's previously written
+/// descriptor. They are retained so a stale descriptor cannot lose the runtime
+/// credential files it may still load while it keeps serving.
+fn retained_descriptor_credential_refs(path: &Path) -> BTreeSet<String> {
+    let Ok(metadata) = std::fs::metadata(path) else {
+        return BTreeSet::new();
+    };
+    if !metadata.is_file() || metadata.len() > MAX_RETAINED_DESCRIPTOR_BYTES {
+        return BTreeSet::new();
+    }
+    let Ok(bytes) = std::fs::read(path) else {
+        return BTreeSet::new();
+    };
+    let Ok(body) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return BTreeSet::new();
+    };
+    body.get("imageCredentials")
+        .and_then(|value| value.as_object())
+        .map(|credentials| {
+            credentials
+                .values()
+                .filter_map(|value| value.as_str())
+                .take(MAX_RETAINED_CREDENTIAL_REFS)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 pub fn desired_has_containers(desired: &ComputeDesired) -> bool {
     desired
         .tenants
@@ -319,71 +498,81 @@ pub fn container_tenant_image_authorities(
     desired: &ComputeDesired,
 ) -> Result<BTreeMap<String, ContainerTenantImageAuthority>, String> {
     let mut out: BTreeMap<String, ContainerTenantImageAuthority> = BTreeMap::new();
-    let mut credential_uses: BTreeMap<(String, String), Option<String>> = BTreeMap::new();
     for tenant in &desired.tenants {
-        for worker in &tenant.workers {
-            for container in &worker.containers {
-                let mut images: Vec<(&str, Option<&str>)> = Vec::new();
-                match container.scheduling_policy {
-                    ContainerSchedulingPolicy::Default => {
-                        if let Some(image) = &container.image_name {
-                            images
-                                .push((image.as_str(), container.image_credential_ref.as_deref()));
-                        }
-                    }
-                    ContainerSchedulingPolicy::DurableObject => {
-                        images.extend(
-                            container.named_images.iter().map(|image| {
-                                (image.image.as_str(), image.credential_ref.as_deref())
-                            }),
-                        );
+        if let Some(authority) = tenant_image_authority(tenant)? {
+            out.insert(tenant.tenant_id.clone(), authority);
+        }
+    }
+    Ok(out)
+}
+
+/// Extract one tenant's signed image references and credential provenance.
+/// Every ambiguity stays local to this tenant so reconcile can refuse it
+/// without refusing unrelated tenants.
+fn tenant_image_authority(
+    tenant: &TenantDesired,
+) -> Result<Option<ContainerTenantImageAuthority>, String> {
+    let mut authority = ContainerTenantImageAuthority::default();
+    let mut credential_uses: BTreeMap<String, Option<String>> = BTreeMap::new();
+    for worker in &tenant.workers {
+        for container in &worker.containers {
+            let mut images: Vec<(&str, Option<&str>)> = Vec::new();
+            match container.scheduling_policy {
+                ContainerSchedulingPolicy::Default => {
+                    if let Some(image) = &container.image_name {
+                        images.push((image.as_str(), container.image_credential_ref.as_deref()));
                     }
                 }
-                for (image, credential_ref) in images {
-                    if !of_config::valid_digest_image_reference(image) {
+                ContainerSchedulingPolicy::DurableObject => {
+                    images.extend(
+                        container
+                            .named_images
+                            .iter()
+                            .map(|image| (image.image.as_str(), image.credential_ref.as_deref())),
+                    );
+                }
+            }
+            for (image, credential_ref) in images {
+                if !of_config::valid_digest_image_reference(image) {
+                    return Err("signed container image reference failed digest validation".into());
+                }
+                let digest = image
+                    .rsplit_once('@')
+                    .map(|(_, digest)| digest.to_string())
+                    .ok_or_else(|| "signed container image reference missing digest".to_string())?;
+                if let Some(existing) = authority.references.get(&digest) {
+                    if existing != image {
                         return Err(
-                            "signed container image reference failed digest validation".into()
+                            "conflicting image repositories for one container image digest".into(),
                         );
                     }
-                    let digest = image
-                        .rsplit_once('@')
-                        .map(|(_, digest)| digest.to_string())
-                        .ok_or_else(|| {
-                            "signed container image reference missing digest".to_string()
-                        })?;
-                    let authority = out.entry(tenant.tenant_id.clone()).or_default();
-                    if let Some(existing) = authority.references.get(&digest) {
-                        if existing != image {
-                            return Err(
-                                "conflicting image repositories for one container image digest"
-                                    .into(),
-                            );
-                        }
-                    } else {
-                        authority
-                            .references
-                            .insert(digest.clone(), image.to_string());
+                } else {
+                    authority
+                        .references
+                        .insert(digest.clone(), image.to_string());
+                }
+                let credential = credential_ref.map(str::to_string);
+                if let Some(existing) = credential_uses.get(&digest) {
+                    if existing != &credential {
+                        return Err(
+                            "conflicting registry credential authority for one container image digest"
+                                .into(),
+                        );
                     }
-                    let use_key = (tenant.tenant_id.clone(), digest.clone());
-                    let credential = credential_ref.map(str::to_string);
-                    if let Some(existing) = credential_uses.get(&use_key) {
-                        if existing != &credential {
-                            return Err(
-                                "conflicting registry credential authority for one container image digest"
-                                    .into(),
-                            );
-                        }
-                    } else {
-                        credential_uses.insert(use_key, credential.clone());
-                    }
-                    if let Some(credential_ref) = credential {
-                        authority.image_credentials.insert(digest, credential_ref);
-                    }
+                } else {
+                    credential_uses.insert(digest.clone(), credential.clone());
+                }
+                if let Some(credential_ref) = credential {
+                    authority.image_credentials.insert(digest, credential_ref);
                 }
             }
         }
     }
-    Ok(out)
+    if authority.references.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(authority))
+    }
 }
 
 /// Tenant -> digest-keyed exact immutable image references authorized by
@@ -464,32 +653,39 @@ pub fn container_tenant_resources(
 ) -> Result<BTreeMap<String, BTreeMap<String, serde_json::Value>>, String> {
     let mut out: BTreeMap<String, BTreeMap<String, serde_json::Value>> = BTreeMap::new();
     for tenant in &desired.tenants {
-        for worker in &tenant.workers {
-            for container in &worker.containers {
-                if container.scheduling_policy != ContainerSchedulingPolicy::Default {
-                    continue;
-                }
-                let image = container
-                    .image_name
-                    .as_deref()
-                    .ok_or_else(|| "default container missing imageName".to_string())?;
-                if !of_config::valid_digest_image_reference(image) {
-                    return Err("signed container image reference failed digest validation".into());
-                }
-                let digest = image
-                    .rsplit_once('@')
-                    .map(|(_, digest)| digest.to_string())
-                    .ok_or_else(|| "signed container image reference missing digest".to_string())?;
-                let instance = container.instance.unwrap_or(CONTAINER_INSTANCE_LITE);
-                if !instance.valid() {
-                    return Err("signed container instance outside platform bounds".into());
-                }
-                merge_instance_max(
-                    out.entry(tenant.tenant_id.clone()).or_default(),
-                    digest,
-                    instance,
-                );
+        let resources = tenant_container_resources(tenant)?;
+        if !resources.is_empty() {
+            out.insert(tenant.tenant_id.clone(), resources);
+        }
+    }
+    Ok(out)
+}
+
+fn tenant_container_resources(
+    tenant: &TenantDesired,
+) -> Result<BTreeMap<String, serde_json::Value>, String> {
+    let mut out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for worker in &tenant.workers {
+        for container in &worker.containers {
+            if container.scheduling_policy != ContainerSchedulingPolicy::Default {
+                continue;
             }
+            let image = container
+                .image_name
+                .as_deref()
+                .ok_or_else(|| "default container missing imageName".to_string())?;
+            if !of_config::valid_digest_image_reference(image) {
+                return Err("signed container image reference failed digest validation".into());
+            }
+            let digest = image
+                .rsplit_once('@')
+                .map(|(_, digest)| digest.to_string())
+                .ok_or_else(|| "signed container image reference missing digest".to_string())?;
+            let instance = container.instance.unwrap_or(CONTAINER_INSTANCE_LITE);
+            if !instance.valid() {
+                return Err("signed container instance outside platform bounds".into());
+            }
+            merge_instance_max(&mut out, digest, instance);
         }
     }
     Ok(out)
@@ -505,43 +701,53 @@ pub fn container_tenant_quotas(
 ) -> Result<BTreeMap<String, BTreeMap<String, serde_json::Value>>, String> {
     let mut out: BTreeMap<String, BTreeMap<String, serde_json::Value>> = BTreeMap::new();
     for tenant in &desired.tenants {
-        for worker in &tenant.workers {
-            for container in &worker.containers {
-                if container.scheduling_policy != ContainerSchedulingPolicy::Default {
-                    continue;
+        let quotas = tenant_container_quotas(tenant)?;
+        if !quotas.is_empty() {
+            out.insert(tenant.tenant_id.clone(), quotas);
+        }
+    }
+    Ok(out)
+}
+
+fn tenant_container_quotas(
+    tenant: &TenantDesired,
+) -> Result<BTreeMap<String, serde_json::Value>, String> {
+    let mut out: BTreeMap<String, serde_json::Value> = BTreeMap::new();
+    for worker in &tenant.workers {
+        for container in &worker.containers {
+            if container.scheduling_policy != ContainerSchedulingPolicy::Default {
+                continue;
+            }
+            let class = worker
+                .durable_object_classes
+                .iter()
+                .find(|class| class.class_name == container.class_name)
+                .ok_or_else(|| "default container missing same-worker DO class".to_string())?;
+            let image = container
+                .image_name
+                .as_deref()
+                .ok_or_else(|| "default container missing imageName".to_string())?;
+            if !of_config::valid_digest_image_reference(image) {
+                return Err("signed container image reference failed digest validation".into());
+            }
+            let digest = image
+                .rsplit_once('@')
+                .map(|(_, digest)| digest.to_string())
+                .ok_or_else(|| "signed container image reference missing digest".to_string())?;
+            let max_instances = container.max_instances.unwrap_or(20);
+            if max_instances > 1024 {
+                return Err("signed container maxInstances outside platform bounds".into());
+            }
+            let entry = json!({
+                "maxInstances": max_instances,
+                "imageDigest": digest,
+            });
+            if let Some(existing) = out.get(&class.unique_key) {
+                if existing != &entry {
+                    return Err("conflicting quota projection for DO uniqueKey".into());
                 }
-                let class = worker
-                    .durable_object_classes
-                    .iter()
-                    .find(|class| class.class_name == container.class_name)
-                    .ok_or_else(|| "default container missing same-worker DO class".to_string())?;
-                let image = container
-                    .image_name
-                    .as_deref()
-                    .ok_or_else(|| "default container missing imageName".to_string())?;
-                if !of_config::valid_digest_image_reference(image) {
-                    return Err("signed container image reference failed digest validation".into());
-                }
-                let digest = image
-                    .rsplit_once('@')
-                    .map(|(_, digest)| digest.to_string())
-                    .ok_or_else(|| "signed container image reference missing digest".to_string())?;
-                let max_instances = container.max_instances.unwrap_or(20);
-                if max_instances > 1024 {
-                    return Err("signed container maxInstances outside platform bounds".into());
-                }
-                let entry = json!({
-                    "maxInstances": max_instances,
-                    "imageDigest": digest,
-                });
-                let quotas = out.entry(tenant.tenant_id.clone()).or_default();
-                if let Some(existing) = quotas.get(&class.unique_key) {
-                    if existing != &entry {
-                        return Err("conflicting quota projection for DO uniqueKey".into());
-                    }
-                } else {
-                    quotas.insert(class.unique_key.clone(), entry);
-                }
+            } else {
+                out.insert(class.unique_key.clone(), entry);
             }
         }
     }
@@ -602,21 +808,29 @@ mod tests {
         }
     }
 
-    fn desired(containers: Vec<ContainerDesired>) -> ComputeDesired {
+    fn tenant(tenant_id: &str, containers: Vec<ContainerDesired>) -> TenantDesired {
+        TenantDesired {
+            networks: Vec::new(),
+            standalone_containers: Vec::new(),
+            tenant_id: tenant_id.into(),
+            workers: vec![worker(containers)],
+            flagship_apps: vec![],
+        }
+    }
+
+    fn desired_for_tenants(tenants: Vec<TenantDesired>) -> ComputeDesired {
         ComputeDesired {
             container_deletions: Vec::new(),
             schema_version: 1,
             cell_id: "cell".into(),
             revision: 1,
-            tenants: vec![TenantDesired {
-                networks: Vec::new(),
-                standalone_containers: Vec::new(),
-                tenant_id: "tenant:alpha".into(),
-                workers: vec![worker(containers)],
-                flagship_apps: vec![],
-            }],
+            tenants,
             deletions: vec![],
         }
+    }
+
+    fn desired(containers: Vec<ContainerDesired>) -> ComputeDesired {
+        desired_for_tenants(vec![tenant("tenant:alpha", containers)])
     }
 
     #[test]
@@ -704,10 +918,9 @@ mod tests {
             image_credential_ref: None,
             named_images: vec![],
         }]);
-        assert_eq!(
-            provisioner.reconcile(&with_container).unwrap(),
-            vec!["tenant:alpha".to_string()]
-        );
+        let report = provisioner.reconcile(&with_container).unwrap();
+        assert_eq!(report.provisioned, vec!["tenant:alpha".to_string()]);
+        assert!(report.rejected.is_empty());
         let encoded = of_securefs::segment_encode("tenant:alpha");
         let descriptor_path = provisioner.descriptor_dir.join(format!("{encoded}.json"));
         let secret_path = provisioner.secret_dir.join(&encoded);
@@ -750,16 +963,27 @@ mod tests {
         assert!(secret.iter().all(|b| b.is_ascii_hexdigit()));
 
         let empty = desired(vec![]);
-        assert!(provisioner.reconcile(&empty).unwrap().is_empty());
+        let report = provisioner.reconcile(&empty).unwrap();
+        assert!(report.provisioned.is_empty());
+        assert!(report.rejected.is_empty());
         assert!(!descriptor_path.exists());
         assert!(!secret_path.exists());
     }
 
     fn write_registry_artifact(path: &std::path::Path, repository_prefix: &str) {
+        write_registry_artifact_for_tenant(path, repository_prefix, "tenant:alpha");
+    }
+
+    fn write_registry_artifact_for_tenant(
+        path: &std::path::Path,
+        repository_prefix: &str,
+        tenant: &str,
+    ) {
         let body = json!({
             "credentials": {
                 "platform-runtime-images": {
                     "schema": crate::container_registry::CONTAINER_REGISTRY_CREDENTIAL_SCHEMA,
+                    "tenantId": tenant,
                     "registry": "ghcr.io",
                     "username": "builder",
                     "password": "registry-secret",
@@ -773,13 +997,19 @@ mod tests {
     }
 
     fn credentialed_container(reference: String) -> ContainerDesired {
+        let mut container = anonymous_container(reference);
+        container.image_credential_ref = Some("platform-runtime-images".into());
+        container
+    }
+
+    fn anonymous_container(reference: String) -> ContainerDesired {
         ContainerDesired {
             class_name: "A".into(),
             scheduling_policy: ContainerSchedulingPolicy::Default,
             instance: None,
             max_instances: None,
             image_name: Some(reference),
-            image_credential_ref: Some("platform-runtime-images".into()),
+            image_credential_ref: None,
             named_images: vec![],
         }
     }
@@ -821,7 +1051,7 @@ mod tests {
     }
 
     #[test]
-    fn credentialed_provisioning_fails_closed_on_missing_or_out_of_scope_artifact() {
+    fn credentialed_provisioning_fails_closed_on_missing_scope_or_wrong_owner() {
         let root = of_securefs::ShortRoot::new("of-cprov-regbad").unwrap();
         let artifact = root.path().join("container-registry-credentials.json");
         let reference = format!("ghcr.io/vibeploy/of-containers/worker/app@{}", digest('a'));
@@ -829,16 +1059,162 @@ mod tests {
         let missing = ContainerProvisioner::new(root.path().join("d1"), root.path().join("s1"))
             .with_registry_credential_distribution(artifact.clone(), root.path().join("r1"))
             .with_deprovision_grace(Duration::ZERO);
-        assert!(missing.reconcile(&input).is_err());
+        let report = missing.reconcile(&input).unwrap();
+        assert!(report.provisioned.is_empty());
+        assert!(report.rejected.contains_key("tenant:alpha"));
         assert!(root.path().join("d1").read_dir().unwrap().next().is_none());
 
         write_registry_artifact(&artifact, "other-prefix/");
         let out_of_scope =
             ContainerProvisioner::new(root.path().join("d2"), root.path().join("s2"))
-                .with_registry_credential_distribution(artifact, root.path().join("r2"))
+                .with_registry_credential_distribution(artifact.clone(), root.path().join("r2"))
                 .with_deprovision_grace(Duration::ZERO);
-        assert!(out_of_scope.reconcile(&input).is_err());
+        let report = out_of_scope.reconcile(&input).unwrap();
+        assert!(report.provisioned.is_empty());
+        assert!(report.rejected.contains_key("tenant:alpha"));
         assert!(root.path().join("d2").read_dir().unwrap().next().is_none());
+
+        write_registry_artifact_for_tenant(&artifact, "vibeploy/of-containers/", "tenant:beta");
+        let wrong_owner = ContainerProvisioner::new(root.path().join("d3"), root.path().join("s3"))
+            .with_registry_credential_distribution(artifact, root.path().join("r3"))
+            .with_deprovision_grace(Duration::ZERO);
+        let report = wrong_owner.reconcile(&input).unwrap();
+        assert!(report.provisioned.is_empty());
+        assert!(report.rejected.contains_key("tenant:alpha"));
+        assert!(root.path().join("d3").read_dir().unwrap().next().is_none());
+    }
+
+    #[test]
+    fn unresolvable_credential_rejects_only_the_offending_tenant() {
+        let root = of_securefs::ShortRoot::new("of-cprov-tenant-isolation").unwrap();
+        let artifact = root.path().join("container-registry-credentials.json");
+        write_registry_artifact_for_tenant(&artifact, "vibeploy/of-containers/", "tenant:beta");
+        let runtime_dir = root.path().join("registry-runtime");
+        let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
+            .with_registry_credential_distribution(artifact, runtime_dir.clone())
+            .with_deprovision_grace(Duration::ZERO);
+
+        let alpha_initial = format!("registry.example/alpha/app@{}", digest('a'));
+        let beta_initial = format!("ghcr.io/vibeploy/of-containers/beta/app@{}", digest('b'));
+        let initial = desired_for_tenants(vec![
+            tenant("tenant:alpha", vec![anonymous_container(alpha_initial)]),
+            tenant(
+                "tenant:beta",
+                vec![credentialed_container(beta_initial.clone())],
+            ),
+        ]);
+        let report = provisioner.reconcile(&initial).unwrap();
+        assert!(report.rejected.is_empty());
+        assert_eq!(
+            report.provisioned,
+            vec!["tenant:alpha".to_string(), "tenant:beta".to_string()]
+        );
+
+        let alpha_descriptor_path = provisioner.descriptor_dir.join(format!(
+            "{}.json",
+            of_securefs::segment_encode("tenant:alpha")
+        ));
+        let beta_descriptor_path = provisioner.descriptor_dir.join(format!(
+            "{}.json",
+            of_securefs::segment_encode("tenant:beta")
+        ));
+        let beta_descriptor_before = std::fs::read(&beta_descriptor_path).unwrap();
+        let runtime_file = runtime_dir.join(of_securefs::segment_encode("platform-runtime-images"));
+        assert!(runtime_file.exists());
+
+        // Beta's next declaration is outside the artifact's repository
+        // prefix. It is refused on its own; alpha still adopts its new digest
+        // and beta's previously provisioned descriptor keeps serving.
+        let alpha_next = format!("registry.example/alpha/app@{}", digest('c'));
+        let beta_out_of_scope = format!("ghcr.io/vibeploy/other/beta/app@{}", digest('d'));
+        let next = desired_for_tenants(vec![
+            tenant(
+                "tenant:alpha",
+                vec![anonymous_container(alpha_next.clone())],
+            ),
+            tenant(
+                "tenant:beta",
+                vec![credentialed_container(beta_out_of_scope)],
+            ),
+        ]);
+        let report = provisioner.reconcile(&next).unwrap();
+        assert_eq!(report.provisioned, vec!["tenant:alpha".to_string()]);
+        assert!(report.rejected["tenant:beta"].contains("scope mismatch"));
+        let alpha_descriptor: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&alpha_descriptor_path).unwrap()).unwrap();
+        assert_eq!(
+            alpha_descriptor["imageReferences"][digest('c')],
+            json!(alpha_next)
+        );
+        assert_eq!(
+            std::fs::read(&beta_descriptor_path).unwrap(),
+            beta_descriptor_before,
+            "rejected tenant keeps its previous descriptor"
+        );
+        assert!(
+            runtime_file.exists(),
+            "stale descriptor credential stays available"
+        );
+
+        // A credential reference that is absent from the artifact is the
+        // other provenance failure from the signed protocol shape.
+        let mut beta_missing = credentialed_container(format!(
+            "ghcr.io/vibeploy/of-containers/beta/app@{}",
+            digest('e')
+        ));
+        beta_missing.image_credential_ref = Some("missing-credential".into());
+        let next = desired_for_tenants(vec![
+            tenant("tenant:alpha", vec![anonymous_container(alpha_next)]),
+            tenant("tenant:beta", vec![beta_missing]),
+        ]);
+        let report = provisioner.reconcile(&next).unwrap();
+        assert_eq!(report.provisioned, vec!["tenant:alpha".to_string()]);
+        assert!(report.rejected["tenant:beta"].contains("missing from artifact"));
+        assert_eq!(
+            std::fs::read(&beta_descriptor_path).unwrap(),
+            beta_descriptor_before
+        );
+        assert!(runtime_file.exists());
+    }
+
+    #[test]
+    fn missing_credential_artifact_rejects_only_credentialed_tenants() {
+        let root = of_securefs::ShortRoot::new("of-cprov-tenants-noartifact").unwrap();
+        let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
+            .with_deprovision_grace(Duration::ZERO);
+        let input = desired_for_tenants(vec![
+            tenant(
+                "tenant:alpha",
+                vec![anonymous_container(format!(
+                    "registry.example/alpha/app@{}",
+                    digest('a')
+                ))],
+            ),
+            tenant(
+                "tenant:beta",
+                vec![credentialed_container(format!(
+                    "ghcr.io/vibeploy/of-containers/beta/app@{}",
+                    digest('b')
+                ))],
+            ),
+        ]);
+        let report = provisioner.reconcile(&input).unwrap();
+        assert_eq!(report.provisioned, vec!["tenant:alpha".to_string()]);
+        assert!(report.rejected["tenant:beta"].contains("credential artifact"));
+        assert!(provisioner
+            .descriptor_dir
+            .join(format!(
+                "{}.json",
+                of_securefs::segment_encode("tenant:alpha")
+            ))
+            .exists());
+        assert!(!provisioner
+            .descriptor_dir
+            .join(format!(
+                "{}.json",
+                of_securefs::segment_encode("tenant:beta")
+            ))
+            .exists());
     }
 
     #[test]

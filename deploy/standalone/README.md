@@ -159,6 +159,15 @@ rollout. Only the runner-owned per-instance secret volume is replaced. Store
 persistent application state in declared data volumes, never in the writable
 container filesystem.
 
+Replica count, routes, health checks, restart policy and public TCP
+exposures are applied in place and never recreate an instance: exposures only
+rewrite the `of-tcp-ingress` map. When a recreate does happen, the runner
+stops the old instance with the image's own stop signal and a grace of
+`--stop-grace-secs` (default 60, host migrations of volume containers use
+`--volume-stop-grace-secs`) before Docker escalates to SIGKILL, so a slow
+shutdown — a database flushing its volume, an entrypoint still in first-boot
+initialization — is not cut off at ten seconds.
+
 ## Third-party image pins
 
 The optional TLS and monitoring profiles pin third-party images as
@@ -169,9 +178,15 @@ not a local image ID. Resolve it without pulling the image:
 docker buildx imagetools inspect traefik:v3.3 --format '{{.Manifest.Digest}}'
 ```
 
-When refreshing one of these dependencies, update the compose reference and
-`scripts/test/image-pinning.test.mjs` in the same commit, then run
-`npm run test:pin`. Operator-supplied `TRAEFIK_IMAGE`, `VM_IMAGE`,
+The production Dockerfiles under `deploy/docker/` pin their default base
+images the same way, including the Rust builders, Debian runtime stages, and
+the container-runtime `dockerd`/Docker-in-Docker base. Build automation may
+still override the `*_IMAGE` build arguments, but every override must use
+`tag@sha256:<digest>` to preserve the same supply-chain property.
+
+When refreshing one of these dependencies, update the compose or Dockerfile
+reference and `scripts/test/image-pinning.test.mjs` in the same commit, then
+run `npm run test:pin`. Operator-supplied `TRAEFIK_IMAGE`, `VM_IMAGE`,
 `ALERTMANAGER_IMAGE`, or `VMALERT_IMAGE` overrides must be digest-pinned to
 preserve the same supply-chain property; the regression test covers the
 shipped defaults.
@@ -417,6 +432,10 @@ by the flags above:
   `mgmt/token`.
 - Request bodies are capped (64 KiB default; uploads allow up to the
   packed-bundle cap) and per-source-IP rate limited.
+- Pre-authentication work is bounded before any token is checked: at
+  most 128 concurrent connections are served (further connections wait
+  in the kernel backlog), and a client has 10 seconds to send a
+  complete request head, including on an idle keep-alive connection.
 - The transport is plain HTTP — bind `127.0.0.1` and reach it over an
   SSH tunnel or a TLS-terminating proxy when the CLI runs elsewhere.
 - Secret values travel only inside the upload body
@@ -464,13 +483,16 @@ of dev ./my-worker --env staging     # select wrangler env.staging
 of dev ./my-worker --stub --no-watch  # stub runtime, redeploy by hand
 ```
 
-State lands in `./my-worker/.of` (add it to `.gitignore`), ingress
-is loopback-only, and any `Host` routes to the one deployed worker —
-`of dev` writes `ingress.devCatchAll` into the generated config for
-this. The flag exists only to make `of dev` work; production
-`of-host.toml` files must not set it (ingress keeps strict
-exact-Host routing). Ctrl+C SIGTERMs every child
-(of-host/provider/sql) before exiting.
+State lands in `./my-worker/.of` (add it to `.gitignore`) and ingress
+is loopback-only. `of dev` writes `ingress.devCatchAll` plus an explicit
+`ingress.devAllowedHosts` list (`127.0.0.1`, `localhost`, `::1`, and a
+configured `dev.host`) into the generated config, and only those Hosts
+(plus `*.localhost` names, which always resolve to loopback) route to the
+one deployed worker. Browser requests that present
+cross-site `Sec-Fetch-Site` or `Origin` metadata are refused. The flag
+exists only to make `of dev` work; production `of-host.toml` files must
+not set it (ingress keeps strict exact-Host routing). Ctrl+C SIGTERMs
+every child (of-host/provider/sql) before exiting.
 
 ## Backup
 

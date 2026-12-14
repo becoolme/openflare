@@ -64,7 +64,7 @@ pub(crate) fn reg() -> &'static Registry {
         );
         r.declare_counter(
             "of_provider_kv_expiry_swept_total",
-            "Expired filesystem-KV entries reclaimed by the background sweep.",
+            "Expired KV entries, unindexed entry files, or expired index members reclaimed by the background sweep.",
         );
         r.declare_counter("process_cpu_seconds_total", "Self process CPU seconds.");
         // MIG-15: pg-wire proxy accounting. Fixed labels only —
@@ -108,6 +108,10 @@ pub(crate) fn reg() -> &'static Registry {
         r.declare_counter(
             "of_provider_pgproxy_pool_acquire_timeout_total",
             "Acquisitions denied because maxConnections stayed saturated.",
+        );
+        r.declare_counter(
+            "of_provider_pgproxy_pool_tenant_quota_total",
+            "Acquisitions denied because the tenant held its per-tenant pool share.",
         );
         r.declare_counter(
             "of_provider_pgproxy_pool_reset_failed_total",
@@ -183,8 +187,9 @@ pub(crate) fn body_aborted(tenant: &str, reason: &'static str) {
     );
 }
 
-/// RV-R67: requests refused by the per-tenant quota; `reason` ∈
-/// `qps|bytes` (bounded static set, [`crate::quota::QuotaExceeded::as_str`]).
+/// RV-R67: requests refused by the per-tenant quota; `reason` in
+/// `qps|bytes|inflight_bytes` (bounded static set; the first two come from
+/// [`crate::quota::QuotaExceeded::as_str`]).
 pub(crate) fn quota_exceeded(tenant: &str, reason: &'static str) {
     reg().inc(
         "of_provider_quota_exceeded_total",

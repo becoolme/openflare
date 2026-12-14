@@ -72,11 +72,14 @@ fn main() -> ExitCode {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    // PREVIEW ACCESS: resolve the domain + verification key ONCE at
-    // startup (after the subscriber, so the "domain without a secret"
-    // warning is actually emitted). A configured-but-broken secret fails
+    // PREVIEW ACCESS: resolve the domain + verification key at startup
+    // (after the subscriber, so the "domain without a secret" warning
+    // is actually emitted). A configured-but-broken secret fails
     // startup (fail closed); a domain without a token secret leaves
-    // preview serving off. The key is never logged.
+    // preview serving off. The key file path travels with the routing
+    // so the running host re-loads it when it rotates -- a rotated key
+    // revokes outstanding preview tokens without a restart (issue
+    // #685). The key is never logged.
     let preview_routing = match config.preview.routing() {
         Ok(routing) => routing,
         Err(e) => {
@@ -662,7 +665,11 @@ async fn run_async(
         ws.max_sessions,
         ws.max_sessions_per_tenant,
     );
-    ingress_state.set_preview_auth(preview_routing.as_ref().map(|r| r.key.clone()));
+    match &preview_routing {
+        Some(routing) => ingress_state
+            .set_preview_auth_file(routing.token_secret_file.clone(), routing.key.clone()),
+        None => ingress_state.set_preview_auth(None),
+    }
     ingress_state.set_container_runtime_dir(
         config
             .render
@@ -673,14 +680,19 @@ async fn run_async(
     if let Some(hub) = &log_hub {
         ingress_state.set_log_hub(hub.clone());
     }
-    // `of dev` only: unmatched-Host fallback to a single-worker
-    // route table (`ingress.devCatchAll`, default off).
+    // `of dev` only: allow-listed unmatched-Host fallback to a
+    // single-worker route table (`ingress.devCatchAll`, default off).
     if config.ingress.dev_catch_all {
-        ingress_state.set_dev_catch_all(true);
-        tracing::warn!("ingress.devCatchAll enabled — any Host routes to the single dev worker");
+        ingress_state.set_dev_catch_all(config.ingress.dev_allowed_hosts.clone());
+        tracing::warn!(
+            "ingress.devCatchAll enabled — allow-listed dev hosts route to the single dev worker"
+        );
     }
 
     let status = of_host::status::new_status();
+    // This host owns an ingress: readyz must not report a worker as
+    // serving until the converge loop has published its routes.
+    status.write().unwrap().published_routes = Some(Default::default());
     // MIG-10: probe the CA trust store tenant-egress TLS relies on
     // (workerd `trustBrowserCas` reads the system bundle). A missing or
     // empty bundle is logged as a structured ERROR and surfaced via
@@ -761,6 +773,12 @@ async fn run_async(
         .clone()
         .map(|dir| of_host::network_ingress::NetworkIngress::new(dir, ingress_state.clone()));
     let route_wake = std::sync::Arc::new(tokio::sync::Notify::new());
+    // Issue #411: an install fires this so withheld routes publish at
+    // readiness, not on the next reload tick. Runtimes get it the
+    // moment converge creates them — before their first launch is
+    // enqueued — so a cold start that turns Ready inside that converge
+    // pass still wakes the loop.
+    host.set_route_wake(route_wake.clone());
     let ctx = ConvergeCtx {
         assignment_file: config.desired.assignment_file.as_deref(),
         container_provisioner,
@@ -771,9 +789,6 @@ async fn run_async(
         // disabled (every preview host 404s).
         preview_domain: preview_routing.as_ref().map(|r| r.domain.clone()),
         network_ingress,
-        // Issue #411: an install fires this so withheld routes publish
-        // at readiness, not on the next reload tick.
-        route_wake: route_wake.clone(),
     };
     // T34f2/R1: startup-only orphan sweep — at this point the process
     // provably owns NO children, so a verified workerd whose owning
@@ -998,10 +1013,6 @@ struct ConvergeCtx<'a> {
     preview_domain: Option<String>,
     /// Container -> Worker per-network sockets (`render.networkIngressDir`).
     network_ingress: Option<of_host::network_ingress::NetworkIngress>,
-    /// Issue #411: fired by a tenant actor when a generation installs,
-    /// so the converge loop republishes routes held back during the
-    /// switch without waiting for the next reload tick.
-    route_wake: std::sync::Arc<tokio::sync::Notify>,
 }
 
 /// Reload-visible convergence: verified snapshot → supervisor specs +
@@ -1071,21 +1082,49 @@ fn converge_once(
             // error keeps the previous generation instead of rendering a
             // worker whose containers would start without enforcement.
             if let Some(provisioner) = &ctx.container_provisioner {
-                if let Err(error) = provisioner.reconcile(&effective) {
-                    tracing::warn!(error = %error, "container agent provisioning failed");
-                    let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
-                    st.blocked_reason = Some("container-provisioning-failed".to_string());
-                    return;
+                match provisioner.reconcile(&effective) {
+                    Ok(report) => {
+                        // A tenant whose signed container declaration cannot
+                        // be trusted keeps its previous descriptor and does
+                        // not stop the other tenants from adopting this
+                        // snapshot. Host-local failures still block adoption.
+                        for (tenant, error) in report
+                            .rejected
+                            .iter()
+                            .take(of_host::container_provision::MAX_REPORTED_REJECTED_TENANTS)
+                        {
+                            tracing::warn!(
+                                tenant = %tenant,
+                                error = %error,
+                                "container agent provisioning rejected tenant"
+                            );
+                        }
+                        if report.rejected.len()
+                            > of_host::container_provision::MAX_REPORTED_REJECTED_TENANTS
+                        {
+                            tracing::warn!(
+                                rejected = report.rejected.len(),
+                                reported =
+                                    of_host::container_provision::MAX_REPORTED_REJECTED_TENANTS,
+                                "additional container agent tenant rejections omitted"
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "container agent provisioning failed");
+                        let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
+                        st.blocked_reason = Some("container-provisioning-failed".to_string());
+                        return;
+                    }
                 }
             }
             // Converge BEFORE publishing the adopted revision: per-tenant
             // expected digests are updated synchronously inside converge,
             // so status.assigned never outruns the supervisor (T15/R2).
             let converge_at = std::time::Instant::now();
+            // Issue #411: runtimes this converge creates get the
+            // route-republish wake inside it (`set_route_wake`).
             let outcome = host.converge(&effective, assembler);
-            // Issue #411: runtimes created by this converge (new
-            // tenants) must also fire the route-republish wake.
-            host.attach_route_wake(ctx.route_wake.clone());
             let converge_elapsed = converge_at.elapsed();
             {
                 let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
@@ -1115,12 +1154,48 @@ fn converge_once(
             // latched SwitchFailed) the previously published table stays,
             // so traffic can never reach the old generation on a new
             // hostname or 404 a route the old generation still serves.
+            //
+            // Each tenant's readiness is decided ONCE for this pass: the
+            // same answer gates its hostnames, its catch-all and the
+            // readyz route gate below, even if an actor installs a
+            // generation mid-publish (the route wake then republishes).
+            let routes_ready: std::collections::BTreeMap<String, bool> = effective
+                .tenants
+                .iter()
+                .map(|t| (t.tenant_id.clone(), host.routes_ready(&t.tenant_id)))
+                .collect();
             ingress_state.publish_converged_routes(
                 &effective,
                 &desired,
                 ctx.preview_domain.as_deref(),
-                |tenant_id| host.routes_ready(tenant_id),
+                |tenant_id| routes_ready.get(tenant_id).copied().unwrap_or(false),
             );
+            // Record what is now live, AFTER the swap: readyz counts a
+            // worker as serving only once its tenant's routes for the
+            // expected spec are published, so `of dev`'s ready line and
+            // the controller's EndpointSlice never outrun the ingress.
+            // The expected digest is stable here — only converge (this
+            // thread) changes it. A tenant whose routes were withheld this
+            // pass keeps its previous entry: the ingress still serves the
+            // table published for that older spec, and readyz uses the
+            // entry's presence to tell a switch (pod stays ready) from a
+            // cold start whose routes were never published (pod pending).
+            let registry = host.registry();
+            let mut st = ctx.status.write().unwrap_or_else(|e| e.into_inner());
+            let previous = st.published_routes.take().unwrap_or_default();
+            let published = routes_ready
+                .iter()
+                .filter_map(|(tenant_id, ready)| {
+                    let digest = if *ready {
+                        registry.get(tenant_id)?.expected_digest()?
+                    } else {
+                        previous.get(tenant_id)?.clone()
+                    };
+                    Some((tenant_id.clone(), digest))
+                })
+                .collect();
+            st.published_routes = Some(published);
+            drop(st);
             if let Some(network_ingress) = &ctx.network_ingress {
                 network_ingress.apply(of_host::network_ingress::NetworkRoutes::from_desired(
                     &effective,

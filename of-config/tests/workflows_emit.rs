@@ -558,3 +558,48 @@ fn workflow_accepts_fetcher_rpc_compat_date() {
         );
     }
 }
+
+/// Issue #551: a workflow-defining worker with no DO classes gets a
+/// `do-storage-<wid>` disk service at `<doStorageDir>/<wid>` — its id
+/// becomes a directory segment even though it declares no DO classes.
+/// A pure-dot defining id must fail render closed instead of emitting
+/// a disk path that escapes the tenant DO dir (of-host would then
+/// chown the shared storage root while preparing it).
+#[test]
+fn dot_worker_id_workflow_defining_worker_fails_render() {
+    // Self-defining `..`: rejected as a worker identifier outright.
+    let mut value = serde_json::to_value(tenant_with_wf()).unwrap();
+    value["workers"][0]["workerId"] = json!("..");
+    let tenant: TenantDesired = serde_json::from_value(value).unwrap();
+    let err = render_tenant_config(&input(&tenant, &bs(), &runtime_params())).unwrap_err();
+    assert_eq!(
+        err,
+        ConfigError::Identifier("workerId"),
+        "self-defining `..` worker must not render: {err:?}"
+    );
+
+    // Cross-worker defining `...`: passes the identifier charset, so
+    // only the storage-owner (doPath) gate can stop it — the defining
+    // worker declares no DO classes and no workflows of its own.
+    let mut value = serde_json::to_value(tenant_cross_wf()).unwrap();
+    value["workers"][0]["workerId"] = json!("...");
+    value["workers"][1]["workflows"][0]["serviceWorkerId"] = json!("...");
+    let tenant: TenantDesired = serde_json::from_value(value).unwrap();
+    let err = render_tenant_config(&input(&tenant, &bs(), &runtime_params())).unwrap_err();
+    assert_eq!(
+        err,
+        ConfigError::Identifier("workerId.doPath"),
+        "cross-worker defining `...` worker must not render: {err:?}"
+    );
+
+    // Self-defining `...` (the declarer is its own defining worker).
+    let mut value = serde_json::to_value(tenant_with_wf()).unwrap();
+    value["workers"][0]["workerId"] = json!("...");
+    let tenant: TenantDesired = serde_json::from_value(value).unwrap();
+    let err = render_tenant_config(&input(&tenant, &bs(), &runtime_params())).unwrap_err();
+    assert_eq!(
+        err,
+        ConfigError::Identifier("workerId.doPath"),
+        "self-defining `...` worker must not render: {err:?}"
+    );
+}

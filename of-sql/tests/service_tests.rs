@@ -31,6 +31,21 @@ fn sign_verify_roundtrip_with_epoch_seq_and_query() {
 }
 
 #[test]
+fn verify_body_sha256_hex_matches_verify_over_the_buffered_body() {
+    use sha2::Digest as _;
+    let a = ServiceAuth::new(b"s".to_vec());
+    let body: &[u8] = b"INSERT INTO t VALUES (1);";
+    let tok = a.sign("POST", "/internal/dbs/x/import?jobId=j1", body, Some(1), Some(2));
+    let h = headers_with(&tok, Some("1"), Some("2"));
+    let digest = hex::encode(sha2::Sha256::digest(body));
+    // The streamed-ingress path verifies against the pre-computed digest
+    // instead of the buffered body and must accept exactly the same tokens.
+    assert!(a.verify_body_sha256_hex(&h, &Method::POST, "/internal/dbs/x/import?jobId=j1", &digest));
+    let other = hex::encode(sha2::Sha256::digest(b"INSERT INTO t VALUES (2);"));
+    assert!(!a.verify_body_sha256_hex(&h, &Method::POST, "/internal/dbs/x/import?jobId=j1", &other));
+}
+
+#[test]
 fn verify_rejects_tampered_epoch_seq_body_path() {
     let a = ServiceAuth::new(b"s".to_vec());
     let body = b"b";
@@ -137,4 +152,30 @@ fn shipped_of_sql_example_config_validates() {
     // The example must be fs -- standalone deployments default to non-none (fail closed).
     assert_eq!(cfg.persistence.backend, "fs");
     assert!(cfg.persistence.fs.is_some());
+}
+
+#[test]
+fn tenant_attribution_is_inside_the_signature() {
+    let a = ServiceAuth::new(b"shared-secret".to_vec());
+    let body = br#"{"jobId":"job-1"}"#;
+    let pq = "/internal/dbs/abcdefghijklmnopqrstuvwxyz/export";
+    let token = a.sign_with_tenant("POST", pq, body, Some(0), Some(0), Some("tenant-a"));
+    let mut h = headers_with(&token, Some("0"), Some("0"));
+    h.insert("x-of-d1-tenant", HeaderValue::from_static("tenant-a"));
+    assert!(a.verify(&h, &Method::POST, pq, body));
+
+    // Tampering with the tenant or dropping it after signing both fail.
+    h.insert("x-of-d1-tenant", HeaderValue::from_static("tenant-b"));
+    assert!(!a.verify(&h, &Method::POST, pq, body));
+    h.remove("x-of-d1-tenant");
+    assert!(!a.verify(&h, &Method::POST, pq, body));
+
+    // Non-transfer legacy signing remains byte-compatible, but adding a
+    // tenant header afterwards must invalidate that legacy MAC as well.
+    let legacy = a.sign("POST", pq, body, Some(0), Some(0));
+    let h = headers_with(&legacy, Some("0"), Some("0"));
+    assert!(a.verify(&h, &Method::POST, pq, body));
+    let mut h = headers_with(&legacy, Some("0"), Some("0"));
+    h.insert("x-of-d1-tenant", HeaderValue::from_static("tenant-a"));
+    assert!(!a.verify(&h, &Method::POST, pq, body));
 }

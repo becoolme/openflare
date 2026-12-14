@@ -3,6 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
+#[path = "../../test-support/example_trusted_keys.rs"]
+mod example_trusted_keys;
+
 /// T37b: drop guard — fixture roots must not litter target/tmp.
 struct TmpDir(PathBuf);
 
@@ -45,13 +48,16 @@ fn platform_example_loads_and_channel_constructs() {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../examples/platform-cell-controller.toml"),
     )
     .unwrap();
-    let text = raw.replace("__OF_ROOT__", &root.to_string_lossy());
+    example_trusted_keys::assert_example_key_placeholders("platform-cell-controller.toml", &raw);
+    let text = example_trusted_keys::substitute_operator_key(&raw)
+        .replace("__OF_ROOT__", &root.to_string_lossy());
     let path = root.join("config.toml");
     std::fs::write(&path, text).unwrap();
     let config = cell_controller::prod::load_config(path.to_str().unwrap())
         .expect("example config must load");
     assert_eq!(config.pods.len(), 1);
     assert!(config.egress_required, "platform default stays fail closed");
+    example_trusted_keys::assert_fixture_envelope_rejected(&config.trusted_keys);
     // Production channel constructor: dir mode/owner + readyz URL policy.
     cell_controller::prod::pod_channel(&config).expect("pod channel constructs");
 }

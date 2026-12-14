@@ -12,6 +12,10 @@
 //! - RFC 9111 freshness: `Cache-Control`/`Expires` + heuristic TTL table,
 //!   `no-store`/`private`/`Authorization`/`Set-Cookie` bypass, `no-cache`
 //!   store-but-expire, `Vary` variants, `Cache-Tag` + purge, `Cf-Cache-Status`.
+//! - Cache Deception Armor: under heuristic freshness, a text or application
+//!   response is only stored when the URL's extension is a known static
+//!   extension with a matching MIME; unknown extensions and extensionless
+//!   segments (including `/` and a trailing slash) bypass.
 //! - Bounded per-pod store with per-tenant/global byte quotas and LRU.
 //!
 //! Not yet wired here: shared upper tier (entries are pod-local by design)
@@ -94,6 +98,18 @@ pub struct Entry {
     pub vary: Vec<(String, Option<String>)>,
     pub tags: Vec<String>,
     pub size: usize,
+}
+
+/// Bytes charged against the entry cap and the tenant/global quotas for
+/// one entry: body + stored headers + fixed accounting overhead. Shared
+/// tiers must charge the same size so they cannot admit what the local
+/// store rejects (or charge a different, smaller amount).
+pub fn entry_accounted_size(entry: &Entry) -> usize {
+    entry
+        .body
+        .len()
+        .saturating_add(header_bytes(&entry.headers))
+        .saturating_add(ENTRY_OVERHEAD)
 }
 
 impl Entry {
@@ -204,7 +220,9 @@ pub struct Policy {
 }
 
 /// Evaluate response cacheability. `req` is the effective (cache) request:
-/// callers must apply HEAD→GET before invoking this.
+/// callers must apply HEAD→GET before invoking this. A request-side
+/// `no-store` always bypasses, whatever the response says; `no-cache` and
+/// `max-age=0` only bypass the lookup, so their responses stay storable.
 pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &str) -> Policy {
     let mut policy = Policy {
         ttl: None,
@@ -215,6 +233,15 @@ pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &st
         tags: Vec::new(),
         bypass: false,
     };
+
+    // Request-side no-store forbids storing any part of the request or its
+    // response (RFC 9111 §5.2.1.5). The store paths also refuse before key
+    // derivation; repeating the predicate here keeps every current and
+    // future caller of `evaluate` from storing under such a request.
+    if request_no_store(req) {
+        policy.bypass = true;
+        return policy;
+    }
 
     // Cacheable status set: 206/520-526 are never stored.
     if status == StatusCode::PARTIAL_CONTENT || (520..=526).contains(&status.as_u16()) {
@@ -230,19 +257,35 @@ pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &st
         return policy;
     }
 
-    // `Vary: *` disables caching.
-    if let Some(v) = resp.get(header::VARY).and_then(|v| v.to_str().ok()) {
-        let names: Vec<String> = v
+    // `Vary: *` disables caching. Every Vary field line contributes; a line
+    // that is not visible ASCII cannot be honoured, so it bypasses rather
+    // than silently dropping a variant dimension. Stop as soon as the list
+    // is over MAX_VARY so a huge header cannot drive quadratic dedup work.
+    let mut names: Vec<String> = Vec::new();
+    for value in resp.get_all(header::VARY).iter() {
+        let Ok(value) = value.to_str() else {
+            policy.bypass = true;
+            return policy;
+        };
+        for name in value
             .split(',')
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty())
-            .collect();
-        if names.iter().any(|n| n == "*") || names.len() > MAX_VARY {
-            policy.bypass = true;
-            return policy;
+        {
+            if name == "*" {
+                policy.bypass = true;
+                return policy;
+            }
+            if !names.contains(&name) {
+                names.push(name);
+                if names.len() > MAX_VARY {
+                    policy.bypass = true;
+                    return policy;
+                }
+            }
         }
-        policy.vary = names;
     }
+    policy.vary = names;
 
     // Effective cache-control: cloudflare-cdn-cache-control > cdn-cache-control
     // > cache-control.
@@ -339,6 +382,7 @@ pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &st
 
     // Cache Deception Armor: only for heuristic freshness (no explicit
     // Cache-Control/Expires), text/* or application/*, extension mismatch.
+    // Unknown extensions and extensionless segments fail closed.
     if !explicit
         && policy.ttl.is_some()
         && extension_mismatch(
@@ -357,9 +401,42 @@ pub fn evaluate(req: &HeaderMap, status: StatusCode, resp: &HeaderMap, path: &st
     policy
 }
 
+/// Invoke `f` for every request `Cache-Control` directive. Repeat field
+/// lines are equivalent to one comma-separated value (RFC 9110 §5.2), so a
+/// directive must not become invisible just because a proxy split the field.
+fn for_each_cache_control_directive(headers: &HeaderMap, mut f: impl FnMut(&str, Option<&str>)) {
+    for value in headers.get_all(header::CACHE_CONTROL).iter() {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        for token in value.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+            let (name, value) = match token.split_once('=') {
+                Some((name, value)) => (name.trim(), Some(value.trim().trim_matches('"'))),
+                None => (token, None),
+            };
+            if !name.is_empty() {
+                f(name, value);
+            }
+        }
+    }
+}
+
+/// Request-side `no-store`: neither the request nor its response may be
+/// stored. This is stricter than `no-cache`/`max-age=0`, which bypass the
+/// lookup but still allow the revalidated response to be stored.
+pub fn request_no_store(headers: &HeaderMap) -> bool {
+    let mut no_store = false;
+    for_each_cache_control_directive(headers, |name, _| {
+        if name.eq_ignore_ascii_case("no-store") {
+            no_store = true;
+        }
+    });
+    no_store
+}
+
 /// Request-side bypass: a request `no-store`, `no-cache`, or `max-age=0`
-/// must not be served from the cache (the revalidated response is still
-/// stored). Header names are case-insensitive.
+/// must not be served from the cache. Only `no-store` also forbids storing
+/// the revalidated response; see [`request_no_store`].
 pub fn request_bypass(headers: &HeaderMap) -> bool {
     // HTTP/1.0 clients signal "revalidate" with Pragma.
     if headers
@@ -373,22 +450,19 @@ pub fn request_bypass(headers: &HeaderMap) -> bool {
     {
         return true;
     }
-    let Some(cc) = headers
-        .get(header::CACHE_CONTROL)
-        .and_then(|v| v.to_str().ok())
-    else {
-        return false;
-    };
-    cc.split(',').any(|tok| {
-        let tok = tok.trim().to_ascii_lowercase();
-        if tok == "no-store" || tok == "no-cache" {
-            return true;
+    let mut bypass = false;
+    for_each_cache_control_directive(headers, |name, value| {
+        if name.eq_ignore_ascii_case("no-store") || name.eq_ignore_ascii_case("no-cache") {
+            bypass = true;
+            return;
         }
-        tok.strip_prefix("max-age=")
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map(|n| n == 0)
-            .unwrap_or(false)
-    })
+        if name.eq_ignore_ascii_case("max-age")
+            && value.and_then(|v| v.parse::<u64>().ok()) == Some(0)
+        {
+            bypass = true;
+        }
+    });
+    bypass
 }
 
 /// Heuristic freshness table (RFC 9111 §4.2.2 defaults used by CF).
@@ -430,6 +504,13 @@ fn parse_tags(raw: Option<&str>) -> Vec<String> {
 
 /// Cache Deception Armor: a static-looking extension whose response MIME
 /// does not match must not be cached under heuristic freshness.
+///
+/// The check fails closed. An unknown extension is just as dangerous as a
+/// known one with the wrong MIME: the victim's browser renders the private
+/// document while the cache stores it under an asset URL. A final segment
+/// without an extension (including `/` and a trailing slash) has the same
+/// problem, so it is a mismatch too. Only the static table below may be
+/// stored under heuristic freshness for text/* and application/* responses.
 fn extension_mismatch(path: &str, content_type: Option<&str>) -> bool {
     let Some(ct) = content_type else {
         return false;
@@ -443,31 +524,65 @@ fn extension_mismatch(path: &str, content_type: Option<&str>) -> bool {
     if !(ct.starts_with("text/") || ct.starts_with("application/")) {
         return false;
     }
-    let Some(ext) = path
-        .rsplit('/')
-        .next()
-        .and_then(|f| f.rsplit_once('.').map(|(_, e)| e))
-    else {
-        return false;
+    let Some(ext) = requested_extension(path) else {
+        return true;
     };
-    let expected = match ext.to_ascii_lowercase().as_str() {
-        "css" => "text/css",
-        "js" | "mjs" => "text/javascript",
-        "html" | "htm" => "text/html",
-        "json" => "application/json",
-        "xml" => "application/xml",
-        "txt" => "text/plain",
-        "svg" => "image/svg+xml",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "pdf" => "application/pdf",
-        _ => return false,
-    };
-    // svg/png/jpg/gif/webp/pdf are outside text/*|application/*, so the
-    // check does not apply; the remaining mapping is exact.
-    expected != ct
+    match static_extension_mimes(&ext.to_ascii_lowercase()) {
+        Some(allowed) => !allowed.contains(&ct.as_str()),
+        None => true,
+    }
+}
+
+/// Extension of the final path segment, if it has one. Dotfiles such as
+/// `.well-known` are names, not extensions.
+fn requested_extension(path: &str) -> Option<&str> {
+    let segment = path.rsplit('/').next().unwrap_or("");
+    let (name, ext) = segment.rsplit_once('.')?;
+    if name.is_empty() || ext.is_empty() {
+        return None;
+    }
+    Some(ext)
+}
+
+/// Static extensions that may use heuristic freshness, mapped to the MIME
+/// types a text/* or application/* response for that extension may declare.
+/// Extensions outside this table are mismatches (fail closed).
+fn static_extension_mimes(ext: &str) -> Option<&'static [&'static str]> {
+    const JS: &[&str] = &[
+        "text/javascript",
+        "application/javascript",
+        "application/x-javascript",
+    ];
+    const HTML: &[&str] = &["text/html", "application/xhtml+xml"];
+    const JSON: &[&str] = &["application/json", "text/json"];
+    const XML: &[&str] = &["application/xml", "text/xml"];
+    const PLAIN: &[&str] = &["text/plain"];
+    Some(match ext {
+        "css" => &["text/css"],
+        "js" | "mjs" => JS,
+        "html" | "htm" => HTML,
+        "json" => JSON,
+        "xml" => XML,
+        "txt" => PLAIN,
+        "md" | "markdown" => &["text/markdown"],
+        "csv" => &["text/csv"],
+        "svg" => &["image/svg+xml"],
+        "png" => &["image/png"],
+        "jpg" | "jpeg" => &["image/jpeg"],
+        "gif" => &["image/gif"],
+        "webp" => &["image/webp"],
+        "avif" => &["image/avif"],
+        "ico" => &["image/x-icon", "image/vnd.microsoft.icon"],
+        "pdf" => &["application/pdf"],
+        "wasm" => &["application/wasm"],
+        "map" => &["application/json", "text/plain"],
+        "webmanifest" => &["application/manifest+json"],
+        "woff" => &["font/woff", "application/font-woff"],
+        "woff2" => &["font/woff2", "application/font-woff2"],
+        "ttf" => &["font/ttf", "application/x-font-ttf"],
+        "otf" => &["font/otf", "application/x-font-opentype"],
+        _ => return None,
+    })
 }
 
 /// Minimal IMF-fixdate parser (Expires). Returns UNIX seconds.
@@ -593,18 +708,12 @@ impl Store {
             }
             let age = now.duration_since(entry.stored_at).unwrap_or_default();
             let has_swr = entry.swr_for > Duration::ZERO;
-            if age >= entry.fresh_for && has_swr {
-                if age < entry.fresh_for + entry.swr_for {
-                    return Lookup::Updating(entry.clone());
-                }
-                if entry.no_cache {
-                    inner.remove(&key);
-                    return Lookup::Expired;
-                }
-            }
             if entry.no_cache {
                 inner.remove(&key);
                 return Lookup::Expired;
+            }
+            if age >= entry.fresh_for && has_swr && age < entry.fresh_for + entry.swr_for {
+                return Lookup::Updating(entry.clone());
             }
             if age >= entry.fresh_for {
                 if age < entry.fresh_for + entry.stale_for {
@@ -622,11 +731,7 @@ impl Store {
 
     /// Store a response variant. Returns true when stored.
     pub fn put(&self, base: &str, entry: Entry) -> bool {
-        let size = entry
-            .body
-            .len()
-            .saturating_add(header_bytes(&entry.headers))
-            .saturating_add(ENTRY_OVERHEAD);
+        let size = entry_accounted_size(&entry);
         if size > MAX_ENTRY_BYTES {
             return false;
         }
@@ -692,10 +797,12 @@ impl Store {
     /// verdict; a shared failure is logged and never fails the response.
     pub async fn put_tiered(&self, base: &str, entry: Entry) -> bool {
         let stored = self.put(base, entry.clone());
-        if let Some(shared) = self.shared.get() {
-            // Upper-tier safety: never replicate an entry the lower tier's
-            // per-entry cap rejects outright.
-            if entry.body.len() <= MAX_ENTRY_BYTES {
+        // Replicate only entries the lower tier admitted. Replicating a
+        // locally rejected entry (oversize, or over the tenant/global
+        // quotas) would let one tenant grow the shared tier past every
+        // per-pod bound.
+        if stored {
+            if let Some(shared) = self.shared.get() {
                 if let Err(error) = shared.put(base, &entry).await {
                     crate::wc_shared::log_shared_failure("put", &error);
                 }
@@ -704,44 +811,63 @@ impl Store {
         stored
     }
 
-    pub async fn purge_worker_tiered(&self, tenant: &str, worker: &str) -> usize {
+    /// Purge one worker from both tiers. Returns the number of lower-tier
+    /// entries removed. When a shared tier is configured and its purge
+    /// fails, the error is returned instead of the local count: reporting
+    /// the local count as success would leave stale entries on other pods
+    /// until their TTL expires. The local purge has already run and purge
+    /// is idempotent, so the caller may retry the whole operation.
+    pub async fn purge_worker_tiered(
+        &self,
+        tenant: &str,
+        worker: &str,
+    ) -> Result<usize, crate::wc_shared::SharedError> {
         let local = self.purge_worker(tenant, worker);
         if let Some(shared) = self.shared.get() {
-            if let Err(error) = shared.purge_worker(tenant, worker).await {
-                crate::wc_shared::log_shared_failure("purge_worker", &error);
-            }
+            shared.purge_worker(tenant, worker).await?;
         }
-        local
+        Ok(local)
     }
 
-    pub async fn purge_tags_tiered(&self, tenant: &str, tags: &[String]) -> usize {
+    /// Tag purge across both tiers; see [`Store::purge_worker_tiered`] for
+    /// the shared-failure contract.
+    pub async fn purge_tags_tiered(
+        &self,
+        tenant: &str,
+        tags: &[String],
+    ) -> Result<usize, crate::wc_shared::SharedError> {
         let local = self.purge_tags(tenant, tags);
         if let Some(shared) = self.shared.get() {
-            if let Err(error) = shared.purge_tags(tenant, tags).await {
-                crate::wc_shared::log_shared_failure("purge_tags", &error);
-            }
+            shared.purge_tags(tenant, tags).await?;
         }
-        local
+        Ok(local)
     }
 
-    pub async fn purge_prefix_tiered(&self, tenant: &str, prefix: &str) -> usize {
+    /// Prefix purge across both tiers; see [`Store::purge_worker_tiered`]
+    /// for the shared-failure contract.
+    pub async fn purge_prefix_tiered(
+        &self,
+        tenant: &str,
+        prefix: &str,
+    ) -> Result<usize, crate::wc_shared::SharedError> {
         let local = self.purge_prefix(tenant, prefix);
         if let Some(shared) = self.shared.get() {
-            if let Err(error) = shared.purge_prefix(tenant, prefix).await {
-                crate::wc_shared::log_shared_failure("purge_prefix", &error);
-            }
+            shared.purge_prefix(tenant, prefix).await?;
         }
-        local
+        Ok(local)
     }
 
-    pub async fn purge_all_tiered(&self, tenant: &str) -> usize {
+    /// Tenant-wide purge across both tiers; see
+    /// [`Store::purge_worker_tiered`] for the shared-failure contract.
+    pub async fn purge_all_tiered(
+        &self,
+        tenant: &str,
+    ) -> Result<usize, crate::wc_shared::SharedError> {
         let local = self.purge_all(tenant);
         if let Some(shared) = self.shared.get() {
-            if let Err(error) = shared.purge_all(tenant).await {
-                crate::wc_shared::log_shared_failure("purge_all", &error);
-            }
+            shared.purge_all(tenant).await?;
         }
-        local
+        Ok(local)
     }
 
     pub fn purge_tags(&self, tenant: &str, tags: &[String]) -> usize {
@@ -1103,6 +1229,68 @@ mod tests {
     }
 
     #[test]
+    fn request_no_store_is_distinct_from_revalidation() {
+        let no_store = req(&[("cache-control", "public, No-Store")]);
+        assert!(request_no_store(&no_store));
+        assert!(request_bypass(&no_store));
+
+        for value in ["no-cache", "max-age=0"] {
+            let revalidate = req(&[("cache-control", value)]);
+            assert!(
+                !request_no_store(&revalidate),
+                "{value} must remain storable"
+            );
+            assert!(request_bypass(&revalidate));
+        }
+
+        let storable = req(&[("cache-control", "max-age=60")]);
+        assert!(!request_no_store(&storable));
+        assert!(!request_bypass(&storable));
+
+        // Repeat Cache-Control field lines are combined for parsing.
+        let mut split = HeaderMap::new();
+        split.append(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("max-age=60"),
+        );
+        split.append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        assert!(request_no_store(&split));
+        assert!(request_bypass(&split));
+    }
+
+    #[test]
+    fn evaluate_refuses_storage_under_request_no_store() {
+        let resp = req(&[("cache-control", "public, max-age=3600")]);
+
+        // A cacheable response cannot override the request's no-store.
+        let no_store = req(&[("cache-control", "no-store")]);
+        assert!(
+            evaluate(&no_store, StatusCode::OK, &resp, "/").bypass,
+            "request no-store must bypass storage"
+        );
+
+        // Repeat field lines are combined, so a directive on a later line
+        // still counts.
+        let mut split = HeaderMap::new();
+        split.append(header::CACHE_CONTROL, HeaderValue::from_static("max-age=0"));
+        split.append(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        assert!(evaluate(&split, StatusCode::OK, &resp, "/").bypass);
+
+        // Revalidation-only directives bypass the lookup but leave the
+        // response storable for later clients.
+        for value in ["no-cache", "max-age=0"] {
+            let p = evaluate(
+                &req(&[("cache-control", value)]),
+                StatusCode::OK,
+                &resp,
+                "/",
+            );
+            assert!(!p.bypass, "{value} must remain storable");
+            assert_eq!(p.ttl, Some(Duration::from_secs(3600)));
+        }
+    }
+
+    #[test]
     fn ttl_and_heuristic() {
         let p = evaluate(
             &HeaderMap::new(),
@@ -1263,6 +1451,85 @@ mod tests {
         ));
         assert_eq!(store.purge_tags("t", &["PAGE".to_string()]), 2);
         assert_eq!(store.stats().0, 0);
+    }
+
+    #[test]
+    fn all_vary_field_lines_shape_variants() {
+        let mut resp = req(&[("cache-control", "max-age=60")]);
+        resp.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+        resp.append(header::VARY, HeaderValue::from_static("Cookie"));
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &resp, "/x");
+        assert_eq!(
+            p.vary,
+            vec!["accept-encoding".to_string(), "cookie".to_string()]
+        );
+
+        let store = Store::new();
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/x?";
+        let first_req = req(&[("accept-encoding", "gzip"), ("cookie", "user=a")]);
+        assert!(store.put(
+            base,
+            Entry {
+                status: StatusCode::OK,
+                version: Version::HTTP_11,
+                headers: vec![],
+                body: Bytes::from_static(b"user-a"),
+                stored_at: now(),
+                fresh_for: Duration::from_secs(60),
+                stale_for: Duration::ZERO,
+                swr_for: Duration::ZERO,
+                no_cache: false,
+                vary: vary_values(&p.vary, &first_req),
+                tags: vec![],
+                size: 0,
+            }
+        ));
+        assert!(matches!(store.get(base, &first_req, now()), Lookup::Hit(_)));
+        assert!(
+            matches!(
+                store.get(
+                    base,
+                    &req(&[("accept-encoding", "gzip"), ("cookie", "user=b")]),
+                    now()
+                ),
+                Lookup::Miss
+            ),
+            "a later Vary field line must isolate cookie variants"
+        );
+    }
+
+    #[test]
+    fn non_ascii_vary_field_line_bypasses() {
+        let mut resp = req(&[("cache-control", "max-age=60")]);
+        resp.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+        resp.append(
+            header::VARY,
+            HeaderValue::from_bytes(b"cookie\xff").unwrap(),
+        );
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &resp, "/x");
+        assert!(p.bypass);
+    }
+
+    #[test]
+    fn oversized_vary_list_bypasses_early() {
+        let mut resp = req(&[("cache-control", "max-age=60")]);
+        let many: Vec<String> = (0..10_000).map(|i| format!("h{i}")).collect();
+        resp.append(
+            header::VARY,
+            HeaderValue::from_str(&many.join(",")).unwrap(),
+        );
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &resp, "/x");
+        assert!(p.bypass);
+        assert!(p.vary.is_empty());
+    }
+
+    #[test]
+    fn vary_asterisk_on_any_field_line_bypasses() {
+        let mut resp = req(&[("cache-control", "max-age=60")]);
+        resp.append(header::VARY, HeaderValue::from_static("accept-encoding"));
+        resp.append(header::VARY, HeaderValue::from_static("*"));
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &resp, "/x");
+        assert!(p.bypass);
     }
 
     #[test]
@@ -1438,6 +1705,49 @@ mod tests {
     }
 
     #[test]
+    fn deception_armor_fails_closed_for_unknown_or_missing_extension() {
+        let html = req(&[("content-type", "text/html; charset=utf-8")]);
+        // The reported path: a private HTML page fetched through an
+        // attacker-chosen extension that is not in the static table.
+        for path in [
+            "/account/avatar.woff",
+            "/account/avatar.bin",
+            "/account/avatar.unknown-ext",
+        ] {
+            let p = evaluate(&HeaderMap::new(), StatusCode::OK, &html, path);
+            assert!(p.bypass, "{path} must not be stored under heuristics");
+        }
+        // Extensionless final segments (including `/` and a trailing slash)
+        // are the same ambiguity, so they fail closed too.
+        for path in ["/account/avatar", "/account/", "/"] {
+            let p = evaluate(&HeaderMap::new(), StatusCode::OK, &html, path);
+            assert!(p.bypass, "{path} must not be stored under heuristics");
+        }
+        // JSON is no safer than HTML under a static-looking URL.
+        let json = req(&[("content-type", "application/json")]);
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &json, "/api/state.woff");
+        assert!(p.bypass);
+
+        // Known static extensions with a matching MIME still use heuristics.
+        let css = req(&[("content-type", "text/css")]);
+        let p = evaluate(&HeaderMap::new(), StatusCode::OK, &css, "/style.css");
+        assert!(!p.bypass);
+        assert_eq!(p.ttl, Some(Duration::from_secs(7_200)));
+        let js = req(&[("content-type", "application/javascript")]);
+        assert!(!evaluate(&HeaderMap::new(), StatusCode::OK, &js, "/app.js").bypass);
+        let font = req(&[("content-type", "font/woff2")]);
+        // Non-text MIME is outside the armor's scope.
+        assert!(!evaluate(&HeaderMap::new(), StatusCode::OK, &font, "/f.woff2").bypass);
+
+        // An explicit Cache-Control remains the tenant's own decision.
+        let explicit = req(&[
+            ("content-type", "text/html"),
+            ("cache-control", "max-age=60"),
+        ]);
+        assert!(!evaluate(&HeaderMap::new(), StatusCode::OK, &explicit, "/avatar.woff").bypass);
+    }
+
+    #[test]
     fn expires_parsing() {
         assert_eq!(
             httpdate_secs("Sun, 06 Nov 1994 08:49:37 GMT").unwrap(),
@@ -1589,7 +1899,7 @@ mod tests {
     }
 
     #[test]
-    fn no_cache_with_swr_serves_stale_while_updating() {
+    fn no_cache_with_swr_is_never_served_stale() {
         let store = Store::new();
         let base = "swr-nc\u{1f}w\u{1f}v\u{1f}default\u{1f}/x?";
         let entry = Entry {
@@ -1609,12 +1919,13 @@ mod tests {
         assert!(store.put(base, entry));
         assert!(matches!(
             store.get(base, &HeaderMap::new(), now()),
-            Lookup::Updating(_)
-        ));
-        assert!(matches!(
-            store.get(base, &HeaderMap::new(), now() + Duration::from_secs(10)),
             Lookup::Expired
         ));
+        assert_eq!(
+            store.stats().0,
+            0,
+            "no-cache entry dropped before stale serving"
+        );
     }
 
     #[tokio::test]
@@ -1647,7 +1958,13 @@ mod tests {
             store.get(base, &HeaderMap::new(), now()),
             Lookup::Hit(_)
         ));
-        assert_eq!(store.purge_worker_tiered("t", "w").await, 1);
+        assert_eq!(
+            store
+                .purge_worker_tiered("t", "w")
+                .await
+                .expect("shared purge"),
+            1
+        );
         assert!(shared
             .get(base, &HeaderMap::new(), now())
             .await
@@ -1691,7 +2008,13 @@ mod tests {
             Lookup::Hit(_)
         ));
         // A worker purge fans out to the upper; a fresh pod sees nothing.
-        assert_eq!(pod_a.purge_worker_tiered("t", "w").await, 1);
+        assert_eq!(
+            pod_a
+                .purge_worker_tiered("t", "w")
+                .await
+                .expect("shared purge"),
+            1
+        );
         assert!(shared
             .get(base, &HeaderMap::new(), now())
             .await
@@ -1707,11 +2030,14 @@ mod tests {
             pod_b.get(base, &HeaderMap::new(), now()),
             Lookup::Hit(_)
         ));
-        pod_b.purge_worker_tiered("t", "w").await;
+        pod_b
+            .purge_worker_tiered("t", "w")
+            .await
+            .expect("shared purge");
     }
 
     #[tokio::test]
-    async fn shared_failure_degrades_to_local_only() {
+    async fn shared_failure_degrades_reads_and_writes_but_not_purges() {
         use crate::wc_shared::{SharedError, SharedTier};
         struct Down;
         #[async_trait::async_trait]
@@ -1766,7 +2092,151 @@ mod tests {
             store.get(base, &HeaderMap::new(), now()),
             Lookup::Hit(_)
         ));
-        assert_eq!(store.purge_worker_tiered("t", "w").await, 1);
+        // Unlike reads and writes, a purge must not degrade silently: the
+        // shared failure is returned so the caller does not report the
+        // local count as a successful cross-pod purge. The local entry
+        // is gone (purge is idempotent, so a retry can finish the job).
+        assert!(store.purge_worker_tiered("t", "w").await.is_err());
+        assert_eq!(store.stats().0, 0);
+    }
+
+    #[tokio::test]
+    async fn shared_purge_failure_is_returned_for_every_mode() {
+        use crate::wc_shared::{SharedError, SharedTier};
+        struct PurgeDown;
+        #[async_trait::async_trait]
+        impl SharedTier for PurgeDown {
+            async fn get(
+                &self,
+                _: &str,
+                _: &HeaderMap,
+                _: SystemTime,
+            ) -> Result<Option<Entry>, SharedError> {
+                Ok(None)
+            }
+            async fn put(&self, _: &str, _: &Entry) -> Result<(), SharedError> {
+                Ok(())
+            }
+            async fn purge_worker(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_tags(&self, _: &str, _: &[String]) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_prefix(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_all(&self, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+        }
+        // Dummy tenant "t": a local entry exists, so the old code would
+        // have reported a successful local count for the worker purge.
+        // Every tiered purge mode must instead surface the shared error,
+        // including after the local tier is already empty (other pods may
+        // still hold shared entries).
+        let store = Store::with_shared(std::sync::Arc::new(PurgeDown));
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/y?";
+        assert!(store.put(
+            base,
+            Entry {
+                status: StatusCode::OK,
+                version: Version::HTTP_11,
+                headers: vec![],
+                body: Bytes::from_static(b"y"),
+                stored_at: now(),
+                fresh_for: Duration::from_secs(60),
+                stale_for: Duration::ZERO,
+                swr_for: Duration::ZERO,
+                no_cache: false,
+                vary: vec![],
+                tags: vec!["page".to_string()],
+                size: 0,
+            }
+        ));
+        assert!(store.purge_worker_tiered("t", "w").await.is_err());
+        assert!(store
+            .purge_tags_tiered("t", &["page".to_string()])
+            .await
+            .is_err());
+        assert!(store.purge_prefix_tiered("t", "/y").await.is_err());
+        assert!(store.purge_all_tiered("t").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn put_tiered_skips_shared_when_local_rejects() {
+        use crate::wc_shared::{SharedError, SharedTier};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Spy {
+            puts: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl SharedTier for Spy {
+            async fn get(
+                &self,
+                _: &str,
+                _: &HeaderMap,
+                _: SystemTime,
+            ) -> Result<Option<Entry>, SharedError> {
+                Ok(None)
+            }
+            async fn put(&self, _: &str, _: &Entry) -> Result<(), SharedError> {
+                self.puts.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+            async fn purge_worker(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Ok(0)
+            }
+            async fn purge_tags(&self, _: &str, _: &[String]) -> Result<usize, SharedError> {
+                Ok(0)
+            }
+            async fn purge_prefix(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Ok(0)
+            }
+            async fn purge_all(&self, _: &str) -> Result<usize, SharedError> {
+                Ok(0)
+            }
+        }
+        let shared = std::sync::Arc::new(Spy {
+            puts: AtomicUsize::new(0),
+        });
+        let store = Store::with_shared(shared.clone());
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/oversize?";
+        // One byte over the per-entry cap: the lower tier rejects it, so
+        // nothing may reach the shared tier.
+        let oversized = Entry {
+            status: StatusCode::OK,
+            version: Version::HTTP_11,
+            headers: vec![],
+            body: Bytes::from(vec![0u8; MAX_ENTRY_BYTES + 1]),
+            stored_at: now(),
+            fresh_for: Duration::from_secs(60),
+            stale_for: Duration::ZERO,
+            swr_for: Duration::ZERO,
+            no_cache: false,
+            vary: vec![],
+            tags: vec![],
+            size: 0,
+        };
+        assert!(!store.put_tiered(base, oversized).await);
+        assert_eq!(shared.puts.load(Ordering::SeqCst), 0);
+        // An admitted entry still replicates exactly once.
+        let small = Entry {
+            status: StatusCode::OK,
+            version: Version::HTTP_11,
+            headers: vec![],
+            body: Bytes::from_static(b"x"),
+            stored_at: now(),
+            fresh_for: Duration::from_secs(60),
+            stale_for: Duration::ZERO,
+            swr_for: Duration::ZERO,
+            no_cache: false,
+            vary: vec![],
+            tags: vec![],
+            size: 0,
+        };
+        assert!(store.put_tiered(base, small).await);
+        assert_eq!(shared.puts.load(Ordering::SeqCst), 1);
     }
 
     #[test]

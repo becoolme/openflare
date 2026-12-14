@@ -38,7 +38,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
@@ -571,6 +571,142 @@ fn http_protocol(version: axum::http::Version) -> &'static str {
     }
 }
 
+/// Reloadable preview-token verifier (issue #685).
+///
+/// The key is loaded from `[preview] tokenSecretFile` at startup, but
+/// the file is the rotation mechanism: rotating the signing key
+/// rewrites it, and a running host must stop accepting tokens minted
+/// under the old key (and start accepting tokens minted under the new
+/// one) without a restart. So every preview request stats the file
+/// and, when its fingerprint changed (mtime/length/inode/mode — an
+/// atomic rewrite changes the inode, a chmod changes the mode),
+/// re-loads and re-validates it through
+/// [`crate::config::load_preview_token_key`]. A missing, unreadable,
+/// malformed or wrongly-moded file CLEARS the key (fail closed: every
+/// preview request is then a 403) instead of keeping the startup key;
+/// the next request retries, so restoring a valid file re-enables
+/// previews. A static key installed with `set_preview_auth` (tests,
+/// embedding) has no file to watch and is used as-is until replaced.
+#[derive(Default)]
+struct PreviewAuth {
+    inner: Mutex<PreviewAuthInner>,
+}
+
+#[derive(Default)]
+struct PreviewAuthInner {
+    /// Key file to watch for rotation; `None` for a static key.
+    path: Option<std::path::PathBuf>,
+    /// Currently trusted verification key; `None` = previews closed.
+    key: Option<preview_token::PreviewTokenKey>,
+    /// Fingerprint of the file `key` was loaded from (or of the bad
+    /// file that cleared it, so a broken rotation is not re-read on
+    /// every request — any later change re-triggers the reload).
+    fingerprint: Option<PreviewAuthFingerprint>,
+}
+
+/// Change detector for the key file: everything `stat` reports that a
+/// rotation (rewrite, replace, chmod, delete-then-recreate) changes.
+#[derive(Clone, PartialEq, Eq)]
+struct PreviewAuthFingerprint {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    /// Inode on unix (atomic rename replaces it); 0 elsewhere.
+    inode: u64,
+    /// Permission bits on unix; 0 elsewhere.
+    mode: u32,
+}
+
+impl PreviewAuth {
+    fn fingerprint(path: &std::path::Path) -> std::io::Result<PreviewAuthFingerprint> {
+        let meta = std::fs::metadata(path)?;
+        #[cfg(unix)]
+        let (inode, mode) = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            (meta.ino(), meta.permissions().mode() & 0o777)
+        };
+        #[cfg(not(unix))]
+        let (inode, mode) = (0u64, 0u32);
+        Ok(PreviewAuthFingerprint {
+            modified: meta.modified().ok(),
+            len: meta.len(),
+            inode,
+            mode,
+        })
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, PreviewAuthInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Install (or replace) a static key with no file to watch.
+    fn set_static(&self, key: Option<preview_token::PreviewTokenKey>) {
+        let mut inner = self.lock();
+        inner.path = None;
+        inner.key = key;
+        inner.fingerprint = None;
+    }
+
+    /// Install the startup key together with its file: from now on the
+    /// file is re-validated on every preview request and a rotation
+    /// takes effect without a restart.
+    ///
+    /// The fingerprint is deliberately left unset: the startup key was
+    /// read earlier (before the initial snapshot wait), so the file may
+    /// already have been rotated. Pairing the current file's fingerprint
+    /// with the earlier key would keep trusting the rotated-out key until
+    /// the next change; leaving it empty forces the first preview request
+    /// to re-read the file.
+    fn set_file(&self, path: std::path::PathBuf, key: preview_token::PreviewTokenKey) {
+        let mut inner = self.lock();
+        inner.path = Some(path);
+        inner.key = Some(key);
+        inner.fingerprint = None;
+    }
+
+    /// The currently trusted key, reloading the file first when it
+    /// changed. `None` (previews closed) when no key is configured or
+    /// the file no longer validates — never the stale startup key.
+    fn current_key(&self) -> Option<preview_token::PreviewTokenKey> {
+        let mut inner = self.lock();
+        let Some(path) = inner.path.clone() else {
+            return inner.key.clone();
+        };
+        match Self::fingerprint(&path) {
+            Ok(fingerprint) if inner.fingerprint.as_ref() == Some(&fingerprint) => {
+                inner.key.clone()
+            }
+            Ok(fingerprint) => match crate::config::load_preview_token_key(&path) {
+                Ok(key) => {
+                    inner.key = Some(key.clone());
+                    inner.fingerprint = Some(fingerprint);
+                    Some(key)
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "preview token secret reload failed; previews stay closed until a valid key file is restored"
+                    );
+                    inner.key = None;
+                    inner.fingerprint = Some(fingerprint);
+                    None
+                }
+            },
+            Err(_) => {
+                if inner.key.is_some() {
+                    tracing::warn!(
+                        "preview token secret file is gone; previews stay closed until a valid key file is restored"
+                    );
+                }
+                inner.key = None;
+                inner.fingerprint = None;
+                None
+            }
+        }
+    }
+}
+
 /// Shared ingress state.
 pub struct IngressState {
     /// Test instrumentation (`#[doc(hidden)]`): when set, the next
@@ -616,15 +752,16 @@ pub struct IngressState {
     /// `level=platform` records. Set once after construction; unset =
     /// log collection disabled (zero overhead).
     logs: std::sync::OnceLock<Arc<crate::logs::LogHub>>,
-    /// `of dev` only: when set, an unknown Host falls back to the
-    /// route table's single-worker catch-all target. Production
-    /// configs never set it — `RouteTable::lookup` stays exact-match.
-    dev_catch_all: Arc<AtomicBool>,
-    /// PREVIEW ACCESS: HMAC key for signed preview tokens, resolved once
-    /// from `[preview] tokenSecretFile`. `None` means preview routing is
-    /// off; if a preview route still exists (a bug), every request 403s
-    /// rather than serving anonymously.
-    preview_auth: std::sync::OnceLock<preview_token::PreviewTokenKey>,
+    /// `of dev` only: normalized Host names allowed to fall back to the
+    /// route table's single-worker catch-all target. Absent means the
+    /// dev fallback is off — `RouteTable::lookup` stays exact-match.
+    dev_catch_all: std::sync::OnceLock<Vec<String>>,
+    /// PREVIEW ACCESS: reloadable HMAC verifier for signed preview
+    /// tokens, resolved from `[preview] tokenSecretFile` and re-loaded
+    /// when that file rotates (see [`PreviewAuth`]). No trusted key
+    /// means preview routing is off; if a preview route still exists
+    /// (a bug), every request 403s rather than serving anonymously.
+    preview_auth: Arc<PreviewAuth>,
     /// Workers Cache (`[cache]`): per-pod ingress response cache. Always
     /// constructed; only consulted for routes whose snapshot enables it.
     wc: Arc<crate::wc::Store>,
@@ -684,8 +821,8 @@ impl IngressState {
             ws_tenant_active: Arc::new(Mutex::new(HashMap::new())),
             ws_max_per_tenant: WS_DEFAULT_MAX_PER_TENANT,
             logs: std::sync::OnceLock::new(),
-            dev_catch_all: Arc::new(AtomicBool::new(false)),
-            preview_auth: std::sync::OnceLock::new(),
+            dev_catch_all: std::sync::OnceLock::new(),
+            preview_auth: Arc::new(PreviewAuth::default()),
             wc: Arc::new(crate::wc::Store::new()),
             flights: crate::wc::Flights::default(),
             traffic: crate::traffic::TrafficAnalytics::new(Default::default()),
@@ -694,19 +831,34 @@ impl IngressState {
         })
     }
 
-    /// Attach the preview-token verifier (once; later calls are ignored).
-    /// `None` keeps preview access closed.
+    /// Attach a static preview-token verifier. Later calls REPLACE the
+    /// previous key (`None` closes previews) — a rotation must never be
+    /// silently ignored. The running host uses
+    /// [`Self::set_preview_auth_file`] instead, which additionally
+    /// watches the key file for rotations.
     pub fn set_preview_auth(&self, key: Option<preview_token::PreviewTokenKey>) {
-        if let Some(key) = key {
-            let _ = self.preview_auth.set(key);
-        }
+        self.preview_auth.set_static(key);
     }
 
-    /// Attach the dev-mode catch-all switch (once; default off).
+    /// Attach the preview-token verifier loaded from
+    /// `[preview] tokenSecretFile`: `key` is the startup-validated key
+    /// and `path` is watched on every preview request, so rewriting
+    /// the file (key rotation) revokes outstanding tokens and enables
+    /// freshly minted ones without a host restart. A file that stops
+    /// validating closes previews (fail closed) until a valid file is
+    /// restored.
+    pub fn set_preview_auth_file(
+        &self,
+        path: std::path::PathBuf,
+        key: preview_token::PreviewTokenKey,
+    ) {
+        self.preview_auth.set_file(path, key);
+    }
+
+    /// Attach the dev-mode catch-all allow-list (once; default off).
     /// `of dev` sets it after construction, like `set_log_hub`.
-    pub fn set_dev_catch_all(&self, on: bool) {
-        self.dev_catch_all
-            .store(on, std::sync::atomic::Ordering::Relaxed);
+    pub fn set_dev_catch_all(&self, allowed_hosts: Vec<String>) {
+        let _ = self.dev_catch_all.set(allowed_hosts);
     }
 
     /// Standalone containers: set the runner socket root (once; later
@@ -722,15 +874,30 @@ impl IngressState {
     }
 
     /// Runner socket path for one container port:
-    /// `<runtime_dir>/<tenantId>/<containerId>/<portName>.sock`.
-    fn container_socket(&self, target: &crate::route::ContainerRoute) -> std::path::PathBuf {
-        self.container_runtime_dir
-            .get()
-            .cloned()
-            .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_CONTAINER_RUNTIME_DIR))
-            .join(&target.tenant_id)
-            .join(&target.container_id)
-            .join(format!("{}.sock", target.port_name))
+    /// `<runtime_dir>/<tenantId>/<containerId>/<portName>.sock`. Every
+    /// tenant-controlled piece must be one normal path component before the
+    /// join (defense in depth behind compute.desired validation), so a
+    /// malformed route can never dial a `.`/`..`-escaped socket.
+    fn container_socket(
+        &self,
+        target: &crate::route::ContainerRoute,
+    ) -> Option<std::path::PathBuf> {
+        let file = format!("{}.sock", target.port_name);
+        if !crate::wf_delete::is_single_component(&target.tenant_id)
+            || !crate::wf_delete::is_single_component(&target.container_id)
+            || !crate::wf_delete::is_single_component(&file)
+        {
+            return None;
+        }
+        Some(
+            self.container_runtime_dir
+                .get()
+                .cloned()
+                .unwrap_or_else(|| std::path::PathBuf::from(DEFAULT_CONTAINER_RUNTIME_DIR))
+                .join(&target.tenant_id)
+                .join(&target.container_id)
+                .join(file),
+        )
     }
 
     /// Attach the worker-log hub (once; later calls are ignored).
@@ -784,8 +951,8 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -825,8 +992,8 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -866,8 +1033,8 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -908,8 +1075,8 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -956,8 +1123,8 @@ impl IngressState {
                 }
                 None => std::sync::OnceLock::new(),
             },
-            dev_catch_all: self.dev_catch_all.clone(),
-            preview_auth: copy_once_lock(&self.preview_auth),
+            dev_catch_all: copy_once_lock(&self.dev_catch_all),
+            preview_auth: self.preview_auth.clone(),
             wc: self.wc.clone(),
             flights: self.flights.clone(),
             traffic: self.traffic.clone(),
@@ -1034,6 +1201,10 @@ pub enum IngressError {
     /// Hostname has no route in the snapshot.
     #[error("unknown_host")]
     UnknownHost,
+    /// Dev ingress browser request cross-site initiator metadata cannot
+    /// prove a local initiator.
+    #[error("dev_browser_forbidden")]
+    DevBrowserForbidden,
     /// Tenant exists but cannot serve right now.
     #[error("tenant_unavailable")]
     TenantUnavailable(&'static str),
@@ -1089,6 +1260,10 @@ impl IngressError {
         match self {
             Self::BadHost => (StatusCode::BAD_REQUEST, "malformed Host header"),
             Self::UnknownHost => (StatusCode::NOT_FOUND, "no route for host"),
+            Self::DevBrowserForbidden => (
+                StatusCode::FORBIDDEN,
+                "cross-site browser requests are forbidden on the dev ingress",
+            ),
             Self::TenantUnavailable(reason) => (StatusCode::SERVICE_UNAVAILABLE, reason),
             Self::CircuitOpen => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -1127,6 +1302,7 @@ impl IngressError {
         match self {
             Self::BadHost
             | Self::UnknownHost
+            | Self::DevBrowserForbidden
             | Self::PayloadTooLarge
             | Self::PreviewForbidden(_)
             | Self::ContainerUnavailable => None,
@@ -1214,6 +1390,123 @@ pub async fn serve(
 
 type UpstreamBody = http_body_util::combinators::UnsyncBoxBody<Bytes, axum::Error>;
 
+fn raw_request_host(req: &Request) -> Option<String> {
+    req.headers()
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
+}
+
+fn request_host(req: &Request) -> Option<String> {
+    normalize_host(&raw_request_host(req)?)
+}
+
+fn bracketed_ipv6_loopback(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > crate::route::MAX_HOST_LEN + 64 || !raw.starts_with('[') {
+        return None;
+    }
+    let end = raw.find(']')?;
+    let rest = &raw[end + 1..];
+    let valid_tail = rest.is_empty()
+        || rest
+            .strip_prefix(':')
+            .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    if !valid_tail {
+        return None;
+    }
+    let ip: std::net::Ipv6Addr = raw[1..end].parse().ok()?;
+    ip.is_loopback().then(|| ip.to_string())
+}
+
+/// Host normalization for the ingress. Production keeps the route
+/// parser's strict authority shape; bracketed IPv6 loopback is
+/// recognized only while the dev catch-all is explicitly enabled.
+fn ingress_request_host(state: &IngressState, req: &Request) -> Option<String> {
+    request_host(req).or_else(|| {
+        state.dev_catch_all.get()?;
+        bracketed_ipv6_loopback(&raw_request_host(req)?)
+    })
+}
+
+/// Whether `host` is on the dev allow-list. Besides exact entries, any
+/// `*.localhost` name passes when `localhost` itself is listed: resolvers
+/// and browsers pin that whole namespace to loopback (RFC 6761), so it is
+/// not a DNS-rebinding vector, and `app.localhost:8787` is a common way to
+/// reach `of dev`.
+fn dev_host_allowed(allowed: &[String], host: &str) -> bool {
+    allowed.iter().any(|candidate| candidate == host)
+        || (host.len() > ".localhost".len()
+            && host.ends_with(".localhost")
+            && allowed.iter().any(|candidate| candidate == "localhost"))
+}
+
+fn dev_catch_all_target<'a>(
+    state: &IngressState,
+    routes: &'a RouteTable,
+    host: &str,
+) -> Option<&'a crate::route::RouteTarget> {
+    let allowed = state.dev_catch_all.get()?;
+    if !dev_host_allowed(allowed, host) {
+        return None;
+    }
+    routes.catch_all()
+}
+
+fn origin_host(origin: &str) -> Option<String> {
+    let url = reqwest::Url::parse(origin).ok()?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.path() != "/"
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    let host = url.host_str()?;
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Some(ip.to_string());
+    }
+    normalize_host(host).or_else(|| bracketed_ipv6_loopback(host))
+}
+
+fn dev_browser_request_forbidden(state: &IngressState, req: &Request) -> bool {
+    let Some(allowed_hosts) = state.dev_catch_all.get() else {
+        return false;
+    };
+    let Some(host) = ingress_request_host(state, req) else {
+        return false;
+    };
+
+    for value in req.headers().get_all("sec-fetch-site").iter() {
+        let Ok(text) = value.to_str() else {
+            return true;
+        };
+        match text.trim().to_ascii_lowercase().as_str() {
+            "cross-site" => return true,
+            "same-origin" | "same-site" | "none" => {}
+            _ => return true,
+        }
+    }
+
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    let Some(origin) = origins.next() else {
+        return false;
+    };
+    if origins.next().is_some() {
+        return true;
+    }
+    let Ok(origin) = origin.to_str() else {
+        return true;
+    };
+    let Some(origin_host) = origin_host(origin) else {
+        return true;
+    };
+    origin_host != host && !dev_host_allowed(allowed_hosts, &origin_host)
+}
+
 /// Build the immutable traffic-analytics dimensions for a routable
 /// request. This intentionally repeats the lightweight host/route lookup
 /// done by `proxy_inner`: it never influences routing, and an atomic route
@@ -1224,21 +1517,11 @@ fn traffic_exchange_for(
     peer: &SocketAddr,
     req: &Request,
 ) -> Option<Arc<crate::traffic::TrafficExchange>> {
-    let host_raw = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))?;
-    let host = normalize_host(&host_raw)?;
+    let host = ingress_request_host(state, req)?;
     let routes = state.routes.load();
-    let target = routes.lookup(&host).or_else(|| {
-        state
-            .dev_catch_all
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .then(|| routes.catch_all())
-            .flatten()
-    })?;
+    let target = routes
+        .lookup(&host)
+        .or_else(|| dev_catch_all_target(state, routes.as_ref(), &host))?;
     let collect_paths = target
         .as_worker()
         .is_some_and(|worker| worker.traffic_collect_paths);
@@ -1282,16 +1565,25 @@ async fn proxy(
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
-    let traffic = traffic_exchange_for(&state, &peer, &req);
+    let dev_forbidden = dev_browser_request_forbidden(&state, &req);
+    let traffic = if dev_forbidden {
+        None
+    } else {
+        traffic_exchange_for(&state, &peer, &req)
+    };
     if let Some(exchange) = &traffic {
         req.extensions_mut().insert(exchange.clone());
     }
-    let inner = std::panic::AssertUnwindSafe(proxy_inner(state, peer, req));
-    let result = match inner.catch_unwind().await {
-        Ok(result) => result,
-        Err(_) => {
-            tracing::error!("ingress handler panicked");
-            Err(IngressError::Internal)
+    let result = if dev_forbidden {
+        Err(IngressError::DevBrowserForbidden)
+    } else {
+        let inner = std::panic::AssertUnwindSafe(proxy_inner(state, peer, req));
+        match inner.catch_unwind().await {
+            Ok(result) => result,
+            Err(_) => {
+                tracing::error!("ingress handler panicked");
+                Err(IngressError::Internal)
+            }
         }
     };
     match result {
@@ -1370,9 +1662,12 @@ fn authorize_preview(
     req: &mut Request,
     binding: &PreviewBinding,
 ) -> Result<Option<String>, IngressError> {
+    // Re-loads (and re-validates) the key file when it rotated since
+    // the previous preview request, and fails closed when it no
+    // longer validates — a revoked key never keeps verifying.
     let key = state
         .preview_auth
-        .get()
+        .current_key()
         .ok_or(IngressError::PreviewForbidden("preview_auth_unconfigured"))?;
     let now = chrono::Utc::now().timestamp().max(0) as u64;
 
@@ -1451,24 +1746,11 @@ async fn proxy_inner(
     // which hyper maps into `uri.authority()` (no Host header is
     // synthesized). Per RFC 9110 §7.2 an explicit Host header wins
     // when both are present.
-    let host_raw = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
-        .ok_or(IngressError::BadHost)?;
-    let host = normalize_host(&host_raw).ok_or(IngressError::BadHost)?;
+    let host = ingress_request_host(&state, &req).ok_or(IngressError::BadHost)?;
     let routes = state.routes.load();
     let target = routes
         .lookup(&host)
-        .or_else(|| {
-            state
-                .dev_catch_all
-                .load(std::sync::atomic::Ordering::Relaxed)
-                .then(|| routes.catch_all())
-                .flatten()
-        })
+        .or_else(|| dev_catch_all_target(&state, routes.as_ref(), &host))
         .ok_or(IngressError::UnknownHost)?;
     let target = match target {
         crate::route::RouteTarget::Worker(w) => w,
@@ -1793,7 +2075,6 @@ async fn cache_store(
 ) -> Result<Response, IngressError> {
     use axum::http::header;
     let (mut parts, body) = resp.into_parts();
-    let policy = crate::wc::evaluate(req_headers, parts.status, &parts.headers, path);
     let bypass = |mut parts: axum::http::response::Parts, body: Body| {
         wc_metric("bypass");
         parts.headers.insert(
@@ -1804,6 +2085,12 @@ async fn cache_store(
         let body = if head { Body::empty() } else { body };
         Ok(Response::from_parts(parts, body))
     };
+    // Request-side no-store refuses the response before response evaluation
+    // and body buffering. `evaluate` also reports the bypass as a backstop.
+    if crate::wc::request_no_store(req_headers) {
+        return bypass(parts, body);
+    }
+    let policy = crate::wc::evaluate(req_headers, parts.status, &parts.headers, path);
     if policy.bypass {
         return bypass(parts, body);
     }
@@ -2406,7 +2693,9 @@ async fn proxy_container_inner(
             return Err(IngressError::PayloadTooLarge);
         }
     }
-    let socket = state.container_socket(target);
+    let Some(socket) = state.container_socket(target) else {
+        return Err(IngressError::ContainerUnavailable);
+    };
     // Fail fast (and cheaply) when the runner has not published the
     // port socket: the container is stopped / not yet started.
     if !socket.exists() {
@@ -3353,6 +3642,124 @@ mod platform_code_tests {
 }
 
 #[cfg(test)]
+mod preview_auth_rotation_tests {
+    //! Issue #685: the preview-token key file is the rotation mechanism.
+    //! A running host must stop trusting tokens minted under the old
+    //! key once the file is rewritten, and must fail closed (never keep
+    //! the stale key) when the file is deleted or stops validating.
+
+    use super::*;
+
+    fn key(seed: u8) -> preview_token::PreviewTokenKey {
+        preview_token::PreviewTokenKey::from_signing_seed(&[seed; 32])
+    }
+
+    fn write_key(path: &std::path::Path, key: &preview_token::PreviewTokenKey) {
+        of_securefs::atomic_write(path, key.to_hex().as_bytes(), 0o600).unwrap();
+    }
+
+    fn token_for(key: &preview_token::PreviewTokenKey) -> String {
+        key.mint("of_v", "w_1", 2_000)
+    }
+
+    fn verifies(auth: &PreviewAuth, token: &str) -> bool {
+        auth.current_key()
+            .is_some_and(|k| k.verify("of_v", "w_1", token, 1_000).is_ok())
+    }
+
+    #[test]
+    fn rotating_the_key_file_revokes_outstanding_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview-token.secret");
+        let old = key(3);
+        write_key(&path, &old);
+        let auth = PreviewAuth::default();
+        auth.set_file(path.clone(), old.clone());
+        let old_token = token_for(&old);
+        assert!(verifies(&auth, &old_token), "startup key verifies");
+
+        // Rotation (the `of-local` rewrite after a signing-key change):
+        // the old token stops verifying and the new key's tokens work,
+        // with no reinstall/restart of the verifier.
+        let new = key(9);
+        write_key(&path, &new);
+        assert!(
+            !verifies(&auth, &old_token),
+            "a token minted under the rotated-out key must be revoked"
+        );
+        let new_token = token_for(&new);
+        assert!(verifies(&auth, &new_token), "rotated-in key verifies");
+
+        // Deleted file: fail closed, never fall back to the last key.
+        std::fs::remove_file(&path).unwrap();
+        assert!(auth.current_key().is_none());
+        assert!(!verifies(&auth, &new_token));
+
+        // Restoring a valid file re-enables previews on the next request.
+        write_key(&path, &new);
+        assert!(verifies(&auth, &new_token));
+
+        // Malformed replacement: fail closed as well.
+        of_securefs::atomic_write(&path, b"not-a-key", 0o600).unwrap();
+        assert!(auth.current_key().is_none());
+        assert!(!verifies(&auth, &new_token));
+
+        // World-readable replacement: fail closed; fixing the mode
+        // (a fingerprint change) re-enables previews.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            write_key(&path, &new);
+            assert!(verifies(&auth, &new_token));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(auth.current_key().is_none(), "0644 key must be refused");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(verifies(&auth, &new_token));
+        }
+    }
+
+    #[test]
+    fn a_rotation_before_install_is_not_masked_by_the_startup_key() {
+        // The host reads the key at startup, then waits for the initial
+        // snapshot before installing it. A rotation inside that window
+        // must win: the stale startup key must not be paired with the
+        // rotated file's fingerprint.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preview-token.secret");
+        let old = key(4);
+        write_key(&path, &old);
+        let new = key(5);
+        write_key(&path, &new);
+        let auth = PreviewAuth::default();
+        auth.set_file(path.clone(), old.clone());
+        assert!(
+            !verifies(&auth, &token_for(&old)),
+            "the rotated-out startup key must not verify"
+        );
+        assert!(
+            verifies(&auth, &token_for(&new)),
+            "the rotated-in key verifies"
+        );
+    }
+
+    #[test]
+    fn a_static_key_can_be_replaced_and_cleared() {
+        // Regression shape of the old OnceLock: a later install must
+        // take effect, not be silently ignored.
+        let old = key(3);
+        let new = key(9);
+        let auth = PreviewAuth::default();
+        auth.set_static(Some(old.clone()));
+        assert!(verifies(&auth, &token_for(&old)));
+        auth.set_static(Some(new.clone()));
+        assert!(!verifies(&auth, &token_for(&old)));
+        assert!(verifies(&auth, &token_for(&new)));
+        auth.set_static(None);
+        assert!(auth.current_key().is_none());
+    }
+}
+
+#[cfg(test)]
 mod cf_blob_tests {
     //! MIG-10: cfBlob / trusted CF metadata — forgery, trust gating,
     //! field validation, and the clientPid guarantee.
@@ -4077,8 +4484,32 @@ mod ws_tests {
         );
         assert_eq!(
             st.container_socket(&ctr_target()),
-            std::path::PathBuf::from("/run/openflare/containers/team-a/ctr-1/http.sock")
+            Some(std::path::PathBuf::from(
+                "/run/openflare/containers/team-a/ctr-1/http.sock"
+            ))
         );
+    }
+
+    #[test]
+    fn container_socket_rejects_path_components() {
+        let st = IngressState::new(
+            crate::supervisor::TenantRegistry::new(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+            1024,
+        );
+        for bad in [".", ".."] {
+            let mut target = ctr_target();
+            target.tenant_id = bad.into();
+            assert_eq!(st.container_socket(&target), None, "tenant {bad}");
+
+            let mut target = ctr_target();
+            target.container_id = bad.into();
+            assert_eq!(st.container_socket(&target), None, "container {bad}");
+        }
+        let mut target = ctr_target();
+        target.port_name = "../http".into();
+        assert_eq!(st.container_socket(&target), None, "traversal port");
     }
 
     /// A container whose runner socket is missing is a typed 503 —

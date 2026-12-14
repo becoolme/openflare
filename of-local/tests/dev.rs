@@ -28,22 +28,41 @@ fn require_stack() -> Option<(PathBuf, PathBuf, PathBuf, PathBuf)> {
     Some((host, provider, sql, stub))
 }
 
-fn ephemeral() -> String {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string()
+/// Let `of dev` pick the ingress port itself: it holds every probe
+/// listener until the child handoff, so parallel sessions cannot draw
+/// the same number (issue #694). A port picked here, before `start`,
+/// would bypass that reservation.
+fn ephemeral_listen() -> String {
+    "127.0.0.1:0".to_string()
 }
 
-/// Blocking GET with a fixed Host header → (status, body).
-fn http_get(addr: &str, host: &str, path: &str) -> Option<(u16, String)> {
-    let mut s = TcpStream::connect(&addr).ok()?;
-    s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
-    let req = format!("GET {path} HTTP/1.0\r\nhost: {host}\r\nconnection: close\r\n\r\n");
-    s.write_all(req.as_bytes()).ok()?;
+/// Blocking GET with a fixed Host header → (status, body). The error
+/// names the failing step and the io error, so a refused or reset
+/// connection is diagnosable from the CI log.
+fn http_get(addr: &str, host: &str, path: &str) -> Result<(u16, String), String> {
+    http_get_with_headers(addr, host, path, &[])
+}
+
+/// Blocking GET with additional request headers → (status, body).
+fn http_get_with_headers(
+    addr: &str,
+    host: &str,
+    path: &str,
+    extra_headers: &[(&str, &str)],
+) -> Result<(u16, String), String> {
+    let mut s = TcpStream::connect(addr).map_err(|e| format!("connect {addr}: {e}"))?;
+    s.set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| format!("set_read_timeout: {e}"))?;
+    let mut req = format!("GET {path} HTTP/1.0\r\nhost: {host}\r\n");
+    for (name, value) in extra_headers {
+        req.push_str(&format!("{name}: {value}\r\n"));
+    }
+    req.push_str("connection: close\r\n\r\n");
+    s.write_all(req.as_bytes())
+        .map_err(|e| format!("write to {addr}: {e}"))?;
     let mut buf = Vec::new();
-    s.read_to_end(&mut buf).ok()?;
+    s.read_to_end(&mut buf)
+        .map_err(|e| format!("read from {addr}: {e}"))?;
     let text = String::from_utf8_lossy(&buf).to_string();
     let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
     let status = head
@@ -52,7 +71,7 @@ fn http_get(addr: &str, host: &str, path: &str) -> Option<(u16, String)> {
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    Some((status, body.to_string()))
+    Ok((status, body.to_string()))
 }
 
 fn state_revision(root: &Path) -> u64 {
@@ -61,6 +80,23 @@ fn state_revision(root: &Path) -> u64 {
         .ok()
         .and_then(|v| v["revision"].as_u64())
         .unwrap_or(0)
+}
+
+/// Poll `root`'s state revision until it moves past `before`, or fail
+/// after `timeout`.
+async fn wait_revision_past(root: &Path, before: u64, timeout: Duration, what: &str) -> u64 {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rev = state_revision(root);
+        if rev > before {
+            return rev;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{what}: revision still {rev} after {timeout:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn worker_fixture(dir: &Path, version: u8) {
@@ -119,7 +155,7 @@ async fn dev_start_request_redeploy_cleanup() {
     // resolve_workerd(--stub) checks OF_STUB_WORKERD first — the
     // test binary's exe dir is target/debug/deps, not target/debug.
     std::env::set_var("OF_STUB_WORKERD", &stub);
-    let listen = ephemeral();
+    let listen = ephemeral_listen();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let session = of_local::dev::start(of_local::dev::DevOptions {
         worker_dir: worker_dir.clone(),
@@ -156,7 +192,8 @@ async fn dev_start_request_redeploy_cleanup() {
         .any(|l| l.contains("MARKER")));
     assert_eq!(session.summary.runtime, "of-stub-workerd");
 
-    // Catch-all: ANY Host (incl. localhost) routes to the worker.
+    // Catch-all: the explicit loopback allow-list routes to the worker;
+    // arbitrary Hosts and cross-site browser requests fail closed.
     let addr = session
         .summary
         .url
@@ -165,8 +202,23 @@ async fn dev_start_request_redeploy_cleanup() {
     let (st, body) = http_get(&addr, "localhost", "/").expect("ingress request");
     assert_eq!(st, 200, "catch-all request must route: {body}");
     assert!(body.contains("stub ok"), "stub runtime serving: {body}");
-    let (st, _) = http_get(&addr, "anything.example.com", "/").expect("ingress request");
-    assert_eq!(st, 200, "arbitrary host routes under devCatchAll");
+    let (st, body) = http_get(&addr, "anything.example.com", "/").expect("ingress request");
+    assert_eq!(st, 404, "arbitrary host must not route: {body}");
+    assert!(
+        body.contains("unknown_host"),
+        "arbitrary host failure: {body}"
+    );
+    let (st, body) =
+        http_get_with_headers(&addr, "localhost", "/", &[("sec-fetch-site", "cross-site")])
+            .expect("ingress request");
+    assert_eq!(
+        st, 403,
+        "cross-site browser request must be refused: {body}"
+    );
+    assert!(
+        body.contains("dev_browser_forbidden"),
+        "cross-site failure: {body}"
+    );
 
     // .dev.vars merged into vars.json (var ref + value materialized).
     let vars: serde_json::Value = serde_json::from_slice(
@@ -183,16 +235,17 @@ async fn dev_start_request_redeploy_cleanup() {
     );
 
     // File change → watch → redeploy → revision bump.
+    // `start` snapshots the watch baseline before it returns, so an
+    // edit made right now is a change the watcher must act on.
     let rev_before = state_revision(&base.path().join("proj/.of"));
     worker_fixture(&worker_dir, 2);
-    let deadline = Instant::now() + Duration::from_secs(30);
-    loop {
-        if state_revision(&base.path().join("proj/.of")) > rev_before {
-            break;
-        }
-        assert!(Instant::now() < deadline, "watch redeploy never fired");
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
+    wait_revision_past(
+        &base.path().join("proj/.of"),
+        rev_before,
+        Duration::from_secs(60),
+        "watch redeploy never fired",
+    )
+    .await;
 
     // Graceful shutdown: session ends, all listeners close.
     session.shutdown();
@@ -256,7 +309,7 @@ async fn dev_no_watch_never_redeploys() {
     let session = of_local::dev::start(of_local::dev::DevOptions {
         worker_dir: worker_dir.clone(),
         env_name: None,
-        listen: Some(ephemeral()),
+        listen: Some(ephemeral_listen()),
         no_watch: true,
         workerd: None,
         stub: true,
@@ -275,15 +328,28 @@ async fn dev_no_watch_never_redeploys() {
     })
     .await
     .expect("dev start");
-    let rev_before = state_revision(&base.path().join("proj/.of"));
-    worker_fixture(&worker_dir, 9);
-    // Generous window — a (broken) watcher would fire well inside it.
-    tokio::time::sleep(Duration::from_millis(1600)).await;
-    assert_eq!(
-        state_revision(&base.path().join("proj/.of")),
-        rev_before,
-        "--no-watch must not redeploy"
+    // `start` returns only after the first deploy has written its
+    // revision, so this baseline cannot move on its own.
+    let state = base.path().join("proj/.of");
+    let rev_before = state_revision(&state);
+    assert!(
+        rev_before > 0,
+        "first deploy must have landed before start returns"
     );
+    worker_fixture(&worker_dir, 9);
+    // A negative check needs an observation window: about three watcher
+    // cycles (250ms poll + 300ms debounce). Polling fails as soon as a
+    // broken watcher redeploys. Nothing else bumps the revision, so a
+    // slow runner can only make this pass vacuously, never fail it.
+    let quiet_until = Instant::now() + Duration::from_millis(1600);
+    while Instant::now() < quiet_until {
+        assert_eq!(
+            state_revision(&state),
+            rev_before,
+            "--no-watch must not redeploy"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     session.shutdown();
     let res = tokio::time::timeout(Duration::from_secs(30), session.wait())
         .await
@@ -336,7 +402,7 @@ async fn dev_real_workerd_runs_new_code_after_redeploy() {
     let worker_dir = base.path().join("proj");
     worker_fixture(&worker_dir, 1);
 
-    let listen = ephemeral();
+    let listen = ephemeral_listen();
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
     let session = of_local::dev::start(of_local::dev::DevOptions {
         worker_dir: worker_dir.clone(),
@@ -371,7 +437,7 @@ async fn dev_real_workerd_runs_new_code_after_redeploy() {
 
     async fn wait_body(addr: &str, expected: &str) -> bool {
         for _ in 0..400 {
-            if let Some((200, body)) = http_get(addr, "localhost", "/") {
+            if let Ok((200, body)) = http_get(addr, "localhost", "/") {
                 if body.contains(expected) {
                     return true;
                 }
@@ -452,9 +518,14 @@ async fn dev_test_mode_temp_roots_parallel_and_cleanup() {
         }
     };
 
-    let first = start_test_session(host.clone(), provider.clone(), sql.clone())
-        .await
-        .expect("first test-mode session");
+    // Both sessions start concurrently: the port allocator must hand
+    // out disjoint listener addresses even when the two boots overlap.
+    let (first, second) = tokio::join!(
+        start_test_session(host.clone(), provider.clone(), sql.clone()),
+        start_test_session(host, provider, sql)
+    );
+    let first = first.expect("first test-mode session");
+    let second = second.expect("second test-mode session");
     let first_root = first.summary.root.clone();
     let first_url = first.summary.url.clone();
     assert!(
@@ -471,15 +542,21 @@ async fn dev_test_mode_temp_roots_parallel_and_cleanup() {
         .expect("ephemeral port in url");
     assert_ne!(port, 0, "test-mode url must name a real port");
 
-    let (st, body) = http_get(&first_addr, "localhost", "/").expect("ingress request");
+    let (st, body) = http_get(&first_addr, "localhost", "/").expect("first ingress request");
     assert_eq!(st, 200, "test-mode session must serve: {body}");
 
-    // A second server in parallel: distinct port and root.
-    let second = start_test_session(host, provider, sql)
-        .await
-        .expect("second test-mode session");
+    // The two sessions must not share the ingress or the host control
+    // listener (the #694 collision showed up on control).
     assert_ne!(second.summary.url, first_url);
+    assert_ne!(second.summary.control_base, first.summary.control_base);
     assert_ne!(second.summary.root, first_root);
+
+    // `start` returning means serving, for the second session too.
+    // Check it before touching the first, so a bad second boot is not
+    // misreported as damage from the first session's shutdown.
+    let second_addr = second.summary.url.trim_start_matches("http://").to_string();
+    let (st, body) = http_get(&second_addr, "localhost", "/").expect("second ingress request");
+    assert_eq!(st, 200, "second test-mode session must serve: {body}");
 
     // Shutting the first down removes only its root.
     first.shutdown();
@@ -492,7 +569,6 @@ async fn dev_test_mode_temp_roots_parallel_and_cleanup() {
         TcpStream::connect(&first_addr).is_err(),
         "first ingress must be closed after shutdown"
     );
-    let second_addr = second.summary.url.trim_start_matches("http://").to_string();
     let (st, _) = http_get(&second_addr, "localhost", "/").expect("second still serving");
     assert_eq!(st, 200, "second server unaffected by first shutdown");
 
@@ -633,52 +709,73 @@ async fn dev_test_cli_ready_line_fetch_sigterm() {
             }
         }
     });
-    // Drain stderr into a buffer for failure diagnostics.
-    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    // Drain stderr line by line into a shared buffer, so a failure
+    // while the child is still alive can show what it printed so far.
+    let stderr_pipe = child.stderr.take().expect("piped stderr");
     let stderr_buf = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
     {
         let buf = stderr_buf.clone();
         std::thread::spawn(move || {
-            let mut text = String::new();
-            let _ = stderr_pipe.read_to_string(&mut text);
-            *buf.lock().unwrap() = text;
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stderr_pipe).lines() {
+                let Ok(line) = line else { break };
+                let mut b = buf.lock().unwrap_or_else(|e| e.into_inner());
+                b.push_str(&line);
+                b.push('\n');
+            }
         });
     }
+    let stderr_text =
+        |buf: &std::sync::Mutex<String>| buf.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
-    let deadline = Instant::now() + Duration::from_secs(120);
+    // Wait for the ready line, the child's exit, or the deadline. The
+    // child bounds its own boot (launch gate and `/readyz` timeouts)
+    // and exits with an error when one expires, so the deadline here is
+    // only a backstop for a hung child and sits above those bounds.
+    let ready_timeout = Duration::from_secs(300);
+    let deadline = Instant::now() + ready_timeout;
     let mut ready: Option<serde_json::Value> = None;
-    while Instant::now() < deadline {
-        let remaining = deadline - Instant::now();
+    while ready.is_none() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let _ = child.kill();
+            panic!(
+                "no ready line within {ready_timeout:?}; stderr: {}",
+                stderr_text(&stderr_buf)
+            );
+        }
         match rx.recv_timeout(remaining.min(Duration::from_secs(2))) {
             Ok(line) => {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
-                    if v["ready"] == serde_json::json!(true) {
-                        ready = Some(v);
-                        break;
-                    }
-                }
                 // Non-ready stdout lines before the ready line are
                 // tolerated (early JSON log records); the JS client
                 // uses the same rule.
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) {
+                    if v["ready"] == serde_json::json!(true) {
+                        ready = Some(v);
+                    }
+                }
             }
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 if let Some(status) = child.try_wait().expect("try_wait") {
                     panic!(
                         "of dev --test exited {status} before ready; stderr: {}",
-                        stderr_buf.lock().unwrap()
+                        stderr_text(&stderr_buf)
                     );
                 }
             }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                // stdout closed without a ready line: the child is
+                // exiting. Report its status rather than timing out.
+                let _ = child.kill();
+                let status = child.wait().expect("wait");
+                panic!(
+                    "of dev --test closed stdout before ready (exit {status}); stderr: {}",
+                    stderr_text(&stderr_buf)
+                );
+            }
         }
     }
-    let ready = ready.unwrap_or_else(|| {
-        let _ = child.kill();
-        panic!(
-            "no ready line within deadline; stderr: {}",
-            stderr_buf.lock().unwrap()
-        )
-    });
+    let ready = ready.expect("ready line");
     let url = ready["url"].as_str().expect("ready url").to_string();
     let addr = url.trim_start_matches("http://").to_string();
     assert!(
@@ -719,7 +816,7 @@ async fn dev_test_cli_ready_line_fetch_sigterm() {
         assert!(
             Instant::now() < deadline,
             "of dev --test must exit within 30s of SIGTERM; stderr: {}",
-            stderr_buf.lock().unwrap()
+            stderr_text(&stderr_buf)
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     };

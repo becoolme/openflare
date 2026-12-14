@@ -664,8 +664,9 @@ impl CellController {
     /// `ready && loaded_revision == target && loaded_digest ==
     /// payloadDigest`; delivery alone never suffices.
     /// MIG-1: `tenant_failures` aggregates every probe's tenant-level
-    /// diagnostics (bounded + sanitized at the channel) — a ready pod
-    /// can carry them.
+    /// diagnostics (bounded + charset-sanitized at the channel, then
+    /// scoped here to the pod's assigned tenants) — a ready pod can
+    /// carry them.
     async fn converge(
         &self,
         verified: &Verified<ComputeDesired>,
@@ -803,11 +804,14 @@ impl CellController {
         // map so a later probe tick can distinguish "proven clear"
         // from "not proven this tick".
         let mut confirmed: Vec<(String, Vec<TenantFailure>)> = Vec::new();
-        for (pod_id, _assignment) in &table {
+        for (pod_id, assignment) in &table {
             if failed.contains(pod_id) {
                 continue;
             }
-            match self.deps.channel.probe(pod_id).await {
+            let probed = self.deps.channel.probe(pod_id).await.map(|result| {
+                crate::pod::filter_probe_failures_for_assignment(result, Some(assignment))
+            });
+            match probed {
                 Ok(result)
                     if result.ready
                         && result.loaded_revision == Some(verified.revision)
@@ -1442,12 +1446,12 @@ impl CellController {
     /// `serving` on a ready pod and `restoring` otherwise. An
     /// unreachable pod contributes nothing (status unknown, never
     /// guessed).
-    fn refresh_takeover(&self, results: &[(String, Result<PodProbeResult, crate::pod::PodError>)]) {
+    fn refresh_takeover(
+        &self,
+        results: &[(String, Result<PodProbeResult, crate::pod::PodError>)],
+        assignments: &BTreeMap<String, PodAssignment>,
+    ) {
         use crate::pod_exclusion::{classify_failure_detail, merge_takeover, TakeoverStatus};
-        let assignments = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.assignments.clone()
-        };
         let mut next: std::collections::BTreeMap<String, TakeoverStatus> = Default::default();
         for (pod_id, result) in results {
             let Ok(probe) = result else { continue };
@@ -1481,19 +1485,25 @@ impl CellController {
     pub async fn probe_tick(&self, now: DateTime<Utc>) {
         // MIG-6: only pods that PROVED they loaded the current revision
         // may attribute tenant failures to it — same rule as `converge`.
-        let current = {
+        let (current, assignments) = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state
-                .applied
-                .as_ref()
-                .map(|a| (a.desired.revision, a.payload_digest.clone()))
+            (
+                state
+                    .applied
+                    .as_ref()
+                    .map(|a| (a.desired.revision, a.payload_digest.clone())),
+                state.assignments.clone(),
+            )
         };
         let pod_ids = self.deps.channel.pods();
         let mut results = Vec::with_capacity(pod_ids.len());
         for pod_id in &pod_ids {
-            results.push((pod_id.clone(), self.deps.channel.probe(pod_id).await));
+            let probed = self.deps.channel.probe(pod_id).await.map(|result| {
+                crate::pod::filter_probe_failures_for_assignment(result, assignments.get(pod_id))
+            });
+            results.push((pod_id.clone(), probed));
         }
-        self.refresh_takeover(&results);
+        self.refresh_takeover(&results, &assignments);
         // `Some(set)` = the pod PROVED the applied revision this tick
         // (its fresh failure set is authoritative); `None` = the pod
         // is unobservable — probe error, not-ready, or still on an

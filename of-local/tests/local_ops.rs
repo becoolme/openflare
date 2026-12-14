@@ -704,6 +704,100 @@ fn t21_assets_dir_deploys_and_materializes_manifest() {
     local.deploy(&second, &DeployOverrides::default()).unwrap();
 }
 
+/// Regression for becoolme/openflare#536: a deploy whose assets root is
+/// the project (or a hidden directory) must never publish `.git` or the
+/// local `.of` key material. The request fails closed for an explicitly
+/// hidden root and the visible-file scan skips hidden subtrees.
+#[test]
+fn t21_assets_never_publish_git_or_of_state() {
+    let root = root();
+    let local = init(&root);
+    let dir = worker_dir(&root, "leak");
+    std::fs::create_dir_all(dir.join(".git/objects")).unwrap();
+    std::fs::create_dir_all(dir.join(".of/keys")).unwrap();
+    std::fs::create_dir_all(dir.join("site")).unwrap();
+    std::fs::write(dir.join(".git/config"), b"[remote] url = secret").unwrap();
+    std::fs::write(dir.join(".of/keys/signing.seed"), b"ED25519-SEED").unwrap();
+    std::fs::write(dir.join("site/index.html"), b"<h1>home</h1>").unwrap();
+    std::fs::write(
+        dir.join("of.toml"),
+        "name = \"leak\"\nmainModule = \"main.js\"\n\
+         compatibilityDate = \"2024-09-25\"\n\
+         [assets]\ndir = \".\"\n",
+    )
+    .unwrap();
+    local.deploy(&dir, &DeployOverrides::default()).unwrap();
+
+    let store = of_provider::assets::AssetStore::open(
+        &of_local::layout::provider_dir(&root)
+            .join("data")
+            .join("assets"),
+    )
+    .unwrap();
+    let raw = std::fs::read(of_local::layout::desired_dir(&root).join("envelope.json")).unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    let digest = doc["payload"]["tenants"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|t| t["workers"].as_array().unwrap().iter())
+        .flat_map(|w| w["bindings"].as_array().unwrap().iter())
+        .find_map(|b| {
+            (b["type"].as_str() == Some("assets"))
+                .then(|| b["manifestDigest"].as_str().unwrap().to_string())
+        })
+        .expect("assets binding must be in desired");
+    let manifest = store
+        .manifest("local", &digest)
+        .unwrap()
+        .expect("manifest stored");
+    for file in &manifest.files {
+        assert!(
+            !file.path.split('/').any(|c| c.starts_with('.')),
+            "hidden path published: {}",
+            file.path
+        );
+    }
+    assert!(
+        manifest.files.iter().any(|f| f.path == "/site/index.html"),
+        "visible assets still deploy"
+    );
+    let mut checked = 0;
+    for file in &manifest.files {
+        let Some(object) = store.object("local", file).unwrap() else {
+            continue;
+        };
+        checked += 1;
+        assert!(
+            !object
+                .windows(b"ED25519-SEED".len())
+                .any(|w| w == b"ED25519-SEED"),
+            "deploy signing seed must never be stored as an asset"
+        );
+    }
+    assert!(checked > 0, "asset objects were read back");
+
+    for hidden in [".git", ".of"] {
+        let w = worker_dir(&root, &format!("leak-{hidden}"));
+        std::fs::create_dir_all(w.join(hidden).join("keys")).unwrap();
+        std::fs::write(w.join(hidden).join("keys/signing.seed"), b"ED25519-SEED").unwrap();
+        std::fs::write(
+            w.join("of.toml"),
+            format!(
+                "name = \"leak-{hidden}\"\nmainModule = \"main.js\"\n\
+                 compatibilityDate = \"2024-09-25\"\n\
+                 [assets]\ndir = \"{hidden}\"\n"
+            ),
+        )
+        .unwrap();
+        let err = local.deploy(&w, &DeployOverrides::default());
+        assert!(
+            matches!(err, Err(LocalError::Worker("assets dir hidden"))),
+            "assets dir {hidden} must be refused as hidden: {err:?}"
+        );
+    }
+}
+
 #[test]
 fn t21_assets_rejects_traversal_outside_dir() {
     let root = root();
@@ -820,7 +914,8 @@ fn pack_wrangler_hyperdrive_and_ratelimits_into_bindings() {
             _ => None,
         })
         .expect("hyperdrive binding");
-    let binding_id = "ofhd:tenant-a:DB";
+    let worker_id = of_local::worker_pkg::worker_id_for_name("hd-rl-worker");
+    let binding_id = format!("ofhd:tenant-a:{worker_id}:DB");
     let digest = hex::encode(sha2::Sha256::digest(binding_id.as_bytes()));
     assert_eq!(hyperdrive.binding_id, binding_id);
     assert_eq!(
@@ -830,6 +925,28 @@ fn pack_wrangler_hyperdrive_and_ratelimits_into_bindings() {
     assert_eq!(hyperdrive.credential_ref, "ofpgcred:tenant-prod");
     assert_eq!(hyperdrive.permissions.read, true);
     assert_eq!(hyperdrive.permissions.write, true);
+
+    let other_overrides = DeployOverrides {
+        name: Some("hd-rl-other".into()),
+        ..Default::default()
+    };
+    let other_pkg =
+        of_local::pack_with_resolver(&dir, &other_overrides, "tenant-a", &|_| None).unwrap();
+    let other_hyperdrive = other_pkg
+        .bindings
+        .iter()
+        .find_map(|binding| match binding {
+            BindingDesired::Hyperdrive(value) => Some(value),
+            _ => None,
+        })
+        .expect("other hyperdrive binding");
+    let other_worker_id = of_local::worker_pkg::worker_id_for_name("hd-rl-other");
+    assert_eq!(
+        other_hyperdrive.binding_id,
+        format!("ofhd:tenant-a:{other_worker_id}:DB")
+    );
+    assert_ne!(hyperdrive.binding_id, other_hyperdrive.binding_id);
+    assert_ne!(hyperdrive.synthetic_host, other_hyperdrive.synthetic_host);
 
     let limiter = pkg
         .bindings

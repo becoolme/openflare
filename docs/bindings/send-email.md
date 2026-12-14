@@ -93,6 +93,13 @@ export default {
   every send — a `to`/`cc`/`bcc` address outside the list →
   `E_RECIPIENT_NOT_ALLOWED`; a `from` outside the sender list →
   `E_SENDER_NOT_VERIFIED`.
+- Display names are emitted as RFC 5322 mailboxes (`Name <addr>`). A
+  name that is not a bare run of atoms is quoted and escaped, so
+  address-special characters (`<`, `>`, `,`, `"`, `@`) stay literal
+  display text: a name can never add a recipient or replace the
+  allowlisted sender address. Non-ASCII names stay UTF-8 inside the
+  quotes for the JSON backends; the SMTP backend uses RFC 2047 encoded
+  words instead.
 
 ## Limits
 

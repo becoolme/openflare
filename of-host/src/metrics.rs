@@ -732,6 +732,10 @@ fn declare_all(r: &Registry) {
         "of_host_wf_storage_reclaim_failed_total",
         "Reclaim attempts that failed (tombstone kept for the next safe        point).",
     );
+    r.declare_counter(
+        "of_host_wf_storage_delete_rejected_total",
+        "Workflow-instance DELETEs refused before writing a tombstone (tenant tombstone quota, by reason).",
+    );
 }
 
 // ================= per-worker request accounting =================

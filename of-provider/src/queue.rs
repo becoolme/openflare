@@ -55,6 +55,11 @@ struct SendMsg<'a> {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SendReq<'a> {
+    /// Authorized tenant from the binding context; of-sql binds the queue to
+    /// it and rejects a later cross-tenant write. Absent on the pure wire
+    /// helper; the HTTP handler fills it from the verified context.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    owner_tenant: Option<&'a str>,
     messages: Vec<SendMsg<'a>>,
 }
 
@@ -192,6 +197,7 @@ pub fn producer_message(
     let content_type = parse_msg_fmt(headers).map_err(|m| (400u16, m))?;
     let delay = parse_delay(headers).map_err(|m| (400u16, m))?.unwrap_or(0);
     Ok(serde_json::to_value(SendReq {
+        owner_tenant: None,
         messages: vec![SendMsg {
             id: queue_message_id(),
             body: hex::encode(body),
@@ -299,7 +305,11 @@ pub fn producer_batch(
             format!("batch size of {total} bytes exceeds limit of {QUEUE_BATCH_MAX_BYTES}"),
         ));
     }
-    Ok(serde_json::to_value(SendReq { messages: msgs }).unwrap())
+    Ok(serde_json::to_value(SendReq {
+        owner_tenant: None,
+        messages: msgs,
+    })
+    .unwrap())
 }
 
 fn base64_decode(s: &str) -> Result<Vec<u8>, ()> {

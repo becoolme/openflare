@@ -52,7 +52,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of containers build-env set` | `--profile <value>` `--secret` |
 | `of containers builds` | `--limit <value>` `--profile <value>` |
 | `of containers builds logs` | `--follow` `--profile <value>` |
-| `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret <value>` `--var <value>` `--volume <value>` |
+| `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret-file <value>` `--var <value>` `--volume <value>` |
 | `of containers delete` (destructive) | `--profile <value>` `--purge-volumes` `--yes` |
 | `of containers deployments` | `--profile <value>` |
 | `of containers info` | `--profile <value>` |
@@ -769,9 +769,11 @@ Control-plane Hyperdrive deploys resolve `database_tenant` as a plane
 Hyperdrive resource name or server-minted id in the deploy team/cell. The
 resource must have credentials configured; deploy fails before worker/version
 creation otherwise. `of hyperdrive list|create|get|credential|delete` manages
-those rows. `--origin` must be a credentialless `postgres://host[:port]/db` without query or fragment
-URL, passwords are read only from stdin, and delete is rejected while a
-version references the resource. See
+those rows. `--origin` must be a credentialless `postgres://host[:port]/db`
+URL without a fragment; the only accepted query parameters are `sslmode`
+(`require`, `verify-ca` or `verify-full`) and percent-encoded PEM
+`sslrootcert`, passwords are read only from stdin, and delete is rejected
+while a version references the resource. See
 [Hyperdrive](bindings/hyperdrive.md#control-plane-deploy-and-resource-management).
 
 Control-plane PG deploys resolve the wrangler `id` as a plane PG tenant
@@ -807,6 +809,11 @@ replayed by deploy because the plane's class rows are worker-scoped mutable
 lifecycle state; those configurations fail explicitly rather than being dropped
 or partially applied. Removing a migration from config never deletes the class
 row. Deploy output reports `durableObjectClassesDeclared`.
+
+Control-plane container creation reads secret values with
+`--secret-file <path|->` in dotenv `KEY=VALUE` form. The legacy `--secret`
+argv form is rejected before any create request, and parse or validation
+errors do not include secret values.
 
 Control-plane container build variables and build secrets are managed with
 `of containers build-env list|set|delete`. `list` prints public values and

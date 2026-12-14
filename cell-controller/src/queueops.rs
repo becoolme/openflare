@@ -170,7 +170,11 @@ impl QueueOpsExecutor {
             }));
         }
         let body = serde_json::json!({ "messages": msgs });
-        match self.sql.send_for_op(&op.resource_key, &body).await {
+        match self
+            .sql
+            .send_for_op(&op.resource_key, &body, &p.tenant_id)
+            .await
+        {
             Ok(()) => CellOpAck {
                 seq: op.seq,
                 status: "DONE",
@@ -204,6 +208,7 @@ mod tests {
             worker_id: String::new(),
             resource_key: "q-physical".into(),
             payload,
+            tenant_id: None,
             expires_at: None,
         }
     }

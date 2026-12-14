@@ -171,6 +171,7 @@ fn op(id: &str, seq: i64, kind: D1OpKind, db: &str, payload: serde_json::Value) 
         kind,
         database_id: db.to_string(),
         payload,
+        tenant_id: Some("tenant-a".to_string()),
         expires_at: None,
     }
 }
@@ -305,4 +306,31 @@ async fn import_payload_validation_is_strict() {
         let import_op = op("op-badimp", 500, D1OpKind::Import, DB2, payload);
         assert!(exec.transfer_import(&import_op).await.is_err());
     }
+}
+
+#[tokio::test]
+async fn transfer_ops_require_control_plane_tenant_attribution() {
+    let tmp = TempDir::new().unwrap();
+    // Neither endpoint is contacted: tenant validation must fail before any
+    // artifact download/upload or of-sql submission.
+    let plane = Arc::new(
+        D1TransferPlane::new("http://127.0.0.1:9", "cell-1", "token".into(), Duration::from_secs(1))
+            .unwrap(),
+    );
+    let exec = make_executor("http://127.0.0.1:9", &tmp, plane);
+    let mut export_op = op("op-no-tenant", 600, D1OpKind::Export, DB1, serde_json::json!({}));
+    export_op.tenant_id = None;
+    let err = exec.transfer_export(&export_op).await.unwrap_err();
+    assert!(err.contains("tenantId"), "{err}");
+
+    let mut import_op = op(
+        "op-no-tenant-import",
+        601,
+        D1OpKind::Import,
+        DB1,
+        serde_json::json!({"assetId": "x", "sha256": "a".repeat(64), "bytes": 1}),
+    );
+    import_op.tenant_id = None;
+    let err = exec.transfer_import(&import_op).await.unwrap_err();
+    assert!(err.contains("tenantId"), "{err}");
 }

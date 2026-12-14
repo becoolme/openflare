@@ -339,13 +339,104 @@ pub fn module_file(root: &Path, spec: &str) -> Option<PathBuf> {
 /// Bumped whenever the on-disk layout or validity rules of the cache
 /// change, so a tree written by an older `of` is never reused (the
 /// content hash alone only covers the vendored bytes).
-const CACHE_LAYOUT: u32 = 2;
+const CACHE_LAYOUT: u32 = 3;
+
+/// Effective uid used to scope the cache directory to one user.
+#[cfg(unix)]
+fn effective_uid() -> u32 {
+    // SAFETY: geteuid(2) takes no arguments, cannot fail, and is safe
+    // to call from any thread; it only reads the process uid.
+    unsafe { libc::geteuid() }
+}
+
+#[cfg(not(unix))]
+fn effective_uid() -> u32 {
+    0
+}
 
 /// Directory holding `node_modules/{unenv,@cloudflare/unenv-preset,pathe}`
 /// — the embedded runtime, written once per content hash (temp dir +
 /// rename, so concurrent helpers never see a partial tree).
+///
+/// The base is scoped to the effective uid and created `0700`, so a
+/// local user who shares `$TMPDIR` cannot plant a symlink or a tree in
+/// the path we later trust.
 pub fn vendor_root() -> Result<PathBuf, String> {
-    materialize(&std::env::temp_dir().join("openflare")).map_err(|e| format!("unenv cache: {e}"))
+    let base = std::env::temp_dir().join(format!("openflare-{}", effective_uid()));
+    materialize(&base).map_err(|e| format!("unenv cache: {e}"))
+}
+
+/// Creates `base` with mode `0700` when missing and verifies that it is
+/// a real directory owned by the current user. A pre-existing symlink is
+/// rejected instead of followed into attacker-chosen territory.
+fn ensure_private_base(base: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new().mode(0o700).create(base) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+        verify_private_dir(base, effective_uid())
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir_all(base)?;
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn verify_private_dir(dir: &Path, uid: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!("{} is not a directory owned by uid {uid}", dir.display()),
+        ));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
+/// True when `dir` is a real directory owned by the current user. Used
+/// on the lock-free fast path so a planted symlink is never canonicalized
+/// into the module root.
+fn is_private_dir(dir: &Path) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != effective_uid() {
+            return false;
+        }
+    }
+    true
+}
+
+/// True when `path` is a regular file (not a symlink) of `len` bytes,
+/// owned by the current user on Unix.
+fn is_private_file(path: &Path, len: u64) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() != len {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != effective_uid() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Ensures `base/of-unenv-v{layout}-{hash}` holds a complete copy of the
@@ -353,14 +444,15 @@ pub fn vendor_root() -> Result<PathBuf, String> {
 ///
 /// The tree lives under `$TMPDIR`, which the OS prunes behind our back
 /// (macOS deletes files untouched for days but keeps the directories),
-/// so an existing dir is only trusted when its stamp matches and every
-/// file is present with the right size. Anything else is rebuilt: a
-/// fresh tree is extracted to a private temp dir and renamed into
-/// place; a stale tree in the way is first renamed aside, then deleted.
-/// Repairs run under an exclusive lock so racing helpers never swap a
-/// tree out from under each other; the valid-cache fast path is
-/// lock-free.
+/// so an existing dir is only trusted when it is a real directory we
+/// own, its stamp matches and every file is present with the right size.
+/// Anything else is rebuilt: a fresh tree is extracted to a private temp
+/// dir and renamed into place; a stale tree in the way is first renamed
+/// aside, then deleted. Repairs run under an exclusive lock so racing
+/// helpers never swap a tree out from under each other; the valid-cache
+/// fast path is lock-free.
 fn materialize(base: &Path) -> std::io::Result<PathBuf> {
+    ensure_private_base(base)?;
     let name = format!("of-unenv-v{CACHE_LAYOUT}-{}", vendor::HASH);
     let dir = base.join(&name);
     // Canonical, so it compares equal to the ids rolldown's resolver
@@ -368,7 +460,6 @@ fn materialize(base: &Path) -> std::io::Result<PathBuf> {
     if is_complete(&dir) {
         return dir.canonicalize();
     }
-    std::fs::create_dir_all(base)?;
     let lock = std::fs::File::create(base.join(format!(".{name}.lock")))?;
     lock.lock()?;
     // Another helper may have finished while we waited for the lock.
@@ -386,11 +477,15 @@ fn materialize(base: &Path) -> std::io::Result<PathBuf> {
 const STAMP: &str = ".complete";
 
 fn is_complete(dir: &Path) -> bool {
-    let stamp_ok = std::fs::read(dir.join(STAMP)).is_ok_and(|s| s == vendor::HASH.as_bytes());
+    if !is_private_dir(dir) {
+        return false;
+    }
+    let stamp = dir.join(STAMP);
+    let stamp_ok = is_private_file(&stamp, vendor::HASH.len() as u64)
+        && std::fs::read(&stamp).is_ok_and(|s| s == vendor::HASH.as_bytes());
     stamp_ok
         && vendor::FILES.iter().all(|(rel, bytes)| {
-            std::fs::metadata(dir.join("node_modules").join(rel))
-                .is_ok_and(|m| m.is_file() && m.len() == bytes.len() as u64)
+            is_private_file(&dir.join("node_modules").join(rel), bytes.len() as u64)
         })
 }
 
@@ -407,12 +502,19 @@ fn extract(tmp: &Path) -> std::io::Result<()> {
 }
 
 /// Renames the freshly extracted `tmp` onto `dir`, moving an existing
-/// (incomplete or pruned) `dir` aside first. Caller holds the lock.
+/// (incomplete, pruned or untrusted) `dir` aside first. Caller holds the
+/// lock.
 fn install(tmp: &Path, dir: &Path, base: &Path, name: &str) -> std::io::Result<()> {
-    if std::fs::symlink_metadata(dir).is_ok() {
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
         let aside = base.join(format!(".{name}-stale-{}", unique()));
         std::fs::rename(dir, &aside)?;
-        let _ = std::fs::remove_dir_all(&aside);
+        // `remove_dir_all` refuses a symlink; unlink it instead so a
+        // planted link never survives in the private base.
+        let _ = if meta.is_dir() {
+            std::fs::remove_dir_all(&aside)
+        } else {
+            std::fs::remove_file(&aside)
+        };
     }
     std::fs::rename(tmp, dir)
 }
@@ -540,6 +642,103 @@ mod tests {
         std::fs::write(&marker, b"").unwrap();
         assert_eq!(materialize(base.path()).unwrap(), root);
         assert!(marker.exists());
+    }
+
+    /// The production base is uid-scoped and private, so another local
+    /// user cannot create entries in it in the first place.
+    #[cfg(unix)]
+    #[test]
+    fn vendor_base_is_uid_scoped_and_private() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let root = vendor_root().unwrap();
+        let base = root.parent().unwrap();
+        assert_eq!(
+            base.file_name().unwrap().to_str().unwrap(),
+            format!("openflare-{}", effective_uid())
+        );
+        let meta = std::fs::symlink_metadata(base).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(meta.uid(), effective_uid());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+    }
+
+    /// The shared-`$TMPDIR` attack: another local user plants a symlink
+    /// at the deterministic cache path, pointing at a forged tree whose
+    /// stamp and file sizes match the vendored set. The fast path must
+    /// reject the link and rebuild instead of canonicalizing into the
+    /// attacker's directory.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_cache_dir() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let attacker = tempfile::tempdir().unwrap();
+        let forged = attacker.path().join("forged");
+        std::fs::create_dir_all(&forged).unwrap();
+        for (rel, bytes) in vendor::FILES {
+            let p = forged.join("node_modules").join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            // Same size, attacker-controlled content: only the type and
+            // ownership checks can tell this tree from ours.
+            std::fs::write(&p, vec![b'x'; bytes.len()]).unwrap();
+        }
+        std::fs::write(forged.join(STAMP), vendor::HASH).unwrap();
+        assert!(is_complete(&forged));
+        symlink(&forged, cache_dir(base.path())).unwrap();
+
+        let root = materialize(base.path()).unwrap();
+        let meta = std::fs::symlink_metadata(&root).unwrap();
+        assert!(meta.is_dir() && !meta.file_type().is_symlink());
+        assert_eq!(root, cache_dir(base.path()).canonicalize().unwrap());
+        // The module the bundler would load is the vendored one, not the
+        // attacker's same-size placeholder.
+        let (rel, bytes) = vendor::FILES[0];
+        assert_eq!(
+            std::fs::read(root.join("node_modules").join(rel)).unwrap(),
+            bytes
+        );
+        assert!(forged.is_dir(), "attacker target must be left untouched");
+        assert!(!std::fs::symlink_metadata(cache_dir(base.path()))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    /// A planted symlink replacing the cache base itself is rejected and
+    /// never followed, so nothing is written into the attacker's dir.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_cache_base() {
+        use std::os::unix::fs::symlink;
+        let parent = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let base = parent.path().join("openflare");
+        symlink(target.path(), &base).unwrap();
+        let err = materialize(&base).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(std::fs::read_dir(target.path()).unwrap().next().is_none());
+    }
+
+    /// A symlinked vendored file (or stamp) inside an otherwise complete
+    /// tree invalidates it, even when the link target has the right size.
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinked_vendored_file() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let root = materialize(base.path()).unwrap();
+        let (rel, bytes) = vendor::FILES[0];
+        let p = root.join("node_modules").join(rel);
+        let forged = base.path().join("forged.mjs");
+        std::fs::write(&forged, vec![b'x'; bytes.len()]).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        symlink(&forged, &p).unwrap();
+        assert!(!is_complete(&root));
+
+        let again = materialize(base.path()).unwrap();
+        assert_eq!(again, root);
+        assert!(is_complete(&again));
+        assert_eq!(std::fs::read(&p).unwrap(), bytes);
     }
 
     /// Many helpers racing on a pruned skeleton all succeed and all

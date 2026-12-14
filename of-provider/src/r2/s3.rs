@@ -28,7 +28,7 @@ use crate::limits::{R2_MAX_KEY_BYTES, R2_MAX_LIST_LIMIT};
 use async_trait::async_trait;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
-use quick_xml::de::from_str as xml_from_str;
+use of_objstore::xml::from_str_bounded as xml_from_str;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde::Deserialize;

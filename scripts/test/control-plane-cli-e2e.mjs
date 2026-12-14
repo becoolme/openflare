@@ -68,6 +68,7 @@ let queueCreates = 0
 const hyperdriveCredentialPuts = []
 const pgCredentialPuts = []
 const containers = new Map()
+const containerCreateSecrets = []
 const containerBuildDeployments = new Map()
 const containerBuildEnvs = new Map()
 const containerBuildEnvPuts = []
@@ -884,9 +885,13 @@ const server = http.createServer((req, res) => {
         if (!Array.isArray(b.ports) || b.ports.length === 0) return json(res, 400, 'Invalid request: ports')
         // instance is required by the real plane (createContainerInput); the CLI must always send it
         if (!b.instance) return json(res, 400, 'Invalid request: instance')
+        if (b.secrets !== undefined && (!Array.isArray(b.secrets) || b.secrets.some((entry) => !entry || typeof entry.name !== 'string' || typeof entry.value !== 'string'))) {
+          return json(res, 400, 'Invalid request: secrets')
+        }
         if ([...containers.values()].some((x) => x.teamId === team && x.name === b.name)) {
           return json(res, 409, 'Container name already exists')
         }
+        containerCreateSecrets.push({ team, name: b.name, secrets: structuredClone(b.secrets ?? []) })
         const row = {
           teamId: team,
           name: b.name,
@@ -2487,8 +2492,40 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', '--env', 'NOEQUALS', '--profile', 'e2e']), /must be KEY=VALUE/)
   assert.match(await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', '--volume', 'data', '--profile', 'e2e']), /must be name:mountPath:sizeGb/)
 
+  const containerCreatePostCount = () => requests.filter((line) => line === 'POST /api/v1/cells/local/teams/e2e/containers').length
+  const inlineCreateSecret = 'inline-create-secret-9f3e'
+  const createPostsBeforeInlineSecret = containerCreatePostCount()
+  const createSecretsBeforeInlineSecret = containerCreateSecrets.length
+  const inlineSecretError = await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', '--secret', `TOKEN=${inlineCreateSecret}`, '--profile', 'e2e'])
+  assert.match(inlineSecretError, /must not be passed in argv/)
+  assert.equal(inlineSecretError.includes(inlineCreateSecret), false)
+  assert.equal(containerCreatePostCount(), createPostsBeforeInlineSecret)
+  assert.equal(containerCreateSecrets.length, createSecretsBeforeInlineSecret)
+
+  const inlineEqualsSecret = 'inline-equals-secret-b7d2'
+  const inlineEqualsSecretError = await runErr(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:80', `--secret=TOKEN=${inlineEqualsSecret}`, '--profile', 'e2e'])
+  assert.match(inlineEqualsSecretError, /must not be passed in argv/)
+  assert.equal(inlineEqualsSecretError.includes(inlineEqualsSecret), false)
+  assert.equal(containerCreatePostCount(), createPostsBeforeInlineSecret)
+  assert.equal(containerCreateSecrets.length, createSecretsBeforeInlineSecret)
+
+  const malformedInlineSecret = 'malformed-inline-secret-4c6a'
+  const malformedInlineSecretError = await runErr(['containers', 'create', '--secret', `TOKEN=${malformedInlineSecret}`, '--profile', 'e2e'])
+  assert.match(malformedInlineSecretError, /must not be passed in argv/)
+  assert.equal(malformedInlineSecretError.includes(malformedInlineSecret), false)
+  assert.equal(containerCreatePostCount(), createPostsBeforeInlineSecret)
+  assert.equal(containerCreateSecrets.length, createSecretsBeforeInlineSecret)
+
   {
-    const created = JSON.parse(await run(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--port', 'metrics:9090:tcp', '--env', 'MODE=prod', '--secret', 'TOKEN=shh', '--instance', 'basic', '--replicas', '2', '--volume', 'data:/data:10:ro', '--project', 'site', '--environment', 'prod', '--restart-policy', 'onFailure', '--auto-domain', '--profile', 'e2e']))
+    const containerCreateSecret = 'create-secret-value-7c1d'
+    const createOutput = await run(['containers', 'create', 'web', '--image', 'nginx:latest', '--port', 'http:8080', '--port', 'metrics:9090:tcp', '--env', 'MODE=prod', '--secret-file', '-', '--instance', 'basic', '--replicas', '2', '--volume', 'data:/data:10:ro', '--project', 'site', '--environment', 'prod', '--restart-policy', 'onFailure', '--auto-domain', '--profile', 'e2e'], `TOKEN=${containerCreateSecret}\n`)
+    const created = JSON.parse(createOutput)
+    assert.equal(createOutput.includes(containerCreateSecret), false)
+    assert.deepEqual(containerCreateSecrets.at(-1), {
+      team: 'e2e',
+      name: 'web',
+      secrets: [{ name: 'TOKEN', value: containerCreateSecret }],
+    })
     assert.equal(created.container.name, 'web')
     assert.equal(created.replication, undefined)
     const stored = containers.get('e2e/web')
@@ -2524,7 +2561,7 @@ new_classes=["KvCounter"]
         },
         stageLogs: [
           { attempt: 1, stage: 'prepare', truncated: false, createdAt: '2026-12-10T03:00:01.000Z', stdout: 'prepared context\n', stderr: '' },
-          { attempt: 1, stage: 'build', truncated: true, createdAt: '2026-12-10T03:00:02.000Z', stdout: 'installing dependencies\nAuthorization: [redacted]\n', stderr: 'warning: cache miss\n' },
+          { attempt: 1, stage: 'build', truncated: true, createdAt: '2026-12-10T03:00:02.000Z', stdout: 'installing dependencies\n\u001b[31mred build output\u001b[0m\nAuthorization: [redacted]\n', stderr: 'warning: cache miss\u0007\n\u009b2Kcleared\n' },
           { attempt: 1, stage: 'push', truncated: false, createdAt: '2026-12-10T03:00:03.000Z', stdout: 'pushed image\n', stderr: '' },
         ],
       },
@@ -2601,6 +2638,10 @@ new_classes=["KvCounter"]
     assert.match(buildLog, /==> attempt 1 build \(truncated\)/)
     assert.match(buildLog, /installing dependencies/)
     assert.match(buildLog, /warning: cache miss/)
+    assert.ok(buildLog.includes('\\u{1b}[31mred build output\\u{1b}[0m'))
+    assert.ok(buildLog.includes('warning: cache miss\\u{7}'))
+    assert.ok(buildLog.includes('\\u{9b}2Kcleared'))
+    assert.ok(!/[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(buildLog), JSON.stringify(buildLog))
     assert.match(buildLog, /==> attempt 1 push/)
     assert.match(buildLog, /pushed image/)
     const followedLog = await run(['containers', 'builds', 'logs', 'web', succeededBuildId, '--follow', '--profile', 'e2e'])
@@ -2694,10 +2735,16 @@ new_classes=["KvCounter"]
     assert.match(containersHelp, /of containers source show/)
     assert.match(containersHelp, /of containers source connect/)
     assert.match(containersHelp, /of containers source disconnect/)
+    assert.match(containersHelp, /--secret-file <path\|->/)
+    assert.doesNotMatch(containersHelp, /--secret K=V/)
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--profile', 'e2e']), /requires --installation/)
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'bad', '--branch', 'main', '--profile', 'e2e']), /owner\/name/)
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--build-arg', '1BAD=x', '--profile', 'e2e']), /must match/)
     assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--target', 'bad target', '--profile', 'e2e']), /--target must match/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', '-main', '--profile', 'e2e']), /--branch is not a valid/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch=--upload-pack=evil', '--profile', 'e2e']), /--branch is not a valid/)
+    assert.match(await runErr(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'release/topic.', '--profile', 'e2e']), /--branch is not a valid/)
+    assert.equal(containerGitBindingPuts.length, 0, 'invalid branches must not reach the binding API')
 
     const connected = JSON.parse(await run(['containers', 'source', 'connect', 'web', '--installation', '123456789', '--repo', 'OpenFlare-Test/app-source', '--branch', 'main', '--root', 'apps/web', '--dockerfile', 'apps/web/Dockerfile', '--target', 'production', '--build-arg', 'NODE_ENV=production', '--build-arg=PUBLIC_HINT=yes', '--profile', 'e2e']))
     assert.equal(connected.binding.status, 'ACTIVE')
@@ -2768,6 +2815,19 @@ new_classes=["KvCounter"]
   assert.equal(hyperdriveCredentialPuts.at(-1).user, 'app_user2')
   JSON.parse(await run(['hyperdrive', 'create', 'scratch-db', '--origin', 'postgres://db.internal:5432/scratch', '--user', 'scratch_user', '--profile', 'e2e'], 'scratch-pass\n'))
   assert.equal(JSON.parse(await run(['hyperdrive', 'delete', 'scratch-db', '--profile', 'e2e'])).deleted, true)
+  // A TLS-requiring sslmode survives validation and is forwarded verbatim;
+  // the old CLI rejected every query parameter, which left `prefer` (the
+  // plaintext-fallback default) as the only reachable upstream posture.
+  const tlsOrigin = 'postgres://db.example.com:5432/app?sslmode=verify-full'
+  const createdTls = JSON.parse(await run(['hyperdrive', 'create', 'tls-db', '--origin', tlsOrigin, '--user', 'app_user', '--profile', 'e2e'], 'tls-secret\n')).hyperdrive
+  assert.equal(createdTls.origin, tlsOrigin)
+  assert.equal(JSON.stringify(createdTls).includes('tls-secret'), false)
+  const requestsBeforeInvalidOrigins = requests.length
+  assert.match(await runErr(['hyperdrive', 'create', 'plain-db', '--origin', 'postgres://db.internal:5432/app?sslmode=disable', '--user', 'app_user', '--profile', 'e2e'], 'x'), /requires upstream TLS/)
+  assert.match(await runErr(['hyperdrive', 'create', 'unknown-db', '--origin', 'postgres://db.internal:5432/app?connect_timeout=10', '--user', 'app_user', '--profile', 'e2e'], 'x'), /query parameter "connect_timeout" is not supported/)
+  assert.match(await runErr(['hyperdrive', 'create', 'dup-db', '--origin', 'postgres://db.internal:5432/app?sslmode=disable&sslmode=verify-full', '--user', 'app_user', '--profile', 'e2e'], 'x'), /sslmode twice/)
+  assert.match(await runErr(['hyperdrive', 'create', 'pin-db', '--origin', 'postgres://db.internal:5432/app?sslmode=verify-full&sslrootcert=/etc/ssl/ca.crt', '--user', 'app_user', '--profile', 'e2e'], 'x'), /PEM certificate content/)
+  assert.equal(requests.length, requestsBeforeInvalidOrigins, 'a rejected origin must not reach the plane')
   const noCredentialResponse = await fetch(`http://127.0.0.1:${port}/api/v1/cells/local/hyperdrive`, {
     method: 'POST',
     headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
@@ -2775,7 +2835,6 @@ new_classes=["KvCounter"]
   })
   assert.equal(noCredentialResponse.status, 201)
   assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://db.internal:5432/app', '--user', 'app_user', '--profile', 'e2e'], 'another-pass'), /Hyperdrive already exists/)
-  assert.match(await runErr(['hyperdrive', 'create', 'query-db', '--origin', 'postgres://db.internal:5432/app?sslmode=require', '--user', 'app_user', '--profile', 'e2e'], 'x'), /without query or fragment/)
   assert.match(await runErr(['hyperdrive', 'create', 'edge-db', '--origin', 'postgres://user:pw@db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /must not embed credentials/)
   assert.match(await runErr(['hyperdrive', 'create', 'Bad', '--origin', 'postgres://db.internal/app', '--user', 'app_user', '--profile', 'e2e'], 'x'), /plane id shape/)
 
@@ -3294,6 +3353,10 @@ deleted_classes=["OldDO"]
   }
   assert(!allCliOutput.includes('super-secret-value'), 'CLI output must not echo secret values')
   assert(!allCliOutput.includes('build-secret-value-9f3e'), 'CLI output must not echo build secret values')
+  assert(!allCliOutput.includes('create-secret-value-7c1d'), 'CLI output must not echo container create secret values')
+  assert(!allCliOutput.includes('inline-create-secret-9f3e'), 'CLI output must not echo rejected argv secret values')
+  assert(!allCliOutput.includes('inline-equals-secret-b7d2'), 'CLI output must not echo rejected inline argv secret values')
+  assert(!allCliOutput.includes('malformed-inline-secret-4c6a'), 'CLI output must not echo rejected malformed argv secret values')
   console.log(`control-plane CLI contract e2e ok (${requests.length} requests)`)
 } finally {
   server.close()

@@ -14,7 +14,8 @@
  *
  * Required env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID.
  * Optional env:
- *   WRANGLER   wrangler binary (default: "wrangler"; use e.g. "npx wrangler@4")
+ *   WRANGLER   wrangler binary (default: "wrangler"; the workflow uses
+ *              conformance/cf-tooling/node_modules/.bin/wrangler)
  *   CF_STATE   teardown ledger file (default: conformance/results/cf-state.json)
  *
  * Everything provisioned is appended to CF_STATE so cf-teardown.mjs can

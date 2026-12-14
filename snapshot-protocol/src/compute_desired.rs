@@ -22,7 +22,7 @@ use crate::strict::MAX_SAFE_INTEGER;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Snapshot kind this payload is carried under.
 pub const KIND: &str = "compute.desired";
@@ -314,7 +314,10 @@ pub struct ContainerDeletionDesired {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NetworkDesired {
-    /// Network identifier, identifier charset; unique per tenant.
+    /// Network identifier, identifier charset; unique across the
+    /// snapshot. The standalone runner keys a bridge by `networkId`
+    /// alone, so the same id under two tenants would map both onto one
+    /// bridge.
     pub network_id: String,
     /// Outbound policy for containers on this network.
     pub egress: EgressMode,
@@ -753,8 +756,9 @@ pub struct WorkerDesired {
     ///   (single-consumer and engine relations stay production-scoped) and
     ///   declares no `durableObjectClasses` (no version-isolated DO
     ///   storage yet);
-    /// - it carries no `secret` bindings — tenant secrets are not
-    ///   version-scoped, so a preview never receives them.
+    /// - it carries no `secret` or `secretsStore` bindings — tenant
+    ///   secrets are not version-scoped, so a preview never receives
+    ///   them.
     ///
     /// Skipped when absent so snapshots without previews stay
     /// byte-identical; `deny_unknown_fields` makes older cells reject a
@@ -1191,7 +1195,8 @@ pub struct PgBinding {
 pub struct HyperdriveBinding {
     /// Binding name (`env.<name>`), JS identifier.
     pub name: String,
-    /// Server-minted binding identity (`ofhd:<tenantId>:<name>`).
+    /// Server-minted binding identity: `ofhd:<tenantId>:<name>` from control,
+    /// `ofhd:<tenantId>:<workerId>:<name>` from standalone `of-local`.
     pub binding_id: String,
     /// Synthetic internal hostname (`hd<hex24>.hyperdrive.of.internal`)
     /// the egress policy routes to the internal TCP provider.
@@ -1691,8 +1696,11 @@ pub struct QueueConsumerDesired {
     pub queue_id: String,
     /// Queue display name -- the first argument of `.queue(queueName)` and `batch.queue`.
     pub queue_name: String,
-    /// Dead-letter queue id after consumption failures exceed the limit (another queue, same team -- already
-    /// validated by the upstream control plane; here we check id shape and self-reference).
+    /// Dead-letter queue id after consumption failures exceed the limit.
+    /// The upstream control plane resolves it within the consumer's team.
+    /// The cell additionally rejects a target that this snapshot shows is
+    /// bound, consumed or dead-lettered by another tenant, and the queue
+    /// store rejects a target owned by another tenant at write time.
     pub dead_letter_queue_id: Option<String>,
     /// Batch size 1..=100 (miniflare allows 0 -- 0 never dispatches and is a config error,
     /// rejected fail closed). Default 5.
@@ -2019,6 +2027,19 @@ pub enum DesiredError {
     #[error("flagship binding's appId is not in the same tenant")]
     FlagshipApp,
 
+    /// A queue id is bound or consumed by two different tenants. Queue ids
+    /// are a platform-wide namespace, so dual ownership can only be a
+    /// cross-tenant reference; reject it before any lane is created.
+    #[error("queue id is claimed by more than one tenant")]
+    QueueScope,
+
+    /// A queue consumer's `deadLetterQueueId` names a queue that another
+    /// tenant binds, consumes or dead-letters into in the same snapshot.
+    /// Without this check an exhausted batch could be forwarded into
+    /// another tenant's queue by id alone.
+    #[error("dead-letter queue is owned by another tenant")]
+    QueueDeadLetterScope,
+
     /// A `flagshipApps[].config` payload is malformed — the flag model
     /// is proven at the wire so a bad config cannot reach an isolate.
     #[error("flagship app config is malformed: {0}")]
@@ -2066,9 +2087,9 @@ pub enum DesiredError {
     #[error("preview instance must not declare side effects")]
     PreviewSideEffects,
 
-    /// PREVIEW: a preview instance declared a tenant secret binding —
-    /// secrets are not version-scoped, so a preview must never receive
-    /// the serving version's secret values.
+    /// PREVIEW: a preview instance declared a tenant secret or
+    /// secrets-store binding — secrets are not version-scoped, so a
+    /// preview must never receive the serving version's secret values.
     #[error("preview instance must not bind secrets")]
     PreviewSecretBinding,
 
@@ -2118,6 +2139,8 @@ impl DesiredError {
             Self::ObservabilityBounds => "DESIRED_OBSERVABILITY_BOUNDS",
             Self::FlagshipApp => "DESIRED_FLAGSHIP_APP_SCOPE",
             Self::FlagshipConfig(_) => "DESIRED_FLAGSHIP_CONFIG",
+            Self::QueueScope => "DESIRED_QUEUE_SCOPE",
+            Self::QueueDeadLetterScope => "DESIRED_QUEUE_DLQ_SCOPE",
             Self::PreviewTarget => "DESIRED_PREVIEW_TARGET",
             Self::PreviewVersion => "DESIRED_PREVIEW_VERSION",
             Self::PreviewRoutes => "DESIRED_PREVIEW_ROUTES",
@@ -2217,7 +2240,18 @@ impl ComputeDesired {
         // too: queueId is a platform-wide unique namespace, so two teams' consumer
         // relations pointing at the same queueId must be a config error).
         let mut consumed_queues = HashSet::new();
+        // Queue id -> owning tenant, built from producer bindings and consumer
+        // targets. A queue id may never appear under two tenants.
+        let mut queue_tenant: HashMap<&str, &str> = HashMap::new();
+        // Dead-letter targets, checked against `queue_tenant` once every
+        // tenant has been seen (the owner may be listed later).
+        let mut dead_letters: Vec<(&str, &str)> = Vec::new();
         let mut container_ids = HashSet::new();
+        // networkId -> owning tenant. The runner keys an `ofn-<hash>`
+        // bridge by networkId alone, so an id reused by another tenant
+        // would make it refuse the whole assignment (blocking every
+        // tenant's containers on the cell). Reject the snapshot here.
+        let mut network_owners: HashMap<&str, &str> = HashMap::new();
         for tenant in &self.tenants {
             if !tenant_ids.insert(&tenant.tenant_id) {
                 return Err(DesiredError::Duplicate("tenantId"));
@@ -2260,10 +2294,36 @@ impl ComputeDesired {
                 worker.quotas.validate()?;
             }
 
+            // Queue ownership: a tenant owns every queue it binds as a
+            // producer or consumes. A dead-letter target may be any queue of
+            // the same team (it need not be bound anywhere), but never one
+            // this snapshot attributes to another tenant.
+            for worker in &tenant.workers {
+                for binding in &worker.bindings {
+                    if let BindingDesired::Queue(queue) = binding {
+                        let owner =
+                            queue_tenant.insert(queue.queue_id.as_str(), tenant.tenant_id.as_str());
+                        if owner.is_some_and(|owner| owner != tenant.tenant_id.as_str()) {
+                            return Err(DesiredError::QueueScope);
+                        }
+                    }
+                }
+                for consumer in &worker.queue_consumers {
+                    let owner =
+                        queue_tenant.insert(consumer.queue_id.as_str(), tenant.tenant_id.as_str());
+                    if owner.is_some_and(|owner| owner != tenant.tenant_id.as_str()) {
+                        return Err(DesiredError::QueueScope);
+                    }
+                    if let Some(dlq) = consumer.dead_letter_queue_id.as_deref() {
+                        dead_letters.push((tenant.tenant_id.as_str(), dlq));
+                    }
+                }
+            }
+
             // Standalone containers: networks, containers, their routes
             // (sharing the snapshot-wide hostname set), and worker
             // network membership.
-            let networks = tenant.validate_networks()?;
+            let networks = tenant.validate_networks(&mut network_owners)?;
             for worker in &tenant.workers {
                 if let Some(network_id) = &worker.network_id {
                     if !valid_identifier(network_id, MAX_IDENTIFIER_LEN) {
@@ -2312,11 +2372,10 @@ impl ComputeDesired {
                 {
                     return Err(DesiredError::PreviewSideEffects);
                 }
-                if worker
-                    .bindings
-                    .iter()
-                    .any(|b| matches!(b, BindingDesired::Secret(_)))
-                {
+                // Both variants resolve the tenant secret map: `secret`
+                // injects the value directly and `secretsStore` exposes
+                // it through the per-worker `SecretsStoreSecret` stub.
+                if worker.bindings.iter().any(|b| b.delivers_tenant_secret()) {
                     return Err(DesiredError::PreviewSecretBinding);
                 }
                 let count = previews_per_worker
@@ -2558,13 +2617,31 @@ impl ComputeDesired {
                 return Err(DesiredError::Duplicate("containerDeletions"));
             }
         }
+        // Dead-letter targets: reject one bound or consumed by another tenant,
+        // and one that two tenants both dead-letter into.
+        let mut dead_letter_tenant: HashMap<&str, &str> = HashMap::new();
+        for (tenant, dlq) in dead_letters {
+            if queue_tenant.get(dlq).is_some_and(|owner| *owner != tenant) {
+                return Err(DesiredError::QueueDeadLetterScope);
+            }
+            if dead_letter_tenant
+                .insert(dlq, tenant)
+                .is_some_and(|owner| owner != tenant)
+            {
+                return Err(DesiredError::QueueDeadLetterScope);
+            }
+        }
         Ok(())
     }
 }
 
 impl TenantDesired {
-    /// Network ids unique and well-formed; returns the declared set.
-    fn validate_networks(&self) -> Result<HashSet<&String>, DesiredError> {
+    /// Network ids well-formed and unique within this tenant and across
+    /// the whole snapshot; returns the declared set.
+    fn validate_networks<'a>(
+        &'a self,
+        network_owners: &mut HashMap<&'a str, &'a str>,
+    ) -> Result<HashSet<&'a String>, DesiredError> {
         if self.networks.len() > MAX_NETWORKS_PER_TENANT {
             return Err(DesiredError::Capacity("networks"));
         }
@@ -2574,6 +2651,12 @@ impl TenantDesired {
                 return Err(DesiredError::Identifier("networks.networkId"));
             }
             if !ids.insert(&network.network_id) {
+                return Err(DesiredError::Duplicate("networks.networkId"));
+            }
+            if network_owners
+                .insert(network.network_id.as_str(), self.tenant_id.as_str())
+                .is_some_and(|owner| owner != self.tenant_id.as_str())
+            {
                 return Err(DesiredError::Duplicate("networks.networkId"));
             }
         }
@@ -3541,6 +3624,17 @@ impl BindingDesired {
         }
     }
 
+    /// True for the binding variants that resolve a tenant secret
+    /// value: `secret` injects it directly and `secretsStore` exposes
+    /// it through the per-worker `SecretsStoreSecret` stub. This is
+    /// the single definition every preview gate (admission, preview
+    /// projection, snapshot validation, config render) must share —
+    /// tenant secrets are not version-scoped, so a preview instance
+    /// must never carry either variant.
+    pub fn delivers_tenant_secret(&self) -> bool {
+        matches!(self, Self::Secret(_) | Self::SecretsStore(_))
+    }
+
     /// The signed access grant for bindings that have one — verbatim
     /// from the snapshot, never widened. `var`/`secret`/`service` carry
     /// no data-plane grant and return `None`.
@@ -3598,6 +3692,11 @@ impl WorkerQuotas {
 /// `[A-Za-z0-9_.:-]`, non-empty, bounded length.
 fn valid_identifier(value: &str, max_len: usize) -> bool {
     !value.is_empty()
+        // `.` and `..` pass the charset check but are path components, not
+        // identifiers: joined into a storage path they escape the tenant or
+        // worker directory they name.
+        && value != "."
+        && value != ".."
         && value.len() <= max_len
         && value
             .bytes()
@@ -4200,6 +4299,16 @@ mod tests {
             network_ingress_socket_name("ab", "c"),
             network_ingress_socket_name("a", "bc")
         );
+    }
+
+    #[test]
+    fn path_components_are_not_identifiers() {
+        // `.`/`..` pass the charset rule but name a path component, not an
+        // identifier; joined into a storage path they escape the directory.
+        assert!(!valid_identifier(".", MAX_IDENTIFIER_LEN));
+        assert!(!valid_identifier("..", MAX_IDENTIFIER_LEN));
+        assert!(valid_identifier("a..b", MAX_IDENTIFIER_LEN));
+        assert!(valid_identifier("team:worker", MAX_IDENTIFIER_LEN));
     }
 
     fn now() -> DateTime<Utc> {
@@ -4998,6 +5107,29 @@ mod tests {
     }
 
     #[test]
+    fn tenant_secret_binding_predicate_covers_both_variants() {
+        // The one definition every preview gate shares: both variants
+        // that resolve the tenant secret map, and nothing else.
+        let secret = BindingDesired::Secret(SecretBinding {
+            name: "API_TOKEN".into(),
+            secret_ref: "sec:tok".into(),
+        });
+        let store = BindingDesired::SecretsStore(SecretsStoreBinding {
+            name: "STORE_TOKEN".into(),
+            store_id: "default".into(),
+            secret_name: "api-key".into(),
+            secret_ref: secrets_store_secret_ref("default", "api-key"),
+        });
+        let var = BindingDesired::Var(VarBinding {
+            name: "LOG_LEVEL".into(),
+            var_ref: "var:log".into(),
+        });
+        assert!(secret.delivers_tenant_secret());
+        assert!(store.delivers_tenant_secret());
+        assert!(!var.delivers_tenant_secret());
+    }
+
+    #[test]
     fn ratelimit_binding_validation_fails_closed() {
         let ok =
             json!({"type":"ratelimit","name":"RL","namespaceId":"1001","limit":40,"period":60});
@@ -5114,6 +5246,44 @@ mod tests {
         )
         .unwrap()
         .bytes
+    }
+
+    #[test]
+    fn signer_rejects_oversized_valid_desired_snapshot() {
+        let mut value = valid_payload();
+        let json_value = format!("\"{}\"", "x".repeat(MAX_JSON_BINDING_BYTES - 2));
+        let bindings: Vec<serde_json::Value> = (0..MAX_BINDINGS_PER_WORKER)
+            .map(|i| {
+                json!({
+                    "type": "json",
+                    "name": format!("J{i}"),
+                    "value": json_value.clone(),
+                })
+            })
+            .collect();
+        value["tenants"][0]["workers"][0]["bindings"] = json!(bindings);
+
+        let payload: ComputeDesired = desired(&value).unwrap();
+        payload.validate().unwrap();
+        assert!(
+            serde_json::to_vec(&payload).unwrap().len() > crate::envelope::MAX_SNAPSHOT_BYTES,
+            "the fixture must exercise the oversized-snapshot path"
+        );
+        assert_eq!(
+            sign(
+                &SignParams {
+                    kind: KIND,
+                    scope: &cell_scope("cell-01"),
+                    revision: 7,
+                    issued_at: now(),
+                    expires_at: now() + std::time::Duration::from_secs(3600),
+                    payload: &payload,
+                },
+                &key(),
+            )
+            .err(),
+            Some(SnapshotError::TooLarge)
+        );
     }
 
     #[test]
@@ -5927,6 +6097,19 @@ mod tests {
                 "DESIRED_PREVIEW_SECRET_BINDING",
             ),
             (
+                "no-secrets-store",
+                Box::new(|v| {
+                    v["tenants"][0]["workers"][2]["bindings"] = json!([{
+                        "type": "secretsStore",
+                        "name": "API_KEY",
+                        "storeId": "default",
+                        "secretName": "api-key",
+                        "secretRef": "secrets-store:default:api-key"
+                    }])
+                }),
+                "DESIRED_PREVIEW_SECRET_BINDING",
+            ),
+            (
                 "version-mismatch",
                 Box::new(|v| {
                     v["tenants"][0]["workers"][2]["preview"]["versionId"] = json!("v-other")
@@ -5988,6 +6171,133 @@ mod tests {
             Err(DesiredError::Capacity("previews"))
         );
     }
+    fn queue_binding(name: &str, queue_id: &str) -> serde_json::Value {
+        json!({
+            "type": "queue",
+            "name": name,
+            "queueId": queue_id,
+            "queueName": name.to_ascii_lowercase(),
+            "permissions": {"read": true, "write": true}
+        })
+    }
+
+    fn queue_consumer(queue_id: &str, dlq: Option<&str>) -> serde_json::Value {
+        json!({
+            "queueId": queue_id,
+            "queueName": "jobs",
+            "deadLetterQueueId": dlq,
+            "maxBatchSize": 10,
+            "maxBatchTimeoutSecs": 5,
+            "maxRetries": 3,
+            "retryDelaySecs": 0,
+            "maxConcurrency": 10
+        })
+    }
+
+    fn add_second_tenant(value: &mut serde_json::Value, worker_id: &str) {
+        value["tenants"].as_array_mut().unwrap().push(json!({
+            "tenantId": "team-beta",
+            "workers": [{
+                "workerId": worker_id,
+                "name": "beta",
+                "activeVersion": {
+                    "versionId": "v-beta-1",
+                    "artifactDigest": "d".repeat(64),
+                    "compatibilityDate": "2026-11-01",
+                    "compatibilityFlags": []
+                },
+                "bindings": [],
+                "routes": [],
+                "crons": [],
+                "quotas": {
+                    "cpuMs": 10, "memoryMb": 64,
+                    "subrequests": 0, "outboundConnections": 0
+                }
+            }]
+        }));
+    }
+
+    #[test]
+    fn queue_dead_letter_must_be_owned_by_the_same_tenant() {
+        let victim = "v".repeat(26);
+        let source = "s".repeat(26);
+        let beta_dlq = "d".repeat(26);
+
+        // Cross-tenant target: tenant alpha owns `victim`, tenant beta's
+        // consumer points its dead-letter queue at it by id alone.
+        let mut cross = valid_payload();
+        cross["tenants"][0]["workers"][0]["bindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(queue_binding("VICTIM", &victim));
+        add_second_tenant(&mut cross, "w-beta-1");
+        cross["tenants"][1]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&victim))]);
+        let err = desired(&cross).unwrap().validate().unwrap_err();
+        assert_eq!(err, DesiredError::QueueDeadLetterScope);
+        assert_eq!(err.code(), "DESIRED_QUEUE_DLQ_SCOPE");
+
+        // Cross-tenant target listed after the consumer: ownership is
+        // resolved over the whole snapshot, not tenant by tenant.
+        let mut later = valid_payload();
+        later["tenants"][0]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&victim))]);
+        add_second_tenant(&mut later, "w-beta-1");
+        later["tenants"][1]["workers"][0]["bindings"] = json!([queue_binding("VICTIM", &victim)]);
+        assert_eq!(
+            desired(&later).unwrap().validate(),
+            Err(DesiredError::QueueDeadLetterScope)
+        );
+
+        // Unbound target: a team's dead-letter queue need not be bound or
+        // consumed anywhere (the control plane resolved it in the team), so
+        // one tenant's otherwise-unknown target is accepted.
+        let mut unbound = valid_payload();
+        add_second_tenant(&mut unbound, "w-beta-1");
+        unbound["tenants"][1]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&victim))]);
+        desired(&unbound)
+            .unwrap()
+            .validate()
+            .expect("unbound same-team DLQ");
+
+        // Two tenants dead-lettering into the same id is a cross-tenant
+        // reference even when nobody binds it.
+        let mut both = valid_payload();
+        both["tenants"][0]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&"a".repeat(26), Some(&victim))]);
+        add_second_tenant(&mut both, "w-beta-1");
+        both["tenants"][1]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&victim))]);
+        assert_eq!(
+            desired(&both).unwrap().validate(),
+            Err(DesiredError::QueueDeadLetterScope)
+        );
+
+        // Same-tenant target: beta binds `beta_dlq`, so its consumer may
+        // dead-letter into it.
+        let mut same = valid_payload();
+        add_second_tenant(&mut same, "w-beta-1");
+        same["tenants"][1]["workers"][0]["bindings"] = json!([queue_binding("FAILED", &beta_dlq)]);
+        same["tenants"][1]["workers"][0]["queueConsumers"] =
+            json!([queue_consumer(&source, Some(&beta_dlq))]);
+        desired(&same).unwrap().validate().expect("same-tenant DLQ");
+
+        // A queue id claimed by two tenants is rejected even without a
+        // consumer referencing it.
+        let mut shared = valid_payload();
+        shared["tenants"][0]["workers"][0]["bindings"]
+            .as_array_mut()
+            .unwrap()
+            .push(queue_binding("VICTIM", &victim));
+        add_second_tenant(&mut shared, "w-beta-1");
+        shared["tenants"][1]["workers"][0]["bindings"] = json!([queue_binding("STOLEN", &victim)]);
+        assert_eq!(
+            desired(&shared).unwrap().validate(),
+            Err(DesiredError::QueueScope)
+        );
+    }
+
     #[test]
     fn containers_validation_accepts_digest_and_rejects_unsafe_shapes() {
         let key64 = "a".repeat(64);

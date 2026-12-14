@@ -313,6 +313,72 @@ fn ack_statuses(rig: &Rig) -> Vec<String> {
         .collect()
 }
 
+/// Route-publication gate: on a host that owns an ingress
+/// (`published_routes = Some`), a worker that is installed and open is
+/// NOT serving until the converge loop has published its tenant's
+/// routes for the expected spec. Without the gate, readyz (and so the
+/// `of dev` ready line) flipped between the Ready transition and the
+/// route-republish wake, and the first request 404'd `unknown_host`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn readyz_waits_for_route_publication() {
+    let (mut rig, _dir) = rig(&[worker("w1")], "pod-0").await;
+    // Gate off (no ingress attached): ready once the worker serves.
+    let ready = drive(&mut rig, |r| {
+        let view = readyz_view(&r.status, &r.registry);
+        view.ready && view.workers.len() == 1 && view.workers[0].ready
+    })
+    .await;
+    assert!(ready, "{:?}", readyz_view(&rig.status, &rig.registry));
+    let expected = rig
+        .registry
+        .get("team-a")
+        .and_then(|rt| rt.expected_digest())
+        .expect("expected digest");
+
+    let set = |rig: &Rig, published: Option<&[(&str, &str)]>| {
+        rig.status.write().unwrap().published_routes = published.map(|p| {
+            p.iter()
+                .map(|(t, d)| (t.to_string(), d.to_string()))
+                .collect()
+        });
+    };
+    // Routes not published yet: pod-level pending, never a tenant failure.
+    set(&rig, Some(&[]));
+    let view = readyz_view(&rig.status, &rig.registry);
+    assert!(!view.ready, "{view:?}");
+    assert_eq!(
+        view.reason.as_deref(),
+        Some("workers-not-ready"),
+        "{view:?}"
+    );
+    assert!(view.tenant_failures.is_empty(), "{view:?}");
+    assert!(!view.workers[0].ready, "{view:?}");
+    // Routes published for an older spec do not count for the worker,
+    // but they are live (a switch, not a cold start): the pod stays
+    // ready per MIG-8 while the worker line reports not ready.
+    set(&rig, Some(&[("team-a", "stale-digest")]));
+    let view = readyz_view(&rig.status, &rig.registry);
+    assert!(view.ready, "{view:?}");
+    assert!(!view.workers[0].ready, "{view:?}");
+    assert!(view.tenant_failures.is_empty(), "{view:?}");
+    // Routes for the expected spec are live: serving. The converge loop
+    // keeps running under the rig, so give a worker that is briefly out
+    // of Ready (a slow runner) time to settle back instead of sampling
+    // a single instant.
+    set(&rig, Some(&[("team-a", expected.as_str())]));
+    let deadline = std::time::Instant::now() + StdDur::from_secs(10);
+    let view = loop {
+        let view = readyz_view(&rig.status, &rig.registry);
+        if (view.ready && view.workers[0].ready) || std::time::Instant::now() > deadline {
+            break view;
+        }
+        tokio::time::sleep(StdDur::from_millis(25)).await;
+    };
+    assert!(view.ready, "{view:?}");
+    assert!(view.workers[0].ready, "{view:?}");
+    rig.host.shutdown_all(StdDur::from_secs(15)).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delivery_end_to_end_applied_switch_and_rollback() {
     let (mut rig, _dir) = rig(&[worker("w1")], "pod-0").await;

@@ -9,6 +9,12 @@
 //!   `[A-Za-z0-9_-%]` (no `:`/`/`/glob metachars), and every layout
 //!   separates segments with a literal `:` or `/` — so purging
 //!   `{t}/a/` can never touch `{t}/ab/`.
+//! - **enumeration is bounded**: a purge only walks structures the
+//!   backend owns — the namespace's own directory, the KV lex index
+//!   (the authoritative list of entry hashes), and a prefix-filtered
+//!   object listing. It never scans the shared keyspace, because a
+//!   match-filtered scan examines every key and cannot be bounded by
+//!   the per-op budget (#673).
 //! - **`complete` means verified gone**: a bounded pass returns
 //!   `complete:false` whenever work may remain; `true` is emitted only
 //!   after a clean final enumeration saw zero targets.
@@ -78,6 +84,17 @@ pub fn valid_purge_tenant(id: &str) -> bool {
 /// config). An already-absent directory is a clean purge; an
 /// emptied one is removed before `complete` is reported.
 pub async fn purge_dir_bounded(
+    dir: &std::path::Path,
+    max_files: usize,
+) -> Result<PurgeOutcome, ProviderError> {
+    purge_dir_bounded_block(dir, max_files)
+}
+
+/// Synchronous core of [`purge_dir_bounded`] — the fs R2 purge runs
+/// it inside `spawn_blocking` while holding the bucket write gate
+/// (issue #593), so the gate's drain wait and the deletions share
+/// one blocking thread.
+pub(crate) fn purge_dir_bounded_block(
     dir: &std::path::Path,
     max_files: usize,
 ) -> Result<PurgeOutcome, ProviderError> {

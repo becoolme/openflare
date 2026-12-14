@@ -29,7 +29,7 @@ use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError, Placement
 use crate::do_placement_store::{ManifestDoPlacement, SnapRef};
 use crate::do_snapshot::DoSnapOp;
 use of_objstore::ObjectStore;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -149,23 +149,41 @@ impl Migrator {
         seq: u64,
         kind: crate::do_placement_store::SnapKind,
     ) -> Result<SnapRef, MigError> {
-        // Upload objects + manifest object (plain puts — immutable keys).
         let stage = self.tmp_root.join(format!("mig-{}-{seq}", scope.class_key));
         let _ = std::fs::remove_dir_all(&stage);
-        let meta = of_sql::do_snap::snapshot_dir(&scope.class_dir, &stage, fenced_epoch, seq)
+        let res = self.snapshot_commit_staged(scope, fenced_epoch, seq, kind, &stage);
+        // The stage is a full scratch copy of the class; it must never
+        // outlive the attempt, success OR failure (issue #681). `seq` is
+        // minted per attempt, so leaving it on failure leaks one more
+        // copy per retry, fastest exactly when the disk is already full.
+        let _ = std::fs::remove_dir_all(&stage);
+        res
+    }
+
+    fn snapshot_commit_staged(
+        &self,
+        scope: &PlacementScope,
+        fenced_epoch: u64,
+        seq: u64,
+        kind: crate::do_placement_store::SnapKind,
+        stage: &Path,
+    ) -> Result<SnapRef, MigError> {
+        // `snapshot_dir` enforces the per-file and total byte caps on the
+        // materialized output, not just on the source stat.
+        let meta = of_sql::do_snap::snapshot_dir(&scope.class_dir, stage, fenced_epoch, seq)
             .map_err(|e| MigError::Snap(DoSnapOp::Snap(e)))?;
-        for f in &meta.files {
-            let data =
-                std::fs::read(stage.join(&f.path)).map_err(|e| MigError::Snap(DoSnapOp::Io(e)))?;
-            let key = crate::do_placement_store::snap_file_key(
-                &scope.class_key,
-                fenced_epoch,
-                seq,
-                &f.path,
-            );
-            of_objstore::block_on_store(self.store.put(&key, &data))
-                .map_err(|e| MigError::Snap(DoSnapOp::Store(e.to_string())))?;
-        }
+        // Upload objects + manifest object (plain puts -- immutable keys).
+        // Payloads stream from the staged copy, manifest LAST -- it is only
+        // valid once every listed object exists.
+        crate::do_snapshot::upload_staged_files(
+            &self.store,
+            &scope.class_key,
+            fenced_epoch,
+            seq,
+            &meta,
+            stage,
+        )
+        .map_err(MigError::Snap)?;
         let mkey =
             crate::do_placement_store::snap_manifest_key(&scope.class_key, fenced_epoch, seq);
         let mbody = serde_json::to_vec(&meta).map_err(|e| {
@@ -176,7 +194,6 @@ impl Migrator {
         })?;
         of_objstore::block_on_store(self.store.put(&mkey, &mbody))
             .map_err(|e| MigError::Snap(DoSnapOp::Store(e.to_string())))?;
-        let _ = std::fs::remove_dir_all(&stage);
         let snap = SnapRef {
             manifest_key: mkey,
             epoch: fenced_epoch,
@@ -389,14 +406,35 @@ pub mod admin {
         pub seen: Arc<Mutex<HashMap<String, ()>>>,
     }
 
-    /// Strict id shapes — request ids are lookup keys into the
-    /// trusted desired view, never path segments. Same whitelist as
-    /// the config-side id rules (alnum/`-`/`_`, ≤64).
+    /// Strict tenant/reservation id shapes — request ids are lookup
+    /// keys into trusted state, never path segments (alnum/`-`/`_`, ≤64).
     pub fn valid_id(s: &str) -> bool {
         !s.is_empty()
             && s.len() <= 64
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    }
+
+    /// Worker ids are either legacy opaque ids or the control plane's
+    /// `<teamId>:<workerName>` form. Keep the admin whitelist narrow
+    /// (no `.` or path separators), allow at most one team separator,
+    /// and reject the empty segments `:x` / `x:`. The overall bound is
+    /// the desired-document identifier bound rather than the shorter
+    /// single-id admin bound above.
+    pub fn valid_worker_id(s: &str) -> bool {
+        if s.is_empty()
+            || s.len() > snapshot_protocol::compute_desired::MAX_IDENTIFIER_LEN
+            || !s
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b':')
+        {
+            return false;
+        }
+        match s.bytes().filter(|b| *b == b':').count() {
+            0 => true,
+            1 => !s.starts_with(':') && !s.ends_with(':'),
+            _ => false,
+        }
     }
 
     /// Resolve the trusted `PlacementScope` for a request triple.
@@ -409,7 +447,7 @@ pub mod admin {
         worker_id: &str,
         unique_key: &str,
     ) -> Result<PlacementScope, (StatusCode, serde_json::Value)> {
-        if !valid_id(tenant_id) || !valid_id(worker_id) {
+        if !valid_id(tenant_id) || !valid_worker_id(worker_id) {
             return Err((
                 StatusCode::BAD_REQUEST,
                 serde_json::json!({"error":"id shape"}),

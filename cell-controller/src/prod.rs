@@ -43,6 +43,9 @@ pub struct ProdConfig {
     /// held. `0` disables the grace.
     #[serde(default = "default_settle_grace")]
     pub settle_grace_secs: u64,
+    /// Leader-election holder identity. Defaults to a unique
+    /// per-process identity (see [`default_holder`]); a shared literal
+    /// must never be used with `replicas > 1` (validated at load).
     #[serde(default = "default_holder")]
     pub cron_holder: String,
     /// Durable revision-fence file (L10) — required in production.
@@ -327,8 +330,66 @@ fn default_poll() -> u64 {
 fn default_settle_grace() -> u64 {
     60
 }
+/// Legacy shared holder identity: every replica that copied the old
+/// default presented the same `holderIdentity`, so any replica could
+/// renew (and act on) another replica's lease. Kept only so the
+/// multi-replica validation below can reject it explicitly.
+pub const SHARED_CRON_HOLDER: &str = "cell-controller";
+
 fn default_holder() -> String {
-    "cell-controller".into()
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    default_holder_from(
+        std::env::var("POD_NAME").ok().as_deref(),
+        std::env::var("HOSTNAME").ok().as_deref(),
+        std::process::id(),
+        nanos,
+    )
+}
+
+/// Unique per-process holder identity: the pod name when the
+/// deployment injects one (`POD_NAME` via the Downward API, else the
+/// `HOSTNAME` env Kubernetes sets to the pod name), plus pid and
+/// start-time nanos so two processes started on the same host (or
+/// with a statically shared `HOSTNAME`) still differ. The old constant
+/// default (`cell-controller`) is never produced.
+fn default_holder_from(
+    pod_name: Option<&str>,
+    hostname: Option<&str>,
+    pid: u32,
+    nanos: u128,
+) -> String {
+    let base = [pod_name, hostname]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|v| !v.is_empty())
+        .unwrap_or(SHARED_CRON_HOLDER);
+    format!("{base}-{pid}-{nanos:x}")
+}
+
+/// Multi-replica cron over the Kubernetes lease is only sound when
+/// each replica presents its own holder identity. Reject the legacy
+/// shared constant (explicitly configured, since the default is now
+/// unique) instead of letting every replica renew as "leader"; the
+/// lease store's renewTime ownership check is the second line of
+/// defence for any other shared literal an operator may copy.
+fn validate_cron_holder(config: &ProdConfig) -> Result<(), String> {
+    if config.replicas > 1
+        && config.cron_lease.is_some()
+        && config.cron_holder == SHARED_CRON_HOLDER
+    {
+        return Err(format!(
+            "cron_holder {:?} is shared by every replica: with replicas > 1 and \
+             [cron_lease] each replica needs a unique holder identity (omit \
+             cron_holder for the per-process default, or set POD_NAME/HOSTNAME \
+             per pod via the Downward API)",
+            SHARED_CRON_HOLDER
+        ));
+    }
+    Ok(())
 }
 fn default_true() -> bool {
     true
@@ -377,6 +438,7 @@ pub fn load_config(path: &str) -> Result<ProdConfig, String> {
             return Err("cron_lease api_url must be https".into());
         }
     }
+    validate_cron_holder(&config)?;
     if let Some(report) = &config.report {
         if !(5..=3600).contains(&report.interval_secs) {
             return Err("report.interval_secs must be 5..=3600".into());
@@ -550,6 +612,10 @@ pub fn cron_deps(
     ),
     String,
 > {
+    // Defence in depth for configs built without load_config: a
+    // shared holder with a distributed lease would make every replica
+    // a leader (fail startup, never elect from a shared identity).
+    validate_cron_holder(config)?;
     // B9: lease selection is decided before the replicas gate — a
     // configured kubernetes lease makes multi-replica legal.
     let (lease, lease_ttl, distributed): (
@@ -705,4 +771,36 @@ pub fn queue_dispatch_deps(
         cfg,
     )?;
     Ok(Some(dispatcher))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_holder_from, SHARED_CRON_HOLDER};
+
+    #[test]
+    fn default_holder_prefers_pod_name_then_hostname() {
+        assert_eq!(
+            default_holder_from(Some("pod-7"), Some("host-9"), 42, 0xabc),
+            "pod-7-42-abc"
+        );
+        assert_eq!(
+            default_holder_from(None, Some("host-9"), 42, 0xabc),
+            "host-9-42-abc"
+        );
+        // Blank env values are skipped, not used as a shared identity.
+        assert_eq!(
+            default_holder_from(Some("  "), Some(""), 7, 0),
+            format!("{SHARED_CRON_HOLDER}-7-0")
+        );
+    }
+
+    #[test]
+    fn default_holder_is_never_the_shared_constant_and_varies_per_process() {
+        let a = default_holder_from(None, None, 1, 100);
+        let b = default_holder_from(None, None, 1, 101);
+        let c = default_holder_from(None, None, 2, 100);
+        assert_ne!(a, SHARED_CRON_HOLDER);
+        assert_ne!(a, b, "same host/pid, later start must differ");
+        assert_ne!(a, c, "different pid must differ");
+    }
 }

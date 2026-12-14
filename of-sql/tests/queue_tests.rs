@@ -1858,6 +1858,106 @@ async fn http_pull_concurrency_restart_and_retry_budget() {
     assert_eq!(stats.dead_count, 2);
 }
 
+/// A v8 message cannot be decoded by an HTTP pull consumer. It must be
+/// quarantined per message (not abort the whole pull), otherwise the same row
+/// is selected on every later pull and blocks the queue.
+#[tokio::test]
+async fn http_pull_quarantines_v8_without_blocking_the_batch() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let (_, be) = backend(&tmp);
+    let q = qid();
+    be.send(
+        &q,
+        &[msg(b"\x00v8-payload", "v8"), msg(b"healthy", "text")],
+        NOW,
+    )
+    .await
+    .unwrap();
+    be.http_operation(
+        &q,
+        "http-config",
+        json!({"requestId":"enable","enabled":true}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let batch = be
+        .http_operation(&q, "http-pull", json!({"requestId":"pull1"}), NOW)
+        .await
+        .unwrap();
+    let messages = batch["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0]["body"], hex::encode(b"healthy"));
+    assert_eq!(messages[0]["attempts"], 1);
+    let empty = be
+        .http_operation(&q, "http-pull", json!({"requestId":"pull2"}), NOW + 1)
+        .await
+        .unwrap();
+    assert!(empty["messages"].as_array().unwrap().is_empty());
+    be.http_operation(
+        &q,
+        "http-ack",
+        json!({"requestId":"ack","acks":[{"lease_id":messages[0]["lease_id"]}],"retries":[]}),
+        NOW + 1,
+    )
+    .await
+    .unwrap();
+    let stats = be.metrics(&q, NOW + 1).await.unwrap();
+    assert_eq!(stats.backlog_count, 0);
+    assert_eq!(stats.dead_count, 1);
+    let file = of_sql::paths::derive_db_file(&queue_root_for(&tmp.path().join("dbs")), q.as_str())
+        .unwrap();
+    let conn = rusqlite::Connection::open(file).unwrap();
+    let (ct, reason): (String, String) = conn
+        .query_row("SELECT content_type,reason FROM _of_q_dead", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(ct, "v8");
+    assert!(reason.contains("v8"), "{reason}");
+}
+
+/// With a configured dead-letter queue, a v8 message is staged to the outbox
+/// and forwarded there instead of being dropped or blocking the pull.
+#[tokio::test]
+async fn http_pull_forwards_v8_to_configured_dead_letter_queue() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let (_, be) = backend(&tmp);
+    let source = qid();
+    let target = QueueId::parse(&"v".repeat(26)).unwrap();
+    be.send(&source, &[msg(b"\x00v8-payload", "v8")], NOW)
+        .await
+        .unwrap();
+    be.http_operation(
+        &source,
+        "http-config",
+        json!({"requestId":"config","enabled":true,"deadLetterQueueId":target.as_str()}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    let batch = be
+        .http_operation(&source, "http-pull", json!({"requestId":"pull"}), NOW)
+        .await
+        .unwrap();
+    assert!(batch["messages"].as_array().unwrap().is_empty());
+    assert_eq!(be.metrics(&source, NOW).await.unwrap().backlog_count, 0);
+    assert_eq!(be.metrics(&target, NOW).await.unwrap().backlog_count, 1);
+    let file =
+        of_sql::paths::derive_db_file(&queue_root_for(&tmp.path().join("dbs")), target.as_str())
+            .unwrap();
+    let conn = rusqlite::Connection::open(file).unwrap();
+    let (ct, body): (String, Vec<u8>) = conn
+        .query_row("SELECT content_type,body FROM _of_q_messages", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .unwrap();
+    assert_eq!(ct, "v8");
+    assert_eq!(body, b"\x00v8-payload");
+}
+
 #[tokio::test]
 async fn http_dlq_preserves_source_on_failure_then_recovers_and_replays() {
     use serde_json::json;
@@ -2062,5 +2162,245 @@ async fn ack_persistence_failure_preserves_message_and_delivered_counter() {
     assert_eq!(
         m.delivered_count, 0,
         "a failed ACK must not become a delivery"
+    );
+}
+
+#[tokio::test]
+async fn queue_owner_is_sticky_and_cross_tenant_writes_fail() {
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let q = qid();
+
+    be.send_for_tenant(&q, &[msg(b"a", "text")], Some("tenant-a"), NOW)
+        .await
+        .unwrap();
+    // The same tenant may keep writing.
+    be.send_for_tenant(&q, &[msg(b"b", "text")], Some("tenant-a"), NOW)
+        .await
+        .unwrap();
+    // A different tenant is rejected before any message is written.
+    let err = be
+        .send_for_tenant(&q, &[msg(b"poison", "text")], Some("tenant-b"), NOW)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, QueueError::InvalidInput(m) if m.contains("owner tenant mismatch")),
+        "{err:?}"
+    );
+    assert_eq!(
+        be.metrics(&q, NOW).await.unwrap().backlog_count,
+        2,
+        "the rejected send wrote nothing"
+    );
+
+    // Queue ownership is per queue: another id can belong to another tenant.
+    let other = QueueId::parse(&"o".repeat(26)).unwrap();
+    be.send_for_tenant(&other, &[msg(b"c", "text")], Some("tenant-b"), NOW)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn claim_owner_mismatch_fails_closed() {
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let q = qid();
+
+    // An unowned queue is bound by its first consumer.
+    be.claim_for_tenant(&q, "h1", 5_000, 0, None, 30_000, Some("tenant-a"), NOW)
+        .await
+        .unwrap();
+    // A consumer lane of another tenant cannot claim it.
+    let err = be
+        .claim_for_tenant(&q, "h2", 5_000, 0, None, 30_000, Some("tenant-b"), NOW)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, QueueError::InvalidInput(m) if m.contains("owner tenant mismatch")),
+        "{err:?}"
+    );
+    // The owner still claims it.
+    be.claim_for_tenant(&q, "h1", 5_000, 0, None, 30_000, Some("tenant-a"), NOW)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn cross_tenant_http_dead_letter_forward_is_refused() {
+    use serde_json::json;
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let source = qid();
+    let target = QueueId::parse(&"c".repeat(26)).unwrap();
+
+    be.send_for_tenant(&source, &[msg(b"failed", "text")], Some("tenant-a"), NOW)
+        .await
+        .unwrap();
+    // The target already belongs to tenant-b and holds one of its messages.
+    be.send_for_tenant(&target, &[msg(b"owned", "text")], Some("tenant-b"), NOW)
+        .await
+        .unwrap();
+    be.http_operation(
+        &source,
+        "http-config",
+        json!({
+            "requestId": "config",
+            "enabled": true,
+            "max_retries": 0,
+            "deadLetterQueueId": target.as_str()
+        }),
+        NOW,
+    )
+    .await
+    .unwrap();
+    be.http_operation(
+        &source,
+        "http-pull",
+        json!({"requestId": "first", "visibility_timeout_ms": 1}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    // Visibility expired: the refresh stages the message in the outbox and
+    // the forward must be refused because the target owner differs.
+    be.http_operation(
+        &source,
+        "http-pull",
+        json!({"requestId": "second"}),
+        NOW + 10,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(
+        be.metrics(&target, NOW + 10).await.unwrap().backlog_count,
+        1,
+        "no cross-tenant message was injected"
+    );
+    assert_eq!(
+        be.metrics(&source, NOW + 10).await.unwrap().backlog_count,
+        1,
+        "the exhausted source message stays pending"
+    );
+}
+
+/// Configure `source` to dead-letter into `target` after one failed HTTP
+/// pull, then expire the pull so the next one stages and forwards it.
+async fn http_dead_letter_once(be: &SqliteQueueBackend, source: &QueueId, target: &QueueId) {
+    use serde_json::json;
+    be.http_operation(
+        source,
+        "http-config",
+        json!({
+            "requestId": "config",
+            "enabled": true,
+            "max_retries": 0,
+            "deadLetterQueueId": target.as_str()
+        }),
+        NOW,
+    )
+    .await
+    .unwrap();
+    be.http_operation(
+        source,
+        "http-pull",
+        json!({"requestId": "first", "visibility_timeout_ms": 1}),
+        NOW,
+    )
+    .await
+    .unwrap();
+    be.http_operation(
+        source,
+        "http-pull",
+        json!({"requestId": "second"}),
+        NOW + 10,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn unowned_source_cannot_dead_letter_into_an_owned_queue() {
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let source = qid();
+    let target = QueueId::parse(&"c".repeat(26)).unwrap();
+    // A pre-ownership source (no tenant identity on its writes).
+    be.send(&source, &[msg(b"failed", "text")], NOW)
+        .await
+        .unwrap();
+    be.send_for_tenant(&target, &[msg(b"owned", "text")], Some("tenant-b"), NOW)
+        .await
+        .unwrap();
+    http_dead_letter_once(&be, &source, &target).await;
+    assert_eq!(
+        be.metrics(&target, NOW + 10).await.unwrap().backlog_count,
+        1,
+        "an unowned source must not inject into an owned queue"
+    );
+    assert_eq!(
+        be.metrics(&source, NOW + 10).await.unwrap().backlog_count,
+        1,
+        "the exhausted source message stays pending"
+    );
+}
+
+#[tokio::test]
+async fn unowned_source_forwards_into_unowned_target_without_binding_it() {
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let source = qid();
+    let target = QueueId::parse(&"c".repeat(26)).unwrap();
+    be.send(&source, &[msg(b"failed", "text")], NOW)
+        .await
+        .unwrap();
+    http_dead_letter_once(&be, &source, &target).await;
+    assert_eq!(
+        be.metrics(&target, NOW + 10).await.unwrap().backlog_count,
+        1,
+        "legacy forwarding between unowned queues keeps working"
+    );
+    // The transfer did not claim the target: its real tenant still can.
+    be.send_for_tenant(&target, &[msg(b"own", "text")], Some("tenant-b"), NOW + 20)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn owned_source_binds_unowned_dead_letter_target_to_its_tenant() {
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let source = qid();
+    let target = QueueId::parse(&"c".repeat(26)).unwrap();
+    be.send_for_tenant(&source, &[msg(b"failed", "text")], Some("tenant-a"), NOW)
+        .await
+        .unwrap();
+    http_dead_letter_once(&be, &source, &target).await;
+    assert_eq!(
+        be.metrics(&target, NOW + 10).await.unwrap().backlog_count,
+        1
+    );
+    let err = be
+        .send_for_tenant(&target, &[msg(b"x", "text")], Some("tenant-b"), NOW + 20)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, QueueError::InvalidInput(m) if m.contains("owner tenant mismatch")),
+        "{err:?}"
+    );
+}
+
+#[tokio::test]
+async fn malformed_owner_tenant_is_rejected() {
+    let tmp = TempDir::new().unwrap();
+    let (_reg, be) = backend(&tmp);
+    let q = qid();
+    let err = be
+        .send_for_tenant(&q, &[msg(b"x", "text")], Some("bad tenant!"), NOW)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, QueueError::InvalidInput(m) if m.contains("invalid owner tenant")),
+        "{err:?}"
     );
 }

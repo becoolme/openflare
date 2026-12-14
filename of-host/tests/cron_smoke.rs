@@ -57,12 +57,21 @@ impl Drop for DirGuard {
     }
 }
 
+static ALLOC_PORTS: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 fn free_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    for _ in 0..64 {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if ALLOC_PORTS.lock().unwrap().insert(port) {
+            return port;
+        }
+    }
+    panic!("free_port: 64 consecutive duplicate allocations");
 }
 
 struct WorkerProc {
@@ -131,6 +140,91 @@ fn spawn(bin: &Path, cfg: &Path, dir: &Path) -> WorkerProc {
     WorkerProc { child, log_path }
 }
 
+fn log_text(proc: &WorkerProc) -> String {
+    std::fs::read(&proc.log_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
+fn log_listening(log: &str, port: u16) -> bool {
+    let needle = format!("127.0.0.1:{port}");
+    log.lines().any(|line| {
+        line.contains("Listening on ")
+            && line.match_indices(&needle).any(|(i, _)| {
+                line[i + needle.len()..]
+                    .chars()
+                    .next()
+                    .map_or(true, |c| !c.is_ascii_digit())
+            })
+    })
+}
+
+enum ListenWait {
+    Ready,
+    Exited,
+    TimedOut,
+}
+
+fn wait_ready(proc: &mut WorkerProc, ports: &[u16]) -> ListenWait {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let log = log_text(proc);
+        if matches!(proc.child.try_wait(), Ok(Some(_))) {
+            return ListenWait::Exited;
+        }
+        if ports.iter().all(|port| {
+            log_listening(&log, *port)
+                && std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok()
+        }) {
+            return ListenWait::Ready;
+        }
+        if std::time::Instant::now() >= deadline {
+            return ListenWait::TimedOut;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+struct RenderedProc {
+    proc: WorkerProc,
+    ingress: BTreeMap<String, u16>,
+    cron: BTreeMap<String, u16>,
+}
+
+fn spawn_rendered(bin: &Path, dir: &Path, configured_crons: bool) -> RenderedProc {
+    let mut last_log = String::new();
+    for _ in 0..5 {
+        let (cfg, ingress, cron) = if configured_crons {
+            render_write(dir)
+        } else {
+            render_write_cronless(dir)
+        };
+        let ports = ingress
+            .values()
+            .chain(cron.values())
+            .copied()
+            .collect::<Vec<_>>();
+        let mut proc = spawn(bin, &cfg, dir);
+        match wait_ready(&mut proc, &ports) {
+            ListenWait::Ready => {
+                return RenderedProc {
+                    proc,
+                    ingress,
+                    cron,
+                };
+            }
+            ListenWait::Exited => last_log = log_text(&proc),
+            ListenWait::TimedOut => panic!(
+                "workerd did not report every listener within 60s\n-- workerd.log --\n{}",
+                log_text(&proc)
+            ),
+        }
+    }
+    panic!(
+        "workerd exited before listening on every port after 5 attempts\n-- workerd.log --\n{last_log}"
+    );
+}
+
 fn http_once(
     port: u16,
     method: &str,
@@ -164,35 +258,13 @@ fn http_once(
 }
 
 fn http(port: u16, path: &str) -> (u16, String) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        match http_once(port, "GET", path, None) {
-            Ok(r) => return r,
-            Err(e) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "http {path} never connected: {e}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-    }
+    http_once(port, "GET", path, None)
+        .unwrap_or_else(|e| panic!("http {path} failed after workerd reported ready: {e}"))
 }
 
 fn post_json(port: u16, path: &str, body: &str) -> (u16, String) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        match http_once(port, "POST", path, Some(body)) {
-            Ok(r) => return r,
-            Err(e) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "post {path} never connected: {e}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
-    }
+    http_once(port, "POST", path, Some(body))
+        .unwrap_or_else(|e| panic!("post {path} failed after workerd reported ready: {e}"))
 }
 
 /// Render a 3-worker tenant. Every worker gets a `sock-cron-<id>`
@@ -387,8 +459,9 @@ async fn real_workerd_cron_facade_and_trigger() {
     let Some(bin) = workerd_bin() else { return };
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
-    let (cfg, ingress, cron) = render_write(&dir);
-    let proc = spawn(&bin, &cfg, &dir);
+    let RenderedProc {
+        proc, ingress, cron, ..
+    } = spawn_rendered(&bin, &dir, true);
 
     // Ingress healthy.
     let (st, body) = http(ingress["wok"], "/");
@@ -537,8 +610,9 @@ async fn real_workerd_manual_cron_trigger_on_zero_cron_worker() {
     let Some(bin) = workerd_bin() else { return };
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
-    let (cfg, ingress, cron) = render_write_cronless(&dir);
-    let proc = spawn(&bin, &cfg, &dir);
+    let RenderedProc {
+        proc, ingress, cron, ..
+    } = spawn_rendered(&bin, &dir, false);
     let (st, body) = http(ingress["wok"], "/");
     assert_eq!(
         (st, body.as_str()),
@@ -664,24 +738,14 @@ async fn real_workerd_cron_trigger_reports_exception() {
     let Some(bin) = workerd_bin() else { return };
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
-    let (cfg, _ingress, cron) = render_write(&dir);
-    let proc = spawn(&bin, &cfg, &dir);
-    // wait for the throwing worker's ingress.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        if http_once(_ingress["wthrow"], "GET", "/", None)
-            .map(|(s, _)| s == 200)
-            .unwrap_or(false)
-        {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "wthrow never ready: {:?}",
-            proc.log_path
-        );
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
+    let RenderedProc {
+        proc: _proc,
+        ingress,
+        cron,
+        ..
+    } = spawn_rendered(&bin, &dir, true);
+    let (st, _) = http(ingress["wthrow"], "/");
+    assert_eq!(st, 200, "wthrow ingress must serve");
     use axum::body::Body;
     use axum::http::Request;
     let registry = of_host::supervisor::TenantRegistry::new();
@@ -733,8 +797,11 @@ async fn real_workerd_cron_ingress_cannot_forge() {
     let Some(bin) = workerd_bin() else { return };
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
-    let (cfg, ingress, _cron) = render_write(&dir);
-    let _proc = spawn(&bin, &cfg, &dir);
+    let RenderedProc {
+        proc: _proc,
+        ingress,
+        ..
+    } = spawn_rendered(&bin, &dir, true);
     let (st, body) = http(ingress["wok"], "/");
     assert_eq!((st, body.as_str()), (200, "ingress-ok"));
     for path in [

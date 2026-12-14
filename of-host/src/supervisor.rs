@@ -1930,9 +1930,10 @@ const LAUNCH_ADMISSION_POLL: Duration = Duration::from_millis(100);
 /// this is reported as stuck (`outcome="stuck"` metric + warning).
 /// It is not reaped: the blocking upload cannot be cancelled and
 /// may still commit, so only its own result frees the slot.
-/// Generous vs. the per-file backup deadlines in
-/// `of_sql::do_snap`: a legitimate multi-GB snapshot plus object
-/// upload can take minutes, a wedged one must not take forever.
+/// Generous vs. the snapshot deadlines in `of_sql::do_snap` (a 5s
+/// per-file backup budget and a 5-minute total snapshot budget): a
+/// legitimate multi-GB snapshot plus object upload can take minutes,
+/// a wedged one must not take forever.
 const DO_SNAP_FLIGHT_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// MIG-12: cap on the bytes the waitUntil probe will buffer. The
@@ -3263,6 +3264,10 @@ impl Actor {
     /// Every 64-hex class-dir name currently under the worker's
     /// DO dir (empty when the tenant dir is unknown or unreadable).
     fn worker_class_dirs(&self, worker_id: &str) -> Vec<String> {
+        if !crate::wf_delete::is_single_component(worker_id) {
+            tracing::warn!(worker = worker_id, "refusing class scan for a non-component worker id");
+            return Vec::new();
+        }
         let Some(dir) = &self.do_tenant_dir else {
             return Vec::new();
         };
@@ -10543,6 +10548,9 @@ pub struct SupervisorHost {
     /// reaped; a tenant that reappears cancels its ids that are
     /// desired again (see `converge`).
     log_cleanup_pending: std::collections::HashMap<String, Vec<String>>,
+    /// Issue #411: route-republish wake handed to every runtime as
+    /// converge creates it (see [`Self::set_route_wake`]).
+    route_wake: Option<Arc<tokio::sync::Notify>>,
 }
 
 /// Outcome of one converge pass.
@@ -10576,7 +10584,29 @@ impl SupervisorHost {
             applied: std::collections::HashMap::new(),
             deletion_presence_rev: std::collections::BTreeMap::new(),
             log_cleanup_pending: std::collections::HashMap::new(),
+            route_wake: None,
         }
+    }
+
+    /// Issue #411: register the converge loop's route-republish wake.
+    /// Every runtime existing now gets it, and so does every runtime a
+    /// later converge creates — attached BEFORE its first launch is
+    /// enqueued, so a cold start that turns Ready inside the converge
+    /// pass that created it cannot miss the wake (the loop would
+    /// otherwise publish its routes only on the next reload tick).
+    pub fn set_route_wake(&mut self, wake: Arc<tokio::sync::Notify>) {
+        self.attach_route_wake(wake.clone());
+        self.route_wake = Some(wake);
+    }
+
+    /// Registry lookup that also wires the route wake into a runtime
+    /// this call creates.
+    fn runtime_for(&self, tenant_id: &str) -> Arc<TenantRuntime> {
+        let runtime = self.registry.get_or_create(tenant_id);
+        if let Some(wake) = &self.route_wake {
+            runtime.set_route_wake(wake.clone());
+        }
+        runtime
     }
 
     /// Issue #400: queue `worker_ids` for log-hub unregister when
@@ -10738,7 +10768,7 @@ impl SupervisorHost {
             // desired itself — computable WITHOUT a successful
             // assemble, so a failed build still leaves
             // `expected != serving` and readyz never lies.
-            let runtime = self.registry.get_or_create(&tenant.tenant_id);
+            let runtime = self.runtime_for(&tenant.tenant_id);
             runtime.set_expected_digest(crate::assemble::spec_fingerprint(tenant, &params_fp));
             if fingerprint.as_ref().is_none_or(|fp| fp.is_err()) {
                 // Fresh vars/secrets could not be loaded — no tenant
@@ -10857,7 +10887,7 @@ impl SupervisorHost {
                             }
                         }
                         None => {
-                            let runtime = self.registry.get_or_create(&tenant.tenant_id);
+                            let runtime = self.runtime_for(&tenant.tenant_id);
                             let handle = spawn_supervisor(
                                 runtime,
                                 spec,
@@ -11321,6 +11351,17 @@ impl SupervisorHost {
 
     /// Host-level purge of one worker's DO dir (tombstone-authorized).
     fn purge_absent_worker(&mut self, tenant_id: &str, worker_id: &str) {
+        // A tombstone is signed but its worker id is still untrusted input:
+        // joining `.`/`..` or a multi-segment id into the tenant dir would
+        // delete outside the worker it names.
+        if !crate::wf_delete::is_single_component(worker_id) {
+            tracing::warn!(
+                tenant = %tenant_id,
+                worker = worker_id,
+                "refusing worker purge for a non-component worker id"
+            );
+            return;
+        }
         // Issue #400: no actor owns this worker (call-site guard) —
         // its log state drops with the tombstone, even when no DO
         // storage root is configured to purge.
@@ -11379,6 +11420,15 @@ impl SupervisorHost {
     /// that key (`.epoch`, `.lease-epoch`, `.final-snap-pending`,
     /// `.xfer-quarantine[.<generation>][.since]`, `-sib-*`).
     fn purge_absent_class(&mut self, tenant_id: &str, worker_id: &str, class_key: &str) {
+        if !crate::wf_delete::is_single_component(worker_id) {
+            tracing::warn!(
+                tenant = %tenant_id,
+                worker = worker_id,
+                class = class_key,
+                "refusing class purge for a non-component worker id"
+            );
+            return;
+        }
         if let Some(purge) = &self.deps.purge {
             purge.queue(tenant_id, worker_id, class_key);
         }
@@ -15812,6 +15862,33 @@ sleep 10
             of_objstore::block_on_store(store.get(&format!("do/{keep}/obj")))
                 .unwrap()
                 .is_some()
+        );
+    }
+
+    /// A signed tombstone is still untrusted input: a worker id of
+    /// `..` must not be joined into the tenant dir and delete it.
+    #[test]
+    fn worker_tombstone_with_path_component_worker_id_is_ignored() {
+        let dir = tmpdir("r53-dotdot");
+        let key = "cd".repeat(32);
+        let root = dir.join("t");
+        std::fs::create_dir_all(root.join("w1").join(&key)).unwrap();
+        std::fs::write(root.join("w1").join(&key).join("sqlite.db"), b"data").unwrap();
+        let (mut host, _store) = purge_host(&dir);
+        let desired = snapshot_protocol::compute_desired::ComputeDesired {
+            container_deletions: Vec::new(),
+            schema_version: 1,
+            cell_id: "cell".into(),
+            revision: 1,
+            tenants: vec![],
+            deletions: vec![tombstone("t", Some(".."), None)],
+        };
+        let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
+        host.converge(&desired, &asm);
+        assert!(root.exists(), "the tenant dir survives a `..` worker tombstone");
+        assert!(
+            root.join("w1").join(&key).join("sqlite.db").exists(),
+            "the worker data survives a `..` worker tombstone"
         );
     }
 

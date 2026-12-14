@@ -3,7 +3,11 @@
 // and BMP (uncompressed 24/32bpp). Both produce the engine's
 // ImageDataLike frame; anything outside the covered subset throws
 // EngineError so the wire layer maps it to `err=<code>`.
-import { EngineError, type ImageDataLike } from "./images-engine.js";
+import {
+  EngineError,
+  IMAGES_TRANSFORM_MAX_PIXELS,
+  type ImageDataLike,
+} from "./images-wire.js";
 
 function u16(b: Uint8Array, o: number): number {
   return b[o] | (b[o + 1] << 8);
@@ -124,14 +128,19 @@ function readSubBlocks(b: Uint8Array, o: number): { data: Uint8Array; next: numb
 }
 
 /** Decode a GIF's FIRST frame to RGBA. Later frames are ignored —
- * multi-frame `anim` handling is rejected upstream of decode. */
-export function decodeGif(bytes: Uint8Array): ImageDataLike {
+ * multi-frame `anim` handling is rejected upstream of decode. The frame
+ * allocation is bounded by `maxPixels` (callers pass the transform
+ * cap); oversized headers fail before the RGBA buffer is created. */
+export function decodeGif(
+  bytes: Uint8Array,
+  maxPixels: number = IMAGES_TRANSFORM_MAX_PIXELS,
+): ImageDataLike {
   if (bytes.length < 13 || (bytes[0] !== 0x47 || bytes[1] !== 0x49 || bytes[2] !== 0x46)) {
     throw new EngineError(9420, "images: not a gif");
   }
   const width = u16(bytes, 6);
   const height = u16(bytes, 8);
-  if (!width || !height || width > 16384 || height > 16384) {
+  if (!width || !height || width > 16384 || height > 16384 || width * height > maxPixels) {
     throw new EngineError(9420, "images: gif bad dimensions");
   }
   const packed = bytes[10];
@@ -232,8 +241,12 @@ export function decodeGif(bytes: Uint8Array): ImageDataLike {
 // ---------------------------------------------------------------- BMP
 /** Decode an uncompressed Windows BMP (24bpp BGR / 32bpp BGRA,
  * bottom-up or top-down). RLE and palette modes fail closed — CF's
- * input surface never promised BMP anyway (see docs). */
-export function decodeBmp(bytes: Uint8Array): ImageDataLike {
+ * input surface never promised BMP anyway (see docs). `maxPixels`
+ * bounds the RGBA frame allocation before it happens. */
+export function decodeBmp(
+  bytes: Uint8Array,
+  maxPixels: number = IMAGES_TRANSFORM_MAX_PIXELS,
+): ImageDataLike {
   if (bytes.length < 54 || bytes[0] !== 0x42 || bytes[1] !== 0x4d) {
     throw new EngineError(9420, "images: not a bmp");
   }
@@ -250,7 +263,7 @@ export function decodeBmp(bytes: Uint8Array): ImageDataLike {
   if (planes !== 1 || (bpp !== 24 && bpp !== 32) || compression !== 0) {
     throw new EngineError(9401, `images: bmp ${bpp}bpp/compression=${compression} unsupported`);
   }
-  if (!w || !h || w > 16384 || h > 16384 || w * h > 70_000_000) {
+  if (!w || !h || w > 16384 || h > 16384 || w * h > maxPixels) {
     throw new EngineError(9420, "images: bmp bad dimensions");
   }
   const stride = Math.ceil((w * bpp) / 32) * 4;

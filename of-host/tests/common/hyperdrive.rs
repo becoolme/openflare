@@ -366,7 +366,7 @@ pub fn smoke_params() -> RuntimeParams {
 }
 
 pub fn binding_id(spec: &HdSpec, name: &str) -> String {
-    format!("ofhd:{}:{name}", spec.tenant)
+    format!("ofhd:{}:{}:{name}", spec.tenant, spec.worker)
 }
 
 pub fn synthetic_host(spec: &HdSpec, name: &str) -> String {
@@ -652,6 +652,7 @@ pub fn spawn_pgproxy(
             max_session_ms: 120_000,
             max_sessions: 16,
             max_sessions_per_binding: 8,
+            max_sessions_per_tenant: None,
         },
         None,
         creds,

@@ -5,8 +5,9 @@
 // `allow_standard_images` data-url preset:
 //
 //   - XML is parsed with the same limits as the Rust reader
-//     (200 attrs/element, 1000-char names, entity depth 3); malformed
-//     markup and non-SVG documents are hard errors.
+//     (200 attrs/element, 1000-char names, entity depth 3, plus a
+//     per-document cap on total entity expansion); malformed markup,
+//     non-SVG documents and billion-laughs input are hard errors.
 //   - Only elements in the SVG namespace on the upstream allowlist
 //     survive; `<style>` content is CSS-re-filtered; everything else
 //     (scripts, foreign markup, `<a>` hrefs) is dropped with its
@@ -203,6 +204,12 @@ const MAX_ATTRIBUTES = 200;
 const MAX_NAME_LENGTH = 1000;
 const MAX_DATA_LENGTH = 1 << 28;
 const MAX_ENTITY_DEPTH = 3;
+// Total bytes DOCTYPE-declared entities may add to one document. Depth
+// alone bounds nesting, not breadth: each level can repeat a reference
+// many times, so a few hundred declaration bytes can otherwise expand to
+// gigabytes. The budget sits far above any real SVG's use of entities and
+// far below the worker memory limit.
+const MAX_ENTITY_EXPANSION = 1 << 20;
 
 function isNameStart(c: number): boolean {
   return (
@@ -242,6 +249,8 @@ class XmlPull {
   private pos = 0;
   private entities = new Map<string, string>();
   private externalEntities = new Set<string>();
+  // Fully expanded bytes produced by declared entities in this document.
+  private expandedBytes = 0;
   private nsStack: Map<string, string>[] = [new Map()];
   private pendingEnds: XmlEvent[] = [];
   private elemDepth = 0;
@@ -345,35 +354,55 @@ class XmlPull {
     return this.expandRefs(declared, depth + 1);
   }
 
+  /** Charge `len` bytes of fully expanded entity output against the
+   * document budget. Nested expansions charge their own leaves, so a
+   * parent must not charge a recursive result again. */
+  private chargeExpansion(len: number) {
+    this.expandedBytes += len;
+    if (this.expandedBytes > MAX_ENTITY_EXPANSION) {
+      this.fail("entity expansion too large");
+    }
+  }
+
   /** Expand `&ref;` inside an entity value or attribute literal. */
   private expandRefs(s: string, depth: number): string {
     let out = "";
-    for (let i = 0; i < s.length; i++) {
-      if (s[i] === "&") {
-        const end = s.indexOf(";", i);
-        if (end === -1) this.fail("unterminated entity reference");
-        const ref = s.slice(i + 1, end);
-        i = end;
-        if (ref.startsWith("#")) {
-          const hex = ref.startsWith("#x") || ref.startsWith("#X");
-          const cp = parseInt(ref.slice(hex ? 2 : 1), hex ? 16 : 10);
-          if (!isXmlChar(cp)) this.fail("character reference out of range");
-          out += String.fromCodePoint(cp);
-        } else if (depth >= MAX_ENTITY_DEPTH) {
-          this.fail("entity expansion too deep");
-        } else if (ref in PREDEFINED_ENTITIES) {
-          out += PREDEFINED_ENTITIES[ref];
-        } else if (this.externalEntities.has(ref)) {
-          // external entity → empty expansion (see expandEntity)
-        } else {
-          const declared = this.entities.get(ref);
-          if (declared === undefined) {
-            this.fail(`unresolved entity &${ref};`);
-          }
-          out += this.expandRefs(declared, depth + 1);
-        }
+    let i = 0;
+    while (i < s.length) {
+      const amp = s.indexOf("&", i);
+      if (amp === -1) {
+        this.chargeExpansion(s.length - i);
+        out += s.slice(i);
+        break;
+      }
+      if (amp > i) {
+        this.chargeExpansion(amp - i);
+        out += s.slice(i, amp);
+      }
+      const end = s.indexOf(";", amp);
+      if (end === -1) this.fail("unterminated entity reference");
+      const ref = s.slice(amp + 1, end);
+      i = end + 1;
+      if (ref.startsWith("#")) {
+        const hex = ref.startsWith("#x") || ref.startsWith("#X");
+        const cp = parseInt(ref.slice(hex ? 2 : 1), hex ? 16 : 10);
+        if (!isXmlChar(cp)) this.fail("character reference out of range");
+        this.chargeExpansion(1);
+        out += String.fromCodePoint(cp);
+      } else if (depth >= MAX_ENTITY_DEPTH) {
+        this.fail("entity expansion too deep");
+      } else if (ref in PREDEFINED_ENTITIES) {
+        this.chargeExpansion(1);
+        out += PREDEFINED_ENTITIES[ref];
+      } else if (this.externalEntities.has(ref)) {
+        // external entity → empty expansion (see expandEntity)
       } else {
-        out += s[i];
+        const declared = this.entities.get(ref);
+        if (declared === undefined) {
+          this.fail(`unresolved entity &${ref};`);
+        }
+        // The recursive call charges the bytes it emits.
+        out += this.expandRefs(declared, depth + 1);
       }
     }
     return out;

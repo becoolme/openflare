@@ -163,8 +163,10 @@ GET /cdn-cgi/image/width=300,fit=cover,format=auto/uploads/cat.png
   reach the facade and surface its typed `ERROR 9401`.
 - Errors render in CF's own shape: `ERROR <code>` text bodies with the
   facade's status; `onerror=redirect` swaps any failure for a 302 to
-  the original source path. Upstream fetch failures collapse to
-  `ERROR 9411`.
+  the original source path. The source must resolve to a single-slash
+  same-origin path: scheme-relative `//host` (or `/\host`) forms fail
+  closed with `ERROR 9423`, so the redirect can never leave the site.
+  Upstream fetch failures collapse to `ERROR 9411`.
 
 ## Subrequest transforms (`cf.image`)
 
@@ -255,6 +257,15 @@ resource-identifying keys besides `binding`.
 - Source image ≤ **70 MP** (`IMAGES_MAX_PIXELS`), matching
   Cloudflare's documented source bound — enforced in `info()` and the
   transform gate.
+- Transform input and output frames ≤ **16 MP**
+  (`IMAGES_TRANSFORM_MAX_PIXELS`). The container header parsed by the
+  sniffer is checked before decode, so a small compressed file that
+  declares huge dimensions is rejected (`err=9401`) before a codec
+  allocates the `width*height*4` RGBA frame; a header without usable
+  dimensions fails closed (`err=9420`). Decoded frames are checked
+  again before the op chain, and geometry preflights resize,
+  letterbox and border dimensions so an over-cap frame is rejected
+  (`err=9401`) before the frame is allocated.
 - `output_quality` is validated in `1–100`; out of range →
   `err=9423`.
 
@@ -338,9 +349,12 @@ resource-identifying keys besides `binding`.
   `cf.image` egress path (the `/cdn-cgi/` path uses the crate itself):
   allowlisted elements/attributes, xlink→href, same-origin URL
   relativization, `data:` limited to image/{jpeg,png,gif}, CSS `url()`
-  filtering. `facade/test/svg-hush.test.mjs` replays upstream's own
-  unit-test vectors (urlfunc/css/url_filter/data:/VULN-144180) plus
-  byte-exact filter outputs diffed against the crate's CLI.
+  filtering. DOCTYPE entity expansion is capped at 1 MiB per document,
+  because the depth limit alone does not stop a wide billion-laughs
+  document from expanding without bound.
+  `facade/test/svg-hush.test.mjs` replays upstream's own unit-test
+  vectors (urlfunc/css/url_filter/data:/VULN-144180) plus byte-exact
+  filter outputs diffed against the crate's CLI.
 - `of-config/tests/render.rs` — `images_binding_renders_wrapped_images_api`
   (wrapped module + inner fetcher service name).
 - `facade/test/images.test.mjs` — `/info` shape cases plus end-to-end

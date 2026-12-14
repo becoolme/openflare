@@ -144,11 +144,30 @@ async fn purge(
     let (entries, stored_bytes, _) = state.store.stats();
     crate::metrics::registry().set("of_host_cache_entries", &[], entries as f64);
     crate::metrics::registry().set("of_host_cache_bytes", &[], stored_bytes as f64);
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({ "purged": purged })),
-    )
-        .into_response()
+    match purged {
+        Ok(purged) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "purged": purged })),
+        )
+            .into_response(),
+        // A shared-tier failure must not be reported as a successful
+        // purge of the local count: entries on other pods may still be
+        // served until TTL. Report a retryable 5xx (never a 4xx, which
+        // callers treat as a malformed request) with a fixed phrase, and
+        // keep the backend detail in the server log only. The local purge
+        // already ran and purge is idempotent, so the caller may retry.
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "workers cache shared tier purge failed; local purge may have applied, retry required"
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": "shared cache purge failed"})),
+            )
+                .into_response()
+        }
+    }
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -479,6 +498,79 @@ mod tests {
         assert_eq!(body["purged"], 0);
         assert_eq!(store.stats().0, 1);
     }
+
+    #[tokio::test]
+    async fn shared_purge_failure_is_not_reported_as_success() {
+        use crate::wc_shared::{SharedError, SharedTier};
+        struct PurgeDown;
+        #[async_trait::async_trait]
+        impl SharedTier for PurgeDown {
+            async fn get(
+                &self,
+                _: &str,
+                _: &HeaderMap,
+                _: SystemTime,
+            ) -> Result<Option<crate::wc::Entry>, SharedError> {
+                Ok(None)
+            }
+            async fn put(&self, _: &str, _: &crate::wc::Entry) -> Result<(), SharedError> {
+                Ok(())
+            }
+            async fn purge_worker(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_tags(&self, _: &str, _: &[String]) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_prefix(&self, _: &str, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+            async fn purge_all(&self, _: &str) -> Result<usize, SharedError> {
+                Err(SharedError("down".into()))
+            }
+        }
+        // Dummy tenant "t" with a local entry: the old code reported the
+        // local count with 200 even though the shared purge failed, so
+        // other pods kept serving the entry until TTL.
+        let store = Arc::new(crate::wc::Store::with_shared(Arc::new(PurgeDown)));
+        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/x?";
+        store.put(
+            base,
+            crate::wc::Entry {
+                status: axum::http::StatusCode::OK,
+                version: axum::http::Version::HTTP_11,
+                headers: vec![],
+                body: Bytes::from_static(b"x"),
+                stored_at: SystemTime::now(),
+                fresh_for: Duration::from_secs(60),
+                stale_for: Duration::ZERO,
+                swr_for: Duration::ZERO,
+                no_cache: false,
+                vary: vec![],
+                tags: vec!["page".into()],
+                size: 0,
+            },
+        );
+        let state = AdminState {
+            store: store.clone(),
+            token: Arc::from("secret"),
+        };
+        for body in [
+            serde_json::json!({"tenantId":"t","workerId":"w"}),
+            serde_json::json!({"tenantId":"t","tags":["page"]}),
+            serde_json::json!({"tenantId":"t","pathPrefix":"/x"}),
+            serde_json::json!({"tenantId":"t","all":true}),
+        ] {
+            let (s, resp_body) = call(state.clone(), body, Some("secret")).await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp_body["error"], "shared cache purge failed");
+            assert!(
+                resp_body.get("purged").is_none(),
+                "failure must not report a purged count: {resp_body}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn entry_roundtrip_scope_and_token() {
         let state = AdminState {
@@ -551,5 +643,98 @@ mod tests {
         post["method"] = "POST".into();
         let (s, _) = call_path("/internal/cache/entry", state, post, Some("secret")).await;
         assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn entry_store_refuses_request_no_store() {
+        let state = AdminState {
+            store: Arc::new(crate::wc::Store::new()),
+            token: Arc::from("secret"),
+        };
+        let mut lookup = serde_json::json!({
+            "tenantId": "t",
+            "workerId": "w",
+            "versionId": "v1",
+            "entrypoint": "api",
+            "op": "lookup",
+            "method": "GET",
+            "uri": "/x",
+        });
+        let mut stored = lookup.clone();
+        stored["op"] = "store".into();
+        stored["status"] = 200.into();
+        stored["version"] = "HTTP/1.1".into();
+        stored["responseHeaders"] = serde_json::json!([["cache-control", "public, max-age=60"]]);
+        stored["body"] = "aGk=".into();
+        // The client-controlled request directive arrives on the same
+        // header list the shim forwards. Split it over two field lines to
+        // cover the repeated-field form as well.
+        stored["headers"] = serde_json::json!([
+            ["cache-control", "max-age=60"],
+            ["cache-control", "no-store"],
+        ]);
+
+        let (s, _) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            stored.clone(),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(
+            state.store.stats().0,
+            0,
+            "request no-store must be refused before put_tiered"
+        );
+
+        lookup["headers"] = serde_json::json!([]);
+        let (_, body) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            lookup.clone(),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(body["hit"], false, "nothing may be stored: {body}");
+
+        // Without the request directive the response is storable, so the
+        // refusal above is caused by no-store and not by the fixture.
+        stored["headers"] = serde_json::json!([]);
+        let (s, _) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            stored.clone(),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(state.store.stats().0, 1);
+
+        let (_, body) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            lookup.clone(),
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(body["hit"], true);
+        assert_eq!(body["body"], "aGk=");
+
+        // A revalidation-only directive still allows storage; only no-store
+        // forbids it. Use a different path so the entry count is unambiguous.
+        let mut no_cache = stored;
+        no_cache["op"] = "store".into();
+        no_cache["headers"] = serde_json::json!([["cache-control", "no-cache"]]);
+        no_cache["uri"] = "/y".into();
+        let (s, _) = call_path(
+            "/internal/cache/entry",
+            state.clone(),
+            no_cache,
+            Some("secret"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert_eq!(state.store.stats().0, 2);
     }
 }

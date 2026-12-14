@@ -159,6 +159,28 @@ fn errors_are_counted_by_class() {
 }
 
 #[test]
+fn large_leading_comment_scan_is_bounded_before_shape_recording() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = "qstats-it-scan-cap";
+    let e = open(&tmp, db);
+    assert!(qstats::enable_shape_capture(db));
+
+    let padding = "x".repeat(8192);
+    let sql = format!("/*{padding}*/ SELECT 1");
+    batch(&e, &[sql.as_str()]);
+
+    let capture = qstats::shapes_snapshot(db);
+    assert!(capture.capture_enabled, "{capture:?}");
+    assert!(
+        capture
+            .buckets
+            .iter()
+            .all(|bucket| bucket.shapes.is_empty()),
+        "{capture:?}"
+    );
+}
+
+#[test]
 fn rolled_back_batch_statements_are_still_counted() {
     let tmp = tempfile::tempdir().unwrap();
     let e = open(&tmp, "qstats-it-d");

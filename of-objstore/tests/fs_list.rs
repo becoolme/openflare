@@ -76,3 +76,167 @@ fn list_ignores_lock_and_tmp_artifacts() {
     let keys: Vec<_> = out.iter().map(|e| e.key.as_str()).collect();
     assert_eq!(keys, ["db/a/k"]);
 }
+
+/// Keys shaped like the fs backend's own lock/temp files are rejected before
+/// any filesystem write. Otherwise they can replace or remove another key's
+/// lock file, or be stored but never appear in listings.
+#[test]
+fn reserved_lock_and_tmp_keys_are_rejected_before_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::new(dir.path().to_path_buf()).unwrap();
+    for key in [
+        "victim.lock",
+        "dir/victim.lock",
+        "victim.lock/child",
+        ".victim.tmp-1-0",
+        "dir/.victim.tmp-1-0",
+        "dir.tmp-incoming/object",
+    ] {
+        let err = block(s.put(key, b"x")).expect_err(key);
+        assert!(
+            matches!(
+                err,
+                of_objstore::StoreError::Unavailable {
+                    retryable: false,
+                    ..
+                }
+            ),
+            "{key}: {err}"
+        );
+        assert!(!dir.path().join(key).exists(), "{key} must not be written");
+    }
+
+    block(s.put("victim", b"ok")).unwrap();
+    let lock = dir.path().join("victim.lock");
+    assert!(lock.exists(), "the write creates victim's lock artifact");
+    let err = block(s.delete("victim.lock")).expect_err("victim.lock");
+    assert!(
+        matches!(
+            err,
+            of_objstore::StoreError::Unavailable {
+                retryable: false,
+                ..
+            }
+        ),
+        "victim.lock delete: {err}"
+    );
+    assert!(
+        lock.exists(),
+        "a reserved key cannot remove the lock artifact"
+    );
+
+    let out = block(s.list("")).unwrap().entries;
+    let keys: Vec<_> = out.iter().map(|e| e.key.as_str()).collect();
+    assert_eq!(keys, ["victim"]);
+}
+
+/// The complete delimiter listing is checked against the caller's bound during
+/// the walk: it errors at the limit instead of first materializing every
+/// object below the prefix.
+#[test]
+fn list_children_complete_enforces_the_caller_bound() {
+    let keys = [
+        "do/class-0/wal/stem/1/1/1.seg",
+        "do/class-0/snap/1.json",
+        "do/class-1/wal/stem/1/1/1.seg",
+        "do/class-2/wal/stem/1/1/1.seg",
+        "do/class-3/wal/stem/1/1/1.seg",
+        "do/class-4/wal/stem/1/1/1.seg",
+        "do/class-5/placement",
+    ];
+    let (_d, s) = store_with(&keys);
+
+    let err = block(s.list_children_complete("do/", "/", 5)).unwrap_err();
+    assert!(err.to_string().contains("more than 5 items"), "{err}");
+    let page = block(s.list_children_complete("do/", "/", 6)).unwrap();
+    assert!(!page.truncated);
+    assert!(page.entries.is_empty());
+    assert_eq!(
+        page.common_prefixes,
+        [
+            "do/class-0/",
+            "do/class-1/",
+            "do/class-2/",
+            "do/class-3/",
+            "do/class-4/",
+            "do/class-5/",
+        ]
+    );
+}
+
+/// A delimiter listing reports first-level "directories" without reading the
+/// objects below them, so an unreadable subtree cannot fail or bloat it.
+#[cfg(unix)]
+#[test]
+fn list_children_does_not_descend_past_the_delimiter() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, s) = store_with(&[
+        "do/tenant/placement",
+        "do/tenant/wal/stem/1/1/1.seg",
+        "do/tenant/snap/1.json",
+    ]);
+    let nested = dir.path().join("do/tenant");
+    let restore = std::fs::metadata(&nested).unwrap().permissions();
+    std::fs::set_permissions(&nested, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let page = block(s.list_children_complete("do/", "/", 100_000));
+    std::fs::set_permissions(&nested, restore).unwrap();
+    let page = page.expect("descent past the delimiter must not happen");
+    assert_eq!(page.common_prefixes, ["do/tenant/"]);
+    assert!(!page.truncated);
+}
+
+/// Cursor listings resume strictly past the cursor, including keys that live
+/// below a directory whose name sorts around the cursor.
+#[test]
+fn list_after_resumes_past_the_cursor() {
+    let (_d, s) = store_with(&["w/a/x", "w/b", "w/c/x", "d/other"]);
+    let keys = |page: of_objstore::ListPage| -> Vec<String> {
+        page.entries.into_iter().map(|e| e.key).collect()
+    };
+    assert_eq!(
+        keys(block(s.list_after("w/", None)).unwrap()),
+        ["w/a/x", "w/b", "w/c/x"]
+    );
+    assert_eq!(
+        keys(block(s.list_after("w/", Some("w/a/x"))).unwrap()),
+        ["w/b", "w/c/x"]
+    );
+    assert_eq!(
+        keys(block(s.list_after("w/", Some("w/b"))).unwrap()),
+        ["w/c/x"]
+    );
+    assert!(keys(block(s.list_after("w/", Some("w/c/x"))).unwrap()).is_empty());
+}
+
+/// The issue #646 path: `list` (and everything built on it) stops at the
+/// bounded-listing cap and reports `truncated` instead of materializing the
+/// whole subtree.
+///
+/// The cap is not exported, so the fixture holds `cap + 1` keys; a listing
+/// that returns them all (or that reports no truncation) fails here.
+#[test]
+fn list_stops_at_the_bounded_cap() {
+    const CAP: usize = 65_536;
+    let dir = tempfile::tempdir().unwrap();
+    let s = FsStore::new(dir.path().to_path_buf()).unwrap();
+    // One extra key past the cap, spread over subdirectories. Empty files,
+    // not hard links: one inode cannot hold `cap + 1` links on ext4 (the
+    // per-inode link limit is 65,000).
+    for i in 0..=CAP {
+        let p = dir.path().join(format!("big/{:03}/k{i:06}", i % 64));
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::File::create(&p).unwrap();
+    }
+    let page = block(s.list("big/")).unwrap();
+    assert!(
+        page.truncated,
+        "listing past the cap must report truncation"
+    );
+    assert_eq!(page.entries.len(), CAP, "the page holds at most the cap");
+    let keys: Vec<&str> = page.entries.iter().map(|e| e.key.as_str()).collect();
+    assert!(
+        keys.windows(2).all(|w| w[0] < w[1]),
+        "entries stay in key order"
+    );
+    assert_eq!(keys[0], "big/000/k000000");
+}

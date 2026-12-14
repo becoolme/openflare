@@ -920,6 +920,7 @@ name = "of-bundler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "nodejs-built-in-modules",
  "rolldown",
  "rolldown_common",

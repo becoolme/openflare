@@ -233,22 +233,25 @@ and the end-to-end acceptance script `deploy/standalone/e2e.sh`.
 of-sql) directly on your machine — no compose — with state under
 `<worker_dir>/.of` (add it to your `.gitignore`). It deploys on
 start, redeploys on file changes, streams worker logs to the terminal,
-and binds a loopback ingress where any `Host` routes to your worker:
+and binds a loopback ingress where the loopback names (and configured
+`dev.host`) route to your worker:
 
 ```sh
 of dev examples/standalone-hello        # real workerd, downloaded on first run
 of dev examples/standalone-hello --stub # of-stub-workerd, no binary needed
-curl http://127.0.0.1:8787/              # dev catch-all routes any Host
+curl http://127.0.0.1:8787/              # dev catch-all routes loopback Hosts
 ```
 
 A released `of` needs no source checkout and no Rust toolchain. On first
 run it downloads, verifies (sha256) and caches the pinned `workerd` and
 the local runtime pack for its own release (`of-runtime-<platform>.tar.gz`:
 of-host, of-provider, of-sql and the facade bundle). Later runs work
-offline. `of doctor` shows what is cached; `OF_WORKERD_DOWNLOAD=0`
-turns downloads off (then supply binaries via `--workerd`, `OF_WORKERD`,
-`OF_<NAME>_BIN` or `PATH`). Builds from source use the sibling binaries
-from the same `cargo build`.
+offline: every run re-verifies the cached pack (owner, mode and a digest
+manifest written at install) before using it, and a tampered or legacy
+pack is downloaded again. `of doctor` shows what is cached;
+`OF_WORKERD_DOWNLOAD=0` turns downloads off (then supply binaries via
+`--workerd`, `OF_WORKERD`, `OF_<NAME>_BIN` or `PATH`). Builds from source
+use the sibling binaries from the same `cargo build`.
 
 A real `workerd` is verified against `deploy/docker/workerd.lock`;
 platforms without a pinned digest need the explicit
@@ -264,10 +267,11 @@ deploys a local project to a remote management endpoint without
 copying it first. The listener is off by default — `of serve`
 enables it with `--mgmt-tcp-listen <addr>
 --mgmt-tcp-token-file <path>` (0600, 64-hex token, bearer auth,
-request-size cap, per-source-IP rate limit). Bind loopback and reach
-it over an SSH tunnel or a TLS-terminating proxy — the API is HTTP
-only. `--secrets-file <f|->` (dotenv), `--var KEY:VALUE`, `--name`,
-and `--dry-run` work in both modes:
+request-size cap, per-source-IP rate limit, connection cap and
+header-read timeout). Bind loopback and reach it over an SSH tunnel or
+a TLS-terminating proxy — the API is HTTP only. `--secrets-file <f|->`
+(dotenv), `--var KEY:VALUE`, `--name`, and `--dry-run` work in both
+modes:
 
 ```sh
 of deploy --root /data --dry-run ./my-worker      # pack + validate only

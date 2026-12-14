@@ -34,6 +34,9 @@ pub const DEADLINE_MS_HEADER: &str = "x-of-deadline-ms";
 /// Internal cell-operations source attribution for Query Insights. Untrusted
 /// worker traffic does not send it; unknown/absent values mean worker.
 pub const QUERY_SOURCE_HEADER: &str = "x-of-query-source";
+/// Control-plane tenant attribution for D1 transfer quota accounting. The
+/// value is trusted only because the service-to-service signature covers it.
+pub const TRANSFER_TENANT_HEADER: &str = "x-of-d1-tenant";
 
 /// RV-R71: pure helper so the clamp rule is unit-testable.
 pub fn clamp_budget(own: Duration, header: Option<&str>) -> Duration {
@@ -44,6 +47,12 @@ pub fn clamp_budget(own: Duration, header: Option<&str>) -> Duration {
 }
 
 const DEFAULT_TXN_BUDGET_MS: u64 = 30_000;
+
+/// Wall-clock cap on reading one request body. A peer can send request
+/// headers (with a valid `Content-Length`) and then stall or drip the body;
+/// without this deadline the request task waits forever, which used to keep a
+/// writer concurrency permit occupied during the wait.
+pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Trusted call context (S4): can only be constructed by a caller that has passed internal authentication.
 /// T34: populated after the of-provider side service-to-service auth (mTLS/HMAC) passes;
@@ -92,6 +101,8 @@ pub struct AppState {
     pub permits: Arc<tokio::sync::Semaphore>,
     /// Request body cap -- Content-Length is validated before reading the body.
     pub body_max: usize,
+    /// Wall-clock deadline for reading a complete request body.
+    pub body_read_timeout: Duration,
     /// Bounded databaseId -> label.
     pub db_labels: Arc<crate::service::DbLabels>,
     /// Drain counter (graceful shutdown).
@@ -111,6 +122,14 @@ pub struct AppState {
     pub transfer_max_bytes: usize,
     /// Spool root for export artifacts / ingress import scripts.
     pub transfer_spool: std::path::PathBuf,
+    /// Bounds concurrent import-ingress streams. Acquired before the body is
+    /// read because the ingress body is spooled to disk while it streams, so
+    /// concurrent pre-auth streams must be capped in count (each is bounded
+    /// in bytes by `transfer_max_bytes` and in time by the transfer
+    /// deadline). Deliberately separate from the writer `permits`: a slow or
+    /// stalled pre-auth stream holds one of these slots, never a writer slot
+    /// (the #544 rule for peer-controlled waits).
+    pub transfer_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// State of one transfer job. `fingerprint` makes a jobId replay with
@@ -119,6 +138,13 @@ pub struct AppState {
 pub struct TransferJob {
     pub status: TransferStatus,
     pub fingerprint: String,
+    /// Signed control-plane tenant attribution used by the fairness quotas.
+    pub tenant: String,
+    /// Conservative spool charge. Running exports reserve their maximum
+    /// output size; running imports charge the ingress script size. Terminal
+    /// exports are reduced to the actual artifact size and terminal imports
+    /// to zero because their script is deleted.
+    pub charge_bytes: u64,
     /// Export: the artifact file (kept for download). Import: the ingress
     /// script (deleted when the job reaches a terminal state).
     pub spool_path: std::path::PathBuf,
@@ -149,6 +175,7 @@ impl AppState {
             auth: None,
             permits: Arc::new(tokio::sync::Semaphore::new(64)),
             body_max: 1024 * 1024,
+            body_read_timeout: DEFAULT_BODY_READ_TIMEOUT,
             db_labels: Arc::new(crate::service::DbLabels::default()),
             inflight: Arc::new(tokio::sync::Semaphore::new(Semaphore::MAX_PERMITS)),
             tt_status: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
@@ -156,6 +183,7 @@ impl AppState {
             transfer_deadline: Duration::from_secs(15 * 60),
             transfer_max_bytes: 256 * 1024 * 1024,
             transfer_spool,
+            transfer_permits: Arc::new(tokio::sync::Semaphore::new(TRANSFER_IMPORT_PERMITS)),
         }
     }
 
@@ -180,6 +208,19 @@ impl AppState {
 
     pub fn with_body_max(mut self, n: usize) -> Self {
         self.body_max = n;
+        self
+    }
+
+    /// Bound concurrent import-ingress streams (tests).
+    pub fn with_transfer_permits(mut self, n: usize) -> Self {
+        self.transfer_permits = Arc::new(tokio::sync::Semaphore::new(n));
+        self
+    }
+
+    /// Override the request body read deadline (tests, or configs that carry
+    /// very large transfer bodies).
+    pub fn with_body_read_timeout(mut self, d: Duration) -> Self {
+        self.body_read_timeout = d;
         self
     }
 
@@ -614,6 +655,39 @@ fn endpoint_label(path: &str) -> &'static str {
     }
 }
 
+/// A body read that did not produce a complete body.
+pub(crate) enum BodyReadError {
+    /// More bytes than the route's cap (or a transport error mid-body).
+    TooLarge,
+    /// The peer did not finish sending the body before the deadline.
+    TimedOut,
+}
+
+/// Read the complete request body under a wall-clock deadline.
+///
+/// `axum::body::to_bytes` bounds the number of bytes but not the time: a peer
+/// can send headers, then stall or drip the body for as long as it likes. The
+/// timeout future owns the body stream, so its cancellation also closes the
+/// stalled connection.
+pub(crate) async fn read_body(
+    body: Body,
+    limit: usize,
+    timeout: Duration,
+) -> Result<axum::body::Bytes, BodyReadError> {
+    match tokio::time::timeout(timeout, axum::body::to_bytes(body, limit)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err(BodyReadError::TooLarge),
+        Err(_) => Err(BodyReadError::TimedOut),
+    }
+}
+
+/// The writer concurrency permit is deliberately acquired *after* the
+/// peer-controlled body read and service auth. A slow or stalled pre-auth body
+/// must never occupy one of the bounded writer slots.
+fn acquire_query_permit(state: &AppState) -> Result<tokio::sync::OwnedSemaphorePermit, ()> {
+    state.permits.clone().try_acquire_owned().map_err(|_| ())
+}
+
 /// T34 wiring order: concurrency permit -> Content-Length precheck -> body collection
 /// (DefaultBodyLimit as backstop) -> service-to-service signature verification -> only then parse
 /// `x-of-epoch`/`x-of-seq` to build TrustedCallCtx. Authentication failures are always
@@ -629,17 +703,8 @@ async fn query_handler(State(state): State<AppState>, request: axum::extract::Re
             .body(Body::from(body.to_string()))
             .unwrap()
     };
-    // Bounded concurrency (try_acquire, never queue).
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return fail(
-                "rate_limited",
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"success": false, "error": "of-sql overloaded"}),
-            )
-        }
-    };
+    // Bounded concurrency (try_acquire, never queue). The permit is taken
+    // after the pre-auth body read; see `acquire_query_permit`.
     let _inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -690,13 +755,20 @@ async fn query_handler(State(state): State<AppState>, request: axum::extract::Re
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), state.body_max).await {
+    let body = match read_body(request.into_body(), state.body_max, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return fail(
                 "protocol_error",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return fail(
+                "timeout",
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
             )
         }
     };
@@ -710,6 +782,17 @@ async fn query_handler(State(state): State<AppState>, request: axum::extract::Re
             );
         }
     }
+    // Bounded writer concurrency. Never held across a peer-controlled wait.
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "of-sql overloaded"}),
+            )
+        }
+    };
     // x-of-* may be trusted only after authentication passes.
     let budget = clamp_budget(
         state.txn_budget,
@@ -770,11 +853,11 @@ async fn query_handler(State(state): State<AppState>, request: axum::extract::Re
 }
 
 /// `POST /dbs/{id}/dump`: `D1Database.dump()`. Same trust chain as
-/// `query_handler` (permit -> Content-Length -> signature -> trusted ctx);
-/// the success body is the SQLite-compatible SQL script as
-/// `application/octet-stream` -- exactly what workerd's d1-api returns to
-/// the tenant as an ArrayBuffer. Errors are non-200 JSON: d1-api only
-/// parses an error body when the status is not 200, and would otherwise
+/// `query_handler` (Content-Length -> bounded body read -> signature ->
+/// writer permit -> trusted ctx); the success body is the SQLite-compatible
+/// SQL script as `application/octet-stream` -- exactly what workerd's d1-api
+/// returns to the tenant as an ArrayBuffer. Errors are non-200 JSON: d1-api
+/// only parses an error body when the status is not 200, and would otherwise
 /// hand the tenant the JSON error text as if it were a dump.
 async fn dump_handler(State(state): State<AppState>, request: axum::extract::Request) -> Response {
     let started = Instant::now();
@@ -786,16 +869,6 @@ async fn dump_handler(State(state): State<AppState>, request: axum::extract::Req
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::from(body.to_string()))
             .unwrap()
-    };
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return fail(
-                "rate_limited",
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"success": false, "error": "of-sql overloaded"}),
-            )
-        }
     };
     let _inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
@@ -835,13 +908,20 @@ async fn dump_handler(State(state): State<AppState>, request: axum::extract::Req
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), state.body_max).await {
+    let body = match read_body(request.into_body(), state.body_max, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return fail(
                 "protocol_error",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return fail(
+                "timeout",
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
             )
         }
     };
@@ -854,6 +934,17 @@ async fn dump_handler(State(state): State<AppState>, request: axum::extract::Req
             );
         }
     }
+    // Bounded writer concurrency: acquired only after the body read and auth.
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "of-sql overloaded"}),
+            )
+        }
+    };
     let budget = clamp_budget(
         state.txn_budget,
         headers
@@ -1021,16 +1112,6 @@ async fn drop_impl(
             .body(Body::from(body.to_string()))
             .unwrap()
     };
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return fail(
-                "rate_limited",
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"success": false, "error": "of-sql overloaded"}),
-            )
-        }
-    };
     if let Some(cl) = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -1059,13 +1140,20 @@ async fn drop_impl(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), state.body_max).await {
+    let body = match read_body(request.into_body(), state.body_max, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return fail(
                 "protocol_error",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return fail(
+                "timeout",
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
             )
         }
     };
@@ -1078,6 +1166,16 @@ async fn drop_impl(
             );
         }
     }
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "of-sql overloaded"}),
+            )
+        }
+    };
     let registry = state.registry.clone();
     let outcome = tokio::time::timeout(DROP_TOTAL_TIMEOUT, async move {
         tokio::task::spawn_blocking(move || registry.drop_db(kind, &db_id)).await
@@ -1149,16 +1247,6 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
             .body(Body::from(body.to_string()))
             .unwrap()
     };
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return fail(
-                "rate_limited",
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"success": false, "error": "of-sql overloaded"}),
-            )
-        }
-    };
     if let Some(cl) = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -1180,13 +1268,20 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body = match axum::body::to_bytes(request.into_body(), state.body_max).await {
+    let body = match read_body(request.into_body(), state.body_max, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return fail(
                 "protocol_error",
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"success": false, "error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return fail(
+                "timeout",
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"success": false, "error": "request body read timed out"}),
             )
         }
     };
@@ -1216,6 +1311,16 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
             json!({"success": false, "error": "too many ids"}),
         );
     }
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "of-sql overloaded"}),
+            )
+        }
+    };
     let mut databases = Vec::with_capacity(req.d1.len());
     // Expiry is independent of whether this particular collection names any
     // databases at all: even a database that was unbound entirely must not
@@ -1425,18 +1530,6 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
         _ => "bad_op",
     };
     let label: &'static str = op;
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return k2_bad(
-                label,
-                "rate_limited",
-                started,
-                StatusCode::TOO_MANY_REQUESTS,
-                "of-sql overloaded",
-            )
-        }
-    };
     let _inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -1478,19 +1571,33 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body =
-        match axum::body::to_bytes(request.into_body(), K2_BODY_MAX.min(state.body_max)).await {
-            Ok(b) => b,
-            Err(_) => {
-                return k2_bad(
-                    label,
-                    "protocol_error",
-                    started,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body too large",
-                )
-            }
-        };
+    let body = match read_body(
+        request.into_body(),
+        K2_BODY_MAX.min(state.body_max),
+        state.body_read_timeout,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            return k2_bad(
+                label,
+                "protocol_error",
+                started,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return k2_bad(
+                label,
+                "timeout",
+                started,
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            )
+        }
+    };
     if let Some(auth) = &state.auth {
         if !auth.verify(&headers, &method, &path_query, &body) {
             return k2_bad(
@@ -1502,6 +1609,19 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
             );
         }
     }
+    // Bounded writer concurrency: acquired only after the body read and auth.
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return k2_bad(
+                label,
+                "rate_limited",
+                started,
+                StatusCode::TOO_MANY_REQUESTS,
+                "of-sql overloaded",
+            )
+        }
+    };
     let stream = match crate::k2::StreamId::parse(&id_raw) {
         Ok(s) => s,
         Err(e) => return k2_fail(label, "invalid_id", started, &e),
@@ -1541,6 +1661,12 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
                 let arr = arr.as_array().ok_or_else(|| {
                     crate::k2::K2Error::InvalidInput("records must be an array".into())
                 })?;
+                // Refuse the count before sizing the record vector or
+                // decoding any element: a small body can hold a very
+                // large number of empty records.
+                if arr.len() > crate::k2::BATCH_MAX_RECORDS {
+                    return Err(crate::k2::K2Error::TooLarge);
+                }
                 let mut records = Vec::with_capacity(arr.len());
                 for r in arr {
                     let content_hex =
@@ -1731,12 +1857,18 @@ async fn time_travel_handler(
             );
         }
     }
-    let body = match axum::body::to_bytes(request.into_body(), TT_BODY_MAX).await {
+    let body = match read_body(request.into_body(), TT_BODY_MAX, state.body_read_timeout).await {
         Ok(b) => b,
-        Err(_) => {
+        Err(BodyReadError::TooLarge) => {
             return tt_json(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return tt_json(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
             )
         }
     };
@@ -1958,12 +2090,43 @@ async fn time_travel_status_handler(
 /// Both directions are async jobs: the POST validates + spools + starts a
 /// blocking task, the cell polls the status endpoint, exactly like online
 /// time travel. EXPORT streams generation into a spool file through a
-/// second-connection WAL snapshot (the writer never blocks); IMPORT spools
-/// the ingress script, then executes it in ONE transaction with the dedup
-/// ledger keyed by the signed (epoch, seq). Artifacts are never in memory:
-/// export generation streams, import memory is the script size bounded by
-/// the transfer cap (the documented single-transaction trade-off).
+/// second-connection WAL snapshot (the writer never blocks); IMPORT streams
+/// the ingress body into a spool file through the hasher, then executes it
+/// in ONE transaction with the dedup ledger keyed by the signed (epoch,
+/// seq). Ingress/export artifacts are never buffered in memory; the import
+/// execution task still materializes the spooled script (its size is
+/// bounded by the transfer cap — the documented single-transaction
+/// trade-off), but only after authentication and under the running-job cap.
 const TRANSFER_JOB_CAP: usize = 64;
+/// Concurrent import-ingress streams (see `AppState::transfer_permits`).
+/// Each stream is bounded by `transfer_max_bytes` on disk, so this also
+/// bounds pre-auth spool disk to `TRANSFER_IMPORT_PERMITS *
+/// transfer_max_bytes`.
+const TRANSFER_IMPORT_PERMITS: usize = 4;
+/// Makes concurrent ingress temp spool names unique within the process;
+/// combined with the pid they stay unique across restarts until the
+/// startup sweep reclaims the tree.
+static TRANSFER_TMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Fairness caps for newly accepted running jobs. Terminal entries do not
+/// count against the job caps (they are metadata/artifact retention), but
+/// their artifact charge still counts against the byte caps below.
+const TRANSFER_DB_JOB_CAP: usize = 4;
+const TRANSFER_TENANT_JOB_CAP: usize = 8;
+/// Byte caps are multiples of the configured single-transfer cap. With the
+/// default 256 MiB transfer cap the shared spool is bounded at 2 GiB, one
+/// tenant at 1 GiB, and one database at 512 MiB of charged artifacts.
+///
+/// A default-size export reserves a full transfer unit while it runs, and a
+/// finished export stays charged at its real size for the terminal TTL. The
+/// per-database cap is therefore two units, not one: with one unit, any
+/// retained byte on a database (a finished export of it, even a few KiB)
+/// refused the next default-size export of that database for an hour, and a
+/// running export refused every import into it. The tenant cap is likewise
+/// sized so a tenant can run more than two default-size jobs at once while
+/// staying at half of the shared spool.
+const TRANSFER_SPOOL_CAP_MULTIPLIER: u64 = 8;
+const TRANSFER_TENANT_BYTE_CAP_MULTIPLIER: u64 = 4;
+const TRANSFER_DB_BYTE_CAP_MULTIPLIER: u64 = 2;
 /// Terminal jobs (and their export artifacts) are reaped one hour after
 /// completion — long enough for cell redelivery/crash recovery, short
 /// enough that spool disk stays bounded.
@@ -1984,8 +2147,90 @@ fn valid_transfer_job_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+/// Tenant attribution is opaque to of-sql, but bounded to the control-plane
+/// tenant identifier shape (`[A-Za-z0-9_.:-]`, at most 128 bytes; bare `.` and
+/// `..` are not identifiers). The value is a map key only, never a path.
+fn valid_transfer_tenant(id: &str) -> bool {
+    !id.is_empty()
+        && id != "."
+        && id != ".."
+        && id.len() <= 128
+        && id.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
+        })
+}
+
+/// Extract the signed tenant attribution for a transfer submission. The
+/// production authenticated surface fails closed when it is absent; the
+/// auth-less unit-test mode falls back to a database-scoped bucket so tests
+/// that do not exercise tenancy keep their historical pass-through shape.
+fn transfer_tenant(
+    headers: &HeaderMap,
+    state: &AppState,
+    db: &str,
+) -> Result<String, Response> {
+    match headers
+        .get(TRANSFER_TENANT_HEADER)
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(t) if valid_transfer_tenant(t) => Ok(t.to_string()),
+        Some(_) => Err(tt_json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "invalid transfer tenant"}),
+        )),
+        None if state.auth.is_some() => Err(tt_json(
+            StatusCode::BAD_REQUEST,
+            json!({"error": "missing transfer tenant"}),
+        )),
+        None => Ok(format!("db-{db}")),
+    }
+}
+
 fn transfer_spool_dir(state: &AppState, db: &str) -> std::path::PathBuf {
     state.transfer_spool.join(db)
+}
+
+/// Flat directory (directly under the spool root) that holds import bodies
+/// while they stream, i.e. before the caller is authenticated. Keeping
+/// unauthenticated ingress out of the per-db tree means a refused request
+/// leaves no per-db directory behind. The leading `_` is outside the
+/// database-id charset (`validate_database_id` accepts lowercase ASCII
+/// alphanumerics only), so this name can never collide with a per-db
+/// spool directory. Same filesystem as the per-db dirs, so the claim-time
+/// rename stays atomic; the startup sweep clears it with the rest of the
+/// tree.
+const TRANSFER_INGRESS_DIR: &str = "_ingress";
+
+fn transfer_ingress_dir(state: &AppState) -> std::path::PathBuf {
+    state.transfer_spool.join(TRANSFER_INGRESS_DIR)
+}
+
+/// Owns an import-ingress temp spool file until it is renamed into the
+/// job's spool path: every early return, and a handler future dropped
+/// mid-stream (client disconnect), removes the file.
+struct IngressTempGuard {
+    path: Option<std::path::PathBuf>,
+}
+
+impl IngressTempGuard {
+    fn path(&self) -> &std::path::Path {
+        self.path
+            .as_deref()
+            .expect("ingress temp guard already disarmed")
+    }
+
+    /// The file was renamed away; nothing is left to clean up.
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for IngressTempGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            transfer_remove_spool(&path);
+        }
+    }
 }
 
 /// Delete the job's spool artifact if present. Import scripts are removed
@@ -1995,39 +2240,160 @@ fn transfer_remove_spool(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
 }
 
-/// Lazily reap terminal jobs past the TTL, then enforce the cap by evicting
-/// oldest-terminal-first. Returns false when the map is still full of
-/// RUNNING jobs — the caller rejects the new submission with 429.
-fn transfer_evict(
-    map: &mut std::collections::HashMap<(String, &'static str, String), TransferJob>,
-) -> bool {
+fn transfer_spool_bytes(
+    map: &std::collections::HashMap<(String, &'static str, String), TransferJob>,
+) -> u64 {
+    map.values()
+        .fold(0u64, |acc, j| acc.saturating_add(j.charge_bytes))
+}
+
+fn transfer_byte_caps(state: &AppState) -> (u64, u64, u64) {
+    let unit = state.transfer_max_bytes as u64;
+    (
+        unit.saturating_mul(TRANSFER_SPOOL_CAP_MULTIPLIER),
+        unit.saturating_mul(TRANSFER_TENANT_BYTE_CAP_MULTIPLIER),
+        unit.saturating_mul(TRANSFER_DB_BYTE_CAP_MULTIPLIER),
+    )
+}
+
+/// Plan the terminal-job evictions needed for a new admission: expired jobs
+/// plus oldest-terminal-first pressure relief. Returns Err when RUNNING jobs
+/// alone still exceed the global job/byte budgets. Nothing is removed here —
+/// the caller commits the plan only after every quota check has passed, so a
+/// refused submission never destroys retained artifacts as a side effect.
+fn transfer_eviction_plan(
+    map: &std::collections::HashMap<(String, &'static str, String), TransferJob>,
+    spool_cap: u64,
+    incoming_bytes: u64,
+) -> Result<Vec<(String, &'static str, String)>, &'static str> {
     let now = transfer_now_secs();
-    let expired: Vec<(String, &'static str, String)> = map
+    let mut terminal: Vec<((String, &'static str, String), u64, i64, bool)> = map
         .iter()
-        .filter(|(_, j)| j.terminal_at.is_some_and(|t| now - t > TRANSFER_TERMINAL_TTL_SECS))
-        .map(|(k, _)| k.clone())
+        .filter_map(|(k, j)| {
+            j.terminal_at.map(|at| {
+                (
+                    k.clone(),
+                    j.charge_bytes,
+                    at,
+                    now - at > TRANSFER_TERMINAL_TTL_SECS,
+                )
+            })
+        })
         .collect();
-    for k in expired {
-        if let Some(j) = map.remove(&k) {
-            transfer_remove_spool(&j.spool_path);
+    terminal.sort_by_key(|(_, _, at, _)| *at);
+
+    let mut len = map.len();
+    let mut bytes = transfer_spool_bytes(map);
+    let mut evictions = Vec::new();
+    for (key, charge, _, expired) in terminal {
+        let pressure = len >= TRANSFER_JOB_CAP
+            || bytes.saturating_add(incoming_bytes) > spool_cap;
+        if !pressure && !expired {
+            break;
+        }
+        len = len.saturating_sub(1);
+        bytes = bytes.saturating_sub(charge);
+        evictions.push(key);
+    }
+    if len >= TRANSFER_JOB_CAP {
+        return Err("too many transfer jobs running");
+    }
+    if bytes.saturating_add(incoming_bytes) > spool_cap {
+        return Err("transfer spool byte capacity exhausted");
+    }
+    Ok(evictions)
+}
+
+fn transfer_commit_evictions(
+    map: &mut std::collections::HashMap<(String, &'static str, String), TransferJob>,
+    evictions: Vec<(String, &'static str, String)>,
+) {
+    for key in evictions {
+        if let Some(job) = map.remove(&key) {
+            transfer_remove_spool(&job.spool_path);
         }
     }
-    while map.len() >= TRANSFER_JOB_CAP {
-        let oldest = map
-            .iter()
-            .filter(|(_, j)| j.terminal_at.is_some())
-            .min_by_key(|(_, j)| j.terminal_at.unwrap_or(i64::MAX))
-            .map(|(k, _)| k.clone());
-        match oldest {
-            Some(k) => {
-                if let Some(j) = map.remove(&k) {
-                    transfer_remove_spool(&j.spool_path);
-                }
+}
+
+/// Per-database/per-tenant fairness check for a NEW job. Running jobs are
+/// counted for job slots; all charged artifacts (including retained terminal
+/// exports) are counted for bytes. Entries in the already-planned global
+/// eviction set are excluded because they will be removed before insertion
+/// when admission succeeds.
+fn transfer_quota_error(
+    map: &std::collections::HashMap<(String, &'static str, String), TransferJob>,
+    state: &AppState,
+    db: &str,
+    tenant: &str,
+    incoming_bytes: u64,
+    evictions: &[(String, &'static str, String)],
+) -> Option<&'static str> {
+    let (_, tenant_byte_cap, db_byte_cap) = transfer_byte_caps(state);
+    let mut db_running = 0usize;
+    let mut tenant_running = 0usize;
+    let mut db_bytes = 0u64;
+    let mut tenant_bytes = 0u64;
+    for (key, job) in map {
+        if evictions.iter().any(|evicted| evicted == key) {
+            continue;
+        }
+        let job_db = &key.0;
+        if job.terminal_at.is_none() {
+            if job_db == db {
+                db_running += 1;
             }
-            None => return false,
+            if job.tenant == tenant {
+                tenant_running += 1;
+            }
+        }
+        if job_db == db {
+            db_bytes = db_bytes.saturating_add(job.charge_bytes);
+        }
+        if job.tenant == tenant {
+            tenant_bytes = tenant_bytes.saturating_add(job.charge_bytes);
         }
     }
-    true
+    if db_running >= TRANSFER_DB_JOB_CAP {
+        return Some("too many transfer jobs for database");
+    }
+    if tenant_running >= TRANSFER_TENANT_JOB_CAP {
+        return Some("too many transfer jobs for tenant");
+    }
+    if db_bytes.saturating_add(incoming_bytes) > db_byte_cap {
+        return Some("database transfer byte quota exceeded");
+    }
+    if tenant_bytes.saturating_add(incoming_bytes) > tenant_byte_cap {
+        return Some("tenant transfer byte quota exceeded");
+    }
+    None
+}
+
+/// Response for an idempotent jobId replay, or a conflict when the same key
+/// is reused by another tenant or with different input.
+fn transfer_existing_response(
+    existing: Option<&TransferJob>,
+    fingerprint: &str,
+    tenant: &str,
+    kind: &str,
+    job_id: &str,
+    db_id: &str,
+) -> Option<Response> {
+    let existing = existing?;
+    if existing.tenant != tenant || existing.fingerprint != fingerprint {
+        let error = if kind == "export" {
+            "jobId already used with a different export request"
+        } else {
+            "jobId already used with a different import"
+        };
+        return Some(tt_json(StatusCode::CONFLICT, json!({"error": error})));
+    }
+    Some(match &existing.status {
+        TransferStatus::Running => tt_json(
+            StatusCode::ACCEPTED,
+            json!({"status": "accepted", "jobId": job_id, "databaseId": db_id}),
+        ),
+        _ => tt_json(StatusCode::OK, transfer_status_json(existing)),
+    })
 }
 
 fn transfer_status_json(job: &TransferJob) -> serde_json::Value {
@@ -2046,11 +2412,23 @@ fn transfer_finish(
     key: (String, &'static str, String),
     status: TransferStatus,
 ) {
+    let terminal_charge = if key.1 == "export" {
+        match &status {
+            TransferStatus::Done(outcome) => outcome
+                .get("bytes")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0),
+            _ => 0,
+        }
+    } else {
+        0
+    };
     let mut map = jobs.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(job) = map.get_mut(&key) {
         if key.1 == "import" {
             transfer_remove_spool(&job.spool_path);
         }
+        job.charge_bytes = terminal_charge;
         job.status = status;
         job.terminal_at = Some(transfer_now_secs());
     }
@@ -2089,6 +2467,68 @@ fn transfer_open_spool_write(path: &std::path::Path) -> std::io::Result<std::fs:
     opts.open(path)
 }
 
+/// Why an import-ingress stream stopped before a complete spool file existed.
+enum ImportSpoolError {
+    /// More than the transfer cap arrived (or the transport failed mid-body,
+    /// which `read_body` likewise surfaces as an over-cap read).
+    TooLarge,
+    /// The peer did not finish sending the body before the transfer deadline.
+    TimedOut,
+    /// The spool file could not be written.
+    Io,
+}
+
+/// Stream an import body into an already-created spool file frame by frame,
+/// hashing as we go.
+///
+/// The body is never buffered in memory: peak ingress memory is one
+/// transport frame, the running byte count aborts the stream the moment it
+/// exceeds `cap`, and the whole read is bounded by `timeout` (cancellation
+/// drops the body stream, closing a stalled connection). Returns the file
+/// (still open, for a later sync), the byte count, and the hex SHA-256 of
+/// the exact bytes written — the digest the service signature covers.
+async fn stream_import_body_to_file(
+    body: Body,
+    mut file: tokio::fs::File,
+    cap: usize,
+    timeout: Duration,
+) -> Result<(tokio::fs::File, u64, String), ImportSpoolError> {
+    use axum::body::HttpBody as _;
+    use sha2::Digest as _;
+    use std::pin::Pin;
+    use tokio::io::AsyncWriteExt as _;
+    let mut body = body;
+    let mut hasher = sha2::Sha256::new();
+    let mut total: u64 = 0;
+    let streaming = async {
+        loop {
+            let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+            match frame {
+                None => break Ok(()),
+                Some(Ok(frame)) => {
+                    // Trailer frames carry no script bytes.
+                    if let Ok(data) = frame.into_data() {
+                        if total.saturating_add(data.len() as u64) > cap as u64 {
+                            return Err(ImportSpoolError::TooLarge);
+                        }
+                        total += data.len() as u64;
+                        hasher.update(&data);
+                        file.write_all(&data)
+                            .await
+                            .map_err(|_| ImportSpoolError::Io)?;
+                    }
+                }
+                Some(Err(_)) => return Err(ImportSpoolError::TooLarge),
+            }
+        }
+    };
+    match tokio::time::timeout(timeout, streaming).await {
+        Err(_) => Err(ImportSpoolError::TimedOut),
+        Ok(Err(e)) => Err(e),
+        Ok(Ok(())) => Ok((file, total, hex::encode(hasher.finalize()))),
+    }
+}
+
 async fn transfer_export_handler(
     State(state): State<AppState>,
     axum::extract::Path((db_id,)): axum::extract::Path<(String,)>,
@@ -2110,10 +2550,25 @@ async fn transfer_export_handler(
             return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request body too large"}));
         }
     }
-    let body = match axum::body::to_bytes(request.into_body(), TRANSFER_EXPORT_BODY_MAX).await {
+    let body = match read_body(
+        request.into_body(),
+        TRANSFER_EXPORT_BODY_MAX,
+        state.body_read_timeout,
+    )
+    .await
+    {
         Ok(b) => b,
-        Err(_) => {
-            return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "request body too large"}))
+        Err(BodyReadError::TooLarge) => {
+            return tt_json(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                json!({"error": "request body too large"}),
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return tt_json(
+                StatusCode::REQUEST_TIMEOUT,
+                json!({"error": "request body read timed out"}),
+            )
         }
     };
     if let Some(auth) = &state.auth {
@@ -2124,6 +2579,10 @@ async fn transfer_export_handler(
     if crate::paths::validate_database_id(&db_id).is_err() {
         return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid database id"}));
     }
+    let tenant = match transfer_tenant(&headers, &state, &db_id) {
+        Ok(t) => t,
+        Err(response) => return response,
+    };
     #[derive(serde::Deserialize)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     struct ExportBody {
@@ -2193,28 +2652,72 @@ async fn transfer_export_handler(
     };
     let key = (db_id.clone(), "export", parsed.job_id.clone());
     {
-        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key) {
-            if existing.fingerprint != fingerprint {
-                return tt_json(
-                    StatusCode::CONFLICT,
-                    json!({"error": "jobId already used with a different export request"}),
-                );
-            }
-            return match &existing.status {
-                TransferStatus::Running => tt_json(
-                    StatusCode::ACCEPTED,
-                    json!({"status": "accepted", "jobId": key.2, "databaseId": db_id}),
-                ),
-                _ => tt_json(StatusCode::OK, transfer_status_json(existing)),
-            };
+        let map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(response) = transfer_existing_response(
+            map.get(&key),
+            &fingerprint,
+            &tenant,
+            "export",
+            &parsed.job_id,
+            &db_id,
+        ) {
+            return response;
         }
-        if !transfer_evict(&mut map) {
+    }
+
+    // A new transfer occupies one writer-concurrency permit and one drain
+    // slot for the whole blocking job, not just for the accepting request.
+    // Both are try-acquired before the job is inserted so a rejected request
+    // allocates neither a job nor spool bytes.
+    let job_inflight = match state.inflight.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return tt_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"error": "of-sql draining"}),
+            )
+        }
+    };
+    let job_permit = match state.permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
             return tt_json(
                 StatusCode::TOO_MANY_REQUESTS,
-                json!({"error": "too many transfer jobs running"}),
-            );
+                json!({"error": "of-sql overloaded"}),
+            )
         }
+    };
+    let incoming_bytes = max_bytes as u64;
+    {
+        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(response) = transfer_existing_response(
+            map.get(&key),
+            &fingerprint,
+            &tenant,
+            "export",
+            &parsed.job_id,
+            &db_id,
+        ) {
+            return response;
+        }
+        let (spool_cap, _, _) = transfer_byte_caps(&state);
+        let evictions = match transfer_eviction_plan(&map, spool_cap, incoming_bytes) {
+            Ok(evictions) => evictions,
+            Err(error) => {
+                return tt_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": error}));
+            }
+        };
+        if let Some(error) = transfer_quota_error(
+            &map,
+            &state,
+            &db_id,
+            &tenant,
+            incoming_bytes,
+            &evictions,
+        ) {
+            return tt_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": error}));
+        }
+        transfer_commit_evictions(&mut map, evictions);
         let spool_dir = transfer_spool_dir(&state, &db_id);
         let spool_path = spool_dir.join(format!("{}.export.sql", parsed.job_id));
         map.insert(
@@ -2222,6 +2725,8 @@ async fn transfer_export_handler(
             TransferJob {
                 status: TransferStatus::Running,
                 fingerprint,
+                tenant,
+                charge_bytes: incoming_bytes,
                 spool_path,
                 terminal_at: None,
             },
@@ -2235,6 +2740,8 @@ async fn transfer_export_handler(
     let job_key = key.clone();
     let job_id = parsed.job_id.clone();
     tokio::task::spawn_blocking(move || {
+        let _inflight = job_inflight;
+        let _permit = job_permit;
         let result = (|| -> Result<serde_json::Value, EngineError> {
             use sha2::Digest as _;
             let engine = registry.get_until(crate::paths::ResourceKind::D1, &db_id, deadline)?;
@@ -2265,12 +2772,24 @@ async fn transfer_export_handler(
             match generated {
                 Ok(stats) => {
                     use std::io::Write;
-                    sink.flush().map_err(EngineError::Io)?;
-                    sink.file.sync_all().map_err(EngineError::Io)?;
+                    // Every failure after the partial file exists must remove
+                    // it: failed jobs charge zero bytes, so a stranded `.part`
+                    // would otherwise escape the spool-byte accounting.
+                    if let Err(e) = sink.flush() {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(EngineError::Io(e));
+                    }
+                    if let Err(e) = sink.file.sync_all() {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(EngineError::Io(e));
+                    }
                     drop(sink.file);
                     use sha2::Digest;
                     let sha256 = hex::encode(sink.hasher.finalize());
-                    std::fs::rename(&part_path, &final_path).map_err(EngineError::Io)?;
+                    if let Err(e) = std::fs::rename(&part_path, &final_path) {
+                        let _ = std::fs::remove_file(&part_path);
+                        return Err(EngineError::Io(e));
+                    }
                     Ok(json!({
                         "bytes": stats.bytes,
                         "sha256": sha256,
@@ -2309,15 +2828,24 @@ async fn transfer_import_handler(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let cap = state.transfer_max_bytes;
-    if let Some(cl) = headers
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        if cl > cap {
-            return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "import script exceeds the transfer byte cap"}));
+    // Drain tracking first, like the query surface: a graceful shutdown
+    // waits for this ingress stream instead of cutting it off mid-spool.
+    // The same permit is moved into the blocking job once it is accepted.
+    let job_inflight = match state.inflight.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return tt_json(
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"success": false, "error": "of-sql draining"}),
+            )
         }
+    };
+    // Path components are format-checked before they name a spool file; the
+    // ingress stream below spools before authentication (the signature is
+    // verified against the streamed digest), so an unvalidated id must
+    // never reach the filesystem.
+    if crate::paths::validate_database_id(&db_id).is_err() {
+        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid database id"}));
     }
     let job_id = request
         .uri()
@@ -2329,29 +2857,125 @@ async fn transfer_import_handler(
             })
         })
         .unwrap_or_default();
-    let body = match axum::body::to_bytes(request.into_body(), cap).await {
-        Ok(b) => b,
-        Err(_) => {
-            return tt_json(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                json!({"error": "import script exceeds the transfer byte cap"}),
-            )
-        }
-    };
-    if let Some(auth) = &state.auth {
-        if !auth.verify(&headers, &method, &path_query, &body) {
-            return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
-        }
-    }
-    if crate::paths::validate_database_id(&db_id).is_err() {
-        return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid database id"}));
-    }
     if !valid_transfer_job_id(&job_id) {
         return tt_json(StatusCode::BAD_REQUEST, json!({"error": "invalid jobId"}));
     }
-    if body.is_empty() {
+    let cap = state.transfer_max_bytes;
+    if let Some(cl) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        if cl > cap {
+            return tt_json(StatusCode::PAYLOAD_TOO_LARGE, json!({"error": "import script exceeds the transfer byte cap"}));
+        }
+    }
+    // Bound concurrent ingress streams before reading a single body byte.
+    // The stream spools to disk, so this separate pool caps pre-auth disk
+    // and task count; it is not the writer pool, so a stalled stream cannot
+    // occupy a writer slot (see `AppState::transfer_permits`).
+    let _ingress = match state.transfer_permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return tt_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error": "too many transfer imports in progress"}),
+            )
+        }
+    };
+    // Spool to a unique temp file first: the job claim (and its replay /
+    // conflict answers) can only be decided once the script digest exists,
+    // and two concurrent submissions of one jobId must not share a path.
+    // The caller is not authenticated yet, so the temp file lives in the
+    // flat ingress dir, never in a per-db dir: a refused request must not
+    // leave per-db filesystem state behind. The per-db dir is created and
+    // the temp file renamed into it only at claim time, after auth; every
+    // other path (including a dropped handler future) removes the temp
+    // file through the guard, and a crash orphan is reclaimed by the
+    // startup sweep.
+    let spool_dir = transfer_spool_dir(&state, &db_id);
+    let spool_path = spool_dir.join(format!("{job_id}.import.sql"));
+    let ingress_dir = transfer_ingress_dir(&state);
+    let tmp_path = ingress_dir.join(format!(
+        "{db_id}.{job_id}.import.sql.part-{}-{}",
+        std::process::id(),
+        TRANSFER_TMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let created = {
+        let tmp = tmp_path.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<std::fs::File> {
+            of_securefs::ensure_secure_dir(&ingress_dir)?;
+            transfer_open_spool_write(&tmp)
+        })
+        .await
+    };
+    let std_file = match created {
+        Ok(Ok(f)) => f,
+        _ => {
+            return tt_json(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({"error": "transfer spool write failed"}),
+            )
+        }
+    };
+    // `create_new` succeeded, so this request owns the temp file from here.
+    let mut tmp_guard = IngressTempGuard {
+        path: Some(tmp_path),
+    };
+    // An import body may legitimately be up to `transfer_max_bytes` (256 MiB
+    // by default, 1 GiB at most), far more than the general body deadline
+    // allows on a slow link. It gets the transfer deadline instead; the
+    // deadline still bounds a stall, and the byte cap bounds the spool.
+    // The cap is the transfer cap, not `body_max`: ingress memory no longer
+    // scales with the body (it streams to disk), so the general in-memory
+    // body limit must not reject legitimate scripts between the two caps.
+    let read_deadline = state.transfer_deadline.max(state.body_read_timeout);
+    let (spool_file, spooled_bytes, script_sha256) =
+        match stream_import_body_to_file(request.into_body(), tokio::fs::File::from_std(std_file), cap, read_deadline).await {
+            Ok(done) => done,
+            Err(ImportSpoolError::TooLarge) => {
+                return tt_json(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    json!({"error": "import script exceeds the transfer byte cap"}),
+                );
+            }
+            Err(ImportSpoolError::TimedOut) => {
+                return tt_json(
+                    StatusCode::REQUEST_TIMEOUT,
+                    json!({"error": "request body read timed out"}),
+                );
+            }
+            Err(ImportSpoolError::Io) => {
+                return tt_json(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({"error": "transfer spool write failed"}),
+                );
+            }
+        };
+    // Service-to-service auth over the streamed digest: the signature
+    // covers method/path+query/body-sha256/epoch/seq(/tenant), exactly as
+    // `verify` computes it over a buffered body.
+    if let Some(auth) = &state.auth {
+        if !auth.verify_body_sha256_hex(&headers, &method, &path_query, &script_sha256) {
+            return tt_json(StatusCode::UNAUTHORIZED, json!({"error": "unauthorized"}));
+        }
+    }
+    // The tenant attribution is part of the signed message, so it is only
+    // trusted after the signature check above.
+    let tenant = match transfer_tenant(&headers, &state, &db_id) {
+        Ok(t) => t,
+        Err(response) => return response,
+    };
+    if spooled_bytes == 0 {
         return tt_json(StatusCode::BAD_REQUEST, json!({"error": "import script is empty"}));
     }
+    if spool_file.sync_all().await.is_err() {
+        return tt_json(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json!({"error": "transfer spool write failed"}),
+        );
+    }
+    drop(spool_file);
     // The dedup (epoch, seq) is mandatory: it is what makes a redelivered
     // import idempotent after a crash between commit and ack. Signed
     // headers, trusted only after auth — same rule as the query surface.
@@ -2362,7 +2986,7 @@ async fn transfer_import_handler(
             return tt_json(
                 StatusCode::BAD_REQUEST,
                 json!({"error": "x-of-epoch/x-of-seq must be a u64 pair"}),
-            )
+            );
         }
     };
     let Some(seq) = call.seq else {
@@ -2371,65 +2995,94 @@ async fn transfer_import_handler(
             json!({"error": "import requires a dedup x-of-seq"}),
         );
     };
-    use sha2::Digest;
-    let script_sha256 = hex::encode(sha2::Sha256::digest(&body));
     let fingerprint = format!("{}|{seq}|{script_sha256}", call.epoch);
     let key = (db_id.clone(), "import", job_id.clone());
+    // Claim under the lock: replay/conflict answers are decided here, and
+    // the per-db dir creation + rename happen inside the same critical
+    // section so a concurrent submission of the same jobId can never
+    // observe a half-claimed job or overwrite the winner's spool path.
+    // Every refusal removes the temp spool (guard drop).
     {
-        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = map.get(&key) {
-            if existing.fingerprint != fingerprint {
-                return tt_json(
-                    StatusCode::CONFLICT,
-                    json!({"error": "jobId already used with a different import"}),
-                );
-            }
-            return match &existing.status {
-                TransferStatus::Running => tt_json(
-                    StatusCode::ACCEPTED,
-                    json!({"status": "accepted", "jobId": key.2, "databaseId": db_id}),
-                ),
-                _ => tt_json(StatusCode::OK, transfer_status_json(existing)),
-            };
-        }
-        if !transfer_evict(&mut map) {
-            return tt_json(
-                StatusCode::TOO_MANY_REQUESTS,
-                json!({"error": "too many transfer jobs running"}),
-            );
+        let map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(response) = transfer_existing_response(
+            map.get(&key),
+            &fingerprint,
+            &tenant,
+            "import",
+            &job_id,
+            &db_id,
+        ) {
+            return response;
         }
     }
-    // Spool BEFORE accepting: a disk failure here means the import never
-    // started, surfaced synchronously instead of as a half-tracked job.
-    let spool_dir = transfer_spool_dir(&state, &db_id);
-    let spool_path = spool_dir.join(format!("{job_id}.import.sql"));
-    let spool_bytes = body.to_vec();
-    let spool_dir_c = spool_dir.clone();
-    let spool_path_c = spool_path.clone();
-    let written = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        of_securefs::ensure_secure_dir(&spool_dir_c)?;
-        let mut f = transfer_open_spool_write(&spool_path_c)?;
-        use std::io::Write;
-        f.write_all(&spool_bytes)?;
-        f.sync_all()
-    })
-    .await;
-    match written {
-        Ok(Ok(())) => {}
-        _ => {
+
+    // Same rule as export: the blocking import holds a writer permit and a
+    // drain slot for its whole lifetime. Acquire the writer permit before
+    // reserving the job so overload cannot create spool pressure behind the
+    // back of the concurrency limiter; the drain slot is the one this
+    // handler already holds for the ingress stream, moved into the job.
+    let job_permit = match state.permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return tt_json(
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"error": "of-sql overloaded"}),
+            )
+        }
+    };
+    let incoming_bytes = spooled_bytes;
+    // Claim under the lock: replay/conflict answers, quota accounting, and
+    // the per-db dir creation + rename all happen inside one critical
+    // section, so a concurrent submission of the same jobId can never
+    // observe a half-claimed job or overwrite the winner's spool path, and
+    // concurrent imports cannot both pass the byte caps. Every refusal
+    // removes the temp spool (guard drop).
+    {
+        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(response) = transfer_existing_response(
+            map.get(&key),
+            &fingerprint,
+            &tenant,
+            "import",
+            &job_id,
+            &db_id,
+        ) {
+            return response;
+        }
+        let (spool_cap, _, _) = transfer_byte_caps(&state);
+        let evictions = match transfer_eviction_plan(&map, spool_cap, incoming_bytes) {
+            Ok(evictions) => evictions,
+            Err(error) => {
+                return tt_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": error}));
+            }
+        };
+        if let Some(error) = transfer_quota_error(
+            &map,
+            &state,
+            &db_id,
+            &tenant,
+            incoming_bytes,
+            &evictions,
+        ) {
+            return tt_json(StatusCode::TOO_MANY_REQUESTS, json!({"error": error}));
+        }
+        if of_securefs::ensure_secure_dir(&spool_dir).is_err()
+            || std::fs::rename(tmp_guard.path(), &spool_path).is_err()
+        {
             return tt_json(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 json!({"error": "transfer spool write failed"}),
-            )
+            );
         }
-    }
-    {
-        let mut map = state.transfer_jobs.lock().unwrap_or_else(|e| e.into_inner());
+        tmp_guard.disarm();
+        transfer_commit_evictions(&mut map, evictions);
         map.insert(
             key.clone(),
             TransferJob {
                 status: TransferStatus::Running,
                 fingerprint,
+                tenant,
+                charge_bytes: incoming_bytes,
                 spool_path: spool_path.clone(),
                 terminal_at: None,
             },
@@ -2441,6 +3094,8 @@ async fn transfer_import_handler(
     let epoch = call.epoch;
     let job_key = key.clone();
     tokio::task::spawn_blocking(move || {
+        let _inflight = job_inflight;
+        let _permit = job_permit;
         let result = (|| -> Result<serde_json::Value, EngineError> {
             let engine = registry.get_until(crate::paths::ResourceKind::D1, &db_id, deadline)?;
             // Memory = script size bounded by the transfer cap: the
@@ -2735,18 +3390,6 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
         _ => "bad_op",
     };
     let label: &'static str = op;
-    let _permit = match state.permits.clone().try_acquire_owned() {
-        Ok(p) => p,
-        Err(_) => {
-            return queue_bad(
-                label,
-                "rate_limited",
-                started,
-                StatusCode::TOO_MANY_REQUESTS,
-                "of-sql overloaded",
-            )
-        }
-    };
     let _inflight = match state.inflight.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
@@ -2788,19 +3431,33 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
     let headers = request.headers().clone();
-    let body =
-        match axum::body::to_bytes(request.into_body(), QUEUE_BODY_MAX.min(state.body_max)).await {
-            Ok(b) => b,
-            Err(_) => {
-                return queue_bad(
-                    label,
-                    "protocol_error",
-                    started,
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request body too large",
-                )
-            }
-        };
+    let body = match read_body(
+        request.into_body(),
+        QUEUE_BODY_MAX.min(state.body_max),
+        state.body_read_timeout,
+    )
+    .await
+    {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            return queue_bad(
+                label,
+                "protocol_error",
+                started,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            )
+        }
+        Err(BodyReadError::TimedOut) => {
+            return queue_bad(
+                label,
+                "timeout",
+                started,
+                StatusCode::REQUEST_TIMEOUT,
+                "request body read timed out",
+            )
+        }
+    };
     if let Some(auth) = &state.auth {
         if !auth.verify(&headers, &method, &path_query, &body) {
             return queue_bad(
@@ -2812,6 +3469,19 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
             );
         }
     }
+    // Bounded writer concurrency: acquired only after the body read and auth.
+    let _permit = match acquire_query_permit(&state) {
+        Ok(p) => p,
+        Err(()) => {
+            return queue_bad(
+                label,
+                "rate_limited",
+                started,
+                StatusCode::TOO_MANY_REQUESTS,
+                "of-sql overloaded",
+            )
+        }
+    };
     let queue = match crate::queue::QueueId::parse(&id_raw) {
         Ok(q) => q,
         Err(e) => return queue_fail(label, "invalid_id", started, &e),
@@ -2832,6 +3502,7 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                     serde_json::from_slice(&body).map_err(|e| {
                         crate::queue::QueueError::InvalidInput(format!("body json: {e}"))
                     })?;
+                let owner = req.owner_tenant.clone();
                 let mut msgs = Vec::with_capacity(req.messages.len());
                 for m in req.messages {
                     let body_bytes = hex::decode(&m.body).map_err(|_| {
@@ -2845,7 +3516,9 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                         timestamp_ms: m.timestamp_ms,
                     });
                 }
-                let r = backend.send(&queue, &msgs, now).await?;
+                let r = backend
+                    .send_for_tenant(&queue, &msgs, owner.as_deref(), now)
+                    .await?;
                 Ok(json!({
                     "success": true,
                     "enqueued": r.inserted,
@@ -2859,13 +3532,14 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                         crate::queue::QueueError::InvalidInput(format!("body json: {e}"))
                     })?;
                 let batch = backend
-                    .claim(
+                    .claim_for_tenant(
                         &queue,
                         &req.holder_id,
                         req.holder_ttl_ms,
                         req.max,
                         req.max_bytes,
                         req.lease_ttl_ms,
+                        req.owner_tenant.as_deref(),
                         now,
                     )
                     .await?;

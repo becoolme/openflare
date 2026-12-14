@@ -36,9 +36,33 @@
 //! Atomic write (tmp + rename + dir fsync) under the host-owned
 //! `<work_dir>/wf-del/<tenant>/<classKey>/<hexId>.json`, recording the
 //! resolved storage identity (class dir + instance path) so reclaim
-//! needs no registry. Bounded: `MAX_TOMBSTONES` per tenant triggers a
-//! warn — DELETE is NEVER rejected (the logical delete already
-//! committed; refusing would strand it invisibly).
+//! needs no registry.
+//!
+//! Quota (#586): a delete need not name an existing instance, so an
+//! unbounded tombstone set would be a disk/CPU sink shared by every
+//! tenant on the host. A tenant may hold at most `MAX_TOMBSTONES` live
+//! tombstones. Past that, a DELETE that would ALLOCATE a new
+//! tombstone is refused with `429 workflow.tombstone_quota` BEFORE
+//! the write, and counted
+//! (`of_host_wf_storage_delete_rejected_total`). The vendored engine
+//! only logs a non-ok DELETE answer (miniflare semantics:
+//! `!response.ok && status !== 404` → `console.error`) and then
+//! aborts the instance anyway, so the refusal never hangs the
+//! engine; the bounded residue is the already-wiped sqlite of a
+//! refused delete, which the class/tenant purge (or a same-id
+//! recreate followed by a delete) later removes. Deleting an id that
+//! already has a tombstone stays idempotent (`204`, no new file), so
+//! retries and double deletes keep working at the cap.
+//!
+//! ## Tombstone accounting
+//!
+//! Counting the durable tree on every delete made attacker-controlled
+//! O(n) work run on the async request path. The live count now lives
+//! in-process (`TombIndex`, keyed by tombstone root + tenant): seeded
+//! from the durable tree once per tenant after a cold start, then
+//! incremented on a tombstone write and decremented when reclaim or a
+//! lifecycle purge removes the file. No request walks more than its
+//! own tombstone path.
 //!
 //! ## Safe-point reclaim (`reclaim_tenant`)
 //!
@@ -98,18 +122,19 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::delete;
 use axum::Router;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 /// Per-file unlink retry budget (transient fs errors only — at the
 /// safe point no actor holds these files).
 const UNLINK_ATTEMPTS: u32 = 3;
 const UNLINK_RETRY_MS: u64 = 50;
-/// Tombstone ceiling per tenant — warn above, NEVER reject a delete
-/// (the logical wipe already committed; dropping the record would
-/// strand the file invisibly).
+/// Tombstone ceiling per tenant. Reaching it refuses NEW tombstone
+/// allocations with `429` (`workflow.tombstone_quota`) until reclaim
+/// or a purge frees slots — see the module-level `Quota` note. The
+/// check is against the in-memory index, never a tree scan.
 const MAX_TOMBSTONES: usize = 10_000;
 /// Reclaim work cap per safe-point pass — the scan runs inline on
 /// the supervisor's serialized launch path, so each pass must stay
@@ -251,7 +276,11 @@ fn tomb_json_path(tomb_dir: &FsPath, tenant: &str, class_key: &str, hex_id: &str
         .join(format!("{hex_id}.json"))
 }
 
-/// Live tombstone count for one tenant (bounded scan).
+/// Live tombstone count for one tenant by scanning the durable tree.
+/// Tests use it to verify on-disk state independently of the
+/// in-process index — the request path never calls it (module
+/// `Tombstone accounting` note).
+#[cfg(test)]
 fn tomb_count(tomb_dir: &FsPath, tenant: &str) -> usize {
     let mut n = 0usize;
     let tdir = tomb_dir.join(tenant);
@@ -271,11 +300,175 @@ fn tomb_count(tomb_dir: &FsPath, tenant: &str) -> usize {
     n
 }
 
+/// Tombstone identities a tenant is believed to hold, maintained in
+/// process so neither the delete path nor the gauge needs a tree scan.
+/// Identity is `(class_key, hex_id)`: the tombstone's own path below
+/// `<tomb_dir>/<tenant>/`.
+#[derive(Default)]
+struct TombIndex {
+    /// class_key -> hex ids with a live tombstone.
+    live: HashMap<String, HashSet<String>>,
+    /// Total live tombstones (always the sum of `live` set sizes).
+    count: usize,
+    /// The quota warning was already emitted for this tenant; cleared
+    /// once the count drops below the cap so a later crossing logs
+    /// again instead of a warning per refused delete.
+    quota_logged: bool,
+}
+
+impl TombIndex {
+    fn contains(&self, class_key: &str, hex_id: &str) -> bool {
+        self.live.get(class_key).is_some_and(|s| s.contains(hex_id))
+    }
+
+    fn insert(&mut self, class_key: &str, hex_id: &str) {
+        if self
+            .live
+            .entry(class_key.to_string())
+            .or_default()
+            .insert(hex_id.to_string())
+        {
+            self.count += 1;
+        }
+    }
+
+    fn remove(&mut self, class_key: &str, hex_id: &str) {
+        let removed = self
+            .live
+            .get_mut(class_key)
+            .is_some_and(|s| s.remove(hex_id));
+        if !removed {
+            return;
+        }
+        self.count = self.count.saturating_sub(1);
+        if self.live.get(class_key).is_some_and(|s| s.is_empty()) {
+            self.live.remove(class_key);
+        }
+        if self.count < MAX_TOMBSTONES {
+            self.quota_logged = false;
+        }
+    }
+}
+
+/// Process-wide index keyed by `(tombstone root, tenant)` so the
+/// delete handler, safe-point reclaim and lifecycle purges share one
+/// count.
+static TOMB_INDEX: OnceLock<Mutex<HashMap<(PathBuf, String), TombIndex>>> = OnceLock::new();
+
+fn tomb_index_map() -> &'static Mutex<HashMap<(PathBuf, String), TombIndex>> {
+    TOMB_INDEX.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn scan_tomb_index(tomb_dir: &FsPath, tenant: &str) -> TombIndex {
+    let mut idx = TombIndex::default();
+    let Ok(classes) = std::fs::read_dir(tomb_dir.join(tenant)) else {
+        return idx;
+    };
+    for c in classes.flatten() {
+        if !c.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let class_key = c.file_name().to_string_lossy().to_string();
+        let Ok(rd) = std::fs::read_dir(c.path()) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if let Some(hex_id) = name.strip_suffix(".json") {
+                idx.insert(&class_key, hex_id);
+            }
+        }
+    }
+    idx
+}
+
+/// Run `f` against one tenant's index, seeding it from the durable
+/// tree on first use in this process (one bounded scan per tenant
+/// after a cold start — never per request).
+fn with_tomb_index<R>(tomb_dir: &FsPath, tenant: &str, f: impl FnOnce(&mut TombIndex) -> R) -> R {
+    let mut guard = tomb_index_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let key = (tomb_dir.to_path_buf(), tenant.to_string());
+    let idx = guard
+        .entry(key)
+        .or_insert_with(|| scan_tomb_index(tomb_dir, tenant));
+    f(idx)
+}
+
+/// Drop the tenant's index entry so the next use re-seeds from the
+/// durable tree — lifecycle purges removed files behind its back.
+fn forget_tomb_index(tomb_dir: &FsPath, tenant: &str) {
+    let mut guard = tomb_index_map()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(&(tomb_dir.to_path_buf(), tenant.to_string()));
+}
+
+/// Outcome of the pre-write tombstone quota check.
+enum TombAdmission {
+    /// A slot was reserved for a NEW tombstone — roll it back when the
+    /// write fails.
+    Reserved,
+    /// A tombstone for this exact instance is already accounted for
+    /// (rewrite or adoption), so the write allocates no new slot.
+    Existing,
+    /// The tenant is at `MAX_TOMBSTONES`: allocate nothing.
+    AtCap {
+        count: usize,
+        /// No quota warning was emitted yet for this crossing.
+        first: bool,
+    },
+}
+
+/// Reserve a tombstone slot BEFORE the write. The cap is compared
+/// against the in-memory index and the identity of the target file —
+/// no tree scan, no allocation on refusal.
+fn admit_tombstone(tomb_dir: &FsPath, inst: &ResolvedInstance, target: &FsPath) -> TombAdmission {
+    with_tomb_index(tomb_dir, &inst.tenant, |idx| {
+        if idx.contains(&inst.class_key, &inst.hex_id) {
+            return TombAdmission::Existing;
+        }
+        if target.exists() {
+            // A durable tombstone the index has not seen yet (a purge
+            // raced a concurrent delete): count it, allocate nothing.
+            idx.insert(&inst.class_key, &inst.hex_id);
+            return TombAdmission::Existing;
+        }
+        if idx.count >= MAX_TOMBSTONES {
+            let first = !idx.quota_logged;
+            idx.quota_logged = true;
+            return TombAdmission::AtCap {
+                count: idx.count,
+                first,
+            };
+        }
+        idx.insert(&inst.class_key, &inst.hex_id);
+        TombAdmission::Reserved
+    })
+}
+
+fn release_tombstone(tomb_dir: &FsPath, tenant: &str, class_key: &str, hex_id: &str) {
+    with_tomb_index(tomb_dir, tenant, |idx| idx.remove(class_key, hex_id));
+}
+
+/// Remove one tombstone file and release its index slot (a file
+/// already gone releases the slot too).
+fn drop_tombstone_file(tomb_dir: &FsPath, tomb: &Tombstone, tpath: &FsPath) {
+    match std::fs::remove_file(tpath) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return,
+    }
+    release_tombstone(tomb_dir, &tomb.tenant, &tomb.class_key, &tomb.hex_id);
+}
+
 fn set_tomb_gauge(tomb_dir: &FsPath, tenant: &str) {
+    let n = with_tomb_index(tomb_dir, tenant, |idx| idx.count);
     crate::metrics::registry().set(
         "of_host_wf_storage_tombstones",
         &[("tenant", tenant)],
-        tomb_count(tomb_dir, tenant) as f64,
+        n as f64,
     );
 }
 
@@ -388,7 +581,33 @@ async fn del_instance(
         Ok(i) => i,
         Err(r) => return r,
     };
+    // #586: the quota gate runs BEFORE any allocation — a caller that
+    // never names an existing instance still cannot grow the tombstone
+    // tree past MAX_TOMBSTONES, and no request rescans it.
+    let target = tomb_json_path(&state.tomb_dir, &inst.tenant, &inst.class_key, &inst.hex_id);
+    let reserved = match admit_tombstone(&state.tomb_dir, &inst, &target) {
+        TombAdmission::Reserved => true,
+        TombAdmission::Existing => false,
+        TombAdmission::AtCap { count, first } => {
+            crate::metrics::registry().inc(
+                "of_host_wf_storage_delete_rejected_total",
+                &[("tenant", &inst.tenant), ("reason", "tombstone_quota")],
+                1.0,
+            );
+            if first {
+                tracing::warn!(
+                    tenant = %inst.tenant,
+                    tombstones = count,
+                    "workflow delete refused — tenant tombstone quota reached"
+                );
+            }
+            return err(StatusCode::TOO_MANY_REQUESTS, "workflow.tombstone_quota");
+        }
+    };
     if let Err(e) = write_tombstone(&state, &inst) {
+        if reserved && !target.exists() {
+            release_tombstone(&state.tomb_dir, &inst.tenant, &inst.class_key, &inst.hex_id);
+        }
         crate::metrics::registry().inc(
             "of_host_wf_storage_reclaim_failed_total",
             &[("tenant", &inst.tenant)],
@@ -406,19 +625,7 @@ async fn del_instance(
             "instance.tombstone_failed",
         );
     }
-    let n = tomb_count(&state.tomb_dir, &inst.tenant);
-    crate::metrics::registry().set(
-        "of_host_wf_storage_tombstones",
-        &[("tenant", &inst.tenant)],
-        n as f64,
-    );
-    if n > MAX_TOMBSTONES {
-        tracing::warn!(
-            tenant = %inst.tenant,
-            tombstones = n,
-            "workflow delete tombstones exceed MAX_TOMBSTONES"
-        );
-    }
+    set_tomb_gauge(&state.tomb_dir, &inst.tenant);
     tracing::info!(
         tenant = %inst.tenant,
         class = %inst.class_key,
@@ -467,29 +674,31 @@ pub fn remove_tenant_tombstones(tomb_dir: &FsPath, tenant: &str) {
         return;
     }
     let dir = tomb_dir.join(tenant);
-    if !dir.exists() {
-        return;
-    }
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => {
-            tracing::info!(
-                tenant = %tenant,
-                "workflow tombstone dir removed"
-            );
+    if dir.exists() {
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {
+                tracing::info!(
+                    tenant = %tenant,
+                    "workflow tombstone dir removed"
+                );
+            }
+            Err(e) => {
+                crate::metrics::registry().inc(
+                    "of_host_wf_storage_reclaim_failed_total",
+                    &[("tenant", tenant)],
+                    1.0,
+                );
+                tracing::warn!(
+                    tenant = %tenant,
+                    error = %e,
+                    "workflow tombstone dir removal failed"
+                );
+            }
         }
-        Err(e) => {
-            crate::metrics::registry().inc(
-                "of_host_wf_storage_reclaim_failed_total",
-                &[("tenant", tenant)],
-                1.0,
-            );
-            tracing::warn!(
-                tenant = %tenant,
-                error = %e,
-                "workflow tombstone dir removal failed"
-            );
-        }
     }
+    // The in-memory index follows the durable tree; re-seeding on the
+    // next use is a lifecycle-time scan, never a per-request one.
+    forget_tomb_index(tomb_dir, tenant);
     set_tomb_gauge(tomb_dir, tenant);
 }
 
@@ -531,6 +740,9 @@ pub fn remove_class_tombstones(tomb_dir: &FsPath, tenant: &str, class_key: &str)
     }
     // Only succeeds when the tenant dir is now empty.
     let _ = std::fs::remove_dir(tomb_dir.join(tenant));
+    // A class purge changes the tenant's live set — forget and reseed
+    // from what remains on disk (lifecycle-time scan only).
+    forget_tomb_index(tomb_dir, tenant);
     set_tomb_gauge(tomb_dir, tenant);
 }
 
@@ -582,8 +794,17 @@ pub fn reclaim_tenant(
         return stats;
     }
     let tdir = tomb_dir.join(tenant);
-    let Ok(classes) = std::fs::read_dir(&tdir) else {
-        return stats;
+    let classes = match std::fs::read_dir(&tdir) {
+        Ok(classes) => classes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // The tenant's durable tree is gone (purge or external
+            // cleanup): the in-memory count must not keep refusing
+            // deletes for tombstones that no longer exist.
+            forget_tomb_index(tomb_dir, tenant);
+            set_tomb_gauge(tomb_dir, tenant);
+            return stats;
+        }
+        Err(_) => return stats,
     };
     let mut class_entries: Vec<_> = classes.flatten().collect();
     // W6-r3 ownership gate, split by #446: leased classes are FULLY
@@ -647,9 +868,9 @@ pub fn reclaim_tenant(
                 }
             };
             if class_leased {
-                reclaim_one(&tomb, &tpath, wal, &mut stats);
+                reclaim_one(tomb_dir, &tomb, &tpath, wal, &mut stats);
             } else {
-                reclaim_unleased(&tomb, &tpath, &mut stats);
+                reclaim_unleased(tomb_dir, &tomb, &tpath, &mut stats);
             }
         }
         // #446: a class whose tombstones all dropped leaves an empty
@@ -794,7 +1015,7 @@ fn find_moved_class_dir(tomb: &Tombstone) -> MovedClassDir {
     }
 }
 
-fn is_single_component(s: &str) -> bool {
+pub(crate) fn is_single_component(s: &str) -> bool {
     let p = FsPath::new(s);
     let mut comps = p.components();
     matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none()
@@ -828,10 +1049,10 @@ fn rewrite_tombstone(
 /// signed-delete lifecycle); while a local copy remains — another
 /// cell's class, a retained dir — the tombstone is KEPT so a later
 /// proof of ownership can still reclaim it.
-fn reclaim_unleased(tomb: &Tombstone, tpath: &FsPath, stats: &mut ReclaimStats) {
+fn reclaim_unleased(tomb_dir: &FsPath, tomb: &Tombstone, tpath: &FsPath, stats: &mut ReclaimStats) {
     match resolve_effective_class_dir(tomb) {
         EffectiveDir::Gone => {
-            let _ = std::fs::remove_file(tpath);
+            drop_tombstone_file(tomb_dir, tomb, tpath);
             stats.missing += 1;
             tracing::info!(
                 tenant = %tomb.tenant,
@@ -845,6 +1066,7 @@ fn reclaim_unleased(tomb: &Tombstone, tpath: &FsPath, stats: &mut ReclaimStats) 
 }
 
 fn reclaim_one(
+    tomb_dir: &FsPath,
     tomb: &Tombstone,
     tpath: &FsPath,
     wal: &Option<Arc<DoWalReplicator>>,
@@ -894,7 +1116,7 @@ fn reclaim_one(
             // No class dir anywhere still holds the instance —
             // nothing left to unlink (recorded dir gone entirely, or
             // the file already gone at the destination).
-            let _ = std::fs::remove_file(tpath);
+            drop_tombstone_file(tomb_dir, tomb, tpath);
             stats.missing += 1;
             return;
         }
@@ -918,7 +1140,7 @@ fn reclaim_one(
     let instance_path = canon_dir.join(&tomb.hex_id);
     let sqlite = format!("{}.sqlite", instance_path.display());
     if !FsPath::new(&sqlite).exists() {
-        let _ = std::fs::remove_file(tpath);
+        drop_tombstone_file(tomb_dir, tomb, tpath);
         stats.missing += 1;
         return;
     }
@@ -955,7 +1177,7 @@ fn reclaim_one(
             }
             match unlink_instance(&instance_path) {
                 Ok(()) => {
-                    let _ = std::fs::remove_file(tpath);
+                    drop_tombstone_file(tomb_dir, tomb, tpath);
                     stats.reclaimed += 1;
                     r.inc(
                         "of_host_wf_storage_reclaimed_total",
@@ -985,7 +1207,7 @@ fn reclaim_one(
             // live instance over this path. Drop the tombstone and
             // KEEP the file — this check is the only thing standing
             // between a tombstone and a live instance's storage.
-            let _ = std::fs::remove_file(tpath);
+            drop_tombstone_file(tomb_dir, tomb, tpath);
             stats.skipped_nonempty += 1;
             r.inc(
                 "of_host_wf_storage_reclaim_skipped_nonempty_total",
@@ -1183,6 +1405,150 @@ mod tests {
 
     fn leased_uk() -> std::collections::BTreeSet<String> {
         [UK.to_string()].into_iter().collect()
+    }
+
+    /// Fill the tenant's in-memory index with `n` dummy tombstone
+    /// identities (no files) so the quota gate can be exercised
+    /// without writing MAX_TOMBSTONES files.
+    fn fill_tomb_index(dir: &FsPath, n: usize) {
+        with_tomb_index(&dir.join("wf-del"), "t1", |idx| {
+            for i in 0..n {
+                idx.insert(UK, &format!("{:064x}", i));
+            }
+        });
+    }
+
+    fn index_count(dir: &FsPath) -> usize {
+        with_tomb_index(&dir.join("wf-del"), "t1", |idx| idx.count)
+    }
+
+    /// #586: tombstone creation is bounded per tenant. At the cap a
+    /// DELETE that would allocate a NEW tombstone is refused (429)
+    /// BEFORE the write — no file, no tree scan — and stays refused
+    /// while a re-delete of an id that already owns a tombstone keeps
+    /// succeeding (204, no new allocation).
+    #[tokio::test]
+    async fn delete_refused_at_tombstone_quota_before_write() {
+        let dir = tmpdir("quota");
+        let (app, _r) = setup(&dir);
+        // One real tombstone through the request path.
+        let res = app
+            .clone()
+            .oneshot(req(
+                "DELETE",
+                &format!("/core/workflow-storage/{UK}/{HEX}?defer=1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        // Fill the remaining budget in memory (no files needed).
+        fill_tomb_index(&dir, MAX_TOMBSTONES - 1);
+        assert_eq!(index_count(&dir), MAX_TOMBSTONES);
+
+        // Same id again: an idempotent rewrite allocates nothing.
+        let res = app
+            .clone()
+            .oneshot(req("DELETE", &format!("/core/workflow-storage/{UK}/{HEX}")))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+
+        // A new id at the cap must be refused before any allocation.
+        let before = metric_counter("of_host_wf_storage_delete_rejected_total", "t1");
+        let new_hex = "c".repeat(64);
+        let res = app
+            .oneshot(req(
+                "DELETE",
+                &format!("/core/workflow-storage/{UK}/{new_hex}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            !tomb_json_path(&dir.join("wf-del"), "t1", UK, &new_hex).exists(),
+            "refusal must happen before the tombstone write"
+        );
+        assert!(
+            metric_counter("of_host_wf_storage_delete_rejected_total", "t1") >= before + 1.0,
+            "every refusal is counted"
+        );
+        // Only the one real tombstone exists on disk.
+        assert_eq!(tomb_count(&dir.join("wf-del"), "t1"), 1);
+        assert_eq!(index_count(&dir), MAX_TOMBSTONES);
+    }
+
+    /// #586: reclaim frees quota slots — once a tombstone is dropped
+    /// at the safe point, new deletes are admitted again without a
+    /// restart or a rescan.
+    #[tokio::test]
+    async fn reclaim_releases_tombstone_quota() {
+        let dir = tmpdir("quota-reclaim");
+        let (app, _r) = setup(&dir);
+        write_empty_instance(&dir);
+        let res = app
+            .clone()
+            .oneshot(req(
+                "DELETE",
+                &format!("/core/workflow-storage/{UK}/{HEX}?defer=1"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        fill_tomb_index(&dir, MAX_TOMBSTONES - 1);
+        assert_eq!(index_count(&dir), MAX_TOMBSTONES);
+
+        let blocked = "c".repeat(64);
+        let res = app
+            .clone()
+            .oneshot(req(
+                "DELETE",
+                &format!("/core/workflow-storage/{UK}/{blocked}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let stats = reclaim_tenant("t1", &dir.join("wf-del"), &None, None);
+        assert_eq!(stats.reclaimed, 1, "{stats:?}");
+        assert_eq!(index_count(&dir), MAX_TOMBSTONES - 1);
+        assert!(!tomb_path(&dir).exists());
+
+        let res = app
+            .oneshot(req(
+                "DELETE",
+                &format!("/core/workflow-storage/{UK}/{blocked}"),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NO_CONTENT);
+        assert!(tomb_json_path(&dir.join("wf-del"), "t1", UK, &blocked).exists());
+    }
+
+    /// #586: the gauge follows the in-process index (updated by the
+    /// delete path), not a disk rescan — a tombstone identity counted
+    /// without a scan is still reported. Uses a test-unique tenant so
+    /// the process-wide metrics registry cannot race another test.
+    #[test]
+    fn tomb_gauge_follows_index() {
+        let dir = tmpdir("quota-gauge");
+        let tenant = format!("gauge-{}", std::process::id());
+        let root = dir.join("wf-del");
+        with_tomb_index(&root, &tenant, |idx| {
+            for i in 0..3u32 {
+                idx.insert(UK, &format!("{:064x}", i));
+            }
+        });
+        set_tomb_gauge(&root, &tenant);
+        let rendered = crate::metrics::registry().render();
+        let gauge = rendered
+            .lines()
+            .filter(|l| l.starts_with("of_host_wf_storage_tombstones"))
+            .filter(|l| l.contains(&format!("tenant=\"{tenant}\"")))
+            .filter_map(|l| l.rsplit(' ').next().and_then(|v| v.parse::<f64>().ok()))
+            .next_back()
+            .unwrap_or(0.0);
+        assert_eq!(gauge, 3.0, "{rendered}");
+        assert_eq!(tomb_count(&root, &tenant), 0, "no files exist");
     }
 
     #[tokio::test]

@@ -80,6 +80,11 @@ pub struct RunnerConfig {
     pub enforce_disk_quota: bool,
     pub reconcile_interval: Duration,
     pub pull_timeout: Duration,
+    /// Stop grace when an instance is retired (rollout, scale-down, delete).
+    /// Docker sends the image's own StopSignal first and only SIGKILLs once
+    /// this elapses, so a slow-shutting-down entrypoint (database flush,
+    /// first-boot initialization) is not cut off mid-write. A container that
+    /// exits right away is never held back by the timeout.
     pub stop_grace: Duration,
     /// Stop grace for a container with volumes when it is recreated only
     /// because host-level runtime/quota settings changed. Docker still uses

@@ -8,14 +8,31 @@
 //!   `HGETALL`/`HMGET` can never pair the value of one put with the
 //!   metadata of another (the two-key layout could, since a pipeline is
 //!   not atomic against other connections' `MULTI`s).
-//! - `of:kx:{t}:{ns}` — ZSET ordered index of live keys (score 0).
+//! - `of:kx:{t}:{ns}` — ZSET lexicographic index of live keys (score 0).
+//!   Every member has the same score, which is what makes
+//!   `ZRANGEBYLEX` pagination well defined.
+//! - `of:ke:{t}:{ns}` — ZSET expiry index of the same keys, score = the
+//!   key's absolute expiry in unix ms. Persistent keys have no member
+//!   here. The score lets the expiration sweep find dead members with
+//!   `ZRANGEBYSCORE` instead of scanning every key.
 //!
 //! `put` rewrites the whole hash inside `MULTI/EXEC` (`DEL` first so a
-//! stale `m`/`e` field or TTL never survives an overwrite); `delete`
-//! removes hash + index atomically. `list` walks the index with
+//! stale `m`/`e` field or TTL never survives an overwrite); the lex and
+//! expiry indexes are updated in the same transaction, so they can
+//! never disagree with the stored `e` field. `delete` removes hash +
+//! both index entries atomically. `list` walks the lex index with
 //! `ZRANGEBYLEX` chunks, resolves `e`/`m` via `HMGET`, filters expiries
-//! client-side (index members don't expire), and `ZREM`s dead entries
-//! opportunistically.
+//! client-side, and `ZREM`s dead entries opportunistically in bounded
+//! chunks.
+//!
+//! Bounds (#637): one `list` examines at most [`LIST_MAX_EXAMINED`]
+//! index members and stops at the binding deadline, so a namespace full
+//! of expired/dead members cannot turn a single request into an
+//! unbounded scan. A bounded background sweep ([`KvrocksKvProvider::sweep_expired`])
+//! reaps expired members from the expiry index, then advances a bounded
+//! migration scan that gives members written by older releases (which
+//! had no expiry index) their expiry entry and drops the ones whose
+//! hash is already gone.
 //!
 //! Consistency: list is a best-effort snapshot — concurrent puts may or
 //! may not appear; keyset semantics (`key > after`) guarantee a stable
@@ -34,10 +51,34 @@ use std::time::Duration;
 use super::{KvEntry, KvListPage, KvListRow, KvProvider, KvPutOptions};
 
 const LIST_CHUNK: usize = 128;
+/// #637: maximum index members one `list` call may inspect. Together
+/// with the binding deadline this bounds a page request even when the
+/// index is full of expired members whose hashes are already gone.
+const LIST_MAX_EXAMINED: usize = LIST_CHUNK * 32;
+/// #637: dead index members are removed while the page is built, in
+/// batches of this size, so a request never accumulates the whole dead
+/// set for one final `ZREM`.
+const DEAD_FLUSH_CHUNK: usize = LIST_CHUNK;
+/// `SCAN COUNT` hint for one sweep pass over the namespace indexes.
+/// The per-index work limits are `sweepBatch` (see `sweep_expired`).
+const SWEEP_SCAN_COUNT: usize = 256;
 /// get_many phase-2 value fetch chunk (RV-R8 #4) — bounds both the
 /// per-pipeline reply size and the worst-case fetch amplification.
 const VALUE_CHUNK: usize = 16;
 const META_NO_EXPIRY: i64 = -1;
+
+/// The lex index key `of:kx:{t}:{n}` -> its entry-key prefix
+/// `of:kv:{t}:{n}:`, used by the sweep scripts to check hashes.
+fn entry_prefix_for_index(ikey: &str) -> Option<String> {
+    ikey.strip_prefix("of:kx:")
+        .map(|rest| format!("of:kv:{rest}:"))
+}
+
+/// `of:kx:{t}:{ns}` -> `of:ke:{t}:{ns}`, the matching expiry index.
+fn expiry_index_for_index(ikey: &str) -> Option<String> {
+    ikey.strip_prefix("of:kx:")
+        .map(|rest| format!("of:ke:{rest}"))
+}
 
 const FIELD_VALUE: &[u8] = b"v";
 const FIELD_EXPIRES: &[u8] = b"e";
@@ -64,6 +105,12 @@ fn entry_key(t: &str, n: &str, key: &[u8]) -> Vec<u8> {
 
 fn index_key(t: &str, n: &str) -> String {
     format!("of:kx:{t}:{n}")
+}
+
+/// Expiry index: same members as [`index_key`], score = absolute expiry
+/// in unix ms. Persistent keys are absent.
+fn expiry_index_key(t: &str, n: &str) -> String {
+    format!("of:ke:{t}:{n}")
 }
 
 /// Validate stored canonical metadata bytes exactly like upstream's
@@ -197,6 +244,18 @@ impl Managed {
     }
 }
 
+/// #637: per-process progress of the one-time legacy index migration.
+/// Old releases wrote no expiry index, so each index is scanned once,
+/// in bounded chunks between sweep passes. A restart simply scans again
+/// (the migration is idempotent).
+#[derive(Debug, Default)]
+struct SweepProgress {
+    /// Next lex member to examine per index key.
+    cursors: std::collections::HashMap<String, Vec<u8>>,
+    /// Index keys fully migrated by this process.
+    complete: std::collections::HashSet<String>,
+}
+
 /// Redis-protocol KV provider for Kvrocks.
 #[derive(Debug)]
 pub struct KvrocksKvProvider {
@@ -205,6 +264,8 @@ pub struct KvrocksKvProvider {
     timeout: Duration,
     /// One bounded retry on idempotent reads only.
     retry_reads: bool,
+    /// Progress of the legacy index migration (see [`SweepProgress`]).
+    migration: std::sync::Mutex<SweepProgress>,
 }
 
 impl KvrocksKvProvider {
@@ -214,6 +275,7 @@ impl KvrocksKvProvider {
             src: ConnSource::Fixed(conn),
             timeout: Duration::from_secs(10),
             retry_reads: true,
+            migration: std::sync::Mutex::new(SweepProgress::default()),
         }
     }
 
@@ -235,6 +297,7 @@ impl KvrocksKvProvider {
             }),
             timeout: Duration::from_secs(10),
             retry_reads: true,
+            migration: std::sync::Mutex::new(SweepProgress::default()),
         })
     }
 
@@ -338,19 +401,38 @@ impl KvrocksKvProvider {
 
     /// RV-R70: bounded purge of EVERY key under the namespace's physical
     /// prefix — `of:kv:{enc(t)}:{enc(ns)}:*` plus the `of:kx:{t}:{ns}`
-    /// index.
+    /// and `of:ke:{t}:{ns}` indexes.
     ///
-    /// Drain order is index-first: `ZPOPMIN` pops bounded batches (the
-    /// index doubles as a resumable work queue — no cursor state needed
-    /// across ops), then one `SCAN MATCH` pass deletes orphan entries
-    /// never indexed (drift / restore artifacts). `complete` is true
-    /// ONLY when both the index and the entry pattern are fully drained
-    /// — a budget cut always reports `complete:false`.
+    /// Work queue: one atomic script pops a bounded batch off the lex
+    /// index and deletes each member's entry hash (the index doubles as a
+    /// resumable work queue — no cursor state needed across ops).
+    ///
+    /// Completeness witness: `put` writes the entry hash and its index
+    /// member in one `MULTI`, `delete` removes both in one `MULTI`, and
+    /// the drain below removes them in one script, so a live entry hash
+    /// written through this provider always has its index member. An
+    /// empty drain therefore proves the namespace holds no live key, and
+    /// `complete` is true only after that clean drain; a budget cut
+    /// always reports `complete:false`.
+    ///
+    /// #673: the old phase 2 ran `SCAN MATCH of:kv:{t}:{n}:*` to look
+    /// for entry hashes that had lost their index member. `SCAN MATCH`
+    /// filters server-side, so the pass walked the whole shared keyspace
+    /// and could not be bounded by `max_keys`: purging an empty
+    /// namespace cost O(all keys) round trips. Nothing short of that
+    /// full traversal can prove that no unindexed hash exists, so the
+    /// scan is gone; a purge never enumerates the shared keyspace. An
+    /// entry hash whose index member was removed out of band (manual
+    /// administration or a restore that carried entry keys without their
+    /// index) is not visible to the drain, so it survives the purge; a
+    /// bounded background sweep, not a per-op keyspace walk, is the right
+    /// place to reclaim it.
     ///
     /// Boundary safety: `segment_encode` cannot emit `:`, so
     /// `of:kv:{t}:{ns}:` never prefixes a sibling namespace's keys
-    /// (`…:a:` ≠ `…:ab:`). `ZPOPMIN`/`DEL`/`SCAN` are each bounded by
-    /// `max_keys`; every command goes through the per-command timeout
+    /// (`…:a:` ≠ `…:ab:`). One drain script call covers at most
+    /// `min(max_keys, PURGE_CHUNK)` members, so the whole pass is bounded
+    /// by `max_keys`; every command goes through the per-command timeout
     /// in `run`.
     pub async fn purge_namespace(
         &self,
@@ -367,9 +449,13 @@ impl KvrocksKvProvider {
         let t = segment_encode(tenant_id);
         let n = segment_encode(namespace_id);
         let ikey = index_key(&t, &n);
+        let prefix = format!("of:kv:{t}:{n}:");
         let mut deleted = 0u64;
-        // Phase 1 — index-driven drain. Each popped member's entry hash
-        // is deleted in the same bounded chunk.
+        // Index-driven drain: one atomic script pops a bounded batch off
+        // the lex index and deletes each member's entry hash. Pop and
+        // delete must not be split across round trips — the drained index
+        // is now the only completeness witness (#673), so a failure
+        // between the two would leave an unindexed hash behind forever.
         loop {
             if deleted as usize >= max_keys {
                 return Ok(crate::purge::PurgeOutcome {
@@ -377,82 +463,292 @@ impl KvrocksKvProvider {
                     complete: false,
                 });
             }
-            let want = (max_keys - deleted as usize).min(PURGE_CHUNK) as isize;
-            let popped: Vec<(Vec<u8>, f64)> = self
+            let want = (max_keys - deleted as usize).min(PURGE_CHUNK);
+            let drained: i64 = self
                 .run(true, {
                     let ikey = ikey.clone();
+                    let prefix = prefix.clone();
                     move |mut conn| {
                         let ikey = ikey.clone();
-                        async move { conn.zpopmin(&ikey, want).await }
+                        let prefix = prefix.clone();
+                        async move {
+                            redis::cmd("EVAL")
+                                .arg(PURGE_DRAIN_SCRIPT)
+                                .arg(1)
+                                .arg(&ikey)
+                                .arg(&prefix)
+                                .arg(want)
+                                .query_async::<i64>(&mut conn)
+                                .await
+                        }
                     }
                 })
                 .await?;
-            if popped.is_empty() {
+            let drained = usize::try_from(drained.max(0)).unwrap_or(0);
+            if drained == 0 {
                 break;
             }
-            let ekeys: Vec<Vec<u8>> = popped
-                .iter()
-                .map(|(member, _)| entry_key(&t, &n, member))
-                .collect();
-            deleted += popped.len() as u64;
-            self.run(true, move |mut conn| {
-                let ekeys = ekeys.clone();
-                async move { conn.del::<_, usize>(ekeys).await }
-            })
-            .await?;
+            deleted += drained as u64;
         }
-        // Phase 2 — index drained; verify no orphan entry keys remain
-        // via a bounded SCAN MATCH pass (deleting any found).
-        let pattern = format!("of:kv:{t}:{n}:*");
+        // After the drain — the expiry index is derived from the hashes;
+        // nothing under the namespace is live, so drop it instead of
+        // leaving scores behind after a completed purge. No `SCAN`
+        // follows (#673): the drained index is the completeness witness,
+        // and a shared-keyspace scan would be unbounded.
+        let eikey = expiry_index_key(&t, &n);
+        self.run(true, move |mut conn| {
+            let eikey = eikey.clone();
+            async move { conn.del::<_, usize>(&eikey).await }
+        })
+        .await?;
+        Ok(crate::purge::PurgeOutcome {
+            deleted,
+            complete: true,
+        })
+    }
+
+    /// #637: bounded reclaim of expired index members.
+    ///
+    /// One pass walks every `of:kx:*` index with `SCAN`. For each index
+    /// it first reaps at most `max_per_index` expired members from the
+    /// expiry index, then advances the one-time legacy migration by one
+    /// bounded lex chunk. Work is therefore bounded by the number of
+    /// indexes and `max_per_index`, never by the number of expired keys
+    /// in one namespace. A failing index is counted in
+    /// [`KvrocksSweepReport::failed`] and retried next pass; only a
+    /// `SCAN` failure fails the pass.
+    pub async fn sweep_expired(
+        &self,
+        max_per_index: usize,
+    ) -> Result<KvrocksSweepReport, ProviderError> {
+        let limit = i64::try_from(max_per_index).map_err(|_| ProviderError::KvInvalidOptions)?;
+        if limit == 0 {
+            return Err(ProviderError::KvInvalidOptions);
+        }
+        let cutoff = now_ms();
         let mut cursor = 0u64;
+        let mut report = KvrocksSweepReport::default();
         loop {
-            let pattern = pattern.clone();
-            let (next, keys): (u64, Vec<Vec<u8>>) = self
-                .run(true, move |mut conn| {
-                    let pattern = pattern.clone();
-                    async move {
-                        redis::cmd("SCAN")
-                            .arg(cursor)
-                            .arg("MATCH")
-                            .arg(&pattern)
-                            .arg("COUNT")
-                            .arg(PURGE_CHUNK)
-                            .query_async(&mut conn)
-                            .await
+            let (next, keys): (u64, Vec<String>) = self
+                .run(false, move |mut conn| async move {
+                    redis::cmd("SCAN")
+                        .arg(cursor)
+                        .arg("MATCH")
+                        .arg("of:kx:*")
+                        .arg("COUNT")
+                        .arg(SWEEP_SCAN_COUNT)
+                        .query_async(&mut conn)
+                        .await
+                })
+                .await?;
+            for ikey in keys {
+                let Some(prefix) = entry_prefix_for_index(&ikey) else {
+                    continue;
+                };
+                let Some(eikey) = expiry_index_for_index(&ikey) else {
+                    continue;
+                };
+                report.indexes += 1;
+                // Phase 1: reaped members are known expired, so drop
+                // them from both indexes in one atomic script (a
+                // concurrent put that refreshes a member updates its
+                // expiry score, which makes it fall outside the range).
+                let reap_ikey = ikey.clone();
+                let reap_eikey = eikey.clone();
+                let reaped: Result<i64, ProviderError> = self
+                    .run(true, move |mut conn| {
+                        let ikey = reap_ikey.clone();
+                        let eikey = reap_eikey.clone();
+                        async move {
+                            redis::cmd("EVAL")
+                                .arg(SWEEP_REAP_SCRIPT)
+                                .arg(2)
+                                .arg(&ikey)
+                                .arg(&eikey)
+                                .arg(cutoff)
+                                .arg(limit)
+                                .query_async::<i64>(&mut conn)
+                                .await
+                        }
+                    })
+                    .await;
+                match reaped {
+                    Ok(n) => report.reaped = report.reaped.saturating_add(n.max(0) as u64),
+                    Err(_) => {
+                        report.failed += 1;
+                        continue;
                     }
-                })
-                .await?;
-            if !keys.is_empty() {
-                let batch: Vec<String> = keys
-                    .iter()
-                    .map(|k| String::from_utf8_lossy(k).into_owned())
-                    .collect();
-                deleted += batch.len() as u64;
-                self.run(true, move |mut conn| {
-                    let batch = batch.clone();
-                    async move { conn.del::<_, usize>(batch).await }
-                })
-                .await?;
+                }
+                // Phase 2: migrate members written before the expiry
+                // index existed. One bounded chunk per index per pass.
+                let (done, after) = {
+                    let progress = self.migration.lock().unwrap_or_else(|e| e.into_inner());
+                    (
+                        progress.complete.contains(&ikey),
+                        progress.cursors.get(&ikey).cloned(),
+                    )
+                };
+                if done {
+                    continue;
+                }
+                let min: Vec<u8> = match &after {
+                    // Cursor is the last member examined; resume after it.
+                    Some(c) => {
+                        let mut min = Vec::with_capacity(c.len() + 1);
+                        min.push(b'(');
+                        min.extend_from_slice(c);
+                        min
+                    }
+                    None => b"-".to_vec(),
+                };
+                let migrate_ikey = ikey.clone();
+                let migrate_eikey = eikey.clone();
+                let result: Result<(i64, String), ProviderError> = self
+                    .run(true, move |mut conn| {
+                        let ikey = migrate_ikey.clone();
+                        let eikey = migrate_eikey.clone();
+                        let prefix = prefix.clone();
+                        let min = min.clone();
+                        async move {
+                            redis::cmd("EVAL")
+                                .arg(SWEEP_MIGRATE_SCRIPT)
+                                .arg(2)
+                                .arg(&ikey)
+                                .arg(&eikey)
+                                .arg(&prefix)
+                                .arg(cutoff)
+                                .arg(limit)
+                                .arg(&min)
+                                .query_async::<(i64, String)>(&mut conn)
+                                .await
+                        }
+                    })
+                    .await;
+                match result {
+                    Ok((removed, last)) => {
+                        report.reaped = report
+                            .reaped
+                            .saturating_add(u64::try_from(removed).unwrap_or(0));
+                        let mut progress = self.migration.lock().unwrap_or_else(|e| e.into_inner());
+                        if last.is_empty() {
+                            progress.cursors.remove(&ikey);
+                            progress.complete.insert(ikey);
+                        } else {
+                            progress.cursors.insert(ikey, last.into_bytes());
+                        }
+                    }
+                    Err(_) => report.failed += 1,
+                }
             }
             if next == 0 {
-                return Ok(crate::purge::PurgeOutcome {
-                    deleted,
-                    complete: true,
-                });
-            }
-            if deleted as usize >= max_keys {
-                return Ok(crate::purge::PurgeOutcome {
-                    deleted,
-                    complete: false,
-                });
+                return Ok(report);
             }
             cursor = next;
         }
     }
 }
 
-/// Purge chunk — ZPOPMIN members / SCAN COUNT / DEL batch size.
+/// Outcome of one [`KvrocksKvProvider::sweep_expired`] pass.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KvrocksSweepReport {
+    /// Namespace indexes visited.
+    pub indexes: u64,
+    /// Dead or expired index members removed.
+    pub reaped: u64,
+    /// Indexes whose sweep script failed and will be retried next pass.
+    pub failed: u64,
+}
+
+/// #637: phase 1, bounded and atomic. Expired members are removed from
+/// the expiry index and the lex index together. A concurrent put is
+/// serialized with the script and rewrites both indexes in its own
+/// `MULTI`, so it either runs before the script (and its new score is
+/// outside the expired range) or after it (and both rows are re-added).
+const SWEEP_REAP_SCRIPT: &str = r#"
+local ikey = KEYS[1]
+local ekey = KEYS[2]
+local cutoff = tonumber(ARGV[1])
+local limit = tonumber(ARGV[2])
+local removed = 0
+local expired = redis.call('ZRANGEBYSCORE', ekey, '-inf', cutoff, 'LIMIT', 0, limit)
+for _, member in ipairs(expired) do
+  redis.call('ZREM', ekey, member)
+  redis.call('ZREM', ikey, member)
+  removed = removed + 1
+end
+return removed
+"#;
+
+/// #637: phase 2, bounded legacy migration. Older releases kept the
+/// expiry only in the hash, so one lex chunk per pass adopts live
+/// expiring members into the expiry index and drops members whose hash
+/// is gone or already expired. The next cursor is the last member
+/// examined; an empty last member means the index is fully migrated.
+///
+/// The hash read and both index writes happen inside the script, so a
+/// concurrent put cannot leave a stale score behind: the script sees the
+/// old hash and writes its score, or the put runs later and overwrites
+/// both the hash and the score.
+const SWEEP_MIGRATE_SCRIPT: &str = r#"
+local ikey = KEYS[1]
+local ekey = KEYS[2]
+local prefix = ARGV[1]
+local cutoff = tonumber(ARGV[2])
+local limit = tonumber(ARGV[3])
+local min = ARGV[4]
+local removed = 0
+local last = ''
+local members = redis.call('ZRANGEBYLEX', ikey, min, '+', 'LIMIT', 0, limit)
+for _, member in ipairs(members) do
+  last = member
+  local expires = redis.call('HGET', prefix .. member, 'e')
+  if not expires then
+    redis.call('ZREM', ikey, member)
+    redis.call('ZREM', ekey, member)
+    removed = removed + 1
+  else
+    local at = tonumber(expires)
+    if at == nil or at < 0 then
+      redis.call('ZREM', ekey, member)
+    elseif at <= cutoff then
+      redis.call('ZREM', ikey, member)
+      redis.call('ZREM', ekey, member)
+      removed = removed + 1
+    else
+      redis.call('ZADD', ekey, expires, member)
+    end
+  end
+end
+if #members < limit then
+  last = ''
+end
+return {removed, last}
+"#;
+
+/// Purge chunk — members drained per script call.
 const PURGE_CHUNK: usize = 256;
+
+/// RV-R70/#673: one atomic purge chunk. Pops up to `want` members off
+/// the lex index and deletes each member's entry hash in the same script,
+/// so an interrupted pass can never pop index rows while leaving their
+/// hashes behind (the drained index is the completeness witness, and no
+/// keyspace scan follows it up anymore). `ZRANGEBYLEX`/`ZREM`/`DEL` are
+/// the same commands the sweep scripts use; the lex index has score 0 for
+/// every member, so the lex range covers it exactly.
+const PURGE_DRAIN_SCRIPT: &str = r#"
+local ikey = KEYS[1]
+local prefix = ARGV[1]
+local want = tonumber(ARGV[2])
+local members = redis.call('ZRANGEBYLEX', ikey, '-', '+', 'LIMIT', 0, want)
+if #members == 0 then
+  return 0
+end
+for _, member in ipairs(members) do
+  redis.call('ZREM', ikey, member)
+  redis.call('DEL', prefix .. member)
+end
+return #members
+"#;
 
 #[async_trait]
 impl KvProvider for KvrocksKvProvider {
@@ -498,7 +794,8 @@ impl KvProvider for KvrocksKvProvider {
         limit: u16,
     ) -> Result<KvListPage, ProviderError> {
         let (t, n) = ns_parts(ctx);
-        self.list_scoped(&t, &n, prefix, after, limit).await
+        self.list_scoped(&t, &n, prefix, after, limit, ctx.deadline())
+            .await
     }
 }
 
@@ -679,6 +976,7 @@ impl KvrocksKvProvider {
         }
         let ekey = entry_key(t, n, key);
         let ikey = index_key(t, n);
+        let eikey = expiry_index_key(t, n);
         let mut items: Vec<(&[u8], Vec<u8>)> = vec![
             (FIELD_VALUE, value.to_vec()),
             (
@@ -697,6 +995,7 @@ impl KvrocksKvProvider {
         self.run(true, move |mut conn| {
             let ekey = ekey.clone();
             let ikey = ikey.clone();
+            let eikey = eikey.clone();
             let items = items.clone();
             let key = key.to_vec();
             async move {
@@ -706,10 +1005,23 @@ impl KvrocksKvProvider {
                 // survives an overwrite inside the same MULTI.
                 pipe.del(&ekey);
                 pipe.hset_multiple(&ekey, &items);
-                if let Some(pxat) = expires {
-                    pipe.pexpire_at(&ekey, pxat);
+                // The lex index keeps score 0 for every member so
+                // ZRANGEBYLEX ordering stays well defined; the separate
+                // expiry index carries the absolute expiry as its score.
+                // Both are written in this transaction, so neither can
+                // disagree with the hash's `e` field.
+                pipe.zadd(&ikey, &key, 0.0);
+                match expires {
+                    Some(pxat) => {
+                        pipe.pexpire_at(&ekey, pxat);
+                        pipe.zadd(&eikey, &key, pxat as f64);
+                    }
+                    // A persistent overwrite must drop any expiry score
+                    // left by the previous value.
+                    None => {
+                        pipe.zrem(&eikey, &key);
+                    }
                 }
-                pipe.zadd(&ikey, key, 0.0);
                 pipe.query_async(&mut conn).await
             }
         })
@@ -719,15 +1031,18 @@ impl KvrocksKvProvider {
     async fn delete_scoped(&self, t: &str, n: &str, key: &[u8]) -> Result<(), ProviderError> {
         let ekey = entry_key(t, n, key);
         let ikey = index_key(t, n);
+        let eikey = expiry_index_key(t, n);
         self.run(true, move |mut conn| {
             let ekey = ekey.clone();
             let ikey = ikey.clone();
+            let eikey = eikey.clone();
             let key = key.to_vec();
             async move {
                 redis::pipe()
                     .atomic()
                     .del(&ekey)
-                    .zrem(&ikey, key)
+                    .zrem(&ikey, &key)
+                    .zrem(&eikey, &key)
                     .query_async(&mut conn)
                     .await
             }
@@ -742,6 +1057,7 @@ impl KvrocksKvProvider {
         prefix: &str,
         after: Option<&[u8]>,
         limit: u16,
+        deadline: tokio::time::Instant,
     ) -> Result<KvListPage, ProviderError> {
         if limit == 0 || limit > KV_MAX_LIST_LIMIT {
             return Err(ProviderError::KvInvalidOptions);
@@ -763,11 +1079,31 @@ impl KvrocksKvProvider {
             .unwrap_or_else(|| prefix.as_bytes().to_vec());
         let mut inclusive = after.is_none();
         let mut dead: Vec<Vec<u8>> = Vec::new();
+        let mut examined = 0usize;
         // Walk the index in bounded ZRANGEBYLEX chunks until the page is
         // full or the index is exhausted. The first chunk is inclusive on
         // `prefix` (or exclusive on `after`); every later chunk resumes
         // exclusive on the last member returned.
+        //
+        // #637: a namespace can hold an unbounded run of dead index
+        // members (expired hashes). Stop at the binding deadline or after
+        // LIST_MAX_EXAMINED members instead of doing one Redis round trip
+        // per member for the whole index.
         loop {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ProviderError::KvBusy);
+            }
+            if examined >= LIST_MAX_EXAMINED {
+                // Work budget spent before the page filled. Served rows
+                // are still a valid keyset page; an empty page has no
+                // cursor to advance, so it fails closed as retryable
+                // `KV_BUSY` (the sweep drains the dead run meanwhile).
+                flush_dead(self, &ikey, &mut dead).await;
+                if rows.is_empty() {
+                    return Err(ProviderError::KvBusy);
+                }
+                return finish_page(rows, limit, false, dead, self, &ikey).await;
+            }
             let chunk: Vec<Vec<u8>> = self
                 .run(false, {
                     let ikey = ikey.clone();
@@ -814,32 +1150,40 @@ impl KvrocksKvProvider {
                 return Err(ProviderError::KvUnavailable);
             }
             for (member, fields) in chunk.iter().zip(metas.iter()) {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(ProviderError::KvBusy);
+                }
+                examined += 1;
                 cursor = member.clone();
                 if !member.starts_with(prefix.as_bytes()) {
                     // Sorted walk has moved past the prefix range.
-                    return finish_page(rows, limit, dead, self, &ikey).await;
+                    let complete = rows.len() <= usize::from(limit);
+                    return finish_page(rows, limit, complete, dead, self, &ikey).await;
                 }
                 if fields.iter().all(Option::is_none) {
                     // Index member whose hash vanished (mid-delete or
                     // expired by TTL between index write and field
                     // write) — collect for opportunistic cleanup.
                     dead.push(member.clone());
-                    continue;
+                } else {
+                    let entry = entry_from_fields(
+                        Some(Vec::new()),
+                        fields.first().cloned().flatten(),
+                        fields.get(1).cloned().flatten(),
+                    )?;
+                    if entry.expires_at_ms.is_some_and(|e| e <= now) {
+                        dead.push(member.clone());
+                    } else {
+                        rows.push(KvListRow {
+                            key: member.clone(),
+                            metadata_json: entry.metadata_json,
+                            expires_at_ms: entry.expires_at_ms,
+                        });
+                    }
                 }
-                let entry = entry_from_fields(
-                    Some(Vec::new()),
-                    fields.first().cloned().flatten(),
-                    fields.get(1).cloned().flatten(),
-                )?;
-                if entry.expires_at_ms.is_some_and(|e| e <= now) {
-                    dead.push(member.clone());
-                    continue;
+                if dead.len() >= DEAD_FLUSH_CHUNK {
+                    flush_dead(self, &ikey, &mut dead).await;
                 }
-                rows.push(KvListRow {
-                    key: member.clone(),
-                    metadata_json: entry.metadata_json,
-                    expires_at_ms: entry.expires_at_ms,
-                });
                 if rows.len() >= wanted {
                     break;
                 }
@@ -848,7 +1192,8 @@ impl KvrocksKvProvider {
                 break;
             }
         }
-        finish_page(rows, limit, dead, self, &ikey).await
+        let complete = rows.len() <= usize::from(limit);
+        finish_page(rows, limit, complete, dead, self, &ikey).await
     }
 }
 
@@ -895,29 +1240,69 @@ impl super::KvDataBackend for KvrocksKvProvider {
         limit: u16,
     ) -> Result<KvListPage, ProviderError> {
         let (t, n) = (segment_encode(tenant_id), segment_encode(namespace_id));
-        self.list_scoped(&t, &n, prefix, after, limit).await
+        // No binding deadline on the cell-op path — the cell bounds the
+        // op end-to-end; keep list work itself bounded like the binding
+        // path (same 30 s budget the fs backend uses).
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        self.list_scoped(&t, &n, prefix, after, limit, deadline)
+            .await
     }
+}
+
+/// #637: remove dead index members in a bounded batch. Failure is
+/// non-fatal — the sweep retries and `list` hides the members anyway.
+async fn flush_dead(provider: &KvrocksKvProvider, ikey: &str, dead: &mut Vec<Vec<u8>>) {
+    if dead.is_empty() {
+        return;
+    }
+    let batch = std::mem::take(dead);
+    let ikey = ikey.to_string();
+    let _: Result<usize, ProviderError> = provider
+        .run(false, move |mut conn| {
+            let ikey = ikey.clone();
+            let batch = batch.clone();
+            async move { conn.zrem(&ikey, batch).await }
+        })
+        .await;
 }
 
 async fn finish_page(
     mut rows: Vec<KvListRow>,
     limit: u16,
+    complete: bool,
     dead: Vec<Vec<u8>>,
     provider: &KvrocksKvProvider,
     ikey: &str,
 ) -> Result<KvListPage, ProviderError> {
-    let complete = rows.len() <= usize::from(limit);
     rows.truncate(usize::from(limit));
-    // Opportunistically drop dead index members; failure is non-fatal.
-    if !dead.is_empty() {
-        let ikey = ikey.to_string();
-        let _: Result<(), ProviderError> = provider
-            .run(false, move |mut conn| {
-                let ikey = ikey.clone();
-                let dead = dead.clone();
-                async move { conn.zrem(&ikey, dead).await }
-            })
-            .await;
-    }
+    let mut dead = dead;
+    flush_dead(provider, ikey, &mut dead).await;
     Ok(KvListPage { rows, complete })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn index_key_maps_to_its_entry_and_expiry_indexes() {
+        assert_eq!(
+            entry_prefix_for_index("of:kx:t:n").as_deref(),
+            Some("of:kv:t:n:")
+        );
+        assert_eq!(entry_prefix_for_index("of:kv:t:n"), None);
+        assert_eq!(
+            expiry_index_for_index("of:kx:t:n").as_deref(),
+            Some("of:ke:t:n")
+        );
+        assert_eq!(expiry_index_for_index("of:ke:t:n"), None);
+    }
+
+    #[test]
+    fn list_bounds_keep_the_scan_finite() {
+        // 32 chunks per request and a chunk-sized dead flush: both are
+        // constants, so a regression that removes them fails here.
+        assert_eq!(LIST_MAX_EXAMINED, LIST_CHUNK * 32);
+        assert_eq!(DEAD_FLUSH_CHUNK, LIST_CHUNK);
+    }
 }

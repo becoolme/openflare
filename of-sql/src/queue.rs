@@ -1,8 +1,10 @@
 //! QueueBackend (T37, section 8/10 landed): one independent of-sql database per queue,
 //! reusing all SqlEngine invariants (lease/fencing/tombstone/pre-ack persistence;
 //! mutating ops commit as a single transaction via `exec_internal`, **never bypassing
-//! persistence**). The dispatcher's read-only backlog hint is the deliberate
-//! exception: it uses `read_internal` and commits nothing.
+//! persistence**). The dispatcher's read-only backlog hint and the DLQ
+//! sweeper's need check are the deliberate exceptions: they use
+//! `read_internal` and commit nothing, so idle polling/sweeping a queue
+//! never pays a durable commit.
 //!
 //! Limit values follow section 8 + miniflare broker measurements -- **decimal** bytes:
 //! single message <=128_000B, batch <=100 messages, batch total <=288_000B, delay 0..=86_400s.
@@ -45,6 +47,15 @@ pub const MESSAGE_RETENTION_MS: i64 = 4 * 24 * 60 * 60 * 1000;
 /// request into an unbounded table scan/delete. Read paths still filter by
 /// the cutoff, so a larger expired backlog is not visible or delivered.
 const PURGE_BATCH: usize = 2_000;
+/// One HTTP operation can create at most one replay result and one batch of
+/// receipts. A second retention round drains legacy backlog while keeping the
+/// total delete work of one request hard-bounded.
+const HTTP_PURGE_ROUNDS_PER_OP: usize = 2;
+/// HTTP operation replay rows are per-queue control-plane state. Pull results can carry
+/// hex-encoded message bodies, so both their row count and their aggregate serialized
+/// bytes stay bounded; older replay rows are evicted first.
+const HTTP_RESULT_ROWS_MAX: usize = 1_024;
+const HTTP_RESULT_BYTES_MAX: usize = 16 * 1024 * 1024;
 /// Internal transaction budget for queue ops (below D1's 30s -- queue statements are bounded small batches).
 pub const OP_BUDGET_MS: u64 = 5_000;
 
@@ -231,6 +242,9 @@ fn map_engine_error(e: EngineError) -> QueueError {
         EngineError::Message(m) if m == KIND_MISMATCH => {
             QueueError::InvalidInput("database is not a queue (kind mismatch)".into())
         }
+        EngineError::Message(m) if m == OWNER_MISMATCH => {
+            QueueError::InvalidInput("queue owner tenant mismatch".into())
+        }
         EngineError::Message(m) if m == LEASE_LOST => QueueError::LeaseLost,
         EngineError::Message(m) if m.starts_with(DISPATCH_LOST) => {
             let payload = &m[DISPATCH_LOST.len()..];
@@ -323,6 +337,10 @@ where
 const KIND_MISMATCH: &str = "OF_QUEUE_KIND_MISMATCH";
 const LEASE_LOST: &str = "OF_QUEUE_LEASE_LOST";
 const DISPATCH_LOST: &str = "OF_QUEUE_DISPATCH_LOST|";
+const OWNER_MISMATCH: &str = "OF_QUEUE_OWNER_MISMATCH";
+/// Upper bound for an owner tenant label (same identifier scale as the
+/// snapshot's tenant id).
+const OWNER_MAX: usize = 128;
 /// T37b: upper bound for dispatch lease holder/ttl (charset [a-zA-Z0-9_.:-]).
 pub const DISPATCH_HOLDER_MAX: usize = 64;
 /// Dispatch lease duration cap: 5 minutes -- far above the polling period, far below the message lease cap.
@@ -354,7 +372,11 @@ CREATE TABLE IF NOT EXISTS _of_q_dead(
 CREATE INDEX IF NOT EXISTS _of_q_dead_at ON _of_q_dead(dead_at);
 CREATE TABLE IF NOT EXISTS _of_q_http_outbox(message_id TEXT PRIMARY KEY, target TEXT NOT NULL) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _of_q_http_results(id TEXT PRIMARY KEY, result TEXT NOT NULL, created_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS _of_q_http_results_created ON _of_q_http_results(created_at,id);
 CREATE TABLE IF NOT EXISTS _of_q_http_receipts(receipt TEXT PRIMARY KEY, message_id TEXT NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS _of_q_http_receipts_expires ON _of_q_http_receipts(expires_at,receipt);
+CREATE TABLE IF NOT EXISTS _of_q_http_transfers(id TEXT PRIMARY KEY, created_at INTEGER NOT NULL) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS _of_q_http_transfers_created ON _of_q_http_transfers(created_at,id);
 CREATE TABLE IF NOT EXISTS _of_q_dispatch(
   id INTEGER PRIMARY KEY CHECK(id=1),
   holder TEXT NOT NULL,
@@ -387,7 +409,11 @@ CREATE TABLE IF NOT EXISTS _of_q_dispatch(\
                  id INTEGER PRIMARY KEY CHECK(id=1), holder TEXT NOT NULL,\
                  epoch INTEGER NOT NULL, expires_at INTEGER NOT NULL) WITHOUT ROWID;\
                  CREATE INDEX IF NOT EXISTS _of_q_created ON _of_q_messages(created_at);\
-                 CREATE INDEX IF NOT EXISTS _of_q_dead_at ON _of_q_dead(dead_at);",
+                 CREATE INDEX IF NOT EXISTS _of_q_dead_at ON _of_q_dead(dead_at);\
+                 CREATE INDEX IF NOT EXISTS _of_q_http_results_created ON _of_q_http_results(created_at,id);\
+                 CREATE INDEX IF NOT EXISTS _of_q_http_receipts_expires ON _of_q_http_receipts(expires_at,receipt);\
+                 CREATE TABLE IF NOT EXISTS _of_q_http_transfers(id TEXT PRIMARY KEY, created_at INTEGER NOT NULL) WITHOUT ROWID;\
+                 CREATE INDEX IF NOT EXISTS _of_q_http_transfers_created ON _of_q_http_transfers(created_at,id);",
             )
             .map_err(EngineError::Sqlite)?;
             Ok(())
@@ -420,6 +446,67 @@ CREATE TABLE IF NOT EXISTS _of_q_dispatch(\
     }
 }
 
+/// Tenant labels are the snapshot's bounded identifier charset. Empty or
+/// malformed labels are rejected before they reach the owner metadata.
+fn valid_owner(owner: &str) -> bool {
+    !owner.is_empty()
+        && owner.len() <= OWNER_MAX
+        && owner
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
+/// Bind a queue to its first authenticated tenant, or reject a different
+/// tenant on an already-owned queue. `owner = None` is the legacy no-op used
+/// by callers without tenant identity (tests and old internal paths).
+fn enforce_owner(tx: &rusqlite::Transaction<'_>, owner: Option<&str>) -> Result<(), EngineError> {
+    let Some(owner) = owner else {
+        return Ok(());
+    };
+    let current: Option<String> = tx
+        .query_row("SELECT v FROM _of_q_meta WHERE k='owner_tenant'", [], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(EngineError::Sqlite)?;
+    match current {
+        Some(current) if current != owner => Err(EngineError::Message(OWNER_MISMATCH.into())),
+        Some(_) => Ok(()),
+        None => {
+            tx.execute(
+                "INSERT INTO _of_q_meta(k,v) VALUES('owner_tenant',?1)",
+                params![owner],
+            )
+            .map_err(EngineError::Sqlite)?;
+            Ok(())
+        }
+    }
+}
+
+/// Owner check for a dead-letter transfer into the target open in `tx`.
+/// An owned source binds an unowned target to its own tenant and is refused
+/// by a target owned by another tenant. An unowned (pre-ownership) source
+/// cannot prove which tenant it belongs to, so it may only forward into a
+/// target that is unowned too; it never binds one.
+fn enforce_forward_owner(
+    tx: &rusqlite::Transaction<'_>,
+    source_owner: Option<&str>,
+) -> Result<(), EngineError> {
+    match source_owner {
+        Some(owner) => enforce_owner(tx, Some(owner)),
+        None if read_owner(tx)?.is_some() => Err(EngineError::Message(OWNER_MISMATCH.into())),
+        None => Ok(()),
+    }
+}
+
+fn read_owner(tx: &rusqlite::Transaction<'_>) -> Result<Option<String>, EngineError> {
+    tx.query_row("SELECT v FROM _of_q_meta WHERE k='owner_tenant'", [], |r| {
+        r.get(0)
+    })
+    .optional()
+    .map_err(EngineError::Sqlite)
+}
+
 /// lease/msg id generation: nanos + pid + monotonic counter (32-hex, same shape as miniflare's
 /// `randomness.toString("hex")`; no rand dependency).
 static ID_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -448,6 +535,19 @@ pub trait QueueBackend: Send + Sync {
         msgs: &[IncomingMsg],
         now_ms: i64,
     ) -> Result<SendResult, QueueError>;
+    /// Send with a tenant identity: bind an unowned queue to `owner_tenant`
+    /// and reject a send whose owner differs. Callers without tenant identity
+    /// keep using [`send`](QueueBackend::send).
+    async fn send_for_tenant(
+        &self,
+        queue: &QueueId,
+        msgs: &[IncomingMsg],
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<SendResult, QueueError> {
+        let _ = owner_tenant;
+        self.send(queue, msgs, now_ms).await
+    }
     /// Atomically claim a batch (T37b dispatch lease embedded): in the same transaction first CAS
     /// `_of_q_dispatch` (holder=me renews / expired takeover epoch++ /
     /// held unexpired by someone else -> DispatchLeaseLost), then
@@ -466,6 +566,32 @@ pub trait QueueBackend: Send + Sync {
         lease_ttl_ms: i64,
         now_ms: i64,
     ) -> Result<ClaimedBatch, QueueError>;
+    /// Claim with a tenant identity: bind an unowned queue to `owner_tenant`
+    /// and reject a claim whose owner differs. The binding is a separate
+    /// transaction from the claim itself; the first tenant to bind owns it.
+    async fn claim_for_tenant(
+        &self,
+        queue: &QueueId,
+        holder: &str,
+        holder_ttl_ms: i64,
+        max: u32,
+        max_bytes: Option<u64>,
+        lease_ttl_ms: i64,
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ClaimedBatch, QueueError> {
+        let _ = owner_tenant;
+        self.claim(
+            queue,
+            holder,
+            holder_ttl_ms,
+            max,
+            max_bytes,
+            lease_ttl_ms,
+            now_ms,
+        )
+        .await
+    }
     /// Settlement ack: delete only rows whose `lease_id` matches and is unexpired; any mismatch ->
     /// LeaseLost rejects everything (must not delete messages that someone else has re-claimed).
     async fn ack(
@@ -535,6 +661,106 @@ impl SqliteQueueBackend {
         self
     }
 
+    async fn send_with_owner(
+        &self,
+        queue: &QueueId,
+        msgs: &[IncomingMsg],
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<SendResult, QueueError> {
+        if let Some(owner) = owner_tenant {
+            if !valid_owner(owner) {
+                return Err(QueueError::InvalidInput("invalid owner tenant".into()));
+            }
+        }
+        validate_msgs(msgs, now_ms)?;
+        let engine = self.engine(queue).await?;
+        let ctx = self.ctx(&engine);
+        let owner = owner_tenant.map(str::to_owned);
+        // (id, body, content_type, visible_at, created_at, client_ts)——
+        // visible_at/created_at always use the server clock; client_ts is stored separately only as an untrusted
+        // message attribute and never participates in scheduling or metrics.
+        let msgs: Vec<(String, Vec<u8>, String, i64, i64, Option<i64>)> = msgs
+            .iter()
+            .map(|m| {
+                (
+                    m.id.clone().unwrap_or_else(gen_id),
+                    m.body.clone(),
+                    m.content_type.clone(),
+                    now_ms.saturating_add(m.delay_secs as i64 * 1000),
+                    now_ms,
+                    m.timestamp_ms,
+                )
+            })
+            .collect();
+        run_internal(engine, ctx, move |tx| {
+            ensure_queue_db(tx)?;
+            enforce_owner(tx, owner.as_deref())?;
+            purge_expired(tx, now_ms)?;
+            let mut inserted = 0u32;
+            {
+                let mut ins = tx.prepare_cached(
+                    "INSERT OR IGNORE INTO _of_q_messages\
+                         (id,body,content_type,visible_at,created_at,client_ts,attempts)\
+                         VALUES(?1,?2,?3,?4,?5,?6,0)",
+                )?;
+                for (id, body, ct, vis, created, cts) in &msgs {
+                    inserted += ins
+                        .execute(params![id, body, ct, vis, created, cts])
+                        .map_err(EngineError::Sqlite)? as u32;
+                }
+            }
+            let duplicates = msgs.len() as u32 - inserted;
+            metrics_of(tx, now_ms).map(|m| SendResult {
+                inserted,
+                duplicates,
+                metrics: m,
+            })
+        })
+        .await
+    }
+
+    async fn bind_owner(&self, queue: &QueueId, owner: &str) -> Result<(), QueueError> {
+        if !valid_owner(owner) {
+            return Err(QueueError::InvalidInput("invalid owner tenant".into()));
+        }
+        let engine = self.engine(queue).await?;
+        let ctx = self.ctx(&engine);
+        let owner = owner.to_string();
+        run_internal(engine, ctx, move |tx| {
+            ensure_queue_db(tx)?;
+            enforce_owner(tx, Some(&owner))
+        })
+        .await?;
+        Ok(())
+    }
+
+    async fn claim_with_owner(
+        &self,
+        queue: &QueueId,
+        holder: &str,
+        holder_ttl_ms: i64,
+        max: u32,
+        max_bytes: Option<u64>,
+        lease_ttl_ms: i64,
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ClaimedBatch, QueueError> {
+        if let Some(owner) = owner_tenant {
+            self.bind_owner(queue, owner).await?;
+        }
+        self.claim(
+            queue,
+            holder,
+            holder_ttl_ms,
+            max,
+            max_bytes,
+            lease_ttl_ms,
+            now_ms,
+        )
+        .await
+    }
+
     async fn engine(&self, queue: &QueueId) -> Result<Arc<RusqliteEngine>, QueueError> {
         let registry = self.registry.clone();
         let id = queue.as_str().to_string();
@@ -596,6 +822,18 @@ impl SqliteQueueBackend {
         queue: &QueueId,
         now: i64,
     ) -> Result<(), QueueError> {
+        // Read-only gate first: the sweeper runs every second over every
+        // open queue, and a durable commit (WAL upload, snapshot load) for
+        // each idle queue would scale storage/CPU linearly with the number
+        // of queues a tenant creates. Only a queue with a staged outbox row
+        // or an exhausted message awaiting staging takes the write path.
+        let engine = self.engine(queue).await?;
+        let ctx = self.ctx(&engine);
+        let needed =
+            run_internal_read(engine, ctx, move |tx| http_dlq_sweep_needed_of(tx, now)).await?;
+        if !needed {
+            return Ok(());
+        }
         let engine = self.engine(queue).await?;
         let ctx = self.ctx(&engine);
         run_internal(engine, ctx, move |tx| {
@@ -624,10 +862,18 @@ impl SqliteQueueBackend {
         source: &QueueId,
         now: i64,
     ) -> Result<(), QueueError> {
+        // Both reads below are pure probes: they must not commit (an empty
+        // outbox is the common case, including after every pull). Missing
+        // tables mean the queue schema was never initialized, so there is
+        // nothing staged to forward.
         let engine = self.engine(source).await?;
         let ctx = self.ctx(&engine);
-        let pending = run_internal(engine, ctx, move |tx| {
-            ensure_queue_db(tx)?;
+        let pending = run_internal_read(engine, ctx, move |tx| {
+            if !queue_table_exists(tx, "_of_q_http_outbox")?
+                || !queue_table_exists(tx, "_of_q_messages")?
+            {
+                return Ok(Vec::new());
+            }
             let mut st = tx.prepare("SELECT o.message_id,o.target,m.body,m.content_type,COALESCE(m.client_ts,m.created_at) \
                     FROM _of_q_http_outbox o JOIN _of_q_messages m ON m.id=o.message_id LIMIT 100")?;
             let rows = st.query_map([], |row| Ok((
@@ -639,6 +885,22 @@ impl SqliteQueueBackend {
             )))?.collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         }).await?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // The source queue's owner is the only tenant allowed to receive the
+        // forwarded messages (see `enforce_forward_owner`).
+        let source_owner = {
+            let engine = self.engine(source).await?;
+            let ctx = self.ctx(&engine);
+            run_internal_read(engine, ctx, |tx| {
+                if !queue_table_exists(tx, "_of_q_meta")? {
+                    return Ok(None);
+                }
+                read_owner(tx)
+            })
+            .await?
+        };
         for (id, target, body, content_type, timestamp) in pending {
             let target_id = QueueId::parse(&target)?;
             if target == source.as_str() {
@@ -647,31 +909,42 @@ impl SqliteQueueBackend {
                 ));
             }
             use sha2::{Digest, Sha256};
-            let receipt = hex::encode(Sha256::digest(
+            let transfer_id = hex::encode(Sha256::digest(
                 format!("http-dlq:{}:{id}", source.as_str()).as_bytes(),
             ));
             let engine = self.engine(&target_id).await?;
             let ctx = self.ctx(&engine);
-            let transfer_id = receipt.clone();
+            let transfer_marker = transfer_id.clone();
+            let owner = source_owner.clone();
             run_internal(engine, ctx, move |tx| {
                 ensure_queue_db(tx)?;
-                let saved: bool = tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM _of_q_http_results WHERE id=?1)",
-                    params![transfer_id],
+                enforce_forward_owner(tx, owner.as_deref())?;
+                let mut saved: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _of_q_http_transfers WHERE id=?1)",
+                    params![transfer_marker],
                     |r| r.get(0),
                 )?;
+                if !saved {
+                    // Pre-upgrade transfer receipts lived in replay storage.
+                    // This is a primary-key lookup, not a scan of the capped table.
+                    saved = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM _of_q_http_results WHERE id=?1 AND result='{}')",
+                        params![transfer_marker],
+                        |r| r.get(0),
+                    )?;
+                }
                 if !saved {
                     tx.execute(
                         "INSERT INTO \
                     _of_q_messages(id,body,content_type,visible_at,created_at,client_ts,attempts) \
                     VALUES(?1,?2,?3,?4,?4,?5,0)",
-                        params![transfer_id, body, content_type, now, timestamp],
+                        params![transfer_marker, body, content_type, now, timestamp],
                     )?;
-                    // Keep a transfer receipt after the DLQ message is consumed,
-                    // so a crash before source settlement cannot enqueue it again.
+                    // Keep the transfer receipt independent of bounded operation
+                    // replay storage so replay eviction cannot re-enqueue it.
                     tx.execute(
-                        "INSERT INTO _of_q_http_results VALUES(?1,'{}',?2)",
-                        params![transfer_id, now],
+                        "INSERT INTO _of_q_http_transfers VALUES(?1,?2)",
+                        params![transfer_marker, now],
                     )?;
                 }
                 Ok(())
@@ -689,6 +962,14 @@ impl SqliteQueueBackend {
                 Ok(())
             }).await?;
         }
+        // Transfer receipts are deliberately NOT retired after source
+        // settlement. Forwarding is not serialized: the periodic sweeper and
+        // an HTTP operation can both read the same outbox row before either
+        // settles it. If the first forwarder retired the receipt after
+        // settling, a consumer could ack the forwarded message and the second
+        // forwarder would find neither the message nor the receipt and enqueue
+        // it again. Receipts expire with the message retention window through
+        // the bounded `purge_http_retention` batches instead.
         Ok(())
     }
 
@@ -758,14 +1039,8 @@ fn http_transaction(
 ) -> Result<serde_json::Value, EngineError> {
     ensure_queue_db(tx)?;
     purge_expired(tx, now)?;
-    tx.execute(
-        "DELETE FROM _of_q_http_results WHERE created_at<?1",
-        params![retention_cutoff(now)],
-    )?;
-    tx.execute(
-        "DELETE FROM _of_q_http_receipts WHERE expires_at<?1",
-        params![retention_cutoff(now)],
-    )?;
+    purge_http_retention(tx, now)?;
+    cap_http_results(tx)?;
     let saved: Option<String> = tx
         .query_row(
             "SELECT result FROM _of_q_http_results WHERE id=?1",
@@ -838,7 +1113,7 @@ fn http_transaction(
             if max == 0 || max > 100 || ttl <= 0 || ttl > LEASE_TTL_MAX_MS {
                 return Err(EngineError::Message("invalid HTTP pull options".into()));
             }
-            let mut st = tx.prepare("SELECT id,body,content_type,attempts,COALESCE(client_ts,created_at) FROM _of_q_messages WHERE id NOT IN (SELECT message_id FROM _of_q_http_outbox) AND visible_at<=?1 AND created_at>?3 AND (lease_id IS NULL OR lease_expiry<=?1) ORDER BY visible_at,created_at,id LIMIT ?2")?;
+            let mut st = tx.prepare("SELECT id,body,content_type,attempts,COALESCE(client_ts,created_at),lease_id FROM _of_q_messages WHERE id NOT IN (SELECT message_id FROM _of_q_http_outbox) AND visible_at<=?1 AND created_at>?3 AND (lease_id IS NULL OR lease_expiry<=?1) ORDER BY visible_at,created_at,id LIMIT ?2")?;
             let candidates = st
                 .query_map(params![now, max as i64, retention_cutoff(now)], |r| {
                     Ok((
@@ -847,6 +1122,7 @@ fn http_transaction(
                         r.get::<_, String>(2)?,
                         r.get::<_, i64>(3)?,
                         r.get::<_, i64>(4)?,
+                        r.get::<_, Option<String>>(5)?,
                     ))
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -859,11 +1135,27 @@ fn http_transaction(
                 .unwrap_or(3);
             let mut messages = Vec::new();
             let mut bytes = 0;
-            for (id, body, ct, attempts, ts) in candidates {
+            for (id, body, ct, attempts, ts, old_receipt) in candidates {
                 if ct == "v8" {
-                    return Err(EngineError::Message(
-                        "HTTP pull cannot decode v8 messages".into(),
-                    ));
+                    // The HTTP pull wire format cannot carry v8 bodies. Quarantine
+                    // only this message: aborting the transaction would leave every
+                    // row unleased, so the same v8 row would be selected again on
+                    // each pull and block the queue indefinitely.
+                    let target: String = tx
+                        .query_row("SELECT v FROM _of_q_meta WHERE k='http_dlq'", [], |r| {
+                            r.get(0)
+                        })
+                        .unwrap_or_default();
+                    if !target.is_empty() {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO _of_q_http_outbox VALUES(?1,?2)",
+                            params![id, target],
+                        )?;
+                    } else {
+                        tx.execute("INSERT OR REPLACE INTO _of_q_dead SELECT id,body,content_type,created_at,attempts,?2,'HTTP pull cannot decode v8 messages' FROM _of_q_messages WHERE id=?1", params![id,now])?;
+                        tx.execute("DELETE FROM _of_q_messages WHERE id=?1", params![id])?;
+                    }
+                    continue;
                 }
                 if attempts > max_retries {
                     let target: String = tx
@@ -892,6 +1184,12 @@ fn http_transaction(
                     .and_then(|mut file| file.read_exact(&mut random))
                     .map_err(|e| EngineError::Message(e.to_string()))?;
                 let receipt = hex::encode(random);
+                if let Some(old_receipt) = old_receipt {
+                    tx.execute(
+                        "DELETE FROM _of_q_http_receipts WHERE receipt=?1",
+                        params![old_receipt],
+                    )?;
+                }
                 tx.execute("UPDATE _of_q_messages SET lease_id=?2,lease_expiry=?3,attempts=attempts+1 WHERE id=?1",params![id,receipt,now+ttl])?;
                 tx.execute(
                     "INSERT INTO _of_q_http_receipts VALUES(?1,?2,?3)",
@@ -948,6 +1246,10 @@ fn http_transaction(
                             }
                         }
                     }
+                    tx.execute(
+                        "DELETE FROM _of_q_http_receipts WHERE receipt=?1",
+                        params![receipt],
+                    )?;
                 }
             }
             increment_delivered(tx, acked as u64)?;
@@ -963,6 +1265,7 @@ fn http_transaction(
         "INSERT INTO _of_q_http_results VALUES(?1,?2,?3)",
         params![request_id, result.to_string(), now],
     )?;
+    cap_http_results(tx)?;
     Ok(result)
 }
 
@@ -1039,6 +1342,143 @@ fn purge_expired(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), Engi
         rusqlite::params![cutoff, PURGE_BATCH as i64],
     )
     .map_err(EngineError::Sqlite)?;
+    Ok(())
+}
+
+/// HTTP replay state uses the same lazy retention rule as messages. Every
+/// delete statement selects at most `PURGE_BATCH` rows through the retention
+/// indexes, and the fixed round count keeps the total work of one request
+/// bounded. A larger expired backlog is removed over later operations instead
+/// of turning one request into a table-wide scan/delete.
+fn purge_http_retention(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), EngineError> {
+    let cutoff = retention_cutoff(now_ms);
+    for delete in [
+        "DELETE FROM _of_q_http_results WHERE id IN \
+           (SELECT id FROM _of_q_http_results WHERE created_at <= ?1 \
+            ORDER BY created_at,id LIMIT ?2)",
+        "DELETE FROM _of_q_http_receipts WHERE receipt IN \
+           (SELECT receipt FROM _of_q_http_receipts WHERE expires_at <= ?1 \
+            ORDER BY expires_at,receipt LIMIT ?2)",
+        "DELETE FROM _of_q_http_transfers WHERE id IN \
+           (SELECT id FROM _of_q_http_transfers WHERE created_at <= ?1 \
+            ORDER BY created_at,id LIMIT ?2)",
+    ] {
+        for _ in 0..HTTP_PURGE_ROUNDS_PER_OP {
+            let deleted = tx
+                .execute(delete, params![cutoff, PURGE_BATCH as i64])
+                .map_err(EngineError::Sqlite)?;
+            if deleted < PURGE_BATCH {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bound replay storage independent of the time-based retention window. Row
+/// overflow is removed in fixed-size batches. Once the row cap is reached the
+/// byte pass inspects at most `HTTP_RESULT_ROWS_MAX + 1` rows, so both passes
+/// stay inside the operation budget even for a legacy table that grew before
+/// these caps existed.
+fn cap_http_results(tx: &rusqlite::Transaction<'_>) -> Result<(), EngineError> {
+    let overflow: Vec<(String, i64, bool)> = {
+        let mut st = tx
+            .prepare(
+                "SELECT id,created_at,result='{}' FROM _of_q_http_results \
+                 ORDER BY created_at DESC,id DESC LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(EngineError::Sqlite)?;
+        let rows = st
+            .query_map(
+                params![PURGE_BATCH as i64, HTTP_RESULT_ROWS_MAX as i64],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .map_err(EngineError::Sqlite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(EngineError::Sqlite)?;
+        rows
+    };
+    if !overflow.is_empty() {
+        // Empty-object rows in replay storage are pre-upgrade transfer
+        // receipts. Preserve those keyed receipts before eviction; all other
+        // replay rows are allowed to age out under the cap.
+        let mut copy = tx
+            .prepare("INSERT OR IGNORE INTO _of_q_http_transfers VALUES(?1,?2)")
+            .map_err(EngineError::Sqlite)?;
+        for (id, created_at, legacy_transfer) in &overflow {
+            if *legacy_transfer {
+                copy.execute(params![id, created_at])
+                    .map_err(EngineError::Sqlite)?;
+            }
+        }
+        tx.execute(
+            "DELETE FROM _of_q_http_results WHERE id IN \
+               (SELECT id FROM _of_q_http_results \
+                ORDER BY created_at DESC,id DESC LIMIT ?1 OFFSET ?2)",
+            params![PURGE_BATCH as i64, HTTP_RESULT_ROWS_MAX as i64],
+        )
+        .map_err(EngineError::Sqlite)?;
+    }
+    let mut converged = overflow.len() < PURGE_BATCH;
+    if !converged {
+        let more: Option<String> = tx
+            .query_row(
+                "SELECT id FROM _of_q_http_results \
+                 ORDER BY created_at DESC,id DESC LIMIT 1 OFFSET ?1",
+                params![HTTP_RESULT_ROWS_MAX as i64],
+                |r| r.get(0),
+            )
+            .optional()?;
+        converged = more.is_none();
+    }
+    if !converged {
+        return Ok(());
+    }
+
+    let rows: Vec<(String, i64, i64, bool)> = {
+        let mut st = tx
+            .prepare(
+                "SELECT id,octet_length(result),created_at,result='{}' FROM _of_q_http_results \
+                 ORDER BY created_at ASC,id ASC LIMIT ?1",
+            )
+            .map_err(EngineError::Sqlite)?;
+        let rows = st
+            .query_map(params![HTTP_RESULT_ROWS_MAX as i64 + 1], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })
+            .map_err(EngineError::Sqlite)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(EngineError::Sqlite)?;
+        rows
+    };
+    let total = rows.iter().fold(0usize, |sum, (_, len, _, _)| {
+        sum.saturating_add((*len).max(0) as usize)
+    });
+    if total <= HTTP_RESULT_BYTES_MAX {
+        return Ok(());
+    }
+    let mut excess = total - HTTP_RESULT_BYTES_MAX;
+    let mut evict = Vec::new();
+    for (id, len, created_at, legacy_transfer) in rows {
+        if excess == 0 {
+            break;
+        }
+        excess = excess.saturating_sub(len.max(0) as usize);
+        evict.push((id, legacy_transfer.then_some(created_at)));
+    }
+    let mut copy = tx
+        .prepare("INSERT OR IGNORE INTO _of_q_http_transfers VALUES(?1,?2)")
+        .map_err(EngineError::Sqlite)?;
+    let mut delete = tx
+        .prepare("DELETE FROM _of_q_http_results WHERE id=?1")
+        .map_err(EngineError::Sqlite)?;
+    for (id, transfer_created_at) in evict {
+        if let Some(created_at) = transfer_created_at {
+            copy.execute(params![id, created_at])
+                .map_err(EngineError::Sqlite)?;
+        }
+        delete.execute([id]).map_err(EngineError::Sqlite)?;
+    }
     Ok(())
 }
 
@@ -1120,25 +1560,92 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
     })
 }
 
+/// Whether a queue schema table exists yet. The schema is created lazily by
+/// the first write, so a read-only probe on a brand-new queue must treat
+/// missing tables as "nothing there", not an error.
+fn queue_table_exists(tx: &rusqlite::Transaction<'_>, name: &str) -> Result<bool, EngineError> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get(0),
+    )
+    .map_err(EngineError::Sqlite)
+}
+
+/// Read-only gate for the DLQ sweeper: true only when the write path has
+/// real work -- a staged outbox row whose message is still present (it must
+/// drain even if HTTP pull was disabled after staging), or HTTP pull enabled
+/// with a DLQ target and at least one exhausted message whose lease is
+/// free/expired (the exact predicate the staging insert uses). Missing
+/// tables mean the schema was never initialized, so there is nothing to do.
+/// Anything else must not pay a durable commit on every sweep tick.
+fn http_dlq_sweep_needed_of(
+    tx: &rusqlite::Transaction<'_>,
+    now_ms: i64,
+) -> Result<bool, EngineError> {
+    if queue_table_exists(tx, "_of_q_http_outbox")? && queue_table_exists(tx, "_of_q_messages")? {
+        let pending: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM _of_q_http_outbox o \
+                 JOIN _of_q_messages m ON m.id=o.message_id)",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(EngineError::Sqlite)?;
+        if pending {
+            return Ok(true);
+        }
+    }
+    if !queue_table_exists(tx, "_of_q_meta")? || !queue_table_exists(tx, "_of_q_messages")? {
+        return Ok(false);
+    }
+    let enabled: bool = tx
+        .query_row(
+            "SELECT v='true' FROM _of_q_meta WHERE k='http_pull'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !enabled {
+        return Ok(false);
+    }
+    let target: String = tx
+        .query_row("SELECT v FROM _of_q_meta WHERE k='http_dlq'", [], |r| {
+            r.get(0)
+        })
+        .unwrap_or_default();
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let limit: i64 = tx
+        .query_row(
+            "SELECT CAST(v AS INTEGER) FROM _of_q_meta WHERE k='http_max_retries'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(3);
+    let candidate: bool = tx
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM _of_q_messages WHERE \
+             attempts>?1 AND (lease_id IS NULL OR lease_expiry<=?2) AND created_at>?3)",
+            params![limit, now_ms, retention_cutoff(now_ms)],
+            |r| r.get(0),
+        )
+        .map_err(EngineError::Sqlite)?;
+    Ok(candidate)
+}
+
 /// Read-only counterpart to the claim selection: exactly the rows a `claim`
 /// with a positive `max` could lease right now. Missing tables mean "queue has
 /// no messages yet" (the schema is created lazily by the first write), not an
 /// error -- a brand-new idle queue should poll as zero.
 fn backlog_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<u64, EngineError> {
-    let table_exists = |name: &str| -> Result<bool, EngineError> {
-        tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [name],
-            |r| r.get(0),
-        )
-        .map_err(EngineError::Sqlite)
-    };
-    if !table_exists("_of_q_messages")? {
+    if !queue_table_exists(tx, "_of_q_messages")? {
         return Ok(0);
     }
     // HTTP pull consumers drain through /http-pull; claim rejects such a queue,
     // so the dispatch hint must stay at zero.
-    let http_pull: bool = if table_exists("_of_q_meta")? {
+    let http_pull: bool = if queue_table_exists(tx, "_of_q_meta")? {
         tx.query_row(
             "SELECT v='true' FROM _of_q_meta WHERE k='http_pull'",
             [],
@@ -1153,7 +1660,7 @@ fn backlog_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<u64, Engine
     }
     // Keep the predicate aligned with claim: retention cutoff, visibility,
     // expired lease allowed, HTTP outbox rows excluded.
-    let sql = if table_exists("_of_q_http_outbox")? {
+    let sql = if queue_table_exists(tx, "_of_q_http_outbox")? {
         "SELECT COUNT(*) FROM _of_q_messages \
          WHERE id NOT IN (SELECT message_id FROM _of_q_http_outbox) \
            AND visible_at<=?1 AND created_at>?2 \
@@ -1177,48 +1684,41 @@ impl QueueBackend for SqliteQueueBackend {
         msgs: &[IncomingMsg],
         now_ms: i64,
     ) -> Result<SendResult, QueueError> {
-        validate_msgs(msgs, now_ms)?;
-        let engine = self.engine(queue).await?;
-        let ctx = self.ctx(&engine);
-        // (id, body, content_type, visible_at, created_at, client_ts)——
-        // visible_at/created_at always use the server clock; client_ts is stored separately only as an untrusted
-        // message attribute and never participates in scheduling or metrics.
-        let msgs: Vec<(String, Vec<u8>, String, i64, i64, Option<i64>)> = msgs
-            .iter()
-            .map(|m| {
-                (
-                    m.id.clone().unwrap_or_else(gen_id),
-                    m.body.clone(),
-                    m.content_type.clone(),
-                    now_ms.saturating_add(m.delay_secs as i64 * 1000),
-                    now_ms,
-                    m.timestamp_ms,
-                )
-            })
-            .collect();
-        run_internal(engine, ctx, move |tx| {
-            ensure_queue_db(tx)?;
-            purge_expired(tx, now_ms)?;
-            let mut inserted = 0u32;
-            {
-                let mut ins = tx.prepare_cached(
-                    "INSERT OR IGNORE INTO _of_q_messages\
-                         (id,body,content_type,visible_at,created_at,client_ts,attempts)\
-                         VALUES(?1,?2,?3,?4,?5,?6,0)",
-                )?;
-                for (id, body, ct, vis, created, cts) in &msgs {
-                    inserted += ins
-                        .execute(params![id, body, ct, vis, created, cts])
-                        .map_err(EngineError::Sqlite)? as u32;
-                }
-            }
-            let duplicates = msgs.len() as u32 - inserted;
-            metrics_of(tx, now_ms).map(|m| SendResult {
-                inserted,
-                duplicates,
-                metrics: m,
-            })
-        })
+        self.send_with_owner(queue, msgs, None, now_ms).await
+    }
+
+    async fn send_for_tenant(
+        &self,
+        queue: &QueueId,
+        msgs: &[IncomingMsg],
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<SendResult, QueueError> {
+        self.send_with_owner(queue, msgs, owner_tenant, now_ms)
+            .await
+    }
+
+    async fn claim_for_tenant(
+        &self,
+        queue: &QueueId,
+        holder: &str,
+        holder_ttl_ms: i64,
+        max: u32,
+        max_bytes: Option<u64>,
+        lease_ttl_ms: i64,
+        owner_tenant: Option<&str>,
+        now_ms: i64,
+    ) -> Result<ClaimedBatch, QueueError> {
+        self.claim_with_owner(
+            queue,
+            holder,
+            holder_ttl_ms,
+            max,
+            max_bytes,
+            lease_ttl_ms,
+            owner_tenant,
+            now_ms,
+        )
         .await
     }
 
@@ -1616,6 +2116,8 @@ impl QueueBackend for SqliteQueueBackend {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SendRequest {
+    #[serde(default)]
+    pub owner_tenant: Option<String>,
     pub messages: Vec<SendMsg>,
 }
 
@@ -1638,6 +2140,10 @@ pub struct SendMsg {
 pub struct ClaimRequest {
     /// T37b: dispatch lease holder (required -- the claim and the lease CAS share one transaction).
     pub holder_id: String,
+    /// Owner tenant of the consumer lane. Binds an unowned queue and rejects
+    /// a claim by a different tenant.
+    #[serde(default)]
+    pub owner_tenant: Option<String>,
     pub holder_ttl_ms: i64,
     /// 0 = pure renewal (claims no messages; the renewal path during a backpressure wait).
     pub max: u32,
@@ -1761,9 +2267,637 @@ mod tests {
 }
 
 #[cfg(test)]
+mod http_retention_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn backend() -> (tempfile::TempDir, SqliteQueueBackend) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(tmp.path().join("dbs"))));
+        (tmp, be)
+    }
+
+    async fn receipt_count(be: &SqliteQueueBackend, q: &QueueId) -> i64 {
+        let engine = be.engine(q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        run_internal(engine, ctx, |tx| {
+            Ok(tx.query_row("SELECT COUNT(*) FROM _of_q_http_receipts", [], |r| r.get(0))?)
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn http_receipts_are_retired_after_retry_replacement_and_ack() {
+        let (_tmp, be) = backend();
+        let q = QueueId::parse(&"l".repeat(26)).unwrap();
+        let now = 1_800_000_000_000i64;
+        be.send(
+            &q,
+            &[IncomingMsg {
+                id: Some("message".into()),
+                body: b"x".to_vec(),
+                content_type: "text".into(),
+                delay_secs: 0,
+                timestamp_ms: None,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &q,
+            "http-config",
+            json!({"requestId":"config","enabled":true,"max_retries":10}),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let first = be
+            .http_operation(
+                &q,
+                "http-pull",
+                json!({"requestId":"pull-1","visibility_timeout_ms":1}),
+                now + 1,
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt_count(&be, &q).await, 1);
+        let first_receipt = first["messages"][0]["lease_id"].as_str().unwrap();
+        let retried = be
+            .http_operation(
+                &q,
+                "http-ack",
+                json!({"requestId":"retry","acks":[],"retries":[{"lease_id":first_receipt,"delay_seconds":0}]}),
+                now + 2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(retried["retryCount"], 1);
+        assert_eq!(receipt_count(&be, &q).await, 0);
+
+        let second = be
+            .http_operation(
+                &q,
+                "http-pull",
+                json!({"requestId":"pull-2","visibility_timeout_ms":1}),
+                now + 3,
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt_count(&be, &q).await, 1);
+        let third = be
+            .http_operation(
+                &q,
+                "http-pull",
+                json!({"requestId":"pull-3","visibility_timeout_ms":1000}),
+                now + 10,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            receipt_count(&be, &q).await,
+            1,
+            "redelivery replaces the expired receipt"
+        );
+        let stale = be
+            .http_operation(
+                &q,
+                "http-ack",
+                json!({"requestId":"stale-ack","acks":[{"lease_id":second["messages"][0]["lease_id"]}],"retries":[]}),
+                now + 11,
+            )
+            .await
+            .unwrap();
+        assert_eq!(stale["ackCount"], 0, "the replaced receipt is stale");
+        assert_eq!(receipt_count(&be, &q).await, 1);
+        let acked = be
+            .http_operation(
+                &q,
+                "http-ack",
+                json!({"requestId":"ack","acks":[{"lease_id":third["messages"][0]["lease_id"]}],"retries":[]}),
+                now + 12,
+            )
+            .await
+            .unwrap();
+        assert_eq!(acked["ackCount"], 1);
+        assert_eq!(receipt_count(&be, &q).await, 0);
+    }
+
+    #[tokio::test]
+    async fn http_retention_purge_is_indexed_and_bounded() {
+        let (_tmp, be) = backend();
+        let q = QueueId::parse(&"r".repeat(26)).unwrap();
+        let now = 1_800_000_000_000i64;
+        be.http_operation(
+            &q,
+            "http-config",
+            json!({"requestId":"init","enabled":true}),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let expired = PURGE_BATCH * HTTP_PURGE_ROUNDS_PER_OP + 100;
+        let engine = be.engine(&q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        run_internal(engine, ctx, move |tx| {
+            for i in 0..expired {
+                tx.execute(
+                    "INSERT INTO _of_q_http_results VALUES(?1,'{}',0)",
+                    params![format!("old-{i}")],
+                )?;
+                tx.execute(
+                    "INSERT INTO _of_q_http_receipts VALUES(?1,?2,0)",
+                    params![format!("receipt-{i}"), format!("message-{i}")],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let engine = be.engine(&q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let (indexes, old_results, old_receipts, result_plan, receipt_plan): (
+            i64,
+            i64,
+            i64,
+            Vec<String>,
+            Vec<String>,
+        ) = run_internal(engine, ctx, |tx| {
+            let indexes = tx.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name IN \
+                     ('_of_q_http_results_created','_of_q_http_receipts_expires')",
+                [],
+                |r| r.get(0),
+            )?;
+            let old_results = tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_http_results WHERE created_at=0",
+                [],
+                |r| r.get(0),
+            )?;
+            let old_receipts = tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_http_receipts WHERE expires_at=0",
+                [],
+                |r| r.get(0),
+            )?;
+            let mut result_st = tx.prepare(
+                "EXPLAIN QUERY PLAN SELECT id FROM _of_q_http_results \
+                 WHERE created_at <= 0 ORDER BY created_at,id LIMIT 1",
+            )?;
+            let result_plan = result_st
+                .query_map([], |r| r.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut receipt_st = tx.prepare(
+                "EXPLAIN QUERY PLAN SELECT receipt FROM _of_q_http_receipts \
+                 WHERE expires_at <= 0 ORDER BY expires_at,receipt LIMIT 1",
+            )?;
+            let receipt_plan = receipt_st
+                .query_map([], |r| r.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((
+                indexes,
+                old_results,
+                old_receipts,
+                result_plan,
+                receipt_plan,
+            ))
+        })
+        .await
+        .unwrap();
+        assert_eq!(indexes, 2);
+        assert_eq!(old_results, expired as i64);
+        assert_eq!(old_receipts, expired as i64);
+        assert!(
+            result_plan
+                .iter()
+                .any(|line| line.contains("_of_q_http_results_created")),
+            "result purge plan: {result_plan:?}"
+        );
+        assert!(
+            receipt_plan
+                .iter()
+                .any(|line| line.contains("_of_q_http_receipts_expires")),
+            "receipt purge plan: {receipt_plan:?}"
+        );
+
+        be.http_operation(
+            &q,
+            "http-config",
+            json!({"requestId":"fresh","enabled":false}),
+            now + 1,
+        )
+        .await
+        .unwrap();
+
+        let engine = be.engine(&q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let (old_results, old_receipts): (i64, i64) = run_internal(engine, ctx, |tx| {
+            let old_results = tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_http_results WHERE created_at=0",
+                [],
+                |r| r.get(0),
+            )?;
+            let old_receipts = tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_http_receipts WHERE expires_at=0",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((old_results, old_receipts))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            old_results, 100,
+            "one operation purges only the bounded rounds"
+        );
+        assert_eq!(
+            old_receipts, 100,
+            "one operation purges only the bounded rounds"
+        );
+
+        be.http_operation(
+            &q,
+            "http-config",
+            json!({"requestId":"fresh-2","enabled":false}),
+            now + 2,
+        )
+        .await
+        .unwrap();
+        let engine = be.engine(&q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let (old_results, old_receipts): (i64, i64) = run_internal(engine, ctx, |tx| {
+            let old_results = tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_http_results WHERE created_at=0",
+                [],
+                |r| r.get(0),
+            )?;
+            let old_receipts = tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_http_receipts WHERE expires_at=0",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((old_results, old_receipts))
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            old_results, 0,
+            "later operations finish the expired backlog"
+        );
+        assert_eq!(
+            old_receipts, 0,
+            "later operations finish the expired backlog"
+        );
+    }
+
+    #[tokio::test]
+    async fn existing_queue_legacy_transfer_receipts_survive_replay_caps() {
+        let (_tmp, be) = backend();
+        let source = QueueId::parse(&"m".repeat(26)).unwrap();
+        let target = QueueId::parse(&"n".repeat(26)).unwrap();
+        let now = 1_800_000_000_000i64;
+        use sha2::{Digest, Sha256};
+        let transfer_id = hex::encode(Sha256::digest(
+            format!("http-dlq:{}:original", source.as_str()).as_bytes(),
+        ));
+
+        be.send(
+            &source,
+            &[IncomingMsg {
+                id: Some("original".into()),
+                body: b"data".to_vec(),
+                content_type: "bytes".into(),
+                delay_secs: 0,
+                timestamp_ms: None,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &target,
+            "http-config",
+            json!({"requestId":"init","enabled":false}),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let engine = be.engine(&source).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let target_name = target.as_str().to_string();
+        run_internal(engine, ctx, move |tx| {
+            tx.execute(
+                "INSERT INTO _of_q_http_outbox VALUES('original',?1)",
+                params![target_name],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let engine = be.engine(&target).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let target_transfer = transfer_id.clone();
+        run_internal(engine, ctx, move |tx| {
+            tx.execute(
+                "INSERT INTO _of_q_messages(id,body,content_type,visible_at,created_at,client_ts,attempts) \
+                 VALUES(?1,?2,'bytes',?3,?3,?3,0)",
+                params![target_transfer, b"data".to_vec(), now],
+            )?;
+            tx.execute(
+                "INSERT INTO _of_q_http_results VALUES(?1,'{}',?2)",
+                params![target_transfer, now],
+            )?;
+            tx.execute(
+                "INSERT INTO _of_q_http_results VALUES('dormant-transfer','{}',?1)",
+                params![now - 10],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        // Simulate opening a pre-upgrade database: replay rows are present,
+        // but the transfer table does not exist yet.
+        let db_root = _tmp.path().join("dbs");
+        drop(be);
+        let file =
+            crate::paths::derive_db_file(&crate::paths::queue_root_for(&db_root), target.as_str())
+                .unwrap();
+        let conn = rusqlite::Connection::open(file).unwrap();
+        conn.execute("DROP TABLE _of_q_http_transfers", []).unwrap();
+        drop(conn);
+        let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(db_root)));
+
+        be.sweep_http_dead_letters(&source, now + 1).await.unwrap();
+        let engine = be.engine(&target).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let target_transfer = transfer_id.clone();
+        let target_count: i64 = run_internal(engine, ctx, move |tx| {
+            Ok(tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_messages WHERE id=?1",
+                params![target_transfer],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            target_count, 1,
+            "the keyed legacy receipt still deduplicates the transfer"
+        );
+
+        let engine = be.engine(&target).await.unwrap();
+        let ctx = be.ctx(&engine);
+        run_internal(engine, ctx, move |tx| {
+            for i in 0..=HTTP_RESULT_ROWS_MAX {
+                tx.execute(
+                    "INSERT INTO _of_q_http_results VALUES(?1,'x',?2)",
+                    params![format!("filler-{i:04}"), now + i as i64],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+        be.http_operation(
+            &target,
+            "http-config",
+            json!({"requestId":"cap","enabled":false}),
+            now + 2_000,
+        )
+        .await
+        .unwrap();
+
+        let engine = be.engine(&target).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let migrated: Option<i64> = run_internal(engine, ctx, |tx| {
+            Ok(tx
+                .query_row(
+                    "SELECT created_at FROM _of_q_http_transfers WHERE id='dormant-transfer'",
+                    [],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            migrated,
+            Some(now - 10),
+            "cap eviction preserves legacy transfer receipts in uncapped storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn http_result_row_cap_evicts_oldest_rows() {
+        let (_tmp, be) = backend();
+        let q = QueueId::parse(&"c".repeat(26)).unwrap();
+        let now = 1_800_000_000_000i64;
+        be.http_operation(
+            &q,
+            "http-config",
+            json!({"requestId":"init","enabled":true}),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let engine = be.engine(&q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        run_internal(engine, ctx, move |tx| {
+            for i in 0..HTTP_RESULT_ROWS_MAX + 10 {
+                tx.execute(
+                    "INSERT INTO _of_q_http_results VALUES(?1,'{\"seed\":true}',?2)",
+                    params![format!("seed-{i:04}"), now - 10_000 + i as i64],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        be.http_operation(
+            &q,
+            "http-config",
+            json!({"requestId":"fresh","enabled":false}),
+            now + 1,
+        )
+        .await
+        .unwrap();
+
+        let evicted = "seed-0011".to_string();
+        let retained = "seed-0012".to_string();
+        let engine = be.engine(&q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let (total, evicted_exists, retained_exists, fresh_exists): (i64, bool, bool, bool) =
+            run_internal(engine, ctx, move |tx| {
+                let total =
+                    tx.query_row("SELECT COUNT(*) FROM _of_q_http_results", [], |r| r.get(0))?;
+                let evicted_exists = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _of_q_http_results WHERE id=?1)",
+                    params![evicted],
+                    |r| r.get(0),
+                )?;
+                let retained_exists = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _of_q_http_results WHERE id=?1)",
+                    params![retained],
+                    |r| r.get(0),
+                )?;
+                let fresh_exists = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _of_q_http_results WHERE id='fresh')",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((total, evicted_exists, retained_exists, fresh_exists))
+            })
+            .await
+            .unwrap();
+        assert_eq!(total, HTTP_RESULT_ROWS_MAX as i64);
+        assert!(!evicted_exists, "the oldest rows are evicted first");
+        assert!(retained_exists);
+        assert!(fresh_exists);
+    }
+
+    #[tokio::test]
+    async fn http_result_byte_cap_evicts_oldest_rows() {
+        let (_tmp, be) = backend();
+        let q = QueueId::parse(&"b".repeat(26)).unwrap();
+        let now = 1_800_000_000_000i64;
+        be.http_operation(
+            &q,
+            "http-config",
+            json!({"requestId":"init","enabled":true}),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let large = "x".repeat(1024 * 1024);
+        let engine = be.engine(&q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        run_internal(engine, ctx, move |tx| {
+            for i in 0..20 {
+                tx.execute(
+                    "INSERT INTO _of_q_http_results VALUES(?1,?2,?3)",
+                    params![
+                        format!("large-{i:04}"),
+                        large.as_str(),
+                        now - 10_000 + i as i64
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        be.http_operation(
+            &q,
+            "http-config",
+            json!({"requestId":"fresh","enabled":false}),
+            now + 1,
+        )
+        .await
+        .unwrap();
+
+        let evicted = "large-0004".to_string();
+        let retained = "large-0005".to_string();
+        let engine = be.engine(&q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let (bytes, evicted_exists, retained_exists): (i64, bool, bool) =
+            run_internal(engine, ctx, move |tx| {
+                let bytes = tx.query_row(
+                    "SELECT COALESCE(SUM(octet_length(result)),0) FROM _of_q_http_results",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let evicted_exists = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _of_q_http_results WHERE id=?1)",
+                    params![evicted],
+                    |r| r.get(0),
+                )?;
+                let retained_exists = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM _of_q_http_results WHERE id=?1)",
+                    params![retained],
+                    |r| r.get(0),
+                )?;
+                Ok((bytes, evicted_exists, retained_exists))
+            })
+            .await
+            .unwrap();
+        assert!(bytes <= HTTP_RESULT_BYTES_MAX as i64, "bytes={bytes}");
+        assert!(!evicted_exists, "the oldest rows are evicted first");
+        assert!(retained_exists);
+    }
+}
+
+#[cfg(test)]
 mod http_dlq_crash_tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn operation_replay_id_cannot_pose_as_transfer_receipt() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let be = SqliteQueueBackend::new(Arc::new(EngineRegistry::new(tmp.path().join("dbs"))));
+        let source = QueueId::parse(&"s".repeat(26)).unwrap();
+        let target = QueueId::parse(&"t".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+        use sha2::{Digest, Sha256};
+        let transfer_id = hex::encode(Sha256::digest(
+            format!("http-dlq:{}:original", source.as_str()).as_bytes(),
+        ));
+        be.http_operation(
+            &target,
+            "http-config",
+            json!({"requestId":transfer_id,"enabled":false}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.send(
+            &source,
+            &[IncomingMsg {
+                id: Some("original".into()),
+                body: b"data".to_vec(),
+                content_type: "bytes".into(),
+                delay_secs: 0,
+                timestamp_ms: None,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(&source,"http-config",json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),now).await.unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            json!({"requestId":"first","visibility_timeout_ms":1}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            json!({"requestId":"exhaust"}),
+            now + 1,
+        )
+        .await
+        .unwrap();
+
+        let batch = be
+            .claim(&target, "test", 10000, 1, None, 10000, now + 2)
+            .await
+            .unwrap();
+        assert_eq!(batch.messages.len(), 1);
+        assert_eq!(batch.messages[0].id, transfer_id);
+    }
 
     #[tokio::test]
     async fn consumed_target_is_not_reenqueued_after_source_cleanup_crash() {
@@ -1814,8 +2948,30 @@ mod http_dlq_crash_tests {
         )
         .await
         .unwrap();
-        // Restore exactly the source-side state from the crash window after
-        // target commit but before source removal, while keeping target durable.
+        use sha2::{Digest, Sha256};
+        let transfer_id = hex::encode(Sha256::digest(
+            format!("http-dlq:{}:original", source.as_str()).as_bytes(),
+        ));
+        let engine = be.engine(&target).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let transfer_count = run_internal(engine, ctx, move |tx| {
+            let count = tx.query_row("SELECT COUNT(*) FROM _of_q_http_transfers", [], |r| {
+                r.get::<_, i64>(0)
+            })?;
+            Ok(count)
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            transfer_count, 1,
+            "settled transfers keep their receipt until retention expiry so a \
+             concurrent forwarder cannot re-enqueue a consumed message"
+        );
+
+        // Restore exactly the state from the crash window after target commit
+        // but before source removal, while keeping target durable. The target
+        // transfer receipt still exists at that point in the real flow (and is
+        // still present here because settlement no longer retires it).
         let engine = be.engine(&source).await.unwrap();
         let ctx = be.ctx(&engine);
         let target_id = target.as_str().to_string();
@@ -1824,6 +2980,18 @@ mod http_dlq_crash_tests {
             tx.execute("INSERT INTO _of_q_http_outbox VALUES('original',?1)",params![target_id])?;
             Ok(())
         }).await.unwrap();
+        let engine = be.engine(&target).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let marker_id = transfer_id.clone();
+        run_internal(engine, ctx, move |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO _of_q_http_transfers VALUES(?1,?2)",
+                params![marker_id, now],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
         be.http_operation(
             &source,
             "http-pull",
@@ -1934,6 +3102,207 @@ mod backlog_tests {
         .unwrap();
         // The HTTP-pull outbox owns the row; the dispatcher must not be told to claim it.
         assert_eq!(be.backlog(&q, now).await.unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod http_dlq_sweeper_tests {
+    use super::*;
+    use crate::engine::EngineRegistry;
+
+    fn msg(id: &str) -> IncomingMsg {
+        IncomingMsg {
+            id: Some(id.into()),
+            body: b"data".to_vec(),
+            content_type: "bytes".into(),
+            delay_secs: 0,
+            timestamp_ms: None,
+        }
+    }
+
+    /// Regression for the per-second sweeper committing a write transaction
+    /// (WAL upload + snapshot load behind it) for every idle queue: the
+    /// commit LSN must not move for a fresh queue, a plain non-HTTP queue,
+    /// or an HTTP-pull queue with a DLQ target but nothing exhausted.
+    #[tokio::test]
+    async fn sweep_of_idle_queues_does_not_commit() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg.clone());
+        let q = QueueId::parse(&"s".repeat(26)).unwrap();
+        let target = QueueId::parse(&"t".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+        let engine = reg
+            .get(crate::paths::ResourceKind::Queue, q.as_str())
+            .unwrap();
+
+        // Brand-new queue: no schema yet, sweep is a no-op without a commit.
+        let before = engine.commit_lsn();
+        be.sweep_http_dead_letters(&q, now).await.unwrap();
+        assert_eq!(
+            engine.commit_lsn(),
+            before,
+            "fresh queue sweep must not commit"
+        );
+
+        // Plain queue with a message: HTTP pull never enabled.
+        be.send(&q, &[msg("m1")], now).await.unwrap();
+        let before = engine.commit_lsn();
+        for _ in 0..3 {
+            be.sweep_http_dead_letters(&q, now + 1).await.unwrap();
+        }
+        assert_eq!(
+            engine.commit_lsn(),
+            before,
+            "non-HTTP queue sweep must not commit"
+        );
+
+        // HTTP pull enabled with a DLQ target, but no message is exhausted
+        // (max_retries=3, first pull only reaches attempts=1) -- still idle
+        // for the sweeper, leased or expired.
+        be.http_operation(
+            &q,
+            "http-config",
+            serde_json::json!({"requestId":"config","enabled":true,"max_retries":3,"deadLetterQueueId":target.as_str()}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &q,
+            "http-pull",
+            serde_json::json!({"requestId":"pull","visibility_timeout_ms":1000}),
+            now,
+        )
+        .await
+        .unwrap();
+        let before = engine.commit_lsn();
+        be.sweep_http_dead_letters(&q, now + 1).await.unwrap();
+        be.sweep_http_dead_letters(&q, now + 60_000).await.unwrap();
+        assert_eq!(
+            engine.commit_lsn(),
+            before,
+            "HTTP queue with nothing exhausted must not commit"
+        );
+        assert_eq!(be.backlog(&q, now + 60_000).await.unwrap(), 0);
+        assert_eq!(be.metrics(&q, now + 60_000).await.unwrap().backlog_count, 1);
+    }
+
+    /// The positive path still works: once the lease expires past
+    /// max_retries=0, the sweep stages and forwards the message exactly
+    /// once, and a follow-up sweep is again commit-free.
+    #[tokio::test]
+    async fn sweep_forwards_exhausted_message_after_lease_expiry() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg.clone());
+        let source = QueueId::parse(&"s".repeat(26)).unwrap();
+        let target = QueueId::parse(&"t".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+
+        be.send(&source, &[msg("m1")], now).await.unwrap();
+        be.http_operation(
+            &source,
+            "http-config",
+            serde_json::json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            serde_json::json!({"requestId":"pull","visibility_timeout_ms":1}),
+            now,
+        )
+        .await
+        .unwrap();
+
+        let engine = reg
+            .get(crate::paths::ResourceKind::Queue, source.as_str())
+            .unwrap();
+        let before = engine.commit_lsn();
+        be.sweep_http_dead_letters(&source, now + 1000)
+            .await
+            .unwrap();
+        assert!(
+            engine.commit_lsn() > before,
+            "a sweep with real DLQ work must commit"
+        );
+        assert_eq!(
+            be.metrics(&source, now + 1000).await.unwrap().backlog_count,
+            0
+        );
+        assert_eq!(
+            be.metrics(&target, now + 1000).await.unwrap().backlog_count,
+            1
+        );
+
+        let before = engine.commit_lsn();
+        be.sweep_http_dead_letters(&source, now + 1001)
+            .await
+            .unwrap();
+        assert_eq!(
+            engine.commit_lsn(),
+            before,
+            "drained queue must not commit again"
+        );
+        assert_eq!(
+            be.metrics(&target, now + 1001).await.unwrap().backlog_count,
+            1
+        );
+    }
+
+    /// A staged outbox row must drain even when HTTP pull has since been
+    /// disabled: the gate checks pending forwards independently of the
+    /// `http_pull` flag, matching the pre-gate sweeper, which always ran
+    /// the forwarding step.
+    #[tokio::test]
+    async fn sweep_drains_staged_outbox_even_when_http_pull_disabled() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg.clone());
+        let source = QueueId::parse(&"s".repeat(26)).unwrap();
+        let target = QueueId::parse(&"t".repeat(26)).unwrap();
+        let now = 1_800_000_000_000;
+
+        be.send(&source, &[msg("m1")], now).await.unwrap();
+        be.http_operation(
+            &source,
+            "http-config",
+            serde_json::json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            serde_json::json!({"requestId":"pull","visibility_timeout_ms":60_000}),
+            now,
+        )
+        .await
+        .unwrap();
+        // Simulate the crash window / staged state: an outbox row exists
+        // while pull is then disabled directly (config changes are refused
+        // while transfers are pending).
+        let engine = be.engine(&source).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let target_id = target.as_str().to_string();
+        run_internal(engine, ctx, move |tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO _of_q_http_outbox VALUES('m1',?1)",
+                params![target_id],
+            )?;
+            tx.execute("UPDATE _of_q_meta SET v='false' WHERE k='http_pull'", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        be.sweep_http_dead_letters(&source, now + 1).await.unwrap();
+        assert_eq!(be.metrics(&source, now + 1).await.unwrap().backlog_count, 0);
+        assert_eq!(be.metrics(&target, now + 1).await.unwrap().backlog_count, 1);
     }
 }
 

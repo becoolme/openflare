@@ -11,6 +11,7 @@ globalConcurrency = 64
 operationTimeoutMs = 5000
 drainTimeoutMs = 30000
 bodyMaxBytes = 1048576
+bodyReadTimeoutMs = 30000
 
 [persistence]
 backend = "fs"

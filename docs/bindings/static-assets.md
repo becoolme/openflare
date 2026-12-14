@@ -164,10 +164,13 @@ content may have pre-existed or may be shared by another concurrent deploy.
 - `_headers`/`_redirects` are validated at pack time
   (`of-local/src/worker_pkg.rs`, both the directory scan and the
   upload path): ≤ 512 KiB, valid UTF-8, and — for `_headers` — at most
-  256 distinct / 4 KiB of forwarded header names. The provider reads
-  these files with those smaller caps, so shipping an unusable one
-  would otherwise fail closed on every asset request (or silently drop
-  the whole forwarding list) after a successful deploy.
+  1,000 header operations, and at most 256 distinct / 4 KiB of forwarded
+  header names. The provider reads these files with those smaller caps
+  (and re-applies the operation cap when parsing, so a manifest published
+  before validation existed still cannot make asset responses perform
+  unbounded header work), so shipping an unusable one would otherwise
+  fail closed on every asset request (or silently drop the whole
+  forwarding list) after a successful deploy.
 - `_redirects` matching runs on the raw (still percent-encoded) request
   path, like Cloudflare: capture values are substituted into `Location`
   verbatim, so `/en/%2Fevil.com` rewrites to `/%2Fevil.com` instead of a
@@ -185,7 +188,12 @@ content may have pre-existed or may be shared by another concurrent deploy.
   served by assets, with `exclude` always winning. A path matching
   neither list is served by assets (Pages default). `*` is a trailing
   wildcard matching any number of segments (`/users/*`), everything
-  else is an exact path, and matching uses the raw request pathname.
+  else is an exact path, and matching uses the normalized
+  (percent-decoded) request pathname — the same path the manifest
+  lookup uses — so an encoded spelling such as `/ad%6din/x` gets the
+  same route decision as `/admin/x` and cannot evade an `include` rule
+  to be served as a static asset. (Unlike `_redirects`, which matches
+  the raw pathname on purpose.)
   Limits match Pages: at least one `include` rule, ≤ 100
   `include`+`exclude` rules combined, ≤ 100 characters per rule,
   `version` must be `1`, and unknown top-level fields are rejected. The
@@ -208,14 +216,27 @@ content may have pre-existed or may be shared by another concurrent deploy.
 - `run_worker_first`: `true`/`false` or a list of `/`-prefixed globs
   with `!` asset-first exclusions — at most 100 rules × 100 bytes, no
   duplicates, at least one non-`!` rule (validated identically in the
-  packer and the snapshot validator).
+  packer and the snapshot validator). Rules match the normalized
+  (percent-decoded, slash-collapsed) request pathname — the same path
+  the manifest lookup uses — so `/ad%6din/x` and `//admin/x` get the
+  same decision as `/admin/x`. A worker rule also matches the raw
+  pathname (a rule written with a literal `%` escape keeps invoking the
+  Worker), and a path that does not normalize (for example one that
+  decodes to a `\` or NUL byte) always runs the Worker.
 - Routing defaults differ by config source: a wrangler-family deploy
   behaves like Cloudflare (assets-first, `run_worker_first` overrides);
   native `of.toml` defaults to worker-first unless `assetsFirst = true`
   — preserving pre-T31c standalone behavior.
 - Pack-time caps: ≤ 20,000 files and ≤ 25 MiB per file (Cloudflare's free-plan limits). Cloudflare documents no total-size limit; the packer keeps a 512 MiB total guard for memory safety. Override any dimension with `OF_ASSET_MAX_FILES`, `OF_ASSET_MAX_FILE_BYTES`, `OF_ASSET_MAX_TOTAL_BYTES` (invalid or zero values fall back to the default).
-  (`of-local/src/worker_pkg.rs`). Symlinks are rejected; dotfiles are
-  skipped.
+  (`of-local/src/worker_pkg.rs`). Symlinks are rejected; dotfiles and
+  hidden directories are skipped, except `.well-known/` (RFC 8615),
+  which is published so ACME challenges, `security.txt` and app-link
+  files keep working. A configured `directory` must not
+  resolve through a hidden directory: `.git`, `.of` and unrelated dot
+  trees are refused at pack time. The one exception is a framework
+  build root that `main` already lives under (Nitro `.output`, OpenNext
+  `.open-next`), so `directory = ".output/public"` still deploys while
+  `.of/keys/signing.seed` and `.git/config` can never be published.
 - MIME types come from a fixed extension table; unknown extensions map
   to `application/octet-stream`.
 - `_headers`/`_redirects`/`_routes.json` are validated at pack time

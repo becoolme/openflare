@@ -12,6 +12,10 @@
 //! could not be read is recorded as *unknown* rather than "no alarm" — a
 //! failed read must fail closed, never let a tenant sleep over a pending alarm.
 //!
+//! The index is bounded globally and per tenant: one tenant that schedules
+//! alarms for a large object set cannot consume the whole budget and turn
+//! unrelated tenants' classes into the truncated (never sleepable) state.
+//!
 //! This module deliberately has no timer and no wake hook. It is the
 //! persistence/index primitive; the wake loop consumes [`AlarmIndex::due`].
 
@@ -28,6 +32,23 @@ pub const INDEX_FILE: &str = "do-alarm-index.json";
 /// without bound. Beyond it the index is marked `truncated` (consumers must
 /// treat truncation as unsafe to sleep).
 pub const MAX_ENTRIES: usize = 10_000;
+
+/// Fraction of [`MAX_ENTRIES`] that one tenant may occupy.
+const TENANT_QUOTA_DIVISOR: usize = 4;
+
+/// Per-tenant entry quota. One tenant may hold at most a quarter of the cell
+/// budget, so a tenant that schedules alarms for many objects cannot fill the
+/// shared index and force unrelated tenants' classes into the truncated
+/// (never sleepable) state. The remaining capacity stays available to other
+/// tenants. A tenant that exceeds its quota is truncated itself, which keeps
+/// its own objects resident until the tenant shrinks back under the quota.
+pub const MAX_ENTRIES_PER_TENANT: usize = MAX_ENTRIES / TENANT_QUOTA_DIVISOR;
+
+/// Default quota scaled to the (test) global cap so the reserved headroom is
+/// kept when the cap is small.
+fn default_tenant_quota(max_entries: usize) -> usize {
+    (max_entries / TENANT_QUOTA_DIVISOR).max(1)
+}
 
 /// Identity of one declared DO class.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -79,7 +100,8 @@ pub struct AlarmObservation {
 struct IndexState {
     entries: BTreeMap<(String, String, String, String), AlarmEntry>,
     unknown: BTreeSet<AlarmClass>,
-    /// Classes whose scan hit [`MAX_ENTRIES`] and may be missing alarms.
+    /// Classes whose scan hit the global cap or the tenant quota and may be
+    /// missing alarms.
     truncated: BTreeSet<AlarmClass>,
     /// Classes observed since this process opened the index. Deliberately
     /// in-memory: a restart must re-scan before a class can be sleep-safe.
@@ -104,6 +126,8 @@ pub struct AlarmIndex {
     path: Option<PathBuf>,
     state: Mutex<IndexState>,
     max_entries: usize,
+    /// Explicit quota override; `None` derives a fraction of `max_entries`.
+    max_entries_per_tenant: Option<usize>,
 }
 
 impl std::fmt::Debug for AlarmIndex {
@@ -123,6 +147,21 @@ impl AlarmIndex {
     /// Open (or create) the index at `path`. `None` keeps it in memory only
     /// (state-dir-less cells; log the at-least-once fallback at the call site).
     pub fn open(path: Option<PathBuf>) -> Self {
+        Self::open_with_limits(path, MAX_ENTRIES, None)
+    }
+
+    /// Open with explicit caps. Tests use the smaller limits to exercise the
+    /// bounds; production passes [`MAX_ENTRIES`] and derives the tenant quota.
+    fn open_with_limits(
+        path: Option<PathBuf>,
+        max_entries: usize,
+        max_entries_per_tenant: Option<usize>,
+    ) -> Self {
+        let max_entries = max_entries.max(1);
+        let max_entries_per_tenant = max_entries_per_tenant.map(|quota| quota.max(1));
+        let tenant_quota = max_entries_per_tenant
+            .unwrap_or_else(|| default_tenant_quota(max_entries))
+            .min(max_entries);
         let mut state = IndexState::default();
         if let Some(path) = &path {
             if let Some(dir) = path.parent() {
@@ -170,10 +209,16 @@ impl AlarmIndex {
                 ),
             }
         }
+        // A file written before the quota existed (or under a larger cap) may
+        // hold more entries than the caps allow. Trim it now so a restart does
+        // not keep crowding out other tenants until their classes are scanned,
+        // and fail closed for every class that lost entries.
+        enforce_caps(&mut state, max_entries, tenant_quota);
         Self {
             path,
             state: Mutex::new(state),
-            max_entries: MAX_ENTRIES,
+            max_entries,
+            max_entries_per_tenant,
         }
     }
 
@@ -181,6 +226,18 @@ impl AlarmIndex {
     pub fn with_max_entries(mut self, max: usize) -> Self {
         self.max_entries = max.max(1);
         self
+    }
+
+    /// Override the per-tenant entry quota (tests).
+    pub fn with_max_entries_per_tenant(mut self, max: usize) -> Self {
+        self.max_entries_per_tenant = Some(max.max(1));
+        self
+    }
+
+    fn tenant_quota(&self) -> usize {
+        self.max_entries_per_tenant
+            .map(|quota| quota.min(self.max_entries))
+            .unwrap_or_else(|| default_tenant_quota(self.max_entries))
     }
 
     /// Fold one host scan of a class into the index.
@@ -202,6 +259,16 @@ impl AlarmIndex {
         state.truncated.remove(class);
         state.observed.insert(class.clone(), now_ms);
 
+        // The class's previous entries were just dropped, so this count is the
+        // rest of the tenant's footprint. Both caps are checked before a new
+        // slot is allocated; the offender is truncated, never the rest of the
+        // cell.
+        let tenant_quota = self.tenant_quota();
+        let mut tenant_entries = state
+            .entries
+            .values()
+            .filter(|entry| entry.tenant_id == class.tenant_id)
+            .count();
         let mut truncated = false;
         for observation in observations {
             if !observation.known {
@@ -211,24 +278,26 @@ impl AlarmIndex {
             let Some(at_ms) = observation.at_ms else {
                 continue;
             };
-            if state.entries.len() >= self.max_entries
-                && !state.entries.contains_key(&(
-                    class.tenant_id.clone(),
-                    class.worker_id.clone(),
-                    class.class_key.clone(),
-                    observation.object_id.clone(),
-                ))
+            let key = (
+                class.tenant_id.clone(),
+                class.worker_id.clone(),
+                class.class_key.clone(),
+                observation.object_id.clone(),
+            );
+            // A duplicate object id replaces its own slot and consumes no
+            // extra budget.
+            let replacing = state.entries.contains_key(&key);
+            if !replacing
+                && (state.entries.len() >= self.max_entries || tenant_entries >= tenant_quota)
             {
                 truncated = true;
                 continue;
             }
+            if !replacing {
+                tenant_entries += 1;
+            }
             state.entries.insert(
-                (
-                    class.tenant_id.clone(),
-                    class.worker_id.clone(),
-                    class.class_key.clone(),
-                    observation.object_id.clone(),
-                ),
+                key,
                 AlarmEntry {
                     tenant_id: class.tenant_id.clone(),
                     worker_id: class.worker_id.clone(),
@@ -475,7 +544,8 @@ impl AlarmIndex {
         state.unknown.iter().cloned().collect()
     }
 
-    /// Whether any class/entry was dropped past [`MAX_ENTRIES`].
+    /// Whether any class entry was dropped past the global cap or the
+    /// per-tenant quota.
     pub fn truncated(&self) -> bool {
         !self
             .state
@@ -509,6 +579,40 @@ impl AlarmIndex {
     }
 }
 
+/// Trim a state loaded from disk back under the global cap and the per-tenant
+/// quota. Entries are kept in key order; every class that loses an entry is
+/// marked truncated, so a class with a partial alarm set can never sleep.
+fn enforce_caps(state: &mut IndexState, max_entries: usize, tenant_quota: usize) {
+    let over_global = state.entries.len() > max_entries;
+    let over_tenant = {
+        let mut per_tenant: BTreeMap<&str, usize> = BTreeMap::new();
+        state.entries.values().any(|entry| {
+            let used = per_tenant.entry(entry.tenant_id.as_str()).or_insert(0);
+            *used += 1;
+            *used > tenant_quota
+        })
+    };
+    if !over_global && !over_tenant {
+        return;
+    }
+    let mut kept = BTreeMap::new();
+    let mut per_tenant: BTreeMap<String, usize> = BTreeMap::new();
+    for (key, entry) in std::mem::take(&mut state.entries) {
+        let used = per_tenant.entry(entry.tenant_id.clone()).or_insert(0);
+        if kept.len() >= max_entries || *used >= tenant_quota {
+            state.truncated.insert(AlarmClass {
+                tenant_id: entry.tenant_id,
+                worker_id: entry.worker_id,
+                class_key: entry.class_key,
+            });
+            continue;
+        }
+        *used += 1;
+        kept.insert(key, entry);
+    }
+    state.entries = kept;
+}
+
 /// Standard file path inside a cell state directory.
 pub fn index_path(state_dir: &Path) -> PathBuf {
     state_dir.join(INDEX_FILE)
@@ -539,6 +643,14 @@ mod tests {
             object_id: id.into(),
             at_ms,
             known: true,
+        }
+    }
+
+    fn tenant_class(tenant: &str, key: char) -> AlarmClass {
+        AlarmClass {
+            tenant_id: tenant.into(),
+            worker_id: format!("{tenant}:api"),
+            class_key: key.to_string().repeat(64),
         }
     }
 
@@ -731,6 +843,75 @@ mod tests {
             .unwrap();
         assert!(!index.is_safe_to_sleep_stage2(&other_class(), 0, 0));
         assert!(index.is_safe_to_sleep_stage2(&class(), 0, 0));
+    }
+
+    #[test]
+    fn one_tenant_cannot_exhaust_the_shared_entry_budget() {
+        // Global cap 8, tenant quota 2: the flood is refused at the quota and
+        // leaves six slots (and a clean truncated set) for other tenants.
+        let index = AlarmIndex::open(None)
+            .with_max_entries(8)
+            .with_max_entries_per_tenant(2);
+        let attacker = tenant_class("attacker", 'a');
+        let flood: Vec<AlarmObservation> = (0..5)
+            .map(|n| obs(&format!("{n:02}"), Some(1_000 + n)))
+            .collect();
+        index.observe_class(&attacker, &flood, 0).unwrap();
+
+        assert_eq!(
+            index.snapshot().len(),
+            2,
+            "entries are bounded at the quota"
+        );
+        assert!(index.snapshot().iter().all(|e| e.tenant_id == "attacker"));
+        assert_eq!(index.export().truncated, vec![attacker.clone()]);
+        assert!(!index.is_safe_to_sleep_stage2(&attacker, 0, 0));
+
+        // An unrelated tenant still gets entries and a safe gate.
+        let victim = tenant_class("victim", 'b');
+        index
+            .observe_class(&victim, &[obs("ff", Some(5_000))], 0)
+            .unwrap();
+        assert_eq!(index.earliest_for_class(&victim).unwrap().at_ms, 5_000);
+        assert!(index.is_safe_to_sleep_stage2(&victim, 1_000, 1_000));
+        assert!(!index.export().truncated.contains(&victim));
+        assert_eq!(index.snapshot().len(), 3);
+
+        // A later flood from the same tenant must not disturb the victim.
+        index.observe_class(&attacker, &flood, 1).unwrap();
+        assert_eq!(index.snapshot().len(), 3);
+        assert!(index.is_safe_to_sleep_stage2(&victim, 1_000, 1_000));
+        assert!(!index.export().truncated.contains(&victim));
+    }
+
+    #[test]
+    fn reopening_bounds_a_tenant_written_before_the_quota_existed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = index_path(tmp.path());
+        let attacker = tenant_class("attacker", 'a');
+        {
+            // The default index has no per-tenant pressure at this size: it
+            // stands in for a file written before the quota was enforced.
+            let index = AlarmIndex::open(Some(path.clone()));
+            let entries: Vec<AlarmObservation> = (0..4)
+                .map(|n| obs(&format!("{n:02}"), Some(10 + n)))
+                .collect();
+            index.observe_class(&attacker, &entries, 0).unwrap();
+            assert_eq!(index.snapshot().len(), 4);
+        }
+
+        let index = AlarmIndex::open_with_limits(Some(path), 8, Some(2));
+        assert_eq!(index.snapshot().len(), 2);
+        assert_eq!(index.export().truncated, vec![attacker.clone()]);
+        assert!(!index.is_safe_to_sleep_stage2(&attacker, 0, 0));
+
+        // The trimmed budget is available to another tenant right away.
+        let victim = tenant_class("victim", 'b');
+        index
+            .observe_class(&victim, &[obs("ff", Some(5_000))], 0)
+            .unwrap();
+        assert!(index.is_safe_to_sleep_stage2(&victim, 0, 0));
+        assert!(!index.export().truncated.contains(&victim));
     }
 
     #[test]

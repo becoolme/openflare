@@ -260,7 +260,9 @@ async fn serve_create(
         }
     };
 
-    let quota_key = match quota_key_for_create(&body, create_name.as_deref(), policy) {
+    // Derive the quota identity from the body the policy has already validated
+    // and rewritten, never from the raw request bytes.
+    let quota_key = match quota_key_for_create(&rewritten, create_name.as_deref(), policy) {
         Ok(key) => key,
         Err(reason) => {
             tracing::warn!(reason, "container create rejected by quota identity policy");
@@ -1077,6 +1079,10 @@ fn reframe_request(head: &RequestHead, body: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Map a create body to the application quota key it must be admitted under.
+/// `body` must be the body returned by [`enforce_create_policy`], so the image
+/// digest read here is the one the policy validated, regardless of how the
+/// caller cased the `Image` field.
 fn quota_key_for_create(
     body: &[u8],
     name: Option<&str>,
@@ -1535,9 +1541,19 @@ mod tests {
     }
 
     fn governed_create_request(session: &str, key: &str, actor: &str, digest: &str) -> Vec<u8> {
+        governed_create_request_with_image_field(session, key, actor, digest, "Image")
+    }
+
+    fn governed_create_request_with_image_field(
+        session: &str,
+        key: &str,
+        actor: &str,
+        digest: &str,
+        image_field: &str,
+    ) -> Vec<u8> {
         let name = format!("workerd-{session}-{key}-{actor}");
         let body = format!(
-            "{{\"Image\":\"registry.example/app@{digest}\",\"HostConfig\":{{\"NetworkMode\":\"container:{name}-proxy\",\"NanoCpus\":0,\"Memory\":0}}}}"
+            "{{\"{image_field}\":\"registry.example/app@{digest}\",\"HostConfig\":{{\"NetworkMode\":\"container:{name}-proxy\",\"NanoCpus\":0,\"Memory\":0}}}}"
         );
         format!(
             "POST /containers/create?name={name} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
@@ -1562,8 +1578,38 @@ mod tests {
         );
     }
 
+    #[test]
+    fn case_variant_image_field_still_maps_quota_identity() {
+        let (session, key, actor, digest) = quota_test_shape();
+        let policy = quota_policy(&session, &key, &digest, 1);
+        let name = format!("workerd-{session}-{key}-{actor}");
+        for field in ["image", "IMAGE", "iMaGe"] {
+            let request =
+                governed_create_request_with_image_field(&session, &key, &actor, &digest, field);
+            let text = String::from_utf8(request).unwrap();
+            let body = text.split("\r\n\r\n").nth(1).unwrap().as_bytes();
+            let rewritten = enforce_create_policy(body, Some(&name), &policy).unwrap();
+            assert_eq!(
+                quota_key_for_create(&rewritten, Some(&name), &policy).unwrap(),
+                Some(key.clone()),
+                "field {field} must resolve the quota-governed application"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn quota_exhaustion_rejects_create_before_reaching_upstream() {
+        assert_quota_exhausted_for_image_field("Image").await;
+    }
+
+    #[tokio::test]
+    async fn case_variant_image_field_quota_exhaustion_rejects_before_upstream() {
+        // Regression for a create body that spells the Image field in another
+        // case: the quota must still be applied to the governed digest.
+        assert_quota_exhausted_for_image_field("image").await;
+    }
+
+    async fn assert_quota_exhausted_for_image_field(image_field: &str) {
         let ownership = OwnershipTracker::default();
         let dir = tempfile::tempdir().unwrap();
         let (session, key, actor, digest) = quota_test_shape();
@@ -1591,13 +1637,22 @@ mod tests {
             .await
         });
         client
-            .write_all(&governed_create_request(&session, &key, &actor, &digest))
+            .write_all(&governed_create_request_with_image_field(
+                &session,
+                &key,
+                &actor,
+                &digest,
+                image_field,
+            ))
             .await
             .unwrap();
         let mut response = Vec::new();
         while client.read_buf(&mut response).await.unwrap() > 0 {}
         let response = String::from_utf8(response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 429"));
+        assert!(
+            response.starts_with("HTTP/1.1 429"),
+            "field {image_field} must be bounded by the quota, got: {response}"
+        );
         assert!(response.contains("concurrency quota exceeded"));
         let mut byte = [0u8; 1];
         match tokio::time::timeout(Duration::from_millis(30), upstream.read(&mut byte)).await {

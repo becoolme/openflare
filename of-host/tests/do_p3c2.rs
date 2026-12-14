@@ -50,6 +50,116 @@ fn read_sqlite(dir: &std::path::Path) -> i64 {
     conn.query_row("SELECT v FROM t", [], |r| r.get(0)).unwrap()
 }
 
+/// Issue #681: a probe that refuses any unconditional `put` body above
+/// `max_put_body`. Snapshot uploads must stream staged payloads through
+/// `put_file`; a path that reads a whole staged file and passes it to
+/// `put` fails here instead of allocating the file in the host process.
+/// `put_file` calls are recorded so the test can also prove every
+/// payload actually took the streaming route.
+struct PutBoundProbe {
+    inner: Arc<MemoryStore>,
+    max_put_body: usize,
+    streamed: std::sync::Mutex<Vec<(String, u64)>>,
+    max_put_seen: std::sync::atomic::AtomicUsize,
+}
+
+impl PutBoundProbe {
+    fn new(inner: Arc<MemoryStore>, max_put_body: usize) -> Self {
+        Self {
+            inner,
+            max_put_body,
+            streamed: std::sync::Mutex::new(Vec::new()),
+            max_put_seen: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for PutBoundProbe {
+    async fn get(
+        &self,
+        key: &str,
+    ) -> Result<Option<of_objstore::StoredObject>, of_objstore::StoreError> {
+        self.inner.get(key).await
+    }
+    async fn head(
+        &self,
+        key: &str,
+    ) -> Result<Option<of_objstore::ObjectMeta>, of_objstore::StoreError> {
+        self.inner.head(key).await
+    }
+    async fn put_if_none_match(
+        &self,
+        key: &str,
+        body: &[u8],
+    ) -> Result<String, of_objstore::StoreError> {
+        self.inner.put_if_none_match(key, body).await
+    }
+    async fn put_if_match(
+        &self,
+        key: &str,
+        expected: &str,
+        body: &[u8],
+    ) -> Result<String, of_objstore::StoreError> {
+        self.inner.put_if_match(key, expected, body).await
+    }
+    async fn put(&self, key: &str, body: &[u8]) -> Result<String, of_objstore::StoreError> {
+        self.max_put_seen
+            .fetch_max(body.len(), std::sync::atomic::Ordering::SeqCst);
+        if body.len() > self.max_put_body {
+            return Err(of_objstore::StoreError::unavailable(
+                false,
+                format!(
+                    "unconditional put of {} bytes exceeds the {}-byte streaming bound",
+                    body.len(),
+                    self.max_put_body
+                ),
+            ));
+        }
+        self.inner.put(key, body).await
+    }
+    async fn put_file(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        if_none_match: bool,
+    ) -> Result<of_objstore::FilePutOutcome, of_objstore::StoreError> {
+        let len = std::fs::metadata(src)
+            .map_err(|e| of_objstore::StoreError::unavailable(false, format!("probe stat: {e}")))?
+            .len();
+        self.streamed.lock().unwrap().push((key.to_string(), len));
+        self.inner.put_file(key, src, if_none_match).await
+    }
+    async fn list(&self, prefix: &str) -> Result<of_objstore::ListPage, of_objstore::StoreError> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), of_objstore::StoreError> {
+        self.inner.delete(key).await
+    }
+}
+
+fn assert_streamed(
+    probe: &PutBoundProbe,
+    class_key: &str,
+    epoch: u64,
+    seq: u64,
+    rel: &str,
+    expected_len: u64,
+) {
+    let key = of_host::do_placement_store::snap_file_key(class_key, epoch, seq, rel);
+    let streamed = probe.streamed.lock().unwrap();
+    assert!(
+        streamed
+            .iter()
+            .any(|(k, len)| *k == key && *len == expected_len),
+        "{rel} did not take the streaming put_file path: {streamed:?}"
+    );
+    assert!(
+        probe.max_put_seen.load(std::sync::atomic::Ordering::SeqCst) <= probe.max_put_body,
+        "a staged payload was handed whole to put"
+    );
+}
+
 /// Snapshot → delete local dir → restore → same data, verified
 /// integrity. The whole round trip only sees the store API.
 #[test]
@@ -90,6 +200,62 @@ fn snapshot_upload_restore_roundtrip() {
     assert!(
         !tmp.join("class.restore-tmp").exists(),
         "stage removed after success"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Issue #639: a manifest declaring a file over the per-file cap is
+/// refused before any payload lookup or stage allocation. The payload
+/// objects are deleted first, so a restore that fetched before
+/// validating would report a missing object instead of `OverCap`.
+#[test]
+fn over_cap_manifest_is_refused_before_payload_lookup() {
+    use of_host::do_placement_store::{snap_file_key, snap_manifest_key};
+    use of_sql::do_snap::{SnapError, SnapshotMeta, SNAP_MAX_FILE_BYTES};
+
+    let tmp = tmpdir("overcap");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 3);
+
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let plc = Arc::new(ManifestDoPlacement::new(store.clone(), "c", 60_000, 5_000));
+    let sc = scope(class_dir.clone());
+    let lease = plc.acquire(&sc).unwrap();
+    let snap = upload_snapshot(
+        &store,
+        &plc,
+        &sc,
+        lease.epoch,
+        1,
+        &tmp.join("stage"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+
+    let manifest_key = snap_manifest_key(&sc.class_key, snap.epoch, snap.seq);
+    let body = of_objstore::block_on_store(store.get(&manifest_key))
+        .unwrap()
+        .unwrap()
+        .body;
+    let mut meta: SnapshotMeta = serde_json::from_slice(&body).unwrap();
+    meta.files[0].size = SNAP_MAX_FILE_BYTES + 1;
+    mem.corrupt(&manifest_key, serde_json::to_vec(&meta).unwrap());
+    for f in &meta.files {
+        let key = snap_file_key(&sc.class_key, snap.epoch, snap.seq, &f.path);
+        of_objstore::block_on_store(store.delete(&key)).unwrap();
+    }
+
+    std::fs::remove_dir_all(&class_dir).unwrap();
+    let err = restore_snapshot(&store, &snap, &sc, false, None).unwrap_err();
+    match err {
+        of_host::do_snapshot::DoSnapOp::Snap(SnapError::OverCap(_)) => {}
+        other => panic!("expected OverCap before any payload lookup, got {other:?}"),
+    }
+    assert!(
+        !tmp.join("class.restore-tmp").exists(),
+        "an over-cap manifest must be refused before the restore stage is created"
     );
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -332,6 +498,159 @@ fn migration_state_machine_and_rollback() {
     // Rollback: release the reservation, source re-acquires (epoch+1)
     // and keeps serving.
     assert!(mig2.rollback_source(&sc2, 1).is_ok());
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Issue #681: the deploy/manual snapshot upload path must stream each
+/// staged payload file instead of reading it whole. The probe rejects
+/// any unconditional `put` above 4 KiB, so a whole-file read plus
+/// `put` cannot pass, while the 256 KiB payload is still uploaded.
+#[test]
+fn snapshot_upload_streams_staged_payloads() {
+    let tmp = tmpdir("stream-upload");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 5);
+    let payload = vec![0x5au8; 256 * 1024];
+    std::fs::write(class_dir.join("payload.bin"), &payload).unwrap();
+
+    let mem = Arc::new(MemoryStore::new());
+    let probe = Arc::new(PutBoundProbe::new(mem, 4096));
+    let store: Arc<dyn ObjectStore> = probe.clone();
+    let plc = Arc::new(ManifestDoPlacement::new(store.clone(), "c", 60_000, 5_000));
+    let sc = scope(class_dir.clone());
+    let lease = plc.acquire(&sc).unwrap();
+    let snap = upload_snapshot(
+        &store,
+        &plc,
+        &sc,
+        lease.epoch,
+        1,
+        &tmp.join("stage"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .expect("snapshot upload must stream staged files");
+    assert!(snap.bytes >= payload.len() as u64);
+
+    assert_streamed(
+        &probe,
+        &sc.class_key,
+        snap.epoch,
+        snap.seq,
+        "payload.bin",
+        payload.len() as u64,
+    );
+    assert_eq!(
+        probe.streamed.lock().unwrap().len() as u32,
+        snap.files,
+        "every payload file must take the streaming path"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Issue #681: the migration snapshot path had the same whole-file
+/// `fs::read` + `put` upload. It must stream too, and remove its staged
+/// copy afterwards.
+#[test]
+fn migration_snapshot_commit_streams_staged_payloads() {
+    let tmp = tmpdir("stream-mig");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 9);
+    let payload = vec![0x5au8; 256 * 1024];
+    std::fs::write(class_dir.join("payload.bin"), &payload).unwrap();
+
+    let mem = Arc::new(MemoryStore::new());
+    let probe = Arc::new(PutBoundProbe::new(mem, 4096));
+    let store: Arc<dyn ObjectStore> = probe.clone();
+    let src = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-src",
+        60_000,
+        5_000,
+    ));
+    let sc = scope(class_dir.clone());
+    src.acquire(&sc).unwrap();
+    let mig = of_host::do_migration::Migrator {
+        store: store.clone(),
+        placement: src.clone(),
+        tmp_root: tmp.join("mig"),
+        stage_timeout: Duration::from_secs(5),
+        reserve_ms: 60_000,
+        poll: Duration::from_millis(5),
+    };
+    let fenced = mig.fence(&sc, "cell-dst").unwrap();
+    let seq = 77;
+    let snap = mig
+        .snapshot_commit(
+            &sc,
+            fenced,
+            seq,
+            of_host::do_placement_store::SnapKind::Final,
+        )
+        .expect("migration snapshot must stream staged files");
+    assert!(snap.bytes >= payload.len() as u64);
+
+    assert_streamed(
+        &probe,
+        &sc.class_key,
+        snap.epoch,
+        snap.seq,
+        "payload.bin",
+        payload.len() as u64,
+    );
+    let stage = tmp.join("mig").join(format!("mig-{}-{seq}", sc.class_key));
+    assert!(
+        !stage.exists(),
+        "a completed migration snapshot must remove its staged copy"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+/// Issue #681: a failed migration snapshot upload must not leak the
+/// staged full copy of the class either -- retries mint a new stage each
+/// time, so a leak grows fastest when the disk is already full.
+#[test]
+fn failed_migration_snapshot_leaves_no_staged_copy() {
+    let tmp = tmpdir("stream-mig-fail");
+    let class_dir = tmp.join("class");
+    mk_sqlite(&class_dir, 13);
+    let mem = Arc::new(MemoryStore::new());
+    let store: Arc<dyn ObjectStore> = mem.clone();
+    let src = Arc::new(ManifestDoPlacement::new(
+        store.clone(),
+        "cell-src",
+        60_000,
+        5_000,
+    ));
+    let sc = scope(class_dir.clone());
+    src.acquire(&sc).unwrap();
+    let mig = of_host::do_migration::Migrator {
+        store: store.clone(),
+        placement: src.clone(),
+        tmp_root: tmp.join("mig"),
+        stage_timeout: Duration::from_secs(5),
+        reserve_ms: 60_000,
+        poll: Duration::from_millis(5),
+    };
+    let fenced = mig.fence(&sc, "cell-dst").unwrap();
+    let seq = 88;
+    mem.inject_put_failures(vec![of_objstore::StoreError::unavailable(
+        false,
+        "injected put failure",
+    )]);
+    let r = mig.snapshot_commit(
+        &sc,
+        fenced,
+        seq,
+        of_host::do_placement_store::SnapKind::Final,
+    );
+    assert!(r.is_err(), "injected store failure must surface");
+
+    let stage = tmp.join("mig").join(format!("mig-{}-{seq}", sc.class_key));
+    assert!(
+        !stage.exists(),
+        "a failed migration snapshot leaked its staged copy"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

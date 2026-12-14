@@ -78,6 +78,45 @@ fn concurrency_must_be_positive_and_tenant_not_above_global() {
 }
 
 #[test]
+fn inflight_body_bytes_default_and_validate() {
+    let cfg = parse("", "");
+    assert_eq!(cfg.tenant_inflight_body_bytes, 512 * 1024 * 1024);
+    assert!(err("tenantInflightBodyBytes = 0", "").contains("tenantInflightBodyBytes"));
+    assert!(
+        err("tenantInflightBodyBytes = 1099511627777", "").contains("tenantInflightBodyBytes")
+    );
+    parse("tenantInflightBodyBytes = 1099511627776", "")
+        .validate()
+        .unwrap();
+}
+
+#[test]
+fn vectorize_index_limits_default_and_validate() {
+    let cfg = parse("", "[vectorize]\ndir = \"/tmp/vx\"");
+    cfg.validate().unwrap();
+    let vx = cfg.vectorize.as_ref().unwrap();
+    assert_eq!(vx.max_vectors_per_index, 100_000);
+    assert_eq!(vx.max_bytes_per_index, 1024 * 1024 * 1024);
+
+    for (body, field) in [
+        ("maxVectorsPerIndex = 0", "vectorize.maxVectorsPerIndex"),
+        (
+            "maxVectorsPerIndex = 10000001",
+            "vectorize.maxVectorsPerIndex",
+        ),
+        ("maxBytesPerIndex = 0", "vectorize.maxBytesPerIndex"),
+        (
+            "maxBytesPerIndex = 1099511627777",
+            "vectorize.maxBytesPerIndex",
+        ),
+    ] {
+        let tables = format!("[vectorize]\ndir = \"/tmp/vx\"\n{body}");
+        let e = err("", &tables);
+        assert!(e.contains(field), "{body}: {e}");
+    }
+}
+
+#[test]
 fn ttls_must_be_positive_and_bounded() {
     let s3 = |ttl: i64| {
         format!("[s3]\nendpoint = \"https://s3.example.com\"\n{S3}multipartTtlMs = {ttl}")
@@ -100,6 +139,20 @@ fn fs_kv_sweep_batch_must_be_positive_and_bounded() {
     // Older configs without the sweep keys still parse: both have
     // documented defaults.
     parse("", "[kv]\ndir = \"/tmp/kv\"").validate().unwrap();
+}
+
+#[test]
+fn kvrocks_sweep_batch_must_be_positive_and_bounded() {
+    let kv = |batch: usize| format!("[kvrocks]\nurlEnv = \"U\"\nsweepBatch = {batch}");
+    assert!(err("", &kv(0)).contains("kvrocks.sweepBatch"));
+    assert!(err("", &kv(100_001)).contains("kvrocks.sweepBatch"));
+    parse("", &kv(1_024)).validate().unwrap();
+    // Older configs without the sweep keys still parse: both have
+    // documented defaults, and 0 disables the sweep interval.
+    parse("", "[kvrocks]\nurlEnv = \"U\"").validate().unwrap();
+    parse("", "[kvrocks]\nurlEnv = \"U\"\nsweepIntervalMs = 0")
+        .validate()
+        .unwrap();
 }
 
 #[test]
@@ -209,6 +262,10 @@ fn hyperdrive_pool_defaults_are_bounded_and_valid() {
     cfg.validate().unwrap();
     let pool = cfg.hyperdrive.expect("pool configured").pool;
     assert_eq!(pool.max_connections, 8);
+    // #652: unset per-tenant share derives to half the pool (4 of 8),
+    // so one tenant cannot exhaust the shared backend pool.
+    assert_eq!(pool.max_connections_per_tenant, None);
+    assert_eq!(pool.effective_max_connections_per_tenant(), 4);
     assert_eq!(pool.acquire_timeout_ms, 5_000);
     assert_eq!(pool.idle_timeout_ms, 30_000);
     assert_eq!(pool.max_lifetime_ms, 1_800_000);
@@ -230,6 +287,20 @@ fn hyperdrive_pool_rejects_out_of_range_values() {
     for (body, field) in [
         ("maxConnections = 0", "hyperdrive.pool.maxConnections"),
         ("maxConnections = 1025", "hyperdrive.pool.maxConnections"),
+        (
+            "maxConnectionsPerTenant = 0",
+            "hyperdrive.pool.maxConnectionsPerTenant",
+        ),
+        (
+            "maxConnectionsPerTenant = 1025",
+            "hyperdrive.pool.maxConnectionsPerTenant",
+        ),
+        // A share above the pool itself would silently re-enable
+        // single-tenant exhaustion: fail closed instead.
+        (
+            "maxConnections = 4\nmaxConnectionsPerTenant = 5",
+            "hyperdrive.pool.maxConnectionsPerTenant",
+        ),
         ("acquireTimeoutMs = 0", "hyperdrive.pool.acquireTimeoutMs"),
         ("acquireTimeoutMs = 99", "hyperdrive.pool.acquireTimeoutMs"),
         (
@@ -279,6 +350,86 @@ fn hyperdrive_pool_rejects_unknown_keys_and_orphan_sections() {
     // silent no-op.
     let orphan = "[pg]\ncredentialsFile = \"/tmp/c.json\"\n[pgProxy]\nlisten = \"127.0.0.1:19543\"\n[hyperdrive]\n";
     assert!(toml::from_str::<of_provider::config::ProviderConfig>(orphan).is_err());
+}
+
+#[test]
+fn per_tenant_shares_are_validated_and_derive_to_half_when_unset() {
+    // Explicit pool shares up to the pool itself validate.
+    parse(
+        "",
+        &pool_toml("maxConnections = 8\nmaxConnectionsPerTenant = 2"),
+    )
+    .validate()
+    .unwrap();
+    parse(
+        "",
+        &pool_toml("maxConnections = 8\nmaxConnectionsPerTenant = 8"),
+    )
+    .validate()
+    .unwrap();
+
+    // `[pgProxy]` session caps (#652): unset per-tenant share derives
+    // to half of `maxSessions` (128 of the 256 default).
+    let proxy_toml = |body: &str| {
+        format!(
+            "[pg]\ncredentialsFile = \"/tmp/pg-credentials.json\"\n\n\
+             [pgProxy]\nlisten = \"127.0.0.1:19543\"\n{body}"
+        )
+    };
+    let cfg = parse("", &proxy_toml(""));
+    cfg.validate().unwrap();
+    let px = cfg.pg_proxy.expect("pgProxy configured");
+    assert_eq!(px.max_sessions_per_tenant, None);
+    assert_eq!(px.effective_max_sessions_per_tenant(), 128);
+
+    let cfg = parse(
+        "",
+        &proxy_toml("maxSessions = 16\nmaxSessionsPerBinding = 4\nmaxSessionsPerTenant = 6"),
+    );
+    cfg.validate().unwrap();
+    assert_eq!(
+        cfg.pg_proxy
+            .expect("pgProxy configured")
+            .effective_max_sessions_per_tenant(),
+        6
+    );
+
+    for (body, field) in [
+        ("maxSessionsPerTenant = 0", "pgProxy.maxSessionsPerTenant"),
+        (
+            "maxSessions = 4\nmaxSessionsPerTenant = 5",
+            "pgProxy.maxSessionsPerTenant",
+        ),
+        ("maxSessions = 0", "pgProxy.maxSessions"),
+        ("maxSessionsPerBinding = 0", "pgProxy.maxSessionsPerBinding"),
+    ] {
+        let e = err("", &proxy_toml(body));
+        assert!(e.contains(field), "{body}: {e}");
+    }
+}
+
+#[test]
+fn pg_tenant_gateway_endpoint_is_optional_but_validated() {
+    let pg = |gateway: &str| {
+        format!("[pg]\ncredentialsFile = \"/tmp/c.json\"\ntenantGatewayEndpoint = \"{gateway}\"")
+    };
+    for ok in [
+        "http://pg-gateway.ns.svc:8080",
+        "http://127.0.0.1:8080",
+        "https://pg.example.com",
+    ] {
+        parse("", &pg(ok)).validate().unwrap();
+    }
+    for bad in [
+        "pg.example.com",
+        "ftp://pg.example.com",
+        "http://user:pass@pg.example.com",
+        "http://pg.example.com/?q=1",
+        "http://pg.example.com/#fragment",
+    ] {
+        let e = err("", &pg(bad));
+        assert!(e.contains("pg.tenantGatewayEndpoint"), "{bad}: {e}");
+    }
 }
 
 #[test]

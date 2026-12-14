@@ -36,9 +36,12 @@ use crate::retry::RetryPlan;
 #[derive(Debug, Deserialize)]
 pub struct RenderInputsPayload {
     pub fingerprint: String,
-    /// Host-only worker-container registry credentials keyed by
-    /// credentialRef. Kept top-level so tenant maps remain isolate-scoped;
-    /// written to a separate artifact by `write_render_inputs`.
+    /// Host-only container registry credentials keyed by credentialRef.
+    /// Every entry carries its owning `tenantId` as authorization metadata.
+    /// Entries without that ownership evidence are accepted only so a
+    /// pre-upgrade producer remains parseable; they are not redistributed.
+    /// Kept top-level so tenant maps remain isolate-scoped; written to a
+    /// separate artifact by `write_render_inputs`.
     #[serde(rename = "containerRegistry", default)]
     pub container_registry: std::collections::BTreeMap<String, ContainerRegistryCredential>,
     #[serde(default)]
@@ -60,15 +63,19 @@ pub struct TenantInputs {
     pub unavailable: Vec<String>,
 }
 
-/// Host-only registry credential plus the repository scope the host may
-/// authorize it for. The runtime credential file consumed by the container
-/// agent carries only schema/registry/username/password; the prefix/revision
-/// metadata stays in this distribution artifact for descriptor authorization
-/// and rotation evidence.
+/// Host-only registry credential plus the owning tenant and repository scope
+/// the host may authorize it for. The runtime credential file consumed by the
+/// container agent carries only schema/registry/username/password; the
+/// prefix/revision metadata stays in this distribution artifact for
+/// descriptor authorization and rotation evidence.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContainerRegistryCredential {
     pub schema: String,
+    /// Owning tenant for this team credential. Optional only so a pre-upgrade
+    /// producer can be rolled forward; consumers must refuse entries without it.
+    #[serde(rename = "tenantId", default)]
+    pub tenant_id: Option<String>,
     pub registry: String,
     pub username: String,
     pub password: String,
@@ -196,6 +203,16 @@ impl RenderInputsPayload {
             if credential.schema != "of-container-registry-credential/v1" {
                 return Err("container registry credential schema mismatch".into());
             }
+            if let Some(tenant) = &credential.tenant_id {
+                if tenant.is_empty()
+                    || tenant.len() > 128
+                    || !tenant.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-' | b':')
+                    })
+                {
+                    return Err("container registry credential tenant invalid".into());
+                }
+            }
             for (value, max) in [
                 (&credential.registry, 253usize),
                 (&credential.username, 256usize),
@@ -233,6 +250,31 @@ pub struct HttpRenderInputsSource {
     committed: Mutex<Committed>,
     retry: RetryPlan,
     max_body_bytes: usize,
+}
+
+/// Stream the render-inputs response under a hard `cap` and abort as soon as
+/// the cap is crossed, instead of buffering the whole body first (issue #616).
+/// A truthful Content-Length over the cap is refused before any body byte is
+/// read; a missing or lying one is still caught by the streaming bound, so the
+/// peer controls at most `cap` plus one chunk of memory.
+async fn read_render_inputs_body(
+    mut res: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, String> {
+    let declared = res.content_length();
+    if declared.map(|len| len > cap as u64).unwrap_or(false) {
+        return Err("body too large".into());
+    }
+    // Never reserve more than the cap, even for a declared length.
+    let mut body = Vec::with_capacity(declared.unwrap_or(0).min(cap as u64) as usize);
+    while let Some(chunk) = res.chunk().await.map_err(|e| format!("body: {e}"))? {
+        let total = body.len().saturating_add(chunk.len());
+        if total > cap {
+            return Err("body too large".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -336,10 +378,7 @@ impl HttpRenderInputsSource {
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_string);
-        let body = res.bytes().await.map_err(|e| format!("body: {e}"))?;
-        if body.len() > self.max_body_bytes {
-            return Err(format!("body exceeds {} bytes", self.max_body_bytes));
-        }
+        let body = read_render_inputs_body(res, self.max_body_bytes).await?;
         let payload: RenderInputsPayload =
             serde_json::from_slice(&body).map_err(|e| format!("json: {e}"))?;
         payload.validate()?;
@@ -477,21 +516,25 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
     )
     .map_err(|e| format!("{PG_CREDENTIALS_FILE}: {e}"))?;
 
-    let registry_credentials = serde_json::Map::from_iter(payload.container_registry.iter().map(
-        |(credential_ref, credential)| {
-            (
-                credential_ref.clone(),
-                serde_json::json!({
+    let registry_credentials =
+        serde_json::Map::from_iter(payload.container_registry.iter().filter_map(
+            |(credential_ref, credential)| {
+                // A credential without ownership evidence is not a tenant
+                // capability. Drop it here as well as at consumers so a
+                // mixed-version rollout cannot fall back to cell-global use.
+                let tenant = credential.tenant_id.as_ref()?;
+                let value = serde_json::json!({
                     "schema": credential.schema,
+                    "tenantId": tenant,
                     "registry": credential.registry,
                     "username": credential.username,
                     "password": credential.password,
                     "repositoryPrefix": credential.repository_prefix,
                     "credentialRevision": credential.credential_revision,
-                }),
-            )
-        },
-    ));
+                });
+                Some((credential_ref.clone(), value))
+            },
+        ));
     let registry_doc = serde_json::json!({ "credentials": registry_credentials });
     of_securefs::atomic_write(
         &dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE),
@@ -833,8 +876,11 @@ mod tests {
         let dir = tmp("registrycred");
         let p: RenderInputsPayload = serde_json::from_str(
             r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
-               "schema":"of-container-registry-credential/v1","registry":"ghcr.io",
-               "username":"builder","password":"registry-secret",
+               "schema":"of-container-registry-credential/v1","tenantId":"tenant:alpha",
+               "registry":"ghcr.io","username":"builder","password":"registry-secret",
+               "repositoryPrefix":"vibeploy/of-containers/","credentialRevision":7},
+               "legacy":{"schema":"of-container-registry-credential/v1",
+               "registry":"ghcr.io","username":"builder","password":"legacy-secret",
                "repositoryPrefix":"vibeploy/of-containers/","credentialRevision":7}},
                "tenants":{"t":{"vars":{},"secrets":{}}}}"#,
         )
@@ -846,10 +892,15 @@ mod tests {
         )
         .unwrap();
         let credential = &doc["credentials"]["platform-registry-credential"];
+        assert_eq!(credential["tenantId"], "tenant:alpha");
         assert_eq!(credential["registry"], "ghcr.io");
         assert_eq!(credential["password"], "registry-secret");
         assert_eq!(credential["repositoryPrefix"], "vibeploy/of-containers/");
         assert_eq!(credential["credentialRevision"], 7);
+        assert!(doc["credentials"].get("legacy").is_none());
+        let artifact =
+            std::fs::read_to_string(dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE)).unwrap();
+        assert!(!artifact.contains("legacy-secret"));
         let ri = std::fs::read_to_string(dir.join(RENDER_INPUTS_FILE)).unwrap();
         assert!(!ri.contains("registry-secret"));
         assert!(!ri.contains("containerRegistry"));
@@ -892,6 +943,14 @@ mod tests {
         )
         .unwrap();
         assert!(bad_ref.validate().is_err());
+        let bad_tenant: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
+               "schema":"of-container-registry-credential/v1","tenantId":"bad/tenant",
+               "registry":"ghcr.io","username":"u","password":"p","repositoryPrefix":"x/",
+               "credentialRevision":1}},"tenants":{}}"#,
+        )
+        .unwrap();
+        assert!(bad_tenant.validate().is_err());
         let unknown: Result<RenderInputsPayload, _> = serde_json::from_str(
             r#"{"fingerprint":"fp","containerRegistry":{"platform-registry-credential":{
                "schema":"of-container-registry-credential/v1","registry":"ghcr.io",

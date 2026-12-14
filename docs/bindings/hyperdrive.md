@@ -39,7 +39,9 @@ digits, `-`/`_`, ≤ 63 chars.
 Postgres upstreams only, through `of-provider`'s `pg_proxy` listener.
 The listener plus per-session limits are configured in `[pgProxy]`
 (`connectTimeoutMs`, `idleTimeoutMs` 90 s, `maxSessionMs` 1 h,
-`maxSessions` 256, `maxSessionsPerBinding` 8 — defaults in
+`maxSessions` 256, `maxSessionsPerBinding` 8, and `maxSessionsPerTenant`
+— unset by default, deriving to half of `maxSessions` so one tenant
+cannot fill the global session semaphore with many bindings; defaults in
 `of-provider/src/config.rs`).
 
 ### Upstream TLS (`sslmode`)
@@ -154,11 +156,114 @@ already bind the session to the authenticated upstream, but a strict
 `channel_binding` contract is a control-plane validation decision, not
 something the runtime silently drops.
 
+### Binding grants (read-only enforcement)
+
+The signed binding's `permissions` and the credential payload's
+`readOnly` flag bound every TCP session (#553). Neither source can
+grant what the other denied:
+
+- **No read permission, no session.** A binding with
+  `permissions.read=false` (write-only or no-access) is denied typed
+  (`PG_PERMISSION_DENIED`) before any upstream dial. A pg-wire
+  session cannot be kept from reading — drivers probe with `SELECT`
+  during startup and most writes read too (`RETURNING`,
+  `INSERT ... SELECT`) — so write-only is refused rather than
+  silently admitted.
+- **Effective read-only = `!permissions.write || credential.readOnly`.**
+  For such a session the proxy pins the backend with
+  `default_transaction_read_only = on` after upstream auth and
+  before the client is admitted, so PostgreSQL itself rejects
+  writes, DDL, data-modifying CTEs and prepared inserts in a
+  read-only transaction (SQLSTATE `25006`). The pin also sets
+  `client_encoding = UTF8` and is verified through the backend's
+  own `ParameterStatus` report; it is re-asserted on every checkout,
+  pooled or direct. If it fails or cannot be verified the session is
+  denied (`PG_READ_ONLY_UNAVAILABLE`) instead of running unpinned.
+- **Only allowlisted statements reach the backend.** Client SQL in
+  Simple Query and extended-protocol Parse messages is tokenized
+  following PostgreSQL's lexical rules (comments, quoted, escape,
+  dollar-quoted and continued string constants); constructs whose
+  reading is ambiguous are rejected rather than guessed. Every
+  statement must begin with
+  an allowlisted command: `SELECT`, `VALUES`, `WITH`, `TABLE`,
+  `SHOW`, `EXPLAIN` (without `ANALYZE`), cursor commands
+  (`DECLARE`/`FETCH`/`MOVE`/`CLOSE`), `DEALLOCATE`, transaction
+  control (`BEGIN`/`START TRANSACTION` with read-only-compatible
+  modes, `COMMIT`/`ROLLBACK`/`END`/`ABORT` without `AND CHAIN`,
+  savepoints), and `SET`/`RESET` of a short list of client settings
+  (`application_name`, `search_path`, `statement_timeout`,
+  `lock_timeout`, `idle_in_transaction_session_timeout`,
+  `idle_session_timeout`, `DateStyle`, `IntervalStyle`, `TimeZone`,
+  `extra_float_digits`, `bytea_output`, `client_min_messages`,
+  `SET TRANSACTION` with read-only-compatible modes). A small set of
+  functions that change settings, run SQL text inside the server,
+  signal or lock against other sessions, or change state a read-only
+  transaction does not protect (`set_config`, `pg_notify`,
+  `pg_terminate_backend`, advisory locks, `nextval`/`setval`,
+  transaction-id assignment, `pg_stat_reset*`, replication slots,
+  `dblink`, `pg_background` and similar) is rejected wherever it
+  appears. The list is a best-effort backstop, not a complete
+  inventory: user-defined and extension functions are not
+  inspected, so the database role behind a read-only binding must
+  not be able to execute functions with side effects (see below).
+  Anything else — including `COPY`, `DO`, `CALL`, `PREPARE`,
+  Unicode-escaped (`U&`) literals and text the lexer cannot classify
+  — is rejected, and multi-statement text passes only when every
+  statement does. FunctionCall (`F`) messages are rejected.
+- **A rejected statement is an ordinary error.** It never reaches
+  PostgreSQL as written: the backend answers with an `ErrorResponse`
+  whose message names `PG_READ_ONLY_VIOLATION`, with PostgreSQL's own
+  transaction and extended-protocol semantics (an open transaction is
+  marked failed; a batch is skipped until `Sync`). The session and
+  its backend continue.
+- **Uncertain state ends the session.** The proxy holds further
+  client messages while a statement is outstanding and watches the
+  backend's `ParameterStatus` reports. This check detects a session
+  that left read-only mode after the fact; it is not a barrier:
+  reports arrive only at the end of a cycle, so it cannot stop later
+  statements in the same Query, and `transaction_read_only` is not
+  reported at all. If the backend ever reports
+  `default_transaction_read_only` as anything but `on`, or the
+  client sends a message sequence whose effect on the
+  transaction cannot be determined in advance (for example a
+  statement executed after a transaction end inside one pipelined
+  extended batch), the client receives a FATAL
+  `PG_READ_ONLY_VIOLATION` frame and the backend connection is
+  discarded instead of returned to the pool. A single client message
+  larger than 1 MiB ends the session the same way with
+  `PG_READ_ONLY_MESSAGE_TOO_LARGE`.
+- **The grant is pool-key material.** Read-only and read-write
+  sessions of the same tenant/endpoint/user/database never share a
+  backend socket, so a parked socket's transaction mode can neither
+  leak into nor be inherited by the other grant.
+- **Grant changes kill live sessions.** The sweeper compares each
+  live session's admitted grant with the route's current effective
+  grant (credential included): revoking write, turning the
+  credential read-only, or removing read aborts the session within
+  one sweep interval, like a revoked binding.
+
+Requirements and known limits: the pin assumes the upstream honors
+session-level GUCs (direct PostgreSQL, or session-mode pooling in
+front of it) and forwards `ParameterStatus` reports, which PostgreSQL
+sends for `default_transaction_read_only` from version 14. Older
+servers, or poolers that drop those reports, fail the pin with
+`PG_READ_ONLY_UNAVAILABLE`. A transaction-mode pooler that resets
+GUCs per transaction would need a read-only upstream role instead;
+the credential payload has no separate read-only login today.
+
+The statement allowlist and the pin are defense in depth, not a
+substitute for database privileges. Point read-only bindings at a
+role that has no write privileges (only `SELECT` grants, no table
+ownership, no `CREATE` on schemas, and no membership in roles that
+can write); that role is what guarantees a read-only binding cannot
+change data even if a statement slips past the proxy.
+
 ### Session pooling
 
 `[hyperdrive.pool]` turns on a proxy-side **session pool**: when a
 client session ends, its backend connection is reset and parked, and the
-next session of the same `(tenant, upstream endpoint, user, database)`
+next session of the same `(tenant, upstream endpoint, user, database,
+read-only grant)`
 continues on it. Without the section every session dials its own
 connection (the pre-r3 shape).
 
@@ -168,6 +273,7 @@ listen = "127.0.0.1:19543"        # loopback only — enforced at startup
 
 [hyperdrive.pool]
 maxConnections = 8                # live backend sockets, per process
+# maxConnectionsPerTenant = 4     # per-tenant share of the pool (default: half of maxConnections, rounded up)
 acquireTimeoutMs = 5000           # bounded queue, then a typed denial
 idleTimeoutMs = 30000             # reclaim unused sockets
 maxLifetimeMs = 1800000           # retire a socket even under steady use
@@ -175,6 +281,7 @@ resetOnReturn = true              # DISCARD ALL before reuse
 ```
 
 Every value is validated at load: `maxConnections` must be 1..=1024,
+`maxConnectionsPerTenant` (when set) 1..=`maxConnections`,
 `acquireTimeoutMs`/`idleTimeoutMs` 100..=300000 ms, `maxLifetimeMs`
 1000..=2592000000 ms. A zero, negative, out-of-range or unknown key fails
 startup (`OF_CONFIG_INVALID` or a TOML decode error) instead of falling
@@ -191,6 +298,24 @@ Semantics:
   `of-provider`, so there it is the global ceiling. With `N` replicas
   the cluster-wide ceiling is `N x maxConnections`, i.e. PostgreSQL sees
   up to that many backend sessions from the cell.
+- **One tenant cannot exhaust the shared pool (#652).** A tenant may
+  hold at most `maxConnectionsPerTenant` live backend sockets (idle +
+  in use, across all of its pool keys); unset, the share is half of
+  `maxConnections` rounded up — with the defaults, 4 of 8, so a single
+  binding (per-binding session cap 8) can no longer take the whole
+  pool. A new dial over the share queues for `acquireTimeoutMs`
+  without holding a global slot, then gets the same typed `53300`
+  denial; other tenants keep their share throughout. Reusing one of
+  the tenant's own idle sockets needs no new share and is always
+  allowed, and a tenant at its share that has idle sockets parked
+  under another pool key (other binding or database) closes its own
+  oldest one and dials instead of queueing. The same idea bounds proxy sessions:
+  `[pgProxy] maxSessionsPerTenant` (default half of `maxSessions`)
+  caps a tenant's concurrent sessions across all its bindings, so
+  many bindings cannot fill the global `maxSessions` semaphore
+  either; over-share sessions are refused with `PG_SESSION_LIMIT`
+  before any upstream dial. Operators who run a single tenant per
+  process can set either share equal to its global cap explicitly.
 - **Over the cap is queued, then denied.** A session that cannot get a
   connection waits at most `acquireTimeoutMs` — an independent deadline,
   not charged against `connectTimeoutMs` — and is then refused with
@@ -221,6 +346,7 @@ Pool metrics (internal metrics listener):
 `of_provider_pgproxy_pool_in_use`, `of_provider_pgproxy_pool_idle`,
 `of_provider_pgproxy_pool_acquire_wait_ms`,
 `of_provider_pgproxy_pool_acquire_timeout_total`,
+`of_provider_pgproxy_pool_tenant_quota_total`,
 `of_provider_pgproxy_pool_reset_failed_total`,
 `of_provider_pgproxy_pool_reused_total`,
 `of_provider_pgproxy_pool_opened_total`,
@@ -237,7 +363,7 @@ explicitly `BINDING_CAPABILITY_UNSUPPORTED`.
 
 - `database_tenant` is required and is an OpenFlare key — Cloudflare's
   account `id` is accepted and type-checked but never used as an
-  identity (the server mints `ofhd:<tenant>:<name>` binding ids).
+  identity (the server mints `ofhd:<tenant>:<workerId>:<name>` binding ids).
 - `localConnectionString` and `remote` are dev-only keys accepted and
   dropped.
 - Postgres wire protocol only — no MySQL.
@@ -266,7 +392,8 @@ Manage resources with:
 ```sh
 printf '%s
 ' "$PGPASSWORD" | of hyperdrive create edge-db \
-  --origin postgres://db.internal:5432/app --user app_user --profile prod
+  --origin 'postgres://db.internal:5432/app?sslmode=verify-full' \
+  --user app_user --profile prod
 of hyperdrive list --profile prod
 of hyperdrive get edge-db --profile prod
 printf '%s
@@ -274,6 +401,19 @@ printf '%s
   --user app_user --profile prod
 of hyperdrive delete edge-db --profile prod --yes
 ```
+
+The `--origin` URL accepts only two query parameters, `sslmode` and
+`sslrootcert`, matching the runtime's upstream TLS controls. Because
+`of hyperdrive create` is the operator path to the origin database,
+`sslmode` must require encryption: `require`, `verify-ca` or
+`verify-full` (the default when omitted is still the libpq `prefer`
+posture). `disable`, `allow`, `prefer`, an unknown value, a repeated
+parameter or any other query parameter is refused before a request is
+sent, instead of storing a posture that permits plaintext or is silently
+ineffective. `sslrootcert` carries percent-encoded PEM certificate
+content (not a file path) and requires a verifying `sslmode`; it replaces
+the platform root store for that origin. The plane itself still accepts
+the full libpq vocabulary verbatim for direct API clients.
 
 Passwords are read from stdin only and are never printed back. `create`
 requires an initial credential because a credential-less Hyperdrive row is
@@ -324,6 +464,46 @@ error.
 
 ## Changelog
 
+- 2026-12-12: Hyperdrive binding identities are worker-scoped
+  (`ofhd:<tenant>:<workerId>:<name>`) in standalone mode, and the
+  proxy refuses a synthetic-host label that maps to different
+  routes instead of overwriting one route with another; workers
+  sharing an identical route under one label stay routed (#691).
+- 2026-12-12: `of hyperdrive create` accepts the upstream TLS query
+  parameters `sslmode` and `sslrootcert` (#669), so an origin can use
+  `require`/`verify-ca`/`verify-full` and pin a CA instead of being stuck on
+  the plaintext-fallback `prefer` default. The CLI refuses
+  `disable`/`allow`/`prefer`, unknown or repeated parameters and a CA pin
+  without a verifying mode before contacting the plane.
+- 2026-12-12: Per-tenant shares for Hyperdrive sessions and pooled
+  backend connections (#652): `maxConnectionsPerTenant` (default half
+  of `maxConnections`) bounds one tenant's live pool sockets with a
+  bounded queue and the existing typed `53300` denial, and
+  `[pgProxy] maxSessionsPerTenant` (default half of `maxSessions`)
+  bounds one tenant's concurrent proxy sessions across bindings.
+  One binding/tenant can no longer exhaust the shared pool or the
+  global session semaphore for other tenants.
+- 2026-12-13: Read-only sessions use a fail-closed statement
+  allowlist instead of a pattern list. Rejected statements return an
+  ordinary `PG_READ_ONLY_VIOLATION` error without ending the session;
+  only uncertain backend state ends it. The pin is verified through
+  `ParameterStatus` (PostgreSQL 14+), and read-only client messages
+  are capped at 1 MiB (`PG_READ_ONLY_MESSAGE_TOO_LARGE`). Extended
+  protocol statement and portal tracking follows the backend's
+  completion replies, so messages the backend skipped never count. String
+  continuation across newlines is lexed in the constant's own mode,
+  messages the backend skips after a rejected Parse no longer count
+  toward batch tracking, and more session- and replication-control
+  functions are denied. A read-only database role is now a documented
+  requirement for read-only bindings.
+- 2026-12-12: Binding grants enforced on the TCP path (#553): routes
+  carry the signed `permissions`, intersected with the credential
+  `readOnly` flag. No-read bindings are denied typed; read-only
+  sessions are pinned with `default_transaction_read_only` in
+  PostgreSQL (escape attempts end the session with
+  `PG_READ_ONLY_VIOLATION` and discard the backend), the grant is
+  part of the pool key, and mid-session grant tightening is swept
+  like a revocation.
 - 2026-12-02: Upstream TLS honors libpq `sslmode`/`sslrootcert` from the
   provider-held credential (`disable`/`allow`/`prefer`/`require`/
   `verify-ca`/`verify-full`, default `prefer`), with verify-full hostname

@@ -98,8 +98,8 @@ pub struct RouteTable {
     map: Arc<HashMap<String, RouteTarget>>,
     /// Dev-only catch-all target — populated when the desired doc
     /// contains exactly ONE worker (the `of dev` shape). The ingress
-    /// consults it only when its `devCatchAll` switch is on, so
-    /// production routing is byte-identical to before.
+    /// consults it only when its `devCatchAll` allow-list matches the
+    /// request Host, so production routing is byte-identical to before.
     catch_all: Option<RouteTarget>,
 }
 
@@ -205,7 +205,8 @@ impl RouteTable {
         let desired = served;
         let mut map = HashMap::new();
         // Single-worker desired docs get a catch-all candidate; the
-        // ingress decides (via devCatchAll) whether to honor it.
+        // ingress decides (via the devCatchAll allow-list) whether to
+        // honor it.
         let mut only_target: Option<WorkerRoute> = None;
         let mut worker_count = 0usize;
         for tenant in &desired.tenants {

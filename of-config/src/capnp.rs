@@ -41,7 +41,7 @@ use crate::manifest::{valid_compat_date, valid_compat_flag, valid_module_name, M
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use snapshot_protocol::compute_desired::{
-    BindingDesired, ContainerPortDesired, ContainerServiceBinding, RunWorkerFirst,
+    valid_dns_label, BindingDesired, ContainerPortDesired, ContainerServiceBinding, RunWorkerFirst,
     StandaloneContainerDesired, TenantDesired, WorkerDesired, WorkerQuotas, MAX_IDENTIFIER_LEN,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -969,20 +969,36 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
     // service-binding mechanism). Deny-all outbound, no tenant
     // bindings: the count is platform-readable only.
     if !input.params.waituntil_socket.is_empty() && !input.tenant.workers.is_empty() {
+        // The per-tenant DO-usage token rides these platform-owned
+        // bindings as service-binding props (#592): workerd delivers
+        // it to each per-worker probe invocation as `ctx.props`,
+        // and the probe authorizes against the token's SHA-256 hash
+        // baked into the entry. The token itself never appears in
+        // tenant-reachable module source.
+        let do_token =
+            crate::waituntil::do_usage_token(&input.params.wfop_pepper, &input.tenant.tenant_id);
+        let mut do_props_obj = serde_json::Map::new();
+        do_props_obj.insert(
+            crate::waituntil::DO_USAGE_PROPS_KEY.to_string(),
+            serde_json::Value::String(do_token),
+        );
+        let do_props = capnp_text(
+            &String::from_utf8(canonical_bytes(&serde_json::Value::Object(do_props_obj)))
+                .expect("canonical props are utf8"),
+        );
         let mut wu_bindings = String::new();
         let mut wu_names = Vec::new();
         for (i, worker) in input.tenant.workers.iter().enumerate() {
             let bname = format!("{}{i}", crate::waituntil::PROBE_BINDING_PREFIX);
             wu_bindings.push_str(&format!(
-                "        (name = {}, service = (name = {}, entrypoint = {})),\n",
+                "        (name = {}, service = (name = {}, entrypoint = {}, props = (json = {}))),\n",
                 capnp_text(&bname),
                 capnp_text(&worker_service_name(&worker.worker_id)),
                 capnp_text(crate::waituntil::PROBE_ENTRYPOINT),
+                do_props,
             ));
             wu_names.push((bname, worker.worker_id.clone()));
         }
-        let do_token =
-            crate::waituntil::do_usage_token(&input.params.wfop_pepper, &input.tenant.tenant_id);
         out.push_str(&format!(
             "    (name = {}, worker = (\n      compatibilityDate = {},\n{}      modules = [\n        (name = {}, esModule = {}),\n      ],\n      bindings = [\n{}      ],\n      globalOutbound = (name = {}, entrypoint = {}),\n    )),\n",
             capnp_text(crate::waituntil::PROBE_SERVICE),
@@ -997,7 +1013,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
                 (input.tenant.workers.len() as u32 * 2).max(16),
             ),
             capnp_text(crate::waituntil::PROBE_MODULE),
-            capnp_text(&crate::waituntil::probe_js_for(&wu_names, &do_token)),
+            capnp_text(&crate::waituntil::probe_js_for(&wu_names)),
             wu_bindings,
             capnp_text(&input.params.deny_outbound.service),
             capnp_text(&input.params.deny_outbound.entrypoint),
@@ -1606,6 +1622,9 @@ fn emit_tenant_worker(
         }
         let do_token =
             crate::waituntil::do_usage_token(&input.params.wfop_pepper, &input.tenant.tenant_id);
+        // #592: tenant-reachable modules carry only the token's
+        // SHA-256 hex (probe authorization), never the token.
+        let do_hash = crate::waituntil::do_usage_token_hash(&do_token);
         out.push_str(&format!(
             "        (name = {}, esModule = {}),\n        (name = {}, esModule = {}),\n",
             capnp_text(crate::waituntil::ENTRY_MODULE),
@@ -1613,11 +1632,11 @@ fn emit_tenant_worker(
                 &main,
                 &do_classes,
                 &other_classes,
-                &do_token,
+                &do_hash,
                 reqbody.is_some(),
             )),
             capnp_text(crate::waituntil::PRELUDE_MODULE),
-            capnp_text(&crate::waituntil::prelude_js(&do_token)),
+            capnp_text(&crate::waituntil::prelude_js()),
         ));
         if let Some(cfg) = reqbody {
             // #478: the capture module rides modules[2] only when
@@ -3044,6 +3063,15 @@ pub fn container_socket_path(
     container_id: &str,
     port_name: &str,
 ) -> Result<String, ConfigError> {
+    if !valid_identifier(tenant_id, MAX_IDENTIFIER_LEN) {
+        return Err(ConfigError::Identifier("containerSocket.tenantId"));
+    }
+    if !valid_identifier(container_id, MAX_IDENTIFIER_LEN) {
+        return Err(ConfigError::Identifier("containerSocket.containerId"));
+    }
+    if !valid_dns_label(port_name) {
+        return Err(ConfigError::Identifier("containerSocket.portName"));
+    }
     unix_socket_addr(
         runtime_dir.trim_end_matches('/'),
         &format!("{tenant_id}/{container_id}/{port_name}.sock"),
@@ -3739,6 +3767,12 @@ pub fn resolve_tenant_env(
     let mut env = std::collections::BTreeMap::new();
     for worker in &tenant.workers {
         for binding in &worker.bindings {
+            // PREVIEW: same boundary as the capnp renderer — the stub
+            // env path must never resolve a tenant secret into a
+            // preview instance, whichever binding variant carries it.
+            if worker.preview.is_some() && binding.delivers_tenant_secret() {
+                return Err(ConfigError::Identifier("previewSecretBinding"));
+            }
             match binding {
                 snapshot_protocol::compute_desired::BindingDesired::Var(var) => {
                     resolve_var(vars, &tenant.tenant_id, &var.var_ref)?;
@@ -3831,11 +3865,18 @@ pub fn socket_file(segment: &str) -> String {
 /// crash loop — validate against the smaller common denominator minus NUL.
 pub const UNIX_PATH_BUDGET: usize = 103;
 
-/// `<socketDir>/<file>` joined with the length guard. Returning an error
-/// here is the fail-closed half of the SUN_LEN fix: the tenant's render —
-/// and with it the generation switch — stops with an actionable message
-/// instead of the runtime crash-looping on workerd's parseAddress failure.
+/// `<socketDir>/<file>` joined with traversal and length guards. Returning
+/// an error here is fail-closed: the tenant's render — and with it the
+/// generation switch — stops with an actionable message instead of emitting
+/// a path that escapes its root or crash-looping workerd on SUN_LEN.
 pub fn unix_socket_addr(socket_dir: &str, file: &str) -> Result<String, ConfigError> {
+    if file.is_empty()
+        || file
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return Err(ConfigError::Identifier("socketPathSegments"));
+    }
     let addr = format!("{socket_dir}/{file}");
     if addr.len() > UNIX_PATH_BUDGET {
         return Err(ConfigError::Identifier("socketPathSUNLEN"));
@@ -3972,6 +4013,15 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
         }
         let mut names = HashSet::new();
         for binding in &worker.bindings {
+            // PREVIEW: tenant secrets are not version-scoped, so a
+            // preview instance must never resolve one — re-checked at
+            // render depth (defense in depth behind compute.desired
+            // validation and of-local preview admission). Both the
+            // direct `secret` binding and the `secretsStore` stub
+            // deliver the tenant secret value.
+            if worker.preview.is_some() && binding.delivers_tenant_secret() {
+                return Err(ConfigError::Identifier("previewSecretBinding"));
+            }
             if !valid_binding_name(binding.name()) || !names.insert(binding.name()) {
                 return Err(ConfigError::Identifier("bindingName"));
             }
@@ -3993,11 +4043,23 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
         }
         // P3c-1: DO class declarations — format + uniqueness at emit
         // depth (defense-in-depth behind compute.desired validation).
-        // A DO worker's id also becomes a DIRECTORY segment
-        // (`<doStorageDir>/<workerId>`): a pure-dot id (`"."`, `".."`,
-        // or a `:`-carrying name that encodes oddly on some
-        // filesystems) must never reach the join — fail closed.
-        if !worker.durable_object_classes.is_empty()
+        // A storage-owning worker's id also becomes a DIRECTORY
+        // segment (`<doStorageDir>/<workerId>`): a pure-dot id
+        // (`"."`, `".."`, or a `:`-carrying name that encodes oddly on
+        // some filesystems) must never reach the join — fail closed.
+        // Issue #551: storage ownership is not only "declares DO
+        // classes" — a workflow's DEFINING worker (`service_worker_id`,
+        // else the declarer) owns the Engine's storage dir and disk
+        // service while declaring nothing itself, so the check must
+        // cover workflow-defining workers too, or a `.`/`..` defining
+        // worker slips past validate_tenant into the emitted disk path
+        // and of-host's prepare/chown step.
+        let is_workflow_defining = tenant.workers.iter().any(|w| {
+            w.workflows
+                .iter()
+                .any(|wf| wf_defining_id(w, wf) == worker.worker_id)
+        });
+        if (!worker.durable_object_classes.is_empty() || is_workflow_defining)
             && (worker.worker_id.bytes().all(|b| b == b'.')
                 || worker.worker_id.contains('/')
                 || worker.worker_id.contains('\0'))
@@ -4271,6 +4333,12 @@ fn validate_params(params: &RuntimeParams) -> Result<(), ConfigError> {
 /// `[A-Za-z0-9_.:-]` identifier — same charset as `compute_desired`.
 fn valid_identifier(value: &str, max_len: usize) -> bool {
     !value.is_empty()
+        // `.` and `..` pass the charset check but are path components,
+        // not identifiers: a worker id is joined under the tenant DO
+        // dir (`<doStorageDir>/<workerId>`), where `..` escapes it.
+        // Mirrors `compute_desired::valid_identifier` (issue #551).
+        && value != "."
+        && value != ".."
         && value.len() <= max_len
         && value
             .bytes()
@@ -4380,6 +4448,52 @@ mod tests {
         assert!(
             err.is_err(),
             "overlong dir must fail closed, not reach workerd"
+        );
+    }
+
+    #[test]
+    fn unix_socket_addr_rejects_dot_and_empty_segments() {
+        for file in [
+            "",
+            "..",
+            "../w1.sock",
+            "tenant/../w1.sock",
+            "tenant/./w1.sock",
+            "tenant//w1.sock",
+            "/tenant/w1.sock",
+            "tenant/w1.sock/",
+        ] {
+            assert!(
+                super::unix_socket_addr("/run", file).is_err(),
+                "{file:?} must fail closed"
+            );
+        }
+        assert_eq!(
+            super::unix_socket_addr("/run", "tenant/ctr/http.sock").unwrap(),
+            "/run/tenant/ctr/http.sock"
+        );
+    }
+
+    #[test]
+    fn container_socket_path_rejects_path_component_identifiers() {
+        for (tenant, container) in [
+            (".", "ctr"),
+            ("..", "ctr"),
+            ("tenant", "."),
+            ("tenant", ".."),
+        ] {
+            assert!(
+                super::container_socket_path("/run/containers", tenant, container, "http").is_err(),
+                "tenant={tenant:?} container={container:?} must fail closed"
+            );
+        }
+        assert_eq!(
+            super::container_socket_path("/run/containers", "team.v1", "ctr.v1", "http").unwrap(),
+            "/run/containers/team.v1/ctr.v1/http.sock"
+        );
+        assert!(
+            super::container_socket_path("/run/containers", "team", "ctr", "../http").is_err(),
+            "a traversal port name must fail closed"
         );
     }
 

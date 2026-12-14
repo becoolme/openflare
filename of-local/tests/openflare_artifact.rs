@@ -349,6 +349,95 @@ fn verifier_rejects_extra_modified_missing_and_symlinked_files() {
 }
 
 #[test]
+fn verifier_rejects_oversized_files_before_reading_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let good = tmp.path().join("good");
+    let report = build(&worker, &good);
+
+    fn sparse(path: &Path, len: u64) {
+        let file = fs::File::create(path).unwrap();
+        file.set_len(len).unwrap();
+    }
+
+    // A sparse manifest far above the per-file cap must be rejected from its
+    // metadata, not read into memory first.
+    let huge_manifest = tmp.path().join("huge-manifest");
+    copy_dir(&good, &huge_manifest);
+    sparse(&huge_manifest.join("manifest.json"), 2 * 1024 * 1024 * 1024);
+    let err = verify_openflare_artifact(&huge_manifest).unwrap_err();
+    assert!(err.contains("96 MiB"), "{err}");
+
+    // Just over the manifest limit is still rejected by the capped read.
+    let over_manifest = tmp.path().join("over-manifest");
+    copy_dir(&good, &over_manifest);
+    sparse(&over_manifest.join("manifest.json"), 1024 * 1024 + 1);
+    let err = verify_openflare_artifact(&over_manifest).unwrap_err();
+    assert!(
+        err.contains("manifest.json exceeds the 1 MiB format limit"),
+        "{err}"
+    );
+
+    // The bundle has the same metadata-first bound.
+    let huge_bundle = tmp.path().join("huge-bundle");
+    copy_dir(&good, &huge_bundle);
+    sparse(
+        &huge_bundle.join(format!("bundle/{}", report.bundle_digest)),
+        2 * 1024 * 1024 * 1024,
+    );
+    let err = verify_openflare_artifact(&huge_bundle).unwrap_err();
+    assert!(err.contains("96 MiB"), "{err}");
+
+    // Asset manifests carry their own 1 MiB cap, independent of the
+    // attacker-declared size in the artifact manifest.
+    let asset_worker = tmp.path().join("asset-worker");
+    fs::create_dir_all(asset_worker.join("public")).unwrap();
+    fs::write(
+        asset_worker.join("of.toml"),
+        r#"name = "assets-artifact"
+mainModule = "index.js"
+compatibilityDate = "2026-01-01"
+
+[assets]
+dir = "public"
+binding = "SITE"
+"#,
+    )
+    .unwrap();
+    fs::write(asset_worker.join("index.js"), "export default {}\n").unwrap();
+    fs::write(asset_worker.join("public/index.html"), "<h1>hi</h1>\n").unwrap();
+    let assets = tmp.path().join("assets");
+    build(&asset_worker, &assets);
+    let mut asset_manifest: ArtifactManifest =
+        serde_json::from_slice(&fs::read(assets.join("manifest.json")).unwrap()).unwrap();
+    let oversized = 1024 * 1024 + 1;
+    let old_path = asset_manifest
+        .assets
+        .as_ref()
+        .unwrap()
+        .manifest
+        .path
+        .clone();
+    fs::remove_file(assets.join(&old_path)).unwrap();
+    // A sparse file reads back as zeros, so its digest is the digest of
+    // `oversized` zero bytes.
+    let digest = hex::encode(sha2::Sha256::digest(vec![0u8; oversized as usize]));
+    let new_path = format!("assets/manifests/{digest}");
+    sparse(&assets.join(&new_path), oversized);
+    let am = &mut asset_manifest.assets.as_mut().unwrap().manifest;
+    am.path = new_path;
+    am.sha256 = digest;
+    am.size = oversized;
+    reseal_manifest(&assets, &mut asset_manifest);
+    let err = verify_openflare_artifact(&assets).unwrap_err();
+    assert!(
+        err.contains("asset manifest exceeds the plane 1 MiB ingress limit"),
+        "{err}"
+    );
+}
+
+#[test]
 fn publication_rejects_non_empty_output_and_accepts_empty_output_dir() {
     let tmp = tempfile::tempdir().unwrap();
     let worker = tmp.path().join("worker");
@@ -575,6 +664,162 @@ fn resealed_invalid_producer_identity_fails_before_output_summary() {
     assert!(!output.status.success());
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).contains("producer identity"));
+}
+
+// Admission must apply the same cron grammar and length bound the signed
+// desired state enforces, so a resealed artifact cannot smuggle an expression
+// the scheduler later rejects or interprets. Each case rebuilds the artifact
+// from a local dummy worker; no deployed endpoint or identity is involved.
+#[test]
+fn resealed_cron_expressions_must_match_the_desired_state_grammar() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    write_native_worker(&worker);
+    let out = tmp.path().join("artifact");
+    build(&worker, &out);
+    let manifest_bytes = fs::read(out.join("manifest.json")).unwrap();
+
+    let accepted = tmp.path().join("accepted-cron");
+    copy_dir(&out, &accepted);
+    let mut manifest: ArtifactManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    manifest.deployment.crons = vec![serde_json::json!({
+        "scheduleId": "cron:artifact-test:0",
+        "expression": "*/15 * * * *"
+    })];
+    reseal_manifest(&accepted, &mut manifest);
+    verify_openflare_artifact(&accepted).unwrap();
+
+    // A five-field expression whose minute list alone exceeds the desired
+    // state length bound, so only the cap rejects it.
+    let oversized = format!("{} * * * *", vec!["0"; 70].join(","));
+    assert!(oversized.len() > snapshot_protocol::compute_desired::MAX_CRON_EXPR_LEN);
+
+    for (case, expression) in [
+        ("wrong-field-count", "not a cron".to_string()),
+        ("oversized", oversized),
+        ("bad-minute", "60 * * * *".to_string()),
+        ("non-ascii", "*/15 * * * \u{6708}".to_string()),
+    ] {
+        let invalid = tmp.path().join(format!("invalid-cron-{case}"));
+        copy_dir(&out, &invalid);
+        let mut manifest: ArtifactManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        manifest.deployment.crons = vec![serde_json::json!({
+            "scheduleId": "cron:artifact-test:0",
+            "expression": expression
+        })];
+        reseal_manifest(&invalid, &mut manifest);
+        let err = verify_openflare_artifact(&invalid).unwrap_err();
+        assert!(
+            err.contains("deployment.crons[0].expression invalid"),
+            "{case}: {err}"
+        );
+    }
+}
+
+// Admission must apply the same htmlHandling/notFoundHandling allowed sets
+// the producer and the plane pre-upload validator enforce. The untrusted
+// producer controls both the asset manifest bytes and the typed copies in
+// manifest.json, so equality between them is not sufficient: each case
+// below rewrites both copies consistently and reseals the artifact, leaving
+// set membership as the only reason to refuse. Each case rebuilds the
+// artifact from a local dummy worker; no deployed endpoint or identity is
+// involved.
+#[test]
+fn resealed_asset_handling_values_must_be_in_the_allowed_sets() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    fs::create_dir_all(worker.join("public")).unwrap();
+    fs::write(
+        worker.join("of.toml"),
+        r#"name = "assets-artifact"
+mainModule = "index.js"
+compatibilityDate = "2026-01-01"
+
+[assets]
+dir = "public"
+binding = "SITE"
+"#,
+    )
+    .unwrap();
+    fs::write(worker.join("index.js"), "export default {}\n").unwrap();
+    fs::write(worker.join("public/index.html"), "<h1>hi</h1>\n").unwrap();
+    let out = tmp.path().join("artifact");
+    build(&worker, &out);
+    verify_openflare_artifact(&out).unwrap();
+
+    let manifest_bytes = fs::read(out.join("manifest.json")).unwrap();
+    let original: ArtifactManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+    let original_asset_path = original.assets.as_ref().unwrap().manifest.path.clone();
+    let original_asset_bytes = fs::read(out.join(&original_asset_path)).unwrap();
+
+    for (case, html_handling, not_found_handling, expected_error) in [
+        (
+            "accepted-non-default",
+            "drop-trailing-slash",
+            "404-page",
+            None,
+        ),
+        (
+            "invalid-html-handling",
+            "bogus-mode",
+            "none",
+            Some("asset manifest htmlHandling is invalid"),
+        ),
+        (
+            "uppercase-html-handling",
+            "AUTO-TRAILING-SLASH",
+            "none",
+            Some("asset manifest htmlHandling is invalid"),
+        ),
+        (
+            "empty-html-handling",
+            "",
+            "none",
+            Some("asset manifest htmlHandling is invalid"),
+        ),
+        (
+            "invalid-not-found-handling",
+            "none",
+            "bogus-mode",
+            Some("asset manifest notFoundHandling is invalid"),
+        ),
+        (
+            "empty-not-found-handling",
+            "none",
+            "",
+            Some("asset manifest notFoundHandling is invalid"),
+        ),
+    ] {
+        let dir = tmp.path().join(case);
+        copy_dir(&out, &dir);
+        let mut manifest: ArtifactManifest = serde_json::from_slice(&manifest_bytes).unwrap();
+        let mut asset_value: Value = serde_json::from_slice(&original_asset_bytes).unwrap();
+        asset_value["htmlHandling"] = serde_json::json!(html_handling);
+        asset_value["notFoundHandling"] = serde_json::json!(not_found_handling);
+        let asset_bytes = canonical_bytes(&asset_value);
+        let digest = hex::encode(sha2::Sha256::digest(&asset_bytes));
+        fs::remove_file(dir.join(&original_asset_path)).unwrap();
+        let new_path = format!("assets/manifests/{digest}");
+        fs::write(dir.join(&new_path), &asset_bytes).unwrap();
+        let am = &mut manifest.assets.as_mut().unwrap().manifest;
+        am.path = new_path;
+        am.sha256 = digest;
+        am.size = asset_bytes.len() as u64;
+        am.html_handling = html_handling.to_string();
+        am.not_found_handling = not_found_handling.to_string();
+        reseal_manifest(&dir, &mut manifest);
+
+        match expected_error {
+            None => {
+                verify_openflare_artifact(&dir)
+                    .unwrap_or_else(|e| panic!("{case}: valid handling values rejected: {e}"));
+            }
+            Some(expected) => {
+                let err = verify_openflare_artifact(&dir).unwrap_err();
+                assert!(err.contains(expected), "{case}: {err}");
+            }
+        }
+    }
 }
 
 #[test]
