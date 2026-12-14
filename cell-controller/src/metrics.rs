@@ -102,27 +102,21 @@ pub fn lease(held: bool, epoch: u64) {
 }
 
 /// Cron tick outcome aggregate.
-pub fn cron_tick(
-    fired: usize,
-    failed: usize,
-    skipped_lease_lost: usize,
-    not_leader: bool,
-    blackout: bool,
-    skipped_deadline: usize,
-    skipped_config_expired: usize,
-    retried_switching: usize,
-) {
+pub fn cron_tick(outcome: &crate::cron::CronTickOutcome) {
     let r = reg();
     for (outcome, n) in [
-        ("delivered", fired),
-        ("failed", failed),
-        ("skipped_lease_lost", skipped_lease_lost),
-        ("skipped_no_lease", usize::from(not_leader)),
-        ("skipped_blackout", usize::from(blackout)),
-        ("missed_deadline", skipped_deadline),
-        ("skipped_config_expired", skipped_config_expired),
+        ("delivered", outcome.fired.len()),
+        ("failed", outcome.failed.len()),
+        ("skipped_lease_lost", outcome.skipped_lease_lost),
+        ("skipped_no_lease", usize::from(outcome.not_leader)),
+        (
+            "skipped_blackout",
+            usize::from(outcome.post_takeover_blackout),
+        ),
+        ("missed_deadline", outcome.skipped_deadline),
+        ("skipped_config_expired", outcome.skipped_config_expired),
         // MIG-11: confirmed-undelivered switching retries (attempts).
-        ("retried_switching", retried_switching),
+        ("retried_switching", outcome.retried_switching),
     ] {
         if n > 0 {
             r.inc(

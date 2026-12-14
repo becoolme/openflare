@@ -329,6 +329,13 @@ enum CronDispatchError {
     Skipped(CronSkipReason),
 }
 
+struct CronDispatchContext<'a> {
+    claim: &'a crate::lease::LeaseClaim,
+    tick_now: DateTime<Utc>,
+    desired_expires_at: DateTime<Utc>,
+    tick_started: std::time::Instant,
+}
+
 impl<L: LeaseStore> CronRunner<L> {
     /// New runner; `holder` is the controller identity (pod name),
     /// `ttl` the lease duration between renewals.
@@ -374,36 +381,21 @@ impl<L: LeaseStore> CronRunner<L> {
         let outcome = self
             .tick_inner(desired, desired_expires_at, assignments, now)
             .await;
-        crate::metrics::cron_tick(
-            outcome.fired.len(),
-            outcome.failed.len(),
-            outcome.skipped_lease_lost,
-            outcome.not_leader,
-            outcome.post_takeover_blackout,
-            outcome.skipped_deadline,
-            outcome.skipped_config_expired,
-            outcome.retried_switching,
-        );
+        crate::metrics::cron_tick(&outcome);
         outcome
     }
 
-    fn dispatch_gate(
-        &self,
-        claim: &crate::lease::LeaseClaim,
-        tick_now: DateTime<Utc>,
-        tick_started: &std::time::Instant,
-        desired_expires_at: DateTime<Utc>,
-    ) -> Result<(), CronSkipReason> {
-        let elapsed = tick_started.elapsed();
+    fn dispatch_gate(&self, dispatch: &CronDispatchContext<'_>) -> Result<(), CronSkipReason> {
+        let elapsed = dispatch.tick_started.elapsed();
         if tick_deadline_exceeded(elapsed) {
             return Err(CronSkipReason::Deadline);
         }
-        let live_now = tick_live_now(tick_now, elapsed);
-        if live_now >= desired_expires_at {
+        let live_now = tick_live_now(dispatch.tick_now, elapsed);
+        if live_now >= dispatch.desired_expires_at {
             return Err(CronSkipReason::ConfigExpired);
         }
         if !self.lease.held(
-            claim,
+            dispatch.claim,
             live_now + Duration::seconds(LEASE_DISPATCH_MARGIN_SECS),
         ) {
             return Err(CronSkipReason::LeaseLost);
@@ -424,17 +416,12 @@ impl<L: LeaseStore> CronRunner<L> {
         &self,
         pod: &str,
         trigger: &CronTrigger,
-        claim: &crate::lease::LeaseClaim,
-        tick_now: DateTime<Utc>,
-        desired_expires_at: DateTime<Utc>,
-        tick_started: std::time::Instant,
+        dispatch: &CronDispatchContext<'_>,
         outcome: &mut CronTickOutcome,
     ) -> Result<(), CronDispatchError> {
         let mut retries = 0usize;
         loop {
-            if let Err(reason) =
-                self.dispatch_gate(claim, tick_now, &tick_started, desired_expires_at)
-            {
+            if let Err(reason) = self.dispatch_gate(dispatch) {
                 return Err(CronDispatchError::Skipped(reason));
             }
             if retries > 0 {
@@ -453,9 +440,7 @@ impl<L: LeaseStore> CronRunner<L> {
                         "cron trigger confirmed undelivered during tenant switch; bounded retry"
                     );
                     tokio::time::sleep(delay).await;
-                    if let Err(reason) =
-                        self.dispatch_gate(claim, tick_now, &tick_started, desired_expires_at)
-                    {
+                    if let Err(reason) = self.dispatch_gate(dispatch) {
                         return Err(CronDispatchError::Skipped(reason));
                     }
                 }
@@ -534,6 +519,12 @@ impl<L: LeaseStore> CronRunner<L> {
                 pod_of.insert((tenant_id.as_str(), worker_id.as_str()), pod.as_str());
             }
         }
+        let dispatch = CronDispatchContext {
+            claim: &claim,
+            tick_now: now,
+            desired_expires_at: expires_at,
+            tick_started,
+        };
         for tenant in &desired.tenants {
             for worker in &tenant.workers {
                 for cron in &worker.crons {
@@ -558,8 +549,7 @@ impl<L: LeaseStore> CronRunner<L> {
                     // while the desired is unexpired, the lease is held,
                     // and the tick budget remains, so an expired or lost
                     // authority never consumes a slot it cannot deliver.
-                    if let Err(reason) = self.dispatch_gate(&claim, now, &tick_started, expires_at)
-                    {
+                    if let Err(reason) = self.dispatch_gate(&dispatch) {
                         outcome.record_skip(reason);
                         continue;
                     }
@@ -584,15 +574,7 @@ impl<L: LeaseStore> CronRunner<L> {
                         continue;
                     };
                     match self
-                        .dispatch_bounded(
-                            pod,
-                            &trigger,
-                            &claim,
-                            now,
-                            expires_at,
-                            tick_started,
-                            &mut outcome,
-                        )
+                        .dispatch_bounded(pod, &trigger, &dispatch, &mut outcome)
                         .await
                     {
                         Ok(()) => outcome.fired.push(key),
@@ -2284,6 +2266,56 @@ mod tests {
             Some("2026-11-08T12:34:00Z")
         );
         assert_eq!(log.watermark("w1", "of_v1", "c-2"), None);
+    }
+
+    #[tokio::test]
+    async fn desired_expiry_before_first_send_blocks_dispatch_after_claim() {
+        struct SlowClaimLog(std::sync::Arc<MemoryTriggerLog>);
+        impl TriggerLog for SlowClaimLog {
+            fn watermark(&self, w: &str, v: &str, s: &str) -> Option<String> {
+                self.0.watermark(w, v, s)
+            }
+            fn claim(&mut self, key: &TriggerKey) {
+                std::thread::sleep(std::time::Duration::from_millis(1300));
+                self.0.claim_shared(key)
+            }
+        }
+        struct RecordingInv(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+        #[async_trait::async_trait]
+        impl CronInvoker for RecordingInv {
+            async fn trigger(&self, _pod: &str, t: &CronTrigger) -> Result<(), CronError> {
+                self.0.lock().unwrap().push(t.schedule_id.clone());
+                Ok(())
+            }
+        }
+
+        let desired = desired_with_cron();
+        let due = at("2026-11-08T12:34:00Z");
+        let expires = due + Duration::seconds(1);
+        let assigns = assignments();
+        let log = std::sync::Arc::new(MemoryTriggerLog::default());
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut r = runner(
+            MemoryLeaseStore::default(),
+            Box::new(SlowClaimLog(log.clone())),
+            Box::new(RecordingInv(sent.clone())),
+        );
+        r.tick(
+            Some(&desired),
+            Some(expires),
+            &assigns,
+            at("2026-11-08T12:33:00Z"),
+        )
+        .await;
+        let o = r.tick(Some(&desired), Some(expires), &assigns, due).await;
+        assert!(o.fired.is_empty());
+        assert!(o.failed.is_empty());
+        assert_eq!(o.skipped_config_expired, 1);
+        assert!(sent.lock().unwrap().is_empty());
+        assert_eq!(
+            log.watermark("w1", "of_v1", "c1").as_deref(),
+            Some("2026-11-08T12:34:00Z")
+        );
     }
 
     #[tokio::test]
