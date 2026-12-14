@@ -204,6 +204,67 @@ pub fn match_redirect(
     None
 }
 
+/// Existence-only variant of [`match_redirect`] for callers that
+/// discard the action (the `canFetch` probe).
+///
+/// A rule counts only when [`match_redirect`] would return an action
+/// for it, so the same expansion bound applies: a destination whose
+/// expansion passes [`MAX_EXPANDED_DESTINATION_BYTES`] is skipped.
+/// Nothing is built or percent-encoded, so a probe costs at most the
+/// template scan plus the per-token capture lookup.
+pub fn matches_redirect(rules: &[RedirectRule], path: &str) -> bool {
+    rules.iter().any(|rule| {
+        // A `200` rule only fires when its expanded target is an
+        // absolute path. `parse_redirects` rejects a relative
+        // destination, and captures never start with `/`, so the
+        // template's first byte decides this.
+        if rule.status == 200 && !rule.destination.starts_with('/') {
+            return false;
+        }
+        match_rule(rule, path).is_some_and(|captures| {
+            expansion_fits(&rule.destination, &captures, MAX_EXPANDED_DESTINATION_BYTES)
+        })
+    })
+}
+
+/// Whether `crate::assets::substitute_placeholders` would return `Some`
+/// for this template and these captures, without building the string.
+/// Both walk the template the same way and apply the same budget
+/// checks, so the two stay in step; the tests pin the boundary cases.
+fn expansion_fits(template: &str, captures: &[(String, String)], max_output_bytes: usize) -> bool {
+    let mut len = 0usize;
+    let mut rest = template;
+    while let Some(idx) = rest.find(':') {
+        len += idx;
+        if len > max_output_bytes {
+            return false;
+        }
+        let after = &rest[idx + 1..];
+        let name_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+            .count();
+        if name_len == 0 {
+            len += 1;
+            if len > max_output_bytes {
+                return false;
+            }
+            rest = after;
+            continue;
+        }
+        let name = &after[..name_len];
+        len += match captures.iter().find(|(n, _)| n == name) {
+            Some((_, value)) => value.len(),
+            None => 1 + name_len,
+        };
+        if len > max_output_bytes {
+            return false;
+        }
+        rest = &after[name_len..];
+    }
+    rest.len() <= max_output_bytes - len
+}
+
 /// Percent-encode bytes that are not safe inside a URL (`new URL(...)`
 /// parity): valid `%XX` escapes, reserved characters and visible ASCII
 /// pass through; spaces, control bytes and non-ASCII become `%XX`.
@@ -488,6 +549,102 @@ mod tests {
         let (status, loc) = location(&text, "/abc", None).unwrap();
         assert_eq!(status, 302);
         assert_eq!(loc.len(), 2 + 3 * 100);
+    }
+
+    #[test]
+    fn existence_check_agrees_with_the_matcher() {
+        // The `canFetch` probe asks only whether a rule fires. It must
+        // give the same answer as `match_redirect` without building the
+        // `Location`, including the over-cap skip.
+        let amplified = format!("/x{}", ":a".repeat(100));
+        let text = format!(
+            concat!(
+                "/static /s 301\n",
+                "/blog/* /posts/:splat\n",
+                "/p/:a /q/:a 200\n",
+                "/cafe /caf\u{e9} 301\n",
+                "/:a {amplified} 302\n",
+                "/:a /small 307\n",
+            ),
+            amplified = amplified
+        );
+        let parsed = rules(&text);
+        for path in [
+            "/static",
+            "/blog/a/b",
+            "/p/x",
+            "/cafe",
+            "/missing",
+            "/abc",
+            "/p/a/b",
+        ] {
+            assert_eq!(
+                matches_redirect(&parsed, path),
+                match_redirect(&parsed, path, None).is_some(),
+                "{path}"
+            );
+        }
+        // A long capture pushes the amplified rule over the cap; both
+        // checks skip it and the later usable rule wins.
+        let long = format!("/{}", "a".repeat(2_000));
+        assert!(matches_redirect(&parsed, &long));
+        assert_eq!(
+            match_redirect(&parsed, &long, None),
+            Some(RedirectAction::Redirect {
+                status: 307,
+                location: "/small".to_string(),
+            })
+        );
+        // With only the over-cap rule, neither reports a hit.
+        let only = rules(&format!("/:a {amplified} 302\n"));
+        assert!(!matches_redirect(&only, &long));
+        assert_eq!(match_redirect(&only, &long, None), None);
+    }
+
+    #[test]
+    fn expansion_fit_matches_the_bounded_substitution() {
+        // `expansion_fits` predicts the builder, so it must agree with
+        // it at the exact boundary and for every token form the
+        // builder treats as literal.
+        let captures = vec![
+            ("a".to_string(), "abcd".to_string()),
+            ("splat".to_string(), "x/y".to_string()),
+        ];
+        let templates = [
+            "",
+            "/plain",
+            ":a",
+            "/:a/:splat",
+            ":a:a",
+            ":a!",
+            "abcde:",
+            ":missing",
+            "::a",
+            ":a/:missing/:splat/",
+            "/:a?x=1#f",
+        ];
+        for template in templates {
+            for max in 0..=32 {
+                assert_eq!(
+                    expansion_fits(template, &captures, max),
+                    crate::assets::substitute_placeholders(template, &captures, max).is_some(),
+                    "{template:?} at {max}"
+                );
+            }
+        }
+        // A hand-built `200` rule with a relative destination never
+        // proxies, so the existence check must not report it either.
+        let rule = RedirectRule {
+            source: "/x".to_string(),
+            destination: ":a".to_string(),
+            status: 200,
+            kind: RuleKind::Static,
+        };
+        assert!(!matches_redirect(std::slice::from_ref(&rule), "/x"));
+        assert_eq!(
+            match_redirect(std::slice::from_ref(&rule), "/x", None),
+            None
+        );
     }
 
     #[test]
