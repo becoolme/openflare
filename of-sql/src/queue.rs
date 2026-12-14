@@ -385,6 +385,74 @@ CREATE TABLE IF NOT EXISTS _of_q_dispatch(
 ) WITHOUT ROWID;
 ";
 
+/// Maintained present-row counters for queue metrics (issue #971).
+///
+/// `_of_q_counters` holds one row classifying every row currently present in
+/// `_of_q_messages`/`_of_q_dead` at `as_of_ms`: backlog count/bytes plus the
+/// visible/in-flight/delayed split (the same predicates `metrics_of` used to
+/// evaluate with full-table scans). Triggers keep the row transactionally in
+/// step with every insert/update/delete of the two tables, so no mutation
+/// site can drift it. Classification is time-dependent (delayed messages
+/// become visible, leases expire), so `advance_counters` lazily applies the
+/// transitions between `as_of_ms` and the caller's clock with three indexed
+/// range counts before any mutation in a transaction; the triggers then
+/// classify affected rows at `now_ms`, which `advance_counters` sets to the
+/// transaction clock. Retention is reconciled at read time by subtracting
+/// the expired-but-not-yet-purged prefix (see `metrics_of`).
+const COUNTERS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS _of_q_counters(
+  id INTEGER PRIMARY KEY CHECK(id=1),
+  msg_count INTEGER NOT NULL DEFAULT 0,
+  msg_bytes INTEGER NOT NULL DEFAULT 0,
+  dead_count INTEGER NOT NULL DEFAULT 0,
+  visible_count INTEGER NOT NULL DEFAULT 0,
+  inflight_count INTEGER NOT NULL DEFAULT 0,
+  delayed_count INTEGER NOT NULL DEFAULT 0,
+  as_of_ms INTEGER NOT NULL DEFAULT 0,
+  now_ms INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS _of_q_msgs_metrics
+  ON _of_q_messages(created_at, visible_at, lease_expiry, lease_id, (LENGTH(body)));
+CREATE TRIGGER IF NOT EXISTS _of_q_msgs_ai AFTER INSERT ON _of_q_messages BEGIN
+  UPDATE _of_q_counters SET
+    msg_count = msg_count + 1,
+    msg_bytes = msg_bytes + LENGTH(NEW.body),
+    visible_count = visible_count + CASE WHEN NEW.visible_at <= (SELECT now_ms FROM _of_q_counters WHERE id=1) AND (NEW.lease_id IS NULL OR NEW.lease_expiry <= (SELECT now_ms FROM _of_q_counters WHERE id=1)) THEN 1 ELSE 0 END,
+    inflight_count = inflight_count + CASE WHEN NEW.lease_id IS NOT NULL AND NEW.lease_expiry > (SELECT now_ms FROM _of_q_counters WHERE id=1) THEN 1 ELSE 0 END,
+    delayed_count = delayed_count + CASE WHEN NEW.visible_at > (SELECT now_ms FROM _of_q_counters WHERE id=1) AND (NEW.lease_id IS NULL OR NEW.lease_expiry <= (SELECT now_ms FROM _of_q_counters WHERE id=1)) THEN 1 ELSE 0 END
+  WHERE id=1;
+END;
+CREATE TRIGGER IF NOT EXISTS _of_q_msgs_ad AFTER DELETE ON _of_q_messages BEGIN
+  UPDATE _of_q_counters SET
+    msg_count = msg_count - 1,
+    msg_bytes = msg_bytes - LENGTH(OLD.body),
+    visible_count = visible_count - CASE WHEN OLD.visible_at <= (SELECT now_ms FROM _of_q_counters WHERE id=1) AND (OLD.lease_id IS NULL OR OLD.lease_expiry <= (SELECT now_ms FROM _of_q_counters WHERE id=1)) THEN 1 ELSE 0 END,
+    inflight_count = inflight_count - CASE WHEN OLD.lease_id IS NOT NULL AND OLD.lease_expiry > (SELECT now_ms FROM _of_q_counters WHERE id=1) THEN 1 ELSE 0 END,
+    delayed_count = delayed_count - CASE WHEN OLD.visible_at > (SELECT now_ms FROM _of_q_counters WHERE id=1) AND (OLD.lease_id IS NULL OR OLD.lease_expiry <= (SELECT now_ms FROM _of_q_counters WHERE id=1)) THEN 1 ELSE 0 END
+  WHERE id=1;
+END;
+CREATE TRIGGER IF NOT EXISTS _of_q_msgs_au AFTER UPDATE ON _of_q_messages BEGIN
+  UPDATE _of_q_counters SET
+    msg_bytes = msg_bytes + LENGTH(NEW.body) - LENGTH(OLD.body),
+    visible_count = visible_count
+      - CASE WHEN OLD.visible_at <= (SELECT now_ms FROM _of_q_counters WHERE id=1) AND (OLD.lease_id IS NULL OR OLD.lease_expiry <= (SELECT now_ms FROM _of_q_counters WHERE id=1)) THEN 1 ELSE 0 END
+      + CASE WHEN NEW.visible_at <= (SELECT now_ms FROM _of_q_counters WHERE id=1) AND (NEW.lease_id IS NULL OR NEW.lease_expiry <= (SELECT now_ms FROM _of_q_counters WHERE id=1)) THEN 1 ELSE 0 END,
+    inflight_count = inflight_count
+      - CASE WHEN OLD.lease_id IS NOT NULL AND OLD.lease_expiry > (SELECT now_ms FROM _of_q_counters WHERE id=1) THEN 1 ELSE 0 END
+      + CASE WHEN NEW.lease_id IS NOT NULL AND NEW.lease_expiry > (SELECT now_ms FROM _of_q_counters WHERE id=1) THEN 1 ELSE 0 END,
+    delayed_count = delayed_count
+      - CASE WHEN OLD.visible_at > (SELECT now_ms FROM _of_q_counters WHERE id=1) AND (OLD.lease_id IS NULL OR OLD.lease_expiry <= (SELECT now_ms FROM _of_q_counters WHERE id=1)) THEN 1 ELSE 0 END
+      + CASE WHEN NEW.visible_at > (SELECT now_ms FROM _of_q_counters WHERE id=1) AND (NEW.lease_id IS NULL OR NEW.lease_expiry <= (SELECT now_ms FROM _of_q_counters WHERE id=1)) THEN 1 ELSE 0 END
+  WHERE id=1;
+END;
+CREATE TRIGGER IF NOT EXISTS _of_q_dead_ai AFTER INSERT ON _of_q_dead BEGIN
+  UPDATE _of_q_counters SET dead_count = dead_count + 1 WHERE id=1;
+END;
+CREATE TRIGGER IF NOT EXISTS _of_q_dead_ad AFTER DELETE ON _of_q_dead BEGIN
+  UPDATE _of_q_counters SET dead_count = dead_count - 1 WHERE id=1;
+END;
+";
+
 /// Database type gate + schema initialization (same transaction):
 /// - `kind='queue'` -> pass straight through;
 /// - no kind and **no user tables** (not `_of_`/`sqlite_` prefixed) -> initialize;
@@ -416,7 +484,7 @@ CREATE TABLE IF NOT EXISTS _of_q_dispatch(\
                  CREATE INDEX IF NOT EXISTS _of_q_http_transfers_created ON _of_q_http_transfers(created_at,id);",
             )
             .map_err(EngineError::Sqlite)?;
-            Ok(())
+            ensure_counters(tx)
         }
         Some(_) => Err(EngineError::Message(KIND_MISMATCH.into())),
         None => {
@@ -441,9 +509,235 @@ CREATE TABLE IF NOT EXISTS _of_q_dispatch(\
             tx.execute_batch(SCHEMA).map_err(EngineError::Sqlite)?;
             tx.execute("INSERT INTO _of_q_meta(k,v) VALUES('kind','queue')", [])
                 .map_err(EngineError::Sqlite)?;
-            Ok(())
+            ensure_counters(tx)
         }
     }
+}
+
+/// Present-row counters maintained transactionally by the `_of_q_msgs_*` /
+/// `_of_q_dead_*` triggers (see [`COUNTERS_SCHEMA`]). `as_of_ms` is the clock
+/// the visible/in-flight/delayed split is classified at; `now_ms` is the
+/// classification clock the triggers use for rows a transaction touches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QueueCounters {
+    msg_count: i64,
+    msg_bytes: i64,
+    dead_count: i64,
+    visible_count: i64,
+    inflight_count: i64,
+    delayed_count: i64,
+    as_of_ms: i64,
+    now_ms: i64,
+}
+
+fn read_counters(tx: &rusqlite::Transaction<'_>) -> Result<Option<QueueCounters>, EngineError> {
+    if !queue_table_exists(tx, "_of_q_counters")? {
+        return Ok(None);
+    }
+    tx.query_row(
+        "SELECT msg_count,msg_bytes,dead_count,visible_count,inflight_count,\
+         delayed_count,as_of_ms,now_ms FROM _of_q_counters WHERE id=1",
+        [],
+        |r| {
+            Ok(QueueCounters {
+                msg_count: r.get(0)?,
+                msg_bytes: r.get(1)?,
+                dead_count: r.get(2)?,
+                visible_count: r.get(3)?,
+                inflight_count: r.get(4)?,
+                delayed_count: r.get(5)?,
+                as_of_ms: r.get(6)?,
+                now_ms: r.get(7)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(EngineError::Sqlite)
+}
+
+/// Create the counters table/index/triggers and backfill the row when it is
+/// absent (fresh databases aggregate to zero; pre-upgrade databases pay one
+/// aggregate scan classified at t=0, after which `advance_counters` moves
+/// the split to the caller's clock with indexed transition counts).
+fn ensure_counters(tx: &rusqlite::Transaction<'_>) -> Result<(), EngineError> {
+    tx.execute_batch(COUNTERS_SCHEMA)
+        .map_err(EngineError::Sqlite)?;
+    if read_counters(tx)?.is_none() {
+        let c = compute_present_counters(tx, 0)?;
+        tx.execute(
+            "INSERT INTO _of_q_counters(id,msg_count,msg_bytes,dead_count,\
+             visible_count,inflight_count,delayed_count,as_of_ms,now_ms)\
+             VALUES(1,?1,?2,?3,?4,?5,?6,?7,?8)",
+            params![
+                c.msg_count,
+                c.msg_bytes,
+                c.dead_count,
+                c.visible_count,
+                c.inflight_count,
+                c.delayed_count,
+                c.as_of_ms,
+                c.now_ms
+            ],
+        )
+        .map_err(EngineError::Sqlite)?;
+    }
+    Ok(())
+}
+
+/// Full aggregate over the present rows classified at `t` (the pre-counter
+/// `metrics_of` predicates, without the retention filter). Used only for the
+/// one-time backfill and for clock regressions.
+fn compute_present_counters(
+    tx: &rusqlite::Transaction<'_>,
+    t: i64,
+) -> Result<QueueCounters, EngineError> {
+    let (msg_count, msg_bytes, visible, inflight, delayed): (i64, i64, i64, i64, i64) = tx
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0), \
+             COALESCE(SUM(CASE WHEN visible_at<=?1 AND (lease_id IS NULL OR lease_expiry<=?1) \
+               THEN 1 ELSE 0 END),0), \
+             COALESCE(SUM(CASE WHEN lease_id IS NOT NULL AND lease_expiry>?1 \
+               THEN 1 ELSE 0 END),0), \
+             COALESCE(SUM(CASE WHEN visible_at>?1 AND (lease_id IS NULL OR lease_expiry<=?1) \
+               THEN 1 ELSE 0 END),0) \
+             FROM _of_q_messages",
+            [t],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .map_err(EngineError::Sqlite)?;
+    let dead_count: i64 = if queue_table_exists(tx, "_of_q_dead")? {
+        tx.query_row("SELECT COUNT(*) FROM _of_q_dead", [], |r| r.get(0))
+            .map_err(EngineError::Sqlite)?
+    } else {
+        0
+    };
+    Ok(QueueCounters {
+        msg_count,
+        msg_bytes,
+        dead_count,
+        visible_count: visible,
+        inflight_count: inflight,
+        delayed_count: delayed,
+        as_of_ms: t,
+        now_ms: t,
+    })
+}
+
+/// Rows that change bucket between `t0` and `t1` (`t0 < t1`): in-flight ->
+/// visible, in-flight -> delayed (lease lapsed while still delayed), and
+/// delayed -> visible. Returns `(inflight_to_visible, inflight_to_delayed,
+/// delayed_to_visible)`. Each term is an indexed range count over the rows
+/// that transitioned, never over the retained backlog.
+fn transition_counts(
+    tx: &rusqlite::Transaction<'_>,
+    t0: i64,
+    t1: i64,
+) -> Result<(i64, i64, i64), EngineError> {
+    let i_to_v: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM _of_q_messages WHERE lease_id IS NOT NULL \
+         AND lease_expiry>?1 AND lease_expiry<=?2 AND visible_at<=?2",
+        params![t0, t1],
+        |r| r.get(0),
+    )?;
+    let i_to_d: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM _of_q_messages WHERE lease_id IS NOT NULL \
+         AND lease_expiry>?1 AND lease_expiry<=?2 AND visible_at>?2",
+        params![t0, t1],
+        |r| r.get(0),
+    )?;
+    let d_to_v: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM _of_q_messages WHERE visible_at>?1 AND visible_at<=?2 \
+         AND (lease_id IS NULL OR lease_expiry<=?1)",
+        params![t0, t1],
+        |r| r.get(0),
+    )?;
+    Ok((i_to_v, i_to_d, d_to_v))
+}
+
+fn apply_transitions(c: &mut QueueCounters, i_to_v: i64, i_to_d: i64, d_to_v: i64) {
+    c.inflight_count -= i_to_v + i_to_d;
+    c.visible_count += i_to_v + d_to_v;
+    c.delayed_count += i_to_d - d_to_v;
+}
+
+/// Move the stored counters to the caller's clock and pin the trigger
+/// classification clock (`now_ms`) to it. Every mutating transaction calls
+/// this before touching `_of_q_messages`/`_of_q_dead`, so trigger-side
+/// classification always matches the stored split. A clock regression
+/// (injected test clocks can step backwards) recomputes from the aggregate.
+fn advance_counters(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), EngineError> {
+    if read_counters(tx)?.is_none() {
+        ensure_counters(tx)?;
+    }
+    let c = read_counters(tx)?.expect("ensure_counters installs the row");
+    if now_ms == c.as_of_ms {
+        if c.now_ms != now_ms {
+            tx.execute(
+                "UPDATE _of_q_counters SET now_ms=?1 WHERE id=1",
+                [now_ms],
+            )
+            .map_err(EngineError::Sqlite)?;
+        }
+        return Ok(());
+    }
+    if now_ms > c.as_of_ms {
+        let (i_to_v, i_to_d, d_to_v) = transition_counts(tx, c.as_of_ms, now_ms)?;
+        let mut next = c;
+        apply_transitions(&mut next, i_to_v, i_to_d, d_to_v);
+        tx.execute(
+            "UPDATE _of_q_counters SET visible_count=?1,inflight_count=?2,\
+             delayed_count=?3,as_of_ms=?4,now_ms=?4 WHERE id=1",
+            params![
+                next.visible_count,
+                next.inflight_count,
+                next.delayed_count,
+                now_ms
+            ],
+        )
+        .map_err(EngineError::Sqlite)?;
+        return Ok(());
+    }
+    let fresh = compute_present_counters(tx, now_ms)?;
+    tx.execute(
+        "UPDATE _of_q_counters SET msg_count=?1,msg_bytes=?2,dead_count=?3,\
+         visible_count=?4,inflight_count=?5,delayed_count=?6,as_of_ms=?7,now_ms=?7 \
+         WHERE id=1",
+        params![
+            fresh.msg_count,
+            fresh.msg_bytes,
+            fresh.dead_count,
+            fresh.visible_count,
+            fresh.inflight_count,
+            fresh.delayed_count,
+            now_ms
+        ],
+    )
+    .map_err(EngineError::Sqlite)?;
+    Ok(())
+}
+
+/// Counters as classified at `now_ms`, without persisting the advance (the
+/// read-only backlog probe must not write). `None` when the counters were
+/// never installed (brand-new or pre-upgrade database): the caller falls
+/// back to the aggregate scan.
+fn adjusted_counters(
+    tx: &rusqlite::Transaction<'_>,
+    now_ms: i64,
+) -> Result<Option<QueueCounters>, EngineError> {
+    let Some(mut c) = read_counters(tx)? else {
+        return Ok(None);
+    };
+    if now_ms == c.as_of_ms {
+        return Ok(Some(c));
+    }
+    if now_ms > c.as_of_ms {
+        let (i_to_v, i_to_d, d_to_v) = transition_counts(tx, c.as_of_ms, now_ms)?;
+        apply_transitions(&mut c, i_to_v, i_to_d, d_to_v);
+        c.as_of_ms = now_ms;
+        c.now_ms = now_ms;
+        return Ok(Some(c));
+    }
+    Ok(Some(compute_present_counters(tx, now_ms)?))
 }
 
 /// Tenant labels are the snapshot's bounded identifier charset. Empty or
@@ -696,6 +990,7 @@ impl SqliteQueueBackend {
         run_internal(engine, ctx, move |tx| {
             ensure_queue_db(tx)?;
             enforce_owner(tx, owner.as_deref())?;
+            advance_counters(tx, now_ms)?;
             purge_expired(tx, now_ms)?;
             let mut inserted = 0u32;
             {
@@ -919,6 +1214,8 @@ impl SqliteQueueBackend {
             run_internal(engine, ctx, move |tx| {
                 ensure_queue_db(tx)?;
                 enforce_forward_owner(tx, owner.as_deref())?;
+                advance_counters(tx, now)?;
+                purge_expired(tx, now)?;
                 let mut saved: bool = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM _of_q_http_transfers WHERE id=?1)",
                     params![transfer_marker],
@@ -953,6 +1250,8 @@ impl SqliteQueueBackend {
             let engine = self.engine(source).await?;
             let ctx = self.ctx(&engine);
             run_internal(engine,ctx,move |tx| {
+                ensure_queue_db(tx)?;
+                advance_counters(tx, now)?;
                 tx.execute("INSERT OR REPLACE INTO _of_q_dead SELECT \
                     id,body,content_type,created_at,attempts,?3,'http-dlq' FROM _of_q_messages WHERE \
                     id=?1 AND EXISTS(SELECT 1 FROM _of_q_http_outbox WHERE message_id=?1 AND target=?2)",params![id,target,now])?;
@@ -969,7 +1268,8 @@ impl SqliteQueueBackend {
         // settling, a consumer could ack the forwarded message and the second
         // forwarder would find neither the message nor the receipt and enqueue
         // it again. Receipts expire with the message retention window through
-        // the bounded `purge_http_retention` batches instead.
+        // the bounded transfer purge (`purge_http_transfers`, run from
+        // `purge_expired` and the settlement paths) instead.
         Ok(())
     }
 
@@ -1038,6 +1338,7 @@ fn http_transaction(
     now: i64,
 ) -> Result<serde_json::Value, EngineError> {
     ensure_queue_db(tx)?;
+    advance_counters(tx, now)?;
     purge_expired(tx, now)?;
     purge_http_retention(tx, now)?;
     cap_http_results(tx)?;
@@ -1197,11 +1498,24 @@ fn http_transaction(
                 )?;
                 messages.push(serde_json::json!({"id":id,"body":hex::encode(body),"timestamp_ms":ts,"attempts":attempts+1,"lease_id":receipt,"metadata":{"CF-Content-Type":ct}}));
             }
-            let backlog: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM _of_q_messages WHERE created_at>?1",
-                params![retention_cutoff(now)],
-                |r| r.get(0),
-            )?;
+            // Retained backlog from the maintained counters minus the
+            // expired-but-unpurged prefix (counters were advanced at the
+            // start of this transaction and track its mutations).
+            let backlog: i64 = match read_counters(tx)? {
+                Some(counters) => {
+                    let expired: i64 = tx.query_row(
+                        "SELECT COUNT(*) FROM _of_q_messages WHERE created_at<=?1",
+                        [retention_cutoff(now)],
+                        |r| r.get(0),
+                    )?;
+                    (counters.msg_count - expired).max(0)
+                }
+                None => tx.query_row(
+                    "SELECT COUNT(*) FROM _of_q_messages WHERE created_at>?1",
+                    params![retention_cutoff(now)],
+                    |r| r.get(0),
+                )?,
+            };
             serde_json::json!({"messages":messages,"message_backlog_count":backlog})
         }
         "http-ack" => {
@@ -1340,6 +1654,30 @@ fn purge_expired(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), Engi
            (SELECT id FROM _of_q_dead WHERE dead_at <= ?1 \
             ORDER BY dead_at LIMIT ?2)",
         rusqlite::params![cutoff, PURGE_BATCH as i64],
+    )
+    .map_err(EngineError::Sqlite)?;
+    purge_http_transfers(tx, now_ms)?;
+    Ok(())
+}
+
+/// Bounded expiry of DLQ transfer receipts (issue #972). Receipts live on
+/// the *target* queue and were previously purged only when the target
+/// itself ran an HTTP pull operation; a target consumed through the normal
+/// dispatcher claim path accumulated one permanent receipt per forwarded
+/// message. `purge_expired` (send/claim/metrics) and the settlement paths
+/// now run this batch alongside message retention, using the same retention
+/// cutoff and batch bound. The receipt must outlive the forwarded message's
+/// retention window so a racing duplicate forwarder cannot re-enqueue a
+/// consumed message (see `forward_http_dead_letters`).
+fn purge_http_transfers(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), EngineError> {
+    if !queue_table_exists(tx, "_of_q_http_transfers")? {
+        return Ok(());
+    }
+    tx.execute(
+        "DELETE FROM _of_q_http_transfers WHERE id IN \
+           (SELECT id FROM _of_q_http_transfers WHERE created_at <= ?1 \
+            ORDER BY created_at,id LIMIT ?2)",
+        params![retention_cutoff(now_ms), PURGE_BATCH as i64],
     )
     .map_err(EngineError::Sqlite)?;
     Ok(())
@@ -1515,6 +1853,64 @@ fn increment_delivered(tx: &rusqlite::Transaction<'_>, count: u64) -> Result<(),
 }
 
 fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetrics, EngineError> {
+    if read_counters(tx)?.is_none() {
+        // Pre-counter database (ensure_queue_db has not run in this
+        // transaction): fall back to the retained-window aggregate scans.
+        return metrics_of_scan(tx, now_ms);
+    }
+    advance_counters(tx, now_ms)?;
+    purge_expired(tx, now_ms)?;
+    let counters = read_counters(tx)?.expect("advance_counters installs the row");
+    let cutoff = retention_cutoff(now_ms);
+    // Retained-window adjustment: the counters classify every present row,
+    // including expired rows the bounded purge above could not drain yet.
+    // Subtract the expired prefix only -- an indexed range over
+    // `created_at <= cutoff` via the metrics covering index -- instead of
+    // scanning the retained backlog (which is exactly the overload case).
+    let (exp_count, exp_bytes, exp_visible, exp_inflight, exp_delayed): (
+        i64, i64, i64, i64, i64,
+    ) = tx.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0), \
+         COALESCE(SUM(CASE WHEN visible_at<=?1 AND (lease_id IS NULL OR lease_expiry<=?1) \
+           THEN 1 ELSE 0 END),0), \
+         COALESCE(SUM(CASE WHEN lease_id IS NOT NULL AND lease_expiry>?1 \
+           THEN 1 ELSE 0 END),0), \
+         COALESCE(SUM(CASE WHEN visible_at>?1 AND (lease_id IS NULL OR lease_expiry<=?1) \
+           THEN 1 ELSE 0 END),0) \
+         FROM _of_q_messages WHERE created_at<=?2",
+        params![now_ms, cutoff],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    let dead_expired: i64 = if queue_table_exists(tx, "_of_q_dead")? {
+        tx.query_row(
+            "SELECT COUNT(*) FROM _of_q_dead WHERE dead_at<=?1",
+            [cutoff],
+            |r| r.get(0),
+        )?
+    } else {
+        0
+    };
+    let oldest: Option<i64> = tx.query_row(
+        "SELECT MIN(created_at) FROM _of_q_messages WHERE created_at>?1",
+        [cutoff],
+        |r| r.get(0),
+    )?;
+    let delivered_count = delivered_counter(tx)?;
+    Ok(QueueMetrics {
+        delivered_count,
+        backlog_count: (counters.msg_count - exp_count).max(0),
+        backlog_bytes: (counters.msg_bytes - exp_bytes).max(0),
+        oldest_message_timestamp_ms: oldest,
+        visible_count: (counters.visible_count - exp_visible).max(0),
+        in_flight_count: (counters.inflight_count - exp_inflight).max(0),
+        delayed_count: (counters.delayed_count - exp_delayed).max(0),
+        dead_count: (counters.dead_count - dead_expired).max(0),
+    })
+}
+
+/// Retained-window aggregate scans (the original `metrics_of` body), kept
+/// for databases whose counters have not been installed yet.
+fn metrics_of_scan(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetrics, EngineError> {
     purge_expired(tx, now_ms)?;
     let cutoff = retention_cutoff(now_ms);
     let (backlog_count, backlog_bytes, oldest): (i64, i64, Option<i64>) = tx
@@ -1658,6 +2054,32 @@ fn backlog_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<u64, Engine
     if http_pull {
         return Ok(0);
     }
+    // Counter path (the common case once any write has installed the
+    // counters): visible-present minus the expired prefix minus staged
+    // HTTP-outbox rows, all indexed range counts. The probe stays
+    // read-only: `adjusted_counters` applies time transitions in memory.
+    if let Some(counters) = adjusted_counters(tx, now_ms)? {
+        let cutoff = retention_cutoff(now_ms);
+        let expired_visible: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM _of_q_messages WHERE created_at<=?2 \
+             AND visible_at<=?1 AND (lease_id IS NULL OR lease_expiry<=?1)",
+            params![now_ms, cutoff],
+            |r| r.get(0),
+        )?;
+        let outbox_visible: i64 = if queue_table_exists(tx, "_of_q_http_outbox")? {
+            tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_http_outbox o JOIN _of_q_messages m \
+                 ON m.id=o.message_id WHERE m.created_at>?2 AND m.visible_at<=?1 \
+                 AND (m.lease_id IS NULL OR m.lease_expiry<=?1)",
+                params![now_ms, cutoff],
+                |r| r.get(0),
+            )?
+        } else {
+            0
+        };
+        let n = counters.visible_count - expired_visible - outbox_visible;
+        return Ok(n.max(0) as u64);
+    }
     // Keep the predicate aligned with claim: retention cutoff, visibility,
     // expired lease allowed, HTTP outbox rows excluded.
     let sql = if queue_table_exists(tx, "_of_q_http_outbox")? {
@@ -1772,6 +2194,7 @@ impl QueueBackend for SqliteQueueBackend {
         let h2 = holder.clone();
         let (dispatch_epoch, messages) = run_internal(engine, ctx, move |tx| {
             ensure_queue_db(tx)?;
+            advance_counters(tx, now_ms)?;
             purge_expired(tx, now_ms)?;
             let http: bool = tx
                 .query_row(
@@ -1916,6 +2339,8 @@ impl QueueBackend for SqliteQueueBackend {
         let expected = ids.len();
         run_internal(engine, ctx, move |tx| {
             ensure_queue_db(tx)?;
+            advance_counters(tx, now_ms)?;
+            purge_http_transfers(tx, now_ms)?;
             let mut settled = 0usize;
             {
                 let mut st = tx.prepare(
@@ -1966,6 +2391,8 @@ impl QueueBackend for SqliteQueueBackend {
         let expected = items.len();
         run_internal(engine, ctx, move |tx| {
             ensure_queue_db(tx)?;
+            advance_counters(tx, now_ms)?;
+            purge_http_transfers(tx, now_ms)?;
             let mut settled = 0usize;
             {
                 let mut st = tx.prepare(
@@ -2016,6 +2443,8 @@ impl QueueBackend for SqliteQueueBackend {
         let expected = items.len();
         run_internal(engine, ctx, move |tx| {
                 ensure_queue_db(tx)?;
+                advance_counters(tx, now_ms)?;
+                purge_http_transfers(tx, now_ms)?;
                 let mut settled = 0usize;
                 {
                     // attempts-1 shares a transaction with the return -- the +1 at claim time is atomically
@@ -2065,6 +2494,8 @@ impl QueueBackend for SqliteQueueBackend {
         let expected = ids.len();
         run_internal(engine, ctx, move |tx| {
             ensure_queue_db(tx)?;
+            advance_counters(tx, now_ms)?;
+            purge_http_transfers(tx, now_ms)?;
             let mut settled = 0usize;
             {
                 let mut ins = tx.prepare(
@@ -2285,6 +2716,77 @@ mod http_retention_tests {
         })
         .await
         .unwrap()
+    }
+
+    async fn transfer_count(be: &SqliteQueueBackend, q: &QueueId) -> i64 {
+        let engine = be.engine(q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        run_internal(engine, ctx, |tx| {
+            Ok(tx.query_row(
+                "SELECT COUNT(*) FROM _of_q_http_transfers",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Issue #972: a DLQ target consumed through the normal dispatcher path
+    /// (never an HTTP pull) must still expire its transfer receipts once
+    /// they pass the retention window; a plain send on the target runs the
+    /// bounded purge.
+    #[tokio::test]
+    async fn transfer_receipts_expire_via_plain_target_send() {
+        let (_tmp, be) = backend();
+        let source = QueueId::parse(&"s".repeat(26)).unwrap();
+        let target = QueueId::parse(&"t".repeat(26)).unwrap();
+        let now = 1_800_000_000_000i64;
+        let msg = |id: &str| IncomingMsg {
+            id: Some(id.into()),
+            body: b"data".to_vec(),
+            content_type: "bytes".into(),
+            delay_secs: 0,
+            timestamp_ms: None,
+        };
+        be.send(&source, &[msg("m1")], now).await.unwrap();
+        be.http_operation(
+            &source,
+            "http-config",
+            json!({"requestId":"config","enabled":true,"max_retries":0,"deadLetterQueueId":target.as_str()}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.http_operation(
+            &source,
+            "http-pull",
+            json!({"requestId":"pull","visibility_timeout_ms":1}),
+            now,
+        )
+        .await
+        .unwrap();
+        be.sweep_http_dead_letters(&source, now + 1000)
+            .await
+            .unwrap();
+        assert_eq!(transfer_count(&be, &target).await, 1);
+        assert_eq!(
+            be.metrics(&target, now + 1000).await.unwrap().backlog_count,
+            1
+        );
+        // Inside the retention window a plain send must not retire it.
+        be.send(&target, &[msg("keep")], now + 1001).await.unwrap();
+        assert_eq!(transfer_count(&be, &target).await, 1);
+        // Past the retention window the receipt (created at the forward,
+        // now+1000) is expired; the target never runs an HTTP operation,
+        // so this plain send is what must purge it.
+        let later = now + 1000 + MESSAGE_RETENTION_MS;
+        be.send(&target, &[msg("fresh")], later).await.unwrap();
+        assert_eq!(
+            transfer_count(&be, &target).await,
+            0,
+            "expired transfer receipt must be purged by the plain send path"
+        );
     }
 
     #[tokio::test]
@@ -3102,6 +3604,69 @@ mod backlog_tests {
         .unwrap();
         // The HTTP-pull outbox owns the row; the dispatcher must not be told to claim it.
         assert_eq!(be.backlog(&q, now).await.unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+mod counters_tests {
+    use super::*;
+    use crate::engine::EngineRegistry;
+
+    fn msg(id: String, delay_secs: u32) -> IncomingMsg {
+        IncomingMsg {
+            id: Some(id),
+            body: b"data".to_vec(),
+            content_type: "bytes".into(),
+            delay_secs,
+            timestamp_ms: None,
+        }
+    }
+
+    /// Issue #971: the maintained counters must reproduce the retained
+    /// metrics exactly, including time transitions with no intervening
+    /// mutation and an expired prefix larger than one purge batch (the
+    /// metrics path purges one batch, then subtracts the expired rest).
+    #[tokio::test]
+    async fn counters_track_transitions_and_expired_prefix() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg);
+        let q = QueueId::parse(&"e".repeat(26)).unwrap();
+        let now = 1_800_000_000_000i64;
+
+        // Delayed -> visible transition driven purely by the clock.
+        be.send(&q, &[msg("delayed".into(), 10)], now).await.unwrap();
+        let m = be.metrics(&q, now).await.unwrap();
+        assert_eq!((m.backlog_count, m.visible_count, m.delayed_count), (1, 0, 1));
+        let m = be.metrics(&q, now + 10_000).await.unwrap();
+        assert_eq!(
+            (m.backlog_count, m.visible_count, m.delayed_count),
+            (1, 1, 0),
+            "delay elapsing must move delayed to visible without a mutation"
+        );
+
+        // More than one purge batch (2_000) of messages that all expire:
+        // after the window the retained backlog is zero even though a
+        // bounded purge leaves a remainder behind.
+        for base in (0..2_100).step_by(BATCH_MAX_MSGS) {
+            let batch: Vec<IncomingMsg> = (base..(base + BATCH_MAX_MSGS).min(2_100))
+                .map(|i| msg(format!("bulk-{i:05}"), 0))
+                .collect();
+            be.send(&q, &batch, now).await.unwrap();
+        }
+        let m = be.metrics(&q, now).await.unwrap();
+        assert_eq!(m.backlog_count, 2_101);
+        assert_eq!(m.backlog_bytes, 2_101 * 4);
+        let later = now + MESSAGE_RETENTION_MS;
+        let m = be.metrics(&q, later).await.unwrap();
+        assert_eq!(m.backlog_count, 0, "expired rows must not be counted");
+        assert_eq!(m.backlog_bytes, 0);
+        assert_eq!(m.visible_count, 0);
+        assert_eq!(m.oldest_message_timestamp_ms, None);
+        // A fresh send at the later clock is the only retained message.
+        let sent = be.send(&q, &[msg("fresh".into(), 0)], later).await.unwrap();
+        assert_eq!(sent.metrics.backlog_count, 1);
+        assert_eq!(sent.metrics.visible_count, 1);
     }
 }
 

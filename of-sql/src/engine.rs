@@ -1307,13 +1307,44 @@ impl RusqliteEngine {
     /// Uses the engine-internal authorizer bypass (pragma_* functions are
     /// rejected for tenant SQL) and never changes data.
     pub fn stats_sync(&self) -> Result<DbStats, EngineError> {
+        self.stats_sync_until(None)
+    }
+
+    /// `stats_sync` bounded by a lock-acquisition deadline (issue #999): an
+    /// already-expired deadline fails with `DeadlineExceeded` before any
+    /// work, and a contended engine mutex is polled with `try_lock` until
+    /// the deadline instead of blocking unboundedly behind a long tenant
+    /// batch. `None` is the legacy unbounded wait.
+    pub fn stats_sync_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<DbStats, EngineError> {
         if self.dropped.load(Ordering::SeqCst) {
             return Err(EngineError::Dropped);
         }
         if self.fenced.load(Ordering::SeqCst) {
             return Err(EngineError::Fenced(self.lease_epoch()));
         }
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let inner = match deadline {
+            None => self.inner.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(deadline) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(EngineError::DeadlineExceeded);
+                }
+                loop {
+                    match self.inner.try_lock() {
+                        Ok(guard) => break guard,
+                        Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            if std::time::Instant::now() >= deadline {
+                                return Err(EngineError::DeadlineExceeded);
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
+                }
+            }
+        };
         inner.internal.set(true);
         let out = (|| -> rusqlite::Result<DbStats> {
             let page_count: i64 =
@@ -4100,5 +4131,30 @@ mod blob_budget_tests {
             value_to_json(rusqlite::types::ValueRef::Blob(&blob), usize::MAX).unwrap();
         assert_eq!(value, serde_json::json!([0, 1, 2, 255]));
         assert_eq!(charged, blob_json_width(&blob));
+    }
+}
+
+#[cfg(test)]
+mod stats_deadline_tests {
+    use super::*;
+
+    /// Issue #999: the bounded stats path must fail fast on an expired
+    /// deadline instead of waiting on the engine mutex unboundedly.
+    #[test]
+    fn stats_sync_until_rejects_an_expired_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = RusqliteEngine::open_file(&tmp.path().join("stats.sqlite"), "stats-deadline-test")
+            .unwrap();
+        assert!(matches!(
+            e.stats_sync_until(Some(std::time::Instant::now())),
+            Err(EngineError::DeadlineExceeded)
+        ));
+        assert!(
+            e.stats_sync_until(Some(
+                std::time::Instant::now() + std::time::Duration::from_secs(5)
+            ))
+            .is_ok()
+        );
+        assert!(e.stats_sync().is_ok());
     }
 }

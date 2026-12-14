@@ -566,6 +566,15 @@ impl Persister {
     fn store_list(&self, prefix: &str) -> Result<of_objstore::ListPage, PersistError> {
         Ok(of_objstore::block_on_store(self.store.list(prefix))?)
     }
+    fn store_list_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+    ) -> Result<of_objstore::ListPage, PersistError> {
+        Ok(of_objstore::block_on_store(
+            self.store.list_after(prefix, start_after),
+        )?)
+    }
     fn store_delete(&self, key: &str) -> Result<(), PersistError> {
         Ok(of_objstore::block_on_store(self.store.delete(key))?)
     }
@@ -1952,6 +1961,19 @@ impl Persister {
                     "time-travel GC could not read snapshot metadata; using bounded retention"),
             }
         }
+        // Timeline chunks (issue #990): entries at or below `protected_lsn`
+        // are covered by the retained snapshot/segment window, so chunks
+        // ending there are collectable -- except the newest such chunk
+        // (the straddler), whose entries bridge the gap between the last
+        // collected point and the retained window. Without this the chunk
+        // count grows forever (one per 16 commits) until the whole-prefix
+        // listing bound truncates and every restore fails closed.
+        let timeline_straddler: Option<u64> = page
+            .entries
+            .iter()
+            .filter_map(|e| timeline::parse_chunk_lsn(&e.key))
+            .filter(|last| *last <= protected_lsn)
+            .max();
         for e in page.entries {
             let doomed = if e.key.ends_with(".seg") {
                 match parse_seg_name(&e.key) {
@@ -1980,6 +2002,19 @@ impl Persister {
                     // Without Time Travel metadata is not managed by the legacy policy: it is
                     // tiny, and keeping it lets a later retention change use the history.
                     _ => false,
+                }
+            } else if timeline::is_chunk_key(&e.key) {
+                match timeline::parse_chunk_lsn(&e.key) {
+                    Some(last) => {
+                        // A live writer uploads a chunk before its commits are
+                        // covered by the manifest; never delete above the
+                        // committed head in live mode (mirrors segments).
+                        let beyond_committed = live && last > committed_lsn;
+                        !beyond_committed
+                            && last <= protected_lsn
+                            && Some(last) != timeline_straddler
+                    }
+                    None => false,
                 }
             } else {
                 false
@@ -2027,13 +2062,36 @@ impl Persister {
     /// A truncated listing fails closed: resolving a time against a partial index could pick a
     /// commit that is not the newest at/before the target.
     pub fn read_timeline(&self, database_id: &str) -> Result<TimelineIndex, PersistError> {
-        let prefix = format!("{}/{database_id}/", self.kind.object_prefix());
-        let page = self.store_list(&prefix)?;
-        if page.truncated {
-            return Err(PersistError::Corrupt("timeline listing truncated".into()));
+        // Scope the listing to the timeline prefix and paginate with
+        // `list_after` (issue #990): the old whole-database listing hit the
+        // stores' bounded-listing cap as segments/snapshots accumulated and
+        // then failed every restore closed. A page that reports truncated
+        // but yields no new key fails closed instead of spinning.
+        let prefix = timeline::chunk_prefix(self.kind, database_id);
+        let mut entries: Vec<of_objstore::ListEntry> = Vec::new();
+        let mut cursor: Option<String> = None;
+        loop {
+            let page = self.store_list_after(&prefix, cursor.as_deref())?;
+            let page_len = page.entries.len();
+            if let Some(last) = page.entries.last() {
+                if cursor.as_deref().is_some_and(|c| last.key.as_str() <= c) {
+                    return Err(PersistError::Corrupt(
+                        "timeline listing made no progress".into(),
+                    ));
+                }
+                cursor = Some(last.key.clone());
+            }
+            let truncated = page.truncated;
+            entries.extend(page.entries);
+            if !truncated {
+                break;
+            }
+            if page_len == 0 {
+                return Err(PersistError::Corrupt("timeline listing truncated".into()));
+            }
         }
         let mut idx = TimelineIndex::default();
-        for e in page.entries {
+        for e in entries {
             if !timeline::is_chunk_key(&e.key) {
                 continue;
             }

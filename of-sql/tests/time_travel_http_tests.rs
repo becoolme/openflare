@@ -301,6 +301,63 @@ async fn rejects_bad_requests_and_unknown_ids() {
     assert_eq!(code, 404);
 }
 
+/// Issue #1000: both the dry-run and the real-restore branches must be
+/// bounded by the writer permits (and drain slots); when the pool is
+/// exhausted both reject 429 instead of spawning unbounded work.
+#[tokio::test]
+async fn time_travel_rejects_when_writer_permits_are_exhausted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fx = fixture(tmp.path().join("writer"));
+    // One writer permit, held by the test for most of the test.
+    let st = state_with(&fx).with_permits(1);
+    let held = st.permits.clone().try_acquire_owned().unwrap();
+    let app = wire::app(st);
+
+    // Seed a restorable database (release flushes the timeline tail).
+    let e = fx.registry.get(D1, DB).unwrap();
+    e.query_batch_sync(
+        &[stmt("CREATE TABLE t(v INTEGER)")],
+        &ctx(),
+        ResultsFormat::ArrayOfObjects,
+    )
+    .unwrap();
+    let target = fx.clock.now_ms();
+    e.query_batch_sync(
+        &[stmt("INSERT INTO t VALUES (1)")],
+        &ctx(),
+        ResultsFormat::ArrayOfObjects,
+    )
+    .unwrap();
+    e.release_lease();
+    drop(e);
+
+    let (code, body) = post(
+        app.clone(),
+        &format!("/internal/dbs/{DB}/time-travel"),
+        &serde_json::json!({"atMs": target, "dryRun": true}),
+    )
+    .await;
+    assert_eq!(code, 429, "dry run must be bounded: {body}");
+    let (code, body) = post(
+        app.clone(),
+        &format!("/internal/dbs/{DB}/time-travel"),
+        &serde_json::json!({"atMs": target}),
+    )
+    .await;
+    assert_eq!(code, 429, "real restore must be bounded: {body}");
+
+    // Releasing the permit lets the dry run through again.
+    drop(held);
+    let (code, body) = post(
+        app.clone(),
+        &format!("/internal/dbs/{DB}/time-travel"),
+        &serde_json::json!({"atMs": target, "dryRun": true}),
+    )
+    .await;
+    assert_eq!(code, 200, "{body}");
+    assert_eq!(body["status"], "done");
+}
+
 #[tokio::test]
 async fn restore_of_unknown_database_fails_cleanly() {
     let tmp = tempfile::tempdir().unwrap();

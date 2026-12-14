@@ -145,6 +145,8 @@ fn restores_to_a_time_then_continues_with_a_new_lsn() {
 
     let signer = BookmarkSigner::new([5u8; 32]);
     let outcome = restore(&p, DB, Some(target), None, Some(&signer), false).unwrap();
+    assert!(!outcome.lease_release_pending);
+    assert_eq!(outcome.lease_release_expires_at_ms, None);
     assert_eq!(outcome.resolved_lsn, 3, "target resolves before INSERT 3");
     // The first publish writes the post-init empty image as snap-0, so replay starts there.
     assert_eq!(outcome.snapshot_lsn, Some(0));
@@ -841,8 +843,16 @@ fn same_holder_restore_chain_survives_a_release_failure() {
     .unwrap();
     assert_eq!(
         f.store.release_failures.load(Ordering::SeqCst),
-        1,
-        "the release CAS really was made to fail"
+        2,
+        "the release CAS is retried once, and both attempts were made to fail"
+    );
+    assert!(
+        outcome.lease_release_pending,
+        "a failed release must be reported on the outcome, not swallowed (issue #957)"
+    );
+    assert!(
+        outcome.lease_release_expires_at_ms.is_some_and(|exp| exp > f.store.clock.now_ms()),
+        "the pending expiry must name when the next writer can take over"
     );
 
     let after = f.persister.read_manifest_doc(DB).unwrap().unwrap();
@@ -1417,4 +1427,153 @@ fn restore_aborts_when_manifest_head_advances_before_claim() {
     assert_eq!(retry.previous_lsn, head + 1);
     assert_eq!(retry.new_lsn, head + 2);
     assert_eq!(rows(&p.db_file_path(DB)), vec![1]);
+}
+
+/// Issue #990: orphan GC collects timeline chunks at/below the protected
+/// lsn, keeping the newest such chunk (the straddler) and everything above.
+#[test]
+fn gc_collects_old_timeline_chunks_keeping_the_straddler() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store.clone() as Arc<dyn ObjectStore>, clock, root, 0);
+    // Two snapshots: newest two are kept, so protected_lsn = 10.
+    for lsn in [10u64, 20] {
+        of_objstore::block_on_store(store.put(&seg::snap_key(D1, DB, 1, lsn), b"snap"))
+            .unwrap();
+    }
+    for last in [5u64, 10, 15, 20, 25] {
+        let entry = of_sql::timeline::TimelineEntry {
+            lsn: last,
+            epoch: 1,
+            committed_at_ms: last * 10,
+        };
+        let key = of_sql::timeline::chunk_key(D1, DB, last);
+        of_objstore::block_on_store(store.put(
+            &key,
+            &of_sql::timeline::encode_chunk(DB, &[entry]),
+        ))
+        .unwrap();
+    }
+    let chain = vec![EpochSpan { epoch: 1, first_lsn: 1 }];
+    let rep = p.gc_orphans(DB, 25, &chain, 20);
+    assert!(rep.deleted >= 1, "expected the stale chunk to be collected");
+    let chunk_present = |last: u64| {
+        store_get(&store, &of_sql::timeline::chunk_key(D1, DB, last)).is_some()
+    };
+    assert!(!chunk_present(5), "chunk below the straddler must be collected");
+    assert!(chunk_present(10), "the straddler chunk must be kept");
+    assert!(chunk_present(15));
+    assert!(chunk_present(20));
+    assert!(chunk_present(25));
+}
+
+/// Object store that paginates listings two keys at a time and records the
+/// prefixes it was asked for (issue #990 pagination control).
+struct PagingStore {
+    inner: Arc<MemoryStore>,
+    prefixes: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl PagingStore {
+    async fn page(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+    ) -> Result<of_objstore::ListPage, StoreError> {
+        self.prefixes.lock().unwrap().push(prefix.to_string());
+        let mut page = self.inner.list(prefix).await?;
+        page.entries.sort_by(|a, b| a.key.cmp(&b.key));
+        if let Some(after) = start_after {
+            page.entries.retain(|e| e.key.as_str() > after);
+        }
+        let truncated = page.entries.len() > 2;
+        page.entries.truncate(2);
+        Ok(of_objstore::ListPage {
+            entries: page.entries,
+            truncated,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for PagingStore {
+    async fn get(&self, key: &str) -> Result<Option<of_objstore::StoredObject>, StoreError> {
+        self.inner.get(key).await
+    }
+    async fn head(&self, key: &str) -> Result<Option<of_objstore::ObjectMeta>, StoreError> {
+        self.inner.head(key).await
+    }
+    async fn put_if_none_match(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {
+        self.inner.put_if_none_match(key, body).await
+    }
+    async fn put_if_match(
+        &self,
+        key: &str,
+        expected: &str,
+        body: &[u8],
+    ) -> Result<String, StoreError> {
+        self.inner.put_if_match(key, expected, body).await
+    }
+    async fn put(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {
+        self.inner.put(key, body).await
+    }
+    async fn list(&self, prefix: &str) -> Result<of_objstore::ListPage, StoreError> {
+        self.page(prefix, None).await
+    }
+    async fn list_after(
+        &self,
+        prefix: &str,
+        start_after: Option<&str>,
+    ) -> Result<of_objstore::ListPage, StoreError> {
+        self.page(prefix, start_after).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+    async fn put_file(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        if_none_match: bool,
+    ) -> Result<of_objstore::FilePutOutcome, StoreError> {
+        self.inner.put_file(key, src, if_none_match).await
+    }
+}
+
+/// Issue #990: `read_timeline` scopes its listing to the timeline prefix
+/// and follows truncated pages instead of failing closed.
+#[test]
+fn read_timeline_paginates_within_the_timeline_prefix() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    for last in 1..=5u64 {
+        let entry = of_sql::timeline::TimelineEntry {
+            lsn: last,
+            epoch: 1,
+            committed_at_ms: last * 10,
+        };
+        of_objstore::block_on_store(mem.put(
+            &of_sql::timeline::chunk_key(D1, DB, last),
+            &of_sql::timeline::encode_chunk(DB, &[entry]),
+        ))
+        .unwrap();
+    }
+    let prefixes = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let store: Arc<dyn ObjectStore> = Arc::new(PagingStore {
+        inner: mem,
+        prefixes: prefixes.clone(),
+    });
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let p = persister(store, clock, tmp.path().join("writer"), 0);
+    let idx = p.read_timeline(DB).unwrap();
+    assert_eq!(idx.len(), 5, "all chunks across pages must merge");
+    assert_eq!(idx.latest().unwrap().lsn, 5);
+    let seen = prefixes.lock().unwrap();
+    assert!(!seen.is_empty());
+    assert!(
+        seen.iter().all(|prefix| prefix.ends_with("/timeline/")),
+        "listings must stay under the timeline prefix: {seen:?}"
+    );
 }

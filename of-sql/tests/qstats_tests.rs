@@ -392,3 +392,42 @@ async fn internal_stats_reports_cumulative_queries_and_process_start() {
         .expect("console-tagged shape");
     assert_eq!(console_shape["source"].as_str(), Some("console"));
 }
+
+/// Issue #999: a stats collection gets one overall deadline; ids it cannot
+/// reach report per-id `OF_SQL_TIMEOUT` errors instead of the handler
+/// holding its writer permit through an unbounded sequential scan.
+#[tokio::test]
+async fn stats_collection_is_deadline_bounded_with_per_id_timeouts() {
+    let tmp = TempDir::new().unwrap();
+    let mut st = AppState::new(tmp.path().join("dbs"), [9u8; 32]);
+    // A 1ms transaction budget shrinks the stats deadline to the same
+    // bound (the handler takes min(txn_budget, STATS_TOTAL_TIMEOUT)).
+    st.txn_budget = Duration::from_millis(1);
+    let app = wire::app(st);
+    let d1: Vec<String> = (0..20).map(|i| format!("{i:026}")).collect();
+    let queues: Vec<String> = (0..20).map(|i| format!("q{i:025}")).collect();
+    let started = Instant::now();
+    let (code, body) = oneshot(
+        app,
+        "POST",
+        "/internal/stats",
+        serde_json::json!({"d1": d1, "queues": queues}),
+    )
+    .await;
+    assert!(started.elapsed() < Duration::from_secs(10), "{body}");
+    assert_eq!(code, 200, "{body}");
+    let databases = body["databases"].as_array().unwrap();
+    let queues = body["queues"].as_array().unwrap();
+    assert_eq!(databases.len(), 20, "{body}");
+    assert_eq!(queues.len(), 20, "{body}");
+    assert!(
+        databases
+            .iter()
+            .any(|d| d["error"]["code"] == "OF_SQL_TIMEOUT"),
+        "unfinished databases must report a typed timeout: {body}"
+    );
+    assert!(
+        queues.iter().any(|q| q["error"]["code"] == "OF_SQL_TIMEOUT"),
+        "unfinished queues must report a typed timeout: {body}"
+    );
+}

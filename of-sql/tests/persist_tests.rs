@@ -2170,8 +2170,10 @@ fn checkpoint_queues_orphan_gc_and_sweep_reclaims_superseded_objects() {
     let rep = reg.gc_orphans_round();
     assert_eq!(rep.databases, 1);
     assert_eq!(rep.requeued, 0);
-    // Five snapshots (0..=4) and five segments (1..=5) are superseded.
-    assert_eq!(rep.deleted, 10);
+    // Five snapshots (0..=4) and five segments (1..=5) are superseded, plus
+    // the timeline chunks ending at lsn 1..=4 (issue #990): the chunk ending
+    // at the protected lsn 5 is the straddler and stays, with chunk 6 above it.
+    assert_eq!(rep.deleted, 14);
 
     // Newest snapshot and the one before it stay; so does every segment above
     // the older kept snapshot. Older objects are gone.
@@ -2204,6 +2206,24 @@ fn checkpoint_queues_orphan_gc_and_sweep_reclaims_superseded_objects() {
                 .iter()
                 .any(|k| *k == seg::seg_key(D1, DB, 1, lsn)),
             "segment {lsn} collected"
+        );
+    }
+    for lsn in [5u64, 6] {
+        assert!(
+            store
+                .keys()
+                .iter()
+                .any(|k| *k == of_sql::timeline::chunk_key(D1, DB, lsn)),
+            "timeline chunk {lsn} kept (straddler and above)"
+        );
+    }
+    for lsn in 1..=4u64 {
+        assert!(
+            !store
+                .keys()
+                .iter()
+                .any(|k| *k == of_sql::timeline::chunk_key(D1, DB, lsn)),
+            "timeline chunk {lsn} collected"
         );
     }
 
