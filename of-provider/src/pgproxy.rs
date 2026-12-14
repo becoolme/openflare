@@ -1232,10 +1232,10 @@ where
                 Ok(n) => {
                     c2u += n as u64;
                     match gate.as_mut() {
-                        None => forward_client(&mut state, uwr, &b_c[..n]).await,
+                        None => forward_client(&mut state, uwr, &b_c[..n], idle).await,
                         Some(g) => match g.feed_client(&b_c[..n]) {
-                            Ok(out) => forward_gated(&mut state, uwr, out).await,
-                            Err(kill) => Some(read_only_kill(wr, kill).await),
+                            Ok(out) => forward_gated(&mut state, uwr, out, idle).await,
+                            Err(kill) => Some(read_only_kill(wr, kill, idle).await),
                         },
                     }
                 }
@@ -1252,18 +1252,18 @@ where
                     match checked {
                         // Nothing of a chunk that breaks the read-only
                         // guarantee reaches the client.
-                        Err(kill) => Some(read_only_kill(wr, kill).await),
+                        Err(kill) => Some(read_only_kill(wr, kill, idle).await),
                         Ok(()) => {
                             state.feed_upstream(&b_u[..n]);
-                            if wr.write_all(&b_u[..n]).await.is_err() {
-                                Some(PumpEnd::Io)
+                            if let Err(end) = write_all_idle(wr, &b_u[..n], idle).await {
+                                Some(end)
                             } else {
                                 match gate.as_mut() {
                                     // A ReadyForQuery may release held
                                     // client messages.
                                     Some(g) if !g.awaiting_ready() => match g.drain() {
-                                        Ok(out) => forward_gated(&mut state, uwr, out).await,
-                                        Err(kill) => Some(read_only_kill(wr, kill).await),
+                                        Ok(out) => forward_gated(&mut state, uwr, out, idle).await,
+                                        Err(kill) => Some(read_only_kill(wr, kill, idle).await),
                                     },
                                     _ => None,
                                 }
@@ -1292,10 +1292,11 @@ async fn forward_client<W: tokio::io::AsyncWrite + Unpin>(
     state: &mut RelayState,
     uwr: &mut W,
     bytes: &[u8],
+    idle: Duration,
 ) -> Option<PumpEnd> {
     let forwarded = state.feed_client(bytes).unwrap_or(bytes.len());
-    if uwr.write_all(&bytes[..forwarded]).await.is_err() {
-        Some(PumpEnd::Io)
+    if let Err(end) = write_all_idle(uwr, &bytes[..forwarded], idle).await {
+        Some(end)
     } else if forwarded < bytes.len() {
         Some(PumpEnd::ClientEof)
     } else {
@@ -1309,21 +1310,41 @@ async fn forward_gated<W: tokio::io::AsyncWrite + Unpin>(
     state: &mut RelayState,
     uwr: &mut W,
     out: pgreadonly::ClientOutput,
+    idle: Duration,
 ) -> Option<PumpEnd> {
     if !out.forward.is_empty() {
         state.feed_client(&out.forward);
-        if uwr.write_all(&out.forward).await.is_err() {
-            return Some(PumpEnd::Io);
+        if let Err(end) = write_all_idle(uwr, &out.forward, idle).await {
+            return Some(end);
         }
     }
     out.terminated.then_some(PumpEnd::ClientEof)
 }
 
+/// One relay write bounded by the session idle budget. Without this
+/// the select loop cannot observe its idle timer while a full peer
+/// buffer keeps `write_all` pending, so a stuck reader would pin the
+/// session until the much longer lifetime cap.
+async fn write_all_idle<W: tokio::io::AsyncWrite + Unpin>(
+    wr: &mut W,
+    bytes: &[u8],
+    idle: Duration,
+) -> Result<(), PumpEnd> {
+    match tokio::time::timeout(idle, wr.write_all(bytes)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(_)) => Err(PumpEnd::Io),
+        Err(_) => Err(PumpEnd::Idle),
+    }
+}
+
 /// Tell the client why a read-only session ends (typed FATAL frame).
-async fn read_only_kill<W: tokio::io::AsyncWrite + Unpin>(wr: &mut W, kill: GateKill) -> PumpEnd {
-    let _ = wr
-        .write_all(&error_frame(read_only_deny(kill).code()))
-        .await;
+async fn read_only_kill<W: tokio::io::AsyncWrite + Unpin>(
+    wr: &mut W,
+    kill: GateKill,
+    idle: Duration,
+) -> PumpEnd {
+    let frame = error_frame(read_only_deny(kill).code());
+    let _ = write_all_idle(wr, &frame, idle).await;
     PumpEnd::ReadOnly(kill)
 }
 
@@ -1466,6 +1487,58 @@ mod tests {
         // Raw `q`/`r` bytes are not valid frames, so the tracker can
         // never vouch for this connection.
         assert!(!outcome.state.reusable());
+    }
+
+    #[tokio::test]
+    async fn relay_blocked_upstream_to_client_write_ends_at_idle() {
+        use tokio::io::AsyncWriteExt;
+        let mut ch = chan();
+        let mut u_tx = ch.u_tx;
+        tokio::spawn(async move {
+            // Nobody reads `c_rd`, so the relay's client socket buffer
+            // fills and the write blocks after the first chunk.
+            let _ = u_tx.write_all(&vec![b'x'; 4096]).await;
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_both(
+                &mut ch.c_rx,
+                &mut ch.r2u_tx,
+                &mut ch.u_rx,
+                &mut ch.r2c_tx,
+                Duration::from_millis(80),
+                false,
+            ),
+        )
+        .await
+        .expect("a blocked downstream write must not outlive idle");
+        assert_eq!(outcome.end, PumpEnd::Idle);
+    }
+
+    #[tokio::test]
+    async fn relay_blocked_client_to_upstream_write_ends_at_idle() {
+        use tokio::io::AsyncWriteExt;
+        let mut ch = chan();
+        let mut c_tx = ch.c_tx;
+        tokio::spawn(async move {
+            let mut sql = b"SELECT ".to_vec();
+            sql.extend(std::iter::repeat_n(b'1', 3_000));
+            let _ = c_tx.write_all(&sql_frame(&String::from_utf8_lossy(&sql))).await;
+        });
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(2),
+            relay_both(
+                &mut ch.c_rx,
+                &mut ch.r2u_tx,
+                &mut ch.u_rx,
+                &mut ch.r2c_tx,
+                Duration::from_millis(80),
+                false,
+            ),
+        )
+        .await
+        .expect("a blocked upstream write must not outlive idle");
+        assert_eq!(outcome.end, PumpEnd::Idle);
     }
 
     #[tokio::test]

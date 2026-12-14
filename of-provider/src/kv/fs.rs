@@ -42,6 +42,10 @@ const MAX_HEADER_BYTES: u64 = 64 * 1024;
 /// rows and stale rows are rare, so this bounds the SQL work per step
 /// while keeping the usual single-page case to one query.
 const LIST_CHUNK: usize = 128;
+/// Maximum index rows one list may inspect. This mirrors the kvrocks
+/// bound: a long run of vanished or expired entries cannot keep one
+/// blocking thread scanning and cleaning past its caller's budget.
+const LIST_MAX_EXAMINED: usize = LIST_CHUNK * 32;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -131,6 +135,12 @@ fn read_entry(
         // blowing memory.
         f.take((KV_MAX_VALUE_BYTES + 1) as u64)
             .read_to_end(&mut v)?;
+        if v.len() > KV_MAX_VALUE_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "entry value exceeds the KV size cap",
+            ));
+        }
         Some(v)
     } else {
         None
@@ -384,7 +394,7 @@ fn put_blocking(
         .map_err(index_error)?
         .ok_or(ProviderError::KvUnavailable)?;
     index
-        .upsert_with(key, entry.expires_at_ms, || {
+        .upsert_with(key, entry.expires_at_ms, &path, || {
             write_entry_for(&path, key, &entry)
         })
         .map_err(|_| ProviderError::KvUnavailable)
@@ -402,7 +412,7 @@ fn delete_blocking(dir: &Path, key: &[u8]) -> Result<(), ProviderError> {
     // either fully before or fully after this delete. Without one there
     // is no row to keep consistent: the first index build scans files.
     match Index::open_existing(dir) {
-        Ok(Some(mut index)) => index.remove_with(key, unlink),
+        Ok(Some(mut index)) => index.remove_with(key, &path, unlink),
         Ok(None) => unlink(),
         Err(e) => Err(e),
     }
@@ -415,6 +425,17 @@ fn list_blocking(
     after: Option<&[u8]>,
     limit: u16,
     deadline: tokio::time::Instant,
+) -> Result<KvListPage, ProviderError> {
+    list_blocking_with_scan_cap(dir, prefix, after, limit, deadline, LIST_MAX_EXAMINED)
+}
+
+fn list_blocking_with_scan_cap(
+    dir: &Path,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: u16,
+    deadline: tokio::time::Instant,
+    scan_cap: usize,
 ) -> Result<KvListPage, ProviderError> {
     if limit == 0 || limit > KV_MAX_LIST_LIMIT {
         return Err(ProviderError::KvInvalidOptions);
@@ -445,12 +466,23 @@ fn list_blocking(
     // hidden immediately and dropped from the index after the scan
     // (bounded: only rows this page looked at).
     let mut dead: Vec<Vec<u8>> = Vec::new();
+    let mut examined = 0usize;
+    let mut scan_budget_exhausted = false;
     loop {
+        if examined >= scan_cap {
+            scan_budget_exhausted = true;
+            break;
+        }
         let chunk = index
             .range_keys(prefix, cursor.as_deref(), now, LIST_CHUNK)
             .map_err(|_| ProviderError::KvUnavailable)?;
         let exhausted = chunk.len() < LIST_CHUNK;
         for (key, _indexed_expiry) in chunk {
+            if examined >= scan_cap {
+                scan_budget_exhausted = true;
+                break;
+            }
+            examined += 1;
             cursor = Some(key.clone());
             // The entry file is the source of truth for metadata and
             // expiry; at most `limit + 1` headers are read per page.
@@ -477,14 +509,29 @@ fn list_blocking(
                 return Err(ProviderError::KvBusy);
             }
         }
-        if rows.len() >= wanted || exhausted {
+        if scan_budget_exhausted || rows.len() >= wanted || exhausted {
             break;
         }
     }
     // Dropping stale rows is best-effort: a short lock wait keeps a
     // served page from stalling behind a writer, and the next scan
-    // retries whatever could not be dropped.
-    drop_stale_rows(&mut index, dir, dead, now_ms());
+    // retries whatever could not be dropped. The caller's deadline also
+    // bounds cleanup, not just the scan that discovered the rows.
+    drop_stale_rows(&mut index, dir, dead, now_ms(), deadline);
+    if scan_budget_exhausted {
+        // Served rows are still a valid keyset page, but there may be
+        // more live rows beyond the examined budget. With no live row
+        // there is no cursor a caller could resume from, so fail closed
+        // as retryable while the cleanup above drains the dead run.
+        if rows.is_empty() {
+            return Err(ProviderError::KvBusy);
+        }
+        rows.truncate(usize::from(limit));
+        return Ok(KvListPage {
+            rows,
+            complete: false,
+        });
+    }
     let complete = rows.len() <= usize::from(limit);
     rows.truncate(usize::from(limit));
     Ok(KvListPage { rows, complete })
@@ -500,8 +547,17 @@ fn list_blocking(
 /// `put` that starts during the cleanup waits for the lock. Best-effort:
 /// a row that cannot be dropped now is hidden again and retried by the
 /// next scan.
-fn drop_stale_rows(index: &mut Index, dir: &Path, dead: Vec<Vec<u8>>, now: i64) {
+fn drop_stale_rows(
+    index: &mut Index,
+    dir: &Path,
+    dead: Vec<Vec<u8>>,
+    now: i64,
+    deadline: tokio::time::Instant,
+) {
     for key in dead {
+        if deadline <= tokio::time::Instant::now() {
+            return;
+        }
         let _ = index.remove_if_stale(&key, || reclaim_if_missing_or_expired(dir, &key, now));
     }
 }
@@ -1005,7 +1061,13 @@ mod tests {
         put_blocking(&dir, b"race", b"new", &persistent, None).unwrap();
 
         let mut index = open_index(&dir, None).unwrap().unwrap();
-        drop_stale_rows(&mut index, &dir, vec![b"race".to_vec()], now_ms());
+        drop_stale_rows(
+            &mut index,
+            &dir,
+            vec![b"race".to_vec()],
+            now_ms(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
         drop(index);
 
         assert_eq!(
@@ -1019,6 +1081,66 @@ mod tests {
             "the cleanup must not drop the rewritten key's index row"
         );
         assert_eq!(list_keys(&dir, b"race"), [b"race".to_vec()]);
+    }
+
+    /// The examined-row budget is exact even when it ends inside one
+    /// index chunk: rows beyond it stay indexed for a later retry, and
+    /// an empty page is retryable rather than falsely complete.
+    #[test]
+    fn list_scan_cap_is_exact_and_bounds_dead_row_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ns");
+        of_securefs::ensure_secure_dir(&dir).unwrap();
+        drop(open_index(&dir, None).unwrap().unwrap());
+        let mut conn = rusqlite::Connection::open(dir.join(crate::key_index::INDEX_FILE)).unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..4 {
+            let key = format!("dead/{i}");
+            tx.execute(
+                "INSERT INTO entries (key, expires_at_ms) VALUES (?1, NULL)",
+                rusqlite::params![key.as_bytes()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let err = list_blocking_with_scan_cap(&dir, b"", None, 10, deadline, 3).unwrap_err();
+        assert!(matches!(err, ProviderError::KvBusy), "{err:?}");
+        assert_eq!(
+            indexed_keys(&dir, b"", 0),
+            [b"dead/3".to_vec()],
+            "only the rows inside the scan budget are examined and cleaned"
+        );
+    }
+
+    /// Cleanup is opportunistic work done for a caller with a deadline;
+    /// it must stop at that deadline instead of draining every dead row
+    /// the scan collected.
+    #[test]
+    fn stale_cleanup_stops_at_the_caller_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ns");
+        let persistent = KvPutOptions::default();
+        put_blocking(&dir, b"gone", b"v", &persistent, None).unwrap();
+        std::fs::remove_file(entry_path(&dir, b"gone")).unwrap();
+
+        let mut index = open_index(&dir, None).unwrap().unwrap();
+        drop_stale_rows(
+            &mut index,
+            &dir,
+            vec![b"gone".to_vec()],
+            now_ms(),
+            tokio::time::Instant::now() - std::time::Duration::from_millis(1),
+        );
+        drop(index);
+
+        assert_eq!(
+            indexed_keys(&dir, b"gone", now_ms()),
+            [b"gone".to_vec()],
+            "an already-spent deadline leaves cleanup for a later pass"
+        );
     }
 
     /// The locked re-check must not overcorrect: a row whose file is
@@ -1044,6 +1166,7 @@ mod tests {
             &dir,
             vec![b"gone".to_vec(), b"stale".to_vec()],
             now_ms(),
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         );
         drop(index);
 

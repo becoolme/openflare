@@ -260,15 +260,24 @@ async fn run() -> ExitCode {
     };
     // P1: PG backend is a pure credential-file reader — constructing it
     // never touches the network (lazy egress per request).
-    let pg_backend = config.pg.as_ref().map(|pg| {
-        let creds = std::sync::Arc::new(of_provider::pg::PgCredentialStore::new(
-            pg.credentials_file.clone(),
-        ));
-        std::sync::Arc::new(of_provider::pg::PgBackend::new_with_pinned_gateway(
-            creds,
-            pg.tenant_gateway_endpoint.clone(),
-        ))
-    });
+    let pg_backend = match config.pg.as_ref() {
+        Some(pg) => {
+            let creds = std::sync::Arc::new(of_provider::pg::PgCredentialStore::new(
+                pg.credentials_file.clone(),
+            ));
+            match of_provider::pg::PgBackend::new_with_pinned_gateway(
+                creds,
+                pg.tenant_gateway_endpoint.clone(),
+            ) {
+                Ok(backend) => Some(std::sync::Arc::new(backend)),
+                Err(e) => {
+                    tracing::error!(error = %e, "pg backend init failed");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        None => None,
+    };
     // MIG-15: pg-wire proxy shares the credential store — the `tcp`
     // payload per credentialRef is its upstream identity source.
     let pg_proxy = match (&config.pg_proxy, &pg_backend) {

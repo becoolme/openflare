@@ -387,7 +387,7 @@ impl PgBackend {
     /// Build a backend over `creds`. The reqwest client carries no
     /// default headers, follows no redirects, and enforces public-only
     /// connect-time egress resolution for every credential endpoint.
-    pub fn new(creds: std::sync::Arc<PgCredentialStore>) -> Self {
+    pub fn new(creds: std::sync::Arc<PgCredentialStore>) -> Result<Self, String> {
         Self::with_egress_policy(creds, true, None)
     }
 
@@ -398,33 +398,36 @@ impl PgBackend {
     pub fn new_with_pinned_gateway(
         creds: std::sync::Arc<PgCredentialStore>,
         pinned_gateway: Option<String>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         Self::with_egress_policy(creds, true, pinned_gateway)
     }
 
     #[cfg(test)]
     fn new_unrestricted_for_test(creds: std::sync::Arc<PgCredentialStore>) -> Self {
-        Self::with_egress_policy(creds, false, None)
+        Self::with_egress_policy(creds, false, None).unwrap()
     }
 
     fn with_egress_policy(
         creds: std::sync::Arc<PgCredentialStore>,
         enforce_public: bool,
         pinned_gateway: Option<String>,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let pinned_gateway = pinned_gateway.map(|g| g.trim_end_matches('/').to_string());
-        let client = Self::build_client(enforce_public);
-        let gateway_client = pinned_gateway.as_ref().map(|_| Self::build_client(false));
-        Self {
+        let client = Self::build_client(enforce_public)?;
+        let gateway_client = pinned_gateway
+            .as_ref()
+            .map(|_| Self::build_client(false))
+            .transpose()?;
+        Ok(Self {
             client,
             gateway_client,
             pinned_gateway,
             creds,
             enforce_public,
-        }
+        })
     }
 
-    fn build_client(public_only: bool) -> reqwest::Client {
+    fn build_client(public_only: bool) -> Result<reqwest::Client, String> {
         let mut builder = reqwest::Client::builder()
             .timeout(PG_REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
@@ -434,7 +437,12 @@ impl PgBackend {
                 crate::egress_guard::PublicOnlyResolver::system(),
             ));
         }
-        builder.build().unwrap_or_else(|_| reqwest::Client::new())
+        // A client without the pinned timeout, redirect policy or
+        // resolver would silently weaken every PG request; construction
+        // must fail visibly instead.
+        builder.build().map_err(|e| {
+            format!("pg reqwest client construction failed (public_only={public_only}): {e}")
+        })
     }
 
     /// Authorize + forward one Neon `/sql` request. `body` is the
@@ -1308,7 +1316,7 @@ mod tests {
             "http://10.0.0.1:5432".to_string(),
         ] {
             let (_d, path) = creds_file(tenants(&endpoint, serde_json::json!({})));
-            let be = PgBackend::new(Arc::new(PgCredentialStore::new(path)));
+            let be = PgBackend::new(Arc::new(PgCredentialStore::new(path))).unwrap();
             let res = be
                 .execute(
                     &ctx(true, "ofpgcred:t-1"),
@@ -1338,7 +1346,8 @@ mod tests {
         let be = PgBackend::new_with_pinned_gateway(
             Arc::new(PgCredentialStore::new(path)),
             Some(pinned.clone()),
-        );
+        )
+        .unwrap();
         be.execute(&ctx(true, "ofpgcred:t-1"), br#"{"query":"select 1"}"#, &[])
             .await
             .unwrap();
@@ -1350,7 +1359,8 @@ mod tests {
         let be = PgBackend::new_with_pinned_gateway(
             Arc::new(PgCredentialStore::new(path2)),
             Some(pinned),
-        );
+        )
+        .unwrap();
         let err = be
             .execute(&ctx(true, "ofpgcred:t-1"), br#"{"query":"select 1"}"#, &[])
             .await

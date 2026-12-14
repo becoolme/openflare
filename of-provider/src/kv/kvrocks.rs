@@ -254,6 +254,61 @@ struct SweepProgress {
     cursors: std::collections::HashMap<String, Vec<u8>>,
     /// Index keys fully migrated by this process.
     complete: std::collections::HashSet<String>,
+    /// Most-recently-touched migration keys. Namespace churn otherwise
+    /// grows the two maps above forever; eviction only repeats the
+    /// idempotent migration scan, never affects correctness.
+    lru: std::collections::VecDeque<String>,
+}
+
+/// Migration progress retained per process. A long-lived provider can
+/// serve many short-lived namespaces; the cap keeps that churn bounded.
+/// Losing an entry is safe: the sweep scans the index again in bounded
+/// chunks and the migration writes are idempotent.
+const MIGRATION_PROGRESS_CAP: usize = 4096;
+
+impl SweepProgress {
+    fn lookup(&mut self, ikey: &str) -> (bool, Option<Vec<u8>>) {
+        let known = self.complete.contains(ikey) || self.cursors.contains_key(ikey);
+        if known {
+            self.touch(ikey);
+        }
+        (
+            self.complete.contains(ikey),
+            self.cursors.get(ikey).cloned(),
+        )
+    }
+
+    fn record(&mut self, ikey: &str, last: Option<Vec<u8>>) {
+        match last {
+            Some(cursor) => {
+                self.cursors.insert(ikey.to_string(), cursor);
+                self.complete.remove(ikey);
+            }
+            None => {
+                self.cursors.remove(ikey);
+                self.complete.insert(ikey.to_string());
+            }
+        }
+        self.touch(ikey);
+    }
+
+    fn clear(&mut self, ikey: &str) {
+        self.cursors.remove(ikey);
+        self.complete.remove(ikey);
+        self.lru.retain(|key| key != ikey);
+    }
+
+    fn touch(&mut self, ikey: &str) {
+        self.lru.retain(|key| key != ikey);
+        self.lru.push_back(ikey.to_string());
+        while self.lru.len() > MIGRATION_PROGRESS_CAP {
+            let Some(evicted) = self.lru.pop_front() else {
+                break;
+            };
+            self.cursors.remove(&evicted);
+            self.complete.remove(&evicted);
+        }
+    }
 }
 
 /// Redis-protocol KV provider for Kvrocks.
@@ -501,6 +556,12 @@ impl KvrocksKvProvider {
             async move { conn.del::<_, usize>(&eikey).await }
         })
         .await?;
+        // The namespace is gone. Its migration completion must not leak
+        // into a later namespace that happens to reuse the same index key.
+        self.migration
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear(&ikey);
         Ok(crate::purge::PurgeOutcome {
             deleted,
             complete: true,
@@ -582,11 +643,8 @@ impl KvrocksKvProvider {
                 // Phase 2: migrate members written before the expiry
                 // index existed. One bounded chunk per index per pass.
                 let (done, after) = {
-                    let progress = self.migration.lock().unwrap_or_else(|e| e.into_inner());
-                    (
-                        progress.complete.contains(&ikey),
-                        progress.cursors.get(&ikey).cloned(),
-                    )
+                    let mut progress = self.migration.lock().unwrap_or_else(|e| e.into_inner());
+                    progress.lookup(&ikey)
                 };
                 if done {
                     continue;
@@ -631,10 +689,9 @@ impl KvrocksKvProvider {
                             .saturating_add(u64::try_from(removed).unwrap_or(0));
                         let mut progress = self.migration.lock().unwrap_or_else(|e| e.into_inner());
                         if last.is_empty() {
-                            progress.cursors.remove(&ikey);
-                            progress.complete.insert(ikey);
+                            progress.record(&ikey, None);
                         } else {
-                            progress.cursors.insert(ikey, last.into_bytes());
+                            progress.record(&ikey, Some(last.into_bytes()));
                         }
                     }
                     Err(_) => report.failed += 1,
@@ -708,7 +765,11 @@ for _, member in ipairs(members) do
     removed = removed + 1
   else
     local at = tonumber(expires)
-    if at == nil or at < 0 then
+    if at == nil then
+      redis.call('ZREM', ikey, member)
+      redis.call('ZREM', ekey, member)
+      removed = removed + 1
+    elseif at < 0 then
       redis.call('ZREM', ekey, member)
     elseif at <= cutoff then
       redis.call('ZREM', ikey, member)
@@ -1166,19 +1227,33 @@ impl KvrocksKvProvider {
                     // write) — collect for opportunistic cleanup.
                     dead.push(member.clone());
                 } else {
-                    let entry = entry_from_fields(
+                    let entry = match entry_from_fields(
                         Some(Vec::new()),
                         fields.first().cloned().flatten(),
                         fields.get(1).cloned().flatten(),
-                    )?;
-                    if entry.expires_at_ms.is_some_and(|e| e <= now) {
-                        dead.push(member.clone());
-                    } else {
-                        rows.push(KvListRow {
+                    ) {
+                        Ok(entry) => Some(entry),
+                        // A malformed expiry or non-canonical metadata is
+                        // deterministic per-member corruption. Treat the
+                        // member like a dead one: failing the page here
+                        // would make the same member poison every
+                        // pagination that reaches it.
+                        Err(ProviderError::KvCorrupt) => {
+                            dead.push(member.clone());
+                            None
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    match entry {
+                        Some(entry) if entry.expires_at_ms.is_some_and(|e| e <= now) => {
+                            dead.push(member.clone());
+                        }
+                        Some(entry) => rows.push(KvListRow {
                             key: member.clone(),
                             metadata_json: entry.metadata_json,
                             expires_at_ms: entry.expires_at_ms,
-                        });
+                        }),
+                        None => {}
                     }
                 }
                 if dead.len() >= DEAD_FLUSH_CHUNK {
@@ -1257,11 +1332,21 @@ async fn flush_dead(provider: &KvrocksKvProvider, ikey: &str, dead: &mut Vec<Vec
     }
     let batch = std::mem::take(dead);
     let ikey = ikey.to_string();
-    let _: Result<usize, ProviderError> = provider
+    let eikey = expiry_index_for_index(&ikey);
+    let _: Result<(), ProviderError> = provider
         .run(false, move |mut conn| {
             let ikey = ikey.clone();
+            let eikey = eikey.clone();
             let batch = batch.clone();
-            async move { conn.zrem(&ikey, batch).await }
+            async move {
+                let mut pipe = redis::pipe();
+                pipe.atomic();
+                pipe.zrem(&ikey, &batch);
+                if let Some(eikey) = eikey {
+                    pipe.zrem(eikey, &batch);
+                }
+                pipe.query_async(&mut conn).await
+            }
         })
         .await;
 }
@@ -1296,6 +1381,37 @@ mod tests {
             Some("of:ke:t:n")
         );
         assert_eq!(expiry_index_for_index("of:ke:t:n"), None);
+    }
+
+    #[test]
+    fn migration_progress_is_bounded_and_clearable() {
+        let mut progress = SweepProgress::default();
+        for i in 0..MIGRATION_PROGRESS_CAP + 8 {
+            progress.record(&format!("of:kx:t:n{i:03}"), Some(vec![i as u8]));
+        }
+        assert_eq!(progress.cursors.len(), MIGRATION_PROGRESS_CAP);
+        assert!(
+            !progress.cursors.contains_key("of:kx:t:n000"),
+            "the least recently used cursor is evicted"
+        );
+        assert!(progress.cursors.contains_key(&format!(
+            "of:kx:t:n{:03}",
+            MIGRATION_PROGRESS_CAP + 7
+        )));
+
+        progress.record("of:kx:t:n900", Some(b"cursor".to_vec()));
+        let (_, cursor) = progress.lookup("of:kx:t:n900");
+        assert_eq!(cursor.as_deref(), Some(&b"cursor"[..]));
+        progress.clear("of:kx:t:n900");
+        let (_, cursor) = progress.lookup("of:kx:t:n900");
+        assert!(cursor.is_none());
+
+        progress.record("of:kx:t:done", None);
+        let (done, _) = progress.lookup("of:kx:t:done");
+        assert!(done, "a completed migration is reported complete");
+        progress.clear("of:kx:t:done");
+        let (done, _) = progress.lookup("of:kx:t:done");
+        assert!(!done, "purge clears stale completion state");
     }
 
     #[test]

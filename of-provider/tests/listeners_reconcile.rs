@@ -70,6 +70,68 @@ async fn reconcile_adds_and_removes_tenants() {
 }
 
 #[tokio::test]
+async fn reconcile_respawns_a_listener_whose_task_finished() {
+    let mut set = ListenerSet::new();
+    let spawns = Arc::new(Mutex::new(0usize));
+    let spawn = {
+        let spawns = spawns.clone();
+        move |_tenant: &str| {
+            let n = {
+                let mut spawns = spawns.lock().unwrap();
+                *spawns += 1;
+                *spawns
+            };
+            let (tx, mut rx) = watch::channel(false);
+            let task = tokio::spawn(async move {
+                if n == 1 {
+                    // A listener error/panic path ends the serve task
+                    // while the tenant remains desired.
+                    return Ok(());
+                }
+                let _ = rx.changed().await;
+                Ok(())
+            });
+            Ok((tx, task))
+        }
+    };
+
+    let (added, _, failed) = set.reconcile(&ids(&["t-live"]), &spawn, |_| {});
+    assert_eq!(added, ids(&["t-live"]));
+    assert!(failed.is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let (added, removed, failed) = set.reconcile(&ids(&["t-live"]), &spawn, |_| {});
+    assert_eq!(added, ids(&["t-live"]));
+    assert!(removed.is_empty() && failed.is_empty());
+    assert_eq!(*spawns.lock().unwrap(), 2, "the dead listener was replaced");
+    assert_eq!(set.tenants(), ids(&["t-live"]));
+    set.shutdown_all().await;
+}
+
+#[tokio::test]
+async fn reconcile_cleans_a_finished_listener_that_is_no_longer_wanted() {
+    let mut set = ListenerSet::new();
+    let spawn = |_tenant: &str| {
+        let (tx, _rx) = watch::channel(false);
+        let task = tokio::spawn(async move { Ok(()) });
+        Ok((tx, task))
+    };
+    let (added, _, failed) = set.reconcile(&ids(&["t-dead"]), &spawn, |_| {});
+    assert_eq!(added, ids(&["t-dead"]));
+    assert!(failed.is_empty());
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let cleaned = Arc::new(Mutex::new(Vec::<String>::new()));
+    let cl = cleaned.clone();
+    let (added, removed, failed) = set.reconcile(&ids(&[]), &spawn, move |t| {
+        cl.lock().unwrap().push(t.to_string());
+    });
+    assert!(added.is_empty() && failed.is_empty());
+    assert_eq!(removed, ids(&["t-dead"]));
+    assert_eq!(*cleaned.lock().unwrap(), vec!["t-dead".to_string()]);
+}
+
+#[tokio::test]
 async fn reconcile_isolates_bind_failures() {
     let bound = Arc::new(Mutex::new(HashSet::new()));
     let mut set = ListenerSet::new();

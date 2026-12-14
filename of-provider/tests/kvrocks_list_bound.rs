@@ -86,8 +86,38 @@ fn handle_command(
     args: &[Vec<u8>],
     next_batch: &AtomicUsize,
     scanned: &AtomicBool,
+    corrupt_page: bool,
 ) {
     let cmd = String::from_utf8_lossy(args.first().map_or(b"", |a| a)).to_ascii_uppercase();
+    if corrupt_page {
+        match cmd.as_str() {
+            "ZRANGEBYLEX" => {
+                write!(w, "*2\r\n").unwrap();
+                write_bulk(w, b"bad");
+                write_bulk(w, b"good");
+                return;
+            }
+            "HMGET" => {
+                write!(w, "*2\r\n").unwrap();
+                let key = args.get(1).map_or(&b""[..], |key| key.as_slice());
+                if key.ends_with(b"bad") {
+                    write_bulk(w, b"not-a-unix-ms");
+                    w.write_all(b"$-1\r\n").unwrap();
+                } else if key.ends_with(b"good") {
+                    write_bulk(w, b"-1");
+                    w.write_all(b"$-1\r\n").unwrap();
+                } else {
+                    w.write_all(b"$-1\r\n$-1\r\n").unwrap();
+                }
+                return;
+            }
+            "ZREM" => {
+                write!(w, ":{}\r\n", args.len().saturating_sub(2)).unwrap();
+                return;
+            }
+            _ => {}
+        }
+    }
     match cmd.as_str() {
         // One bounded index page: 128 ascending members, none of which
         // has an entry hash anymore (the following HMGETs return nils).
@@ -136,6 +166,10 @@ fn handle_command(
 }
 
 fn fake_redis() -> FakeRedis {
+    fake_redis_with_corrupt_page(false)
+}
+
+fn fake_redis_with_corrupt_page(corrupt_page: bool) -> FakeRedis {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let seen = Arc::new(Mutex::new(Vec::new()));
@@ -151,9 +185,40 @@ fn fake_redis() -> FakeRedis {
                 Err(_) => continue,
             };
             let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut in_multi = false;
+            let mut queued: Vec<Vec<Vec<u8>>> = Vec::new();
             while let Some(args) = read_command(&mut reader) {
                 seen2.lock().unwrap().push(args.clone());
-                handle_command(&mut stream, &args, &next_batch2, &scanned2);
+                let cmd = String::from_utf8_lossy(args.first().map_or(b"", |a| a))
+                    .to_ascii_uppercase();
+                if cmd == "MULTI" {
+                    in_multi = true;
+                    queued.clear();
+                    stream.write_all(b"+OK\r\n").unwrap();
+                    continue;
+                }
+                if cmd == "EXEC" {
+                    write!(stream, "*{}\r\n", queued.len()).unwrap();
+                    for queued_cmd in queued.drain(..) {
+                        let mut response = Vec::new();
+                        handle_command(
+                            &mut response,
+                            &queued_cmd,
+                            &next_batch2,
+                            &scanned2,
+                            corrupt_page,
+                        );
+                        stream.write_all(&response).unwrap();
+                    }
+                    in_multi = false;
+                    continue;
+                }
+                if in_multi {
+                    queued.push(args.clone());
+                    stream.write_all(b"+QUEUED\r\n").unwrap();
+                    continue;
+                }
+                handle_command(&mut stream, &args, &next_batch2, &scanned2, corrupt_page);
             }
         }
     });
@@ -270,4 +335,49 @@ async fn sweep_scans_one_index_and_runs_bounded_scripts() {
     assert_eq!(migrate[5], b"of:kv:team-1:ns-9f8e7d6c:");
     assert_eq!(migrate[7], b"8", "migration chunk is capped by sweepBatch");
     assert_eq!(migrate[8], b"-", "the first pass scans from the start");
+}
+
+#[tokio::test]
+async fn list_skips_a_corrupt_member_and_removes_it_from_both_indexes() {
+    let srv = fake_redis_with_corrupt_page(true);
+    let provider = provider_for(&srv).await;
+    let ctx = ctx_with_timeout(30_000);
+
+    let page = match provider.list(&ctx, "", None, 10).await {
+        Ok(page) => page,
+        Err(e) => {
+            let seen = srv.seen.lock().unwrap();
+            panic!("list failed with {e:?}; commands: {seen:?}");
+        }
+    };
+    assert_eq!(page.rows.len(), 1, "one corrupt member must not poison the page");
+    assert_eq!(page.rows[0].key, b"good");
+    assert!(page.complete);
+
+    let seen = srv.seen.lock().unwrap();
+    let zrem_keys: Vec<Vec<u8>> = seen
+        .iter()
+        .filter(|cmd| cmd.first().is_some_and(|a| a == b"ZREM"))
+        .filter_map(|cmd| cmd.get(1).cloned())
+        .collect();
+    assert!(
+        zrem_keys.contains(&b"of:kx:team-1:ns-9f8e7d6c".to_vec()),
+        "lex index cleanup missing: {zrem_keys:?}"
+    );
+    assert!(
+        zrem_keys.contains(&b"of:ke:team-1:ns-9f8e7d6c".to_vec()),
+        "expiry index cleanup missing: {zrem_keys:?}"
+    );
+
+    assert!(
+        seen.windows(4).any(|window| {
+            window[0].first().is_some_and(|a| a == b"MULTI")
+                && window[1].first().is_some_and(|a| a == b"ZREM")
+                && window[1].get(1).is_some_and(|a| a == b"of:kx:team-1:ns-9f8e7d6c")
+                && window[2].first().is_some_and(|a| a == b"ZREM")
+                && window[2].get(1).is_some_and(|a| a == b"of:ke:team-1:ns-9f8e7d6c")
+                && window[3].first().is_some_and(|a| a == b"EXEC")
+        }),
+        "both index removals are inside one MULTI/EXEC transaction"
+    );
 }
