@@ -761,7 +761,10 @@ fn claim_spool_files(inner: &AeInner, dir: &Path) -> Vec<(String, PathBuf)> {
 /// let one 21 MiB spool mint ~100k dirs (inode DoS) and break the
 /// `dt=*` glob contract. Events outside `now-MAX_AGE .. now+FUTURE_SKEW`
 /// fold into a single `dt=_invalid` partition — partitions are bounded
-/// and the data is preserved rather than dropped.
+/// and the data is preserved rather than dropped, up to the
+/// per-(tenant,dataset) `_invalid` byte cap in `flush_one_with_budget`
+/// (past the cap the lossy overflow contract applies) and the
+/// mtime-based `_invalid` sweep in `ae_retention`.
 const AE_MAX_AGE_DAYS: i64 = 92;
 const AE_FUTURE_SKEW_DAYS: i64 = 2;
 /// Defense-in-depth: even inside the window, distinct partitions per
@@ -788,6 +791,26 @@ fn partition_day(now: chrono::DateTime<chrono::Utc>, ts_ns: i64) -> String {
     } else {
         ts.format("%Y-%m-%d").to_string()
     }
+}
+
+/// Total bytes currently held in one `dt=_invalid` partition dir.
+/// Missing/unreadable dirs count as empty; individual unreadable
+/// entries are skipped (the cap is a backstop, retention is the
+/// primary bound).
+fn invalid_part_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .fold(0u64, u64::saturating_add)
+}
+
+fn invalid_over_cap(existing_bytes: u64, cap_bytes: u64) -> bool {
+    existing_bytes >= cap_bytes
 }
 
 /// Convert one claimed spool file into per-day Parquet part files.
@@ -884,12 +907,54 @@ fn flush_one_with_budget(
             .join(dataset)
             .join(format!("dt={day}"));
         of_securefs::ensure_private_dir(&out_dir)?;
+        // `dt=_invalid` is retention-exempt by day name, so it needs
+        // its own bound or out-of-window events accumulate forever:
+        // cap the partition per (tenant,dataset) at the spool cap —
+        // past it the lossy overflow contract applies (observable
+        // metric, claim still settles). Retention additionally
+        // sweeps aged `_invalid` parts by mtime (ae_retention).
+        let mut invalid_bytes: Option<u64> =
+            (day == "_invalid").then(|| invalid_part_bytes(&out_dir));
+        let mut invalid_logged = false;
         // Content-derived name → a crashed/repeated flush of the SAME
         // bytes lands on the same part files (idempotent rewrite).
         for (i, chunk) in events.chunks(MAX_ROWS_PER_PART).enumerate() {
-            written += chunk.len();
             let part = out_dir.join(format!("part-{}-{i}.parquet", hex::encode(&digest[..8])));
+            if let Some(existing) = invalid_bytes.as_mut() {
+                if let Ok(m) = std::fs::symlink_metadata(&part) {
+                    if m.is_file() {
+                        // A retried flush rewrites this same
+                        // content-derived name; the seeded total already
+                        // counts the old copy, so don't double-count it
+                        // past the rewrite below.
+                        *existing = existing.saturating_sub(m.len());
+                    }
+                }
+            }
+            if let Some(existing) = invalid_bytes {
+                if invalid_over_cap(existing, inner.limits.max_spool_bytes) {
+                    crate::metrics::registry().inc(
+                        "of_host_ae_invalid_overflow_total",
+                        &[("tenant", tenant), ("dataset", dataset)],
+                        chunk.len() as f64,
+                    );
+                    metric_err(tenant, "overflow");
+                    if !invalid_logged {
+                        invalid_logged = true;
+                        tracing::warn!(%tenant, %dataset,
+                            existing_bytes = existing,
+                            cap_bytes = inner.limits.max_spool_bytes,
+                            "ae dt=_invalid partition at cap; dropping out-of-window events");
+                    }
+                    continue;
+                }
+            }
             write_parquet(&part, tenant, dataset, chunk)?;
+            written += chunk.len();
+            if let Some(existing) = invalid_bytes.as_mut() {
+                let part_len = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+                *existing = existing.saturating_add(part_len);
+            }
             crate::metrics::registry().inc(
                 "of_host_ae_parquet_files_total",
                 &[("tenant", tenant), ("dataset", dataset)],
@@ -1009,7 +1074,7 @@ fn write_parquet(
     let batch = arrow::record_batch::RecordBatch::try_new(schema.clone(), cols)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
     let tmp = path.with_extension("part");
-    {
+    let write_result = (|| -> std::io::Result<()> {
         let file = std::fs::File::create(&tmp)?;
         let props = parquet::file::properties::WriterProperties::builder()
             .set_compression(parquet::basic::Compression::ZSTD(
@@ -1018,11 +1083,32 @@ fn write_parquet(
             .build();
         let mut w = parquet::arrow::ArrowWriter::try_new(file, schema, Some(props))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        // `close` finishes (and drops) the underlying file, so fsync
+        // through a fresh handle on the temp path BEFORE the rename:
+        // a crash must never leave a torn part at the final name —
+        // AE sync head-then-upload would trust it forever, and the
+        // spool claim is already deleted by the time this runs.
         w.write(&batch)
             .and_then(|_| w.close())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))?;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&tmp)?
+            .sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, path)?;
+    write_result?;
+    // Sync the parent directory so the rename itself is durable.
+    // (An empty parent means the current directory — nothing to sync.)
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::File::open(parent)?.sync_all()?;
+        }
+    }
     Ok(())
 }
 
@@ -1210,6 +1296,50 @@ mod tests {
                 .unwrap();
         let batch = reader.next().unwrap().unwrap();
         assert_eq!(batch.num_rows(), 2);
+    }
+
+    /// `dt=_invalid` output is byte-capped per (tenant,dataset) at
+    /// the spool cap: with the partition already over cap, an
+    /// out-of-window event is dropped (lossy overflow) instead of
+    /// minting another part file.
+    #[test]
+    fn invalid_partition_cap_drops_overflow_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = AeService::new(
+            None,
+            dir.path().join("ae"),
+            AeLimits {
+                max_body_bytes: 1 << 20,
+                max_spool_bytes: 1 << 20,
+                flush_interval: std::time::Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+        // Pre-seed the _invalid partition past the 1 MiB cap.
+        let seg = of_securefs::segment_encode("t1");
+        let invalid_dir = dir
+            .path()
+            .join("ae/out")
+            .join(&seg)
+            .join("weather/dt=_invalid");
+        of_securefs::ensure_private_dir(&invalid_dir).unwrap();
+        let seed = invalid_dir.join("part-seed-0.parquet");
+        std::fs::write(&seed, vec![b'x'; (1 << 20) + 1]).unwrap();
+
+        let mut ev = event_json();
+        ev["timestamp"] = serde_json::json!(1_700_000_000_000_000_000i64);
+        let body = serde_json::to_vec(&ev).unwrap();
+        append(&svc.inner, "t1", "weather", &body).unwrap();
+        flush_all(&svc.inner);
+
+        let parts: Vec<_> = std::fs::read_dir(&invalid_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(parts, vec!["part-seed-0.parquet".to_string()]);
+        assert!(invalid_over_cap((1 << 20) + 1, 1 << 20));
+        assert!(!invalid_over_cap(0, 1 << 20));
     }
 
     fn flushed_blob1_values(data_root: &Path, tenant: &str, dataset: &str) -> Vec<String> {

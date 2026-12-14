@@ -50,6 +50,12 @@ const MAX_TRIGGER_BODY: usize = 4 * 1024;
 /// Upstream (facade socket) timeout for the scheduled call — ~CF's
 /// cron wall limit; the facade's own scheduled() await is the budget.
 const DISPATCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bound on the facade's reply body — the real reply is a small JSON
+/// `{delivered,outcome,noRetry}` object, so a body past this cap is a
+/// broken or hostile tenant socket, not a larger answer. The 30s
+/// dispatch timeout bounds time, not bytes; without this cap a
+/// streaming facade body would be buffered whole into host memory.
+const MAX_FACADE_RESPONSE_BYTES: usize = 64 * 1024;
 /// CR1-r2: upper bound on a single request's fence advance. The
 /// `leaseEpoch` value arrives over the trusted loopback channel, but a
 /// confused peer could still send `u64::MAX` and permanently fence
@@ -425,6 +431,8 @@ async fn trigger(
         }
     };
 
+    let log_tenant = body.tenant_id.clone();
+    let log_worker = body.worker_id.clone();
     let dispatched = tokio::time::timeout(DISPATCH_TIMEOUT, async move {
         let io = endpoint.connect().await.map_err(|_| ())?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake::<
@@ -439,7 +447,25 @@ async fn trigger(
         sender.ready().await.map_err(|_| ())?;
         let resp = sender.send_request(req).await.map_err(|_| ())?;
         let status = resp.status();
-        let bytes = resp.into_body().collect().await.map_err(|_| ())?.to_bytes();
+        // Bounded collect: an oversized facade body is a delivery
+        // failure (the `_` arm below), never buffered whole.
+        let bytes = http_body_util::Limited::new(resp.into_body(), MAX_FACADE_RESPONSE_BYTES)
+            .collect()
+            .await
+            .map_err(|e| {
+                if e.downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some()
+                {
+                    tracing::warn!(
+                        tenant = %log_tenant,
+                        worker = %log_worker,
+                        cap = MAX_FACADE_RESPONSE_BYTES,
+                        "cron facade response exceeded the byte cap; treating as delivery failure"
+                    );
+                }
+                ()
+            })?
+            .to_bytes();
         let json: Option<serde_json::Value> = serde_json::from_slice(&bytes).ok();
         // Honesty: `delivered:true` ONLY when the facade reports
         // outcome:"ok" — workerd resolves scheduled() with

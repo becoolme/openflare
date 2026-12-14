@@ -33,22 +33,25 @@ pub struct AeSync {
 
 /// One pass over the tree, exposed for tests. Returns `(uploaded, errors, scanned)`.
 pub async fn sync_pass(sync: &mut AeSync) -> (u64, u64, u64) {
+    // Prune history: retention deletes expired local partitions
+    // without telling this process, so entries for files that no
+    // longer exist are dead weight — memory and the per-pass walk
+    // would otherwise grow with every part ever uploaded.
+    sync.synced
+        .retain(|p| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
+    // Collect at most MAX_FILES_PER_PASS *unsynced* candidates: the
+    // budget counts candidates actually examined, not total history,
+    // so a large synced prefix cannot starve new parts.
     let mut candidates: Vec<PathBuf> = Vec::new();
-    collect_parts(
+    collect_unsynced_parts(
         &sync.out_root,
-        &sync.out_root,
+        &sync.synced,
         &mut candidates,
-        MAX_FILES_PER_PASS + sync.synced.len(),
+        MAX_FILES_PER_PASS,
     );
     let (mut uploaded, mut errors, mut scanned) = (0u64, 0u64, 0u64);
     for path in candidates {
-        if sync.synced.contains(&path) {
-            continue;
-        }
         scanned += 1;
-        if scanned > MAX_FILES_PER_PASS as u64 {
-            break;
-        }
         let Some(key) = object_key(&sync.out_root, &path) else {
             continue;
         };
@@ -68,10 +71,19 @@ pub async fn sync_pass(sync: &mut AeSync) -> (u64, u64, u64) {
     (uploaded, errors, scanned)
 }
 
-/// Depth-first bounded collection of `part-*.parquet` files. Never follows
-/// symlinks out of the tree (the flush writes real files only; a symlinked
-/// part is operator interference — skip it closed).
-fn collect_parts(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, cap: usize) {
+/// Depth-first collection of not-yet-synced `part-*.parquet` files,
+/// stopping once `cap` candidates are collected. Already-synced files
+/// are skipped during the walk (counted nowhere), so the walk cost is
+/// bounded by the live tree, not by cumulative upload history.
+/// Never follows symlinks out of the tree (the flush writes real
+/// files only; a symlinked part is operator interference — skip it
+/// closed).
+fn collect_unsynced_parts(
+    dir: &Path,
+    synced: &HashSet<PathBuf>,
+    out: &mut Vec<PathBuf>,
+    cap: usize,
+) {
     if out.len() >= cap {
         return;
     }
@@ -87,10 +99,11 @@ fn collect_parts(root: &Path, dir: &Path, out: &mut Vec<PathBuf>, cap: usize) {
             continue;
         };
         if meta.is_dir() {
-            collect_parts(root, &path, out, cap);
+            collect_unsynced_parts(&path, synced, out, cap);
         } else if meta.is_file()
             && entry.file_name().to_string_lossy().starts_with("part-")
             && entry.file_name().to_string_lossy().ends_with(".parquet")
+            && !synced.contains(&path)
         {
             out.push(path);
         }
@@ -222,6 +235,49 @@ mod tests {
         std::fs::write(day.join("part-abcd1234-1.parquet"), b"more").unwrap();
         let (uploaded, errors, _) = sync_pass(&mut fresh).await;
         assert_eq!((uploaded, errors), (1, 0));
+    }
+
+    /// Retention deletes local parts without telling the sync loop:
+    /// the next pass must forget the vanished path (bounded memory),
+    /// and a large synced history must not starve a new part past
+    /// `MAX_FILES_PER_PASS`.
+    #[tokio::test]
+    async fn pass_prunes_vanished_synced_paths_and_finds_new_parts() {
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let tmp = tempfile::tempdir().unwrap();
+        let day = tmp.path().join("out/segX/weather/dt=2026-01-02");
+        std::fs::create_dir_all(&day).unwrap();
+        // More parts than one pass may upload.
+        let total = MAX_FILES_PER_PASS + 6;
+        for i in 0..total {
+            std::fs::write(day.join(format!("part-{i:04}-0.parquet")), b"x").unwrap();
+        }
+        let mut sync = AeSync::new(store.clone(), tmp.path());
+        // Drain the backlog over successive passes.
+        for _ in 0..10 {
+            let (uploaded, errors, _) = sync_pass(&mut sync).await;
+            assert_eq!(errors, 0);
+            if uploaded == 0 {
+                break;
+            }
+        }
+        assert_eq!(sync.synced.len(), total, "all parts synced");
+
+        // A part arriving after the backlog must be found immediately,
+        // not crowded out by the synced history.
+        let late = day.join("part-late-0.parquet");
+        std::fs::write(&late, b"late").unwrap();
+        let (uploaded, errors, scanned) = sync_pass(&mut sync).await;
+        assert_eq!((uploaded, errors, scanned), (1, 0, 1));
+
+        // Retention removes two synced parts locally; the next pass
+        // prunes exactly those entries from the in-memory set.
+        std::fs::remove_file(day.join("part-0000-0.parquet")).unwrap();
+        std::fs::remove_file(&late).unwrap();
+        let _ = sync_pass(&mut sync).await;
+        assert_eq!(sync.synced.len(), total - 1);
+        assert!(!sync.synced.contains(&day.join("part-0000-0.parquet")));
+        assert!(!sync.synced.contains(&late));
     }
 
     #[tokio::test]

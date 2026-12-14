@@ -818,6 +818,39 @@ pub fn atomic_write_ephemeral(path: &Path, bytes: &[u8], mode: u32) -> io::Resul
     write_replace(path, bytes, mode, false)
 }
 
+/// [`atomic_write`] that skips the rewrite when the destination is
+/// already a regular file with exactly `bytes` and `mode`.
+///
+/// Reconcile loops that re-derive the same content on every tick
+/// (container tenant descriptors, registry credential files) would
+/// otherwise pay two fsyncs per file per tick for bytes nobody
+/// changed. The comparison is bounded by the length check first: a
+/// size mismatch never reads the file, and a matching read is capped
+/// at `bytes.len() + 1`. A symlink, directory, wrong mode, changed
+/// content, or unreadable file all fall through to [`atomic_write`],
+/// so a tampered or drifted destination is always repaired. Like
+/// `atomic_write`, this is not a read-modify-write guard against a
+/// concurrent writer racing the same path.
+pub fn atomic_write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_file()
+            && meta.len() as usize == bytes.len()
+            && meta.permissions().mode() & 0o777 == mode & 0o777
+        {
+            let mut existing = Vec::with_capacity(bytes.len());
+            let read_ok = std::fs::File::open(path)
+                .and_then(|f| f.take(bytes.len() as u64 + 1).read_to_end(&mut existing))
+                .is_ok();
+            if read_ok && existing.as_slice() == bytes {
+                return Ok(());
+            }
+        }
+    }
+    atomic_write(path, bytes, mode)
+}
+
 fn write_replace(path: &Path, bytes: &[u8], mode: u32, durable: bool) -> io::Result<()> {
     use std::io::Write;
     let dir = path.parent().ok_or_else(|| {
@@ -1409,6 +1442,36 @@ mod tests {
         atomic_write(&target, b"a", 0o600).unwrap();
         atomic_write(&target, b"b", 0o600).unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"b");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `atomic_write_if_changed`: identical bytes+mode keep the same
+    /// inode (no rename, hence no fsync pair); changed bytes or a
+    /// drifted mode rewrite through the durable path.
+    #[test]
+    fn atomic_write_if_changed_skips_identical_rewrites() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = unique_test_dir("atomic-if-changed");
+        ensure_secure_dir(&dir).unwrap();
+        let target = dir.join("doc");
+        atomic_write_if_changed(&target, b"one", 0o600).unwrap();
+        let ino = std::fs::metadata(&target).unwrap().ino();
+        atomic_write_if_changed(&target, b"one", 0o600).unwrap();
+        assert_eq!(
+            std::fs::metadata(&target).unwrap().ino(),
+            ino,
+            "identical rewrite must not replace the file"
+        );
+        // Changed bytes rewrite.
+        atomic_write_if_changed(&target, b"two", 0o600).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
+        assert_ne!(std::fs::metadata(&target).unwrap().ino(), ino);
+        // Mode drift rewrites and restores the requested mode.
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+        atomic_write_if_changed(&target, b"two", 0o600).unwrap();
+        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read(&target).unwrap(), b"two");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

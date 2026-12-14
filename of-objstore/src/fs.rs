@@ -271,9 +271,11 @@ impl FsStore {
                             truncated = true;
                             break 'walk;
                         }
+                        let meta = std::fs::metadata(&path).ok();
                         entries.push(ListEntry {
                             key,
-                            size: std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+                            size: meta.as_ref().map(|m| m.len()).unwrap_or(0),
+                            last_modified: meta.and_then(|m| m.modified().ok()),
                         });
                     }
                 }

@@ -48,6 +48,11 @@ pub struct StoredObject {
 pub struct ListEntry {
     pub key: String,
     pub size: u64,
+    /// Backend-reported last-modification time, when the backend
+    /// exposes one (fs mtime, memory put time, S3 `LastModified`).
+    /// `None` means the age of the object is unknown — callers must
+    /// not treat it as old (or new) for age-based deletion.
+    pub last_modified: Option<std::time::SystemTime>,
 }
 
 /// `list` result (RV-R8 #7): the implementation's internal pagination has an upper bound, and `truncated == true`

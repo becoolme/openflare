@@ -7,9 +7,16 @@
 //! configured retention window, locally and in the store.
 //!
 //! Fail-closed rules:
-//! - Only well-formed `dt=YYYY-MM-DD` names are eligible. `dt=_invalid`
-//!   (the out-of-window fold-in partition) and anything unparseable is
-//!   NEVER auto-deleted — it is operator-managed.
+//! - Only well-formed `dt=YYYY-MM-DD` names are eligible by day name,
+//!   and anything unparseable is NEVER auto-deleted.
+//! - `dt=_invalid` (the out-of-window fold-in partition) has no
+//!   meaningful day, so its part files are eligible individually by
+//!   age: a part whose modification time (local mtime, or the store's
+//!   `last_modified` when the backend reports one) is strictly older
+//!   than the retention cutoff instant is deleted. Unknown-age store
+//!   objects are never deleted on age grounds. The flush path ALSO
+//!   byte-caps `_invalid` output per (tenant,dataset) (see `ae.rs`),
+//!   so growth is bounded even inside the retention window.
 //! - Day strings are zero-padded, so lexicographic order is
 //!   chronological order; comparisons still go through a strict date
 //!   parse (defense in depth).
@@ -30,8 +37,13 @@ pub const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3
 /// Bounded deletion work per sweep pass; the next pass continues.
 pub const MAX_DELETE_PER_SWEEP: u64 = 10_000;
 
+/// The out-of-window fold-in partition name.
+pub const INVALID_PARTITION: &str = "dt=_invalid";
+
 /// Parse a `dt=YYYY-MM-DD` partition directory name strictly.
-/// Anything else — including `dt=_invalid` — is ineligible (None).
+/// Anything else — including `dt=_invalid` — is ineligible by day
+/// name (`_invalid` is swept per-file by age in `sweep_local` /
+/// `sweep_store`, never by name).
 pub fn parse_partition_day(name: &str) -> Option<NaiveDate> {
     let rest = name.strip_prefix("dt=")?;
     // Exact shape: zero-padded %Y-%m-%d, nothing more.
@@ -65,9 +77,65 @@ fn expired(name: &str, cutoff: NaiveDate) -> bool {
         .unwrap_or(false)
 }
 
+/// The cutoff as an instant: midnight UTC at the start of the cutoff
+/// day. `_invalid` parts modified strictly before this are aged out.
+fn cutoff_instant(cutoff: NaiveDate) -> std::time::SystemTime {
+    let secs = cutoff
+        .and_hms_opt(0, 0, 0)
+        .map(|dt| dt.and_utc().timestamp())
+        .unwrap_or(0);
+    if secs >= 0 {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
+    } else {
+        std::time::SystemTime::UNIX_EPOCH - std::time::Duration::from_secs(secs.unsigned_abs())
+    }
+}
+
+fn aged_out(modified: Option<std::time::SystemTime>, cutoff: std::time::SystemTime) -> bool {
+    modified.is_some_and(|t| t < cutoff)
+}
+
+/// Delete aged-out part FILES inside one `dt=_invalid` directory.
+/// The directory itself is removed only once it is empty; subdirs are
+/// never recursed into.
+fn sweep_invalid_local(dir: &Path, cutoff: std::time::SystemTime, stats: &mut SweepStats) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if stats.deleted >= MAX_DELETE_PER_SWEEP {
+            return;
+        }
+        let meta = entry.metadata().ok();
+        let is_file = meta.as_ref().is_some_and(|m| m.is_file());
+        let modified = meta.and_then(|m| m.modified().ok());
+        if !is_file || !aged_out(modified, cutoff) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => {
+                stats.deleted += 1;
+                crate::metrics::registry().inc(
+                    "of_host_ae_retention_deleted_total",
+                    &[("location", "local")],
+                    1.0,
+                );
+            }
+            Err(e) => {
+                stats.errors += 1;
+                tracing::warn!(path = %entry.path().display(), %e, "ae retention _invalid delete failed");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
 /// Delete expired day partitions under `<ae_root>/out/<seg>/<dataset>/dt=*`.
+/// `dt=_invalid` partitions lose only their aged-out part files (see
+/// [`sweep_invalid_local`]).
 pub fn sweep_local(ae_root: &Path, cutoff: NaiveDate) -> SweepStats {
     let mut stats = SweepStats::default();
+    let cutoff_ts = cutoff_instant(cutoff);
     let out = ae_root.join("out");
     let Ok(segs) = std::fs::read_dir(&out) else {
         return stats; // no output tree yet — nothing to do
@@ -84,6 +152,10 @@ pub fn sweep_local(ae_root: &Path, cutoff: NaiveDate) -> SweepStats {
                 let name = day.file_name();
                 let Some(name) = name.to_str() else { continue };
                 stats.scanned += 1;
+                if name == INVALID_PARTITION {
+                    sweep_invalid_local(day.path().as_path(), cutoff_ts, &mut stats);
+                    continue;
+                }
                 if !expired(name, cutoff) {
                     continue;
                 }
@@ -123,6 +195,7 @@ pub async fn sweep_store(
     cutoff: NaiveDate,
 ) -> SweepStats {
     let mut stats = SweepStats::default();
+    let cutoff_ts = cutoff_instant(cutoff);
     let mut cursor: Option<String> = None;
     loop {
         let page = match store.list_after("ae/", cursor.as_deref()).await {
@@ -139,7 +212,10 @@ pub async fn sweep_store(
             let Some(seg) = day_segment_of(&entry.key) else {
                 continue;
             };
-            if !expired(seg, cutoff) {
+            // `_invalid` objects age out by backend-reported
+            // last-modification; unknown age (`None`) never deletes.
+            let aged_invalid = seg == INVALID_PARTITION && aged_out(entry.last_modified, cutoff_ts);
+            if !expired(seg, cutoff) && !aged_invalid {
                 continue;
             }
             if stats.deleted >= MAX_DELETE_PER_SWEEP {
@@ -295,6 +371,69 @@ mod tests {
         for gone in ["dt=2025-11-01", "dt=2025-11-09"] {
             assert!(!base.join(gone).exists(), "{gone} must be deleted");
         }
+    }
+
+    fn systime_of(d: NaiveDate) -> std::time::SystemTime {
+        let secs = d.and_hms_opt(0, 0, 0).unwrap().and_utc().timestamp();
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs as u64)
+    }
+
+    fn set_mtime(path: &Path, t: std::time::SystemTime) {
+        let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        f.set_times(std::fs::FileTimes::new().set_modified(t))
+            .unwrap();
+    }
+
+    /// `_invalid` parts age out by mtime individually: an old part is
+    /// deleted while a fresh sibling survives, and a malformed
+    /// partition name is still never touched even when old.
+    #[test]
+    fn local_sweep_ages_out_old_invalid_parts_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let seg = of_securefs::segment_encode("t1");
+        let base = dir.path().join("out").join(&seg).join("weather");
+        // Cutoff 2025-11-10; old = 2025-11-09 midnight (strictly before).
+        let old_t = systime_of(day("2025-11-09"));
+        let invalid = base.join("dt=_invalid");
+        std::fs::create_dir_all(&invalid).unwrap();
+        let old_part = invalid.join("part-old-0.parquet");
+        let fresh_part = invalid.join("part-fresh-0.parquet");
+        std::fs::write(&old_part, b"old").unwrap();
+        std::fs::write(&fresh_part, b"fresh").unwrap();
+        set_mtime(&old_part, old_t);
+        let garbage = base.join("dt=garbage");
+        std::fs::create_dir_all(&garbage).unwrap();
+        let garbage_part = garbage.join("part-x.parquet");
+        std::fs::write(&garbage_part, b"x").unwrap();
+        set_mtime(&garbage_part, old_t);
+
+        let stats = sweep_local(dir.path(), day("2025-11-10"));
+        assert_eq!(stats.errors, 0);
+        assert_eq!(stats.deleted, 1, "only the aged _invalid part");
+        assert!(!old_part.exists(), "aged _invalid part deleted");
+        assert!(fresh_part.exists(), "fresh _invalid part survives");
+        assert!(garbage_part.exists(), "malformed partition never swept");
+    }
+
+    /// Store side: `_invalid` keys age out by `last_modified`; a fresh
+    /// `_invalid` key and the existing daily rules are unaffected.
+    #[tokio::test]
+    async fn store_sweep_ages_out_old_invalid_keys() {
+        let mem = Arc::new(of_objstore::MemoryStore::new());
+        let store: Arc<dyn of_objstore::ObjectStore> = mem.clone();
+        let seg = of_securefs::segment_encode("t1");
+        let old_key = format!("ae/{seg}/weather/dt=_invalid/part-old.parquet");
+        let fresh_key = format!("ae/{seg}/weather/dt=_invalid/part-fresh.parquet");
+        store.put(&old_key, b"old").await.unwrap();
+        store.put(&fresh_key, b"fresh").await.unwrap();
+        mem.set_last_modified_for_test(&old_key, systime_of(day("2025-11-09")));
+        mem.set_last_modified_for_test(&fresh_key, systime_of(day("2025-11-10")));
+
+        let stats = sweep_store(&store, day("2025-11-10")).await;
+        assert_eq!(stats.errors, 0);
+        assert_eq!(stats.deleted, 1, "only the aged _invalid key");
+        assert!(store.head(&old_key).await.unwrap().is_none());
+        assert!(store.head(&fresh_key).await.unwrap().is_some());
     }
 
     #[tokio::test]

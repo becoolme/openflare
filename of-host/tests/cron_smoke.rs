@@ -922,6 +922,78 @@ async fn cron_trigger_timeout_reports_failure() {
     );
 }
 
+/// The facade reply body is capped: a broken/hostile tenant socket
+/// that streams an oversized (but otherwise "delivered" looking)
+/// JSON body must surface as a failed delivery, not be buffered
+/// whole into host memory and trusted.
+#[tokio::test]
+async fn cron_trigger_oversize_facade_body_reports_failure() {
+    use std::io::{Read, Write};
+    let pad = "x".repeat(70_000);
+    let payload = format!(r#"{{"delivered":true,"outcome":"ok","pad":"{pad}"}}"#);
+    let response = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+        payload.len(),
+        payload
+    );
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        buf.extend_from_slice(&chunk[..n]);
+                        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                            break;
+                        }
+                    }
+                }
+            }
+            let _ = stream.write_all(response.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    let registry = of_host::supervisor::TenantRegistry::new();
+    let runtime = registry.get_or_create("t");
+    runtime.test_install_cron(BTreeMap::from([(
+        "w1".to_string(),
+        of_host::endpoint::WorkerEndpoint::Tcp(format!("127.0.0.1:{port}").parse().unwrap()),
+    )]));
+    let app = of_host::cron_trigger::router(registry);
+    let trig = serde_json::json!({
+        "tenantId": "t",
+        "workerId": "w1",
+        "versionId": "v1",
+        "scheduleId": "s1",
+        "scheduledTime": "2026-01-01T00:00:00Z",
+        "cron": "* * * * *",
+        "leaseEpoch": 0,
+    })
+    .to_string();
+    let res = app
+        .oneshot(
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/cron/trigger")
+                .header("content-type", "application/json")
+                .header("x-of-cron-idempotency-key", "w1:v1:s1:2026-01-01T00:00:00Z")
+                .body(axum::body::Body::from(trig))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 502, "oversize facade body must fail delivery");
+    let body = axum::body::to_bytes(res.into_body(), 8192).await.unwrap();
+    let j: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(j["delivered"], false, "{j}");
+    assert_eq!(j["error"]["code"], "OF_CRON_DELIVERY_FAILED", "{j}");
+}
+
 /// CR1-f: stub-mode parity — the stub binds `sock-cron-<id>` like any
 /// declared socket and answers the facade contract
 /// (`{delivered:true,outcome:"ok"}`) while recording the dispatch to

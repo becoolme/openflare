@@ -217,7 +217,8 @@ impl ContainerProvisioner {
 
         let lease_holder_path = self.descriptor_dir.join("lease-holder");
         if let Some(holder) = &self.lease_holder {
-            of_securefs::atomic_write(&lease_holder_path, holder.as_bytes(), 0o600)?;
+            // Unchanged ticks must not pay the fsync pair per file.
+            of_securefs::atomic_write_if_changed(&lease_holder_path, holder.as_bytes(), 0o600)?;
         } else if lease_holder_path.exists() {
             std::fs::remove_file(&lease_holder_path)?;
         }
@@ -286,7 +287,10 @@ impl ContainerProvisioner {
             });
             let bytes = serde_json::to_vec(&body)
                 .map_err(|error| io::Error::other(format!("descriptor encode: {error}")))?;
-            of_securefs::atomic_write(
+            // Skip the durable rewrite when the descriptor on disk is
+            // already byte-identical — reconcile runs on every poll
+            // tick, snapshot revision unchanged or not.
+            of_securefs::atomic_write_if_changed(
                 &self.descriptor_dir.join(format!("{encoded}.json")),
                 &bytes,
                 0o600,
@@ -968,6 +972,52 @@ mod tests {
         assert!(report.rejected.is_empty());
         assert!(!descriptor_path.exists());
         assert!(!secret_path.exists());
+    }
+
+    /// Reconcile runs on every poll tick: an unchanged desired state
+    /// must not rewrite (and fsync) the descriptor or lease-holder,
+    /// while drifted on-disk content is repaired on the next pass.
+    #[test]
+    fn reconcile_skips_unchanged_descriptor_and_lease_writes() {
+        use std::os::unix::fs::MetadataExt;
+        let root = of_securefs::ShortRoot::new("of-cprov-skip").unwrap();
+        let provisioner = ContainerProvisioner::new(root.path().join("d"), root.path().join("s"))
+            .with_lease_holder("cell:pod:1:abc")
+            .unwrap()
+            .with_deprovision_grace(Duration::ZERO);
+        let input = desired(vec![anonymous_container(format!(
+            "registry.example/app@{}",
+            digest('a')
+        ))]);
+        provisioner.reconcile(&input).unwrap();
+        let encoded = of_securefs::segment_encode("tenant:alpha");
+        let descriptor_path = provisioner.descriptor_dir.join(format!("{encoded}.json"));
+        let lease_path = provisioner.descriptor_dir.join("lease-holder");
+        let descriptor_ino = std::fs::metadata(&descriptor_path).unwrap().ino();
+        let lease_ino = std::fs::metadata(&lease_path).unwrap().ino();
+        let descriptor_bytes = std::fs::read(&descriptor_path).unwrap();
+
+        provisioner.reconcile(&input).unwrap();
+        assert_eq!(
+            std::fs::metadata(&descriptor_path).unwrap().ino(),
+            descriptor_ino,
+            "unchanged descriptor must not be rewritten"
+        );
+        assert_eq!(
+            std::fs::metadata(&lease_path).unwrap().ino(),
+            lease_ino,
+            "unchanged lease-holder must not be rewritten"
+        );
+
+        // Drifted content is detected and repaired.
+        std::fs::write(&descriptor_path, b"tampered").unwrap();
+        provisioner.reconcile(&input).unwrap();
+        assert_eq!(std::fs::read(&descriptor_path).unwrap(), descriptor_bytes);
+        assert_ne!(
+            std::fs::metadata(&descriptor_path).unwrap().ino(),
+            descriptor_ino,
+            "repaired descriptor must be a fresh atomic write"
+        );
     }
 
     fn write_registry_artifact(path: &std::path::Path, repository_prefix: &str) {
