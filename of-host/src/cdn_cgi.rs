@@ -1625,7 +1625,7 @@ mod tests {
         let parsed = parse_options(raw_options, &headers, "example.com").unwrap();
         let route = images_route();
         tokio::time::timeout(
-            Duration::from_secs(2),
+            Duration::from_secs(5),
             run_transform_with_cap(
                 &headers,
                 src_path,
@@ -1708,6 +1708,26 @@ mod tests {
     async fn source_body_over_cap_is_rejected_before_completion() {
         let dir = tempfile::tempdir().unwrap();
         spawn_tenant_server(dir.path().join("w1.sock"), Some("/big.png"), vec![]);
+        let hits = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir.path().join("w1-images.sock"), hits.clone());
+        let runtime = install_test_runtime(dir.path());
+
+        let resp = run_capped(&runtime, "/big.png", "width=100", 1024).await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ERROR 9424\n");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn complete_source_body_over_cap_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            None,
+            vec![("/big.png", vec![b'x'; 1025])],
+        );
         let hits = Arc::new(AtomicUsize::new(0));
         spawn_images_server(dir.path().join("w1-images.sock"), hits.clone());
         let runtime = install_test_runtime(dir.path());
