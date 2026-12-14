@@ -293,7 +293,8 @@ struct DirFd(libc::c_int);
 
 impl DirFd {
     /// Open the walk root: `/` for an absolute path, the current directory
-    /// for a relative one. Neither can be an attacker-planted link.
+    /// for a relative one. The current directory is itself an ancestor of a
+    /// relative path, so the caller validates it like every other ancestor.
     fn open_base(absolute: bool) -> io::Result<Self> {
         let name: &[u8] = if absolute { b"/\0" } else { b".\0" };
         // SAFETY: `name` is NUL-terminated, the flags are valid for open(2),
@@ -516,6 +517,20 @@ fn open_dir_chain(path: &Path, create_mode: Option<libc::mode_t>) -> io::Result<
     if path.as_os_str().is_empty() {
         return Err(invalid_input("path is empty"));
     }
+    let fd = DirFd::open_base(path.is_absolute())?;
+    open_dir_chain_from(fd, path, create_mode)
+}
+
+/// [`open_dir_chain`] from an already opened base directory. Splitting the
+/// base out keeps the walk testable without changing the process cwd; the
+/// base is the first ancestor of a relative path and must satisfy the same
+/// replacement rules as every component below it.
+fn open_dir_chain_from(
+    mut fd: DirFd,
+    path: &Path,
+    create_mode: Option<libc::mode_t>,
+) -> io::Result<DirFd> {
+    ensure_safe_ancestor(&fd)?;
     let mut names: Vec<std::ffi::OsString> = Vec::new();
     for component in path.components() {
         match component {
@@ -524,7 +539,6 @@ fn open_dir_chain(path: &Path, create_mode: Option<libc::mode_t>) -> io::Result<
             Component::Normal(name) => names.push(name.to_os_string()),
         }
     }
-    let mut fd = DirFd::open_base(path.is_absolute())?;
     let last = names.len().saturating_sub(1);
     for (index, name) in names.iter().enumerate() {
         let leaf = index == last;
@@ -944,6 +958,47 @@ mod tests {
             }
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// A relative path starts inside the process cwd, so that directory is
+    /// part of the ancestor chain even though it is not one of the path's
+    /// lexical components. Exercise the walk from an explicit base fd rather
+    /// than changing the process-wide cwd in a parallel test process.
+    #[test]
+    fn relative_walk_validates_starting_directory() {
+        fn open_base(path: &Path) -> DirFd {
+            let path = path_cstring(path);
+            // SAFETY: `path` is a valid NUL-terminated path and the flags are
+            // valid for open(2); the result is checked before use.
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0, "open test base: {}", io::Error::last_os_error());
+            DirFd(fd)
+        }
+
+        let root = unique_test_dir("relative-base");
+        let base = root.join("base");
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o2777)).unwrap();
+        let err = match open_dir_chain_from(open_base(&base), Path::new("leaf"), Some(0o700)) {
+            Ok(_) => panic!("a writable non-sticky base accepted a relative path"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("world-writable"), "{err}");
+        assert!(!base.join("leaf").exists(), "created below an unsafe base");
+
+        std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let fd = match open_dir_chain_from(open_base(&base), Path::new("leaf"), Some(0o700)) {
+            Ok(fd) => fd,
+            Err(err) => panic!("safe relative base rejected: {err}"),
+        };
+        drop(fd);
+        assert_eq!(mode_of(&base.join("leaf")), 0o700);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// The sticky exception is deliberate: a sticky world-writable ancestor

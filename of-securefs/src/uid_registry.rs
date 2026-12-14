@@ -95,7 +95,8 @@ impl UidRegistry {
     ///
     /// Creates the parent directory (`0755`) when missing. Fails closed
     /// (`Err`) when the directory or the file is not owned by this
-    /// process's euid, is group/world-writable, or the file does not
+    /// process's euid, is group/world-writable, when an ancestor can be
+    /// replaced or redirected by another principal, or the file does not
     /// parse — callers must then refuse every tenant, never fall back
     /// to the hash.
     pub fn allocate(&self, tenants: &[String]) -> io::Result<UidAllocation> {
@@ -123,8 +124,9 @@ impl UidRegistry {
     /// an empty registry (the writer has not registered anyone yet).
     ///
     /// Fails closed (`Err`) when the file or its directory is
-    /// group/world-writable, when the file and its directory have
-    /// different owners, when the owner is a uid inside the tenant
+    /// group/world-writable, when an ancestor can be replaced or
+    /// redirected by another principal, when the file and its directory
+    /// have different owners, when the owner is a uid inside the tenant
     /// range, or when the file does not parse.
     pub fn load(&self) -> io::Result<BTreeMap<String, u32>> {
         Ok(self.read_entries(false)?.unwrap_or_default())
