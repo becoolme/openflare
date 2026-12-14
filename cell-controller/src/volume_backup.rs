@@ -33,6 +33,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Semaphore;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -573,15 +575,30 @@ async fn upload(plane: Arc<BackupPlane>, job: UploadJob) -> CellOpAck {
     }
 }
 
-enum Slot {
-    Running,
-    Expired(Upload),
-    Finished(Upload),
+struct RunningUpload {
+    handle: tokio::task::JoinHandle<()>,
+    /// Written inside the upload task before it exits. Keeping the outcome
+    /// here (instead of only in the join handle) means maintenance never has
+    /// to move the handle out of the state machine to collect a result.
+    outcome: Arc<Mutex<Option<CellOpAck>>>,
+}
+
+enum UploadState {
+    Running(RunningUpload),
+    /// The upload outcome is complete and waits for the op to be pulled
+    /// again so the generic cell-ops loop can journal and ack it.
+    Finished(CellOpAck),
+    /// The deadline passed while the task was still running. Cancellation
+    /// and the plane-side abort have been issued; the entry stays until
+    /// the task really exits because its semaphore permit lives that long.
+    Aborted(tokio::task::JoinHandle<()>),
 }
 
 struct Upload {
-    handle: tokio::task::JoinHandle<CellOpAck>,
+    state: UploadState,
     started: Instant,
+    expires_ms: u64,
+    seq: i64,
 }
 
 /// Executor for `CONTAINER_VOLUME_BACKUP`.
@@ -589,6 +606,9 @@ pub struct VolumeBackupExecutor {
     dir: PathBuf,
     plane: Arc<BackupPlane>,
     uploads: Mutex<BTreeMap<String, Upload>>,
+    /// One permit per live upload task. Finished tasks release their
+    /// permit immediately, even while their outcome waits for redelivery.
+    permits: Arc<Semaphore>,
 }
 
 impl VolumeBackupExecutor {
@@ -600,6 +620,7 @@ impl VolumeBackupExecutor {
             dir,
             plane,
             uploads: Mutex::new(BTreeMap::new()),
+            permits: Arc::new(Semaphore::new(MAX_UPLOADS)),
         })
     }
 
@@ -634,7 +655,170 @@ impl VolumeBackupExecutor {
         VolumeBackupExecution::Terminal(ack)
     }
 
+    /// Publish the upload-slot gauges. Ages cover live tasks only; finished
+    /// outcomes are reported through the awaiting-ack gauge instead.
+    fn publish_metrics(&self) {
+        let uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+        let mut oldest_slot_age = 0.0f64;
+        let mut awaiting_ack = 0usize;
+        for upload in uploads.values() {
+            match &upload.state {
+                UploadState::Running(running) if !running.handle.is_finished() => {
+                    oldest_slot_age = oldest_slot_age.max(upload.started.elapsed().as_secs_f64());
+                }
+                UploadState::Aborted(handle) if !handle.is_finished() => {
+                    oldest_slot_age = oldest_slot_age.max(upload.started.elapsed().as_secs_f64());
+                }
+                UploadState::Finished(_) => awaiting_ack += 1,
+                _ => {}
+            }
+        }
+        let running = MAX_UPLOADS.saturating_sub(self.permits.available_permits());
+        crate::metrics::volume_backup_slots(oldest_slot_age, running, awaiting_ack);
+    }
+
+    /// Maintain uploads independently of op redelivery.
+    ///
+    /// The control plane stops delivering an op when its deadline passes, so
+    /// expiry cannot be handled only from `execute`. The cell-ops loop calls
+    /// this once per tick (including empty pages); `execute` also calls it so
+    /// direct users of the executor get the same state machine. The upload
+    /// mutex is never held across an await.
+    pub async fn reap(&self) {
+        enum Action {
+            Keep,
+            Abort,
+            Remove,
+            Finish,
+        }
+
+        let now = now_ms();
+        let mut aborting = Vec::new();
+        let mut removed = Vec::new();
+        let mut finished = Vec::new();
+        {
+            let mut uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+            let ids: Vec<String> = uploads.keys().cloned().collect();
+            for id in ids {
+                let action = {
+                    let Some(entry) = uploads.get(&id) else {
+                        continue;
+                    };
+                    if now >= entry.expires_ms {
+                        match &entry.state {
+                            UploadState::Running(running) if !running.handle.is_finished() => {
+                                Action::Abort
+                            }
+                            UploadState::Aborted(handle) if !handle.is_finished() => Action::Keep,
+                            _ => Action::Remove,
+                        }
+                    } else {
+                        match &entry.state {
+                            UploadState::Running(running) if running.handle.is_finished() => {
+                                Action::Finish
+                            }
+                            UploadState::Aborted(handle) if handle.is_finished() => Action::Remove,
+                            _ => Action::Keep,
+                        }
+                    }
+                };
+                match action {
+                    Action::Keep => {}
+                    Action::Remove => {
+                        if uploads.remove(&id).is_some() {
+                            removed.push(id.clone());
+                        }
+                    }
+                    Action::Abort => {
+                        if let Some(entry) = uploads.get_mut(&id) {
+                            let state = std::mem::replace(
+                                &mut entry.state,
+                                UploadState::Finished(failed_ack(
+                                    entry.seq,
+                                    E_UPLOAD,
+                                    "upload state missing",
+                                )),
+                            );
+                            if let UploadState::Running(running) = state {
+                                running.handle.abort();
+                                entry.state = UploadState::Aborted(running.handle);
+                                aborting.push(id.clone());
+                            } else {
+                                entry.state = state;
+                            }
+                        }
+                    }
+                    Action::Finish => {
+                        if let Some(entry) = uploads.get_mut(&id) {
+                            let outcome = match &entry.state {
+                                UploadState::Running(running) => running.outcome.clone(),
+                                _ => continue,
+                            };
+                            let seq = entry.seq;
+                            let ack = outcome
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .take()
+                                .unwrap_or_else(|| {
+                                    failed_ack(seq, E_UPLOAD, "upload task ended without outcome")
+                                });
+                            let status = ack.status;
+                            let upload_secs = entry.started.elapsed().as_secs();
+                            entry.state = UploadState::Finished(ack);
+                            finished.push((id.clone(), status, upload_secs));
+                        }
+                    }
+                }
+            }
+        }
+
+        for op_id in aborting {
+            // The task itself was cancelled above. Abort the multipart upload
+            // plane-side as well; the task can no longer do it after a failure.
+            if let Err(error) = self.plane.abort(&op_id).await {
+                tracing::warn!(op_id = %op_id, %error, "volume backup abort failed");
+            }
+            self.cleanup(&op_id);
+            tracing::info!(op_id = %op_id, "volume backup upload expired");
+        }
+        for op_id in removed {
+            self.cleanup(&op_id);
+        }
+        for (op_id, status, upload_secs) in finished {
+            tracing::info!(
+                op_id = %op_id,
+                status,
+                upload_secs,
+                "volume backup upload finished"
+            );
+        }
+        self.publish_metrics();
+    }
+
+    /// Drop a finished upload outcome after the generic cell-ops loop has
+    /// durably journaled it. Until then the outcome stays in memory and the
+    /// runner files stay on disk, so a crash in the execute-to-journal gap
+    /// falls back to the documented re-upload instead of losing the receipt.
+    pub fn receipt_persisted(&self, op_id: &str) {
+        let remove = {
+            let mut uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                uploads.get(op_id).map(|upload| &upload.state),
+                Some(UploadState::Finished(_))
+            ) {
+                uploads.remove(op_id).is_some()
+            } else {
+                false
+            }
+        };
+        if remove {
+            self.cleanup(op_id);
+            self.publish_metrics();
+        }
+    }
+
     pub async fn execute(&self, op: &CellOp) -> VolumeBackupExecution {
+        self.reap().await;
         let payload: BackupPayload = match serde_json::from_value(op.payload.clone()) {
             Ok(p) => p,
             Err(error) => {
@@ -653,52 +837,40 @@ impl VolumeBackupExecutor {
         };
         let expires_ms = u64::try_from(expires_at).unwrap_or(0).saturating_mul(1000);
         let now = now_ms();
-
-        // An upload in flight or finished. The lock is never held across
-        // an await.
-        let slot = {
-            let mut uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
-            match uploads.get(&op.id).map(|u| u.handle.is_finished()) {
-                Some(true) => uploads.remove(&op.id).map(Slot::Finished),
-                Some(false) if now >= expires_ms => uploads.remove(&op.id).map(Slot::Expired),
-                Some(false) => Some(Slot::Running),
-                None => None,
-            }
-        };
-        match slot {
-            Some(Slot::Running) => return VolumeBackupExecution::Defer,
-            Some(Slot::Expired(upload)) => {
-                upload.handle.abort();
-                if let Err(error) = self.plane.abort(&op.id).await {
-                    tracing::warn!(op_id = %op.id, %error, "volume backup abort failed");
-                }
-                return self.terminal(&op.id, expired(op));
-            }
-            Some(Slot::Finished(upload)) => {
-                let ack = match upload.handle.await {
-                    Ok(mut ack) => {
-                        ack.seq = op.seq;
-                        ack
-                    }
-                    Err(error) => failed(op, E_UPLOAD, &format!("upload task: {error}")),
-                };
-                tracing::info!(
-                    op_id = %op.id,
-                    status = ack.status,
-                    upload_secs = upload.started.elapsed().as_secs(),
-                    "volume backup upload finished"
-                );
-                return self.terminal(&op.id, ack);
-            }
-            None => {}
-        }
         if now >= expires_ms {
             return self.terminal(&op.id, expired(op));
         }
 
+        enum Existing {
+            None,
+            Busy,
+            Finished(CellOpAck),
+        }
+        // A finished outcome is only cloned here. It is removed by
+        // `receipt_persisted` after the generic loop has journaled the
+        // terminal ack; until then a redelivery returns the same outcome and
+        // can never fall through into a duplicate upload. The lock is never
+        // held across an await.
+        let existing = {
+            let uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
+            match uploads.get(&op.id).map(|upload| &upload.state) {
+                None => Existing::None,
+                Some(UploadState::Finished(ack)) => Existing::Finished(ack.clone()),
+                Some(_) => Existing::Busy,
+            }
+        };
+        match existing {
+            Existing::Busy => return VolumeBackupExecution::Defer,
+            Existing::Finished(mut ack) => {
+                ack.seq = op.seq;
+                return VolumeBackupExecution::Terminal(ack);
+            }
+            Existing::None => {}
+        }
+
         let result_path = self.file(&op.id, RESULT_SUFFIX);
         if result_path.exists() {
-            return self.on_result(op, &payload, &result_path);
+            return self.on_result(op, &payload, &result_path, expires_ms);
         }
         let request_path = self.file(&op.id, REQUEST_SUFFIX);
         if request_path.exists() {
@@ -750,6 +922,7 @@ impl VolumeBackupExecutor {
         op: &CellOp,
         payload: &BackupPayload,
         path: &Path,
+        expires_ms: u64,
     ) -> VolumeBackupExecution {
         let parsed = std::fs::read(path)
             .map_err(|e| e.to_string())
@@ -790,9 +963,15 @@ impl VolumeBackupExecutor {
                     return self.terminal(&op.id, failed(op, E_RUNNER, "invalid DONE result"));
                 }
                 let mut uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
-                if uploads.len() >= MAX_UPLOADS {
+                if uploads.contains_key(&op.id) {
                     return VolumeBackupExecution::Defer;
                 }
+                // The permit is owned by the task itself. It is released when
+                // the task ends even if the outcome then waits for redelivery.
+                let permit = match self.permits.clone().try_acquire_owned() {
+                    Ok(permit) => permit,
+                    Err(_) => return VolumeBackupExecution::Defer,
+                };
                 let job = UploadJob {
                     op_id: op.id.clone(),
                     seq: op.seq,
@@ -804,13 +983,25 @@ impl VolumeBackupExecutor {
                     duration_ms: result.duration_ms,
                 };
                 tracing::info!(op_id = %op.id, bytes, "volume backup upload started");
+                let plane = self.plane.clone();
+                let outcome = Arc::new(Mutex::new(None));
+                let task_outcome = outcome.clone();
+                let handle = tokio::spawn(async move {
+                    let _permit = permit;
+                    let ack = upload(plane, job).await;
+                    *task_outcome.lock().unwrap_or_else(|e| e.into_inner()) = Some(ack);
+                });
                 uploads.insert(
                     op.id.clone(),
                     Upload {
-                        handle: tokio::spawn(upload(self.plane.clone(), job)),
+                        state: UploadState::Running(RunningUpload { handle, outcome }),
                         started: Instant::now(),
+                        expires_ms,
+                        seq: op.seq,
                     },
                 );
+                drop(uploads);
+                self.publish_metrics();
                 VolumeBackupExecution::Defer
             }
             _ => self.terminal(&op.id, failed(op, E_RUNNER, "unknown runner result status")),

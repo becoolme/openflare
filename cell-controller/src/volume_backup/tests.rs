@@ -23,6 +23,12 @@ struct Mock {
     /// The fake S3 never answers.
     hang_s3: AtomicBool,
     bad_auth: AtomicU32,
+    /// Pending rows served by the fake cell-ops pull endpoint.
+    cell_ops: Mutex<Vec<serde_json::Value>>,
+    /// Successfully decoded ack POST bodies.
+    ack_bodies: Mutex<Vec<serde_json::Value>>,
+    /// Number of ack POSTs to reject with HTTP 500.
+    fail_acks: AtomicU32,
 }
 
 impl Mock {
@@ -65,14 +71,42 @@ async fn handler(
         mock.puts.lock().unwrap().insert(n, body.to_vec());
         return (StatusCode::OK, [("etag", format!("\"etag-{n}\""))]).into_response();
     }
-    let prefix = format!("/api/internal/clusters/{CELL}/of/volume-backups/");
-    assert!(path.starts_with(&prefix), "unexpected path {path}");
     if headers.get("authorization").and_then(|v| v.to_str().ok())
         != Some(&format!("Bearer {TOKEN}"))
     {
         mock.bad_auth.fetch_add(1, Ordering::SeqCst);
         return StatusCode::UNAUTHORIZED.into_response();
     }
+
+    let ops_path = format!("/api/internal/clusters/{CELL}/of/cell-ops");
+    if method == Method::GET && path == ops_path {
+        let now = now_secs();
+        let ops: Vec<serde_json::Value> = mock
+            .cell_ops
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|op| {
+                op.get("expiresAt")
+                    .and_then(|v| v.as_i64())
+                    .is_none_or(|expires| now < expires)
+            })
+            .cloned()
+            .collect();
+        return axum::Json(serde_json::json!({"data": {"ops": ops}})).into_response();
+    }
+    if method == Method::POST && path == format!("{ops_path}/ack") {
+        if mock.fail_acks.load(Ordering::SeqCst) > 0 {
+            mock.fail_acks.fetch_sub(1, Ordering::SeqCst);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        mock.ack_bodies.lock().unwrap().push(json);
+        return axum::Json(serde_json::json!({"ok": true})).into_response();
+    }
+
+    let prefix = format!("/api/internal/clusters/{CELL}/of/volume-backups/");
+    assert!(path.starts_with(&prefix), "unexpected path {path}");
     let rest = path[prefix.len()..].to_string();
     let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
     mock.calls.lock().unwrap().push((rest.clone(), json));
@@ -105,6 +139,7 @@ async fn handler(
 struct Harness {
     _tmp: tempfile::TempDir,
     dir: PathBuf,
+    base: String,
     mock: Arc<Mock>,
     exec: VolumeBackupExecutor,
 }
@@ -132,6 +167,7 @@ async fn harness() -> Harness {
     let exec = VolumeBackupExecutor::new(&root, Arc::new(plane)).unwrap();
     Harness {
         dir: root.join(DIR),
+        base,
         _tmp: tmp,
         mock,
         exec,
@@ -169,11 +205,112 @@ impl Harness {
     async fn settle(&self, op: &CellOp) -> CellOpAck {
         for _ in 0..400 {
             if let VolumeBackupExecution::Terminal(ack) = self.exec.execute(op).await {
+                // Direct executor tests use the same persistence boundary as
+                // the generic cell-ops loop before expecting cleanup.
+                self.exec.receipt_persisted(&op.id);
                 return ack;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("volume backup op never settled");
+    }
+
+    /// Wait until the spawned task for `op_id` has actually exited (and thus
+    /// released its concurrency permit), without consuming its outcome.
+    async fn wait_task_end(&self, op_id: &str) {
+        for _ in 0..200 {
+            let done = {
+                let uploads = self.exec.uploads.lock().unwrap();
+                match uploads.get(op_id).map(|upload| &upload.state) {
+                    Some(UploadState::Running(running)) => running.handle.is_finished(),
+                    Some(UploadState::Aborted(handle)) => handle.is_finished(),
+                    Some(UploadState::Finished(_)) => true,
+                    None => false,
+                }
+            };
+            if done {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("upload task for {op_id} never exited");
+    }
+
+    /// Run maintenance until aborted tasks have exited and every permit is
+    /// back in the semaphore.
+    async fn reap_until_empty(&self) {
+        for _ in 0..200 {
+            self.exec.reap().await;
+            if self.exec.uploads.lock().unwrap().is_empty()
+                && self.exec.permits.available_permits() == MAX_UPLOADS
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("aborted uploads never exited");
+    }
+
+    fn enqueue_op(&self, op: &CellOp) {
+        let mut row = serde_json::json!({
+            "id": op.id.clone(),
+            "seq": op.seq,
+            "kind": op.kind.clone(),
+            "workerId": op.worker_id.clone(),
+            "resourceKey": op.resource_key.clone(),
+            "payload": op.payload.clone(),
+        });
+        if let Some(expires_at) = op.expires_at {
+            row["expiresAt"] = serde_json::json!(expires_at);
+        }
+        if let Some(tenant_id) = &op.tenant_id {
+            row["tenantId"] = serde_json::json!(tenant_id);
+        }
+        self.mock.cell_ops.lock().unwrap().push(row);
+    }
+
+    async fn ops_tick(
+        &self,
+        seen: &mut crate::execset::SeenSet,
+        executed: &mut crate::execset::ExecutedSet,
+    ) -> Result<usize, String> {
+        let src = crate::wfops::HttpCellOpsSource::new(
+            &self.base,
+            CELL,
+            TOKEN.into(),
+            Duration::from_secs(2),
+        )?;
+        let sink = crate::wfops::HttpCellOpsAckSink::new(
+            &self.base,
+            CELL,
+            TOKEN.into(),
+            Duration::from_secs(2),
+        )?;
+        let order = crate::d1ops::D1OrderGuard::default();
+        crate::wfops::wfops_tick(
+            &src,
+            &sink,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(&self.exec),
+            None,
+            seen,
+            executed,
+            None,
+            None,
+            &order,
+            8,
+        )
+        .await
     }
 }
 
@@ -544,7 +681,7 @@ async fn expired_ops_are_terminal_and_abort_running_uploads() {
     assert_eq!(ack.status, "EXPIRED");
     assert_eq!(h.mock.paths().last().map(String::as_str), Some("op1/abort"));
     assert!(h.files().is_empty());
-    assert!(h.exec.uploads.lock().unwrap().is_empty());
+    h.reap_until_empty().await;
 }
 
 #[tokio::test]
@@ -562,11 +699,241 @@ async fn concurrent_uploads_are_bounded() {
         );
     }
     assert_eq!(h.exec.uploads.lock().unwrap().len(), MAX_UPLOADS);
+    assert_eq!(h.exec.permits.available_permits(), 0);
     // The over-limit op keeps its result for a later pull.
     assert!(h
         .dir
         .join(format!("op{MAX_UPLOADS}{RESULT_SUFFIX}"))
         .exists());
+}
+
+#[tokio::test]
+async fn empty_page_reaps_expired_uploads_and_frees_slots() {
+    let h = harness().await;
+    h.mark_runner();
+    let deadline = now_secs() + 2;
+    for i in 0..MAX_UPLOADS {
+        let id = format!("op{i}");
+        let (_, sha) = h.write_spool(&id, 128);
+        h.write_result(&id, &done_result(&id, 128, &sha));
+        let op = op_with(&id, payload(), Some(deadline));
+        assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    }
+    assert_eq!(h.exec.uploads.lock().unwrap().len(), MAX_UPLOADS);
+    for i in 0..MAX_UPLOADS {
+        h.wait_task_end(&format!("op{i}")).await;
+    }
+    tokio::time::sleep(Duration::from_secs(3)).await;
+
+    // The plane no longer returns either expired op. Maintenance still runs
+    // before the empty page is handled, so both outcomes expire and are reaped.
+    let mut seen = crate::execset::SeenSet::default();
+    let mut executed = crate::execset::ExecutedSet::memory();
+    assert_eq!(h.ops_tick(&mut seen, &mut executed).await.unwrap(), 0);
+    assert!(h.exec.uploads.lock().unwrap().is_empty());
+    assert_eq!(h.exec.permits.available_permits(), MAX_UPLOADS);
+    assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+
+    // A later upload can start immediately; the two expired entries are gone.
+    let (_, sha) = h.write_spool("newop", 128);
+    h.write_result("newop", &done_result("newop", 128, &sha));
+    let op = mkop("newop");
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    assert!(h.exec.uploads.lock().unwrap().contains_key("newop"));
+    assert_eq!(h.settle(&op).await.status, "DONE");
+}
+
+#[tokio::test]
+async fn expiry_mid_upload_is_reaped_without_redelivery() {
+    let h = harness().await;
+    h.mark_runner();
+    h.mock.hang_s3.store(true, Ordering::SeqCst);
+    let op = op_with("op1", payload(), Some(now_secs() + 2));
+    let (_, sha) = h.write_spool("op1", 1024);
+    h.write_result("op1", &done_result("op1", 1024, &sha));
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    // No redelivery of op1 happens here: maintenance alone must cancel the
+    // task, abort the multipart upload and clean the runner files.
+    h.exec.reap().await;
+    assert_eq!(h.mock.paths().last().map(String::as_str), Some("op1/abort"));
+    assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+    h.reap_until_empty().await;
+}
+
+#[tokio::test]
+async fn expiry_after_completion_drops_the_expired_receipt_without_aborting() {
+    let h = harness().await;
+    h.mark_runner();
+    let op = op_with("op1", payload(), Some(now_secs() + 2));
+    let (_, sha) = h.write_spool("op1", 1024);
+    h.write_result("op1", &done_result("op1", 1024, &sha));
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    h.wait_task_end("op1").await;
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    h.exec.reap().await;
+    assert!(h.exec.uploads.lock().unwrap().is_empty());
+    assert_eq!(h.exec.permits.available_permits(), MAX_UPLOADS);
+    assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+    let paths = h.mock.paths();
+    assert!(paths.iter().any(|p| p == "op1/complete"));
+    assert!(!paths.iter().any(|p| p == "op1/abort"));
+}
+
+#[tokio::test]
+async fn ack_failure_replays_stored_outcome_without_reuploading() {
+    let h = harness().await;
+    h.mark_runner();
+    let op = op_with("op1", payload(), Some(now_secs() + 30));
+    let (_, sha) = h.write_spool("op1", 1024);
+    h.write_result("op1", &done_result("op1", 1024, &sha));
+    h.enqueue_op(&op);
+    let mut seen = crate::execset::SeenSet::default();
+    let mut executed = crate::execset::ExecutedSet::memory();
+
+    // First pull starts the upload and defers; second pull journals DONE but
+    // the control-plane ack POST fails once.
+    assert_eq!(h.ops_tick(&mut seen, &mut executed).await.unwrap(), 0);
+    h.wait_task_end("op1").await;
+    h.mock.fail_acks.store(1, Ordering::SeqCst);
+    let error = h
+        .ops_tick(&mut seen, &mut executed)
+        .await
+        .expect_err("the forced ack failure must surface");
+    assert!(error.contains("ack status 500"), "{error}");
+    assert!(executed.get("op1").is_some());
+
+    // The redelivery replays the journaled outcome. It does not enter the
+    // executor again, so no second multipart upload starts.
+    assert_eq!(h.ops_tick(&mut seen, &mut executed).await.unwrap(), 1);
+    let paths = h.mock.paths();
+    assert_eq!(
+        paths.iter().filter(|p| p.as_str() == "op1/start").count(),
+        1
+    );
+    assert_eq!(h.mock.puts.lock().unwrap().len(), 1);
+    let bodies = h.mock.ack_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    let acks = bodies[0]["acks"].as_array().unwrap();
+    assert_eq!(acks.len(), 1);
+    assert_eq!(acks[0]["seq"], 42);
+    assert_eq!(acks[0]["status"], "DONE");
+    drop(bodies);
+    assert!(h.exec.uploads.lock().unwrap().is_empty());
+    assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+}
+
+#[tokio::test]
+async fn finished_receipt_is_retained_until_the_journal_boundary() {
+    let h = harness().await;
+    h.mark_runner();
+    let op = mkop("op1");
+    let (_, sha) = h.write_spool("op1", 1024);
+    h.write_result("op1", &done_result("op1", 1024, &sha));
+
+    let mut ack = None;
+    for _ in 0..400 {
+        if let VolumeBackupExecution::Terminal(a) = h.exec.execute(&op).await {
+            ack = Some(a);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let ack = ack.expect("upload never finished");
+    assert_eq!(ack.status, "DONE");
+
+    // Terminal alone must not consume the receipt: the generic loop has not
+    // journaled it yet. Re-executing the same redelivery returns the same
+    // outcome instead of starting a second upload.
+    assert!(h.exec.uploads.lock().unwrap().contains_key("op1"));
+    assert!(!h.files().is_empty());
+    match h.exec.execute(&op).await {
+        VolumeBackupExecution::Terminal(again) => assert_eq!(again, ack),
+        other => panic!("expected retained terminal outcome, got {other:?}"),
+    }
+    assert_eq!(
+        h.mock
+            .paths()
+            .iter()
+            .filter(|p| p.as_str() == "op1/start")
+            .count(),
+        1
+    );
+
+    h.exec.receipt_persisted("op1");
+    assert!(h.exec.uploads.lock().unwrap().is_empty());
+    assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+}
+
+#[tokio::test]
+async fn finished_outcomes_release_permits_for_a_third_upload() {
+    let h = harness().await;
+    h.mark_runner();
+    let mut ops = Vec::new();
+    for i in 0..MAX_UPLOADS {
+        let id = format!("op{i}");
+        let (_, sha) = h.write_spool(&id, 128);
+        h.write_result(&id, &done_result(&id, 128, &sha));
+        let op = mkop(&id);
+        assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+        ops.push(op);
+    }
+    for op in &ops {
+        h.wait_task_end(&op.id).await;
+    }
+    // Both outcomes are still waiting for redelivery, but their tasks have
+    // exited and therefore no longer hold either concurrency permit.
+    assert_eq!(h.exec.permits.available_permits(), MAX_UPLOADS);
+
+    let (_, sha) = h.write_spool("op2", 128);
+    h.write_result("op2", &done_result("op2", 128, &sha));
+    let third = mkop("op2");
+    assert_eq!(h.exec.execute(&third).await, VolumeBackupExecution::Defer);
+    {
+        let uploads = h.exec.uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 3);
+        assert!(uploads.contains_key("op2"));
+        assert_eq!(
+            uploads
+                .values()
+                .filter(|upload| matches!(upload.state, UploadState::Finished(_)))
+                .count(),
+            2
+        );
+    }
+
+    for op in ops.iter().chain([&third]) {
+        assert_eq!(h.settle(op).await.status, "DONE");
+    }
+    let paths = h.mock.paths();
+    for id in ["op0", "op1", "op2"] {
+        assert_eq!(
+            paths
+                .iter()
+                .filter(|p| p.as_str() == &format!("{id}/start"))
+                .count(),
+            1,
+            "{id} was uploaded more than once"
+        );
+    }
+}
+
+#[test]
+fn volume_backup_metrics_are_exposed() {
+    crate::metrics::volume_backup_slots(0.0, 0, 0);
+    let rendered = crate::metrics::registry().render();
+    for metric in [
+        "of_cell_volume_backup_oldest_slot_age_seconds",
+        "of_cell_volume_backup_running",
+        "of_cell_volume_backup_awaiting_ack",
+    ] {
+        assert!(
+            rendered.contains(&format!("# TYPE {metric} gauge")),
+            "missing {metric}"
+        );
+    }
 }
 
 #[test]

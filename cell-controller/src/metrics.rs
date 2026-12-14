@@ -36,6 +36,9 @@ fn reg() -> &'static Registry {
         r.declare_counter("of_cell_do_alarm_gate_total", "DO sleep gates published by verdict (safe|unsafe).");
         r.declare_counter("of_cell_ae_query_total", "Analytics Engine SQL query outcomes (ok|failed|timeout).");
         r.declare_counter("of_cell_ae_query_seconds_total", "Total wall-clock seconds spent in Analytics Engine SQL queries by outcome.");
+        r.declare_gauge("of_cell_volume_backup_oldest_slot_age_seconds", "Age of the oldest live volume-backup upload slot.");
+        r.declare_gauge("of_cell_volume_backup_running", "Volume-backup upload tasks currently holding a concurrency permit.");
+        r.declare_gauge("of_cell_volume_backup_awaiting_ack", "Finished volume-backup outcomes waiting to be journaled and acked.");
         r
     })
 }
@@ -138,6 +141,22 @@ pub fn ae_query(outcome: &'static str, secs: f64) {
         "of_cell_ae_query_seconds_total",
         &[("outcome", outcome)],
         secs,
+    );
+}
+
+/// Volume-backup upload-slot state, refreshed by the executor maintenance pass.
+pub fn volume_backup_slots(oldest_slot_age_seconds: f64, running: usize, awaiting_ack: usize) {
+    let r = reg();
+    r.set(
+        "of_cell_volume_backup_oldest_slot_age_seconds",
+        &[],
+        oldest_slot_age_seconds,
+    );
+    r.set("of_cell_volume_backup_running", &[], running as f64);
+    r.set(
+        "of_cell_volume_backup_awaiting_ack",
+        &[],
+        awaiting_ack as f64,
     );
 }
 
