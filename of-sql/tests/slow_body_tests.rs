@@ -105,7 +105,14 @@ async fn pre_auth_stats_bodies_are_bounded_in_count() {
     let (req, _writer1) = stalled_request("/internal/stats").await;
     let first_app = app.clone();
     let first = tokio::spawn(async move { first_app.oneshot(req).await.unwrap() });
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Wait (bounded, well inside the 2s body deadline) for the handler to
+    // take its slot instead of assuming a fixed startup delay.
+    for _ in 0..100 {
+        if st.stats_permits.available_permits() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert_eq!(
         st.stats_permits.available_permits(),
         0,
