@@ -25,6 +25,9 @@ pub const LABEL_IP: &str = "openflare.ip";
 /// `name=port,…` so an instance adopted after a runner restart can still be
 /// proxied while its deployment is being replaced.
 pub const LABEL_PORTS: &str = "openflare.ports";
+/// Backup op owning a short-lived helper container, so a sweep can tell it
+/// apart from an instance and match it to the op that created it.
+pub const LABEL_BACKUP_OP: &str = "openflare.backup.op";
 
 pub fn encode_ports(ports: &[super::model::PortDesired]) -> String {
     ports
@@ -107,6 +110,19 @@ pub fn volume_name(tenant_id: &str, volume_id: &str) -> String {
 /// instance.
 pub fn secret_volume_name(instance_name: &str) -> String {
     format!("ofs-{}", instance_name.trim_start_matches("ofc-"))
+}
+
+pub fn volume_backup_helper_name(
+    tenant_id: &str,
+    container_id: &str,
+    volume_id: &str,
+    op_id: &str,
+) -> String {
+    format!(
+        "ofbh-{}-{}",
+        container_key(tenant_id, container_id),
+        &hash_hex(&["volume-backup", volume_id, op_id])[..8]
+    )
 }
 
 /// Locally administered unicast MAC derived from the instance IP so the

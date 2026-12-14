@@ -561,3 +561,227 @@ async fn exposing_public_tcp_mid_first_boot_keeps_the_instance() {
     drop(runner);
     drop(cleanup);
 }
+
+/// The issue-828 acceptance against a real daemon: seed known content,
+/// stop the container so its instances disappear, then archive the volume.
+/// The runner must use its never-started helper — no business process ever
+/// runs for the backup — and the decrypted tar must carry the seeded bytes.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn stopped_volume_archives_without_a_business_instance() {
+    use of_container_agent::standalone::volume_backup;
+    use sha2::Digest;
+
+    if !enabled() {
+        eprintln!("skipping: set OF_CONTAINER_RUNNER_DOCKER_TESTS=1");
+        return;
+    }
+    let socket = socket();
+    if !socket.exists()
+        || !docker_output(&socket, &["version", "--format", "{{.Server.Version}}"])
+            .status
+            .success()
+    {
+        eprintln!("skipping: Docker daemon is not reachable");
+        return;
+    }
+    if !docker_runtimes(&socket)
+        .iter()
+        .any(|runtime| runtime == "runc")
+    {
+        eprintln!("skipping: Docker runtimes must include runc");
+        return;
+    }
+
+    let names = names();
+    let root = tempfile::tempdir().unwrap();
+    let config = config(&root, socket.clone(), "runc");
+    for dir in [
+        &config.standalone_dir,
+        &config.render_inputs_dir,
+        &config.runtime_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let authority = serde_json::json!({
+        "version": 1,
+        "prepared": { (IMAGE): [null] },
+    });
+    std::fs::write(
+        config.standalone_dir.join("image-authority.json"),
+        serde_json::to_vec(&authority).unwrap(),
+    )
+    .unwrap();
+
+    // Phase 1: run the container briefly so it seeds a known file.
+    let known = format!("known volume content it{}", std::process::id()).into_bytes();
+    let mut desired = assignment(&names);
+    desired.tenants[0].standalone_containers[0].args = Some(vec![
+        "-c".into(),
+        format!(
+            "trap 'exit 0' TERM INT; printf '%s' '{}' > /data/known.txt; while true; do sleep 3600 & wait $!; done",
+            String::from_utf8_lossy(&known)
+        ),
+    ]);
+    std::fs::write(
+        config.standalone_dir.join("assignment.json"),
+        serde_json::to_vec_pretty(&desired).unwrap(),
+    )
+    .unwrap();
+    let cleanup = Cleanup {
+        socket: socket.clone(),
+        network: naming::bridge_name(&names.network),
+        volume: naming::volume_name(&names.tenant, &names.volume),
+        container: names.container.clone(),
+    };
+    let control = DockerControl::new(socket.clone(), Duration::from_secs(5));
+    let docker = docker::RealDocker::new(control, Duration::from_secs(300));
+    let mut runner = of_container_agent::standalone::reconcile::Runner::new(
+        config.clone(),
+        docker,
+        NoFirewall,
+        NetProber,
+    )
+    .unwrap();
+    let mut seeded = false;
+    for _ in 0..240 {
+        runner.tick(std::time::Instant::now()).await;
+        for instance in live_instances(&socket, &names) {
+            if let Ok(value) = docker_stdout(&socket, &["exec", &instance, "cat", "/data/known.txt"])
+            {
+                if value.as_bytes() == &known[..] {
+                    seeded = true;
+                }
+            }
+        }
+        if seeded {
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(seeded, "the container never seeded the volume");
+
+    // Phase 2: stop the container and wait until no instance (running or
+    // created) carries its label.
+    desired.tenants[0].standalone_containers[0].stopped = true;
+    std::fs::write(
+        config.standalone_dir.join("assignment.json"),
+        serde_json::to_vec_pretty(&desired).unwrap(),
+    )
+    .unwrap();
+    let all_instances = |socket: &Path, names: &Names| {
+        docker_lines(
+            socket,
+            &[
+                "ps",
+                "-aq",
+                "--filter",
+                &format!("label={}={}", naming::LABEL_CONTAINER, names.container),
+            ],
+        )
+    };
+    let mut torn_down = false;
+    for _ in 0..60 {
+        runner.tick(std::time::Instant::now()).await;
+        if all_instances(&socket, &names).is_empty() {
+            torn_down = true;
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    assert!(torn_down, "the stopped container kept an instance");
+
+    // Phase 3: archive the instance-less volume.
+    let identity = age::x25519::Identity::generate();
+    let op = format!("itop{}", std::process::id());
+    let backup_dir = config.standalone_dir.join(volume_backup::DIR);
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    let request = volume_backup::BackupRequest {
+        op_id: op.clone(),
+        backup_id: format!("bk{op}"),
+        tenant: names.tenant.clone(),
+        container_id: names.container.clone(),
+        volume_id: names.volume.clone(),
+        mount_path: "/data".into(),
+        stop_container: false,
+        recipients: vec![identity.to_public().to_string()],
+        compression: "zstd".into(),
+        deadline_unix_ms: volume_backup::unix_ms() + 300_000,
+    };
+    std::fs::write(
+        backup_dir.join(format!("{op}{}", volume_backup::REQUEST_SUFFIX)),
+        serde_json::to_vec(&request).unwrap(),
+    )
+    .unwrap();
+    let result_path = backup_dir.join(format!("{op}{}", volume_backup::RESULT_SUFFIX));
+    let mut result = None;
+    for _ in 0..120 {
+        runner.tick_backups(std::time::Instant::now()).await;
+        if let Ok(bytes) = std::fs::read(&result_path) {
+            result = Some(
+                serde_json::from_slice::<volume_backup::BackupResult>(&bytes).unwrap(),
+            );
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    let result = result.expect("the backup never produced a result");
+    assert_eq!(
+        result.status,
+        "DONE",
+        "{}",
+        result.message.as_deref().unwrap_or("")
+    );
+    assert!(!result.stopped_container);
+
+    // No container of this deployment — business or helper — is left behind.
+    assert!(
+        all_instances(&socket, &names).is_empty(),
+        "a container survives the backup: {:?}",
+        all_instances(&socket, &names)
+    );
+
+    // Decrypt the spool and verify the seeded bytes and their hash.
+    let spool = backup_dir.join(result.spool_file.as_deref().unwrap());
+    let file = std::fs::File::open(&spool).unwrap();
+    let decryptor = age::Decryptor::new(file).unwrap();
+    let mut reader = decryptor
+        .decrypt(std::iter::once(&identity as &dyn age::Identity))
+        .unwrap();
+    let mut compressed = Vec::new();
+    use std::io::Read;
+    reader.read_to_end(&mut compressed).unwrap();
+    let tar = zstd::stream::decode_all(&compressed[..]).unwrap();
+    let mut offset = 0;
+    let mut extracted = None;
+    while offset + 512 <= tar.len() {
+        let header = &tar[offset..offset + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            break;
+        }
+        let name_end = header[..100].iter().position(|b| *b == 0).unwrap_or(100);
+        let name = String::from_utf8_lossy(&header[..name_end]).to_string();
+        let size_text = String::from_utf8_lossy(&header[124..135]).trim().to_string();
+        let size = usize::from_str_radix(size_text.trim_end_matches('\0'), 8).unwrap_or(0);
+        let body_start = offset + 512;
+        if name.ends_with("known.txt") {
+            extracted = Some(tar[body_start..body_start + size].to_vec());
+        }
+        offset = body_start + (size + 511) / 512 * 512;
+    }
+    let extracted = extracted.expect("the archive has no known.txt entry");
+    assert_eq!(extracted, known);
+    assert_eq!(
+        hex::encode(sha2::Sha256::digest(&extracted)),
+        hex::encode(sha2::Sha256::digest(&known)),
+        "file hashes differ"
+    );
+    assert_eq!(
+        result.sha256.as_deref(),
+        Some(hex::encode(sha2::Sha256::digest(&std::fs::read(&spool).unwrap())).as_str()),
+        "the reported spool hash is wrong"
+    );
+
+    drop(runner);
+    drop(cleanup);
+}

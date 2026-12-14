@@ -841,6 +841,9 @@ pub mod mock {
         /// `(container, probe result)` for every stop while `stop_probe` is set.
         pub backends_at_stop: Vec<(String, usize)>,
         pub containers: BTreeMap<String, MockContainer>,
+        /// Every create body ever accepted, keyed by container name; retained
+        /// after removal so tests can inspect short-lived helpers.
+        pub create_bodies: BTreeMap<String, Value>,
         pub networks: BTreeMap<String, String>,
         pub volumes: BTreeMap<String, BTreeMap<String, String>>,
         pub image_user: String,
@@ -869,6 +872,12 @@ pub mod mock {
         pub exec_error: Option<String>,
         /// Tar body served by `archive_to`, per (container, path).
         pub archive_out: BTreeMap<(String, String), Vec<u8>>,
+        /// Persistent volume tar body used when a mounted container has no
+        /// explicit `archive_out` fixture.
+        pub volume_data: BTreeMap<String, Vec<u8>>,
+        /// `(archive source, business instances sharing its container id)`
+        /// counted synchronously when the archive starts.
+        pub archive_business_instances: Vec<(String, usize)>,
         /// `archive_to` fails after sending its first chunk.
         pub fail_archive: bool,
         /// `archive_to` never finishes (deadline tests).
@@ -973,6 +982,7 @@ pub mod mock {
             if state.fail_create {
                 return Err(io::Error::other("create failed"));
             }
+            state.create_bodies.insert(name.to_string(), body.clone());
             state.containers.insert(
                 name.to_string(),
                 MockContainer {
@@ -1096,16 +1106,44 @@ pub mod mock {
         ) -> io::Result<()> {
             self.log(format!("archive-get {name} {path}"));
             let (body, fail, hang) = {
-                let state = self.state();
+                let mut state = self.state();
                 if !state.containers.contains_key(name) {
                     return Err(status_error("archive get", 404));
                 }
+                let container = &state.containers[name];
+                let container_id = container.body["Labels"][naming::LABEL_CONTAINER].as_str();
+                let business_instances = state
+                    .containers
+                    .values()
+                    .filter(|candidate| {
+                        candidate.body["Labels"][naming::LABEL_CONTAINER].as_str() == container_id
+                            && candidate.body["Labels"][naming::LABEL_DEPLOYMENT]
+                                .as_str()
+                                .is_some()
+                    })
+                    .count();
+                state
+                    .archive_business_instances
+                    .push((name.to_string(), business_instances));
+                let explicit = state
+                    .archive_out
+                    .get(&(name.to_string(), path.to_string()))
+                    .cloned();
+                let volume = explicit.or_else(|| {
+                    let container = &state.containers[name];
+                    container.body["HostConfig"]["Mounts"]
+                        .as_array()
+                        .and_then(|mounts| {
+                            mounts.iter().find(|mount| {
+                                mount["Target"].as_str() == Some(path)
+                                    && mount["Type"].as_str() == Some("volume")
+                            })
+                        })
+                        .and_then(|mount| mount["Source"].as_str())
+                        .and_then(|source| state.volume_data.get(source).cloned())
+                });
                 (
-                    state
-                        .archive_out
-                        .get(&(name.to_string(), path.to_string()))
-                        .cloned()
-                        .unwrap_or_default(),
+                    volume.unwrap_or_default(),
                     state.fail_archive,
                     state.archive_hang,
                 )

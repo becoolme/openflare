@@ -34,6 +34,7 @@ use std::str::FromStr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::docker::DockerApi;
@@ -322,9 +323,147 @@ pub struct Archived {
     pub sha256: String,
 }
 
+pub struct BackupHelperPlan<'a> {
+    pub op_id: &'a str,
+    pub tenant: &'a str,
+    pub container_id: &'a str,
+    pub volume_id: &'a str,
+    pub mount_path: &'a str,
+    pub volume_name: &'a str,
+    pub network_id: &'a str,
+    pub image: &'a str,
+    pub runtime: &'a str,
+    pub multi_tenant: bool,
+}
+
+pub fn helper_create_body(plan: &BackupHelperPlan<'_>) -> Result<Value, String> {
+    let memory = 16 * 1024 * 1024i64;
+    let body = serde_json::json!({
+        "Image": plan.image,
+        "Hostname": "openflare-volume-backup",
+        "Env": [],
+        "Entrypoint": [crate::policy::BACKUP_HELPER_ENTRYPOINT],
+        "Cmd": [],
+        "Labels": {
+            naming::LABEL_RUNNER: naming::RUNNER_VALUE,
+            naming::LABEL_TENANT: plan.tenant,
+            naming::LABEL_ENV: plan.network_id,
+            naming::LABEL_CONTAINER: plan.container_id,
+            naming::LABEL_ROLE: crate::policy::BACKUP_HELPER_ROLE,
+            "openflare.volume": plan.volume_id,
+            naming::LABEL_BACKUP_OP: plan.op_id,
+        },
+        "HostConfig": {
+            "Runtime": plan.runtime,
+            "Privileged": false,
+            "CapDrop": ["ALL"],
+            "CapAdd": [],
+            "SecurityOpt": ["no-new-privileges"],
+            "NetworkMode": "none",
+            "PortBindings": {},
+            "PublishAllPorts": false,
+            "NanoCpus": 100_000_000i64,
+            "Memory": memory,
+            "MemorySwap": memory,
+            "PidsLimit": 16,
+            "Ulimits": [{ "Name": "nofile", "Soft": 1024, "Hard": 1024 }],
+            "ReadonlyRootfs": true,
+            "Mounts": [{
+                "Type": "volume",
+                "Source": plan.volume_name,
+                "Target": plan.mount_path,
+                "ReadOnly": true,
+                "VolumeOptions": { "NoCopy": true },
+            }],
+            "RestartPolicy": { "Name": "no" },
+            "LogConfig": { "Type": "json-file", "Config": { "max-size": "1m", "max-file": "1" } },
+        }
+    });
+    let expectation = crate::policy::BackupHelperCreateExpectation {
+        image: plan.image.to_string(),
+        runtime: plan.runtime.to_string(),
+        multi_tenant: plan.multi_tenant,
+        network_id: plan.network_id.to_string(),
+        tenant: plan.tenant.to_string(),
+        container: plan.container_id.to_string(),
+        volume: plan.volume_id.to_string(),
+        op: plan.op_id.to_string(),
+        volume_name: plan.volume_name.to_string(),
+        mount_path: plan.mount_path.to_string(),
+    };
+    crate::policy::assert_backup_helper_create(&body, &expectation).map_err(|error| {
+        format!(
+            "backup helper create policy assertion failed: {}",
+            error.reason
+        )
+    })?;
+    Ok(body)
+}
+
+pub struct HelperArchive {
+    pub helper_name: String,
+    pub image: String,
+    pub registry_auth: Option<String>,
+    pub create_body: Value,
+    pub mount_path: String,
+}
+
 /// Archive → zstd → age → spool for one instance. On any failure the partial
 /// file is removed and `(code, message)` returned.
 pub async fn archive<D: DockerApi>(
+    docker: D,
+    instance: String,
+    mount_path: String,
+    recipients: Vec<age::x25519::Recipient>,
+    dir: PathBuf,
+    op_id: String,
+    free: FreeSpace,
+) -> Result<Archived, (String, String)> {
+    archive_stream(docker, instance, mount_path, recipients, dir, op_id, free).await
+}
+
+pub async fn archive_with_helper<D: DockerApi>(
+    mut docker: D,
+    helper: HelperArchive,
+    recipients: Vec<age::x25519::Recipient>,
+    dir: PathBuf,
+    op_id: String,
+    free: FreeSpace,
+) -> Result<Archived, (String, String)> {
+    if let Err(error) = docker
+        .ensure_image(&helper.image, helper.registry_auth.as_deref())
+        .await
+    {
+        return Err((
+            E_ARCHIVE.into(),
+            format!("backup helper image prepare: {error}"),
+        ));
+    }
+    if let Err(error) = docker.remove(&helper.helper_name).await {
+        return Err((
+            E_ARCHIVE.into(),
+            format!("stale backup helper remove: {error}"),
+        ));
+    }
+    if let Err(error) = docker
+        .create(&helper.helper_name, &helper.create_body)
+        .await
+    {
+        return Err((E_ARCHIVE.into(), format!("backup helper create: {error}")));
+    }
+    archive_stream(
+        docker,
+        helper.helper_name,
+        helper.mount_path,
+        recipients,
+        dir,
+        op_id,
+        free,
+    )
+    .await
+}
+
+async fn archive_stream<D: DockerApi>(
     mut docker: D,
     instance: String,
     mount_path: String,
