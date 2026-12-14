@@ -551,19 +551,43 @@ fn append(inner: &AeInner, tenant: &str, dataset: &str, body: &[u8]) -> Result<(
     Ok(())
 }
 
-fn spool_dir_bytes(dir: &Path) -> u64 {
+fn scan_spool_dir_bytes(dir: &Path) -> std::io::Result<u64> {
     let mut total = 0u64;
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for e in rd.flatten() {
-            if e.path()
-                .extension()
-                .is_some_and(|x| x == "jsonl" || x == "flushing")
-            {
-                total += e.metadata().map(|m| m.len()).unwrap_or(0);
+    for e in std::fs::read_dir(dir)? {
+        let e = e?;
+        if e.path()
+            .extension()
+            .is_some_and(|x| x == "jsonl" || x == "flushing")
+        {
+            let metadata = std::fs::metadata(e.path())?;
+            if metadata.is_file() {
+                total += metadata.len();
             }
         }
     }
-    total
+    Ok(total)
+}
+
+fn spool_dir_bytes(dir: &Path) -> u64 {
+    scan_spool_dir_bytes(dir).unwrap_or(0)
+}
+
+/// Re-seed one tenant's in-memory spool total from the directory while
+/// the write lock is held. Flush error paths can leave both a retained
+/// claim and a partially/fully restored tail on disk; arithmetic based
+/// on the happy path cannot know how many bytes a failed copy wrote,
+/// whereas this scan observes the actual bytes that still consume the
+/// tenant's budget. A scan failure keeps the previous total — stale but
+/// conservative — rather than opening the cap because accounting broke.
+fn refresh_spool_accounting(
+    inner: &AeInner,
+    seg_name: &str,
+    accounting: &mut BTreeMap<String, u64>,
+) {
+    let dir = inner.data_root.join("spool").join(seg_name);
+    if let Ok(bytes) = scan_spool_dir_bytes(&dir) {
+        accounting.insert(seg_name.to_string(), bytes);
+    }
 }
 
 // ============================ flush ============================
@@ -594,7 +618,6 @@ fn flush_all(inner: &AeInner) {
         // pass).
         let claims = claim_spool_files(inner, &dir);
         for (dataset, claim_path) in claims {
-            let claim_len = std::fs::metadata(&claim_path).map(|m| m.len()).unwrap_or(0);
             match flush_one(inner, &tenant, &dataset, &claim_path) {
                 Ok((rows, tail)) => finish_flushed_claim(
                     inner,
@@ -602,7 +625,6 @@ fn flush_all(inner: &AeInner) {
                     &tenant,
                     &dataset,
                     &claim_path,
-                    claim_len,
                     rows,
                     tail,
                 ),
@@ -624,15 +646,15 @@ fn flush_all(inner: &AeInner) {
 /// keeps the claim for retry instead of losing the tail. Hold the write
 /// lock across both steps so the tail copy cannot interleave with append
 /// lines and the claim's final state is serialized with appends. The
-/// byte budget is released only after the claim is really gone: a removal
-/// failure means the same bytes are still pending retry.
+/// tenant byte budget is then re-read from disk: a removal failure means
+/// the claim still consumes budget, and a partial or completed tail copy
+/// may consume additional live-spool bytes until the retry succeeds.
 fn finish_flushed_claim(
     inner: &AeInner,
     seg_name: &str,
     tenant: &str,
     dataset: &str,
     claim_path: &Path,
-    claim_len: u64,
     rows: usize,
     tail: Option<std::io::BufReader<std::fs::File>>,
 ) {
@@ -641,19 +663,17 @@ fn finish_flushed_claim(
         None => Ok(0u64),
         Some(mut t) => restore_spool_tail(inner, tenant, dataset, &mut t),
     };
-    let restored = match restored {
-        Ok(restored) => restored,
-        Err(e) => {
-            crate::metrics::registry().inc(
-                "of_host_ae_flush_errors_total",
-                &[("tenant", tenant), ("dataset", dataset)],
-                1.0,
-            );
-            tracing::warn!(%tenant, %dataset, %e,
-                "ae flush tail restore failed; claim retained for retry");
-            return;
-        }
-    };
+    if let Err(e) = restored {
+        refresh_spool_accounting(inner, seg_name, &mut g);
+        crate::metrics::registry().inc(
+            "of_host_ae_flush_errors_total",
+            &[("tenant", tenant), ("dataset", dataset)],
+            1.0,
+        );
+        tracing::warn!(%tenant, %dataset, %e,
+            "ae flush tail restore failed; claim retained for retry");
+        return;
+    }
     let removed = match std::fs::remove_file(claim_path) {
         Ok(()) => true,
         // The desired end state is already present: conversion finished
@@ -671,11 +691,9 @@ fn finish_flushed_claim(
             false
         }
     };
+    refresh_spool_accounting(inner, seg_name, &mut g);
     if !removed {
         return;
-    }
-    if let Some(t) = g.get_mut(seg_name) {
-        *t = t.saturating_sub(claim_len).saturating_add(restored);
     }
     if rows > 0 {
         crate::metrics::registry().inc(
@@ -1382,6 +1400,15 @@ mod tests {
         let body = serde_json::to_vec(&event_json()).unwrap();
         append(&svc.inner, "t1", "weather", &body).unwrap();
         let line_bytes = body.len() as u64 + 1;
+        let spool_dir = dir
+            .path()
+            .join("ae/spool")
+            .join(of_securefs::segment_encode("t1"));
+        std::fs::rename(
+            spool_dir.join("weather.jsonl"),
+            spool_dir.join("weather.flushing"),
+        )
+        .unwrap();
         let unremovable_claim = dir.path().join("unremovable.flushing");
         std::fs::create_dir(&unremovable_claim).unwrap();
         finish_flushed_claim(
@@ -1390,7 +1417,6 @@ mod tests {
             "t1",
             "weather",
             &unremovable_claim,
-            line_bytes,
             1,
             None,
         );
@@ -1399,6 +1425,61 @@ mod tests {
             g.get(&of_securefs::segment_encode("t1")),
             Some(&line_bytes),
             "failed claim removal must not release the tenant byte budget"
+        );
+    }
+
+    /// A tail copied back to the live spool is extra on-disk data while
+    /// its source claim remains retryable. If deleting that claim then
+    /// fails, both copies must be charged; otherwise repeated retries
+    /// could grow the spool while the tenant cap stays artificially low.
+    #[test]
+    fn claim_removal_failure_charges_restored_tail_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = AeService::new(
+            None,
+            dir.path().join("ae"),
+            AeLimits {
+                max_body_bytes: 1 << 20,
+                max_spool_bytes: 1 << 20,
+                flush_interval: std::time::Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+        let body = serde_json::to_vec(&event_json()).unwrap();
+        append(&svc.inner, "t1", "weather", &body).unwrap();
+        let line_bytes = body.len() as u64 + 1;
+        let spool_dir = dir
+            .path()
+            .join("ae/spool")
+            .join(of_securefs::segment_encode("t1"));
+        std::fs::rename(
+            spool_dir.join("weather.jsonl"),
+            spool_dir.join("weather.flushing"),
+        )
+        .unwrap();
+
+        let tail_path = dir.path().join("tail-source");
+        let mut tail_bytes = body.clone();
+        tail_bytes.push(b'\n');
+        std::fs::write(&tail_path, tail_bytes).unwrap();
+        let tail = std::io::BufReader::new(std::fs::File::open(&tail_path).unwrap());
+        let unremovable_claim = dir.path().join("unremovable-with-tail.flushing");
+        std::fs::create_dir(&unremovable_claim).unwrap();
+        finish_flushed_claim(
+            &svc.inner,
+            &of_securefs::segment_encode("t1"),
+            "t1",
+            "weather",
+            &unremovable_claim,
+            1,
+            Some(tail),
+        );
+
+        let g = svc.inner.write.lock().unwrap_or_else(|p| p.into_inner());
+        assert_eq!(
+            g.get(&of_securefs::segment_encode("t1")),
+            Some(&(line_bytes * 2)),
+            "retained claim plus copied tail must both occupy the byte budget"
         );
     }
 
