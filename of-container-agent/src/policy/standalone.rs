@@ -59,8 +59,7 @@ pub struct BackupHelperCreateExpectation {
 
 pub const RESTORE_HELPER_ROLE: &str = "volume-restore-helper";
 pub const RESTORE_HELPER_CMD: [&str; 2] = ["sleep", "86400"];
-pub const RESTORE_HELPER_CAP_ADD: [&str; 5] =
-    ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"];
+pub const RESTORE_HELPER_CAP_ADD: [&str; 3] = ["CHOWN", "DAC_OVERRIDE", "FOWNER"];
 pub const RESTORE_HELPER_LABEL_OP: &str = "openflare.restore.op";
 
 /// Expected shape of the networkless helper that copies restore bytes. Unlike

@@ -648,8 +648,7 @@ async fn stopped_volume_archives_without_a_business_instance() {
     for _ in 0..240 {
         runner.tick(std::time::Instant::now()).await;
         for instance in live_instances(&socket, &names) {
-            if let Ok(value) =
-                docker_stdout(&socket, &["exec", &instance, "cat", "/data/known.txt"])
+            if let Ok(value) = docker_stdout(&socket, &["exec", &instance, "cat", "/data/known.txt"])
             {
                 if value.as_bytes() == &known[..] {
                     seeded = true;
@@ -720,7 +719,9 @@ async fn stopped_volume_archives_without_a_business_instance() {
     for _ in 0..120 {
         runner.tick_backups(std::time::Instant::now()).await;
         if let Ok(bytes) = std::fs::read(&result_path) {
-            result = Some(serde_json::from_slice::<volume_backup::BackupResult>(&bytes).unwrap());
+            result = Some(
+                serde_json::from_slice::<volume_backup::BackupResult>(&bytes).unwrap(),
+            );
             break;
         }
         sleep(Duration::from_millis(500)).await;
@@ -761,9 +762,7 @@ async fn stopped_volume_archives_without_a_business_instance() {
         }
         let name_end = header[..100].iter().position(|b| *b == 0).unwrap_or(100);
         let name = String::from_utf8_lossy(&header[..name_end]).to_string();
-        let size_text = String::from_utf8_lossy(&header[124..135])
-            .trim()
-            .to_string();
+        let size_text = String::from_utf8_lossy(&header[124..135]).trim().to_string();
         let size = usize::from_str_radix(size_text.trim_end_matches('\0'), 8).unwrap_or(0);
         let body_start = offset + 512;
         if name.ends_with("known.txt") {
@@ -928,6 +927,8 @@ async fn restore_prepare_apply_copies_archive_into_stopped_volume() {
         let mut header = tar::Header::new_gnu();
         header.set_size(bytes.len() as u64);
         header.set_mode(0o640);
+        header.set_uid(1234);
+        header.set_gid(4321);
         header.set_cksum();
         builder.append_data(&mut header, path, bytes).unwrap();
     }
@@ -1061,6 +1062,27 @@ async fn restore_prepare_apply_copies_archive_into_stopped_volume() {
     )
     .expect("reading the restored target volume failed");
     assert_eq!(readback.as_bytes(), restored.as_slice());
+    let ownership = docker_stdout(
+        &socket,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            &format!("{target_volume}:/data:ro"),
+            volume_restore::HELPER_IMAGE,
+            "stat",
+            "-c",
+            "%u:%g",
+            "/data/restored.txt",
+        ],
+    )
+    .expect("reading restored ownership failed");
+    assert_eq!(
+        ownership, "1234:4321",
+        "the restore helper did not preserve archive ownership"
+    );
     let nested_readback = docker_stdout(
         &socket,
         &[

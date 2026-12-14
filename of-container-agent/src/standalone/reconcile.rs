@@ -2659,7 +2659,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_backup::E_INVALID,
                     format!("unreadable request: {error}"),
-                );
+                )
             }
         };
         if request.op_id != id {
@@ -2715,7 +2715,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_backup::E_ARCHIVE,
                     format!("volume inspect: {error}"),
-                );
+                )
             }
         }
         match (self.free_space)(dir) {
@@ -2729,7 +2729,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                         "spool filesystem has {free} bytes free, need at least {}",
                         volume_backup::MIN_FREE_BYTES
                     ),
-                );
+                )
             }
             Err(error) => {
                 return Self::backup_failed(
@@ -2737,7 +2737,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_backup::E_IO,
                     format!("free space check: {error}"),
-                );
+                )
             }
         }
         let names: Vec<(String, bool)> = self
@@ -2769,22 +2769,21 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     &request.op_id,
                 );
                 let registry_auth = match spec.image_credential_ref.as_deref() {
-                    Some(credential) => {
-                        match self
-                            .inputs
-                            .registry_auth(&request.tenant, credential, &spec.image)
-                        {
-                            Ok(auth) => Some(auth),
-                            Err(error) => {
-                                return Self::backup_failed(
-                                    dir,
-                                    id,
-                                    volume_backup::E_ARCHIVE,
-                                    format!("registry credential: {error}"),
-                                );
-                            }
+                    Some(credential) => match self.inputs.registry_auth(
+                        &request.tenant,
+                        credential,
+                        &spec.image,
+                    ) {
+                        Ok(auth) => Some(auth),
+                        Err(error) => {
+                            return Self::backup_failed(
+                                dir,
+                                id,
+                                volume_backup::E_ARCHIVE,
+                                format!("registry credential: {error}"),
+                            )
                         }
-                    }
+                    },
                     None => None,
                 };
                 let create_body =
@@ -2802,7 +2801,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     }) {
                         Ok(body) => body,
                         Err(error) => {
-                            return Self::backup_failed(dir, id, volume_backup::E_ARCHIVE, error);
+                            return Self::backup_failed(dir, id, volume_backup::E_ARCHIVE, error)
                         }
                     };
                 helper_archive = Some(volume_backup::HelperArchive {
@@ -2821,7 +2820,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_backup::E_NOT_FOUND,
                     "container has no instance on this cell".into(),
-                );
+                )
             }
         };
         let started = now;
@@ -3067,8 +3066,8 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
     /// Apply jobs are never aborted after they start: aborting the Rust task
     /// would not abort the copy already running inside the networkless helper,
     /// while it would skip the rollback path that makes the swap atomic.
-    /// Their copy commands carry the runner deadline as a timeout, so the
-    /// task converges to a real success/failure outcome instead.
+    /// Their copy commands carry a bounded helper timeout, so the task
+    /// converges to a real success/failure outcome instead.
     pub async fn tick_restores(&mut self, now: Instant) {
         let dir = volume_restore::dir(&self.config.standalone_dir);
         let ids: Vec<String> = self.restores.keys().cloned().collect();
@@ -3134,7 +3133,13 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         }
     }
 
-    fn restore_failed(dir: &std::path::Path, op_id: &str, code: &str, message: String) {
+    fn restore_failed(
+        dir: &std::path::Path,
+        op_id: &str,
+        code: &str,
+        message: String,
+        request: Option<&RestoreRequest>,
+    ) {
         tracing::warn!(op_id, code, %message, "volume restore failed");
         // Without the request the controller has abandoned the op (expiry
         // cleanup); its result would never be read.
@@ -3145,7 +3150,13 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             tracing::debug!(op_id, "volume restore abandoned by the controller");
             return;
         }
-        let result = RestoreResult::failed_parts(op_id, "unknown", "unknown", code, message);
+        // A syntactically valid request still carries the exact identity the
+        // controller matches before accepting the failure. Only malformed or
+        // op-mismatched input falls back to unknown markers.
+        let result = match request {
+            Some(request) => RestoreResult::failed(request, code, message),
+            None => RestoreResult::failed_parts(op_id, "unknown", "unknown", code, message),
+        };
         if let Err(error) = volume_restore::write_result(dir, &result) {
             tracing::warn!(%error, op_id, "writing volume restore result failed");
         }
@@ -3365,6 +3376,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_restore::E_INVALID,
                     format!("unreadable request: {error}"),
+                    None,
                 );
             }
         };
@@ -3374,10 +3386,11 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 id,
                 volume_restore::E_INVALID,
                 "request opId does not match its file".into(),
+                None,
             );
         }
         if let Err(error) = request.validate() {
-            return Self::restore_failed(dir, id, volume_restore::E_INVALID, error);
+            return Self::restore_failed(dir, id, volume_restore::E_INVALID, error, Some(&request));
         }
         if request.deadline_unix_ms <= volume_restore::unix_ms() {
             return Self::restore_failed(
@@ -3385,13 +3398,16 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 id,
                 volume_restore::E_TIMEOUT,
                 "request deadline passed".into(),
+                Some(&request),
             );
         }
         let is_apply = request.phase == "apply";
         let spec =
             match volume_restore::check_assignment(self.assignment.as_ref(), &request, is_apply) {
                 Ok(spec) => spec.clone(),
-                Err((code, message)) => return Self::restore_failed(dir, id, code, message),
+                Err((code, message)) => {
+                    return Self::restore_failed(dir, id, code, message, Some(&request));
+                }
             };
         let key: Key = (request.tenant.clone(), request.container_id.clone());
         if self.restores.values().any(|job| job.key == key) {
@@ -3409,6 +3425,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 id,
                 volume_restore::E_INVALID,
                 "runner has no restore identity directory".into(),
+                Some(&request),
             );
         }
         match (self.free_space)(dir) {
@@ -3422,6 +3439,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                         "restore filesystem has {free} bytes free, need at least {}",
                         volume_restore::MIN_FREE_BYTES
                     ),
+                    Some(&request),
                 );
             }
             Err(error) => {
@@ -3430,6 +3448,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_restore::E_IO,
                     format!("free space check: {error}"),
+                    Some(&request),
                 );
             }
         }
@@ -6949,7 +6968,7 @@ mod tests {
         assert_eq!(body["HostConfig"]["ReadonlyRootfs"], true);
         assert_eq!(
             body["HostConfig"]["CapAdd"],
-            serde_json::json!(["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"])
+            serde_json::json!(["CHOWN", "DAC_OVERRIDE", "FOWNER"])
         );
         assert_eq!(body["HostConfig"]["Mounts"][0]["Source"], prepared.stage);
         assert!(
@@ -7450,6 +7469,8 @@ mod tests {
         .await;
         assert_eq!(result.status, "FAILED");
         assert_eq!(result.code.as_deref(), Some(volume_restore::E_CONFLICT));
+        assert_eq!(result.phase, "apply");
+        assert_eq!(result.restore_id, request.restore_id);
         assert_eq!(
             prepared.harness.docker.state().volume_data.get(&target),
             Some(&original)

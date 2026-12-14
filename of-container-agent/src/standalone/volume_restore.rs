@@ -1902,6 +1902,16 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_accepts_zero_length_files_as_a_nonempty_payload() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = make_tar(&[("data/empty.txt", b"".as_slice())]);
+        let (stats, output) = sanitize_tar(&tmp, &input).unwrap();
+        assert_eq!(stats.bytes, 0);
+        assert_eq!(stats.file_count, 1);
+        assert_eq!(tar_file_contents(&output, "empty.txt"), Some(Vec::new()));
+    }
+
+    #[test]
     fn sanitize_rejects_traversal_and_absolute_paths() {
         for path in ["data/../evil", "/evil", "data//../evil"] {
             let tmp = tempfile::tempdir().unwrap();

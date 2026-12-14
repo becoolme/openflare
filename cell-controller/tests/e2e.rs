@@ -161,6 +161,76 @@ async fn end_to_end_publish_pull_verify_assign_ack() {
     assert_eq!(sent[0].fence_revision, 7);
 }
 
+/// A runner-readiness bit that changes after a revision was already applied
+/// must reach the control plane without waiting for an unrelated new desired
+/// revision. The re-ack replays the exact original verdict; only the capability
+/// set changes.
+#[tokio::test]
+async fn restore_capability_change_reports_current_revision() {
+    let mut rig = rig(&["p0"]);
+    let snapshot = publish("cell-1", 7, &[worker("w1", None)], 3600);
+    rig.source.push(Ok(Some(snapshot.bytes.clone())));
+    let outcome = rig.controller.reconcile_once(now()).await;
+    assert_eq!(
+        outcome,
+        ReconcileOutcome::Applied {
+            revision: 7,
+            acked: true
+        }
+    );
+    assert_eq!(rig.ack.sent().len(), 1);
+    assert!(
+        !rig.ack.sent()[0]
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .container_volume_restore
+    );
+    let deliveries = rig.channel.apply_calls("p0");
+
+    rig.controller.set_container_volume_restore_capability(true);
+    rig.source.push(Ok(Some(snapshot.bytes.clone())));
+    let outcome = rig.controller.reconcile_once(now()).await;
+    assert_eq!(outcome, ReconcileOutcome::AlreadyApplied { revision: 7 });
+    let sent = rig.ack.sent();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[1].status, sent[0].status);
+    assert_eq!(sent[1].revision, 7);
+    assert_eq!(sent[1].payload_digest, sent[0].payload_digest);
+    assert!(
+        sent[1]
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .container_volume_restore
+    );
+    assert_eq!(
+        rig.channel.apply_calls("p0"),
+        deliveries,
+        "capability re-report re-delivered the workload"
+    );
+
+    // Re-setting the same value is a no-op; removing readiness reports false
+    // through the same bounded path.
+    rig.controller.set_container_volume_restore_capability(true);
+    rig.source.push(Ok(Some(snapshot.bytes.clone())));
+    rig.controller.reconcile_once(now()).await;
+    assert_eq!(rig.ack.sent().len(), 2);
+
+    rig.controller.set_container_volume_restore_capability(false);
+    rig.source.push(Ok(Some(snapshot.bytes.clone())));
+    rig.controller.reconcile_once(now()).await;
+    let sent = rig.ack.sent();
+    assert_eq!(sent.len(), 3);
+    assert!(
+        !sent[2]
+            .capabilities
+            .as_ref()
+            .unwrap()
+            .container_volume_restore
+    );
+}
+
 /// MIG-1/MIG-4: a pod that landed the revision but reports tenant-level
 /// failures stays pod-Ready (one bad tenant never drains the cell) —
 /// but the ACK must NOT claim APPLIED: a latched `SwitchFailed` tenant

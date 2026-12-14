@@ -1286,8 +1286,22 @@ impl CellController {
     /// Restore support is proven by the co-located runner marker, which can
     /// appear after this controller starts. The reconcile loop refreshes this
     /// one bit instead of freezing a false negative into every later ACK.
+    /// Because capabilities only ride desired ACKs, a changed bit also makes
+    /// the current applied revision eligible for the existing exact-report
+    /// re-ack path; otherwise a marker appearing/disappearing on an otherwise
+    /// idle cell could leave the control plane's stored bit stale forever.
     pub fn set_container_volume_restore_capability(&mut self, enabled: bool) {
+        if self.deps.capabilities.container_volume_restore == enabled {
+            return;
+        }
         self.deps.capabilities.container_volume_restore = enabled;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(applied) = &mut state.applied {
+            if applied.ack_delivered && !applied.ack_terminal && applied.pending_report.is_some() {
+                applied.ack_delivered = false;
+                applied.next_ack_after = DateTime::<Utc>::MIN_UTC;
+            }
+        }
     }
 
     /// Apply a rendered NetworkPolicy manifest through

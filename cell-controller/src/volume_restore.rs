@@ -1,6 +1,6 @@
 //! `CONTAINER_VOLUME_RESTORE` protocol — controller/runner wire types.
 //!
-//! This module is the protocol contract before the executor lands. The
+//! This module is the controller side of the restore executor. The
 //! control plane mints two separate ops for one restore:
 //!
 //! 1. `phase = "prepare"` is non-destructive. The controller authenticates
@@ -1050,10 +1050,10 @@ fn done_result(
         .validation
         .clone()
         .ok_or("DONE result missing validation")?;
+    // Unlike the signed archive metadata, this byte count is plaintext
+    // evidence. A valid volume can consist entirely of zero-length files, so
+    // zero is legal here; `fileCount` is the non-empty payload proof.
     let bytes = result.bytes.ok_or("DONE result missing bytes")?;
-    if bytes == 0 {
-        return Err("a valid restore payload cannot have zero bytes".into());
-    }
     let file_count = result.file_count.ok_or("DONE result missing fileCount")?;
     Ok(RestoreDoneResult {
         phase: payload.phase.clone(),
@@ -1183,6 +1183,31 @@ mod tests {
         assert!(result.validate().is_err());
         result.pre_restore_volume = None;
         result.validate().unwrap();
+    }
+
+    #[test]
+    fn done_result_accepts_zero_plaintext_bytes_when_files_exist() {
+        let mut runner = RunnerResult {
+            op_id: "op_restore_01".into(),
+            status: "DONE".into(),
+            phase: "prepare".into(),
+            restore_id: "vres_01".into(),
+            stage_id: Some("ofrestore-stage-01".into()),
+            validation: Some("volume-shape".into()),
+            bytes: Some(0),
+            file_count: Some(3),
+            pre_restore_volume: None,
+            duration_ms: 7,
+            code: None,
+            message: None,
+        };
+        let done = done_result(&payload("prepare"), &runner).unwrap();
+        assert_eq!(done.bytes, 0);
+        done.validate().unwrap();
+
+        runner.file_count = Some(0);
+        let done = done_result(&payload("prepare"), &runner).unwrap();
+        assert!(done.validate().is_err());
     }
 
     #[test]
@@ -1441,6 +1466,52 @@ mod tests {
         };
         assert_eq!(ack.status, "FAILED");
         assert!(ack.error.as_deref().unwrap_or_default().contains(E_RUNNER));
+    }
+
+    #[tokio::test]
+    async fn runner_failure_with_exact_identity_preserves_its_error_code() {
+        let base = start_plane_and_object(b"unused".to_vec()).await;
+        let plane = Arc::new(
+            RestorePlane::new(
+                &base,
+                "cell-1",
+                "cell-token".into(),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let exec = executor(&tmp, plane, true);
+        let op = executable_op("apply", 55);
+        assert_eq!(exec.execute(&op).await, VolumeRestoreExecution::Defer);
+        let runner_failed = RunnerResult {
+            op_id: op.id.clone(),
+            status: "FAILED".into(),
+            phase: "apply".into(),
+            restore_id: "vres_01".into(),
+            stage_id: None,
+            validation: None,
+            bytes: None,
+            file_count: None,
+            pre_restore_volume: None,
+            duration_ms: 3,
+            code: Some(E_CONFLICT.into()),
+            message: Some("target container is not stopped in desired state".into()),
+        };
+        std::fs::write(
+            exec.file(&op.id, RESULT_SUFFIX),
+            serde_json::to_vec(&runner_failed).unwrap(),
+        )
+        .unwrap();
+        let VolumeRestoreExecution::Terminal(ack) = exec.execute(&op).await else {
+            panic!("runner failure did not become terminal");
+        };
+        assert_eq!(ack.status, "FAILED");
+        let error = ack.error.as_deref().unwrap_or_default();
+        assert!(error.contains(E_CONFLICT), "{error}");
+        assert!(!error.contains(E_RUNNER), "{error}");
+        assert!(error.contains("not stopped"), "{error}");
     }
 
     #[tokio::test]
