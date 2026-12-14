@@ -211,6 +211,7 @@ mod tests {
                 },
                 "HostConfig": { "Memory": memory },
             }),
+            id: "d".repeat(64),
             running,
             exit_code: 0,
             archives: vec![],

@@ -17,6 +17,9 @@ use crate::docker_control::{percent_encode, DockerControl};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Listed {
     pub name: String,
+    /// Docker's container id: unique for every create, even when a later
+    /// container reuses the same name.
+    pub id: String,
     pub labels: BTreeMap<String, String>,
     pub running: bool,
 }
@@ -198,17 +201,18 @@ pub trait DockerApi: Send {
             "volume sizes not supported",
         ))
     }
-    /// Raw `GET /containers/{name}/logs` body (stdout+stderr, timestamps,
+    /// Raw `GET /containers/{id}/logs` body (stdout+stderr, timestamps,
     /// multiplexed unless the container has a TTY): at most the last `tail`
-    /// entries at or after `since_ns` (unix nanoseconds). `Ok(None)` = no
-    /// such container.
+    /// entries at or after `since_ns` (unix nanoseconds). `id` may be a name
+    /// or a Docker id; using the id pins the read to one created container
+    /// across a name reuse race. `Ok(None)` = no such container.
     async fn logs(
         &mut self,
-        name: &str,
+        id: &str,
         since_ns: u64,
         tail: usize,
     ) -> io::Result<Option<Vec<u8>>> {
-        let _ = (name, since_ns, tail);
+        let _ = (id, since_ns, tail);
         Ok(Some(Vec::new()))
     }
     /// Labels of a volume; `Ok(None)` = no such volume.
@@ -337,6 +341,50 @@ fn status_error(operation: &str, status: u16) -> io::Error {
     io::Error::other(format!("Docker {operation} returned status {status}"))
 }
 
+/// Items of Docker's `GET /containers/json` response. A malformed row is
+/// ignored rather than failing the whole list, matching the historical
+/// behaviour for rows without a usable name.
+fn parse_instance_list(value: &Value) -> io::Result<Vec<Listed>> {
+    let items = value
+        .as_array()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "list not an array"))?;
+    let mut out = Vec::new();
+    for item in items {
+        let Some(name) = item
+            .get("Names")
+            .and_then(Value::as_array)
+            .and_then(|names| names.first())
+            .and_then(Value::as_str)
+            .map(|name| name.trim_start_matches('/').to_string())
+        else {
+            continue;
+        };
+        let id = item
+            .get("Id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let labels = item
+            .get("Labels")
+            .and_then(Value::as_object)
+            .map(|labels| {
+                labels
+                    .iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let running = item.get("State").and_then(Value::as_str) == Some("running");
+        out.push(Listed {
+            name,
+            id,
+            labels,
+            running,
+        });
+    }
+    Ok(out)
+}
+
 fn parse(body: &[u8], operation: &str) -> io::Result<Value> {
     serde_json::from_slice(body).map_err(|_| {
         io::Error::new(
@@ -460,38 +508,7 @@ impl DockerApi for RealDocker {
             return Err(status_error("container list", status));
         }
         let value = parse(&body, "container list")?;
-        let items = value
-            .as_array()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "list not an array"))?;
-        let mut out = Vec::new();
-        for item in items {
-            let Some(name) = item
-                .get("Names")
-                .and_then(Value::as_array)
-                .and_then(|names| names.first())
-                .and_then(Value::as_str)
-                .map(|name| name.trim_start_matches('/').to_string())
-            else {
-                continue;
-            };
-            let labels = item
-                .get("Labels")
-                .and_then(Value::as_object)
-                .map(|labels| {
-                    labels
-                        .iter()
-                        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let running = item.get("State").and_then(Value::as_str) == Some("running");
-            out.push(Listed {
-                name,
-                labels,
-                running,
-            });
-        }
-        Ok(out)
+        parse_instance_list(&value)
     }
 
     async fn inspect(&mut self, name: &str) -> io::Result<Option<Inspected>> {
@@ -572,13 +589,13 @@ impl DockerApi for RealDocker {
 
     async fn logs(
         &mut self,
-        name: &str,
+        id: &str,
         since_ns: u64,
         tail: usize,
     ) -> io::Result<Option<Vec<u8>>> {
         let path = format!(
             "/containers/{}/logs?stdout=1&stderr=1&timestamps=1&since={}.{:09}&tail={tail}",
-            enc(name),
+            enc(id),
             since_ns / 1_000_000_000,
             since_ns % 1_000_000_000
         );
@@ -1038,6 +1055,9 @@ pub mod mock {
     #[derive(Clone, Debug)]
     pub struct MockContainer {
         pub body: Value,
+        /// Docker-like container id. Creates mint a fresh value even when a
+        /// name is reused, so log tests exercise the production identity rule.
+        pub id: String,
         pub running: bool,
         pub exit_code: i64,
         pub archives: Vec<(String, Vec<u8>)>,
@@ -1068,6 +1088,8 @@ pub mod mock {
         /// `(container, probe result)` for every stop while `stop_probe` is set.
         pub backends_at_stop: Vec<(String, usize)>,
         pub containers: BTreeMap<String, MockContainer>,
+        /// Number of containers ever created, used to mint Docker-like ids.
+        pub next_container_id: u64,
         /// Every create body ever accepted, keyed by container name; retained
         /// after removal so tests can inspect short-lived helpers.
         pub create_bodies: BTreeMap<String, Value>,
@@ -1102,6 +1124,9 @@ pub mod mock {
         /// Raw logs body per container (returned whatever `since` is, as
         /// Docker's inclusive `since` may repeat entries).
         pub logs: BTreeMap<String, Vec<u8>>,
+        /// Lookup key of every logs call, so tests can tell a name read from
+        /// an id-pinned read.
+        pub log_requests: Vec<String>,
         /// Exec invocations `(container, argv)`, for assertions.
         pub execs: Vec<(String, Vec<String>)>,
         /// Response for every exec; absent means success with empty output.
@@ -1326,6 +1351,7 @@ pub mod mock {
                 .iter()
                 .map(|(name, container)| Listed {
                     name: name.clone(),
+                    id: container.id.clone(),
                     labels: container.body["Labels"]
                         .as_object()
                         .map(|labels| {
@@ -1380,10 +1406,13 @@ pub mod mock {
                 return Err(io::Error::other("create failed"));
             }
             state.create_bodies.insert(name.to_string(), body.clone());
+            state.next_container_id = state.next_container_id.saturating_add(1);
+            let id = format!("{:064x}", state.next_container_id);
             state.containers.insert(
                 name.to_string(),
                 MockContainer {
                     body: body.clone(),
+                    id,
                     running: false,
                     exit_code: 0,
                     archives: vec![],
@@ -1644,28 +1673,56 @@ pub mod mock {
 
         async fn logs(
             &mut self,
-            name: &str,
+            id: &str,
             _since_ns: u64,
             _tail: usize,
         ) -> io::Result<Option<Vec<u8>>> {
-            let state = self.state();
-            if !state.containers.contains_key(name) {
-                return Ok(None);
-            }
-            Ok(Some(state.logs.get(name).cloned().unwrap_or_default()))
+            let mut state = self.state();
+            state.log_requests.push(id.to_string());
+            let key = if state.containers.contains_key(id) {
+                id.to_string()
+            } else {
+                let Some((key, _)) = state
+                    .containers
+                    .iter()
+                    .find(|(_, container)| container.id == id)
+                else {
+                    return Ok(None);
+                };
+                key.clone()
+            };
+            Ok(Some(state.logs.get(&key).cloned().unwrap_or_default()))
         }
     }
 }
 
 #[cfg(test)]
 mod exec_frame_tests {
-    use super::parse_exec_frames;
+    use super::{parse_exec_frames, parse_instance_list};
 
     fn frame(kind: u8, payload: &[u8]) -> Vec<u8> {
         let mut out = vec![kind, 0, 0, 0];
         out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn instance_list_carries_docker_ids() {
+        let parsed = parse_instance_list(&serde_json::json!([
+            {
+                "Id": "a".repeat(64),
+                "Names": ["/ofc-a"],
+                "State": "running",
+                "Labels": {"openflare.runner": "standalone"}
+            },
+            {"Id": "b".repeat(64), "State": "created"}
+        ]))
+        .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].name, "ofc-a");
+        assert_eq!(parsed[0].id, "a".repeat(64));
+        assert!(parsed[0].running);
     }
 
     #[test]
