@@ -185,7 +185,7 @@ export class ImagesFacade extends WorkerEntrypoint {
                                 if (frames.length - 1 >= MAX_DRAW_IMAGES) {
                                     return imagesError(9423, "images: too many draw images", 400);
                                 }
-                                const overlay = await rasterizeText(pendingText, new Uint8Array(await field.arrayBuffer()), IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS - framePixels);
+                                const overlay = await rasterizeText(pendingText, new Uint8Array(await field.arrayBuffer()), Math.min(IMAGES_TRANSFORM_MAX_PIXELS, IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS - framePixels));
                                 frames.push(overlay);
                                 framePixels += overlay.width * overlay.height;
                                 pendingText = undefined;

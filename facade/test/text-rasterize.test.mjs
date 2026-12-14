@@ -107,9 +107,18 @@ test("rasterizeText: size/color defaults, multi-char", async () => {
 });
 
 test("rasterizeText: pixel budget rejects before rasterization", async () => {
+  const spec = parseTextSpec('{"text":"HI","size":40}');
+  const exact = await rasterizeText(spec, FONT);
+  const pixels = exact.width * exact.height;
+  const atBoundary = await rasterizeText(spec, FONT, pixels);
+  assert.equal(atBoundary.width, exact.width);
   await assert.rejects(
-    rasterizeText(parseTextSpec('{"text":"HI","size":40}'), FONT, 1),
+    rasterizeText(spec, FONT, pixels - 1),
     (error) => error?.code === 9401 && /before rasterization/.test(error.message),
+  );
+  await assert.rejects(
+    rasterizeText(parseTextSpec('{"text":"   "}'), FONT, 0),
+    (error) => error?.code === 9401 && /cumulative transform pixel budget/.test(error.message),
   );
 });
 

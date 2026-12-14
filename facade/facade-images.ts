@@ -262,7 +262,10 @@ export class ImagesFacade extends WorkerEntrypoint {
               const overlay = await rasterizeText(
                 pendingText,
                 new Uint8Array(await field.arrayBuffer()),
-                IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS - framePixels,
+                Math.min(
+                  IMAGES_TRANSFORM_MAX_PIXELS,
+                  IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS - framePixels,
+                ),
               );
               frames.push(overlay);
               framePixels += overlay.width * overlay.height;

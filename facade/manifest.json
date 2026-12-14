@@ -568,8 +568,8 @@
           "name": "facade/facade-images.js",
           "dist": "facade/dist/facade/facade-images.js",
           "source": "facade/facade-images.ts",
-          "sourceSha256": "605f7c25447c6b0b107a71767bc6e1027d6400c194b035c527529087594244a4",
-          "sha256": "1070e9ca65fe88d503e833fec58ef870ff9549db7b2777c34607755724141046"
+          "sourceSha256": "eb2f7d7609fcfe2b292b5d4f728113b1353a715b895511612007e41c9265033d",
+          "sha256": "e7c8999109bc072d9c919d6d8e2d4fbe03255009532734d5314e787f90a694ad"
         },
         {
           "name": "facade/images-decode.js",
@@ -610,8 +610,8 @@
           "name": "facade/text-rasterize.js",
           "dist": "facade/dist/facade/text-rasterize.js",
           "source": "facade/text-rasterize.ts",
-          "sourceSha256": "b25dc5b9a3fd9cb235d662632e9cf4647a2cd9ae314ae52fb327668a75f2ab8e",
-          "sha256": "fd42829eb6f7dc0d3c1ee6c768cd98f19f977e806d98280fbf1b418814967e7a"
+          "sourceSha256": "ba89bde074edd78e7a8a341c74c932ce61fa73a951ab81c6dc87c1ce98e5c5c1",
+          "sha256": "9b0700943195d6172e77d317fb1ca73232c09b6fe61c315a3c5f8e477b86631c"
         },
         {
           "name": "facade/text-spec.js",

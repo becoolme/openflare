@@ -34,6 +34,9 @@ export async function rasterizeText(spec, fontBytes, maxPixels = IMAGES_TRANSFOR
     }
     const bbox = resvg.innerBBox();
     if (bbox === undefined || bbox.width < 1 || bbox.height < 1) {
+        if (maxPixels < 1) {
+            throw new EngineError(9401, "images: rendered text exceeds the cumulative transform pixel budget");
+        }
         return {
             data: new Uint8ClampedArray(4),
             width: 1,
