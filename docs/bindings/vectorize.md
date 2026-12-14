@@ -215,9 +215,10 @@ on the provider config enables the backend; absent → ops fail closed
 - `of-provider/src/vectorize.rs` — backend unit tests: cosine/euclidean
   ordering, negative-dot-product scores, namespace + metadata filters,
   bounded exact top-k selection, insert/upsert/delete/getByIds
-  round-trips, per-index count/byte capacity enforcement, oversized
-  legacy indexes staying queryable while growth is refused, and
-  dims/spec-drift fail-closed.
+  round-trips, per-index count/byte capacity enforcement, response
+  byte budget (pre-scan estimate, heap retention, cumulative match
+  building, `getByIds` batches), oversized legacy indexes staying
+  queryable while growth is refused, and dims/spec-drift fail-closed.
 
 ## Known differences from Cloudflare
 

@@ -423,6 +423,33 @@ fn row_response_estimate(
         })
 }
 
+/// Payload bytes retained for one scored row in a top-k candidate
+/// set. Fields the caller did not ask for have already been dropped
+/// to empty by the candidate producers, so summing the retained
+/// field lengths charges exactly what the set holds.
+fn retained_payload_bytes(row: &ScoredRow) -> usize {
+    row.2
+        .len()
+        .saturating_add(row.3.len())
+        .saturating_add(row.4.len())
+}
+
+/// Charge `payload` against the bytes retained in a candidate set,
+/// rejecting past the response budget. Raw retained bytes never
+/// exceed the eventual serialized size of the same rows (f32 blobs
+/// serialize at no fewer than four bytes per float including the
+/// comma; metadata reserializes at about its stored length).
+fn charge_retained(retained: usize, payload: usize) -> Result<usize, (u16, Value)> {
+    let next = retained
+        .checked_add(payload)
+        .ok_or_else(response_too_large_err)?;
+    if next > MAX_VECTORIZE_RESPONSE_BYTES {
+        Err(response_too_large_err())
+    } else {
+        Ok(next)
+    }
+}
+
 impl VectorizeStore {
     /// `root` must be `0700` — created if absent (service-owned dir),
     /// matching the `[vectorize] dir` config contract. An existing
@@ -837,18 +864,20 @@ fn validate_meta(meta: &Value) -> Result<(), (u16, Value)> {
         .ok_or_else(|| vec_err(3011, "metadata must be an object"))?;
     let mut bytes = 0usize;
     for (k, v) in obj {
-        bytes += k.len();
+        // Charge every entry at its stored (serialized) size:
+        // quoted/escaped key, value including number/bool/array
+        // contents and string escapes, plus separators. Raw lengths
+        // were previously uncounted for number/bool/array values
+        // (arrays were only bounded per-field), so many fields
+        // could store a metadata blob far past MAX_META_BYTES while
+        // nominally validating — the payload a later query retains.
+        bytes += serde_json::to_string(k).map_or_else(|_| k.len() + 2, |s| s.len())
+            + v.to_string().len()
+            + 2;
         let ok = match v {
-            Value::String(s) => {
-                bytes += s.len();
-                true
-            }
+            Value::String(_) | Value::Bool(_) => true,
             Value::Number(n) => n.is_f64() || n.is_i64() || n.is_u64(),
-            Value::Bool(_) => true,
-            Value::Array(a) => {
-                a.iter().all(|x| x.is_string())
-                    && a.iter().map(|x| x.as_str().unwrap().len()).sum::<usize>() < 1024
-            }
+            Value::Array(a) => a.iter().all(|x| x.is_string()),
             _ => false,
         };
         if !ok {
@@ -1030,6 +1059,7 @@ impl Index {
         drop(stmt);
 
         let mut scored = Vec::with_capacity(hits.len());
+        let mut retained = 0usize;
         for (i, (rowid, _)) in hits.into_iter().enumerate() {
             if i.is_multiple_of(DEADLINE_CHECK_INTERVAL) {
                 check_deadline(deadline)?;
@@ -1048,13 +1078,17 @@ impl Index {
             // exactly as the exact-scan path already drops.
             let vals = if return_values { vals } else { Vec::new() };
             let meta = if return_metadata { meta } else { String::new() };
-            scored.push((
+            let candidate = (
                 vector_score(self.metric, qvec, &decoded),
                 rowid,
                 vid,
                 meta,
                 vals,
-            ));
+            );
+            // The hit set is the final match set: stop before
+            // retaining payloads past the response budget.
+            retained = charge_retained(retained, retained_payload_bytes(&candidate))?;
+            scored.push(candidate);
         }
         Ok(scored)
     }
@@ -1088,6 +1122,12 @@ impl Index {
         .map_err(|_| vec_err(3100, "index read failed"))?;
 
         let mut heap = BinaryHeap::new();
+        // Payload bytes currently retained in the heap, credited on
+        // eviction below: the heap is the transient allocation that
+        // must stay bounded while scanning, before any match is
+        // built (a stored row's metadata or blob can be far larger
+        // than the nominal per-row estimate the pre-scan gate used).
+        let mut retained = 0usize;
         check_deadline(deadline)?;
         let mut scanned = 0usize;
         while let Some(row) = rows
@@ -1113,10 +1153,18 @@ impl Index {
                 metric: self.metric,
                 row: (score, rowid, vid, meta, vals),
             };
+            let payload = retained_payload_bytes(&candidate.row);
             if heap.len() < top_k {
+                retained = charge_retained(retained, payload)?;
                 heap.push(candidate);
             } else if let Some(mut worst) = heap.peek_mut() {
                 if candidate.cmp(&worst) == Ordering::Less {
+                    // Credit the evicted row before charging the new
+                    // one, so retained tracks the heap's actual
+                    // contents over a long scan instead of growing
+                    // with every replacement.
+                    let credited = retained.saturating_sub(retained_payload_bytes(&worst.row));
+                    retained = charge_retained(credited, payload)?;
                     *worst = candidate;
                 }
             }
@@ -2724,24 +2772,26 @@ mod tests {
         // Seed directly (bypassing insert-time metadata validation):
         // 5000 rows whose stored metadata is ~2 KB each. The nominal
         // pre-scan estimate charges MAX_META_BYTES per row and so
-        // passes; only the cumulative actual accounting can stop
-        // this response (~10 MiB of metadata) from being built.
+        // passes; only the retained/cumulative actual accounting
+        // stops this response (~10 MiB of metadata) before it is
+        // built and sent.
         let meta = format!("{{\"k\":\"{}\"}}", "x".repeat(2000));
         let blob = encode_vals(&[1.0, 0.0, 0.0]);
         {
-            let ix = lock_recoverable(&ix.inner);
+            let mut ix = lock_recoverable(&ix.inner);
             assert!(
                 response_estimate(5000, 3, false, true) <= MAX_VECTORIZE_RESPONSE_BYTES,
                 "precondition: nominal estimate must pass"
             );
+            let tx = ix.conn.transaction().unwrap();
             for i in 0..5000 {
-                ix.conn
-                    .execute(
-                        "INSERT INTO ids(vid, meta, vals) VALUES(?1, ?2, ?3)",
-                        params![format!("v{i}"), meta, blob],
-                    )
-                    .unwrap();
+                tx.execute(
+                    "INSERT INTO ids(vid, meta, vals) VALUES(?1, ?2, ?3)",
+                    params![format!("v{i}"), meta, blob],
+                )
+                .unwrap();
             }
+            tx.commit().unwrap();
         }
 
         let (s, e) = store.op(
@@ -2872,5 +2922,92 @@ mod tests {
         let matches = build_matches(scored, true, "none", far_deadline()).unwrap();
         assert_eq!(matches.len(), 3);
         assert_eq!(matches[0]["values"], json!([1.0, 0.0]));
+    }
+
+    #[test]
+    fn metadata_size_counts_array_and_number_values() {
+        let (_dir, store) = store();
+        // Each array field is under any per-field bound, but the
+        // stored metadata is far over the ~1 KiB cap in total.
+        // Array contents were previously uncounted, so this passed.
+        let wide = json!({
+            "a": ["x".repeat(600)],
+            "b": ["y".repeat(600)],
+        });
+        let (s, e) = insert(
+            &store,
+            json!([{"id":"a","values":[1.0,0.0,0.0],"metadata":wide}]),
+        );
+        assert_eq!(s, 400, "{e}");
+        assert_eq!(e["code"], 3011, "{e}");
+
+        // Numeric values carry stored bytes too.
+        let mut obj = Map::new();
+        for i in 0..200 {
+            obj.insert(format!("k{i}"), json!(123_456_789.0));
+        }
+        let numeric = Value::Object(obj);
+        assert!(numeric.to_string().len() > MAX_META_BYTES);
+        let (s, e) = insert(
+            &store,
+            json!([{"id":"a","values":[1.0,0.0,0.0],"metadata":numeric}]),
+        );
+        assert_eq!(s, 400, "{e}");
+        assert_eq!(e["code"], 3011, "{e}");
+
+        // Escapes count at stored size: 300 control characters are
+        // 300 raw bytes but ~1800 serialized bytes.
+        let escaped = json!({"k": "\u{1}".repeat(300)});
+        let (s, e) = insert(
+            &store,
+            json!([{"id":"a","values":[1.0,0.0,0.0],"metadata":escaped}]),
+        );
+        assert_eq!(s, 400, "{e}");
+        assert_eq!(e["code"], 3011, "{e}");
+    }
+
+    #[test]
+    fn exact_heap_retained_charge_credits_evictions() {
+        let (_dir, store) = store();
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        // Scores strictly improve with scan order, so every row
+        // after the heap fills evicts the current worst. Retained
+        // bytes must track the heap contents (five rows), not grow
+        // by one payload per replacement (20000 rows): without the
+        // eviction credit this query is falsely rejected below.
+        let meta = format!("{{\"k\":\"{}\"}}", "x".repeat(500));
+        {
+            let mut ix = lock_recoverable(&ix.inner);
+            let tx = ix.conn.transaction().unwrap();
+            for i in 0..20_000 {
+                let t = (20_000 - i) as f32 / 1000.0;
+                tx.execute(
+                    "INSERT INTO ids(vid, meta, vals) VALUES(?1, ?2, ?3)",
+                    params![format!("v{i}"), meta, encode_vals(&[1.0, t, 0.0])],
+                )
+                .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+
+        let (s, out) = store.op(
+            "t1",
+            "abcdefghijklmnopqrstuvwxyz",
+            3,
+            "cosine",
+            "query",
+            &body(json!({
+                "vector":[1.0,0.0,0.0],
+                "topK":5,
+                "filter":{},
+                "returnMetadata":"all",
+            })),
+            far_deadline(),
+        );
+        assert_eq!(s, 200, "{out}");
+        assert_eq!(out["count"], 5);
+        assert_eq!(out["matches"][0]["id"], "v19999");
     }
 }
