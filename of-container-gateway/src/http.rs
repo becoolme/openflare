@@ -513,14 +513,18 @@ mod tests {
         })
         .await;
 
-        let response = handle_with(
-            Some(net()),
-            dir.path(),
-            Ipv4Addr::new(10, 200, 0, 2),
-            request(),
-            short(),
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_with(
+                Some(net()),
+                dir.path(),
+                Ipv4Addr::new(10, 200, 0, 2),
+                request(),
+                short(),
+            ),
         )
         .await
+        .expect("a wedged dispatch must not wait forever")
         .unwrap();
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert!(
@@ -607,14 +611,18 @@ mod tests {
         })
         .await;
 
-        let response = handle_with(
-            Some(net()),
-            dir.path(),
-            Ipv4Addr::new(10, 200, 0, 2),
-            request(),
-            short(),
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_with(
+                Some(net()),
+                dir.path(),
+                Ipv4Addr::new(10, 200, 0, 2),
+                request(),
+                short(),
+            ),
         )
         .await
+        .expect("the response head must arrive")
         .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let error = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
@@ -653,17 +661,21 @@ mod tests {
             .header(hyper::header::CONNECTION, "upgrade")
             .body(Empty::<Bytes>::new())
             .unwrap();
-        let response = handle_with(
-            Some(net()),
-            dir.path(),
-            Ipv4Addr::new(10, 200, 0, 2),
-            request,
-            Timeouts {
-                body_idle: Duration::ZERO,
-                ..short()
-            },
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_with(
+                Some(net()),
+                dir.path(),
+                Ipv4Addr::new(10, 200, 0, 2),
+                request,
+                Timeouts {
+                    body_idle: Duration::ZERO,
+                    ..short()
+                },
+            ),
         )
         .await
+        .expect("the upgrade response head must arrive")
         .unwrap();
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
