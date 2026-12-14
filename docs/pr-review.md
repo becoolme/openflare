@@ -61,10 +61,17 @@ Review the diff against main, not the description.
 
 ## Fixing
 
-Fix blockers and small findings yourself on the PR branch instead of
-commenting and waiting. Hold a PR only for a real design or product
-decision; even then, prefer landing the companion change yourself and say
-what you chose in a PR comment.
+Fix problems yourself on the PR branch instead of commenting and waiting.
+This covers functional bugs (wrong behaviour, missed cases, a regression on a
+supported deployment, an incomplete fix for the linked issue), failing
+checks, conflicts and small findings. Every functional fix comes with a
+regression test that fails without it. Do not merge a PR with a known
+functional problem and plan to fix it later.
+
+Hold a PR only for a real design or product decision; even then, prefer
+landing the companion change yourself and say what you chose in a PR
+comment. If the PR's approach is wrong and cannot be fixed within its scope,
+close it with a short reason and open an issue or a replacement PR.
 
 - Work in a temporary `git worktree`; remove it and any temporary refs
   afterwards.
@@ -79,8 +86,11 @@ what you chose in a PR comment.
   local tool version drift (for example a newer rustfmt reformatting
   untouched files).
 - Commit with an English Conventional Commits message, no AI attribution.
-  Then update the PR title and description so they still match, and leave a
-  short comment saying what you changed and why.
+  Then update the PR so it describes the code that will merge: title,
+  Summary, Changes, the Test plan with your new results, and Notes for any
+  remaining risk. Leave a short comment saying what you changed and why.
+- After pushing, the PR goes through review and CI again at the new head
+  before it is merged.
 
 ## Local checks before pushing
 
