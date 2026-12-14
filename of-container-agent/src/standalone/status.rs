@@ -45,9 +45,17 @@ pub struct ContainerStatus {
     pub deployment_id: String,
     pub desired_replicas: u32,
     pub ready_replicas: u32,
-    /// True while the desired spec carries `stopped: true`: the runner
-    /// holds every replica stopped and reports no instances. Omitted
-    /// while false.
+    /// True when the desired spec carries `stopped: true`. This is intent
+    /// only and is not evidence that the writer stopped.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desired_stopped: bool,
+    /// True only when every tracked instance is confirmed stopped or gone.
+    /// This is the runner's no-writer evidence for a stopped desired state.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_stopped: bool,
+    /// Legacy alias of `verifiedStopped`. Early consumers read this field as
+    /// runner-confirmed stopped evidence, so it must never mean merely
+    /// desired-stopped.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub stopped: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -129,6 +137,8 @@ mod tests {
                 deployment_id: "d1".into(),
                 desired_replicas: 1,
                 ready_replicas: 0,
+                desired_stopped: false,
+                verified_stopped: false,
                 stopped: false,
                 error: None,
                 instances: vec![],

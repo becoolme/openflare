@@ -18,6 +18,9 @@
 //! - **Bounded + fail soft**: a file over [`MAX_STATUS_BYTES`] or that does
 //!   not parse is skipped (logged, never pushed); a failed push backs off
 //!   exponentially (cap [`BACKOFF_MAX`]) and is retried with the latest file.
+//! - **Conservative stop evidence**: legacy `stopped` is relayed only when
+//!   the runner also proves the current contract by emitting
+//!   `verifiedStopped`; desired-stopped alone is never no-writer evidence.
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -73,6 +76,16 @@ pub struct ContainerStatus {
     pub deployment_id: String,
     pub desired_replicas: u32,
     pub ready_replicas: u32,
+    /// Desired stop intent. This alone is not no-writer evidence.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub desired_stopped: bool,
+    /// Runner-confirmed evidence that every tracked writer is stopped or gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verified_stopped: bool,
+    /// Legacy runner-confirmed stopped flag. It is forwarded only when the
+    /// explicit verified field proves a current runner wrote it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     #[serde(default)]
@@ -158,9 +171,17 @@ impl StatusSource for FileStatusSource {
         if bytes.len() > MAX_STATUS_BYTES {
             return Err("status.json too large".into());
         }
-        serde_json::from_slice(&bytes)
-            .map(Some)
-            .map_err(|e| format!("status json: {e}"))
+        let mut status: RunnerStatus =
+            serde_json::from_slice(&bytes).map_err(|e| format!("status json: {e}"))?;
+        for container in &mut status.containers {
+            // A pre-verification runner used legacy `stopped` for desired
+            // state. Do not upgrade that ambiguous bit into no-writer evidence;
+            // only a runner that also emits verifiedStopped is trustworthy.
+            if !container.verified_stopped {
+                container.stopped = false;
+            }
+        }
+        Ok(Some(status))
     }
 }
 
@@ -345,6 +366,9 @@ mod tests {
                 deployment_id: "dep-1".into(),
                 desired_replicas: 2,
                 ready_replicas: ready,
+                desired_stopped: false,
+                verified_stopped: false,
+                stopped: false,
                 error: None,
                 instances: vec![InstanceStatus {
                     id: "ofc-abc-0".into(),
@@ -443,6 +467,40 @@ mod tests {
         let mut s = StatusShipper::new(Fixed(cell), sink.clone());
         assert!(s.tick(Instant::now(), 0).await.read_failed);
         assert!(sink.pushes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn file_source_forwards_verified_stop_and_drops_ambiguous_legacy_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut src = FileStatusSource::new(dir.path().to_path_buf());
+        std::fs::write(
+            dir.path().join(STATUS_FILE),
+            r#"{"revision":3,"containers":[{"tenantId":"t","containerId":"t:a",
+               "deploymentId":"d","desiredReplicas":1,"readyReplicas":0,
+               "desiredStopped":true,"verifiedStopped":true,"stopped":true,
+               "instances":[]}]}"#,
+        )
+        .unwrap();
+        let got = src.read().unwrap().unwrap();
+        assert!(got.containers[0].desired_stopped);
+        assert!(got.containers[0].verified_stopped);
+        assert!(got.containers[0].stopped);
+        let out = serde_json::to_value(&got).unwrap();
+        assert_eq!(out["containers"][0]["verifiedStopped"], true);
+        assert_eq!(out["containers"][0]["stopped"], true);
+
+        std::fs::write(
+            dir.path().join(STATUS_FILE),
+            r#"{"revision":4,"containers":[{"tenantId":"t","containerId":"t:a",
+               "deploymentId":"d","desiredReplicas":1,"readyReplicas":0,
+               "stopped":true,"instances":[]}]}"#,
+        )
+        .unwrap();
+        let got = src.read().unwrap().unwrap();
+        assert!(!got.containers[0].verified_stopped);
+        assert!(!got.containers[0].stopped);
+        let out = serde_json::to_value(&got).unwrap();
+        assert!(out["containers"][0].get("stopped").is_none());
     }
 
     #[test]

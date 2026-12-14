@@ -850,6 +850,9 @@ pub mod mock {
         /// anonymous pulls (private images).
         pub private_images: BTreeSet<String>,
         pub fail_create: bool,
+        /// Docker stop/remove calls return an I/O error before changing state.
+        pub fail_stop: bool,
+        pub fail_remove: bool,
         pub stats: BTreeMap<String, RawStats>,
         pub fail_stats: Vec<String>,
         pub fail_list: bool,
@@ -996,6 +999,9 @@ pub mod mock {
             if let Some(count) = state.stop_probe.0.as_ref().map(|probe| probe()) {
                 state.backends_at_stop.push((name.to_string(), count));
             }
+            if state.fail_stop {
+                return Err(io::Error::other("stop failed"));
+            }
             drop(state);
             if let Some(container) = self.state().containers.get_mut(name) {
                 container.running = false;
@@ -1004,7 +1010,11 @@ pub mod mock {
         }
         async fn remove(&mut self, name: &str) -> io::Result<()> {
             self.log(format!("remove {name}"));
-            self.state().containers.remove(name);
+            let mut state = self.state();
+            if state.fail_remove {
+                return Err(io::Error::other("remove failed"));
+            }
+            state.containers.remove(name);
             Ok(())
         }
         async fn list_networks(&mut self) -> io::Result<Vec<String>> {
