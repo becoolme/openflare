@@ -23,7 +23,7 @@
 //! `stale-if-error` serving are wired in ingress.rs — keep this list
 //! current or delete it.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime};
 
@@ -646,17 +646,93 @@ pub struct Store {
     shared: OnceLock<Arc<dyn crate::wc_shared::SharedTier>>,
 }
 
+/// Hashmap-linked LRU list: touch/remove are O(1) (no scan and no
+/// element shifting under the store mutex, unlike a VecDeque-backed
+/// order). `head` is the oldest entry, `tail` the newest.
+#[derive(Default)]
+struct LruList {
+    /// key -> (prev, next)
+    nodes: HashMap<String, (Option<String>, Option<String>)>,
+    head: Option<String>,
+    tail: Option<String>,
+}
+
+impl LruList {
+    fn is_empty(&self) -> bool {
+        self.head.is_none()
+    }
+
+    fn oldest(&self) -> Option<String> {
+        self.head.clone()
+    }
+
+    fn push_back(&mut self, key: &str) {
+        if self.nodes.contains_key(key) {
+            self.touch(key);
+            return;
+        }
+        let key = key.to_string();
+        let prev = self.tail.take();
+        match &prev {
+            Some(p) => {
+                if let Some(node) = self.nodes.get_mut(p) {
+                    node.1 = Some(key.clone());
+                }
+            }
+            None => self.head = Some(key.clone()),
+        }
+        self.nodes.insert(key.clone(), (prev, None));
+        self.tail = Some(key);
+    }
+
+    fn touch(&mut self, key: &str) {
+        if self.remove(key) {
+            self.push_back(key);
+        }
+    }
+
+    fn remove(&mut self, key: &str) -> bool {
+        let Some((prev, next)) = self.nodes.remove(key) else {
+            return false;
+        };
+        match &prev {
+            Some(p) => {
+                if let Some(node) = self.nodes.get_mut(p) {
+                    node.1 = next.clone();
+                }
+            }
+            None => self.head = next.clone(),
+        }
+        match &next {
+            Some(n) => {
+                if let Some(node) = self.nodes.get_mut(n) {
+                    node.0 = prev.clone();
+                }
+            }
+            None => self.tail = prev,
+        }
+        true
+    }
+}
+
 struct Inner {
     /// variant key -> entry
     entries: HashMap<String, Entry>,
     /// base key -> variant keys
     base_index: HashMap<String, Vec<String>>,
+    /// variant key -> base key (reverse of `base_index`, recorded at
+    /// put time so `remove` only touches the one affected base vec
+    /// instead of scanning every base's vec).
+    key_base: HashMap<String, String>,
     /// tag -> variant keys
     tags: HashMap<String, HashSet<String>>,
     tenant_bytes: HashMap<String, usize>,
     global_bytes: usize,
-    /// LRU order (front = oldest).
-    order: VecDeque<String>,
+    /// Global LRU order (oldest at the head).
+    lru: LruList,
+    /// Per-tenant LRU orders (oldest at each head) so tenant eviction
+    /// finds its victim in O(1) instead of scanning the global order.
+    tenant_lru: HashMap<String, LruList>,
 }
 
 impl Default for Store {
@@ -665,10 +741,12 @@ impl Default for Store {
             inner: Mutex::new(Inner {
                 entries: HashMap::new(),
                 base_index: HashMap::new(),
+                key_base: HashMap::new(),
                 tags: HashMap::new(),
                 tenant_bytes: HashMap::new(),
                 global_bytes: 0,
-                order: VecDeque::new(),
+                lru: LruList::default(),
+                tenant_lru: HashMap::new(),
             }),
             shared: OnceLock::new(),
         }
@@ -764,8 +842,14 @@ impl Store {
             .entry(base.to_string())
             .or_default()
             .push(key.clone());
+        inner.key_base.insert(key.clone(), base.to_string());
         inner.entries.insert(key.clone(), stored);
-        inner.order.push_back(key);
+        inner.lru.push_back(&key);
+        inner
+            .tenant_lru
+            .entry(tenant.to_string())
+            .or_default()
+            .push_back(&key);
         true
     }
 
@@ -948,10 +1032,11 @@ impl Store {
 
 impl Inner {
     fn touch(&mut self, key: &str) {
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
+        self.lru.touch(key);
+        let tenant = key.split('\u{1f}').next().unwrap_or("");
+        if let Some(list) = self.tenant_lru.get_mut(tenant) {
+            list.touch(key);
         }
-        self.order.push_back(key.to_string());
     }
 
     fn remove(&mut self, key: &str) {
@@ -959,16 +1044,24 @@ impl Inner {
             return;
         };
         self.global_bytes = self.global_bytes.saturating_sub(entry.size);
-        if let Some(tenant) = key.split('\u{1f}').next() {
-            if let Some(used) = self.tenant_bytes.get_mut(tenant) {
-                *used = used.saturating_sub(entry.size);
-                if *used == 0 {
-                    self.tenant_bytes.remove(tenant);
-                }
+        let tenant_owned = key.split('\u{1f}').next().unwrap_or("").to_string();
+        if let Some(used) = self.tenant_bytes.get_mut(&tenant_owned) {
+            *used = used.saturating_sub(entry.size);
+            if *used == 0 {
+                self.tenant_bytes.remove(&tenant_owned);
             }
         }
-        if let Some(pos) = self.order.iter().position(|k| k == key) {
-            self.order.remove(pos);
+        self.lru.remove(key);
+        let tenant_list_empty = self
+            .tenant_lru
+            .get_mut(&tenant_owned)
+            .map(|list| {
+                list.remove(key);
+                list.is_empty()
+            })
+            .unwrap_or(false);
+        if tenant_list_empty {
+            self.tenant_lru.remove(&tenant_owned);
         }
         for tag in entry.tags {
             if let Some(keys) = self.tags.get_mut(&tag) {
@@ -978,16 +1071,26 @@ impl Inner {
                 }
             }
         }
-        for keys in self.base_index.values_mut() {
-            keys.retain(|k| k != key);
+        // Only the removed variant's own base vec is scanned (its
+        // length is that base's variant count), via the reverse map.
+        if let Some(base) = self.key_base.remove(key) {
+            let base_empty = self
+                .base_index
+                .get_mut(&base)
+                .map(|keys| {
+                    keys.retain(|k| k != key);
+                    keys.is_empty()
+                })
+                .unwrap_or(false);
+            if base_empty {
+                self.base_index.remove(&base);
+            }
         }
-        self.base_index.retain(|_, v| !v.is_empty());
     }
 
     fn evict_tenant(&mut self, tenant: &str, need: usize) {
-        let prefix = format!("{tenant}\u{1f}");
         while self.tenant_bytes.get(tenant).copied().unwrap_or(0) + need > MAX_TENANT_BYTES {
-            let Some(key) = self.order.iter().find(|k| k.starts_with(&prefix)).cloned() else {
+            let Some(key) = self.tenant_lru.get(tenant).and_then(LruList::oldest) else {
                 break;
             };
             self.remove(&key);
@@ -996,7 +1099,7 @@ impl Inner {
 
     fn evict_global(&mut self, need: usize) {
         while self.global_bytes + need > MAX_GLOBAL_BYTES {
-            let Some(key) = self.order.front().cloned() else {
+            let Some(key) = self.lru.oldest() else {
                 break;
             };
             self.remove(&key);
@@ -1654,6 +1757,82 @@ mod tests {
         assert_eq!(store.stats().0, 2);
         assert_eq!(store.purge_all("t2"), 1);
         assert_eq!(store.stats().0, 1);
+    }
+
+    #[test]
+    fn lru_list_touch_remove_and_oldest() {
+        let mut list = LruList::default();
+        assert!(list.is_empty());
+        list.push_back("a");
+        list.push_back("b");
+        list.push_back("c");
+        assert_eq!(list.oldest().as_deref(), Some("a"));
+        // Touching the oldest makes the second-oldest the victim.
+        list.touch("a");
+        assert_eq!(list.oldest().as_deref(), Some("b"));
+        // Touching a missing key is a no-op (get() can race expiry).
+        list.touch("missing");
+        assert_eq!(list.oldest().as_deref(), Some("b"));
+        // Remove head, then tail, then the last node.
+        assert!(list.remove("b"));
+        assert_eq!(list.oldest().as_deref(), Some("c"));
+        assert!(list.remove("a"));
+        assert_eq!(list.oldest().as_deref(), Some("c"));
+        assert!(list.remove("c"));
+        assert!(list.is_empty());
+        assert!(!list.remove("c"));
+        // Re-push after draining rebuilds head/tail cleanly.
+        list.push_back("x");
+        list.push_back("y");
+        assert_eq!(list.oldest().as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn lru_touch_protects_entry_from_global_eviction() {
+        let store = Store::new();
+        let entry = |path: &str| {
+            (
+                format!("t\u{1f}w\u{1f}v\u{1f}default\u{1f}{path}?"),
+                Entry {
+                    status: StatusCode::OK,
+                    version: Version::HTTP_11,
+                    headers: vec![],
+                    body: Bytes::from_static(b"x"),
+                    stored_at: now(),
+                    fresh_for: Duration::from_secs(60),
+                    stale_for: Duration::ZERO,
+                    swr_for: Duration::ZERO,
+                    no_cache: false,
+                    vary: vec![],
+                    tags: vec![],
+                    size: 0,
+                },
+            )
+        };
+        for p in ["/a", "/b", "/c"] {
+            let (base, e) = entry(p);
+            assert!(store.put(&base, e));
+        }
+        // Touch /a (the oldest) via a hit; /b becomes the victim.
+        let (base_a, _) = entry("/a");
+        assert!(matches!(
+            store.get(&base_a, &HeaderMap::new(), now()),
+            Lookup::Hit(_)
+        ));
+        let mut inner = store.inner.lock().unwrap();
+        // Force exactly one global eviction.
+        inner.global_bytes = MAX_GLOBAL_BYTES;
+        inner.evict_global(1);
+        let key = |p: &str| format!("t\u{1f}w\u{1f}v\u{1f}default\u{1f}{p}?");
+        assert!(
+            !inner.entries.contains_key(&key("/b")),
+            "/b was LRU after touch"
+        );
+        assert!(
+            inner.entries.contains_key(&key("/a")),
+            "touched /a survives"
+        );
+        assert!(inner.entries.contains_key(&key("/c")));
     }
 
     #[test]
