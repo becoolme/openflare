@@ -426,6 +426,17 @@ fn list_blocking(
     limit: u16,
     deadline: tokio::time::Instant,
 ) -> Result<KvListPage, ProviderError> {
+    list_blocking_with_scan_cap(dir, prefix, after, limit, deadline, LIST_MAX_EXAMINED)
+}
+
+fn list_blocking_with_scan_cap(
+    dir: &Path,
+    prefix: &[u8],
+    after: Option<&[u8]>,
+    limit: u16,
+    deadline: tokio::time::Instant,
+    scan_cap: usize,
+) -> Result<KvListPage, ProviderError> {
     if limit == 0 || limit > KV_MAX_LIST_LIMIT {
         return Err(ProviderError::KvInvalidOptions);
     }
@@ -458,7 +469,7 @@ fn list_blocking(
     let mut examined = 0usize;
     let mut scan_budget_exhausted = false;
     loop {
-        if examined >= LIST_MAX_EXAMINED {
+        if examined >= scan_cap {
             scan_budget_exhausted = true;
             break;
         }
@@ -467,6 +478,10 @@ fn list_blocking(
             .map_err(|_| ProviderError::KvUnavailable)?;
         let exhausted = chunk.len() < LIST_CHUNK;
         for (key, _indexed_expiry) in chunk {
+            if examined >= scan_cap {
+                scan_budget_exhausted = true;
+                break;
+            }
             examined += 1;
             cursor = Some(key.clone());
             // The entry file is the source of truth for metadata and
@@ -494,7 +509,7 @@ fn list_blocking(
                 return Err(ProviderError::KvBusy);
             }
         }
-        if rows.len() >= wanted || exhausted {
+        if scan_budget_exhausted || rows.len() >= wanted || exhausted {
             break;
         }
     }
@@ -1066,6 +1081,38 @@ mod tests {
             "the cleanup must not drop the rewritten key's index row"
         );
         assert_eq!(list_keys(&dir, b"race"), [b"race".to_vec()]);
+    }
+
+    /// The examined-row budget is exact even when it ends inside one
+    /// index chunk: rows beyond it stay indexed for a later retry, and
+    /// an empty page is retryable rather than falsely complete.
+    #[test]
+    fn list_scan_cap_is_exact_and_bounds_dead_row_cleanup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ns");
+        of_securefs::ensure_secure_dir(&dir).unwrap();
+        drop(open_index(&dir, None).unwrap().unwrap());
+        let mut conn = rusqlite::Connection::open(dir.join(crate::key_index::INDEX_FILE)).unwrap();
+        let tx = conn.transaction().unwrap();
+        for i in 0..4 {
+            let key = format!("dead/{i}");
+            tx.execute(
+                "INSERT INTO entries (key, expires_at_ms) VALUES (?1, NULL)",
+                rusqlite::params![key.as_bytes()],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        drop(conn);
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        let err = list_blocking_with_scan_cap(&dir, b"", None, 10, deadline, 3).unwrap_err();
+        assert!(matches!(err, ProviderError::KvBusy), "{err:?}");
+        assert_eq!(
+            indexed_keys(&dir, b"", 0),
+            [b"dead/3".to_vec()],
+            "only the rows inside the scan budget are examined and cleaned"
+        );
     }
 
     /// Cleanup is opportunistic work done for a caller with a deadline;

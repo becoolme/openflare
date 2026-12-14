@@ -1340,6 +1340,7 @@ async fn flush_dead(provider: &KvrocksKvProvider, ikey: &str, dead: &mut Vec<Vec
             let batch = batch.clone();
             async move {
                 let mut pipe = redis::pipe();
+                pipe.atomic();
                 pipe.zrem(&ikey, &batch);
                 if let Some(eikey) = eikey {
                     pipe.zrem(eikey, &batch);
@@ -1404,7 +1405,13 @@ mod tests {
         progress.clear("of:kx:t:n900");
         let (_, cursor) = progress.lookup("of:kx:t:n900");
         assert!(cursor.is_none());
-        assert!(progress.complete.is_empty());
+
+        progress.record("of:kx:t:done", None);
+        let (done, _) = progress.lookup("of:kx:t:done");
+        assert!(done, "a completed migration is reported complete");
+        progress.clear("of:kx:t:done");
+        let (done, _) = progress.lookup("of:kx:t:done");
+        assert!(!done, "purge clears stale completion state");
     }
 
     #[test]
