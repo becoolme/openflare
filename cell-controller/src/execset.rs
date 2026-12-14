@@ -547,6 +547,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = journal_path;
     }
+
+    #[test]
+    fn failed_append_poisons_handle_and_forces_snapshot() {
+        // Issue #898: when even the rollback truncate fails (here a
+        // read-only journal handle stands in for EIO/ENOSPC), record()
+        // must poison the handle — no later append may land after a
+        // torn fragment — and force a snapshot so the outcome is
+        // still durable somewhere.
+        let dir = std::env::temp_dir().join(format!("execset-poison-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("executed.json");
+        let journal_path = path.with_extension("journal");
+        std::fs::write(&journal_path, b"").unwrap();
+        let mut set = ExecutedSet::load(path.clone());
+        // Read-only handle: write_all and set_len both fail.
+        set.journal = Some(std::fs::File::open(&journal_path).unwrap());
+        let ack = CellOpAck {
+            seq: 3,
+            status: "DONE",
+            result: Some(serde_json::json!({"ok": true})),
+            error: None,
+        };
+        set.record("op-poison", &ack);
+        assert!(
+            set.journal.is_none(),
+            "handle poisoned after rollback failure"
+        );
+        assert!(set.get("op-poison").is_some(), "outcome kept in memory");
+        drop(set);
+        let reloaded = ExecutedSet::load(path.clone());
+        let rec = reloaded
+            .get("op-poison")
+            .expect("forced snapshot carries the outcome");
+        assert_eq!(rec.status, "DONE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// Bounded truncation in **UTF-16 code units** — the shared metric the

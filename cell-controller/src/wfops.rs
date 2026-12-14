@@ -789,6 +789,7 @@ pub async fn wfops_tick(
     }
     let mut acks = Vec::with_capacity(ops.len());
     let mut done_ids: Vec<String> = Vec::with_capacity(ops.len());
+    let mut done_dbs: Vec<(String, String)> = Vec::with_capacity(ops.len());
     for op in &ops {
         if seen.contains_key(&op.id) {
             continue;
@@ -1018,6 +1019,7 @@ pub async fn wfops_tick(
         };
         acks.push(ack);
         done_ids.push(op.id.clone());
+        done_dbs.push((op.resource_key.clone(), op.id.clone()));
     }
     if !acks.is_empty() {
         // A failed ack POST only replays stored outcomes on the next
@@ -1029,10 +1031,14 @@ pub async fn wfops_tick(
         // replays just its own stored outcomes next tick.
         for range in ack_batches(&acks, CELL_OPS_ACK_BATCH_BYTES) {
             sink.ack(&acks[range.clone()]).await?;
-            for id in &done_ids[range] {
-                seen.insert(id.clone(), ());
-                note_volume_backup_acked(volume_backup_exec, id);
-                note_volume_restore_acked(volume_restore_exec, id);
+            for i in range {
+                seen.insert(done_ids[i].clone(), ());
+                // Release any per-database order block this ack
+                // discharges (spawned D1 long ops block at spawn;
+                // the completion-replay path lands here too).
+                order.release(&done_dbs[i].0, &done_dbs[i].1);
+                note_volume_backup_acked(volume_backup_exec, &done_ids[i]);
+                note_volume_restore_acked(volume_restore_exec, &done_ids[i]);
             }
         }
         while seen.len() > crate::execset::SEEN_CAP {
