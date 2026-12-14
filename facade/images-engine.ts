@@ -505,7 +505,11 @@ function boxBlur3(img: ImageDataLike): ImageDataLike {
 
 /** True Gaussian blur — separable kernel, radius = ceil(3*sigma).
  * Out-of-bounds taps are skipped and the surviving weight
- * renormalized, so edges neither darken nor bleed. */
+ * renormalized, so edges neither darken nor bleed. The first pass
+ * keeps only the lines the second pass can still reach in a ring
+ * buffer and slides along the longer axis, so the Float64 scratch
+ * spans 2*radius+1 lines of the shorter axis instead of a full frame
+ * (32 bytes per pixel) beside the RGBA source. */
 export function gaussianBlur(img: ImageDataLike, sigma: number): ImageDataLike {
   const { width: w, height: h, data: src } = img;
   const radius = Math.max(1, Math.ceil(3 * sigma));
@@ -517,36 +521,52 @@ export function gaussianBlur(img: ImageDataLike, sigma: number): ImageDataLike {
     ksum += v;
   }
   for (let i = 0; i < kernel.length; i++) kernel[i] /= ksum;
-  const tmp = new Float64Array(src.length);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
+  // Stream along rows when the frame is at least as tall as it is
+  // wide, along columns otherwise. Either way a line holds `len`
+  // pixels of the shorter axis, addressed as `line * lineStride +
+  // pixel * pixelStride` (RGBA elements), so the ring is at most
+  // (2*radius+1) * min(w,h) * 4 floats even for a 16Mx1 frame.
+  const byRows = h >= w;
+  const len = byRows ? w : h;
+  const outer = byRows ? h : w;
+  const lineStride = byRows ? w * 4 : 4;
+  const pixelStride = byRows ? 4 : w * 4;
+  const ringLines = Math.max(1, Math.min(2 * radius + 1, outer));
+  const ring = new Float64Array(ringLines * len * 4);
+  let blurredThrough = 0;
+  const blurLine = (line: number): void => {
+    const base = (line % ringLines) * len * 4;
+    const lineBase = line * lineStride;
+    for (let p = 0; p < len; p++) {
       let r = 0, g = 0, b = 0, wsum = 0;
       for (let k = -radius; k <= radius; k++) {
-        const xx = x + k;
-        if (xx < 0 || xx >= w) continue;
+        const pp = p + k;
+        if (pp < 0 || pp >= len) continue;
         const kv = kernel[k + radius];
-        const i = (y * w + xx) * 4;
+        const i = lineBase + pp * pixelStride;
         r += src[i] * kv; g += src[i + 1] * kv; b += src[i + 2] * kv;
         wsum += kv;
       }
-      const o = (y * w + x) * 4;
-      tmp[o] = r / wsum; tmp[o + 1] = g / wsum; tmp[o + 2] = b / wsum;
-      tmp[o + 3] = src[o + 3];
+      const o = base + p * 4;
+      ring[o] = r / wsum; ring[o + 1] = g / wsum; ring[o + 2] = b / wsum;
     }
-  }
+  };
   const out = new Uint8ClampedArray(src.length);
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
+  for (let line = 0; line < outer; line++) {
+    const last = Math.min(outer - 1, line + radius);
+    while (blurredThrough <= last) blurLine(blurredThrough++);
+    const lineBase = line * lineStride;
+    for (let p = 0; p < len; p++) {
       let r = 0, g = 0, b = 0, wsum = 0;
       for (let k = -radius; k <= radius; k++) {
-        const yy = y + k;
-        if (yy < 0 || yy >= h) continue;
+        const ll = line + k;
+        if (ll < 0 || ll >= outer) continue;
         const kv = kernel[k + radius];
-        const i = (yy * w + x) * 4;
-        r += tmp[i] * kv; g += tmp[i + 1] * kv; b += tmp[i + 2] * kv;
+        const i = (ll % ringLines) * len * 4 + p * 4;
+        r += ring[i] * kv; g += ring[i + 1] * kv; b += ring[i + 2] * kv;
         wsum += kv;
       }
-      const o = (y * w + x) * 4;
+      const o = lineBase + p * pixelStride;
       out[o] = r / wsum; out[o + 1] = g / wsum; out[o + 2] = b / wsum;
       out[o + 3] = src[o + 3];
     }

@@ -100,6 +100,165 @@ test("sharpen gaussian: different kernel, threshold gates weak edges", async () 
   assert.equal(px(gi, 8, 8)[0], 160);
 });
 
+/** The pre-streaming separable kernel, kept as the reference the
+ * streaming implementation must reproduce pixel for pixel. */
+function referenceGaussian(img, sigma) {
+  const { width: w, height: h, data: src } = img;
+  const radius = Math.max(1, Math.ceil(3 * sigma));
+  const weights = [];
+  let ksum = 0;
+  for (let i = -radius; i <= radius; i++) {
+    const v = Math.exp(-(i * i) / (2 * sigma * sigma));
+    weights.push(v);
+    ksum += v;
+  }
+  const kernel = weights.map((v) => v / ksum);
+  const tmp = new Float64Array(src.length);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let r = 0, g = 0, b = 0, wsum = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const xx = x + k;
+        if (xx < 0 || xx >= w) continue;
+        const kv = kernel[k + radius];
+        const i = (y * w + xx) * 4;
+        r += src[i] * kv; g += src[i + 1] * kv; b += src[i + 2] * kv;
+        wsum += kv;
+      }
+      const o = (y * w + x) * 4;
+      tmp[o] = r / wsum; tmp[o + 1] = g / wsum; tmp[o + 2] = b / wsum;
+    }
+  }
+  const out = new Uint8ClampedArray(src.length);
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      let r = 0, g = 0, b = 0, wsum = 0;
+      for (let k = -radius; k <= radius; k++) {
+        const yy = y + k;
+        if (yy < 0 || yy >= h) continue;
+        const kv = kernel[k + radius];
+        const i = (yy * w + x) * 4;
+        r += tmp[i] * kv; g += tmp[i + 1] * kv; b += tmp[i + 2] * kv;
+        wsum += kv;
+      }
+      const o = (y * w + x) * 4;
+      out[o] = r / wsum; out[o + 1] = g / wsum; out[o + 2] = b / wsum;
+      out[o + 3] = src[o + 3];
+    }
+  }
+  return { data: out, width: w, height: h };
+}
+
+test("gaussianBlur streaming ring reproduces the full-frame reference", () => {
+  // Deterministic noise so the fixture exercises every tap without a
+  // seeded RNG dependency.
+  const noise = (w, h) =>
+    frame(w, h, (x, y) => [
+      (x * 37 + y * 11) & 255,
+      (x * 5 + y * 61) & 255,
+      (x * x + y * 7) & 255,
+      (x * 3 + y * 2) & 255,
+    ]);
+  const cases = [
+    // Taller than wide: rows stream, the ring is overwritten as it slides.
+    [37, 53, 1.7],
+    // Shorter than the ring: every line stays resident.
+    [9, 4, 5],
+    // Wider than tall: columns stream instead of rows.
+    [53, 7, 1.7],
+    [600, 4, 5],
+    // Single pixel and single row edges.
+    [1, 1, 1],
+    [16, 1, 2],
+    [1, 16, 2],
+  ];
+  for (const [w, h, sigma] of cases) {
+    const src = noise(w, h);
+    const got = eng.gaussianBlur(src, sigma);
+    const want = referenceGaussian(src, sigma);
+    assert.equal(got.width, w, `${w}x${h}`);
+    assert.equal(got.height, h, `${w}x${h}`);
+    if (h >= w) {
+      // Same pass order as the reference: bit-identical.
+      assert.deepEqual(got.data, want.data, `${w}x${h} sigma ${sigma}`);
+      continue;
+    }
+    // A wide frame runs the separable passes in the other order, which
+    // can move a value by one rounding step; the ring itself must not.
+    let worst = 0;
+    for (let i = 0; i < want.data.length; i++) {
+      worst = Math.max(worst, Math.abs(got.data[i] - want.data[i]));
+    }
+    assert.ok(worst <= 1, `${w}x${h} sigma ${sigma} drifted by ${worst}`);
+  }
+});
+
+test("gaussianBlur keeps the convolution scratch to the shorter axis", () => {
+  const sigma = 1.5;
+  const radius = Math.ceil(3 * sigma);
+  const ringEntries = (w, h) => (2 * radius + 1) * Math.min(w, h) * 4;
+
+  for (const [w, h] of [[48, 512], [512, 48], [600, 4], [4, 600]]) {
+    const src = frame(w, h, (x, y) => [x & 255, y & 255, (x + y) & 255, 255]);
+    const largest = largestFloat64Allocation(() => eng.gaussianBlur(src, sigma));
+    assert.ok(largest > 0, `${w}x${h}: no Float64Array scratch was observed`);
+    assert.ok(
+      largest <= ringEntries(w, h),
+      `${w}x${h}: largest Float64Array is ${largest} entries; the ring holds ${ringEntries(w, h)}`,
+    );
+    // The old full-frame intermediate would have been w*h*4 entries.
+    assert.ok(largest < w * h * 4, `${w}x${h}: scratch is still frame-sized`);
+  }
+});
+
+test("gaussianBlur on a large in-cap frame stays off the frame-sized path", () => {
+  // A frame in the shape an attacker would send: a big square. A narrow
+  // kernel keeps the run quick; the scratch shape depends on radius and
+  // the shorter axis only, so the same bound holds at the 16MP cap.
+  const w = 2048, h = 2048, sigma = 0.3;
+  const radius = Math.ceil(3 * sigma);
+  const src = frame(w, h, (x, y) => [x & 255, y & 255, (x + y) & 255, 255]);
+  const got = largestFloat64Allocation(() => {
+    const blurred = eng.gaussianBlur(src, sigma);
+    assert.equal(blurred.data.length, w * h * 4);
+    return blurred;
+  });
+  const frameEntries = w * h * 4;
+  assert.ok(got > 0, "no Float64Array scratch was observed");
+  assert.ok(
+    got <= (2 * radius + 1) * Math.min(w, h) * 4,
+    `largest Float64Array is ${got} entries for a ${w}x${h} frame`,
+  );
+  // The old intermediate was 8 bytes per RGBA byte: 128MB here and
+  // 512MB at the 16MP cap, where the shorter axis is still at most 4000.
+  assert.ok(got * 8 < 1024 * 1024, `scratch is ${got * 8} bytes`);
+  assert.ok(got < frameEntries / 100, `scratch ${got} is not far below the frame's ${frameEntries}`);
+  assert.ok(
+    (2 * 15 + 1) * 4000 * 4 * 8 < 8 * 1024 * 1024,
+    "the widest 16MP frame must keep the ring under 8MB",
+  );
+});
+
+/** Run `fn` with the global Float64Array constructor instrumented and
+ * return the largest length it allocated. The engine allocates its
+ * convolution scratch through that global. */
+function largestFloat64Allocation(fn) {
+  const RealFloat64Array = globalThis.Float64Array;
+  const sizes = [];
+  globalThis.Float64Array = class extends RealFloat64Array {
+    constructor(...args) {
+      super(...args);
+      sizes.push(args[0]);
+    }
+  };
+  try {
+    fn();
+  } finally {
+    globalThis.Float64Array = RealFloat64Array;
+  }
+  return sizes.length === 0 ? 0 : Math.max(...sizes);
+}
+
 test("sharpen object validation fails closed", async () => {
   for (const sharpen of [
     { mode: "gaussian", amount: 1 }, // sigma required
