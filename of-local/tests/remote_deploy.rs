@@ -477,6 +477,62 @@ fn tampered_upload_rejected() {
     assert!(local.deploy_upload(&bad).is_err());
 }
 
+/// A hand-crafted asset manifest cannot publish hidden-tree paths that
+/// the local scan skips: repository metadata and the local deploy keys
+/// must never become visitor-readable through the upload endpoint.
+#[test]
+fn hidden_asset_paths_rejected_on_upload() {
+    use base64::Engine;
+    use sha2::Digest;
+    let root = root();
+    let local = init(&root);
+    let dir = worker_dir(&root, "edge");
+    let good = upload_body(&dir);
+
+    for path in [
+        "/.git/config",
+        "/.of/keys/signing.seed",
+        "/.env",
+        "/assets/.cache/app.js",
+        "/.well-known",
+    ] {
+        let mut bad: of_local::worker_pkg::DeployUpload =
+            serde_json::from_value(serde_json::to_value(&good).unwrap()).unwrap();
+        let assets = bad.assets.as_mut().unwrap();
+        let mut manifest: serde_json::Value = serde_json::from_slice(
+            &base64::engine::general_purpose::STANDARD
+                .decode(&assets.manifest)
+                .unwrap(),
+        )
+        .unwrap();
+        let bytes = b"ED25519-SEED".to_vec();
+        let sha = hex::encode(sha2::Sha256::digest(&bytes));
+        manifest["files"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "mime": "application/octet-stream",
+                "path": path,
+                "sha256": sha,
+                "size": bytes.len(),
+            }));
+        assets.objects.insert(
+            sha,
+            base64::engine::general_purpose::STANDARD.encode(&bytes),
+        );
+        assets.manifest = base64::engine::general_purpose::STANDARD
+            .encode(serde_json::to_vec(&manifest).unwrap());
+        let err = local.deploy_upload(&bad).unwrap_err();
+        assert!(
+            matches!(err, of_local::LocalError::Worker("assets path")),
+            "{path}: {err:?}"
+        );
+    }
+
+    // The manifest built by the local scan itself still deploys.
+    local.deploy_upload(&good).unwrap();
+}
+
 /// `--dry-run` summary — pack-side facts without any API call.
 #[test]
 fn dry_run_summary() {

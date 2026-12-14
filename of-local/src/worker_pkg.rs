@@ -3346,18 +3346,28 @@ fn valid_module_rel(rel: &str, dot_roots: &[String]) -> bool {
 }
 
 /// `/`-prefixed request path in an assets manifest — same rules the
-/// scan produces: clean components, no traversal, no separators.
+/// scan produces: clean components, no traversal, no separators, and no
+/// hidden path segments. [`scan_assets_dir`] never publishes a
+/// dot-directory or dotfile (publishing `.git` or `.of` would expose
+/// repository history and local deploy keys such as
+/// `.of/keys/signing.seed`), so an upload must not place bytes there
+/// either. The one directory the scan enters is `.well-known` (RFC
+/// 8615), at any depth; a dot-prefixed leaf is a dotfile and stays
+/// excluded.
 fn valid_asset_req_path(path: &str) -> bool {
     let Some(rel) = path.strip_prefix('/') else {
         return false;
     };
-    !rel.is_empty()
-        && rel.len() <= 1024
-        && !rel.contains('\\')
-        && !rel.contains('\0')
-        && rel
-            .split('/')
-            .all(|c| !c.is_empty() && c != "." && c != "..")
+    if rel.is_empty() || rel.len() > 1024 || rel.contains('\\') || rel.contains('\0') {
+        return false;
+    }
+    let comps: Vec<&str> = rel.split('/').collect();
+    comps.iter().enumerate().all(|(i, c)| {
+        !c.is_empty()
+            && *c != "."
+            && *c != ".."
+            && (!c.starts_with('.') || (*c == PUBLIC_DOT_ASSET_DIR && i + 1 < comps.len()))
+    })
 }
 
 /// Verify an uploaded `[assets]` payload into [`PendingAssets`] —
@@ -3495,6 +3505,49 @@ mod assets_handling_tests {
         assert!(text.contains("/assets/app.js"), "{text}");
         // RFC 8615 well-known URIs stay published.
         assert!(text.contains("/.well-known/acme-challenge/t"), "{text}");
+    }
+
+    /// The upload manifest is checked by the same hidden-tree policy
+    /// the directory scan applies: a hand-crafted body cannot publish
+    /// `/.git/config` or `/.of/keys/signing.seed`, while the scan's own
+    /// `.well-known` output (and therefore a manifest built from it)
+    /// still verifies.
+    #[test]
+    fn asset_upload_paths_follow_scan_hidden_tree_policy() {
+        for ok in [
+            "/index.html",
+            "/assets/app.js",
+            "/.well-known/acme-challenge/token",
+            "/.well-known/security.txt",
+            "/assets/.well-known/assetlinks.json",
+        ] {
+            assert!(valid_asset_req_path(ok), "{ok} refused");
+        }
+        for bad in [
+            "/.git/config",
+            "/.of/keys/signing.seed",
+            "/.env",
+            "/assets/.cache/app.js",
+            "/.well-known",
+            "/.well-known/",
+            "/assets/.well-known",
+            "/.well-known/../.git/config",
+            "/.well-known/.git/config",
+            "/.well-known/.hidden",
+            "/.git",
+            "index.html",
+            "//index.html",
+            "/assets//app.js",
+            "/./index.html",
+            "/assets/./app.js",
+            "/../index.html",
+            "/a\\b.js",
+            "/.gitx/config",
+        ] {
+            assert!(!valid_asset_req_path(bad), "{bad} accepted");
+        }
+        assert!(!valid_asset_req_path(&format!("/{}", "a".repeat(1025))));
+        assert!(valid_asset_req_path(&format!("/{}", "a".repeat(1024))));
     }
 
     /// The configured root itself cannot be a hidden directory unless
