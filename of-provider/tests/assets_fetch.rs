@@ -490,7 +490,42 @@ async fn dot_segment_manifest_entries_fail_closed() {
             StatusCode::SERVICE_UNAVAILABLE,
             "{path}: poisoned manifest must not serve any entry"
         );
+        // The router probes share the same revalidation: route-index
+        // must not list the dot path, and can-fetch must not report
+        // the poisoned manifest's entries as fetchable.
+        let res = probe(&e.app, "route-index", &e.digest, &[]).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}: route-index must fail closed"
+        );
+        assert_eq!(code_of(&res), "ASSET_STORAGE_UNAVAILABLE", "{path}");
+        let res = probe(
+            &e.app,
+            "can-fetch",
+            &e.digest,
+            &[
+                ("x-open-compute-asset-method", "GET"),
+                ("x-open-compute-asset-url", &format!("https://x{path}")),
+            ],
+        )
+        .await;
+        assert_eq!(
+            res.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}: can-fetch must fail closed"
+        );
     }
+    // An encoded spelling of the dot segment decodes to the same
+    // manifest lookup, so it cannot bypass the revalidation either.
+    let e = env(
+        &[("/index.html", b"i"), ("/.git/config", b"secret")],
+        "none",
+        TENANT,
+    );
+    let res = fetch(&e.app, &e.digest, "GET", "https://x/%2egit/config", &[]).await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(code_of(&res), "ASSET_STORAGE_UNAVAILABLE");
 }
 
 /// The one producer exception stays reachable: a leading `.well-known/`
