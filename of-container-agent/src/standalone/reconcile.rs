@@ -1051,13 +1051,16 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         if self.image_ready(&key) {
             return Ok(ImagePreparationStatus::Ready);
         }
+        // The failure entry outlives its retry window on purpose: the
+        // reaper reads its backoff step when the retry fails, so the
+        // delay keeps growing. Success removes it; a new failure
+        // overwrites it.
         if let Some(failure) = self.image_preparation_failures.get(&key) {
             if now < failure.next_retry {
                 return Ok(ImagePreparationStatus::Pending {
                     error: Some(failure.error.clone()),
                 });
             }
-            self.image_preparation_failures.remove(&key);
         }
         if self.image_preparation_jobs.contains_key(&key) {
             return Ok(ImagePreparationStatus::Pending { error: None });
@@ -4599,6 +4602,33 @@ mod tests {
             "{}",
             container_error(&h, "c1")
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_image_preparation_failures_back_off_exponentially() {
+        let mut h = Harness::new();
+        let image = digest_image();
+        h.docker.state().private_images.insert(image_key(&image));
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        let step = |h: &Harness| {
+            h.runner
+                .image_preparation_failures
+                .values()
+                .map(|failure| failure.backoff_step)
+                .max()
+        };
+        let pulls = |calls: &[String]| calls.iter().filter(|c| c.contains("pull ")).count();
+
+        assert_eq!(pulls(&h.tick(Duration::ZERO).await), 1);
+        assert_eq!(step(&h), Some(1));
+        // backoff(0) = 1s: the first retry fails and doubles the delay.
+        assert_eq!(pulls(&h.tick(Duration::from_secs(1)).await), 1);
+        assert_eq!(step(&h), Some(2));
+        // backoff(1) = 2s: one second later is still inside the window.
+        assert_eq!(pulls(&h.tick(Duration::from_secs(1)).await), 0);
+        assert_eq!(pulls(&h.tick(Duration::from_secs(1)).await), 1);
+        assert_eq!(step(&h), Some(3));
     }
 
     #[tokio::test]
