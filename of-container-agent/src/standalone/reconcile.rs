@@ -450,6 +450,12 @@ pub struct Runner<D, F, P> {
     /// When the helper sweep may run next; `None` until a helper backup or
     /// a failed removal first arms it.
     backup_helper_sweep_at: Option<Instant>,
+    /// Restore helper containers whose removal failed; retried by the sweep.
+    restore_helper_cleanup: BTreeSet<String>,
+    /// When the restore helper sweep may run next.
+    restore_helper_sweep_at: Option<Instant>,
+    /// When labelled pre-restore volumes may next be checked for expiry.
+    restore_volume_sweep_at: Option<Instant>,
     free_space: volume_backup::FreeSpace,
     /// How old a file of an op without a live job must be before
     /// [`volume_backup::sweep_orphans`] removes it.
@@ -512,6 +518,10 @@ struct RestoreJob {
     request: RestoreRequest,
     deadline: Instant,
     started: Instant,
+    /// Helper container this job may create. It is deterministic, but keeping
+    /// it here lets cleanup retry removal even when the job itself fails
+    /// before or after helper use.
+    helper: String,
     handle: tokio::task::JoinHandle<Result<RestoreSuccess, (String, String)>>,
 }
 
@@ -559,6 +569,9 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             execs: BTreeMap::new(),
             backup_helper_cleanup: BTreeSet::new(),
             backup_helper_sweep_at: None,
+            restore_helper_cleanup: BTreeSet::new(),
+            restore_helper_sweep_at: None,
+            restore_volume_sweep_at: None,
             free_space: volume_backup::free_bytes,
             orphan_ttl: volume_backup::ORPHAN_TTL,
             recorded_host_settings: None,
@@ -1126,13 +1139,19 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     async fn adopt(&mut self, now: Instant) -> std::io::Result<()> {
         let listed = self.docker.list_instances().await?;
         for item in listed {
-            if item.labels.get(naming::LABEL_ROLE).map(String::as_str)
-                == Some(crate::policy::BACKUP_HELPER_ROLE)
+            let role = item.labels.get(naming::LABEL_ROLE).map(String::as_str);
+            if role == Some(crate::policy::BACKUP_HELPER_ROLE)
+                || role == Some(crate::policy::RESTORE_HELPER_ROLE)
             {
                 if let Err(error) = self.docker.remove(&item.name).await {
-                    tracing::warn!(%error, helper = %item.name, "removing leftover backup helper failed");
-                    self.backup_helper_cleanup.insert(item.name.clone());
-                    self.backup_helper_sweep_at = Some(now + Duration::from_secs(5));
+                    tracing::warn!(%error, helper = %item.name, role, "removing leftover helper failed");
+                    if role == Some(crate::policy::BACKUP_HELPER_ROLE) {
+                        self.backup_helper_cleanup.insert(item.name.clone());
+                        self.backup_helper_sweep_at = Some(now + Duration::from_secs(5));
+                    } else {
+                        self.restore_helper_cleanup.insert(item.name.clone());
+                        self.restore_helper_sweep_at = Some(now + Duration::from_secs(5));
+                    }
                 }
                 continue;
             }
@@ -2252,9 +2271,11 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 tracing::warn!(volume = %name, "purge skipped: volume backup in flight");
                 continue;
             }
-            if self.restores.values().any(|job| {
-                volume_restore::target_volume_name(&job.request) == name
-            }) {
+            if self
+                .restores
+                .values()
+                .any(|job| volume_restore::target_volume_name(&job.request) == name)
+            {
                 tracing::warn!(volume = %name, "purge skipped: volume restore is in flight");
                 continue;
             }
@@ -2638,7 +2659,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_backup::E_INVALID,
                     format!("unreadable request: {error}"),
-                )
+                );
             }
         };
         if request.op_id != id {
@@ -2694,7 +2715,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_backup::E_ARCHIVE,
                     format!("volume inspect: {error}"),
-                )
+                );
             }
         }
         match (self.free_space)(dir) {
@@ -2708,7 +2729,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                         "spool filesystem has {free} bytes free, need at least {}",
                         volume_backup::MIN_FREE_BYTES
                     ),
-                )
+                );
             }
             Err(error) => {
                 return Self::backup_failed(
@@ -2716,7 +2737,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_backup::E_IO,
                     format!("free space check: {error}"),
-                )
+                );
             }
         }
         let names: Vec<(String, bool)> = self
@@ -2748,21 +2769,22 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     &request.op_id,
                 );
                 let registry_auth = match spec.image_credential_ref.as_deref() {
-                    Some(credential) => match self.inputs.registry_auth(
-                        &request.tenant,
-                        credential,
-                        &spec.image,
-                    ) {
-                        Ok(auth) => Some(auth),
-                        Err(error) => {
-                            return Self::backup_failed(
-                                dir,
-                                id,
-                                volume_backup::E_ARCHIVE,
-                                format!("registry credential: {error}"),
-                            )
+                    Some(credential) => {
+                        match self
+                            .inputs
+                            .registry_auth(&request.tenant, credential, &spec.image)
+                        {
+                            Ok(auth) => Some(auth),
+                            Err(error) => {
+                                return Self::backup_failed(
+                                    dir,
+                                    id,
+                                    volume_backup::E_ARCHIVE,
+                                    format!("registry credential: {error}"),
+                                );
+                            }
                         }
-                    },
+                    }
                     None => None,
                 };
                 let create_body =
@@ -2780,7 +2802,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     }) {
                         Ok(body) => body,
                         Err(error) => {
-                            return Self::backup_failed(dir, id, volume_backup::E_ARCHIVE, error)
+                            return Self::backup_failed(dir, id, volume_backup::E_ARCHIVE, error);
                         }
                     };
                 helper_archive = Some(volume_backup::HelperArchive {
@@ -2799,7 +2821,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     volume_backup::E_NOT_FOUND,
                     "container has no instance on this cell".into(),
-                )
+                );
             }
         };
         let started = now;
@@ -3039,6 +3061,440 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         }
     }
 
+    /// Drive staged volume restores (see [`volume_restore`]): finish jobs,
+    /// sweep orphaned helper containers/files, then start pending requests.
+    ///
+    /// Apply jobs are never aborted after they start: aborting the Rust task
+    /// would not abort the copy already running inside the networkless helper,
+    /// while it would skip the rollback path that makes the swap atomic.
+    /// Their copy commands carry the runner deadline as a timeout, so the
+    /// task converges to a real success/failure outcome instead.
+    pub async fn tick_restores(&mut self, now: Instant) {
+        let dir = volume_restore::dir(&self.config.standalone_dir);
+        let ids: Vec<String> = self.restores.keys().cloned().collect();
+        for id in ids {
+            let (finished, prepare_expired) = {
+                let job = &self.restores[&id];
+                (
+                    job.handle.is_finished(),
+                    job.request.phase == "prepare" && now >= job.deadline,
+                )
+            };
+            if !finished && !prepare_expired {
+                continue;
+            }
+            let Some(job) = self.restores.remove(&id) else {
+                continue;
+            };
+            let outcome = if prepare_expired {
+                // Prepare has not been given target-write authority. Cancelling
+                // its Rust-side extraction task is safe; the stage cleanup in
+                // finish_restore removes anything it may have created.
+                let handle = job.handle;
+                handle.abort();
+                let _ = handle.await;
+                Err((
+                    volume_restore::E_TIMEOUT.into(),
+                    "restore prepare exceeded its deadline".into(),
+                ))
+            } else {
+                job.handle.await.unwrap_or_else(|error| {
+                    Err((
+                        volume_restore::E_IO.into(),
+                        format!("restore task: {error}"),
+                    ))
+                })
+            };
+            self.finish_restore(
+                &dir,
+                &job.request,
+                job.helper.clone(),
+                job.started,
+                outcome,
+                now,
+            )
+            .await;
+        }
+        self.sweep_restore_helpers(now).await;
+        self.sweep_pre_restore_volumes(now).await;
+        let live: BTreeSet<String> = self.restores.keys().cloned().collect();
+        let removed =
+            volume_restore::sweep_orphans(&dir, SystemTime::now(), self.orphan_ttl, &live);
+        if removed > 0 {
+            tracing::info!(removed, "removed orphaned volume restore files");
+        }
+        for id in volume_restore::pending_requests(&dir) {
+            if self.restores.len() >= volume_restore::MAX_JOBS {
+                break;
+            }
+            if self.restores.contains_key(&id) {
+                continue;
+            }
+            self.start_restore(&dir, &id, now).await;
+        }
+    }
+
+    fn restore_failed(dir: &std::path::Path, op_id: &str, code: &str, message: String) {
+        tracing::warn!(op_id, code, %message, "volume restore failed");
+        // Without the request the controller has abandoned the op (expiry
+        // cleanup); its result would never be read.
+        if !dir
+            .join(format!("{op_id}{}", volume_restore::REQUEST_SUFFIX))
+            .exists()
+        {
+            tracing::debug!(op_id, "volume restore abandoned by the controller");
+            return;
+        }
+        let result = RestoreResult::failed_parts(op_id, "unknown", "unknown", code, message);
+        if let Err(error) = volume_restore::write_result(dir, &result) {
+            tracing::warn!(%error, op_id, "writing volume restore result failed");
+        }
+    }
+
+    /// Remove stage artifacts owned by a failed, expired or abandoned prepare.
+    /// Ownership is revalidated from the Docker labels before the volume is
+    /// removed; a lookalike volume is left untouched.
+    async fn discard_prepare_stage(&mut self, dir: &std::path::Path, request: &RestoreRequest) {
+        let stage = volume_restore::stage_id(request);
+        let owned = match self.docker.volume_info(&stage).await {
+            Ok(Some(info)) => {
+                volume_restore::exact_labels(&info.labels, &volume_restore::stage_labels(request))
+            }
+            Ok(None) => true,
+            Err(error) => {
+                tracing::warn!(%error, volume = %stage, "inspect failed restore stage failed");
+                false
+            }
+        };
+        if owned {
+            if let Err(error) = self.docker.remove_volume(&stage).await {
+                tracing::warn!(%error, volume = %stage, "removing failed restore stage failed");
+            }
+            volume_restore::remove_file_quietly(&volume_restore::metadata_path(dir, &stage));
+        }
+        for suffix in [
+            volume_restore::SPOOL_SUFFIX,
+            volume_restore::TAR_SUFFIX,
+            volume_restore::TAR_PARTIAL_SUFFIX,
+        ] {
+            volume_restore::remove_file_quietly(&dir.join(format!("{}{suffix}", request.op_id)));
+        }
+    }
+
+    async fn finish_restore(
+        &mut self,
+        dir: &std::path::Path,
+        request: &RestoreRequest,
+        helper: String,
+        started: Instant,
+        outcome: Result<RestoreSuccess, (String, String)>,
+        now: Instant,
+    ) {
+        if let Err(error) = self.docker.remove(&helper).await {
+            tracing::warn!(%error, helper = %helper, "removing restore helper failed");
+            self.restore_helper_cleanup.insert(helper);
+            self.restore_helper_sweep_at = Some(now + Duration::from_secs(5));
+        }
+        let duration_ms = now.saturating_duration_since(started).as_millis() as u64;
+        if !dir
+            .join(format!(
+                "{}{}",
+                request.op_id,
+                volume_restore::REQUEST_SUFFIX
+            ))
+            .exists()
+        {
+            if request.phase == "prepare" {
+                self.discard_prepare_stage(dir, request).await;
+            }
+            volume_restore::remove_file_quietly(&dir.join(format!(
+                "{}{}",
+                request.op_id,
+                volume_restore::APPLY_STATE_SUFFIX
+            )));
+            tracing::debug!(op_id = %request.op_id, "volume restore abandoned by the controller");
+            return;
+        }
+        if request.phase == "prepare" && outcome.is_err() {
+            self.discard_prepare_stage(dir, request).await;
+        }
+        let result = match outcome {
+            Ok(success) => {
+                let mut result = RestoreResult::done(request, &success);
+                result.duration_ms = duration_ms;
+                result
+            }
+            Err((code, message)) => {
+                tracing::warn!(op_id = %request.op_id, %code, %message, "volume restore failed");
+                RestoreResult {
+                    duration_ms,
+                    ..RestoreResult::failed(request, &code, message)
+                }
+            }
+        };
+        tracing::info!(op_id = %request.op_id, phase = %request.phase, status = %result.status, "volume restore finished");
+        if let Err(error) = volume_restore::write_result(dir, &result) {
+            tracing::warn!(%error, op_id = %request.op_id, "writing volume restore result failed");
+        }
+    }
+
+    /// Delete pre-restore snapshots only after their operator-selected grace
+    /// expires, and only when their runner ownership labels are complete. An
+    /// attached volume is left alone even when expired: the expiry is cleanup
+    /// permission, not proof that whatever mounted the copy is disposable.
+    async fn sweep_pre_restore_volumes(&mut self, now: Instant) {
+        if self
+            .restore_volume_sweep_at
+            .is_some_and(|sweep_at| now < sweep_at)
+        {
+            return;
+        }
+        self.restore_volume_sweep_at = Some(now + Duration::from_secs(60));
+        let names = match self.docker.list_volumes().await {
+            Ok(names) => names,
+            Err(error) => {
+                tracing::warn!(%error, "listing pre-restore volumes failed");
+                return;
+            }
+        };
+        let now_ms = volume_restore::unix_ms();
+        for name in names {
+            if !name.starts_with("ofprerestore-") {
+                continue;
+            }
+            let info = match self.docker.volume_info(&name).await {
+                Ok(Some(info)) => info,
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(%error, volume = %name, "inspect pre-restore volume failed");
+                    continue;
+                }
+            };
+            if !volume_restore::owned_pre_restore_labels(&info.labels) {
+                continue;
+            }
+            let expired = info
+                .labels
+                .get(volume_restore::LABEL_PRERESTORE_EXPIRES)
+                .and_then(|value| volume_restore::pre_restore_expiry_ms(value))
+                .is_some_and(|expires| expires <= now_ms);
+            if !expired {
+                continue;
+            }
+            match self.docker.volume_containers(&name).await {
+                Ok(users) if users.is_empty() => {}
+                Ok(users) => {
+                    tracing::warn!(volume = %name, users = users.len(), "expired pre-restore volume is still attached");
+                    continue;
+                }
+                Err(error) => {
+                    tracing::warn!(%error, volume = %name, "checking pre-restore volume attachments failed");
+                    continue;
+                }
+            }
+            if let Err(error) = self.docker.remove_volume(&name).await {
+                tracing::warn!(%error, volume = %name, "removing expired pre-restore volume failed");
+            } else {
+                tracing::info!(volume = %name, "removed expired pre-restore volume");
+            }
+        }
+    }
+
+    async fn sweep_restore_helpers(&mut self, now: Instant) {
+        if self
+            .restore_helper_sweep_at
+            .is_none_or(|sweep_at| now < sweep_at)
+        {
+            return;
+        }
+        self.restore_helper_sweep_at = Some(
+            now + if self.restore_helper_cleanup.is_empty() {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(5)
+            },
+        );
+        let mut active: BTreeSet<String> = self
+            .restores
+            .values()
+            .map(|job| job.helper.clone())
+            .collect();
+        active.extend(self.restore_helper_cleanup.iter().cloned());
+        match self.docker.list_instances().await {
+            Ok(listed) => {
+                for item in listed {
+                    if item.labels.get(naming::LABEL_ROLE).map(String::as_str)
+                        != Some(crate::policy::RESTORE_HELPER_ROLE)
+                        || active.contains(&item.name)
+                    {
+                        continue;
+                    }
+                    if let Err(error) = self.docker.remove(&item.name).await {
+                        tracing::warn!(%error, helper = %item.name, "removing stale restore helper failed");
+                        self.restore_helper_cleanup.insert(item.name.clone());
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "listing restore helpers failed");
+                return;
+            }
+        }
+        let retry = std::mem::take(&mut self.restore_helper_cleanup);
+        for helper in retry {
+            if self.restores.values().any(|job| job.helper == helper) {
+                continue;
+            }
+            if let Err(error) = self.docker.remove(&helper).await {
+                tracing::warn!(%error, helper = %helper, "retrying restore helper removal failed");
+                self.restore_helper_cleanup.insert(helper);
+            }
+        }
+    }
+
+    async fn start_restore(&mut self, dir: &std::path::Path, id: &str, now: Instant) {
+        let path = dir.join(format!("{id}{}", volume_restore::REQUEST_SUFFIX));
+        let request: RestoreRequest = match std::fs::read(&path)
+            .map_err(|error| error.to_string())
+            .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
+        {
+            Ok(request) => request,
+            Err(error) => {
+                return Self::restore_failed(
+                    dir,
+                    id,
+                    volume_restore::E_INVALID,
+                    format!("unreadable request: {error}"),
+                );
+            }
+        };
+        if request.op_id != id {
+            return Self::restore_failed(
+                dir,
+                id,
+                volume_restore::E_INVALID,
+                "request opId does not match its file".into(),
+            );
+        }
+        if let Err(error) = request.validate() {
+            return Self::restore_failed(dir, id, volume_restore::E_INVALID, error);
+        }
+        if request.deadline_unix_ms <= volume_restore::unix_ms() {
+            return Self::restore_failed(
+                dir,
+                id,
+                volume_restore::E_TIMEOUT,
+                "request deadline passed".into(),
+            );
+        }
+        let is_apply = request.phase == "apply";
+        let spec =
+            match volume_restore::check_assignment(self.assignment.as_ref(), &request, is_apply) {
+                Ok(spec) => spec.clone(),
+                Err((code, message)) => return Self::restore_failed(dir, id, code, message),
+            };
+        let key: Key = (request.tenant.clone(), request.container_id.clone());
+        if self.restores.values().any(|job| job.key == key) {
+            // One restore operation per container at a time; this one waits.
+            return;
+        }
+        if is_apply && self.backups.values().any(|job| job.key == key) {
+            // A backup and a restore swap must never read/write the same
+            // volume concurrently. The apply request remains pending.
+            return;
+        }
+        if request.phase == "prepare" && self.config.restore_identity_dir.is_none() {
+            return Self::restore_failed(
+                dir,
+                id,
+                volume_restore::E_INVALID,
+                "runner has no restore identity directory".into(),
+            );
+        }
+        match (self.free_space)(dir) {
+            Ok(free) if free >= volume_restore::MIN_FREE_BYTES => {}
+            Ok(free) => {
+                return Self::restore_failed(
+                    dir,
+                    id,
+                    volume_restore::E_NO_SPACE,
+                    format!(
+                        "restore filesystem has {free} bytes free, need at least {}",
+                        volume_restore::MIN_FREE_BYTES
+                    ),
+                );
+            }
+            Err(error) => {
+                return Self::restore_failed(
+                    dir,
+                    id,
+                    volume_restore::E_IO,
+                    format!("free space check: {error}"),
+                );
+            }
+        }
+
+        tracing::info!(
+            op_id = id,
+            tenant = %request.tenant,
+            container = %request.container_id,
+            volume = %request.volume_id,
+            phase = %request.phase,
+            "volume restore started"
+        );
+        let mut docker = self.docker.clone();
+        let task_dir = dir.to_path_buf();
+        let task_request = request.clone();
+        let task_spec = spec.clone();
+        let free_space = self.free_space;
+        let helper_config = volume_restore::HelperConfig {
+            runtime: self.config.runtime.clone(),
+            multi_tenant: self.config.mode == Mode::MultiTenant,
+        };
+        let handle = if request.phase == "prepare" {
+            let identity_dir = self
+                .config
+                .restore_identity_dir
+                .clone()
+                .expect("prepare identity dir checked");
+            tokio::spawn(async move {
+                volume_restore::prepare(
+                    &mut docker,
+                    &task_request,
+                    &task_spec,
+                    &task_dir,
+                    &identity_dir,
+                    &helper_config,
+                    free_space,
+                )
+                .await
+            })
+        } else {
+            tokio::spawn(async move {
+                volume_restore::apply(
+                    &mut docker,
+                    &task_request,
+                    &task_spec,
+                    &task_dir,
+                    &helper_config,
+                )
+                .await
+            })
+        };
+        self.restore_helper_sweep_at = Some(now + Duration::from_secs(5));
+        self.restores.insert(
+            id.to_string(),
+            RestoreJob {
+                key,
+                deadline: volume_restore::hold_until(now, &request),
+                started: now,
+                helper: volume_restore::helper_name(&request.op_id),
+                request,
+                handle,
+            },
+        );
+    }
+
     /// Drive mediated read-only exec requests. Jobs are independent and
     /// bounded; unlike volume backups they never stop or hold a container.
     pub async fn tick_execs(&mut self, now: Instant) {
@@ -3115,7 +3571,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     id,
                     exec::E_INVALID,
                     format!("unreadable request: {error}"),
-                )
+                );
             }
         };
         if request.op_id != id {
@@ -3172,7 +3628,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                         id,
                         exec::E_EXEC,
                         format!("inspect target instance: {error}"),
-                    )
+                    );
                 }
             }
         }
@@ -5765,18 +6221,15 @@ mod tests {
         let business: BTreeSet<String> = h.docker.state().containers.keys().cloned().collect();
         assert_eq!(business.len(), 1, "setup did not create one instance");
         let helper = naming::volume_backup_helper_name("t1", "c1", "vol_1", "op_gone");
-        h.docker
-            .state()
-            .containers
-            .insert(
-                helper.clone(),
-                crate::standalone::docker::mock::MockContainer {
-                    body: helper_body("t1", "c1", "vol_1", "op_gone"),
-                    running: false,
-                    exit_code: 0,
-                    archives: vec![],
-                },
-            );
+        h.docker.state().containers.insert(
+            helper.clone(),
+            crate::standalone::docker::mock::MockContainer {
+                body: helper_body("t1", "c1", "vol_1", "op_gone"),
+                running: false,
+                exit_code: 0,
+                archives: vec![],
+            },
+        );
         // Restart: a new runner over the same Docker state.
         let config = h.runner.config.clone();
         drop(std::mem::replace(
@@ -5844,7 +6297,8 @@ mod tests {
         h.runner.backups.get_mut("op_1").unwrap().handle.abort();
         let result = settle(&mut h, &dir, "op_1").await;
         assert_eq!(
-            result.status, "FAILED",
+            result.status,
+            "FAILED",
             "{}",
             serde_json::to_string(&result).unwrap()
         );
@@ -5909,18 +6363,15 @@ mod tests {
         }
         assert!(h.docker.state().containers.contains_key(&helper));
         let stray = naming::volume_backup_helper_name("t1", "c1", "vol_1", "op_stray");
-        h.docker
-            .state()
-            .containers
-            .insert(
-                stray.clone(),
-                crate::standalone::docker::mock::MockContainer {
-                    body: helper_body("t1", "c1", "vol_1", "op_stray"),
-                    running: false,
-                    exit_code: 0,
-                    archives: vec![],
-                },
-            );
+        h.docker.state().containers.insert(
+            stray.clone(),
+            crate::standalone::docker::mock::MockContainer {
+                body: helper_body("t1", "c1", "vol_1", "op_stray"),
+                running: false,
+                exit_code: 0,
+                archives: vec![],
+            },
+        );
 
         // Past the scan deadline (but inside the request deadline) the
         // stray is removed while the active helper survives.
@@ -6254,5 +6705,1242 @@ mod tests {
         let r = settle(&mut h, &dir, "op_f").await;
         assert_eq!(r.code.as_deref(), Some(volume_backup::E_INVALID));
         check(&h);
+    }
+
+    // ---- volume restores -------------------------------------------------
+
+    fn restore_harness() -> Harness {
+        Harness::with_config(|config| {
+            let identities = config.standalone_dir.join("ids");
+            config.restore_identity_dir = Some(identities);
+        })
+    }
+
+    fn restore_spec() -> StandaloneContainerDesired {
+        let mut spec = container("c1", "d1");
+        spec.volumes.push(VolumeMountDesired {
+            volume_id: "vol_1".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+        });
+        spec.stopped = true;
+        spec
+    }
+
+    fn install_restore_identity(h: &Harness, identity: &age::x25519::Identity) {
+        use age::secrecy::ExposeSecret;
+        let dir = h
+            .runner
+            .config
+            .restore_identity_dir
+            .as_ref()
+            .expect("restore identity dir");
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(identity.to_public().to_string());
+        std::fs::write(&path, format!("{}\n", identity.to_string().expose_secret())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// Nested restore payload tar (`data/…`, as Docker's archive endpoint
+    /// shapes a mounted `/data` archive). The sanitizer must strip `data/`.
+    fn restore_payload_tar() -> Vec<u8> {
+        let mut builder = ::tar::Builder::new(Vec::new());
+        for (path, contents) in [
+            ("data/hello.txt", b"hello restore".as_slice()),
+            ("data/nested/value.bin", b"nested bytes".as_slice()),
+        ] {
+            let mut header = ::tar::Header::new_gnu();
+            header.set_size(contents.len() as u64);
+            header.set_mode(0o640);
+            header.set_cksum();
+            builder.append_data(&mut header, path, contents).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    async fn write_restore_archive(
+        dir: &std::path::Path,
+        op: &str,
+        plaintext: Vec<u8>,
+        recipient: age::x25519::Recipient,
+    ) -> (u64, String) {
+        let path = dir.join(format!("{op}{}", volume_restore::SPOOL_SUFFIX));
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let task = tokio::task::spawn_blocking(move || {
+            volume_backup::encode_to_file(rx, vec![recipient], &path, plenty)
+        });
+        tx.send(plaintext).await.unwrap();
+        drop(tx);
+        task.await.unwrap().unwrap()
+    }
+
+    fn restore_request(
+        op: &str,
+        phase: &str,
+        recipient: &age::x25519::Identity,
+        bytes: u64,
+        sha256: &str,
+        stage_id: Option<String>,
+    ) -> RestoreRequest {
+        RestoreRequest {
+            op_id: op.into(),
+            phase: phase.into(),
+            restore_id: "vres_test01".into(),
+            backup_id: "vbk_test01".into(),
+            tenant: "t1".into(),
+            container_id: "c1".into(),
+            volume_id: "vol_1".into(),
+            bytes,
+            sha256: sha256.into(),
+            payload_kind: "volume-tar".into(),
+            validation: "volume-shape".into(),
+            recipient_public_key: recipient.to_public().to_string(),
+            apply_mode: "swap-existing".into(),
+            pre_restore_grace_days: 7,
+            spool_file: (phase == "prepare").then(|| format!("{op}.tar.zst.age")),
+            stage_id,
+            deadline_unix_ms: volume_restore::unix_ms() + 60_000,
+        }
+    }
+
+    fn drop_restore_request(h: &Harness, request: &RestoreRequest) -> std::path::PathBuf {
+        let dir = volume_restore::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(format!(
+                "{}{}",
+                request.op_id,
+                volume_restore::REQUEST_SUFFIX
+            )),
+            serde_json::to_vec(request).unwrap(),
+        )
+        .unwrap();
+        dir
+    }
+
+    async fn settle_restore(h: &mut Harness, dir: &std::path::Path, op: &str) -> RestoreResult {
+        let path = dir.join(format!("{op}{}", volume_restore::RESULT_SUFFIX));
+        for _ in 0..500 {
+            h.runner.tick_restores(h.now).await;
+            if path.exists() {
+                return serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("restore {op} never finished");
+    }
+
+    struct PreparedRestore {
+        harness: Harness,
+        dir: std::path::PathBuf,
+        identity: age::x25519::Identity,
+        spec: StandaloneContainerDesired,
+        stage: String,
+        stage_tar: Vec<u8>,
+        result: RestoreResult,
+    }
+
+    async fn prepare_restore(op: &str) -> PreparedRestore {
+        let mut h = restore_harness();
+        h.runner.free_space = plenty;
+        let spec = restore_spec();
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        let identity = age::x25519::Identity::generate();
+        install_restore_identity(&h, &identity);
+        let dir = volume_restore::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let payload = restore_payload_tar();
+        let (bytes, sha256) = write_restore_archive(&dir, op, payload, identity.to_public()).await;
+        let request = restore_request(op, "prepare", &identity, bytes, &sha256, None);
+        drop_restore_request(&h, &request);
+        let result = settle_restore(&mut h, &dir, op).await;
+        assert_eq!(
+            result.status,
+            "DONE",
+            "{}",
+            serde_json::to_string(&result).unwrap()
+        );
+        let stage = result.stage_id.clone().expect("prepare stageId");
+        let stage_tar = h
+            .docker
+            .state()
+            .volume_data
+            .get(&stage)
+            .cloned()
+            .expect("stage volume bytes");
+        PreparedRestore {
+            harness: h,
+            dir,
+            identity,
+            spec,
+            stage,
+            stage_tar,
+            result,
+        }
+    }
+
+    fn seed_target(
+        h: &Harness,
+        spec: &StandaloneContainerDesired,
+        request: &RestoreRequest,
+        bytes: &[u8],
+    ) -> String {
+        let target = volume_restore::target_volume_name(request);
+        h.docker.state().volumes.insert(
+            target.clone(),
+            volume_restore::target_volume_labels(spec, request),
+        );
+        h.docker
+            .state()
+            .volume_data
+            .insert(target.clone(), bytes.to_vec());
+        target
+    }
+
+    fn tar_contents(tar_bytes: &[u8], wanted: &str) -> Option<Vec<u8>> {
+        let mut archive = ::tar::Archive::new(tar_bytes);
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.path().unwrap() == std::path::Path::new(wanted) {
+                let mut data = Vec::new();
+                std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+                return Some(data);
+            }
+        }
+        None
+    }
+
+    #[tokio::test]
+    async fn prepare_extracts_validated_archive_without_touching_target() {
+        let prepared = prepare_restore("op_prepare_ok").await;
+        let h = prepared.harness;
+        let target = naming::volume_name("t1", "vol_1");
+        assert!(prepared.result.bytes.unwrap() > 0);
+        assert_eq!(prepared.result.file_count, Some(2));
+        assert_eq!(
+            tar_contents(&prepared.stage_tar, "hello.txt"),
+            Some(b"hello restore".to_vec())
+        );
+        assert_eq!(tar_contents(&prepared.stage_tar, "data/hello.txt"), None);
+        assert!(
+            !h.docker.state().volume_data.contains_key(&target),
+            "prepare wrote the target volume"
+        );
+        let docker_state = h.docker.state();
+        let labels = docker_state
+            .volumes
+            .get(&prepared.stage)
+            .expect("stage labels");
+        assert_eq!(
+            labels
+                .get(volume_restore::LABEL_RESTORE_ID)
+                .map(String::as_str),
+            Some("vres_test01")
+        );
+        let helper = volume_restore::helper_name("op_prepare_ok");
+        let body = docker_state
+            .create_bodies
+            .get(&helper)
+            .expect("restore helper create body");
+        assert_eq!(body["HostConfig"]["NetworkMode"], "none");
+        assert_eq!(body["HostConfig"]["Runtime"], "runsc");
+        assert_eq!(body["HostConfig"]["ReadonlyRootfs"], true);
+        assert_eq!(
+            body["HostConfig"]["CapAdd"],
+            serde_json::json!(["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"])
+        );
+        assert_eq!(body["HostConfig"]["Mounts"][0]["Source"], prepared.stage);
+        assert!(
+            !docker_state.containers.contains_key(&helper),
+            "prepare helper was not removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn prepare_rejects_digest_mismatch_before_staging() {
+        let mut h = restore_harness();
+        h.runner.free_space = plenty;
+        let spec = restore_spec();
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        let identity = age::x25519::Identity::generate();
+        install_restore_identity(&h, &identity);
+        let dir = volume_restore::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (_, sha256) = write_restore_archive(
+            &dir,
+            "op_bad_digest",
+            restore_payload_tar(),
+            identity.to_public(),
+        )
+        .await;
+        // The signed metadata no longer matches the verified object: the
+        // runner must recheck and refuse before creating a stage.
+        let request = restore_request("op_bad_digest", "prepare", &identity, 1, &sha256, None);
+        drop_restore_request(&h, &request);
+        let result = settle_restore(&mut h, &dir, "op_bad_digest").await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_INTEGRITY));
+        assert!(
+            h.docker
+                .state()
+                .volumes
+                .keys()
+                .all(|name| !name.starts_with("ofrestore-")),
+            "digest failure left a staging volume"
+        );
+        assert!(
+            !h.docker
+                .state()
+                .volume_data
+                .contains_key(&naming::volume_name("t1", "vol_1")),
+            "digest failure wrote the target volume"
+        );
+    }
+
+    fn apply_request(prepared: &PreparedRestore, op: &str, sha256: &str) -> RestoreRequest {
+        restore_request(
+            op,
+            "apply",
+            &prepared.identity,
+            1,
+            sha256,
+            Some(prepared.stage.clone()),
+        )
+    }
+
+    async fn prepare_then_apply(
+        apply_op: &str,
+    ) -> (PreparedRestore, RestoreResult, String, String, Vec<u8>) {
+        let mut prepared = prepare_restore("op_prepare_for_apply").await;
+        let prepare_request_path = prepared.dir.join("op_prepare_for_apply.request.json");
+        let prepare_request: RestoreRequest =
+            serde_json::from_slice(&std::fs::read(&prepare_request_path).unwrap()).unwrap();
+        let original = b"original target bytes".to_vec();
+        let target = seed_target(
+            &prepared.harness,
+            &prepared.spec,
+            &prepare_request,
+            &original,
+        );
+        let mut request = apply_request(&prepared, apply_op, &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(&mut prepared.harness, &prepared.dir, apply_op).await;
+        let pre = result
+            .pre_restore_volume
+            .clone()
+            .unwrap_or_else(|| volume_restore::pre_restore_volume_name(&request));
+        (prepared, result, target, pre, original)
+    }
+
+    #[tokio::test]
+    async fn apply_swaps_stage_after_snapshot_and_removes_stage() {
+        let (prepared, result, target, pre, original) = prepare_then_apply("op_apply_ok").await;
+        assert_eq!(
+            result.status,
+            "DONE",
+            "{}",
+            serde_json::to_string(&result).unwrap()
+        );
+        assert_eq!(result.stage_id.as_deref(), Some(prepared.stage.as_str()));
+        let state = prepared.harness.docker.state();
+        assert_eq!(
+            state.volume_data.get(&target),
+            Some(&prepared.stage_tar),
+            "target did not receive the staged bytes"
+        );
+        assert_eq!(
+            state.volume_data.get(&pre),
+            Some(&original),
+            "pre-restore volume did not retain the original bytes"
+        );
+        assert!(
+            !state.volumes.contains_key(&prepared.stage),
+            "stage survived apply"
+        );
+        assert!(
+            state.volumes.contains_key(&pre),
+            "pre-restore volume missing"
+        );
+        let helper = volume_restore::helper_name("op_apply_ok");
+        let body = state
+            .create_bodies
+            .get(&helper)
+            .expect("apply helper create body");
+        assert_eq!(body["HostConfig"]["NetworkMode"], "none");
+        assert_eq!(body["HostConfig"]["Mounts"].as_array().unwrap().len(), 3);
+        assert!(body["HostConfig"]["Mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mount| mount["Target"] == "/src" && mount["ReadOnly"] == true));
+        assert!(
+            !state.containers.contains_key(&helper),
+            "apply helper survived"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_swap_rolls_target_back_to_original_bytes() {
+        let mut prepared = prepare_restore("op_prepare_rollback").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_rollback.request.json")).unwrap(),
+        )
+        .unwrap();
+        let original = b"original bytes that must survive".to_vec();
+        let target = seed_target(
+            &prepared.harness,
+            &prepared.spec,
+            &prepare_request,
+            &original,
+        );
+        prepared
+            .harness
+            .docker
+            .state()
+            .exec_exit_failures
+            .push(("cp -a /src/. /dst/".into(), 1));
+        let mut request = apply_request(&prepared, "op_apply_rollback", &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        drop_restore_request(&prepared.harness, &request);
+        let result =
+            settle_restore(&mut prepared.harness, &prepared.dir, "op_apply_rollback").await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_APPLY));
+        assert!(
+            result
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("rolled back"),
+            "{}",
+            result.message.as_deref().unwrap_or_default()
+        );
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&original),
+            "rollback did not restore the original target bytes"
+        );
+        let pre = volume_restore::pre_restore_volume_name(&request);
+        assert!(
+            prepared.harness.docker.state().volumes.contains_key(&pre),
+            "rollback evidence was removed"
+        );
+    }
+
+    #[tokio::test]
+    async fn running_writer_refuses_apply_before_target_writes() {
+        let mut prepared = prepare_restore("op_prepare_writer").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_writer.request.json")).unwrap(),
+        )
+        .unwrap();
+        let original = b"writer-owned bytes".to_vec();
+        let target = seed_target(
+            &prepared.harness,
+            &prepared.spec,
+            &prepare_request,
+            &original,
+        );
+        let writer_body = serde_json::json!({
+            "Image": digest_image(),
+            "Labels": {
+                naming::LABEL_RUNNER: naming::RUNNER_VALUE,
+                naming::LABEL_TENANT: "t1",
+                naming::LABEL_CONTAINER: "foreign",
+            },
+            "HostConfig": {
+                "Mounts": [{
+                    "Type": "volume",
+                    "Source": target,
+                    "Target": "/data",
+                    "ReadOnly": false,
+                }]
+            }
+        });
+        prepared
+            .harness
+            .docker
+            .create("foreign-writer", &writer_body)
+            .await
+            .unwrap();
+        prepared
+            .harness
+            .docker
+            .start("foreign-writer")
+            .await
+            .unwrap();
+        let mut request = apply_request(&prepared, "op_apply_writer", &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(&mut prepared.harness, &prepared.dir, "op_apply_writer").await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_CONFLICT));
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&original),
+            "writer conflict still modified the target"
+        );
+        let pre = volume_restore::pre_restore_volume_name(&request);
+        assert!(
+            !prepared.harness.docker.state().volumes.contains_key(&pre),
+            "refused apply left a pre-restore volume"
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_failure_preserves_target_and_creates_no_stage() {
+        let mut h = restore_harness();
+        h.runner.free_space = plenty;
+        let spec = restore_spec();
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        let identity = age::x25519::Identity::generate();
+        install_restore_identity(&h, &identity);
+        let dir = volume_restore::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Digest/bytes are honest for this encrypted object, so failure must
+        // come from payload verification after decryption — never from a
+        // convenient metadata mismatch before the validator runs.
+        let (bytes, sha256) = write_restore_archive(
+            &dir,
+            "op_bad_payload",
+            b"this is not a tar archive".to_vec(),
+            identity.to_public(),
+        )
+        .await;
+        let request = restore_request("op_bad_payload", "prepare", &identity, bytes, &sha256, None);
+        let original = b"original bytes survive verification failure".to_vec();
+        let target = seed_target(&h, &spec, &request, &original);
+        drop_restore_request(&h, &request);
+        let result = settle_restore(&mut h, &dir, "op_bad_payload").await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_INTEGRITY));
+        assert_eq!(
+            h.docker.state().volume_data.get(&target),
+            Some(&original),
+            "verification failure modified the target"
+        );
+        assert!(
+            h.docker
+                .state()
+                .volumes
+                .keys()
+                .all(|name| !name.starts_with("ofrestore-")),
+            "verification failure left a stage"
+        );
+    }
+
+    #[tokio::test]
+    async fn successful_prepare_leaves_the_encrypted_source_spool() {
+        let prepared = prepare_restore("op_prepare_source").await;
+        let spool = prepared
+            .dir
+            .join(format!("op_prepare_source{}", volume_restore::SPOOL_SUFFIX));
+        assert!(
+            spool.exists(),
+            "runner consumed the controller's encrypted source object"
+        );
+        let (bytes, sha256) = volume_restore::sha256_file(&spool).unwrap();
+        // `bytes` in the DONE result is plaintext evidence, so the encrypted
+        // object is proven instead by the request metadata still on disk.
+        let request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_source.request.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bytes, request.bytes);
+        assert_eq!(sha256, request.sha256);
+    }
+
+    /// Controller cancellation removes the request while prepare is in
+    /// flight. No result is written and every runner-owned stage artifact is
+    /// discarded; the target remains untouched.
+    #[tokio::test]
+    async fn cancelled_prepare_writes_no_result_and_discards_stage() {
+        let mut h = restore_harness();
+        h.runner.free_space = plenty;
+        let spec = restore_spec();
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        let identity = age::x25519::Identity::generate();
+        install_restore_identity(&h, &identity);
+        let dir = volume_restore::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bytes, sha256) = write_restore_archive(
+            &dir,
+            "op_prepare_cancel",
+            restore_payload_tar(),
+            identity.to_public(),
+        )
+        .await;
+        let request = restore_request(
+            "op_prepare_cancel",
+            "prepare",
+            &identity,
+            bytes,
+            &sha256,
+            None,
+        );
+        let original = b"cancelled target".to_vec();
+        let target = seed_target(&h, &spec, &request, &original);
+        let request_path =
+            drop_restore_request(&h, &request).join("op_prepare_cancel.request.json");
+        h.runner.tick_restores(h.now).await;
+        assert!(h.runner.restores.contains_key("op_prepare_cancel"));
+        let stage = volume_restore::stage_id(&request);
+        let metadata = volume_restore::metadata_path(&dir, &stage);
+        for _ in 0..200 {
+            if metadata.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(metadata.exists(), "prepare did not reach its stage");
+        std::fs::remove_file(&request_path).unwrap();
+        h.runner.tick_restores(h.now).await;
+
+        assert!(
+            !dir.join("op_prepare_cancel.result.json").exists(),
+            "cancelled prepare wrote a result"
+        );
+        assert!(!metadata.exists(), "cancelled prepare left stage metadata");
+        assert!(
+            !h.docker.state().volumes.contains_key(&stage),
+            "cancelled prepare left the stage volume"
+        );
+        assert!(
+            !dir.join(format!("op_prepare_cancel{}", volume_restore::SPOOL_SUFFIX))
+                .exists(),
+            "cancelled prepare left the local encrypted copy"
+        );
+        assert!(
+            !h.docker
+                .state()
+                .containers
+                .contains_key(&volume_restore::helper_name("op_prepare_cancel")),
+            "cancelled prepare left its helper"
+        );
+        assert_eq!(h.docker.state().volume_data.get(&target), Some(&original));
+    }
+
+    #[tokio::test]
+    async fn expired_prepare_is_aborted_and_stage_is_discarded() {
+        let mut h = restore_harness();
+        h.runner.free_space = plenty;
+        let spec = restore_spec();
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        let identity = age::x25519::Identity::generate();
+        install_restore_identity(&h, &identity);
+        let dir = volume_restore::dir(&h.runner.config.standalone_dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (bytes, sha256) = write_restore_archive(
+            &dir,
+            "op_prepare_expired",
+            restore_payload_tar(),
+            identity.to_public(),
+        )
+        .await;
+        let request = restore_request(
+            "op_prepare_expired",
+            "prepare",
+            &identity,
+            bytes,
+            &sha256,
+            None,
+        );
+        drop_restore_request(&h, &request);
+        h.runner.tick_restores(h.now).await;
+        assert!(h.runner.restores.contains_key("op_prepare_expired"));
+        // Simulate the reconcile loop waking only after the controller's
+        // runner deadline. Even a just-finished prepare is terminal timeout:
+        // the controller has already stopped waiting for it.
+        h.runner
+            .restores
+            .get_mut("op_prepare_expired")
+            .unwrap()
+            .deadline = h.now;
+        let result = settle_restore(&mut h, &dir, "op_prepare_expired").await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_TIMEOUT));
+        let stage = volume_restore::stage_id(&request);
+        assert!(!h.docker.state().volumes.contains_key(&stage));
+        assert!(!volume_restore::metadata_path(&dir, &stage).exists());
+    }
+
+    #[tokio::test]
+    async fn missing_or_mismatched_identity_refuses_before_staging() {
+        for op in ["op_identity_missing", "op_identity_mismatch"] {
+            let mut h = restore_harness();
+            h.runner.free_space = plenty;
+            let spec = restore_spec();
+            h.runner
+                .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+            let identity = age::x25519::Identity::generate();
+            if op == "op_identity_mismatch" {
+                // A file exists at the recipient name but contains another
+                // identity. It must never be used as a close-enough secret.
+                use age::secrecy::ExposeSecret;
+                let wrong = age::x25519::Identity::generate();
+                let dir = h.runner.config.restore_identity_dir.clone().unwrap();
+                std::fs::create_dir_all(&dir).unwrap();
+                let path = dir.join(identity.to_public().to_string());
+                std::fs::write(&path, format!("{}\n", wrong.to_string().expose_secret())).unwrap();
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+            let dir = volume_restore::dir(&h.runner.config.standalone_dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let (bytes, sha256) =
+                write_restore_archive(&dir, op, restore_payload_tar(), identity.to_public()).await;
+            let request = restore_request(op, "prepare", &identity, bytes, &sha256, None);
+            let original = b"identity failure target".to_vec();
+            let target = seed_target(&h, &spec, &request, &original);
+            drop_restore_request(&h, &request);
+            let result = settle_restore(&mut h, &dir, op).await;
+            assert_eq!(result.status, "FAILED", "{op}: {result:?}");
+            assert_eq!(result.code.as_deref(), Some(volume_restore::E_INVALID));
+            assert!(
+                h.docker
+                    .state()
+                    .volumes
+                    .keys()
+                    .all(|name| !name.starts_with("ofrestore-")),
+                "{op} left a stage"
+            );
+            assert_eq!(h.docker.state().volume_data.get(&target), Some(&original));
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_requires_stopped_desired_state_before_touching_target() {
+        let mut prepared = prepare_restore("op_prepare_running_desired").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_running_desired.request.json")).unwrap(),
+        )
+        .unwrap();
+        let original = b"running desired target".to_vec();
+        let target = seed_target(
+            &prepared.harness,
+            &prepared.spec,
+            &prepare_request,
+            &original,
+        );
+        let mut running_spec = prepared.spec.clone();
+        running_spec.stopped = false;
+        prepared
+            .harness
+            .runner
+            .set_assignment(assignment(vec![running_spec]), Inputs::default());
+        let mut request = apply_request(
+            &prepared,
+            "op_apply_running_desired",
+            &prepare_request.sha256,
+        );
+        request.bytes = prepare_request.bytes;
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(
+            &mut prepared.harness,
+            &prepared.dir,
+            "op_apply_running_desired",
+        )
+        .await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_CONFLICT));
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&original)
+        );
+    }
+
+    fn pending_apply_job(request: RestoreRequest, now: Instant) -> RestoreJob {
+        RestoreJob {
+            key: (request.tenant.clone(), request.container_id.clone()),
+            helper: volume_restore::helper_name(&request.op_id),
+            deadline: now + Duration::from_secs(60),
+            started: now,
+            request,
+            handle: tokio::spawn(async {
+                std::future::pending::<Result<RestoreSuccess, (String, String)>>().await
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn backup_waits_while_apply_restore_is_in_flight() {
+        let (mut h, _, _, backup_identity) = backup_harness().await;
+        let restore_identity = age::x25519::Identity::generate();
+        let apply = restore_request(
+            "op_apply_inflight",
+            "apply",
+            &restore_identity,
+            1,
+            &"0".repeat(64),
+            Some("ofrestore-stage".into()),
+        );
+        h.runner
+            .restores
+            .insert("op_apply_inflight".into(), pending_apply_job(apply, h.now));
+        let backup = request("op_backup_wait", true, &backup_identity);
+        let dir = drop_request(&h, &backup);
+        h.runner.tick_backups(h.now).await;
+        assert!(
+            h.runner.backups.is_empty(),
+            "backup started during restore apply"
+        );
+        assert!(
+            !dir.join("op_backup_wait.result.json").exists(),
+            "blocked backup wrote a terminal result instead of waiting"
+        );
+        h.runner
+            .restores
+            .remove("op_apply_inflight")
+            .unwrap()
+            .handle
+            .abort();
+    }
+
+    #[tokio::test]
+    async fn apply_restore_waits_while_backup_is_in_flight() {
+        let mut h = restore_harness();
+        h.runner.free_space = plenty;
+        let spec = restore_spec();
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        let backup_request = request(
+            "op_backup_inflight",
+            false,
+            &age::x25519::Identity::generate(),
+        );
+        h.runner.backups.insert(
+            "op_backup_inflight".into(),
+            BackupJob {
+                key: ("t1".into(), "c1".into()),
+                request: backup_request,
+                deadline: h.now + Duration::from_secs(60),
+                started: h.now,
+                stopped: Vec::new(),
+                hold: false,
+                helper: None,
+                handle: tokio::spawn(async {
+                    std::future::pending::<Result<Archived, (String, String)>>().await
+                }),
+            },
+        );
+        let identity = age::x25519::Identity::generate();
+        let apply = restore_request(
+            "op_apply_wait",
+            "apply",
+            &identity,
+            1,
+            &"0".repeat(64),
+            Some("ofrestore-stage".into()),
+        );
+        let dir = drop_restore_request(&h, &apply);
+        h.runner.tick_restores(h.now).await;
+        assert!(
+            h.runner.restores.is_empty(),
+            "apply started during volume backup"
+        );
+        assert!(
+            !dir.join("op_apply_wait.result.json").exists(),
+            "blocked apply wrote a terminal result instead of waiting"
+        );
+        h.runner
+            .backups
+            .remove("op_backup_inflight")
+            .unwrap()
+            .handle
+            .abort();
+    }
+
+    /// A volume tombstone must not purge the target while an apply is
+    /// copying into it; the in-flight restore is the writer-exclusion proof.
+    #[tokio::test]
+    async fn restore_blocks_volume_purge() {
+        let mut h = restore_harness();
+        let spec = restore_spec();
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        let identity = age::x25519::Identity::generate();
+        let apply = restore_request(
+            "op_apply_purge",
+            "apply",
+            &identity,
+            1,
+            &"0".repeat(64),
+            Some("ofrestore-stage".into()),
+        );
+        let target = volume_restore::target_volume_name(&apply);
+        h.docker.state().volumes.insert(
+            target.clone(),
+            volume_restore::target_volume_labels(&spec, &apply),
+        );
+        h.docker
+            .state()
+            .volume_data
+            .insert(target.clone(), b"target".to_vec());
+        h.runner
+            .restores
+            .insert("op_apply_purge".into(), pending_apply_job(apply, h.now));
+
+        let mut next = assignment(vec![]);
+        next.container_deletions = vec![ContainerDeletion {
+            tenant_id: "t1".into(),
+            container_id: "c1".into(),
+            volume_id: Some("vol_1".into()),
+            revision: 2,
+        }];
+        h.runner.set_assignment(next, Inputs::default());
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert!(
+            !calls.iter().any(|c| c.starts_with("volume-remove")),
+            "purged mid-restore: {calls:?}"
+        );
+        assert!(h.docker.state().volumes.contains_key(&target));
+
+        h.runner
+            .restores
+            .remove("op_apply_purge")
+            .unwrap()
+            .handle
+            .abort();
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert!(
+            calls.iter().any(|c| c.starts_with("volume-remove")),
+            "purge never resumed: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_empty_refuses_a_nonempty_target_before_copying() {
+        let mut prepared = prepare_restore("op_prepare_require_empty").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_require_empty.request.json")).unwrap(),
+        )
+        .unwrap();
+        let original = b"operator data that must not be swapped".to_vec();
+        let target = seed_target(
+            &prepared.harness,
+            &prepared.spec,
+            &prepare_request,
+            &original,
+        );
+        let mut request =
+            apply_request(&prepared, "op_apply_require_empty", &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        request.apply_mode = "require-empty".into();
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(
+            &mut prepared.harness,
+            &prepared.dir,
+            "op_apply_require_empty",
+        )
+        .await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_CONFLICT));
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&original),
+            "require-empty overwrote a nonempty target"
+        );
+        let pre = volume_restore::pre_restore_volume_name(&request);
+        assert!(
+            !prepared.harness.docker.state().volumes.contains_key(&pre),
+            "refused require-empty apply kept a partial pre-restore copy"
+        );
+    }
+
+    #[tokio::test]
+    async fn require_empty_applies_to_an_absent_target() {
+        let mut prepared = prepare_restore("op_prepare_empty_target").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_empty_target.request.json")).unwrap(),
+        )
+        .unwrap();
+        let target = volume_restore::target_volume_name(&prepare_request);
+        assert!(
+            !prepared
+                .harness
+                .docker
+                .state()
+                .volumes
+                .contains_key(&target),
+            "test setup unexpectedly created the target"
+        );
+        let mut request =
+            apply_request(&prepared, "op_apply_empty_target", &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        request.apply_mode = "require-empty".into();
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(
+            &mut prepared.harness,
+            &prepared.dir,
+            "op_apply_empty_target",
+        )
+        .await;
+        assert_eq!(
+            result.status,
+            "DONE",
+            "{}",
+            serde_json::to_string(&result).unwrap()
+        );
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&prepared.stage_tar)
+        );
+    }
+
+    /// Crash recovery: once the snapshot journal exists, the pre-restore
+    /// volume is complete and must not be overwritten by the partial target
+    /// left behind. Resume uses it only as rollback evidence and re-copies
+    /// the validated stage.
+    #[tokio::test]
+    async fn apply_resume_after_snapshot_does_not_overwrite_prerestore_copy() {
+        let mut prepared = prepare_restore("op_prepare_resume").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_resume.request.json")).unwrap(),
+        )
+        .unwrap();
+        let mut request = apply_request(&prepared, "op_apply_resume", &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        let target = volume_restore::target_volume_name(&request);
+        let pre = volume_restore::pre_restore_volume_name(&request);
+        let original = b"complete pre-restore snapshot".to_vec();
+        let partial = b"partial target after crash".to_vec();
+        seed_target(&prepared.harness, &prepared.spec, &request, &partial);
+        prepared.harness.docker.state().volumes.insert(
+            pre.clone(),
+            volume_restore::pre_restore_labels(&request, volume_restore::unix_ms() + 86_400_000),
+        );
+        prepared
+            .harness
+            .docker
+            .state()
+            .volume_data
+            .insert(pre.clone(), original.clone());
+        let state = volume_restore::ApplyState {
+            op_id: request.op_id.clone(),
+            restore_id: request.restore_id.clone(),
+            stage_id: prepared.stage.clone(),
+            target_volume: target.clone(),
+            pre_restore_volume: pre.clone(),
+            status: "snapshot".into(),
+        };
+        std::fs::write(
+            prepared.dir.join(format!(
+                "op_apply_resume{}",
+                volume_restore::APPLY_STATE_SUFFIX
+            )),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(&mut prepared.harness, &prepared.dir, "op_apply_resume").await;
+        assert_eq!(
+            result.status,
+            "DONE",
+            "{}",
+            serde_json::to_string(&result).unwrap()
+        );
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&pre),
+            Some(&original),
+            "resume overwrote complete rollback evidence with the partial target"
+        );
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&prepared.stage_tar),
+            "resume did not finish the staged swap"
+        );
+    }
+
+    #[tokio::test]
+    async fn repeated_apply_after_success_is_idempotent() {
+        let mut prepared = prepare_restore("op_prepare_idempotent").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_idempotent.request.json")).unwrap(),
+        )
+        .unwrap();
+        let original = b"idempotent original".to_vec();
+        let target = seed_target(
+            &prepared.harness,
+            &prepared.spec,
+            &prepare_request,
+            &original,
+        );
+        let mut request = apply_request(&prepared, "op_apply_idempotent", &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        drop_restore_request(&prepared.harness, &request);
+        let first =
+            settle_restore(&mut prepared.harness, &prepared.dir, "op_apply_idempotent").await;
+        assert_eq!(first.status, "DONE");
+        let result_path = prepared.dir.join(format!(
+            "op_apply_idempotent{}",
+            volume_restore::RESULT_SUFFIX
+        ));
+        std::fs::remove_file(&result_path).unwrap();
+        let second =
+            settle_restore(&mut prepared.harness, &prepared.dir, "op_apply_idempotent").await;
+        assert_eq!(
+            second.status,
+            "DONE",
+            "{}",
+            serde_json::to_string(&second).unwrap()
+        );
+        assert_eq!(second.pre_restore_volume, first.pre_restore_volume);
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&prepared.stage_tar),
+            "idempotent apply changed the completed target"
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_target_volume_ownership_conflicts_without_writes() {
+        let mut prepared = prepare_restore("op_prepare_unknown_target").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_unknown_target.request.json")).unwrap(),
+        )
+        .unwrap();
+        let original = b"foreign volume bytes".to_vec();
+        let target = volume_restore::target_volume_name(&prepare_request);
+        prepared
+            .harness
+            .docker
+            .state()
+            .volumes
+            .insert(target.clone(), std::collections::BTreeMap::new());
+        prepared
+            .harness
+            .docker
+            .state()
+            .volume_data
+            .insert(target.clone(), original.clone());
+        let mut request = apply_request(
+            &prepared,
+            "op_apply_unknown_target",
+            &prepare_request.sha256,
+        );
+        request.bytes = prepare_request.bytes;
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(
+            &mut prepared.harness,
+            &prepared.dir,
+            "op_apply_unknown_target",
+        )
+        .await;
+        assert_eq!(result.status, "FAILED");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_CONFLICT));
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&original),
+            "unknown ownership target was modified"
+        );
+    }
+
+    #[tokio::test]
+    async fn incomplete_stage_from_interrupted_prepare_is_replaced_on_retry() {
+        let mut prepared = prepare_restore("op_prepare_crash").await;
+        let metadata = volume_restore::metadata_path(&prepared.dir, &prepared.stage);
+        std::fs::remove_file(&metadata).unwrap();
+        // The retry may be a replacement prepare op after the first op
+        // expired. Its op label differs, but absent metadata proves the old
+        // stage never became validated apply input.
+        let (bytes, sha256) = write_restore_archive(
+            &prepared.dir,
+            "op_prepare_retry",
+            restore_payload_tar(),
+            prepared.identity.to_public(),
+        )
+        .await;
+        let request = restore_request(
+            "op_prepare_retry",
+            "prepare",
+            &prepared.identity,
+            bytes,
+            &sha256,
+            None,
+        );
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(&mut prepared.harness, &prepared.dir, "op_prepare_retry").await;
+        assert_eq!(
+            result.status,
+            "DONE",
+            "{}",
+            serde_json::to_string(&result).unwrap()
+        );
+        assert_eq!(result.stage_id.as_deref(), Some(prepared.stage.as_str()));
+        let labels = prepared
+            .harness
+            .docker
+            .state()
+            .volumes
+            .get(&prepared.stage)
+            .unwrap()
+            .clone();
+        assert_eq!(
+            labels.get(volume_restore::LABEL_RESTORE_OP),
+            Some(&"op_prepare_retry".to_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_owned_pre_restore_volume_is_swept_but_future_or_foreign_is_kept() {
+        let mut h = restore_harness();
+        let identity = age::x25519::Identity::generate();
+        let request = restore_request(
+            "op_apply_pre_expire",
+            "apply",
+            &identity,
+            1,
+            &"0".repeat(64),
+            Some("ofrestore-stage".into()),
+        );
+        let expired_name = volume_restore::pre_restore_volume_name(&request);
+        let mut expired_labels =
+            volume_restore::pre_restore_labels(&request, volume_restore::unix_ms() - 1_000);
+        h.docker
+            .state()
+            .volumes
+            .insert(expired_name.clone(), expired_labels.clone());
+        h.docker
+            .state()
+            .volume_data
+            .insert(expired_name.clone(), b"old snapshot".to_vec());
+
+        let future_labels =
+            volume_restore::pre_restore_labels(&request, volume_restore::unix_ms() + 86_400_000);
+        let future_name = format!("{expired_name}-future");
+        h.docker
+            .state()
+            .volumes
+            .insert(future_name.clone(), future_labels);
+
+        expired_labels.remove(volume_restore::LABEL_PRERESTORE_OP);
+        let foreign_name = format!("{expired_name}-foreign");
+        h.docker
+            .state()
+            .volumes
+            .insert(foreign_name.clone(), expired_labels);
+
+        h.runner.tick_restores(h.now).await;
+        let state = h.docker.state();
+        assert!(
+            !state.volumes.contains_key(&expired_name),
+            "expired owned pre-restore volume survived"
+        );
+        assert!(
+            state.volumes.contains_key(&future_name),
+            "unexpired pre-restore volume was swept"
+        );
+        assert!(
+            state.volumes.contains_key(&foreign_name),
+            "ownership-mismatched volume was swept"
+        );
     }
 }

@@ -12,7 +12,7 @@ use std::net::Ipv4Addr;
 
 use serde_json::{Map, Value};
 
-use super::{reject_case_insensitive_duplicates, reject_host_path_binds, PolicyError};
+use super::{PolicyError, reject_case_insensitive_duplicates, reject_host_path_binds};
 
 /// Capabilities a standalone container may hold (everything else dropped).
 pub const STANDALONE_CAP_ADD: [&str; 7] = [
@@ -55,6 +55,29 @@ pub struct BackupHelperCreateExpectation {
     pub op: String,
     pub volume_name: String,
     pub mount_path: String,
+}
+
+pub const RESTORE_HELPER_ROLE: &str = "volume-restore-helper";
+pub const RESTORE_HELPER_CMD: [&str; 2] = ["sleep", "86400"];
+pub const RESTORE_HELPER_CAP_ADD: [&str; 5] =
+    ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"];
+pub const RESTORE_HELPER_LABEL_OP: &str = "openflare.restore.op";
+
+/// Expected shape of the networkless helper that copies restore bytes. Unlike
+/// the never-started backup helper this container really executes commands,
+/// so its runtime, resources, capabilities, labels and exact volume mounts
+/// are all part of the enforcement boundary.
+pub struct RestoreHelperCreateExpectation {
+    pub image: String,
+    pub runtime: String,
+    pub multi_tenant: bool,
+    pub network_id: String,
+    pub tenant: String,
+    pub container: String,
+    pub volume: String,
+    pub op: String,
+    /// `(source volume, target path, read-only)` in exact create order.
+    pub mounts: Vec<(String, String, bool)>,
 }
 
 const TOP_LEVEL: &[&str] = &[
@@ -425,6 +448,158 @@ pub(crate) fn assert_backup_helper_create(
     Ok(())
 }
 
+pub(crate) fn assert_restore_helper_create(
+    body: &Value,
+    expected: &RestoreHelperCreateExpectation,
+) -> Result<(), PolicyError> {
+    let top = body
+        .as_object()
+        .ok_or_else(|| reject("create body must be an object"))?;
+    only_keys(top, TOP_LEVEL, "create")?;
+    if top.contains_key("NetworkingConfig") {
+        return Err(reject("restore helper must not join a network"));
+    }
+    if top.get("Image").and_then(Value::as_str) != Some(expected.image.as_str())
+        || !of_config::valid_digest_image_reference(&expected.image)
+    {
+        return Err(reject("Image must be the expected digest reference"));
+    }
+    if top.get("Hostname").and_then(Value::as_str) != Some("openflare-volume-restore") {
+        return Err(reject("restore helper hostname must be fixed"));
+    }
+    if !string_list(top.get("Env").unwrap_or(&Value::Null), "Env")?.is_empty()
+        || !string_list(top.get("Entrypoint").unwrap_or(&Value::Null), "Entrypoint")?.is_empty()
+    {
+        return Err(reject("restore helper env and entrypoint must be empty"));
+    }
+    if string_list(top.get("Cmd").unwrap_or(&Value::Null), "Cmd")?
+        != RESTORE_HELPER_CMD.map(str::to_string)
+    {
+        return Err(reject("restore helper command must be the fixed sleep"));
+    }
+
+    let labels = object(top.get("Labels"), "Labels")?;
+    for value in labels.values() {
+        value
+            .as_str()
+            .ok_or_else(|| reject("Labels values must be strings"))?;
+    }
+    let expected_labels = [
+        ("openflare.runner", "standalone"),
+        ("openflare.tenant", expected.tenant.as_str()),
+        ("openflare.env", expected.network_id.as_str()),
+        ("openflare.container", expected.container.as_str()),
+        ("openflare.role", RESTORE_HELPER_ROLE),
+        ("openflare.volume", expected.volume.as_str()),
+        (RESTORE_HELPER_LABEL_OP, expected.op.as_str()),
+    ];
+    if labels.len() != expected_labels.len()
+        || expected_labels
+            .iter()
+            .any(|(key, value)| labels.get(*key).and_then(Value::as_str) != Some(*value))
+    {
+        return Err(reject(
+            "restore helper labels must exactly match its owned purpose",
+        ));
+    }
+
+    let host = object(top.get("HostConfig"), "HostConfig")?;
+    only_keys(host, HELPER_HOST_CONFIG, "HostConfig")?;
+    assert_runtime_value(
+        host.get("Runtime").and_then(Value::as_str),
+        &expected.runtime,
+        expected.multi_tenant,
+    )?;
+    if host.get("Privileged") != Some(&Value::Bool(false)) {
+        return Err(reject("Privileged must be false"));
+    }
+    if host.get("PublishAllPorts") != Some(&Value::Bool(false)) {
+        return Err(reject("PublishAllPorts must be false"));
+    }
+    if !object(host.get("PortBindings"), "PortBindings")?.is_empty() {
+        return Err(reject("host port bindings are forbidden"));
+    }
+    if string_list(host.get("CapDrop").unwrap_or(&Value::Null), "CapDrop")? != ["ALL"] {
+        return Err(reject("CapDrop must be exactly [ALL]"));
+    }
+    if string_list(host.get("CapAdd").unwrap_or(&Value::Null), "CapAdd")?
+        != RESTORE_HELPER_CAP_ADD.map(str::to_string)
+    {
+        return Err(reject(
+            "restore helper capabilities must be exactly the file-copy set",
+        ));
+    }
+    if string_list(
+        host.get("SecurityOpt").unwrap_or(&Value::Null),
+        "SecurityOpt",
+    )? != ["no-new-privileges"]
+    {
+        return Err(reject("SecurityOpt must be exactly [no-new-privileges]"));
+    }
+    if host.get("NetworkMode").and_then(Value::as_str) != Some("none") {
+        return Err(reject("restore helper NetworkMode must be none"));
+    }
+    assert_resources(host)?;
+    if host.get("ReadonlyRootfs") != Some(&Value::Bool(true)) {
+        return Err(reject("restore helper root filesystem must be read-only"));
+    }
+    let mounts = host
+        .get("Mounts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| reject("restore helper needs its declared volume mounts"))?;
+    if mounts.len() != expected.mounts.len() || expected.mounts.is_empty() {
+        return Err(reject("restore helper mounts must be the declared set"));
+    }
+    let mut sources = BTreeSet::new();
+    let mut targets = BTreeSet::new();
+    for (mount, (source, target, read_only)) in mounts.iter().zip(&expected.mounts) {
+        let mount = object(Some(mount), "Mounts entry")?;
+        only_keys(
+            mount,
+            &["Type", "Source", "Target", "ReadOnly", "VolumeOptions"],
+            "Mounts",
+        )?;
+        if mount.get("Type").and_then(Value::as_str) != Some("volume")
+            || mount.get("Source").and_then(Value::as_str) != Some(source.as_str())
+            || mount.get("Target").and_then(Value::as_str) != Some(target.as_str())
+            || mount.get("ReadOnly") != Some(&Value::Bool(*read_only))
+        {
+            return Err(reject(
+                "restore helper mount does not match its declared purpose",
+            ));
+        }
+        if !sources.insert(source.clone()) || !targets.insert(target.clone()) {
+            return Err(reject(
+                "restore helper mounts must not repeat a source or target",
+            ));
+        }
+        let options = object(mount.get("VolumeOptions"), "VolumeOptions")?;
+        only_keys(options, &["NoCopy"], "VolumeOptions")?;
+        if options.get("NoCopy") != Some(&Value::Bool(true)) {
+            return Err(reject("restore helper mounts must not copy image data"));
+        }
+    }
+    let restart = object(host.get("RestartPolicy"), "RestartPolicy")?;
+    if restart.len() != 1 || restart.get("Name").and_then(Value::as_str) != Some("no") {
+        return Err(reject("RestartPolicy must be {Name: no}"));
+    }
+    let log = object(host.get("LogConfig"), "LogConfig")?;
+    only_keys(log, &["Type", "Config"], "LogConfig")?;
+    if log.get("Type").and_then(Value::as_str) != Some("json-file") {
+        return Err(reject("LogConfig.Type must be json-file"));
+    }
+    let log_config = object(log.get("Config"), "LogConfig.Config")?;
+    if log_config.len() != 2
+        || log_config.get("max-size").and_then(Value::as_str) != Some("1m")
+        || log_config.get("max-file").and_then(Value::as_str) != Some("1")
+    {
+        return Err(reject(
+            "restore helper log rotation must be exactly bounded",
+        ));
+    }
+    Ok(())
+}
+
 fn assert_resources(host: &Map<String, Value>) -> Result<(), PolicyError> {
     let nano = int(host, "NanoCpus")?;
     if !(1..=MAX_NANO_CPUS).contains(&nano) {
@@ -775,5 +950,102 @@ mod tests {
             multi_tenant: true,
         };
         assert!(crate::standalone::volume_backup::helper_create_body(&plan).is_err());
+    }
+
+    fn restore_helper_plan(
+        runtime: &str,
+        multi_tenant: bool,
+    ) -> (Value, RestoreHelperCreateExpectation) {
+        let mounts = [
+            ("ofrestore-stage", "/src", true),
+            ("ofv-t1-vol-1", "/dst", false),
+            ("ofprerestore-op-1", "/pre", false),
+        ];
+        let plan = crate::standalone::volume_restore::RestoreHelperPlan {
+            op_id: "op-1",
+            tenant: "t1",
+            container_id: "ctr-1",
+            volume_id: "vol-1",
+            network_id: "ofn-0123456789a",
+            image: crate::standalone::volume_restore::HELPER_IMAGE,
+            runtime,
+            multi_tenant,
+            mounts: &mounts,
+        };
+        let body = crate::standalone::volume_restore::helper_create_body(&plan).unwrap();
+        let expected = RestoreHelperCreateExpectation {
+            image: crate::standalone::volume_restore::HELPER_IMAGE.into(),
+            runtime: runtime.into(),
+            multi_tenant,
+            network_id: "ofn-0123456789a".into(),
+            tenant: "t1".into(),
+            container: "ctr-1".into(),
+            volume: "vol-1".into(),
+            op: "op-1".into(),
+            mounts: mounts
+                .iter()
+                .map(|(source, target, read_only)| {
+                    ((*source).to_string(), (*target).to_string(), *read_only)
+                })
+                .collect(),
+        };
+        (body, expected)
+    }
+
+    fn assert_restore_helper_rejected(case: &str, mutate: impl FnOnce(&mut Value)) {
+        let (mut value, expected) = restore_helper_plan("runsc", true);
+        mutate(&mut value);
+        assert!(
+            assert_restore_helper_create(&value, &expected).is_err(),
+            "{case}: accepted {value}"
+        );
+    }
+
+    #[test]
+    fn restore_helper_accepts_its_own_shape() {
+        let (body, expected) = restore_helper_plan("runsc", true);
+        assert_restore_helper_create(&body, &expected).unwrap();
+        let (body, expected) = restore_helper_plan("runc", false);
+        assert_restore_helper_create(&body, &expected).unwrap();
+    }
+
+    #[test]
+    fn restore_helper_rejects_network_process_capability_and_mount_drift() {
+        assert_restore_helper_rejected("bridge network", |v| {
+            v["HostConfig"]["NetworkMode"] = json!("ofn-0123456789a")
+        });
+        assert_restore_helper_rejected("networking config", |v| {
+            v["NetworkingConfig"] = json!({ "EndpointsConfig": {} })
+        });
+        assert_restore_helper_rejected("entrypoint", |v| v["Entrypoint"] = json!(["/bin/sh"]));
+        assert_restore_helper_rejected("env", |v| v["Env"] = json!(["A=1"]));
+        assert_restore_helper_rejected("command", |v| v["Cmd"] = json!(["sh"]));
+        assert_restore_helper_rejected("extra capability", |v| {
+            v["HostConfig"]["CapAdd"] = json!([
+                "CHOWN",
+                "DAC_OVERRIDE",
+                "FOWNER",
+                "SETUID",
+                "SETGID",
+                "SYS_ADMIN"
+            ])
+        });
+        assert_restore_helper_rejected("missing capability", |v| {
+            v["HostConfig"]["CapAdd"] = json!(["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID"])
+        });
+        assert_restore_helper_rejected("writable stage", |v| {
+            v["HostConfig"]["Mounts"][0]["ReadOnly"] = json!(false)
+        });
+        assert_restore_helper_rejected("mount order", |v| {
+            let mounts = v["HostConfig"]["Mounts"].as_array().unwrap().clone();
+            v["HostConfig"]["Mounts"] =
+                json!([mounts[1].clone(), mounts[0].clone(), mounts[2].clone()]);
+        });
+        assert_restore_helper_rejected("foreign volume", |v| {
+            v["HostConfig"]["Mounts"][0]["Source"] = json!("ofv-t2-vol-1")
+        });
+        assert_restore_helper_rejected("log rotation", |v| {
+            v["HostConfig"]["LogConfig"]["Config"]["max-size"] = json!("1g")
+        });
     }
 }

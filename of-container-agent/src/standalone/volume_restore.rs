@@ -39,6 +39,8 @@ pub const E_CONFLICT: &str = "E_VOLUME_RESTORE_CONFLICT";
 pub const E_RUNNER: &str = "E_VOLUME_RESTORE_RUNNER";
 pub const E_APPLY: &str = "E_VOLUME_RESTORE_APPLY";
 pub const E_TIMEOUT: &str = "E_VOLUME_RESTORE_TIMEOUT";
+pub const E_NO_SPACE: &str = "E_VOLUME_RESTORE_NO_SPACE";
+pub const E_IO: &str = "E_VOLUME_RESTORE_IO";
 
 pub const MAX_JOBS: usize = 2;
 pub const MAX_HOLD: Duration = Duration::from_secs(6 * 3600);
@@ -46,6 +48,10 @@ pub const ORPHAN_TTL: Duration = Duration::from_secs(MAX_HOLD.as_secs() + 2 * 36
 pub const MIN_FREE_BYTES: u64 = volume_backup::MIN_FREE_BYTES;
 pub const RESERVE_FREE_BYTES: u64 = volume_backup::RESERVE_FREE_BYTES;
 pub const MAX_FILES: u64 = 100_000;
+/// Depth below the volume root. This is deliberately much larger than normal
+/// application trees while still bounding recursion and path-construction
+/// cost before Docker extraction sees attacker-controlled entries.
+pub const MAX_PATH_DEPTH: usize = 128;
 /// A compressed archive is not a bound on its plaintext. This absolute cap
 /// keeps a small ciphertext from expanding until the host disk is full; the
 /// streaming free-space reserve below normally trips far earlier.
@@ -58,6 +64,8 @@ pub const LABEL_RESTORE_ROLE: &str = "openflare.restore.role";
 pub const LABEL_PRERESTORE_OF: &str = "openflare.prerestore.of";
 pub const LABEL_PRERESTORE_OP: &str = "openflare.prerestore.op";
 pub const LABEL_PRERESTORE_EXPIRES: &str = "openflare.prerestore.expires";
+pub const LABEL_RESTORE_HELPER: &str = "openflare.restore.helper";
+pub const RESTORE_HELPER_LABEL_VALUE: &str = "1";
 
 pub const STAGE_ROLE: &str = "restore-stage";
 /// Same digest-pinned, networkless helper image as the documented manual
@@ -115,11 +123,17 @@ pub struct RestoreResult {
 }
 
 impl RestoreResult {
-    pub fn failed(request: &RestoreRequest, code: &str, message: impl Into<String>) -> Self {
+    pub fn failed_parts(
+        op_id: &str,
+        phase: &str,
+        restore_id: &str,
+        code: &str,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
-            op_id: request.op_id.clone(),
-            phase: request.phase.clone(),
-            restore_id: request.restore_id.clone(),
+            op_id: op_id.to_string(),
+            phase: phase.to_string(),
+            restore_id: restore_id.to_string(),
             status: "FAILED".into(),
             stage_id: None,
             validation: None,
@@ -129,6 +143,33 @@ impl RestoreResult {
             pre_restore_volume: None,
             code: Some(code.to_string()),
             message: Some(message.into()),
+        }
+    }
+
+    pub fn failed(request: &RestoreRequest, code: &str, message: impl Into<String>) -> Self {
+        Self::failed_parts(
+            &request.op_id,
+            &request.phase,
+            &request.restore_id,
+            code,
+            message,
+        )
+    }
+
+    pub fn done(request: &RestoreRequest, success: &RestoreSuccess) -> Self {
+        Self {
+            op_id: request.op_id.clone(),
+            phase: request.phase.clone(),
+            restore_id: request.restore_id.clone(),
+            status: "DONE".into(),
+            stage_id: Some(success.stage_id.clone()),
+            validation: Some(success.validation.clone()),
+            bytes: Some(success.bytes),
+            file_count: Some(success.file_count),
+            duration_ms: 0,
+            pre_restore_volume: success.pre_restore_volume.clone(),
+            code: None,
+            message: None,
         }
     }
 }
@@ -303,8 +344,7 @@ pub fn pending_requests(dir: &Path) -> Vec<String> {
                 .map(str::to_string)
         })
         .filter(|id| {
-            volume_backup::safe_id(id)
-                && !dir.join(format!("{id}{RESULT_SUFFIX}")).exists()
+            volume_backup::safe_id(id) && !dir.join(format!("{id}{RESULT_SUFFIX}")).exists()
         })
         .collect();
     ids.sort();
@@ -315,7 +355,7 @@ pub fn remove_file_quietly(path: &Path) {
     volume_backup::remove_file_quietly(path)
 }
 
-fn metadata_path(dir: &Path, stage_id: &str) -> PathBuf {
+pub(crate) fn metadata_path(dir: &Path, stage_id: &str) -> PathBuf {
     dir.join(format!("{stage_id}{STAGE_SUFFIX}"))
 }
 
@@ -445,6 +485,9 @@ fn stripped_path(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
     if components.len() <= 1 {
         return Ok(None);
     }
+    if components.len() - 1 > MAX_PATH_DEPTH {
+        return Err("tar entry path exceeds the depth bound".into());
+    }
     Ok(Some(
         components[1..]
             .iter()
@@ -475,6 +518,9 @@ fn constrain_link_target(raw: &[u8], hardlink: bool) -> Result<Vec<u8>, String> 
     if components.is_empty() {
         return Err("tar link target is empty".into());
     }
+    if components.len() > MAX_PATH_DEPTH {
+        return Err("tar link target exceeds the depth bound".into());
+    }
     Ok(components
         .iter()
         .map(Vec::as_slice)
@@ -489,6 +535,21 @@ fn path_from_bytes(bytes: &[u8]) -> PathBuf {
 
 fn invalid_archive(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// Decode errors inside the attacker-controlled age/zstd/tar stream are
+/// payload validation failures. Wrapping the reader keeps them distinct from
+/// write-side I/O errors in the sanitized output tar.
+struct ValidatingReader<R> {
+    inner: R,
+}
+
+impl<R: Read> Read for ValidatingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner
+            .read(buf)
+            .map_err(|e| invalid_archive(format!("archive decode: {e}")))
+    }
 }
 
 /// Decrypt, decompress, validate and rewrite one backup tar into a plain tar
@@ -507,13 +568,14 @@ pub fn decrypt_sanitize(
     free: volume_backup::FreeSpace,
 ) -> Result<PayloadStats, io::Error> {
     let file = std::fs::File::open(encrypted)?;
-    let decryptor = age::Decryptor::new(file)
-        .map_err(|e| invalid_archive(format!("age header: {e}")))?;
+    let decryptor =
+        age::Decryptor::new(file).map_err(|e| invalid_archive(format!("age header: {e}")))?;
     let reader = decryptor
         .decrypt(std::iter::once(identity as &dyn age::Identity))
         .map_err(|e| invalid_archive(format!("age decrypt: {e}")))?;
-    let zstd = zstd::stream::read::Decoder::new(reader)?;
-    let mut archive = tar::Archive::new(zstd);
+    let zstd = zstd::stream::read::Decoder::new(reader)
+        .map_err(|e| invalid_archive(format!("zstd header: {e}")))?;
+    let mut archive = tar::Archive::new(ValidatingReader { inner: zstd });
 
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()
@@ -537,14 +599,22 @@ pub fn decrypt_sanitize(
     let mut pg_version_numeric = false;
     let mut pg_global = false;
     let mut saw_leaf = false;
+    let mut entry_count = 0u64;
 
-    for entry in archive.entries()? {
-        let mut entry = entry?;
+    let entries = archive
+        .entries()
+        .map_err(|e| invalid_archive(format!("tar entries: {e}")))?;
+    for entry in entries {
+        let mut entry = entry.map_err(|e| invalid_archive(format!("tar entry: {e}")))?;
         let raw_path = entry.path_bytes().into_owned();
         let Some(stripped) = stripped_path(&raw_path).map_err(invalid_archive)? else {
             continue;
         };
         saw_leaf = true;
+        entry_count += 1;
+        if entry_count > MAX_FILES {
+            return Err(invalid_archive("tar contains too many entries"));
+        }
         let path = path_from_bytes(&stripped);
         let path_text = String::from_utf8_lossy(&stripped).into_owned();
         let entry_type = entry.header().entry_type();
@@ -561,8 +631,8 @@ pub fn decrypt_sanitize(
                 .link_name_bytes()
                 .map(|v| v.into_owned())
                 .ok_or_else(|| invalid_archive(format!("missing link target at {path_text}")))?;
-            let rewritten = constrain_link_target(&link, entry_type.is_hard_link())
-                .map_err(invalid_archive)?;
+            let rewritten =
+                constrain_link_target(&link, entry_type.is_hard_link()).map_err(invalid_archive)?;
             if entry_type.is_hard_link() {
                 header
                     .set_link_name(path_from_bytes(&rewritten))
@@ -576,12 +646,17 @@ pub fn decrypt_sanitize(
                 pg_global = true;
             }
         }
+        if stripped.starts_with(b"global/") {
+            pg_global = true;
+        }
         if is_file {
             stats.file_count += 1;
             if stats.file_count > MAX_FILES {
                 return Err(invalid_archive("tar contains too many files"));
             }
-            let size = header.size().map_err(|e| invalid_archive(format!("tar size: {e}")))?;
+            let size = header
+                .size()
+                .map_err(|e| invalid_archive(format!("tar size: {e}")))?;
             stats.bytes = stats.bytes.saturating_add(size);
             if stats.bytes > MAX_PAYLOAD_BYTES {
                 return Err(invalid_archive("tar plaintext exceeds the restore bound"));
@@ -593,12 +668,9 @@ pub fn decrypt_sanitize(
                     return Err(invalid_archive("PG_VERSION is implausibly large"));
                 }
                 entry.read_to_end(&mut content)?;
-                pg_version_numeric = content
-                    .split(|b| *b == b'\n')
-                    .next()
-                    .is_some_and(|line| {
-                        !line.is_empty() && line.iter().all(|b| b.is_ascii_digit())
-                    });
+                pg_version_numeric = content.split(|b| *b == b'\n').next().is_some_and(|line| {
+                    !line.is_empty() && line.iter().all(|b| b.is_ascii_digit())
+                });
                 builder
                     .append_data(&mut header, &path, &content[..])
                     .map_err(|e| invalid_archive(format!("rewrite {path_text}: {e}")))?;
@@ -621,19 +693,24 @@ pub fn decrypt_sanitize(
     let writer = builder.into_inner()?;
     let mut inner = writer.inner;
     inner.flush()?;
-    let file = inner
-        .into_inner()
-        .map_err(|error| error.into_error())?;
+    let file = inner.into_inner().map_err(|error| error.into_error())?;
     file.sync_all()?;
     Ok(stats)
 }
 
 pub fn classify_io(error: &io::Error) -> &'static str {
-    if error.kind() == io::ErrorKind::InvalidData {
+    // These kinds are produced while parsing the already digest-verified but
+    // still attacker-controlled zstd/tar plaintext. They are payload
+    // verification failures, not runner faults.
+    if matches!(
+        error.kind(),
+        io::ErrorKind::InvalidData | io::ErrorKind::InvalidInput | io::ErrorKind::UnexpectedEof
+    ) {
         E_INTEGRITY
-    } else if error.kind() == io::ErrorKind::StorageFull || error.raw_os_error() == Some(libc::ENOSPC)
+    } else if error.kind() == io::ErrorKind::StorageFull
+        || error.raw_os_error() == Some(libc::ENOSPC)
     {
-        E_RUNNER
+        E_NO_SPACE
     } else {
         E_RUNNER
     }
@@ -694,7 +771,10 @@ pub fn target_volume_labels(
     ])
 }
 
-pub fn exact_labels(labels: &BTreeMap<String, String>, expected: &BTreeMap<String, String>) -> bool {
+pub fn exact_labels(
+    labels: &BTreeMap<String, String>,
+    expected: &BTreeMap<String, String>,
+) -> bool {
     expected
         .iter()
         .all(|(key, value)| labels.get(key) == Some(value))
@@ -726,7 +806,7 @@ pub fn pre_restore_volume_name(request: &RestoreRequest) -> String {
     )
 }
 
-pub fn helper_name(op_id: &str) -> String {
+pub(crate) fn helper_name(op_id: &str) -> String {
     format!(
         "ofrestore-helper-{}",
         &hex::encode(Sha256::digest(op_id.as_bytes()))[..32]
@@ -747,7 +827,10 @@ pub fn stage_labels(request: &RestoreRequest) -> BTreeMap<String, String> {
     ])
 }
 
-pub fn pre_restore_labels(request: &RestoreRequest, expires_unix_ms: u64) -> BTreeMap<String, String> {
+pub fn pre_restore_labels(
+    request: &RestoreRequest,
+    expires_unix_ms: u64,
+) -> BTreeMap<String, String> {
     let secs = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(expires_unix_ms as i64)
         .unwrap_or_else(chrono::Utc::now);
     BTreeMap::from([
@@ -764,6 +847,33 @@ pub fn pre_restore_labels(request: &RestoreRequest, expires_unix_ms: u64) -> BTr
             secs.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         ),
     ])
+}
+
+/// Labels required before an expired pre-restore volume may be removed. The
+/// expiry label is operational evidence, but ownership labels are the safety
+/// boundary: a lookalike or foreign volume is never cleanup candidate.
+pub(crate) fn owned_pre_restore_labels(labels: &BTreeMap<String, String>) -> bool {
+    labels.get(naming::LABEL_RUNNER) == Some(&naming::RUNNER_VALUE.to_string())
+        && labels.get(naming::LABEL_ROLE) == Some(&"pre-restore".to_string())
+        && labels
+            .get(naming::LABEL_TENANT)
+            .is_some_and(|value| volume_backup::safe_id(value))
+        && labels
+            .get(LABEL_PRERESTORE_OF)
+            .is_some_and(|value| volume_backup::safe_id(value))
+        && labels
+            .get(LABEL_PRERESTORE_OP)
+            .is_some_and(|value| volume_backup::safe_id(value))
+}
+
+pub(crate) fn pre_restore_expiry_ms(value: &str) -> Option<u64> {
+    if let Ok(time) = chrono::DateTime::parse_from_rfc3339(value) {
+        return u64::try_from(time.timestamp_millis()).ok();
+    }
+    if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+        return value.parse::<u64>().ok();
+    }
+    None
 }
 
 fn op_file(name: &str) -> Option<(&str, &str)> {
@@ -853,7 +963,10 @@ fn runner_failure(message: impl Into<String>) -> (String, String) {
     (E_RUNNER.to_string(), message.into())
 }
 
-fn stage_labels_for_prepare_op(request: &RestoreRequest, prepare_op_id: &str) -> BTreeMap<String, String> {
+fn stage_labels_for_prepare_op(
+    request: &RestoreRequest,
+    prepare_op_id: &str,
+) -> BTreeMap<String, String> {
     let mut labels = stage_labels(request);
     labels.insert(LABEL_RESTORE_OP.to_string(), prepare_op_id.to_string());
     labels
@@ -868,7 +981,9 @@ fn validate_volume_shape(
         return Err(conflict(format!("{what} is not a local Docker volume")));
     }
     if !exact_labels(&info.labels, expected) {
-        return Err(conflict(format!("{what} labels do not match its expected ownership")));
+        return Err(conflict(format!(
+            "{what} labels do not match its expected ownership"
+        )));
     }
     Ok(())
 }
@@ -897,7 +1012,10 @@ async fn preflight_existing_target<D: DockerApi>(
     Ok(())
 }
 
-fn read_stage_metadata(dir: &Path, stage_id: &str) -> Result<Option<StageMetadata>, (String, String)> {
+fn read_stage_metadata(
+    dir: &Path,
+    stage_id: &str,
+) -> Result<Option<StageMetadata>, (String, String)> {
     let path = metadata_path(dir, stage_id);
     if !path.exists() {
         return Ok(None);
@@ -907,12 +1025,34 @@ fn read_stage_metadata(dir: &Path, stage_id: &str) -> Result<Option<StageMetadat
         .map_err(|e| conflict(format!("stage metadata is invalid: {e}")))
 }
 
-fn helper_body(
-    op_id: &str,
-    tenant: &str,
-    mounts: &[(&str, &str, bool)],
-) -> serde_json::Value {
-    let mounts: Vec<serde_json::Value> = mounts
+/// Host security settings every restore helper must inherit from the runner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HelperConfig {
+    pub runtime: String,
+    pub multi_tenant: bool,
+}
+
+pub struct RestoreHelperPlan<'a> {
+    pub op_id: &'a str,
+    pub tenant: &'a str,
+    pub container_id: &'a str,
+    pub volume_id: &'a str,
+    pub network_id: &'a str,
+    pub image: &'a str,
+    pub runtime: &'a str,
+    pub multi_tenant: bool,
+    pub mounts: &'a [(&'a str, &'a str, bool)],
+}
+
+/// Build and policy-check the networkless copy helper. Copying arbitrary
+/// volume ownership needs the exact file capabilities below; they remain
+/// confined to a read-only-rootfs container with no network and only the
+/// declared volume mounts. The sleep is deliberately longer than the six-hour
+/// op bound so the init process cannot exit mid-copy.
+pub fn helper_create_body(plan: &RestoreHelperPlan<'_>) -> Result<serde_json::Value, String> {
+    let memory = 128 * 1024 * 1024i64;
+    let mounts: Vec<serde_json::Value> = plan
+        .mounts
         .iter()
         .map(|(source, target, read_only)| {
             serde_json::json!({
@@ -924,26 +1064,65 @@ fn helper_body(
             })
         })
         .collect();
-    serde_json::json!({
-        "Image": HELPER_IMAGE,
-        "Cmd": ["sleep", "3600"],
-        "User": "root",
+    let body = serde_json::json!({
+        "Image": plan.image,
+        "Hostname": "openflare-volume-restore",
+        "Env": [],
+        "Entrypoint": [],
+        "Cmd": crate::policy::RESTORE_HELPER_CMD,
         "Labels": {
-            "openflare.restore.helper": op_id,
-            naming::LABEL_TENANT: tenant,
+            naming::LABEL_RUNNER: naming::RUNNER_VALUE,
+            naming::LABEL_TENANT: plan.tenant,
+            naming::LABEL_ENV: plan.network_id,
+            naming::LABEL_CONTAINER: plan.container_id,
+            naming::LABEL_ROLE: crate::policy::RESTORE_HELPER_ROLE,
+            "openflare.volume": plan.volume_id,
+            crate::policy::RESTORE_HELPER_LABEL_OP: plan.op_id,
         },
         "HostConfig": {
-            "NetworkMode": "none",
-            "ReadonlyRootfs": true,
+            "Runtime": plan.runtime,
+            "Privileged": false,
             "CapDrop": ["ALL"],
-            // Copying arbitrary volume ownership needs these exact file
-            // capabilities. They are still confined to a networkless helper
-            // whose only host-visible filesystems are the declared volumes.
-            "CapAdd": ["CHOWN", "DAC_OVERRIDE", "FOWNER", "SETUID", "SETGID"],
+            "CapAdd": crate::policy::RESTORE_HELPER_CAP_ADD,
             "SecurityOpt": ["no-new-privileges"],
+            "NetworkMode": "none",
+            "PortBindings": {},
+            "PublishAllPorts": false,
+            "NanoCpus": 200_000_000i64,
+            "Memory": memory,
+            "MemorySwap": memory,
+            "PidsLimit": 64,
+            "Ulimits": [{ "Name": "nofile", "Soft": 1024, "Hard": 1024 }],
+            "ReadonlyRootfs": true,
             "Mounts": mounts,
+            "RestartPolicy": { "Name": "no" },
+            "LogConfig": { "Type": "json-file", "Config": { "max-size": "1m", "max-file": "1" } },
         }
-    })
+    });
+    let expectation = crate::policy::RestoreHelperCreateExpectation {
+        image: plan.image.to_string(),
+        runtime: plan.runtime.to_string(),
+        multi_tenant: plan.multi_tenant,
+        network_id: plan.network_id.to_string(),
+        tenant: plan.tenant.to_string(),
+        container: plan.container_id.to_string(),
+        volume: plan.volume_id.to_string(),
+        op: plan.op_id.to_string(),
+        mounts: plan
+            .mounts
+            .iter()
+            .map(|(source, target, read_only)| {
+                ((*source).to_string(), (*target).to_string(), *read_only)
+            })
+            .collect(),
+    };
+    crate::policy::assert_restore_helper_create(&body, &expectation).map_err(|error| {
+        format!(
+            "restore helper create policy assertion failed: {}",
+            error.reason
+        )
+    })?;
+    Ok(body)
 }
 
 async fn remove_helper<D: DockerApi>(docker: &mut D, name: &str) {
@@ -955,8 +1134,9 @@ async fn remove_helper<D: DockerApi>(docker: &mut D, name: &str) {
 async fn start_helper<D: DockerApi>(
     docker: &mut D,
     name: &str,
-    op_id: &str,
-    tenant: &str,
+    request: &RestoreRequest,
+    spec: &StandaloneContainerDesired,
+    config: &HelperConfig,
     mounts: &[(&str, &str, bool)],
 ) -> Result<(), (String, String)> {
     docker
@@ -969,7 +1149,18 @@ async fn start_helper<D: DockerApi>(
         .remove(name)
         .await
         .map_err(|e| runner_failure(format!("remove stale restore helper: {e}")))?;
-    let body = helper_body(op_id, tenant, mounts);
+    let body = helper_create_body(&RestoreHelperPlan {
+        op_id: &request.op_id,
+        tenant: &request.tenant,
+        container_id: &request.container_id,
+        volume_id: &request.volume_id,
+        network_id: &spec.network_id,
+        image: HELPER_IMAGE,
+        runtime: &config.runtime,
+        multi_tenant: config.multi_tenant,
+        mounts,
+    })
+    .map_err(runner_failure)?;
     docker
         .create(name, &body)
         .await
@@ -984,13 +1175,12 @@ async fn start_helper<D: DockerApi>(
 async fn exec_helper<D: DockerApi>(
     docker: &mut D,
     helper: &str,
-    argv: &[&str],
+    argv: &[String],
     timeout: Duration,
     stdout_cap: usize,
 ) -> Result<crate::standalone::docker::ExecOutput, (String, String)> {
-    let argv: Vec<String> = argv.iter().map(|s| (*s).to_string()).collect();
     let output = docker
-        .exec_readonly(helper, &argv, timeout, stdout_cap, 1024)
+        .exec_readonly(helper, argv, timeout, stdout_cap, 1024)
         .await
         .map_err(|e| apply_failure(format!("restore helper command failed: {e}")))?
         .ok_or_else(|| apply_failure("restore helper vanished during command"))?;
@@ -1001,6 +1191,21 @@ async fn exec_helper<D: DockerApi>(
         )));
     }
     Ok(output)
+}
+
+/// Wrap a potentially long-running copy/delete command in the helper image's
+/// own timeout. The Docker exec call has a client-side deadline too, but a
+/// client timeout must not leave an unbounded copy running inside the helper.
+fn timeout_argv(timeout: Duration, command: &[&str]) -> Vec<String> {
+    let mut argv = vec!["timeout".to_string(), timeout.as_secs().max(1).to_string()];
+    argv.extend(command.iter().map(|arg| (*arg).to_string()));
+    argv
+}
+
+/// Give the Docker API enough time to observe the in-helper timeout and
+/// return its bounded output instead of racing it and detaching first.
+fn exec_api_timeout(command_timeout: Duration) -> Duration {
+    command_timeout + Duration::from_secs(30)
 }
 
 async fn ensure_exact_volume<D: DockerApi>(
@@ -1016,10 +1221,33 @@ async fn ensure_exact_volume<D: DockerApi>(
             .await
             .map_err(|e| runner_failure(format!("create {what}: {e}")))?;
     }
-    let info = volume_info(docker, name).await?
+    let info = volume_info(docker, name)
+        .await?
         .ok_or_else(|| conflict(format!("{what} disappeared during restore")))?;
     validate_volume_shape(&info, labels, what)?;
     Ok(existed)
+}
+
+/// Ownership proof for a stage that has no metadata. Because metadata is the
+/// only proof validation completed, its absence makes the volume incomplete
+/// regardless of which prepare op created it. The op label itself must exist
+/// and be safe, but need not equal the retrying op: keeping that stricter
+/// equality would strand every retry after a crash between extraction and the
+/// metadata write.
+fn incomplete_stage_owned(
+    info: &crate::standalone::docker::VolumeInfo,
+    request: &RestoreRequest,
+) -> bool {
+    info.driver == "local"
+        && info.labels.get(naming::LABEL_RUNNER) == Some(&naming::RUNNER_VALUE.to_string())
+        && info.labels.get(naming::LABEL_TENANT) == Some(&request.tenant)
+        && info.labels.get(LABEL_RESTORE_ID) == Some(&request.restore_id)
+        && info.labels.get(LABEL_RESTORE_OF) == Some(&request.volume_id)
+        && info.labels.get(LABEL_RESTORE_ROLE) == Some(&STAGE_ROLE.to_string())
+        && info
+            .labels
+            .get(LABEL_RESTORE_OP)
+            .is_some_and(|op| volume_backup::safe_id(op))
 }
 
 /// Prepare one archive in a fresh staging volume. The target volume is only
@@ -1032,6 +1260,7 @@ pub async fn prepare<D: DockerApi>(
     spec: &StandaloneContainerDesired,
     dir: &Path,
     identity_dir: &Path,
+    helper_config: &HelperConfig,
     free: volume_backup::FreeSpace,
 ) -> Result<RestoreSuccess, (String, String)> {
     preflight_existing_target(docker, spec, request).await?;
@@ -1052,7 +1281,8 @@ pub async fn prepare<D: DockerApi>(
             && metadata.archive_sha256 == request.sha256
             && metadata.applied.is_none()
         {
-            let info = volume_info(docker, &stage).await?
+            let info = volume_info(docker, &stage)
+                .await?
                 .ok_or_else(|| conflict("validated staging volume is missing"))?;
             validate_volume_shape(&info, &stage_labels(request), "staging volume")?;
             return Ok(RestoreSuccess {
@@ -1067,7 +1297,10 @@ pub async fn prepare<D: DockerApi>(
     }
 
     if free(dir).map_err(|e| runner_failure(format!("free space check: {e}")))? < MIN_FREE_BYTES {
-        return Err(runner_failure("not enough free space for restore staging"));
+        return Err((
+            E_NO_SPACE.into(),
+            "not enough free space for restore staging".into(),
+        ));
     }
     let Some(spool_name) = &request.spool_file else {
         return Err((E_INVALID.into(), "prepare missing spoolFile".into()));
@@ -1096,7 +1329,10 @@ pub async fn prepare<D: DockerApi>(
     .map_err(|e| runner_failure(format!("restore sanitize task: {e}")))?
     .map_err(|e| {
         remove_file_quietly(&tar_partial);
-        (classify_io(&e).to_string(), format!("archive validation failed: {e}"))
+        (
+            classify_io(&e).to_string(),
+            format!("archive validation failed: {e}"),
+        )
     })?;
     if let Err(error) = std::fs::rename(&tar_partial, &tar_final) {
         remove_file_quietly(&tar_partial);
@@ -1107,8 +1343,7 @@ pub async fn prepare<D: DockerApi>(
     // never validated. Exact labels plus absent metadata prove it is ours and
     // incomplete; anything else is a conflict and is left untouched.
     if let Some(info) = volume_info(docker, &stage).await? {
-        let expected = stage_labels(request);
-        if info.driver != "local" || !exact_labels(&info.labels, &expected) {
+        if !incomplete_stage_owned(&info, request) {
             remove_file_quietly(&tar_final);
             return Err(conflict("staging volume name is already occupied"));
         }
@@ -1134,8 +1369,9 @@ pub async fn prepare<D: DockerApi>(
         start_helper(
             docker,
             &helper,
-            &request.op_id,
-            &request.tenant,
+            request,
+            spec,
+            helper_config,
             &[(&stage, "/stage", false)],
         )
         .await?;
@@ -1193,7 +1429,9 @@ fn validate_pre_volume_shape(
     // the same volume. Validate its syntax and ownership instead.
     expected.remove(LABEL_PRERESTORE_EXPIRES);
     if !exact_labels(&info.labels, &expected) {
-        return Err(conflict("pre-restore volume labels do not match its expected ownership"));
+        return Err(conflict(
+            "pre-restore volume labels do not match its expected ownership",
+        ));
     }
     let Some(expires) = info.labels.get(LABEL_PRERESTORE_EXPIRES) else {
         return Err(conflict("pre-restore volume has no expiry label"));
@@ -1219,12 +1457,19 @@ fn read_apply_state(dir: &Path, op_id: &str) -> Result<Option<ApplyState>, (Stri
 async fn no_running_writers<D: DockerApi>(
     docker: &mut D,
     volume: &str,
+    helper: &str,
 ) -> Result<(), (String, String)> {
     let users = docker
         .volume_containers(volume)
         .await
         .map_err(|e| runner_failure(format!("list target volume writers: {e}")))?;
-    if let Some(user) = users.iter().find(|user| user.running) {
+    // The restore helper itself mounts the target while it copies. It is
+    // networkless and runner-owned, but must not make this exclusion check
+    // impossible; every other running mount is a writer and refuses apply.
+    if let Some(user) = users
+        .iter()
+        .find(|user| user.running && user.name != helper)
+    {
         return Err(conflict(format!(
             "target volume has a running writer ({})",
             user.name
@@ -1241,12 +1486,23 @@ async fn clear_volume<D: DockerApi>(
     exec_helper(
         docker,
         helper,
-        &[
-            "sh",
-            "-c",
-            "find /dst -mindepth 1 -maxdepth 1 -exec rm -rf {} +",
-        ],
-        timeout,
+        &timeout_argv(
+            timeout,
+            &[
+                "find",
+                "/dst",
+                "-mindepth",
+                "1",
+                "-maxdepth",
+                "1",
+                "-exec",
+                "rm",
+                "-rf",
+                "{}",
+                "+",
+            ],
+        ),
+        exec_api_timeout(timeout),
         1,
     )
     .await
@@ -1260,10 +1516,17 @@ async fn copy_volume<D: DockerApi>(
     to: &str,
     timeout: Duration,
 ) -> Result<(), (String, String)> {
-    let script = format!("cp -a {from}/. {to}/");
-    exec_helper(docker, helper, &["sh", "-c", &script], timeout, 1)
-        .await
-        .map(|_| ())
+    let source = format!("{from}/.");
+    let dest = format!("{to}/");
+    exec_helper(
+        docker,
+        helper,
+        &timeout_argv(timeout, &["cp", "-a", &source, &dest]),
+        exec_api_timeout(timeout),
+        1,
+    )
+    .await
+    .map(|_| ())
 }
 
 async fn rollback_target<D: DockerApi>(
@@ -1283,6 +1546,7 @@ pub async fn apply<D: DockerApi>(
     request: &RestoreRequest,
     spec: &StandaloneContainerDesired,
     dir: &Path,
+    helper_config: &HelperConfig,
 ) -> Result<RestoreSuccess, (String, String)> {
     let Some(stage) = request.stage_id.clone() else {
         return Err((E_INVALID.into(), "apply missing stageId".into()));
@@ -1342,7 +1606,8 @@ pub async fn apply<D: DockerApi>(
     )?;
 
     let target_labels = target_volume_labels(spec, request);
-    let target_existed = ensure_exact_volume(docker, &target, &target_labels, "target volume").await?;
+    let target_existed =
+        ensure_exact_volume(docker, &target, &target_labels, "target volume").await?;
     let pre = pre_restore_volume_name(request);
     let expires = unix_ms() + u64::from(request.pre_restore_grace_days) * 86_400_000;
     let pre_labels = pre_restore_labels(request, expires);
@@ -1367,7 +1632,7 @@ pub async fn apply<D: DockerApi>(
         .remove(&helper)
         .await
         .map_err(|e| runner_failure(format!("remove stale restore helper: {e}")))?;
-    no_running_writers(docker, &target).await?;
+    no_running_writers(docker, &target, &helper).await?;
 
     let mut resume_snapshot = prior_state.is_some();
     if !resume_snapshot {
@@ -1396,23 +1661,32 @@ pub async fn apply<D: DockerApi>(
         )?;
     }
 
+    // Copying cannot be killed mid-operation without risking consistency, so
+    // this is a bounded safety cap rather than a precise controller deadline.
+    // The runner deadline still controls whether apply may start and whether
+    // its result is useful to the plane.
     let timeout = Duration::from_secs(6 * 3600);
     let work = async {
         start_helper(
             docker,
             &helper,
-            &request.op_id,
-            &request.tenant,
+            request,
+            spec,
+            helper_config,
             &[(&stage, "/src", true), (&target, "/dst", false), (&pre, "/pre", false)],
         )
         .await?;
 
         if request.apply_mode == "require-empty" && target_existed {
+            let command_timeout = Duration::from_secs(25);
             let output = exec_helper(
                 docker,
                 &helper,
-                &["sh", "-c", "ls -A /dst 2>/dev/null | head -n 1"],
-                Duration::from_secs(30),
+                &timeout_argv(
+                    command_timeout,
+                    &["sh", "-c", "ls -A /dst 2>/dev/null | head -n 1"],
+                ),
+                exec_api_timeout(command_timeout),
                 2,
             )
             .await?;
@@ -1439,7 +1713,7 @@ pub async fn apply<D: DockerApi>(
         // Re-check immediately before the first target write. A stopped
         // runner-owned instance cannot be restarted by reconcile while this
         // job holds the container; a foreign running writer is a conflict.
-        no_running_writers(docker, &target).await?;
+        no_running_writers(docker, &target, &helper).await?;
 
         let clear = clear_volume(docker, &helper, timeout).await;
         let swap = match clear {
@@ -1508,4 +1782,240 @@ pub async fn apply<D: DockerApi>(
         file_count: metadata.file_count,
         pre_restore_volume: Some(pre),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    fn make_tar(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, data) in entries {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(data.len() as u64);
+            header.set_mode(0o640);
+            header.set_cksum();
+            builder.append_data(&mut header, *path, *data).unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    /// Hand-built ustar entry. The tar crate refuses some malicious paths at
+    /// construction time, while real archives can of course contain them.
+    fn raw_tar_file(path: &str, data: &[u8]) -> Vec<u8> {
+        assert!(path.len() < 100);
+        let mut header = [0u8; 512];
+        header[..path.len()].copy_from_slice(path.as_bytes());
+        header[100..108].copy_from_slice(b"0000640\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{:011o}\0", data.len()).as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        let mut out = header.to_vec();
+        out.extend_from_slice(data);
+        out.resize(out.len() + (512 - data.len() % 512) % 512, 0);
+        out.extend_from_slice(&[0u8; 1024]);
+        out
+    }
+
+    fn make_link_tar(path: &str, target: &str, hard: bool) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(if hard {
+            tar::EntryType::Link
+        } else {
+            tar::EntryType::Symlink
+        });
+        header.set_size(0);
+        header.set_link_name(target).unwrap();
+        header.set_cksum();
+        builder.append_data(&mut header, path, io::empty()).unwrap();
+        builder.into_inner().unwrap()
+    }
+
+    fn encrypt(plaintext: &[u8], identity: &age::x25519::Identity) -> Vec<u8> {
+        let recipient = identity.to_public();
+        let encryptor =
+            age::Encryptor::with_recipients(std::iter::once(&recipient as &dyn age::Recipient))
+                .unwrap();
+        let mut encrypted = encryptor.wrap_output(Vec::new()).unwrap();
+        {
+            let mut zstd = zstd::stream::write::Encoder::new(&mut encrypted, 3).unwrap();
+            zstd.write_all(plaintext).unwrap();
+            zstd.finish().unwrap();
+        }
+        encrypted.finish().unwrap()
+    }
+
+    fn sanitize_tar(
+        tmp: &tempfile::TempDir,
+        tar: &[u8],
+    ) -> Result<(PayloadStats, Vec<u8>), io::Error> {
+        let identity = age::x25519::Identity::generate();
+        let encrypted_path = tmp.path().join("in.age");
+        let output = tmp.path().join("out.tar");
+        std::fs::write(&encrypted_path, encrypt(tar, &identity)).unwrap();
+        let stats = decrypt_sanitize(&encrypted_path, &identity, &output, |_| Ok(u64::MAX))?;
+        Ok((stats, std::fs::read(output).unwrap()))
+    }
+
+    fn tar_file_contents(tar: &[u8], wanted: &str) -> Option<Vec<u8>> {
+        let mut archive = tar::Archive::new(tar);
+        for entry in archive.entries().unwrap() {
+            let mut entry = entry.unwrap();
+            if entry.path().unwrap() == Path::new(wanted) {
+                let mut data = Vec::new();
+                entry.read_to_end(&mut data).unwrap();
+                return Some(data);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn sanitize_strips_mount_component_and_preserves_file_bytes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = make_tar(&[
+            ("data/hello.txt", b"hello".as_slice()),
+            ("data/nested/world.bin", b"world".as_slice()),
+        ]);
+        let (stats, output) = sanitize_tar(&tmp, &input).unwrap();
+        assert_eq!(stats.bytes, 10);
+        assert_eq!(stats.file_count, 2);
+        assert!(!stats.postgres_layout);
+        assert_eq!(
+            tar_file_contents(&output, "hello.txt"),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(
+            tar_file_contents(&output, "nested/world.bin"),
+            Some(b"world".to_vec())
+        );
+        assert_eq!(tar_file_contents(&output, "data/hello.txt"), None);
+    }
+
+    #[test]
+    fn sanitize_rejects_traversal_and_absolute_paths() {
+        for path in ["data/../evil", "/evil", "data//../evil"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let input = raw_tar_file(path, b"evil");
+            let error = sanitize_tar(&tmp, &input).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{path}: {error}");
+        }
+    }
+
+    #[test]
+    fn sanitize_rejects_escaping_links() {
+        for (target, hard) in [
+            ("../outside", false),
+            ("/etc/passwd", false),
+            ("../outside", true),
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let input = make_link_tar("data/link", target, hard);
+            let error = sanitize_tar(&tmp, &input).unwrap_err();
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::InvalidData,
+                "{target}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_rewrites_hardlink_targets_after_stripping() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut input = make_tar(&[("data/target", b"target".as_slice())]);
+        input.extend(make_link_tar("data/link", "data/target", true));
+        // Concatenating two tar archives leaves an early end-of-archive marker,
+        // so build the combined archive directly instead.
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut file_header = tar::Header::new_gnu();
+        file_header.set_size(6);
+        file_header.set_mode(0o640);
+        file_header.set_cksum();
+        builder
+            .append_data(&mut file_header, "data/target", &b"target"[..])
+            .unwrap();
+        let mut link_header = tar::Header::new_gnu();
+        link_header.set_entry_type(tar::EntryType::Link);
+        link_header.set_size(0);
+        link_header.set_link_name("data/target").unwrap();
+        link_header.set_cksum();
+        builder
+            .append_data(&mut link_header, "data/link", io::empty())
+            .unwrap();
+        input = builder.into_inner().unwrap();
+
+        let (_, output) = sanitize_tar(&tmp, &input).unwrap();
+        let mut archive = tar::Archive::new(&output[..]);
+        let link = archive
+            .entries()
+            .unwrap()
+            .filter_map(Result::ok)
+            .find(|entry| entry.path().unwrap() == Path::new("link"))
+            .unwrap();
+        assert_eq!(link.link_name().unwrap().unwrap(), Path::new("target"));
+    }
+
+    #[test]
+    fn sanitize_enforces_the_depth_bound_for_entries_and_links() {
+        let deep_file = format!(
+            "data/{}",
+            std::iter::repeat_n("d", MAX_PATH_DEPTH + 1)
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let input = make_tar(&[(deep_file.as_str(), b"x".as_slice())]);
+        let error = sanitize_tar(&tmp, &input).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("depth"), "{error}");
+
+        let deep_target = std::iter::repeat_n("d", MAX_PATH_DEPTH + 1)
+            .collect::<Vec<_>>()
+            .join("/");
+        let error = constrain_link_target(deep_target.as_bytes(), false).unwrap_err();
+        assert!(error.contains("depth"), "{error}");
+
+        let acceptable = format!(
+            "data/{}",
+            std::iter::repeat_n("d", MAX_PATH_DEPTH)
+                .collect::<Vec<_>>()
+                .join("/")
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let input = make_tar(&[(acceptable.as_str(), b"x".as_slice())]);
+        assert!(sanitize_tar(&tmp, &input).is_ok());
+    }
+
+    #[test]
+    fn sanitize_accepts_postgres_layout_with_implicit_global_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = make_tar(&[
+            ("data/PG_VERSION", b"15\n".as_slice()),
+            ("data/global/pg_control", b"control".as_slice()),
+        ]);
+        let (stats, _) = sanitize_tar(&tmp, &input).unwrap();
+        assert!(stats.postgres_layout);
+    }
+
+    #[test]
+    fn sanitize_rejects_non_numeric_postgres_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let input = make_tar(&[
+            ("data/PG_VERSION", b"not-a-version\n".as_slice()),
+            ("data/global/pg_control", b"control".as_slice()),
+        ]);
+        let error = sanitize_tar(&tmp, &input).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("PostgreSQL"));
+    }
 }

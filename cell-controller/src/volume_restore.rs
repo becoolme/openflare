@@ -44,7 +44,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
-use crate::execset::{truncate_utf16, CellOp, CellOpAck};
+use crate::execset::{CellOp, CellOpAck, truncate_utf16};
 
 pub const VOLUME_RESTORE_KIND: &str = "CONTAINER_VOLUME_RESTORE";
 
@@ -95,7 +95,7 @@ fn is_restore_id(value: &str) -> bool {
         && value.starts_with("vres_")
         && value[5..]
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'z').contains(&b))
+            .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase())
 }
 
 fn is_sha256_hex(value: &str) -> bool {
@@ -371,9 +371,11 @@ pub fn done_ack(seq: i64, result: &RestoreDoneResult) -> CellOpAck {
     }
 }
 
-
 /// Concurrent archive downloads per cell.
 pub const MAX_DOWNLOADS: usize = 2;
+/// Runner result files are small JSON proofs; cap them before parsing so a
+/// malformed local writer cannot turn op polling into unbounded memory use.
+const MAX_RESULT_BYTES: u64 = 64 * 1024;
 
 /// Control-plane side of the restore object channel: cell-token
 /// authenticated, op-scoped. The endpoint mints one short-lived presigned GET;
@@ -491,8 +493,8 @@ impl RestorePlane {
                     status.as_u16()
                 ));
             }
-            let mut file = open_partial(&partial_path)
-                .map_err(|e| format!("archive spool open: {e}"))?;
+            let mut file =
+                open_partial(&partial_path).map_err(|e| format!("archive spool open: {e}"))?;
             let mut stream = resp.bytes_stream();
             let mut hasher = Sha256::new();
             let mut total = 0u64;
@@ -593,7 +595,7 @@ fn expired(op: &CellOp) -> CellOpAck {
 /// result and acknowledge it before the control plane expires the op.
 pub fn runner_deadline_ms(now_ms: u64, expires_ms: u64) -> u64 {
     let left = expires_ms.saturating_sub(now_ms);
-    let reserve = (left / 8).min(120_000).max(1);
+    let reserve = (left / 8).clamp(1, 120_000);
     expires_ms.saturating_sub(reserve)
 }
 
@@ -709,7 +711,9 @@ impl VolumeRestoreExecutor {
                             DownloadState::Running(running) if running.handle.is_finished() => {
                                 Action::Finish
                             }
-                            DownloadState::Aborted(handle) if handle.is_finished() => Action::Remove,
+                            DownloadState::Aborted(handle) if handle.is_finished() => {
+                                Action::Remove
+                            }
                             _ => Action::Keep,
                         }
                     }
@@ -816,7 +820,7 @@ impl VolumeRestoreExecutor {
                     op,
                     E_INVALID,
                     &format!("payload: {error}"),
-                ))
+                ));
             }
         };
         if let Err(error) = payload.validate(op) {
@@ -957,9 +961,19 @@ impl VolumeRestoreExecutor {
         payload: &RestorePayload,
         path: &Path,
     ) -> VolumeRestoreExecution {
-        let parsed = std::fs::read(path)
+        let parsed = std::fs::File::open(path)
             .map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice::<RunnerResult>(&b).map_err(|e| e.to_string()));
+            .and_then(|file| {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                file.take(MAX_RESULT_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                if bytes.len() as u64 > MAX_RESULT_BYTES {
+                    return Err("runner result exceeds the 64 KiB bound".to_string());
+                }
+                serde_json::from_slice::<RunnerResult>(&bytes).map_err(|e| e.to_string())
+            });
         let result = match parsed {
             Ok(result) => result,
             Err(error) => {
@@ -967,7 +981,7 @@ impl VolumeRestoreExecutor {
                     op,
                     E_RUNNER,
                     &format!("unreadable runner result: {error}"),
-                ))
+                ));
             }
         };
         if result.op_id != op.id {
@@ -1040,9 +1054,7 @@ fn done_result(
     if bytes == 0 {
         return Err("a valid restore payload cannot have zero bytes".into());
     }
-    let file_count = result
-        .file_count
-        .ok_or("DONE result missing fileCount")?;
+    let file_count = result.file_count.ok_or("DONE result missing fileCount")?;
     Ok(RestoreDoneResult {
         phase: payload.phase.clone(),
         restore_id: payload.restore_id.clone(),
@@ -1187,12 +1199,276 @@ mod tests {
         assert!(RunnerRequest::from_payload(&prepare, &op, None, 1_767_225_600_000).is_err());
         let apply = payload("apply");
         RunnerRequest::from_payload(&apply, &op, None, 1_767_225_600_000).unwrap();
-        assert!(RunnerRequest::from_payload(
-            &apply,
-            &op,
-            Some("op_restore_01.tar.zst.age".into()),
-            1_767_225_600_000,
+        assert!(
+            RunnerRequest::from_payload(
+                &apply,
+                &op,
+                Some("op_restore_01.tar.zst.age".into()),
+                1_767_225_600_000,
+            )
+            .is_err()
+        );
+    }
+
+    async fn start_plane_and_object(object: Vec<u8>) -> String {
+        use axum::extract::Path as AxumPath;
+        use axum::http::HeaderMap;
+        use axum::response::IntoResponse;
+        use axum::routing::{get, post};
+        use sha2::{Digest, Sha256};
+        use std::sync::Arc;
+
+        let object = Arc::new(object);
+        let sha = hex::encode(Sha256::digest(object.as_slice()));
+        let bytes = object.len() as u64;
+        let download_object = object.clone();
+        let app = axum::Router::new()
+            .route(
+                "/api/internal/clusters/cell-1/of/volume-restores/{op}/download-url",
+                post(move |AxumPath(_op): AxumPath<String>, headers: HeaderMap| {
+                    let sha = sha.clone();
+                    async move {
+                        let host = headers
+                            .get(axum::http::header::HOST)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("127.0.0.1")
+                            .to_string();
+                        axum::Json(serde_json::json!({
+                            "data": {
+                                "url": format!("http://{host}/object"),
+                                "method": "GET",
+                                "expiresAt": (chrono::Utc::now() + chrono::Duration::seconds(60)).to_rfc3339(),
+                                "bytes": bytes,
+                                "sha256": sha,
+                            }
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/object",
+                get(move || {
+                    let object = download_object.clone();
+                    async move { object.as_ref().clone().into_response() }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    fn executor(
+        tmp: &tempfile::TempDir,
+        plane: Arc<RestorePlane>,
+        marker: bool,
+    ) -> VolumeRestoreExecutor {
+        let exec = VolumeRestoreExecutor::new(tmp.path(), plane).unwrap();
+        if marker {
+            std::fs::write(exec.dir.join(RUNNER_MARKER), br#"{"version":1}"#).unwrap();
+        }
+        exec
+    }
+
+    fn executable_op(phase: &str, seq: i64) -> CellOp {
+        let mut op = op();
+        op.seq = seq;
+        op.payload = serde_json::to_value(payload(phase)).unwrap();
+        op.expires_at = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64
+                + 3600,
+        );
+        op
+    }
+
+    async fn wait_for(path: &Path) {
+        for _ in 0..300 {
+            if path.exists() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{} never appeared", path.display());
+    }
+
+    #[tokio::test]
+    async fn prepare_downloads_verifies_and_hands_exact_spool_to_runner() {
+        let object = b"verified encrypted object bytes".to_vec();
+        let sha = hex::encode(sha2::Sha256::digest(&object));
+        let base = start_plane_and_object(object.clone()).await;
+        let plane = Arc::new(
+            RestorePlane::new(
+                &base,
+                "cell-1",
+                "cell-token".into(),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let exec = executor(&tmp, plane, true);
+        let mut op = executable_op("prepare", 51);
+        op.payload["sha256"] = serde_json::Value::String(sha.clone());
+        op.payload["bytes"] = serde_json::json!(object.len() as u64);
+
+        assert_eq!(
+            exec.execute(&op).await,
+            VolumeRestoreExecution::Defer,
+            "first call starts the bounded download"
+        );
+        let spool = exec.file(&op.id, SPOOL_SUFFIX);
+        wait_for(&spool).await;
+        assert_eq!(std::fs::read(&spool).unwrap(), object);
+
+        let request_path = exec.file(&op.id, REQUEST_SUFFIX);
+        for _ in 0..100 {
+            assert_eq!(exec.execute(&op).await, VolumeRestoreExecution::Defer);
+            if request_path.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let request: RunnerRequest =
+            serde_json::from_slice(&std::fs::read(&request_path).unwrap()).unwrap();
+        assert_eq!(request.phase, "prepare");
+        assert_eq!(request.sha256, sha);
+        assert_eq!(request.bytes, object.len() as u64);
+        assert_eq!(
+            request.spool_file.as_deref(),
+            Some("op_restore_01.tar.zst.age")
+        );
+        assert!(request.deadline_unix_ms < op.expires_at.unwrap() as u64 * 1000);
+
+        let runner_done = RunnerResult {
+            op_id: op.id.clone(),
+            status: "DONE".into(),
+            phase: "prepare".into(),
+            restore_id: "vres_01".into(),
+            stage_id: Some("ofrestore-stage-01".into()),
+            validation: Some("volume-shape".into()),
+            bytes: Some(123),
+            file_count: Some(2),
+            pre_restore_volume: None,
+            duration_ms: 7,
+            code: None,
+            message: None,
+        };
+        std::fs::write(
+            exec.file(&op.id, RESULT_SUFFIX),
+            serde_json::to_vec(&runner_done).unwrap(),
         )
-        .is_err());
+        .unwrap();
+        let terminal = exec.execute(&op).await;
+        let VolumeRestoreExecution::Terminal(ack) = terminal else {
+            panic!("runner result did not become a terminal ack: {terminal:?}");
+        };
+        assert_eq!(ack.status, "DONE");
+        let result = ack.result.unwrap();
+        assert_eq!(result["stageId"], "ofrestore-stage-01");
+        assert_eq!(result["bytes"], 123);
+        assert_eq!(result["fileCount"], 2);
+    }
+
+    #[tokio::test]
+    async fn digest_mismatch_never_writes_a_runner_request() {
+        let object = b"object bytes".to_vec();
+        let base = start_plane_and_object(object.clone()).await;
+        let plane = Arc::new(
+            RestorePlane::new(
+                &base,
+                "cell-1",
+                "cell-token".into(),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let exec = executor(&tmp, plane, true);
+        let mut op = executable_op("prepare", 52);
+        op.payload["bytes"] = serde_json::json!(object.len() as u64);
+        op.payload["sha256"] = serde_json::Value::String("0".repeat(64));
+
+        assert_eq!(exec.execute(&op).await, VolumeRestoreExecution::Defer);
+        let mut terminal = None;
+        for _ in 0..300 {
+            if let VolumeRestoreExecution::Terminal(ack) = exec.execute(&op).await {
+                terminal = Some(ack);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let ack = terminal.expect("digest mismatch never finished");
+        assert_eq!(ack.status, "FAILED");
+        assert!(
+            ack.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(E_INTEGRITY),
+            "{}",
+            ack.error.as_deref().unwrap_or_default()
+        );
+        assert!(!exec.file(&op.id, SPOOL_SUFFIX).exists());
+        assert!(!exec.file(&op.id, REQUEST_SUFFIX).exists());
+    }
+
+    #[tokio::test]
+    async fn oversized_runner_result_is_rejected_before_parsing() {
+        let base = start_plane_and_object(b"unused".to_vec()).await;
+        let plane = Arc::new(
+            RestorePlane::new(
+                &base,
+                "cell-1",
+                "cell-token".into(),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let exec = executor(&tmp, plane, true);
+        let op = executable_op("apply", 54);
+        assert_eq!(exec.execute(&op).await, VolumeRestoreExecution::Defer);
+        std::fs::write(exec.file(&op.id, RESULT_SUFFIX), vec![b'x'; 65 * 1024]).unwrap();
+        let VolumeRestoreExecution::Terminal(ack) = exec.execute(&op).await else {
+            panic!("oversized result did not become terminal");
+        };
+        assert_eq!(ack.status, "FAILED");
+        assert!(ack.error.as_deref().unwrap_or_default().contains(E_RUNNER));
+    }
+
+    #[tokio::test]
+    async fn apply_writes_no_spool_and_requires_runner_readiness() {
+        let base = start_plane_and_object(b"unused".to_vec()).await;
+        let plane = Arc::new(
+            RestorePlane::new(
+                &base,
+                "cell-1",
+                "cell-token".into(),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+        );
+        let tmp = tempfile::TempDir::new().unwrap();
+        let op = executable_op("apply", 53);
+        let unready = executor(&tmp, plane.clone(), false);
+        assert_eq!(unready.execute(&op).await, VolumeRestoreExecution::Defer);
+        assert!(!unready.file(&op.id, REQUEST_SUFFIX).exists());
+
+        let exec = executor(&tmp, plane, true);
+        assert_eq!(exec.execute(&op).await, VolumeRestoreExecution::Defer);
+        let request: RunnerRequest =
+            serde_json::from_slice(&std::fs::read(exec.file(&op.id, REQUEST_SUFFIX)).unwrap())
+                .unwrap();
+        assert_eq!(request.phase, "apply");
+        assert_eq!(request.stage_id.as_deref(), Some("ofrestore-stage-01"));
+        assert_eq!(request.spool_file, None);
     }
 }

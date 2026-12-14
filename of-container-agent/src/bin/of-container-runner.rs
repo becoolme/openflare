@@ -286,6 +286,27 @@ mod tests {
     }
 
     #[test]
+    fn restore_identity_dir_is_optional_absolute_and_must_exist() {
+        let Ok(Parsed::Run(config)) = parse_args(&args(&[])) else {
+            panic!("parse failed");
+        };
+        assert_eq!(config.restore_identity_dir, None);
+        assert!(parse_args(&args(&["--restore-identity-dir", "ids"])).is_err());
+        assert!(parse_args(&args(&[
+            "--restore-identity-dir",
+            "/definitely/missing/ids"
+        ]))
+        .is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().to_string_lossy().into_owned();
+        let Ok(Parsed::Run(config)) = parse_args(&args(&["--restore-identity-dir", &path])) else {
+            panic!("parse failed");
+        };
+        assert_eq!(config.restore_identity_dir, Some(tmp.path().to_path_buf()));
+    }
+
+    #[test]
     fn runc_requires_single_owner_opt_in() {
         assert!(parse_args(&args(&["--runtime", "runc"])).is_err());
         let Ok(Parsed::Run(config)) =

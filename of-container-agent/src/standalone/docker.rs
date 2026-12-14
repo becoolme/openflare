@@ -802,7 +802,11 @@ impl DockerApi for RealDocker {
                 &format!("/containers/{}/archive?path={}", enc(name), enc(path)),
                 tar,
                 "application/x-tar",
-                Duration::from_secs(300),
+                // A validated restore tar is plaintext-bounded, not small:
+                // 256 GiB over the local Docker socket can legitimately take
+                // far longer than the backup inspection timeout. Keep the
+                // same six-hour outer bound as restore apply.
+                Duration::from_secs(6 * 3600),
             )
             .await?;
         if status != 200 {
@@ -1005,6 +1009,10 @@ pub mod mock {
         pub exec_result: Option<ExecOutput>,
         /// Error message for every exec.
         pub exec_error: Option<String>,
+        /// `(argv substring, exit code)` failures for otherwise emulated
+        /// volume-copy commands. The copy is applied partially before the
+        /// nonzero exit, as a real interrupted copy can be.
+        pub exec_exit_failures: Vec<(String, i64)>,
         /// Tar body served by `archive_to`, per (container, path).
         pub archive_out: BTreeMap<(String, String), Vec<u8>>,
         /// Persistent volume tar body used when a mounted container has no
@@ -1058,6 +1066,114 @@ pub mod mock {
             state.images.insert(key.to_string());
             Ok(())
         }
+    }
+
+    fn mount_source(body: &Value, target: &str) -> Option<String> {
+        body["HostConfig"]["Mounts"]
+            .as_array()?
+            .iter()
+            .find(|mount| {
+                mount["Type"].as_str() == Some("volume") && mount["Target"].as_str() == Some(target)
+            })?
+            .get("Source")?
+            .as_str()
+            .map(str::to_string)
+    }
+
+    fn empty_exec(exit_code: i64, stdout: Vec<u8>, stderr: Vec<u8>) -> ExecOutput {
+        ExecOutput {
+            exit_code,
+            stdout_bytes: stdout.len() as u64,
+            stderr_bytes: stderr.len() as u64,
+            stdout,
+            stderr,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    /// Emulate just the fixed volume-copy shell commands the restore helper
+    /// issues. Volume bytes remain opaque tar bytes in `volume_data`; what is
+    /// tested here is copy direction, clearing, partial failure and rollback.
+    fn emulate_volume_command(
+        state: &mut MockState,
+        name: &str,
+        argv: &[String],
+    ) -> Option<ExecOutput> {
+        let body = state.containers.get(name)?.body.clone();
+        let volume_at = |path: &str| mount_source(&body, path);
+        let text = argv.join(" ");
+        let injected = state
+            .exec_exit_failures
+            .iter()
+            .find(|(needle, _)| text.contains(needle))
+            .cloned();
+        let command = if argv.len() > 2 && argv[0] == "timeout" {
+            &argv[2..]
+        } else {
+            argv
+        };
+
+        if command
+            == [
+                "find",
+                "/dst",
+                "-mindepth",
+                "1",
+                "-maxdepth",
+                "1",
+                "-exec",
+                "rm",
+                "-rf",
+                "{}",
+                "+",
+            ]
+        {
+            if let Some(dst) = volume_at("/dst") {
+                state.volume_data.insert(dst, Vec::new());
+            }
+            return injected
+                .map(|(_, code)| empty_exec(code, Vec::new(), b"clear failed".to_vec()))
+                .or_else(|| Some(empty_exec(0, Vec::new(), Vec::new())));
+        }
+        if command == ["sh", "-c", "ls -A /dst 2>/dev/null | head -n 1"] {
+            let empty = volume_at("/dst")
+                .and_then(|dst| state.volume_data.get(&dst).cloned())
+                .is_none_or(|data| data.is_empty());
+            let stdout = if empty { Vec::new() } else { b"x\n".to_vec() };
+            return Some(empty_exec(0, stdout, Vec::new()));
+        }
+        let copy = if command.len() == 4 && command[0] == "cp" && command[1] == "-a" {
+            let from = command[2].strip_suffix("/.")?;
+            let to = command[3].strip_suffix('/')?;
+            Some((from.to_string(), to.to_string()))
+        } else {
+            None
+        };
+        if let Some((from, to)) = copy {
+            let from_volume = volume_at(&from)?;
+            let to_volume = volume_at(&to)?;
+            if let Some((_, code)) = injected {
+                let source = state
+                    .volume_data
+                    .get(&from_volume)
+                    .cloned()
+                    .unwrap_or_default();
+                let partial_len = source.len() / 2;
+                state
+                    .volume_data
+                    .insert(to_volume, source[..partial_len].to_vec());
+                return Some(empty_exec(code, Vec::new(), b"copy failed".to_vec()));
+            }
+            let data = state
+                .volume_data
+                .get(&from_volume)
+                .cloned()
+                .unwrap_or_default();
+            state.volume_data.insert(to_volume, data);
+            return Some(empty_exec(0, Vec::new(), Vec::new()));
+        }
+        None
     }
 
     #[async_trait]
@@ -1275,7 +1391,10 @@ pub mod mock {
                 .containers
                 .get_mut(name)
                 .ok_or_else(|| io::Error::other("no such container"))?;
-            container.archives.push((path.to_string(), bytes));
+            container.archives.push((path.to_string(), bytes.clone()));
+            if let Some(source) = mount_source(&container.body, path) {
+                state.volume_data.insert(source, bytes);
+            }
             Ok(())
         }
 
@@ -1358,6 +1477,9 @@ pub mod mock {
             state.execs.push((name.to_string(), argv.to_vec()));
             if let Some(error) = state.exec_error.clone() {
                 return Err(io::Error::other(error));
+            }
+            if let Some(output) = emulate_volume_command(&mut state, name, argv) {
+                return Ok(Some(output));
             }
             Ok(Some(state.exec_result.clone().unwrap_or(ExecOutput {
                 exit_code: 0,

@@ -129,6 +129,7 @@ fn config(root: &TempDir, socket: PathBuf, runtime: &str) -> RunnerConfig {
     RunnerConfig {
         standalone_dir: root.path().join("standalone"),
         render_inputs_dir: root.path().join("inputs"),
+        restore_identity_dir: None,
         runtime_dir: root.path().join("runtime"),
         docker_socket: socket,
         socket_gid: None,
@@ -647,7 +648,8 @@ async fn stopped_volume_archives_without_a_business_instance() {
     for _ in 0..240 {
         runner.tick(std::time::Instant::now()).await;
         for instance in live_instances(&socket, &names) {
-            if let Ok(value) = docker_stdout(&socket, &["exec", &instance, "cat", "/data/known.txt"])
+            if let Ok(value) =
+                docker_stdout(&socket, &["exec", &instance, "cat", "/data/known.txt"])
             {
                 if value.as_bytes() == &known[..] {
                     seeded = true;
@@ -718,9 +720,7 @@ async fn stopped_volume_archives_without_a_business_instance() {
     for _ in 0..120 {
         runner.tick_backups(std::time::Instant::now()).await;
         if let Ok(bytes) = std::fs::read(&result_path) {
-            result = Some(
-                serde_json::from_slice::<volume_backup::BackupResult>(&bytes).unwrap(),
-            );
+            result = Some(serde_json::from_slice::<volume_backup::BackupResult>(&bytes).unwrap());
             break;
         }
         sleep(Duration::from_millis(500)).await;
@@ -761,7 +761,9 @@ async fn stopped_volume_archives_without_a_business_instance() {
         }
         let name_end = header[..100].iter().position(|b| *b == 0).unwrap_or(100);
         let name = String::from_utf8_lossy(&header[..name_end]).to_string();
-        let size_text = String::from_utf8_lossy(&header[124..135]).trim().to_string();
+        let size_text = String::from_utf8_lossy(&header[124..135])
+            .trim()
+            .to_string();
         let size = usize::from_str_radix(size_text.trim_end_matches('\0'), 8).unwrap_or(0);
         let body_start = offset + 512;
         if name.ends_with("known.txt") {
@@ -780,6 +782,326 @@ async fn stopped_volume_archives_without_a_business_instance() {
         result.sha256.as_deref(),
         Some(hex::encode(sha2::Sha256::digest(&std::fs::read(&spool).unwrap())).as_str()),
         "the reported spool hash is wrong"
+    );
+
+    drop(runner);
+    drop(cleanup);
+}
+
+/// Issue-831 acceptance against a real daemon: decrypt and stage a backup
+/// archive, then apply it into the volume of a container whose desired state
+/// is stopped. The archive is built locally in exactly the backup wire shape
+/// (`tar -> zstd -> age`) and the target bytes are read back through Docker.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn restore_prepare_apply_copies_archive_into_stopped_volume() {
+    use age::secrecy::ExposeSecret;
+    use of_container_agent::standalone::volume_restore;
+    use sha2::Digest;
+    use std::io::Write;
+
+    struct RestoreCleanup {
+        socket: PathBuf,
+        network: String,
+        container: String,
+        volumes: Vec<String>,
+    }
+
+    impl Drop for RestoreCleanup {
+        fn drop(&mut self) {
+            for id in docker_lines(
+                &self.socket,
+                &[
+                    "ps",
+                    "-aq",
+                    "--filter",
+                    &format!("label={}={}", naming::LABEL_CONTAINER, self.container),
+                ],
+            ) {
+                let _ = docker_output(&self.socket, &["rm", "-f", &id]);
+            }
+            for volume in &self.volumes {
+                let _ = docker_output(&self.socket, &["volume", "rm", "-f", volume]);
+            }
+            let _ = docker_output(&self.socket, &["network", "rm", &self.network]);
+        }
+    }
+
+    if !enabled() {
+        eprintln!("skipping: set OF_CONTAINER_RUNNER_DOCKER_TESTS=1");
+        return;
+    }
+    let socket = socket();
+    if !socket.exists()
+        || !docker_output(&socket, &["version", "--format", "{{.Server.Version}}"])
+            .status
+            .success()
+    {
+        eprintln!("skipping: Docker daemon is not reachable");
+        return;
+    }
+    if !docker_runtimes(&socket)
+        .iter()
+        .any(|runtime| runtime == "runc")
+    {
+        eprintln!("skipping: Docker runtimes must include runc");
+        return;
+    }
+
+    let names = names();
+    let root = tempfile::tempdir().unwrap();
+    let mut config = config(&root, socket.clone(), "runc");
+    let identity_dir = root.path().join("restore-identities");
+    for dir in [
+        &config.standalone_dir,
+        &config.render_inputs_dir,
+        &config.runtime_dir,
+        &identity_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let identity = age::x25519::Identity::generate();
+    let recipient = identity.to_public().to_string();
+    let identity_path = identity_dir.join(&recipient);
+    std::fs::write(
+        &identity_path,
+        format!("{}\n", identity.to_string().expose_secret()),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&identity_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    config.restore_identity_dir = Some(identity_dir);
+
+    let mut desired = assignment(&names);
+    desired.tenants[0].standalone_containers[0].stopped = true;
+    std::fs::write(
+        config.standalone_dir.join("assignment.json"),
+        serde_json::to_vec_pretty(&desired).unwrap(),
+    )
+    .unwrap();
+
+    let target_volume = naming::volume_name(&names.tenant, &names.volume);
+    let restore_id = format!("vres_it{}", std::process::id());
+    let stage_volume = volume_restore::stage_id_for(&restore_id, &names.tenant, &names.volume);
+    let op_prepare = format!("itprep{}", std::process::id());
+    let op_apply = format!("itapply{}", std::process::id());
+    let probe_request = volume_restore::RestoreRequest {
+        op_id: op_apply.clone(),
+        phase: "apply".into(),
+        restore_id: restore_id.clone(),
+        backup_id: format!("vbk_it{}", std::process::id()),
+        tenant: names.tenant.clone(),
+        container_id: names.container.clone(),
+        volume_id: names.volume.clone(),
+        bytes: 0,
+        sha256: "0".repeat(64),
+        payload_kind: "volume-tar".into(),
+        validation: "volume-shape".into(),
+        recipient_public_key: recipient.clone(),
+        apply_mode: "swap-existing".into(),
+        pre_restore_grace_days: 1,
+        spool_file: None,
+        stage_id: Some(stage_volume.clone()),
+        deadline_unix_ms: 0,
+    };
+    let pre_restore_volume = volume_restore::pre_restore_volume_name(&probe_request);
+    let cleanup = RestoreCleanup {
+        socket: socket.clone(),
+        network: naming::bridge_name(&names.network),
+        container: names.container.clone(),
+        volumes: vec![
+            target_volume.clone(),
+            stage_volume.clone(),
+            pre_restore_volume.clone(),
+        ],
+    };
+
+    // Build a miniature backup archive with the Docker archive endpoint's
+    // top-level mount component (`data`) and two payload files.
+    let restored = format!("restored integration content {}", std::process::id()).into_bytes();
+    let nested = b"nested payload".as_slice();
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, bytes) in [
+        ("data/restored.txt", restored.as_slice()),
+        ("data/nested/payload.bin", nested),
+    ] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(bytes.len() as u64);
+        header.set_mode(0o640);
+        header.set_cksum();
+        builder.append_data(&mut header, path, bytes).unwrap();
+    }
+    let plaintext_tar = builder.into_inner().unwrap();
+    let compressed = zstd::stream::encode_all(&plaintext_tar[..], 3).unwrap();
+    let recipient_key = identity.to_public();
+    let encryptor =
+        age::Encryptor::with_recipients(std::iter::once(&recipient_key as &dyn age::Recipient))
+            .unwrap();
+    let mut encrypted = encryptor.wrap_output(Vec::new()).unwrap();
+    encrypted.write_all(&compressed).unwrap();
+    let encrypted = encrypted.finish().unwrap();
+    let encrypted_sha256 = hex::encode(sha2::Sha256::digest(&encrypted));
+
+    let restore_dir = config.standalone_dir.join(volume_restore::DIR);
+    std::fs::create_dir_all(&restore_dir).unwrap();
+    let spool_name = format!("{op_prepare}{}", volume_restore::SPOOL_SUFFIX);
+    std::fs::write(restore_dir.join(&spool_name), &encrypted).unwrap();
+
+    let control = DockerControl::new(socket.clone(), Duration::from_secs(5));
+    let docker = docker::RealDocker::new(control, Duration::from_secs(300));
+    let mut runner = of_container_agent::standalone::reconcile::Runner::new(
+        config.clone(),
+        docker,
+        NoFirewall,
+        NetProber,
+    )
+    .unwrap();
+    runner.tick(std::time::Instant::now()).await;
+
+    let deadline = volume_restore::unix_ms() + 300_000;
+    let prepare = volume_restore::RestoreRequest {
+        op_id: op_prepare.clone(),
+        phase: "prepare".into(),
+        bytes: encrypted.len() as u64,
+        sha256: encrypted_sha256.clone(),
+        spool_file: Some(spool_name),
+        stage_id: None,
+        deadline_unix_ms: deadline,
+        ..probe_request.clone()
+    };
+    std::fs::write(
+        restore_dir.join(format!("{op_prepare}{}", volume_restore::REQUEST_SUFFIX)),
+        serde_json::to_vec(&prepare).unwrap(),
+    )
+    .unwrap();
+    let prepare_result_path =
+        restore_dir.join(format!("{op_prepare}{}", volume_restore::RESULT_SUFFIX));
+    let mut prepare_result = None;
+    for _ in 0..240 {
+        runner.tick_restores(std::time::Instant::now()).await;
+        if let Ok(bytes) = std::fs::read(&prepare_result_path) {
+            prepare_result =
+                Some(serde_json::from_slice::<volume_restore::RestoreResult>(&bytes).unwrap());
+            break;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    let prepare_result = prepare_result.expect("prepare never produced a result");
+    assert_eq!(
+        prepare_result.status,
+        "DONE",
+        "{}",
+        prepare_result.message.as_deref().unwrap_or("")
+    );
+    assert_eq!(
+        prepare_result.stage_id.as_deref(),
+        Some(stage_volume.as_str())
+    );
+    assert_eq!(prepare_result.file_count, Some(2));
+    assert!(
+        docker_output(&socket, &["volume", "inspect", &stage_volume])
+            .status
+            .success(),
+        "the validated stage volume does not exist"
+    );
+
+    let apply = volume_restore::RestoreRequest {
+        op_id: op_apply.clone(),
+        phase: "apply".into(),
+        bytes: encrypted.len() as u64,
+        sha256: encrypted_sha256,
+        spool_file: None,
+        stage_id: Some(stage_volume.clone()),
+        deadline_unix_ms: volume_restore::unix_ms() + 300_000,
+        ..probe_request
+    };
+    std::fs::write(
+        restore_dir.join(format!("{op_apply}{}", volume_restore::REQUEST_SUFFIX)),
+        serde_json::to_vec(&apply).unwrap(),
+    )
+    .unwrap();
+    let apply_result_path =
+        restore_dir.join(format!("{op_apply}{}", volume_restore::RESULT_SUFFIX));
+    let mut apply_result = None;
+    for _ in 0..240 {
+        runner.tick_restores(std::time::Instant::now()).await;
+        if let Ok(bytes) = std::fs::read(&apply_result_path) {
+            apply_result =
+                Some(serde_json::from_slice::<volume_restore::RestoreResult>(&bytes).unwrap());
+            break;
+        }
+        sleep(Duration::from_millis(250)).await;
+    }
+    let apply_result = apply_result.expect("apply never produced a result");
+    assert_eq!(
+        apply_result.status,
+        "DONE",
+        "{}",
+        apply_result.message.as_deref().unwrap_or("")
+    );
+    assert_eq!(
+        apply_result.pre_restore_volume.as_deref(),
+        Some(pre_restore_volume.as_str())
+    );
+    assert_eq!(apply_result.file_count, Some(2));
+
+    let readback = docker_stdout(
+        &socket,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            &format!("{target_volume}:/data:ro"),
+            volume_restore::HELPER_IMAGE,
+            "cat",
+            "/data/restored.txt",
+        ],
+    )
+    .expect("reading the restored target volume failed");
+    assert_eq!(readback.as_bytes(), restored.as_slice());
+    let nested_readback = docker_stdout(
+        &socket,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            &format!("{target_volume}:/data:ro"),
+            volume_restore::HELPER_IMAGE,
+            "cat",
+            "/data/nested/payload.bin",
+        ],
+    )
+    .expect("reading a nested restored file failed");
+    assert_eq!(nested_readback.as_bytes(), nested);
+
+    assert!(
+        !docker_output(&socket, &["volume", "inspect", &stage_volume])
+            .status
+            .success(),
+        "the stage volume survived a successful apply"
+    );
+    assert!(
+        docker_output(&socket, &["volume", "inspect", &pre_restore_volume])
+            .status
+            .success(),
+        "the pre-restore rollback volume was not retained"
+    );
+    assert!(
+        docker_lines(
+            &socket,
+            &[
+                "ps",
+                "-aq",
+                "--filter",
+                &format!("label={}={}", naming::LABEL_CONTAINER, names.container),
+            ],
+        )
+        .is_empty(),
+        "a business or restore helper container survived the stopped-volume restore"
     );
 
     drop(runner);

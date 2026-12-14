@@ -39,7 +39,7 @@ pub mod usage;
 pub mod volume_backup;
 pub mod volume_restore;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 pub use crate::firewall::standalone::{
@@ -162,7 +162,54 @@ impl RunnerConfig {
                 return Err(format!("{label} must be absolute"));
             }
         }
+        if let Some(dir) = &self.restore_identity_dir {
+            if !dir.is_dir() {
+                return Err("restore identity dir does not exist or is not a directory".into());
+            }
+            if std::fs::read_dir(dir).is_err() {
+                return Err("restore identity dir is not readable".into());
+            }
+        }
         Ok(())
+    }
+}
+
+fn restore_identity_dir_usable(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.filter_map(Result::ok).any(|entry| {
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            return false;
+        };
+        // A directory is not proof of end-to-end restore wiring. At least one
+        // recipient-named file must load as the exact matching age identity
+        // with the runner-only secret ownership/mode enforced by securefs.
+        volume_restore::load_identity(dir, &name).is_ok()
+    })
+}
+
+/// Keep the controller-facing readiness marker tied to the identity wiring,
+/// not merely to the runner binary generation. The controller and runner can
+/// start in either order, and an operator can remove or replace the mount at
+/// runtime; a stale marker must not keep `containerVolumeRestore` on when no
+/// secret can ever be loaded.
+fn sync_restore_marker(config: &RunnerConfig) {
+    let marker = volume_restore::dir(&config.standalone_dir).join(volume_restore::RUNNER_MARKER);
+    let usable = config
+        .restore_identity_dir
+        .as_deref()
+        .is_some_and(restore_identity_dir_usable);
+    if usable {
+        if !marker.exists() {
+            if let Err(error) = volume_restore::write_marker(&config.standalone_dir) {
+                tracing::warn!(%error, "volume restore support marker not written");
+            }
+        }
+    } else if marker.exists() {
+        if let Err(error) = std::fs::remove_file(&marker) {
+            tracing::warn!(%error, "stale volume restore support marker not removed");
+        }
     }
 }
 
@@ -222,20 +269,18 @@ async fn serve<F: FirewallApi>(
         tracing::warn!(%error, "volume backup support marker not written");
     }
     // The restore marker means both halves are actually available here: the
-    // code path and an operator-provisioned identity directory. Without the
-    // directory the controller must keep the capability off rather than
-    // accepting archives this runner can never decrypt.
-    if config.restore_identity_dir.is_some() {
-        if let Err(error) = volume_restore::write_marker(&config.standalone_dir) {
-            tracing::warn!(%error, "volume restore support marker not written");
-        }
-    }
+    // code path and a readable operator-provisioned identity directory. It is
+    // re-synchronized below because either process can start first and because
+    // a stale marker must not survive removal of that directory.
+    sync_restore_marker(&config);
     if let Err(error) = exec::write_marker(&config.standalone_dir) {
         tracing::warn!(%error, "container exec support marker not written");
     }
+    let marker_config = config.clone();
     let mut runner = reconcile::Runner::new(config, docker, firewall, health::NetProber)?;
     tokio::pin!(shutdown);
     loop {
+        sync_restore_marker(&marker_config);
         runner.tick(Instant::now()).await;
         runner.tick_backups(Instant::now()).await;
         runner.tick_restores(Instant::now()).await;
@@ -283,5 +328,54 @@ pub mod tests {
         assert!(config(Mode::MultiTenant, "runsc").validate().is_ok());
         assert!(config(Mode::SingleOwner, "runc").validate().is_ok());
         assert!(config(Mode::SingleOwner, "kata").validate().is_err());
+    }
+
+    #[test]
+    fn configured_restore_identity_dir_must_exist_and_be_readable() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = config(Mode::MultiTenant, "runsc");
+        cfg.restore_identity_dir = Some(tmp.path().join("missing"));
+        assert!(cfg.validate().is_err());
+        let identities = tmp.path().join("ids");
+        std::fs::create_dir(&identities).unwrap();
+        cfg.restore_identity_dir = Some(identities);
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn restore_marker_tracks_identity_directory_liveness() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut cfg = config(Mode::MultiTenant, "runsc");
+        cfg.standalone_dir = tmp.path().join("standalone");
+        let identities = tmp.path().join("ids");
+        std::fs::create_dir(&identities).unwrap();
+        cfg.restore_identity_dir = Some(identities.clone());
+        let marker = volume_restore::dir(&cfg.standalone_dir).join(volume_restore::RUNNER_MARKER);
+
+        sync_restore_marker(&cfg);
+        assert!(
+            !marker.exists(),
+            "an empty identity directory advertised restore support"
+        );
+
+        use age::secrecy::ExposeSecret;
+        let identity = age::x25519::Identity::generate();
+        let key = identities.join(identity.to_public().to_string());
+        std::fs::write(&key, format!("{}\n", identity.to_string().expose_secret())).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+        sync_restore_marker(&cfg);
+        assert!(marker.exists(), "usable identity wiring did not advertise");
+
+        std::fs::remove_dir_all(&identities).unwrap();
+        sync_restore_marker(&cfg);
+        assert!(
+            !marker.exists(),
+            "removed identity wiring left a stale marker"
+        );
+
+        cfg.restore_identity_dir = None;
+        sync_restore_marker(&cfg);
+        assert!(!marker.exists());
     }
 }
