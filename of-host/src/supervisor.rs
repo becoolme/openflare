@@ -1870,6 +1870,12 @@ struct DepartingPending {
     /// stays (lease held, fail closed) so a restored dir can still
     /// resume the normal retry path.
     dir_missing: bool,
+    /// The initial departing attempt found the class dir missing or
+    /// empty with NO committed baseline to clobber, so the intended
+    /// `Final` is the honest 0-file commit from a staged empty dir.
+    /// Such entries skip the vanished-dir fail-closed latch (there
+    /// never was data to lose).
+    empty_ok: bool,
 }
 
 #[derive(Clone)]
@@ -1970,6 +1976,76 @@ fn wu_pending_probe(endpoint: &WorkerEndpoint, timeout: Duration) -> Option<u64>
     Some(reply.pending.saturating_add(reply.alarms))
 }
 
+/// Issue #1019: the departing-`Final` upload that used to run
+/// synchronously on the supervisor actor (full scratch copy +
+/// object-store puts + manifest commit), now executed on a
+/// `spawn_blocking` thread. `held` selects the commit flavor
+/// exactly as the old inline retry did: CAS commit while we still
+/// hold the lease, fenced commit once the epoch has moved on.
+/// A missing/empty source dir uploads the honest 0-file `Final`
+/// from a staged empty dir (never clobbering a real baseline is
+/// the CALLER's classification, done before dispatch). The WAL
+/// tail flush runs here too — also previously on-actor.
+fn departing_final_upload(
+    snap: &DoSnapCtx,
+    scope: &crate::do_placement::PlacementScope,
+    epoch: u64,
+    seq: u64,
+    held: bool,
+) -> Result<u64, String> {
+    if let Some(wal) = &snap.wal {
+        wal.flush(scope);
+    }
+    let mut staged_scope: Option<crate::do_placement::PlacementScope> = None;
+    if !crate::do_transfer::dir_nonempty(&scope.class_dir) {
+        let staged = snap
+            .tmp_root
+            .join(format!("empty-{}-{epoch}", scope.class_key));
+        let _ = std::fs::remove_dir_all(&staged);
+        std::fs::create_dir_all(&staged).map_err(|e| e.to_string())?;
+        let mut s = scope.clone();
+        s.class_dir = staged;
+        staged_scope = Some(s);
+    }
+    let upload_scope = staged_scope.as_ref().unwrap_or(scope);
+    let result = if held {
+        crate::do_snapshot::upload_snapshot(
+            &snap.store,
+            &snap.placement,
+            upload_scope,
+            crate::do_placement::PlacementEpoch(epoch),
+            seq,
+            &snap.tmp_root,
+            crate::do_placement_store::SnapKind::Final,
+            None, // Final adopts no chain — no anchor
+        )
+        .map(|r| r.bytes)
+        .map_err(|e| e.to_string())
+    } else {
+        let migrator = crate::do_migration::Migrator {
+            store: snap.store.clone(),
+            placement: snap.placement.clone(),
+            tmp_root: snap.tmp_root.clone(),
+            stage_timeout: Duration::from_secs(30),
+            reserve_ms: 0,
+            poll: Duration::from_millis(50),
+        };
+        migrator
+            .snapshot_commit(
+                upload_scope,
+                epoch,
+                seq,
+                crate::do_placement_store::SnapKind::Final,
+            )
+            .map(|r| r.bytes)
+            .map_err(|e| e.to_string())
+    };
+    if let Some(s) = &staged_scope {
+        let _ = std::fs::remove_dir_all(&s.class_dir);
+    }
+    result
+}
+
 enum Ev {
     Launched {
         seq: u64,
@@ -2050,6 +2126,18 @@ enum Ev {
         class_key: String,
         result: Result<crate::do_placement_store::SnapRef, String>,
     },
+    /// Departing-class `Final` snapshot finished OFF the actor
+    /// (`spawn_blocking` around the upload/commit). `seq` binds the
+    /// result to the in-flight departing flight; `pair` is the
+    /// pending entry's `(worker, class_key)`. `Ok(bytes)` carries
+    /// the committed snapshot size for the success log/metric. The
+    /// fold releases the held lease + marker exactly as the old
+    /// inline path did.
+    DepartingSnapDone {
+        seq: u64,
+        pair: (String, String),
+        result: Result<u64, String>,
+    },
 }
 
 /// Issue #422: one periodic snapshot running off the actor. At
@@ -2062,6 +2150,20 @@ struct DoSnapFlight {
     task: Option<tokio::task::JoinHandle<()>>,
     /// Set once the flight outlived `DO_SNAP_FLIGHT_TIMEOUT` and the
     /// stuck warning was emitted (warn once, not every tick).
+    stuck_warned: bool,
+}
+
+/// Issue #1019: one departing-class `Final` snapshot running off
+/// the actor. At most one flight per actor: other due departing
+/// entries wait (their leases stay held + renewed) and dispatch
+/// when the flight lands. The upload itself (full scratch copy +
+/// object puts + manifest commit) previously ran synchronously on
+/// the actor, stalling lease renewals and drain deadlines.
+struct DepartingSnapFlight {
+    seq: u64,
+    pair: (String, String),
+    started_at: Instant,
+    task: Option<tokio::task::JoinHandle<()>>,
     stuck_warned: bool,
 }
 
@@ -2293,6 +2395,8 @@ pub fn spawn_supervisor(
         do_snap_ok_at: std::collections::BTreeMap::new(),
         do_snap_in_flight: None,
         do_snap_seq: 0,
+        departing_snap_in_flight: None,
+        departing_snap_seq: 0,
         do_tenant_dir,
         undeploy: false,
         cache_listener: None,
@@ -2589,6 +2693,12 @@ struct Actor {
     do_snap_in_flight: Option<DoSnapFlight>,
     /// Issue #422: monotone flight id binding `Ev::DoSnapDone`.
     do_snap_seq: u64,
+    /// Issue #1019: the departing-class `Final` snapshot currently
+    /// running off the actor (`None` = idle). Held departing leases
+    /// keep renewing while it runs.
+    departing_snap_in_flight: Option<DepartingSnapFlight>,
+    /// Issue #1019: monotone flight id binding `Ev::DepartingSnapDone`.
+    departing_snap_seq: u64,
     /// C1: this tenant's Cache API unix listener — bound once per
     /// ACTOR (data and socket survive generation switches; the cache
     /// is keyed by listener scope, so identity cannot leak). Dropped
@@ -3541,6 +3651,12 @@ impl Actor {
                 class_key,
                 result,
             } => self.on_do_snap_done(seq, &class_key, result),
+            Ev::DepartingSnapDone { seq, pair, result } => {
+                self.on_departing_snap_done(seq, &pair, result);
+                // Chain: the next due departing entry dispatches
+                // immediately instead of waiting for the next tick.
+                self.service_departing_snapshots();
+            }
         }
         self.check_stopped();
     }
@@ -5414,6 +5530,7 @@ impl Actor {
                 exhausted: false,
                 is_transfer,
                 dir_missing: false,
+                empty_ok: false,
             },
         );
     }
@@ -6063,6 +6180,31 @@ impl Actor {
         // deadline lands first (once — it is not reaped).
         if let Some(f) = self.do_snap_in_flight.as_ref().filter(|f| !f.stuck_warned) {
             consider(f.started_at + DO_SNAP_FLIGHT_TIMEOUT);
+        }
+        // Issue #1019: a due departing entry dispatches on the next
+        // tick even when nothing else wakes the actor (fresh entries
+        // from `final_snapshot_departing` are due NOW, so on_exited
+        // is followed by an immediate service pass); a running
+        // flight gets its stuck-report wake. Entries whose source
+        // dir vanished (fail-closed latch) are excluded — waking
+        // for them would busy-spin until an operator restores the
+        // dir; the monitor tick still re-checks them.
+        if let Some(f) = self
+            .departing_snap_in_flight
+            .as_ref()
+            .filter(|f| !f.stuck_warned)
+        {
+            consider(f.started_at + DO_SNAP_FLIGHT_TIMEOUT);
+        } else if self.departing_snap_in_flight.is_none() {
+            let due = self
+                .departing_snap_pending
+                .values()
+                .filter(|e| e.empty_ok || e.scope.class_dir.is_dir())
+                .map(|e| e.next_retry_at)
+                .min();
+            if let Some(t) = due {
+                consider(t);
+            }
         }
         if let Some(t) = self.retry_at {
             consider(t);
@@ -8222,8 +8364,9 @@ impl Actor {
         }
     }
 
-    /// DO1-r2 P0-2a/P1-2: bounded retry for departing-class `Final`
-    /// snapshots. Each entry waits out its own exponential backoff
+    /// DO1-r2 P0-2a/P1-2 + issue #1019: bounded retry for
+    /// departing-class `Final` snapshots, performed OFF the actor.
+    /// Each entry waits out its own exponential backoff
     /// (`base * 2^attempts`, capped); failures warn, a crossing of
     /// `departing_max_ms` escalates to error ONCE (`final-exhausted`
     /// metric) but the entry — and for transfers the HELD lease —
@@ -8234,14 +8377,24 @@ impl Actor {
     /// not garbage), and the marker clears. Success releases the
     /// held lease: commit ⇒ fence is now safe, the target's gate
     /// sees `kind=Final`.
+    ///
+    /// Issue #1019: the upload/commit itself runs on
+    /// `spawn_blocking` (one flight per actor, like periodic
+    /// snapshots) and lands as `Ev::DepartingSnapDone`; while a
+    /// flight runs, lease renewals and every other actor duty keep
+    /// ticking instead of stalling behind a sequential upload set.
+    /// With no Tokio runtime current (synchronous unit-test
+    /// contexts only) the upload runs inline through the same
+    /// completion fold.
     fn service_departing_snapshots(&mut self) {
-        if self.departing_snap_pending.is_empty() {
+        if self.departing_snap_pending.is_empty() && self.departing_snap_in_flight.is_none() {
             return;
         }
         let Some(snap) = self.deps.do_snap.clone() else {
             self.departing_snap_pending.clear();
             return;
         };
+        self.warn_stuck_departing_snap_flight();
         let now = Instant::now();
         let now_ms = wall_now_ms();
         let pending: Vec<(String, String)> = self.departing_snap_pending.keys().cloned().collect();
@@ -8257,15 +8410,22 @@ impl Actor {
             // dir mid-write, and releasing the held lease would fence
             // the live generation. Stand down — drop the entry, the
             // marker, and the held copy WITHOUT fencing (the live
-            // lease stays exactly as acquired).
+            // lease stays exactly as acquired). This also covers an
+            // entry whose flight is already running: the fold finds
+            // no pending entry and drops the result.
             if self.stand_down_still_desired(&entry.scope) {
                 continue;
             }
             if now < entry.next_retry_at {
                 continue;
             }
+            // One flight at a time per actor; the in-flight entry
+            // itself is folded by its own `Ev::DepartingSnapDone`.
+            if self.departing_snap_in_flight.is_some() {
+                continue;
+            }
             let mut entry = entry;
-            if !entry.scope.class_dir.is_dir() {
+            if !entry.scope.class_dir.is_dir() && !entry.empty_ok {
                 // RV-R24: the pending source dir VANISHED before its
                 // `Final` committed — the only copy is gone, so this
                 // is NOT a completed lifecycle. Releasing the held
@@ -8319,48 +8479,162 @@ impl Actor {
                     "do departing-class final snapshot retries EXHAUSTED the configured window; lease still held — operator action required (data preserved)"
                 );
             }
-            let seq = now_ms;
-            let held = matches!(
-                snap.placement.record(&entry.scope),
-                Ok(Some(rec)) if rec.holder == snap.placement.holder()
-            );
-            let outcome: Result<(), String> = if held {
-                crate::do_snapshot::upload_snapshot(
-                    &snap.store,
-                    &snap.placement,
-                    &entry.scope,
-                    crate::do_placement::PlacementEpoch(entry.epoch),
-                    seq,
-                    &snap.tmp_root,
-                    crate::do_placement_store::SnapKind::Final,
-                    None, // Final adopts no chain — no anchor
-                )
-                .map(|_| ())
-                .map_err(|e| e.to_string())
-            } else {
-                let migrator = crate::do_migration::Migrator {
-                    store: snap.store.clone(),
-                    placement: snap.placement.clone(),
-                    tmp_root: snap.tmp_root.clone(),
-                    stage_timeout: Duration::from_secs(30),
-                    reserve_ms: 0,
-                    poll: Duration::from_millis(50),
+            // Persist the dir_missing/exhausted latches before the
+            // flight: the fold writes attempts/backoff back onto the
+            // STORED entry, so an unlatched re-escalation would log
+            // the once-only error on every retry.
+            if let Some(stored) = self.departing_snap_pending.get_mut(&pair) {
+                stored.dir_missing = entry.dir_missing;
+                stored.exhausted = entry.exhausted;
+            }
+            self.dispatch_departing_snap(&snap, &pair, &entry);
+        }
+    }
+
+    /// Issue #1019: report a departing flight that has run longer
+    /// than `DO_SNAP_FLIGHT_TIMEOUT` (warn once). The slot is NOT
+    /// freed: the blocking upload cannot be cancelled and may still
+    /// commit, so only its own `Ev::DepartingSnapDone` folds it —
+    /// same contract as the periodic flight.
+    fn warn_stuck_departing_snap_flight(&mut self) {
+        let Some(f) = self.departing_snap_in_flight.as_mut() else {
+            return;
+        };
+        if f.stuck_warned || f.started_at.elapsed() < DO_SNAP_FLIGHT_TIMEOUT {
+            return;
+        }
+        f.stuck_warned = true;
+        crate::metrics::registry().inc(
+            "of_host_do_snapshots_total",
+            &[("tenant", &self.tenant_id), ("outcome", "final-stuck")],
+            1.0,
+        );
+        tracing::warn!(
+            tenant = %self.tenant_id,
+            worker = %f.pair.0,
+            class = %f.pair.1,
+            elapsed_s = f.started_at.elapsed().as_secs(),
+            "do departing-class final snapshot flight still running past its timeout; waiting for its result"
+        );
+    }
+
+    /// Issue #1019: dispatch ONE due departing entry off-actor.
+    /// The pending entry stays in `departing_snap_pending` (with
+    /// its marker + held lease) until the flight folds; a stale
+    /// fold (entry stood down / removed meanwhile) is dropped.
+    fn dispatch_departing_snap(
+        &mut self,
+        snap: &Arc<DoSnapCtx>,
+        pair: &(String, String),
+        entry: &DepartingPending,
+    ) {
+        debug_assert!(self.departing_snap_in_flight.is_none());
+        let seq = wall_now_ms();
+        let held = matches!(
+            snap.placement.record(&entry.scope),
+            Ok(Some(rec)) if rec.holder == snap.placement.holder()
+        );
+        self.departing_snap_seq += 1;
+        let flight_seq = self.departing_snap_seq;
+        let scope = entry.scope.clone();
+        let epoch = entry.epoch;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            let snap = snap.clone();
+            let tx = self.ev_tx.clone();
+            let pair = pair.clone();
+            let flight_pair = pair.clone();
+            let task = tokio::spawn(async move {
+                let joined = tokio::task::spawn_blocking(move || {
+                    departing_final_upload(&snap, &scope, epoch, seq, held)
+                })
+                .await;
+                let result = match joined {
+                    Ok(r) => r,
+                    Err(e) => Err(format!("departing snapshot task failed: {e}")),
                 };
-                migrator
-                    .snapshot_commit(
-                        &entry.scope,
-                        entry.epoch,
-                        seq,
-                        crate::do_placement_store::SnapKind::Final,
-                    )
-                    .map(|_| ())
-                    .map_err(|e| e.to_string())
-            };
-            match outcome {
-                Ok(()) => {
-                    self.departing_snap_pending.remove(&pair);
-                    clear_final_pending(&entry.scope);
-                    self.release_held_departing(&pair);
+                // `send().await`, never `try_send` (same rationale
+                // as the periodic flight): dropping this event would
+                // strand the pending entry + held lease forever.
+                let _ = tx
+                    .send(Ev::DepartingSnapDone {
+                        seq: flight_seq,
+                        pair,
+                        result,
+                    })
+                    .await;
+            });
+            self.departing_snap_in_flight = Some(DepartingSnapFlight {
+                seq: flight_seq,
+                pair: flight_pair,
+                started_at: Instant::now(),
+                task: Some(task),
+                stuck_warned: false,
+            });
+        } else {
+            // No runtime to offload to (synchronous test context):
+            // run inline, fold through the same completion path.
+            self.departing_snap_in_flight = Some(DepartingSnapFlight {
+                seq: flight_seq,
+                pair: pair.clone(),
+                started_at: Instant::now(),
+                task: None,
+                stuck_warned: false,
+            });
+            let result = departing_final_upload(snap, &scope, epoch, seq, held);
+            self.on_departing_snap_done(flight_seq, pair, result);
+        }
+    }
+
+    /// Issue #1019: fold one departing-flight outcome. Success
+    /// removes the pending entry, clears the marker and releases
+    /// the held lease; failure arms the bounded backoff retry (or
+    /// the terminal-fenced quarantine path). First-attempt
+    /// outcomes keep their original `final` / `final-failed`
+    /// metric + log identity; later attempts are the retry ones.
+    fn on_departing_snap_done(
+        &mut self,
+        seq: u64,
+        pair: &(String, String),
+        result: Result<u64, String>,
+    ) {
+        if !self
+            .departing_snap_in_flight
+            .as_ref()
+            .is_some_and(|f| f.seq == seq && &f.pair == pair)
+        {
+            return; // stale flight (superseded dispatch)
+        }
+        self.departing_snap_in_flight.take();
+        let Some(entry) = self.departing_snap_pending.get(pair).cloned() else {
+            return; // stood down while the flight ran
+        };
+        if self.stand_down_still_desired(&entry.scope) {
+            return;
+        }
+        let Some(snap) = self.deps.do_snap.clone() else {
+            return;
+        };
+        match result {
+            Ok(bytes) => {
+                self.departing_snap_pending.remove(pair);
+                clear_final_pending(&entry.scope);
+                self.release_held_departing(pair);
+                if entry.attempts == 0 {
+                    crate::metrics::registry().inc(
+                        "of_host_do_snapshots_total",
+                        &[("tenant", &self.tenant_id), ("outcome", "final")],
+                        1.0,
+                    );
+                    tracing::info!(
+                        tenant = %self.tenant_id,
+                        worker = %entry.scope.worker,
+                        class = %entry.scope.class_key,
+                        transfer = entry.is_transfer,
+                        bytes = bytes,
+                        empty = entry.empty_ok,
+                        "do departing-class final snapshot committed"
+                    );
+                } else {
                     crate::metrics::registry().inc(
                         "of_host_do_snapshots_total",
                         &[("tenant", &self.tenant_id), ("outcome", "final-retried-ok")],
@@ -8373,69 +8647,89 @@ impl Actor {
                         "do departing-class final snapshot committed on retry"
                     );
                 }
-                Err(e) => {
-                    // Terminal-fenced check: the epoch moved past us or
-                    // a DIFFERENT live holder owns it — no commit can
-                    // ever land on this entry's epoch again.
-                    let fenced_terminal = match snap.placement.record(&entry.scope) {
-                        // The placement object itself is gone — this
-                        // epoch can never commit again; keep the data
-                        // in quarantine instead of retrying forever.
-                        Ok(None) => true,
-                        Ok(Some(rec)) => {
-                            rec.epoch > entry.epoch
-                                || (rec.epoch == entry.epoch
-                                    && !rec.holder.is_empty()
-                                    && rec.holder != snap.placement.holder())
-                        }
-                        Err(_) => false,
-                    };
-                    if fenced_terminal {
-                        self.departing_snap_pending.remove(&pair);
-                        clear_final_pending(&entry.scope);
-                        self.release_held_departing(&pair);
-                        crate::metrics::registry().inc(
-                            "of_host_do_snapshots_total",
-                            &[("tenant", &self.tenant_id), ("outcome", "final-fenced")],
-                            1.0,
-                        );
-                        tracing::error!(
-                            tenant = %self.tenant_id,
-                            worker = %entry.scope.worker,
-                            class = %entry.scope.class_key,
-                            transfer = entry.is_transfer,
-                            %e,
-                            "do departing-class final snapshot fenced terminally; source dir quarantined for operator recovery"
-                        );
-                        // DO1-r3: quarantine ONLY when no live local
-                        // generation re-owns this key. A delete→re-
-                        // declare leaves a stale pending entry whose
-                        // class_dir now IS the new writer's live dir —
-                        // moving it would yank a live database out
-                        // from under workerd. The reowned check is the
-                        // same as `release_held_departing`'s.
-                        if !self.do_class_key_reowned(&entry.scope.class_key) {
-                            let worker_dir =
-                                entry.scope.class_dir.parent().map(|p| p.to_path_buf());
-                            if let Some(wd) = worker_dir {
-                                let tenant_dir = wd.parent().map(|p| p.to_path_buf());
-                                if let Some(td) = tenant_dir {
-                                    let _ = crate::do_transfer::quarantine_src(
-                                        &td,
-                                        &entry.scope.worker,
-                                        &entry.scope.class_key,
-                                    );
-                                }
+            }
+            Err(e) => {
+                // Terminal-fenced check: the epoch moved past us or
+                // a DIFFERENT live holder owns it — no commit can
+                // ever land on this entry's epoch again.
+                let fenced_terminal = match snap.placement.record(&entry.scope) {
+                    // The placement object itself is gone — this
+                    // epoch can never commit again; keep the data
+                    // in quarantine instead of retrying forever.
+                    Ok(None) => true,
+                    Ok(Some(rec)) => {
+                        rec.epoch > entry.epoch
+                            || (rec.epoch == entry.epoch
+                                && !rec.holder.is_empty()
+                                && rec.holder != snap.placement.holder())
+                    }
+                    Err(_) => false,
+                };
+                if fenced_terminal {
+                    self.departing_snap_pending.remove(pair);
+                    clear_final_pending(&entry.scope);
+                    self.release_held_departing(pair);
+                    crate::metrics::registry().inc(
+                        "of_host_do_snapshots_total",
+                        &[("tenant", &self.tenant_id), ("outcome", "final-fenced")],
+                        1.0,
+                    );
+                    tracing::error!(
+                        tenant = %self.tenant_id,
+                        worker = %entry.scope.worker,
+                        class = %entry.scope.class_key,
+                        transfer = entry.is_transfer,
+                        %e,
+                        "do departing-class final snapshot fenced terminally; source dir quarantined for operator recovery"
+                    );
+                    // DO1-r3: quarantine ONLY when no live local
+                    // generation re-owns this key. A delete→re-
+                    // declare leaves a stale pending entry whose
+                    // class_dir now IS the new writer's live dir —
+                    // moving it would yank a live database out
+                    // from under workerd. The reowned check is the
+                    // same as `release_held_departing`'s.
+                    if !self.do_class_key_reowned(&entry.scope.class_key) {
+                        let worker_dir = entry.scope.class_dir.parent().map(|p| p.to_path_buf());
+                        if let Some(wd) = worker_dir {
+                            let tenant_dir = wd.parent().map(|p| p.to_path_buf());
+                            if let Some(td) = tenant_dir {
+                                let _ = crate::do_transfer::quarantine_src(
+                                    &td,
+                                    &entry.scope.worker,
+                                    &entry.scope.class_key,
+                                );
                             }
                         }
-                        continue;
                     }
-                    entry.attempts += 1;
-                    let backoff = snap
-                        .departing_retry_base_ms
-                        .saturating_mul(1u64 << entry.attempts.min(20))
-                        .min(snap.departing_retry_cap_ms);
-                    entry.next_retry_at = now + Duration::from_millis(backoff);
+                    return;
+                }
+                let first_attempt = entry.attempts == 0;
+                let mut entry = entry;
+                entry.attempts += 1;
+                let backoff = snap
+                    .departing_retry_base_ms
+                    .saturating_mul(1u64 << entry.attempts.min(20))
+                    .min(snap.departing_retry_cap_ms);
+                entry.next_retry_at = Instant::now() + Duration::from_millis(backoff);
+                if first_attempt {
+                    // Failure preservation: the pending entry + marker
+                    // (written at classification) keep the source dir
+                    // and the retry alive; the lease stays held.
+                    crate::metrics::registry().inc(
+                        "of_host_do_snapshots_total",
+                        &[("tenant", &self.tenant_id), ("outcome", "final-failed")],
+                        1.0,
+                    );
+                    tracing::error!(
+                        tenant = %self.tenant_id,
+                        worker = %entry.scope.worker,
+                        class = %entry.scope.class_key,
+                        transfer = entry.is_transfer,
+                        %e,
+                        "do departing-class final snapshot failed; pending retry (source dir kept, lease held for transfers)"
+                    );
+                } else {
                     crate::metrics::registry().inc(
                         "of_host_do_snapshots_total",
                         &[
@@ -8454,8 +8748,8 @@ impl Actor {
                         %e,
                         "do departing-class snapshot retry failed (still pending)"
                     );
-                    self.departing_snap_pending.insert(pair, entry);
                 }
+                self.departing_snap_pending.insert(pair.clone(), entry);
             }
         }
     }
@@ -8798,13 +9092,15 @@ impl Actor {
     /// while the generation still holds the lease (CAS-valid) so a
     /// target cell can never observe "released + no baseline".
     ///
-    /// Returns the leases that must stay HELD (P0-2a): a transferred
-    /// class whose `Final` commit failed keeps its lease (renewed,
-    /// never fencing) until the baseline lands — fencing early would
-    /// let the target restore a periodic snapshot older than the data
-    /// still sitting un-uploaded in the source dir. Deleted classes
-    /// never hold: an absent class has no target to fork, the pending
-    /// retry is a best-effort backup only.
+    /// Returns the leases that must stay HELD (P0-2a): every
+    /// departing class keeps its lease (renewed, never fencing)
+    /// until its `Final` baseline lands — fencing early would let
+    /// the target restore a periodic snapshot older than the data
+    /// still sitting un-uploaded in the source dir. Issue #1019:
+    /// this classification no longer uploads inline — each
+    /// departing lease becomes a due pending entry whose first
+    /// attempt dispatches off-actor on the next actor turn, and
+    /// the returned hold covers that first flight too.
     ///
     /// A missing/empty class dir still commits a 0-file `Final`
     /// manifest when no baseline exists (honest "source had no data"
@@ -8857,106 +9153,44 @@ impl Actor {
                     }
                 }
             }
-            let mut scope = l.scope.clone();
-            let mut staged_empty = std::path::PathBuf::new();
-            if empty_dir {
-                staged_empty = snap
-                    .tmp_root
-                    .join(format!("empty-{}-{}", scope.class_key, l.epoch.0));
-                let _ = std::fs::remove_dir_all(&staged_empty);
-                if std::fs::create_dir_all(&staged_empty).is_err() {
-                    continue;
-                }
-                scope.class_dir = staged_empty.clone();
-            }
-            // WAL1-r2: drain the tail BEFORE the Final snapshot under
-            // the CURRENT (previous) label only — the Final image is
-            // the complete truth and adopts no chain, so flushing
-            // pre-image frames under its seq would produce segments
-            // that must never be applied (P0-3). Best-effort +
-            // wall-bounded; Final stays the ground truth.
-            let seq = wall_now_ms();
-            if let Some(wal) = &snap.wal {
-                wal.flush(&scope);
-            }
-            match crate::do_snapshot::upload_snapshot(
-                &snap.store,
-                &snap.placement,
-                &scope,
-                l.epoch,
-                seq,
-                &snap.tmp_root,
-                crate::do_placement_store::SnapKind::Final,
-                None, // Final adopts no chain — no anchor needed
-            ) {
-                Ok(r) => {
-                    crate::metrics::registry().inc(
-                        "of_host_do_snapshots_total",
-                        &[("tenant", &self.tenant_id), ("outcome", "final")],
-                        1.0,
-                    );
-                    tracing::info!(
-                        tenant = %self.tenant_id,
-                        worker = %l.scope.worker,
-                        class = %l.scope.class_key,
-                        transfer = is_transfer,
-                        bytes = r.bytes,
-                        empty = empty_dir,
-                        "do departing-class final snapshot committed"
-                    );
-                }
-                Err(e) => {
-                    crate::metrics::registry().inc(
-                        "of_host_do_snapshots_total",
-                        &[("tenant", &self.tenant_id), ("outcome", "final-failed")],
-                        1.0,
-                    );
-                    tracing::error!(
-                        tenant = %self.tenant_id,
-                        worker = %l.scope.worker,
-                        class = %l.scope.class_key,
-                        transfer = is_transfer,
-                        %e,
-                        "do departing-class final snapshot failed; pending retry (source dir kept, lease held for transfers)"
-                    );
-                    // Failure preservation: keep the (worker,key) →
-                    // pending entry so the monitor retries with
-                    // backoff AND the sweep keeps the source dir; the
-                    // on-disk marker re-seeds the entry after a host
-                    // restart.
-                    let now_ms = wall_now_ms();
-                    self.departing_snap_pending.insert(
-                        (l.scope.worker.clone(), l.scope.class_key.clone()),
-                        DepartingPending {
-                            scope: l.scope.clone(),
-                            epoch: l.epoch.0,
-                            first_failed_ms: now_ms,
-                            next_retry_at: Instant::now()
-                                + Duration::from_millis(snap.departing_retry_base_ms),
-                            attempts: 0,
-                            exhausted: false,
-                            is_transfer,
-                            dir_missing: false,
-                        },
-                    );
-                    mark_final_pending(&l.scope, l.epoch.0, is_transfer);
-                    // P0-2a: HOLD the lease — for EVERY departing
-                    // class, not only visible transfers. At drain
-                    // time this cell cannot distinguish "moved to
-                    // another worker/tenant/cell" from a plain
-                    // delete (a cross-tenant transfer is invisible in
-                    // our desired map); holding is the safe default:
-                    // the record stays a live epoch owned by this
-                    // cell until the `Final` baseline lands, so no
-                    // acquirer can fence in and serve a stale or
-                    // missing snapshot. A deleted class simply holds
-                    // a dead lease — bounded retry + TTL-bound lapse.
-                    hold.push(l.clone());
-                }
-            }
-            if !staged_empty.as_os_str().is_empty() {
-                let _ = std::fs::remove_dir_all(&staged_empty);
-            }
+            // Issue #1019: register the departing `Final` as a due
+            // pending entry instead of uploading inline on the
+            // actor. The entry (attempts=0, due now) dispatches
+            // off-actor via `service_departing_snapshots` on the
+            // next actor turn (`next_wake` considers its retry
+            // instant, so `on_exited` returns immediately); the
+            // marker is written NOW so a crash mid-flight re-seeds
+            // the retry after a restart, and the sweep keeps the
+            // source dir while the entry is pending. The WAL tail
+            // flush and empty-dir staging moved into the off-actor
+            // upload (`departing_final_upload`).
+            let now_ms = wall_now_ms();
+            self.departing_snap_pending.insert(
+                (l.scope.worker.clone(), l.scope.class_key.clone()),
+                DepartingPending {
+                    scope: l.scope.clone(),
+                    epoch: l.epoch.0,
+                    first_failed_ms: now_ms,
+                    next_retry_at: Instant::now(),
+                    attempts: 0,
+                    exhausted: false,
+                    is_transfer,
+                    dir_missing: false,
+                    empty_ok: empty_dir,
+                },
+            );
+            mark_final_pending(&l.scope, l.epoch.0, is_transfer);
+            // P0-2a: HOLD the lease — for EVERY departing class, not
+            // only visible transfers. At drain time this cell cannot
+            // distinguish "moved to another worker/tenant/cell" from
+            // a plain delete (a cross-tenant transfer is invisible
+            // in our desired map); holding is the safe default: the
+            // record stays a live epoch owned by this cell (renewed
+            // while the flight runs) until the `Final` baseline
+            // lands, so no acquirer can fence in and serve a stale
+            // or missing snapshot. A deleted class simply holds a
+            // dead lease — bounded retry + TTL-bound lapse.
+            hold.push(l.clone());
         }
         hold
     }
@@ -12114,6 +12348,8 @@ mod tests {
             do_snap_ok_at: Default::default(),
             do_snap_in_flight: None,
             do_snap_seq: 0,
+            departing_snap_in_flight: None,
+            departing_snap_seq: 0,
             cache_listener: None,
             ae_listener: None,
             fenced_log: (None, Duration::from_secs(5)),
@@ -14086,6 +14322,27 @@ sleep 10
         drop_pending_task(&mut actor);
     }
 
+    /// A tenant latched SwitchFailed that is then removed (Stop /
+    /// Undeploy) must drain to Stopped: `BeginDrain` is legal from
+    /// SwitchFailed, the serving generation is reaped, and
+    /// `check_stopped` completes the lifecycle (pre-fix the
+    /// transition was rejected and the actor looped forever).
+    #[tokio::test]
+    async fn switch_failed_tenant_drains_to_stopped() {
+        let mut actor = switch_failed_actor("sf-drain-stop").await;
+        actor.active.as_mut().unwrap().pid = DEAD_PID;
+        actor.begin_drain(true);
+        assert!(actor.undeploy, "Undeploy intent recorded");
+        assert_eq!(
+            actor.state,
+            TenantState::Draining,
+            "SwitchFailed + BeginDrain must enter Draining"
+        );
+        actor.on_exited(1);
+        actor.on_tick();
+        assert_eq!(actor.state, TenantState::Stopped);
+    }
+
     /// Serving gen (id 1) + a pending launch in flight; the active
     /// generation then crashes (plain, or tripping the circuit) and
     /// the pending launch completes afterwards. Returns the actor
@@ -14803,6 +15060,21 @@ sleep 10
         }
     }
 
+    /// Drive off-actor departing-`Final` flights to landing: await
+    /// each `Ev::DepartingSnapDone` (bounded) and fold it into the
+    /// actor, the way the actor loop would. Chained flights (fold
+    /// dispatches the next due entry) are driven too.
+    async fn flush_departing_snap_done(a: &mut Actor) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while a.departing_snap_in_flight.is_some() {
+            let ev = tokio::time::timeout_at(deadline, a.ev_rx.recv())
+                .await
+                .expect("departing snapshot flight must land within the bound")
+                .expect("ev channel open");
+            a.on_ev(ev);
+        }
+    }
+
     fn snap_outcome(outcome: &str) -> f64 {
         crate::metrics::registry()
             .render()
@@ -15278,6 +15550,7 @@ sleep 10
                 exhausted: false,
                 is_transfer: true,
                 dir_missing: false,
+                empty_ok: false,
             },
         );
         actor.held_departing.push(DoLeaseEntry {
@@ -15312,6 +15585,7 @@ sleep 10
         // once a signed tombstone exists (RV-R53: undeploy ≠ removed
         // from spec). Without it the dir is retained.
         actor.service_departing_snapshots();
+        flush_departing_snap_done(&mut actor).await;
         assert!(!actor.departing_snap_pending.contains_key(&pair));
         assert!(!marker.exists(), "marker cleared on commit");
         assert!(actor.held_departing.is_empty(), "held lease released");
@@ -15371,6 +15645,7 @@ sleep 10
                 exhausted: false,
                 is_transfer: true,
                 dir_missing: false,
+                empty_ok: false,
             },
         );
         actor.held_departing.push(DoLeaseEntry {
@@ -15403,6 +15678,7 @@ sleep 10
         std::fs::create_dir_all(&class_dir).unwrap();
         std::fs::write(class_dir.join("payload.bin"), b"restored").unwrap();
         actor.service_departing_snapshots();
+        flush_departing_snap_done(&mut actor).await;
         assert!(!actor.departing_snap_pending.contains_key(&pair));
         assert!(actor.held_departing.is_empty());
         let rec = plc.record(&scope).unwrap().unwrap();
@@ -15410,6 +15686,133 @@ sleep 10
             rec.snapshot.as_ref().map(|s| s.kind),
             Some(crate::do_placement_store::SnapKind::Final)
         );
+    }
+
+    /// Issue #1019: `final_snapshot_departing` must NOT upload
+    /// inline on the actor. It registers a due pending entry,
+    /// writes the marker, and holds the lease; the upload lands
+    /// off-actor and the fold (pending removal, marker clear,
+    /// lease release) happens only when the flight result is
+    /// folded back — never during the classification call itself.
+    #[tokio::test]
+    async fn departing_final_runs_off_actor_and_folds_on_result() {
+        let dir = tmpdir("departing-off-actor");
+        let tenant_dir = dir.join("do-t");
+        let key = "c3".repeat(32);
+        let wdir = tenant_dir.join("w1");
+        let class_dir = wdir.join(&key);
+        std::fs::create_dir_all(&class_dir).unwrap();
+        std::fs::write(class_dir.join("payload.bin"), b"sqlite-payload").unwrap();
+
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: key.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        let entry = DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        };
+        let mut actor = test_actor(snap_deps(&dir, store, plc.clone()));
+        // Desired spec declares no DO classes: w1's class departs.
+        let pair = ("w1".to_string(), key.clone());
+        let marker = wdir.join(format!("{key}{FINAL_PENDING_SUFFIX}"));
+
+        let hold = actor.final_snapshot_departing(&[entry]);
+        assert_eq!(hold.len(), 1, "departing lease stays held");
+        actor.held_departing.extend(hold);
+        assert!(
+            actor.departing_snap_pending.contains_key(&pair),
+            "classification registers the pending entry instead of uploading"
+        );
+        assert!(marker.exists(), "marker written at classification");
+        assert!(
+            actor.departing_snap_in_flight.is_none(),
+            "no flight before the service pass"
+        );
+
+        actor.service_departing_snapshots();
+        assert!(
+            actor.departing_snap_in_flight.is_some(),
+            "service pass dispatches the off-actor flight"
+        );
+        // The fold has not happened: pending + held lease intact.
+        assert!(actor.departing_snap_pending.contains_key(&pair));
+        assert_eq!(actor.held_departing.len(), 1);
+
+        flush_departing_snap_done(&mut actor).await;
+        assert!(!actor.departing_snap_pending.contains_key(&pair));
+        assert!(!marker.exists(), "marker cleared by the fold");
+        assert!(
+            actor.held_departing.is_empty(),
+            "held lease released by the fold"
+        );
+        let rec = plc.record(&scope).unwrap().unwrap();
+        assert_eq!(
+            rec.snapshot.as_ref().map(|s| s.kind),
+            Some(crate::do_placement_store::SnapKind::Final)
+        );
+        assert!(rec.holder.is_empty(), "lease fenced after commit");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #1019: a departing class whose dir never existed (no
+    /// baseline to clobber) still commits the honest 0-file
+    /// `Final` — via the staged-empty off-actor upload — instead
+    /// of latching the vanished-dir fail-closed state.
+    #[tokio::test]
+    async fn departing_final_empty_dir_commits_empty_final_off_actor() {
+        let dir = tmpdir("departing-off-actor-empty");
+        let tenant_dir = dir.join("do-t");
+        let key = "d4".repeat(32);
+        let class_dir = tenant_dir.join("w1").join(&key);
+        // class_dir intentionally absent.
+
+        let store: Arc<dyn of_objstore::ObjectStore> = Arc::new(of_objstore::MemoryStore::new());
+        let plc = Arc::new(crate::do_placement_store::ManifestDoPlacement::new(
+            store.clone(),
+            "cell-test",
+            60_000,
+            30_000,
+        ));
+        let scope = crate::do_placement::PlacementScope {
+            tenant: "t".into(),
+            worker: "w1".into(),
+            class_key: key.clone(),
+            class_dir: class_dir.clone(),
+        };
+        let lease = plc.acquire(&scope).unwrap();
+        let entry = DoLeaseEntry {
+            scope: scope.clone(),
+            epoch: lease.epoch,
+            expires_at_ms: wall_now_ms() + 60_000,
+        };
+        let mut actor = test_actor(snap_deps(&dir, store, plc.clone()));
+
+        let hold = actor.final_snapshot_departing(&[entry]);
+        assert_eq!(hold.len(), 1);
+        actor.held_departing.extend(hold);
+        actor.service_departing_snapshots();
+        flush_departing_snap_done(&mut actor).await;
+
+        let rec = plc.record(&scope).unwrap().unwrap();
+        assert_eq!(
+            rec.snapshot.as_ref().map(|s| s.kind),
+            Some(crate::do_placement_store::SnapKind::Final),
+            "missing dir with no baseline commits an empty Final"
+        );
+        assert!(actor.held_departing.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #409/#432: a `.final-snap-pending` marker left by a Stop
@@ -15571,6 +15974,7 @@ sleep 10
                 exhausted: false,
                 is_transfer: true,
                 dir_missing: false,
+                empty_ok: false,
             },
         );
         actor.held_departing.push(DoLeaseEntry {
@@ -15711,6 +16115,7 @@ sleep 10
         // Even if the retry service runs before another install, the
         // desired class must never upload from its live dir.
         actor.service_departing_snapshots();
+        flush_departing_snap_done(&mut actor).await;
         assert!(
             plc.snapshot_ref(&desired_scope).unwrap().is_none(),
             "no Final snapshot may be uploaded for a still-desired class"
