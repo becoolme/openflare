@@ -555,7 +555,8 @@ pub struct KvrocksConfig {
     pub disable_read_retry: bool,
     /// Background expired-index sweep interval. `0` disables the
     /// sweeper (expired index members are then only reclaimed when a
-    /// `list` happens to walk over them). Default 60 s.
+    /// `list` happens to walk over them); a nonzero value must be at
+    /// least 1000 ms. Default 60 s.
     #[serde(default = "default_kv_sweep_interval_ms")]
     pub sweep_interval_ms: u64,
     /// Expired index members reclaimed per namespace index per sweep
@@ -581,7 +582,8 @@ pub struct FsKvConfig {
     pub dir: PathBuf,
     /// Background expired-entry sweep interval. `0` disables the
     /// sweeper (expired entries are then only reclaimed when a `get`
-    /// encounters them). Default 60 s.
+    /// encounters them); a nonzero value must be at least 1000 ms.
+    /// Default 60 s.
     #[serde(default = "default_kv_sweep_interval_ms")]
     pub sweep_interval_ms: u64,
     /// Expired entries reclaimed per namespace per sweep pass. Larger
@@ -640,7 +642,9 @@ pub struct FsR2Config {
     /// it (default 7 days, matching upstream R2).
     #[serde(default = "default_mp_staging_ttl_ms")]
     pub staging_ttl_ms: i64,
-    /// Background staging-GC sweep interval (default 10 min).
+    /// Background staging-GC sweep interval (default 10 min). `0`
+    /// disables the sweeper; a nonzero value must be at least 1000 ms
+    /// so a tiny interval cannot busy-loop full-tree sweeps.
     #[serde(default = "default_mp_gc_interval_ms")]
     pub staging_gc_interval_ms: u64,
     /// Per-tenant (cross-bucket) staged-bytes ceiling enforced at
@@ -748,6 +752,21 @@ fn default_s3_max_object_bytes_cap() -> u64 {
 }
 fn default_conditional_writes() -> bool {
     true
+}
+
+/// Validate a background sweep/GC interval: `0` is the documented
+/// disable value, and any enabled interval must be at least 1000 ms;
+/// a 1-999 ms pass would saturate the shared blocking pool with
+/// back-to-back full sweeps.
+fn validate_sweep_interval<F>(value: u64, field: &'static str, err: F) -> Result<(), ConfigError>
+where
+    F: Fn(&'static str) -> Result<(), ConfigError>,
+{
+    if value != 0 && value < 1_000 {
+        err(field)
+    } else {
+        Ok(())
+    }
 }
 
 impl ProviderConfig {
@@ -889,6 +908,7 @@ impl ProviderConfig {
             // A zero batch would make the background sweep a no-op that
             // still costs a pass per namespace per interval.
             ensure_range!(fs.sweep_batch, "kv.sweepBatch", 1, 100_000, err);
+            validate_sweep_interval(fs.sweep_interval_ms, "kv.sweepIntervalMs", err)?;
         }
         if let Some(vx) = &self.vectorize {
             ensure_range!(
@@ -912,6 +932,7 @@ impl ProviderConfig {
             // A zero batch would make the background sweep a no-op that
             // still costs a pass per index per interval.
             ensure_range!(k.sweep_batch, "kvrocks.sweepBatch", 1, 100_000, err);
+            validate_sweep_interval(k.sweep_interval_ms, "kvrocks.sweepIntervalMs", err)?;
         }
         if let Some(r2) = &self.r2 {
             ensure_range!(
@@ -921,6 +942,7 @@ impl ProviderConfig {
                 of_securefs::limits::TTL_MS_MAX,
                 err
             );
+            validate_sweep_interval(r2.staging_gc_interval_ms, "r2.stagingGcIntervalMs", err)?;
         }
         if let Some(sql) = &self.of_sql {
             ensure_timeout_ms!(sql.timeout_ms, "ofSql.timeoutMs", err);

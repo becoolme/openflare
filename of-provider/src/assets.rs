@@ -738,6 +738,13 @@ pub struct AssetStore {
     route_cache: std::sync::Arc<
         std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<RoutesConfig>>>,
     >,
+    /// Verified manifest per (tenant, manifest digest), same policy.
+    /// The filename IS the verified sha256 of the bytes, so a cache
+    /// hit needs no re-read, re-hash, or re-validation; only a miss
+    /// pays the full read + verify + parse path.
+    manifest_cache: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<AssetManifest>>>,
+    >,
 }
 
 fn is_lower_hex(value: &str, bytes: usize) -> bool {
@@ -777,6 +784,9 @@ impl AssetStore {
             route_cache: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
+            manifest_cache: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         })
     }
 
@@ -809,6 +819,19 @@ impl AssetStore {
         let Some(path) = self.manifest_path(tenant, digest) else {
             return Err("manifest digest malformed".into());
         };
+        // Cache hit: the entry was verified against this exact digest
+        // on the miss that stored it (the filename is the sha256 of
+        // the verified bytes), so no re-read/re-hash/re-parse is due.
+        let key = format!("{tenant}:{digest}");
+        {
+            let cache = self
+                .manifest_cache
+                .lock()
+                .map_err(|_| "manifest cache poisoned".to_string())?;
+            if let Some(hit) = cache.get(&key) {
+                return Ok(Some(hit.as_ref().clone()));
+            }
+        }
         // Open once and read at most cap+1 bytes through the handle:
         // an oversized/growing store file is rejected on length
         // without ever being loaded whole into memory.
@@ -847,7 +870,18 @@ impl AssetStore {
                 return Err("manifest entry invalid".into());
             }
         }
-        Ok(Some(manifest))
+        let cached = std::sync::Arc::new(manifest);
+        {
+            let mut cache = self
+                .manifest_cache
+                .lock()
+                .map_err(|_| "manifest cache poisoned".to_string())?;
+            if cache.len() >= 64 {
+                cache.clear();
+            }
+            cache.insert(key, cached.clone());
+        }
+        Ok(Some(cached.as_ref().clone()))
     }
 
     /// Read + verify one object. `expect` is the manifest-declared
@@ -1132,6 +1166,12 @@ impl AssetStore {
                     match older_than_grace(&e.path()) {
                         Some(true) => {
                             if std::fs::remove_file(e.path()).is_ok() {
+                                // A cached copy would keep answering for a
+                                // manifest that is gone, so a later reference
+                                // to this digest would skip the not-found path.
+                                if let Ok(mut cache) = self.manifest_cache.lock() {
+                                    cache.remove(&format!("{tenant}:{digest}"));
+                                }
                                 out.manifests_deleted += 1;
                                 budget -= 1;
                             } else {
@@ -2078,6 +2118,10 @@ mod gc_sweep_tests {
             .put_manifest_verified(t, &dead_man_d, dead_man_json.as_bytes())
             .unwrap();
 
+        // Warm the manifest cache so the sweep must evict the entry it
+        // deletes rather than leave a stale hit behind.
+        assert!(store.manifest(t, &dead_man_d).unwrap().is_some());
+
         let rep = store.gc_sweep(&keep(t, &[&man_d]), ZERO, 256);
         assert_eq!(rep.manifests_deleted, 1);
         assert_eq!(rep.objects_deleted, 1);
@@ -2723,6 +2767,46 @@ mod bounded_read_tests {
             .unwrap()
             .expect("at-cap manifest");
         assert!(manifest.files.is_empty());
+    }
+
+    /// Regression (#948): a verified manifest is cached by digest —
+    /// once read successfully, later requests for the same digest are
+    /// served from cache without re-reading (or re-verifying) the
+    /// store file, instead of repeating disk IO + sha256 + parse +
+    /// per-entry validation on every asset request.
+    #[test]
+    fn verified_manifest_is_served_from_cache_by_digest() {
+        let tmp = TempDir::new("cache");
+        let store = AssetStore::open(&tmp.0).unwrap();
+        let tenant = "team-1";
+        let obj_digest = sha256_hex(b"abc");
+        let manifest_json = format!(
+            r#"{{"schemaVersion":1,"htmlHandling":"none","notFoundHandling":"none","files":[{{"path":"/a.txt","sha256":"{obj_digest}","size":3,"mime":"text/plain"}}]}}"#
+        );
+        let digest = sha256_hex(manifest_json.as_bytes());
+        store
+            .put_manifest_verified(tenant, &digest, manifest_json.as_bytes())
+            .unwrap();
+
+        let first = store
+            .manifest(tenant, &digest)
+            .unwrap()
+            .expect("manifest present on first read");
+        assert_eq!(first.files.len(), 1);
+
+        // Remove the store file: a cache hit still serves the verified
+        // manifest for this digest; a re-read would find nothing.
+        let path = store.manifest_path(tenant, &digest).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let second = store
+            .manifest(tenant, &digest)
+            .unwrap()
+            .expect("manifest served from cache after store file removal");
+        assert_eq!(second.files, first.files);
+
+        // A different tenant/digest with no cache entry and no file is
+        // still absent — the cache never invents manifests.
+        assert!(store.manifest(tenant, &"b".repeat(64)).unwrap().is_none());
     }
 
     /// An object file larger than the manifest-declared size is

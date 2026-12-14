@@ -18,7 +18,7 @@ graceVersions = 1
 
 [kvrocks]
 urlEnv = "OF_KVROCKS_URL"                               # credentials come via env, not written into the config
-# sweepIntervalMs = 60000                               # expired index members reaped per pass; 0 disables the sweep
+# sweepIntervalMs = 60000                               # expired index members reaped per pass; 0 disables the sweep, nonzero must be >= 1000
 # sweepBatch = 1024                                     # max expired members reaped per namespace index per pass
 
 [s3]

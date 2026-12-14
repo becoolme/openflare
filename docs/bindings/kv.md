@@ -55,7 +55,8 @@ whose index was deleted) is re-indexed on the next `list`, and that
 rebuild cost is paid once. An index stamped by a newer release's schema
 is refused rather than misread; delete the `.index` file to have it
 rebuilt. Expired entries are reclaimed by a background sweep
-(`[kv] sweepIntervalMs`, default 60000; `0` disables it) that removes at
+(`[kv] sweepIntervalMs`, default 60000; `0` disables it, and any
+nonzero value must be at least 1000) that removes at
 most `sweepBatch` expired entries per namespace per pass (default
 1024), so a namespace full of expired keys drains over several passes
 instead of blocking one request. A `list` that finds an expired entry
@@ -76,7 +77,8 @@ lexicographic index for `list` (all members score `0`) and an expiry
 index whose score is the key's absolute expiry in milliseconds.
 Persistent keys have no expiry-index member, and writes update both
 sets in the same transaction as the value hash. A background sweep
-(`[kvrocks] sweepIntervalMs`, default 60000; `0` disables it) walks the
+(`[kvrocks] sweepIntervalMs`, default 60000; `0` disables it, and any
+nonzero value must be at least 1000) walks the
 indexes and removes at most `sweepBatch` expired members per namespace
 index per pass (default 1024). It also advances a bounded migration scan for
 namespaces written by older releases, which had no expiry index: live

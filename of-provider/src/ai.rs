@@ -405,6 +405,13 @@ pub fn sse_translate(mut upstream: ByteStream, idle: Duration) -> ByteStream {
         let mut buf: Vec<u8> = Vec::with_capacity(4096);
         let mut terminated = false;
         while !terminated {
+            // Downstream drop cancels upstream even when recent lines
+            // produced no output to send (the send below is the only
+            // other closed-channel observation, and it is skipped
+            // whenever `out` stays empty).
+            if tx.is_closed() {
+                return;
+            }
             let item = match tokio::time::timeout(idle, stream_next(&mut upstream)).await {
                 Ok(item) => item,
                 Err(_) => {
@@ -451,6 +458,10 @@ pub fn sse_translate(mut upstream: ByteStream, idle: Duration) -> ByteStream {
             if buf.len() > AI_SSE_LINE_MAX_BYTES {
                 tracing::warn!("ai upstream sse line overrun — terminating stream");
                 break;
+            }
+            if tx.is_closed() {
+                // Downstream went away — cancel upstream.
+                return;
             }
             if !out.is_empty() && tx.send(Ok(bytes::Bytes::from(out))).await.is_err() {
                 // Downstream went away — cancel upstream.

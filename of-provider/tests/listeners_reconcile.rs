@@ -333,6 +333,26 @@ async fn reconcile_binds_tenants_once_registered() {
     set.shutdown_all().await;
 }
 
+/// Regression (#964): one tenant's initial bind failure must not
+/// crash-loop the whole provider while other tenants bound fine.
+/// Fatal only when tenants were wanted, at least one bind failed,
+/// and nothing bound at all.
+#[test]
+fn startup_bind_failure_is_fatal_only_when_nothing_bound() {
+    use of_provider::listeners::startup_failure_is_fatal;
+
+    // No tenants wanted (standby / all withheld): never fatal.
+    assert!(!startup_failure_is_fatal(0, 0, 0));
+    // Everything bound: never fatal.
+    assert!(!startup_failure_is_fatal(3, 3, 0));
+    // One tenant failed but others serve: keep serving, retry on reload.
+    assert!(!startup_failure_is_fatal(3, 2, 1));
+    assert!(!startup_failure_is_fatal(2, 1, 1));
+    // Wanted tenants, every bind failed: fatal (serve nobody).
+    assert!(startup_failure_is_fatal(1, 0, 1));
+    assert!(startup_failure_is_fatal(3, 0, 3));
+}
+
 /// Spawn a trivial listener that stays up until shutdown fires —
 /// records nothing (the `spawned` log is written by the caller's
 /// wrapper), returns the same shape `reconcile` expects.

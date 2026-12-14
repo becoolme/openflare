@@ -82,6 +82,67 @@ fn reload_keeps_previous_on_corrupt_file() {
         .is_err());
 }
 
+/// Regression (#882): an unchanged snapshot reloaded on the next tick
+/// must not rebuild the tenant views — the serving `Arc<TenantView>`
+/// is the identical allocation, so authorizations never queue behind
+/// a redundant rebuild under the state lock.
+#[test]
+fn unchanged_snapshot_reload_reuses_serving_views() {
+    let dir = TestDir::new();
+    let path = dir.path().join("desired.bin");
+    let fixture = fixture();
+    let payload = desired(
+        5,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &payload, 5);
+    let store = file_store(&path, &fixture);
+    store.reload(test_now()).unwrap();
+    let first = store.tenant_view(TENANT, test_now()).unwrap();
+
+    assert_eq!(store.reload(test_now()).unwrap(), 5);
+    let second = store.tenant_view(TENANT, test_now()).unwrap();
+    assert!(
+        std::sync::Arc::ptr_eq(&first, &second),
+        "unchanged snapshot rebuilt its tenant views"
+    );
+}
+
+/// Regression (#883): the reload read is capped at
+/// MAX_SNAPSHOT_BYTES + 1, so an oversized file is rejected on length
+/// (Io/InvalidData) before verification ever sees it — and the last
+/// good snapshot keeps serving.
+#[test]
+fn oversized_snapshot_file_is_rejected_on_length_and_keeps_previous() {
+    use of_provider::desired_file::FileLoadError;
+
+    let dir = TestDir::new();
+    let path = dir.path().join("desired.bin");
+    let fixture = fixture();
+    let payload = desired(
+        5,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &payload, 5);
+    let store = file_store(&path, &fixture);
+    store.reload(test_now()).unwrap();
+
+    let oversized = vec![b'x'; snapshot_protocol::envelope::MAX_SNAPSHOT_BYTES + 1];
+    std::fs::write(&path, &oversized).unwrap();
+    let err = store.reload(test_now()).unwrap_err();
+    assert!(
+        matches!(err, FileLoadError::Io(ref e) if e.kind() == std::io::ErrorKind::InvalidData),
+        "oversized file must fail on length before verification: {err:?}"
+    );
+    assert!(store.tenant_view(TENANT, test_now()).is_ok());
+}
+
 #[tokio::test]
 async fn reload_task_reloads_then_exits_on_shutdown() {
     let dir = TestDir::new();

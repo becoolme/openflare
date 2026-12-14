@@ -317,6 +317,69 @@ async fn sse_translate_stream_end_to_end() {
     assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
 }
 
+/// Regression (#868): when every upstream line yields no translated
+/// output (dropped `event:` fields, unparseable data, empty deltas),
+/// the producer used to never attempt a send and thus never observe
+/// the downstream drop — it kept consuming upstream until upstream
+/// ended. Dropping the downstream stream must stop upstream polling.
+#[tokio::test]
+async fn sse_translate_stops_consuming_upstream_after_downstream_drop_on_no_output_lines() {
+    use futures_core::Stream;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct EndlessNoOutput {
+        polls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        // Yield Pending on alternate polls: a stream that is always
+        // Ready would spin the producer without ever yielding to the
+        // (current-thread) executor, starving the test task that drops
+        // the downstream side. Real network streams go Pending between
+        // chunks.
+        yielded: bool,
+    }
+    impl Stream for EndlessNoOutput {
+        type Item = Result<bytes::Bytes, AiStreamError>;
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.yielded {
+                self.yielded = false;
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            self.yielded = true;
+            // `event:` lines are dropped by the translator, so `out`
+            // stays empty and no send is ever attempted.
+            Poll::Ready(Some(Ok(bytes::Bytes::from_static(b"event: ping\n"))))
+        }
+    }
+
+    let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let upstream: ByteStream = Box::pin(EndlessNoOutput {
+        polls: polls.clone(),
+        yielded: false,
+    });
+    let out = sse_translate(upstream, Duration::from_secs(5));
+    // Let the producer consume some no-output lines, then drop the
+    // downstream side (tenant disconnect).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        polls.load(std::sync::atomic::Ordering::SeqCst) > 0,
+        "producer should be consuming upstream before the drop"
+    );
+    drop(out);
+
+    // Once the drop is observed, upstream polling must stop (at most a
+    // couple of in-flight polls may land after the snapshot).
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let settled = polls.load(std::sync::atomic::Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let later = polls.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        later < settled + 10,
+        "producer kept consuming upstream after downstream drop: {settled} -> {later}"
+    );
+}
+
 // ---- catalog ----
 
 #[test]
