@@ -185,7 +185,11 @@ impl TenantState {
             (Self::CircuitOpen, Transition::CooldownEnd) => Self::Starting,
             (Self::CircuitOpen, Transition::LaunchFailed) => Self::CircuitOpen,
             (
-                Self::Ready | Self::Starting | Self::Crashed | Self::CircuitOpen,
+                Self::Ready
+                | Self::Starting
+                | Self::Crashed
+                | Self::CircuitOpen
+                | Self::SwitchFailed,
                 Transition::BeginDrain,
             ) => Self::Draining,
             (Self::Ready, Transition::HibernateBegin) => Self::Hibernating,
@@ -261,6 +265,10 @@ mod tests {
             (CircuitOpen, LaunchFailed, CircuitOpen),
             (TenantState::Ready, BeginDrain, Draining),
             (Starting, BeginDrain, Draining),
+            // A tenant latched SwitchFailed must still be able to
+            // drain (removal / shutdown) — without this edge it could
+            // never reach Stopped.
+            (TenantState::SwitchFailed, BeginDrain, Draining),
             (Draining, Drained, Stopped),
         ];
         for (from, event, want) in cases {
