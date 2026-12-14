@@ -43,10 +43,16 @@ const PLATFORM_PREFIX: &str = "x-openflare-";
 /// Deadline for opening the ingress socket and completing the HTTP/1.1
 /// handshake with of-host.
 const INGRESS_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// Deadline for the Worker to return a response head once the request has
+/// Backstop for the Worker to return a response head once the request has
 /// been sent. A wedged dispatch otherwise holds the downstream connection and
 /// its connection-budget permit for as long as the container waits.
-const INGRESS_HEAD_TIMEOUT: Duration = Duration::from_secs(30);
+///
+/// of-host already answers 504 at its own `ingress.requestTimeoutMs`, which
+/// operators may raise to 300 s and which also covers the container streaming
+/// its request body. This deadline sits above that cap so of-host's configured
+/// timeout always decides first and the gateway only cuts a dispatch that
+/// of-host itself failed to end.
+const INGRESS_HEAD_TIMEOUT: Duration = Duration::from_secs(330);
 /// Longest silence allowed between response body frames. A Worker that stops
 /// producing mid-body would otherwise pin the downstream connection forever.
 const BODY_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -348,16 +354,10 @@ impl HttpBody for IdleTimeoutBody {
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        if this.idle.as_mut().poll(cx).is_ready() {
-            tracing::warn!(
-                network = %this.network,
-                idle = ?this.idle_for,
-                "worker ingress response body stalled; aborting"
-            );
-            return Poll::Ready(Some(Err(Box::new(BodyIdleTimeout {
-                idle_for: this.idle_for,
-            }))));
-        }
+        // Poll the upstream first: hyper stops polling the body while the
+        // container is slow to read, so the timer may have elapsed without
+        // the Worker ever going quiet. Only a Worker with nothing to send
+        // when asked counts as idle.
         match Pin::new(&mut this.inner).poll_frame(cx) {
             Poll::Ready(Some(Ok(frame))) => {
                 this.idle
@@ -367,7 +367,19 @@ impl HttpBody for IdleTimeoutBody {
             }
             Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(into_body_error(error)))),
             Poll::Ready(None) => Poll::Ready(None),
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                if this.idle.as_mut().poll(cx).is_ready() {
+                    tracing::warn!(
+                        network = %this.network,
+                        idle = ?this.idle_for,
+                        "worker ingress response body stalled; aborting"
+                    );
+                    return Poll::Ready(Some(Err(Box::new(BodyIdleTimeout {
+                        idle_for: this.idle_for,
+                    }))));
+                }
+                Poll::Pending
+            }
         }
     }
 
@@ -633,6 +645,52 @@ mod tests {
             error.downcast_ref::<BodyIdleTimeout>().is_some(),
             "idle timeout error, got {error}"
         );
+        held.abort();
+    }
+
+    #[tokio::test]
+    async fn slow_reader_does_not_trip_the_idle_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        // The Worker sends the whole body at once; the container is the one
+        // that pauses between frames.
+        let held = ingress(dir.path(), |mut stream| async move {
+            read_request_head(&mut stream).await;
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n\
+                      5\r\nhello\r\n5\r\nworld\r\n0\r\n\r\n",
+                )
+                .await
+                .unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        })
+        .await;
+
+        let response = tokio::time::timeout(
+            Duration::from_secs(2),
+            handle_with(
+                Some(net()),
+                dir.path(),
+                Ipv4Addr::new(10, 200, 0, 2),
+                request(),
+                short(),
+            ),
+        )
+        .await
+        .expect("the response head must arrive")
+        .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&first[..], b"hello");
+        // Stay away longer than the idle window before asking again.
+        tokio::time::sleep(short().body_idle * 3).await;
+        let rest = tokio::time::timeout(Duration::from_secs(2), body.collect())
+            .await
+            .expect("buffered frames must still be delivered")
+            .expect("a slow reader is not an idle upstream")
+            .to_bytes();
+        assert_eq!(&rest[..], b"world");
         held.abort();
     }
 
