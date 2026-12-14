@@ -3685,23 +3685,45 @@ impl EngineRegistry {
             key: key.clone(),
             slot: slot.clone(),
         };
-        // Give each victim one bounded final timeline flush before closing it.
-        // The entries exist only in memory, so simply dropping the engine would
-        // make routine cache eviction lose time-based restore history even
-        // though the commit path itself is durable. All victims share one
-        // deadline: eviction must not serialize a store outage multiplied by
-        // the cache size into the cold open.
-        if !evicted.is_empty() {
-            let flush_deadline = Instant::now() + EVICTION_TIMELINE_FLUSH_BUDGET;
-            for (_, engine) in &evicted {
-                let mut inner = engine.inner.lock().unwrap_or_else(|e| e.into_inner());
-                engine.flush_timeline_impl(&mut inner, Some(flush_deadline), true);
+        // Take each victim's in-memory timeline tail before dropping it. The
+        // upload itself happens after the engine is closed: holding the SQLite
+        // lock fd across a store round trip could make an immediate reopen of
+        // the evicted database fail on its own predecessor. Taking the Vec is
+        // intentional -- this is the engine's final chance to flush it.
+        let mut timeline_tails = Vec::new();
+        for (key, engine) in &evicted {
+            let mut inner = engine.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.timeline.is_empty() {
+                continue;
+            }
+            if let Some(slot) = inner.persist.as_ref() {
+                timeline_tails.push((
+                    key.1.clone(),
+                    slot.persister.clone(),
+                    std::mem::take(&mut inner.timeline),
+                ));
+            } else {
+                inner.timeline.clear();
             }
         }
         // SQLite close and lock-file release can touch the filesystem. Keep
         // them outside the registry critical section (the detach decision was
         // already made atomically inside it).
         drop(evicted);
+        if !timeline_tails.is_empty() {
+            let flush_deadline = Instant::now() + EVICTION_TIMELINE_FLUSH_BUDGET;
+            for (database_id, persister, entries) in timeline_tails {
+                if Instant::now() >= flush_deadline {
+                    break;
+                }
+                if let Err(e) =
+                    persister.upload_timeline_until(&database_id, &entries, Some(flush_deadline))
+                {
+                    tracing::warn!(db = %database_id, error = %e,
+                        "evicted engine timeline flush failed; dropping the tail");
+                }
+            }
+        }
         let opened = self.open_claimed(kind, database_id);
         let result = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());

@@ -827,7 +827,6 @@ async fn coverage_is_per_subscription() {
     assert_eq!(a3.records[0].content, b"r3");
 }
 
-
 #[tokio::test]
 async fn reap_chunks_large_backlogs_and_cleans_coverage() {
     let tmp = TempDir::new().unwrap();

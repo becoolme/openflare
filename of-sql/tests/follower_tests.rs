@@ -559,7 +559,6 @@ fn promote_resumes_local_adoption_after_a_crash_between_cas_and_install() {
     assert_eq!(count(&f), 1);
 }
 
-
 #[test]
 fn promote_reuses_an_identical_snapshot_already_uploaded() {
     let tmp = tempfile::tempdir().unwrap();

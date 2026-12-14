@@ -549,9 +549,6 @@ impl Persister {
         Ok(of_objstore::block_on_store(self.store.get(key))?)
     }
     /// Unconditional put (timeline chunks / snapshot metadata: immutable-by-content, safe to rewrite).
-    fn store_put(&self, key: &str, body: &[u8]) -> Result<(), PersistError> {
-        self.store_put_dl(key, body, None)
-    }
     fn store_put_dl(
         &self,
         key: &str,
@@ -1323,7 +1320,7 @@ impl Persister {
         let bytes = serde_json::to_vec(&meta)
             .map_err(|e| PersistError::Corrupt(format!("snapshot meta json: {e}")))?;
         let meta_key = seg::snap_meta_key(self.kind, database_id, epoch, lsn);
-        if let Err(e) = self.store_put(&meta_key, &bytes) {
+        if let Err(e) = self.store_put_dl(&meta_key, &bytes, dl) {
             if require_meta {
                 return Err(e);
             }
@@ -2572,7 +2569,7 @@ fn prune_promote_backups(dir: &Path) {
         if name.starts_with("db.sqlite.promote-backup-") {
             if let Err(e) = std::fs::remove_file(entry.path()) {
                 tracing::warn!(file = %entry.path().display(), error = %e,
-                    "promotion backup cleanup failed (retried on the next adoption)");
+                    "promotion backup cleanup failed (retried on the next adoption or trusted claim)");
             }
         }
     }

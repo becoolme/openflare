@@ -99,6 +99,7 @@ struct TimelineFailStore {
     inner: Arc<MemoryStore>,
     fail: Arc<AtomicBool>,
     timeline_puts: Arc<AtomicUsize>,
+    delay: Option<Duration>,
 }
 
 #[async_trait::async_trait]
@@ -123,6 +124,9 @@ impl ObjectStore for TimelineFailStore {
     async fn put(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {
         if key.contains("/timeline/") {
             self.timeline_puts.fetch_add(1, Ordering::SeqCst);
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
             if self.fail.load(Ordering::SeqCst) {
                 return Err(StoreError::unavailable(
                     true,
@@ -149,6 +153,42 @@ impl ObjectStore for TimelineFailStore {
 }
 
 #[test]
+fn timeline_upload_respects_the_caller_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let timeline_puts = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(TimelineFailStore {
+        inner: mem,
+        fail: Arc::new(AtomicBool::new(false)),
+        timeline_puts,
+        delay: Some(Duration::from_secs(5)),
+    });
+    let store: Arc<dyn ObjectStore> = probe;
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store, clock, root, 0);
+    let entries = vec![of_sql::timeline::TimelineEntry {
+        lsn: 1,
+        epoch: 1,
+        committed_at_ms: 1_000_000,
+    }];
+
+    let started = Instant::now();
+    let err = p
+        .upload_timeline_until(
+            DB,
+            &entries,
+            Some(started + Duration::from_millis(100)),
+        )
+        .unwrap_err();
+    assert!(of_sql::persist::is_deadline(&err), "{err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "deadline did not cut the timeline upload"
+    );
+}
+
+#[test]
 fn failed_timeline_flush_backs_off_instead_of_taxing_every_commit() {
     let tmp = tempfile::tempdir().unwrap();
     let mem = Arc::new(MemoryStore::new());
@@ -158,6 +198,7 @@ fn failed_timeline_flush_backs_off_instead_of_taxing_every_commit() {
         inner: mem,
         fail: fail.clone(),
         timeline_puts: timeline_puts.clone(),
+        delay: None,
     });
     let store: Arc<dyn ObjectStore> = probe;
     let clock = Arc::new(TestClock::new(1_000_000));
@@ -213,6 +254,7 @@ fn engine_eviction_flushes_the_buffered_timeline_tail() {
         inner: mem,
         fail,
         timeline_puts: timeline_puts.clone(),
+        delay: None,
     });
     let store: Arc<dyn ObjectStore> = probe;
     let clock = Arc::new(TestClock::new(1_000_000));
@@ -247,6 +289,7 @@ fn lease_release_forces_one_final_timeline_flush_despite_backoff() {
         inner: mem,
         fail,
         timeline_puts: timeline_puts.clone(),
+        delay: None,
     });
     let store: Arc<dyn ObjectStore> = probe;
     let clock = Arc::new(TestClock::new(1_000_000));
