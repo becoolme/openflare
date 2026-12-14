@@ -790,6 +790,10 @@ pub async fn wfops_tick(
     let mut acks = Vec::with_capacity(ops.len());
     let mut done_ids: Vec<String> = Vec::with_capacity(ops.len());
     let mut done_dbs: Vec<(String, String)> = Vec::with_capacity(ops.len());
+    // Databases whose D1 long op could not spawn this page (cap
+    // saturated): later D1 ops for them defer too, so a short op never
+    // runs ahead of an earlier long op for the same database.
+    let mut deferred_dbs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for op in &ops {
         if seen.contains_key(&op.id) {
             continue;
@@ -825,6 +829,9 @@ pub async fn wfops_tick(
                 && !crate::d1ops::is_d1_long_kind(&op.kind)
                 && d1_long_ops.db_inflight(&op.resource_key)
             {
+                continue;
+            }
+            if crate::d1ops::is_d1_kind(&op.kind) && deferred_dbs.contains(&op.resource_key) {
                 continue;
             }
             // W4-r2: same-database cross-channel ordering — while a
@@ -864,6 +871,8 @@ pub async fn wfops_tick(
                             };
                             if d1_long_ops.try_spawn(d, &dop) {
                                 order.block(&op.resource_key, &op.id, op.expires_at);
+                            } else {
+                                deferred_dbs.insert(op.resource_key.clone());
                             }
                             continue;
                         }

@@ -1533,6 +1533,10 @@ pub async fn ops_tick(
     let mut acks = Vec::with_capacity(ops.len());
     let mut done_ids: Vec<String> = Vec::with_capacity(ops.len());
     let mut done_dbs: Vec<(String, String)> = Vec::with_capacity(ops.len());
+    // Databases whose long op could not spawn this page (cap
+    // saturated): every later op for them defers too, so a short op
+    // never runs ahead of an earlier long op for the same database.
+    let mut deferred_dbs: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
     for op in &ops {
         if seen.contains_key(&op.id) {
             continue;
@@ -1546,14 +1550,20 @@ pub async fn ops_tick(
         // lands via the completion drain at the top of a later tick.
         // Any other op for the same database defers behind it
         // (per-database order); other databases are unaffected.
-        if long_ops.is_inflight(&op.id) || long_ops.db_inflight(&op.database_id) {
+        if long_ops.is_inflight(&op.id)
+            || long_ops.db_inflight(&op.database_id)
+            || deferred_dbs.contains(&op.database_id)
+        {
             continue;
         }
         if executed.get(&op.id).is_none() && op.kind.is_long_poll() {
             // Spawn and move on: the serial loop stays free for the
             // short ops queued behind this one in the same page.
-            // (Cap saturated → try_spawn false → stays pending.)
-            let _ = long_ops.try_spawn(exec, op);
+            // (Cap saturated → try_spawn false → stays pending, and
+            // the rest of this database's ops defer behind it.)
+            if !long_ops.try_spawn(exec, op) {
+                deferred_dbs.insert(op.database_id.clone());
+            }
             continue;
         }
         let ack = if let Some(rec) = executed.get(&op.id) {
@@ -3479,6 +3489,80 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(!tracker.is_inflight("tt-1"));
         assert!(!guard.is_blocked(&db_a), "released after completion acks");
+    }
+
+    #[tokio::test]
+    async fn saturated_long_op_cap_keeps_same_db_order() {
+        // Four long ops fill the cap; a fifth for db_a cannot spawn and
+        // stays pending. The later EXECUTE for db_a must defer behind
+        // it (never run ahead of an earlier same-db long op), while an
+        // EXECUTE for another database still runs.
+        let db_a = "a".repeat(26);
+        let db_b = "b".repeat(26);
+        let mut list: Vec<serde_json::Value> = (0..D1_LONG_OP_CONCURRENCY)
+            .map(|i| {
+                serde_json::json!({"id":format!("tt-{i}"),"seq":i as i64 + 1,
+                    "kind":"TIME_TRAVEL","databaseId":format!("{i}").repeat(26),
+                    "payload":{"atMs":1700000000},"expiresAt":9999999999i64})
+            })
+            .collect();
+        let base_seq = D1_LONG_OP_CONCURRENCY as i64;
+        let tail = serde_json::json!([
+            {"id":"tt-a","seq":base_seq + 1,"kind":"TIME_TRAVEL","databaseId":db_a,
+             "payload":{"atMs":1700000000},"expiresAt":9999999999i64},
+            {"id":"ex-a","seq":base_seq + 2,"kind":"EXECUTE","databaseId":db_a,
+             "payload":{"sql":"select 1"},"expiresAt":9999999999i64},
+            {"id":"ex-b","seq":base_seq + 3,"kind":"EXECUTE","databaseId":db_b,
+             "payload":{"sql":"select 1"},"expiresAt":9999999999i64}
+        ]);
+        list.extend(tail.as_array().unwrap().iter().cloned());
+        let ops = serde_json::json!({"data": {"ops": list}}).to_string();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ack_seqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, _h) =
+            stub_d1_plane_long_op(ops, hits.clone(), ack_seqs.clone(), polls.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: base.clone(),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 5,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let src =
+            HttpD1OpsSource::new(&base, "cell-1", "t".into(), Duration::from_secs(5)).unwrap();
+        let sink =
+            HttpD1OpsAckSink::new(&base, "cell-1", "t".into(), Duration::from_secs(5)).unwrap();
+        let mut seen = SeenSet::default();
+        let mut executed = crate::execset::ExecutedSet::memory();
+        let guard = D1OrderGuard::default();
+        let mut tracker = D1LongOpTracker::default();
+
+        let n = ops_tick(
+            &src,
+            &sink,
+            &exec,
+            &mut seen,
+            &mut executed,
+            &guard,
+            &mut tracker,
+            16,
+        )
+        .await
+        .unwrap();
+        assert_eq!(n, 1, "only the other-db EXECUTE acks");
+        assert_eq!(*ack_seqs.lock().unwrap(), vec![vec![base_seq + 3]]);
+        assert_eq!(
+            hits.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the same-db EXECUTE must not run ahead of the unspawned long op"
+        );
+        assert!(!tracker.is_inflight("tt-a"), "cap saturated: not spawned");
+        assert!(executed.get("ex-a").is_none());
     }
 
     #[tokio::test]

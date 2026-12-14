@@ -178,10 +178,24 @@ impl AutoFailover {
                 }
                 Err(e) => {
                     crate::metrics::d1_auto("promote_failed");
+                    // Bound the retry to one cooldown window: a report
+                    // the control plane keeps rejecting (e.g. a stale
+                    // epoch after a manual promotion) must not wedge
+                    // this database's failover forever. After the
+                    // window the normal probe/cooldown/threshold path
+                    // resumes and may promote and report afresh.
+                    let cooldown = Duration::from_secs(self.cfg.cooldown_secs);
+                    let expired = self
+                        .last_promote
+                        .is_none_or(|at| now.saturating_duration_since(at) >= cooldown);
+                    if expired {
+                        self.pending_report = None;
+                    }
                     tracing::error!(
                         db = %self.cfg.database_id,
                         epoch = pending.epoch,
                         error = %e,
+                        gave_up = expired,
                         "d1 auto-failover pending writer report retry failed"
                     );
                     AutoOutcome::PromoteFailed
@@ -532,6 +546,36 @@ mod tests {
             auto.tick(&d, now + Duration::from_secs(4)).await,
             AutoOutcome::Cooling
         );
+    }
+
+    #[tokio::test]
+    async fn rejected_report_gives_up_after_one_cooldown() {
+        // A report the control plane keeps rejecting must not wedge
+        // failover: after one cooldown window the pending report is
+        // dropped and the probe/threshold path resumes.
+        let mut auto = AutoFailover::new(cfg());
+        let d = deps(false, true);
+        d.report_ok.store(false, Ordering::SeqCst);
+        let now = Instant::now();
+        auto.tick(&d, now).await; // failure 1
+        assert_eq!(
+            auto.tick(&d, now + Duration::from_secs(1)).await,
+            AutoOutcome::PromoteFailed
+        );
+        // Promoted at +1s, cooldown 30s: +31s is the last retry.
+        assert_eq!(
+            auto.tick(&d, now + Duration::from_secs(31)).await,
+            AutoOutcome::PromoteFailed
+        );
+        assert_eq!(d.reports.load(Ordering::SeqCst), 2);
+        // Pending dropped: the next tick probes again instead of
+        // re-posting the rejected report.
+        assert!(matches!(
+            auto.tick(&d, now + Duration::from_secs(32)).await,
+            AutoOutcome::Failed { consecutive: 1 }
+        ));
+        assert_eq!(d.reports.load(Ordering::SeqCst), 2);
+        assert_eq!(d.promotes.load(Ordering::SeqCst), 1);
     }
 
     #[test]
