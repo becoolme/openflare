@@ -262,6 +262,33 @@ fn is_config_path(path: &str) -> bool {
     path == "/_headers" || path == "/_redirects" || path == "/_routes.json"
 }
 
+/// Whether a manifest entry path is one the producer scan
+/// (`scan_assets_dir` in of-local) could have published. That scan
+/// skips dotfiles and never descends into dot-directories, so a forged
+/// manifest entry under `/.git/`, `/.of/` or any other dot-prefixed
+/// segment must fail closed here instead of being served to visitors.
+/// The one exception is a `.well-known/` directory (RFC 8615 well-known
+/// URIs are public by definition). The scan descends into `.well-known`
+/// at any depth (`/blog/.well-known/x` is published), so it is allowed
+/// as any non-final segment here too; rejecting a nested one would fail
+/// the whole manifest for a deploy the producer accepted. A file
+/// literally named `.well-known` is a dotfile like any other and stays
+/// rejected.
+///
+/// The caller first requires the path to equal its
+/// `normalize_asset_path` form, so segments here are already in
+/// decoded form.
+fn manifest_entry_path_allowed(path: &str) -> bool {
+    let mut segments = path.split('/').filter(|s| !s.is_empty()).peekable();
+    while let Some(segment) = segments.next() {
+        let well_known_dir = segment == ".well-known" && segments.peek().is_some();
+        if segment.starts_with('.') && !well_known_dir {
+            return false;
+        }
+    }
+    true
+}
+
 /// `assets.base_path` helpers — ports of workers-shared
 /// `asset-worker/src/utils/base-path.ts`. `base` is always canonical:
 /// `/` or an absolute pathname with leading AND trailing slashes.
@@ -807,8 +834,10 @@ impl AssetStore {
         // forged manifest must fail closed here even if upload
         // validation was bypassed.
         for file in &manifest.files {
-            if normalize_asset_path(&file.path).is_err()
-                || normalize_asset_path(&file.path).unwrap() != file.path
+            let normalized = normalize_asset_path(&file.path);
+            if normalized.is_err()
+                || normalized.unwrap() != file.path
+                || !manifest_entry_path_allowed(&file.path)
                 || !is_lower_hex(&file.sha256, 64)
                 || file.size > MAX_ASSET_OBJECT_BYTES
                 || file.mime.is_empty()
@@ -1827,7 +1856,7 @@ pub fn can_fetch(
 
 #[cfg(test)]
 mod normalize_tests {
-    use super::normalize_asset_path;
+    use super::{manifest_entry_path_allowed, normalize_asset_path};
 
     /// T31d/R4: per-segment percent decode before match (Miniflare
     /// decodePath parity) — encoded space/CJK resolve to decoded
@@ -1870,6 +1899,53 @@ mod normalize_tests {
         assert!(normalize_asset_path("/%5C").is_err());
         // Plain paths unchanged.
         assert_eq!(normalize_asset_path("/index.html").unwrap(), "/index.html");
+    }
+
+    /// Manifest revalidation mirrors the producer scan: dotfiles and
+    /// dot-directories are never published, except a `.well-known/`
+    /// directory (RFC 8615) at any depth. Dots inside a segment
+    /// (`v1.0`, `release-1.2.html`) are not dot-prefixed segments.
+    #[test]
+    fn manifest_entry_path_rejects_dot_segments_except_well_known_dirs() {
+        for allowed in [
+            "/",
+            "/index.html",
+            "/assets/app.js",
+            "/v1.0/index.html",
+            "/release-1.2.html",
+            "/a/b.",
+            "/.well-known/security.txt",
+            "/.well-known/acme-challenge/token",
+            "/.well-known/oauth-authorization-server",
+            "/foo/.well-known/bar",
+            "/blog/.well-known/acme-challenge/token",
+            "/.well-known/.well-known/x",
+        ] {
+            assert!(manifest_entry_path_allowed(allowed), "{allowed}");
+        }
+        for rejected in [
+            "/.git/config",
+            "/.git/objects/ab",
+            "/.of/keys/signing.seed",
+            "/.env",
+            "/.env.local",
+            "/.hidden",
+            "/foo/.git/config",
+            "/foo/.hidden/file",
+            "/.well-known/.git/config",
+            "/.well-known/.hidden",
+            "/.well-known",
+            "/.well-known/",
+            "/foo/.well-known",
+            "/foo/.well-known/.env",
+            "/.well-knownx/foo",
+            "/.WELL-KNOWN/foo",
+            "/.../x",
+            "/..foo/x",
+            "/a/.b/c",
+        ] {
+            assert!(!manifest_entry_path_allowed(rejected), "{rejected}");
+        }
     }
 }
 

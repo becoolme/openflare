@@ -1142,6 +1142,97 @@ async fn vectorize_expired_operation_deadline_refuses_before_dispatch() {
 }
 
 #[tokio::test]
+async fn vectorize_oversized_query_response_is_rejected_typed() {
+    const INDEX_ID: &str = "abcdefghijklmnopqrstuvwxyz";
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(VectorizeStore::new(dir.path().join("vx")).unwrap());
+    // 100 identical 1536-dimension rows whose JSON spellings are ~10
+    // bytes per float, so 100 returned rows are ~1.7 MiB serialized:
+    // over this service's 1 MiB dispatch budget, under the store's
+    // 8 MiB vectorize response budget.
+    let values = vec![0.123_456_7f32; 1536];
+    let vectors: Vec<serde_json::Value> = (0..100)
+        .map(|i| serde_json::json!({"id": format!("v{i}"), "values": values}))
+        .collect();
+    let (s, e) = store.op(
+        TENANT,
+        INDEX_ID,
+        1536,
+        "cosine",
+        "insert",
+        &serde_json::to_vec(&serde_json::json!({"vectors": vectors})).unwrap(),
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+    );
+    assert_eq!(s, 200, "{e}");
+
+    let svc = perm_service_with_vectorize(
+        vec![BindingDesired::Vectorize(VectorizeBinding {
+            name: "VECTOR".to_string(),
+            index_id: INDEX_ID.to_string(),
+            index_name: "test-index".to_string(),
+            dimensions: 1536,
+            metric: "cosine".to_string(),
+            permissions: BindingPermissions {
+                read: true,
+                write: true,
+            },
+        })],
+        Some(store),
+    );
+    let (socket, shutdown) = spawn_tenant(svc).await;
+
+    let binding = of_provider::identity::binding_id(WORKER, "VECTOR");
+    let headers = standard_headers(&binding, WORKER, VERSION, DIGEST, INDEX_ID, 7);
+    let path = |op: &str| format!("/internal/bindings/v1/vectorize/{WORKER}~VECTOR/{op}");
+
+    // A response that fits both budgets succeeds with full values.
+    let query = serde_json::to_vec(&serde_json::json!({
+        "vector": values, "topK": 10, "returnValues": true,
+    }))
+    .unwrap();
+    let (status, _, body) = http_post(socket, &path("query"), &header_ref(&headers), &query).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let out: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(out["count"], 10);
+    assert_eq!(out["matches"][0]["values"].as_array().unwrap().len(), 1536);
+
+    // Over the dispatch byte budget: a typed 3015 instead of a
+    // stream aborted mid-body by the permit guard.
+    let query = serde_json::to_vec(&serde_json::json!({
+        "vector": values, "topK": 100, "returnValues": true,
+    }))
+    .unwrap();
+    let (status, _, body) = http_post(socket, &path("query"), &header_ref(&headers), &query).await;
+    assert_eq!(status, 413, "{}", String::from_utf8_lossy(&body));
+    let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(err["code"], 3015);
+
+    // Far over the store response budget at topK=10000: rejected
+    // promptly with the same typed shape and a small error body.
+    let query = serde_json::to_vec(&serde_json::json!({
+        "vector": values, "topK": 10000, "returnValues": true,
+    }))
+    .unwrap();
+    let started = std::time::Instant::now();
+    let (status, _, body) = http_post(socket, &path("query"), &header_ref(&headers), &query).await;
+    assert_eq!(status, 413, "{}", String::from_utf8_lossy(&body));
+    let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(err["code"], 3015);
+    assert!(
+        body.len() < 1024,
+        "error body must stay small: {} bytes",
+        body.len()
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "oversized query was not refused promptly"
+    );
+
+    let _ = shutdown.send(());
+}
+
+#[tokio::test]
 async fn ai_models_get_reaches_dispatch() {
     let mut svc = perm_service(vec![BindingDesired::Ai(AiBinding {
         name: "AI".to_string(),

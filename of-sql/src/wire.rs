@@ -137,6 +137,14 @@ pub struct AppState {
     /// separate from the writer `permits` (the #544 rule): a stalled
     /// pre-auth body holds one of these slots, never a writer slot.
     pub stats_permits: Arc<tokio::sync::Semaphore>,
+    /// Bounds concurrent pre-auth drop bodies (`/dbs`, `/queues` and
+    /// `/streams` drop routes). The body is buffered in memory up to
+    /// `body_max` before the service signature can be checked, so the number
+    /// of admitted pre-auth reads must be capped in count; see
+    /// `DROP_PRE_AUTH_PERMITS`. Deliberately separate from the writer
+    /// `permits` (the #544 rule): a stalled pre-auth body holds one of these
+    /// slots, never a writer slot.
+    pub drop_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// State of one transfer job. `fingerprint` makes a jobId replay with
@@ -192,6 +200,7 @@ impl AppState {
             transfer_spool,
             transfer_permits: Arc::new(tokio::sync::Semaphore::new(TRANSFER_IMPORT_PERMITS)),
             stats_permits: Arc::new(tokio::sync::Semaphore::new(STATS_PRE_AUTH_PERMITS)),
+            drop_permits: Arc::new(tokio::sync::Semaphore::new(DROP_PRE_AUTH_PERMITS)),
         }
     }
 
@@ -228,6 +237,12 @@ impl AppState {
     /// Bound concurrent pre-auth stats bodies (tests).
     pub fn with_stats_permits(mut self, n: usize) -> Self {
         self.stats_permits = Arc::new(tokio::sync::Semaphore::new(n));
+        self
+    }
+
+    /// Bound concurrent pre-auth drop bodies (tests).
+    pub fn with_drop_permits(mut self, n: usize) -> Self {
+        self.drop_permits = Arc::new(tokio::sync::Semaphore::new(n));
         self
     }
 
@@ -1076,9 +1091,11 @@ async fn healthz() -> Response {
 }
 
 /// T35b: restricted data-plane delete -- `POST /dbs/{id}/drop`.
-/// Same trust chain as query_handler: concurrency permit -> Content-Length ->
-/// service-to-service signature (covers method/path/body/epoch/seq) -> allowlisted id derives the
-/// directory -> registry detaches the engine + deletes the directory. Idempotent: returns dropped:false if absent.
+/// Same trust chain as query_handler: drain slot -> Content-Length -> bounded
+/// pre-auth concurrency -> deadline-bounded body read -> service-to-service
+/// signature (covers method/path/body/epoch/seq) -> writer permit ->
+/// allowlisted id derives the directory -> registry detaches the engine +
+/// deletes the directory. Idempotent: returns dropped:false if absent.
 /// The path is composed only of the signature-verified, allowlist-checked databaseId; path/target
 /// fields in the body are never read.
 ///
@@ -1088,6 +1105,15 @@ async fn healthz() -> Response {
 /// on timeout it returns a retryable 503 (the control-plane DROP op is re-dispatched and resumes idempotently). The blocking task
 /// itself is not cancellable, but the tombstone is already committed, so a retry immediately takes the idempotent path and returns.
 const DROP_TOTAL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Concurrent drop requests admitted to the pre-authentication body read and
+/// service-auth check. Drops are rare control-plane operations, so a small
+/// pool is enough. Each admitted request may buffer at most `body_max` bytes
+/// (12 MiB by default) and is cut off at `body_read_timeout`, so pre-auth
+/// drop memory is bounded to `DROP_PRE_AUTH_PERMITS * body_max`. Like the
+/// transfer-ingress pool, this is not the writer pool: a stalled pre-auth
+/// body never occupies a writer slot.
+const DROP_PRE_AUTH_PERMITS: usize = 4;
 
 async fn drop_handler(State(state): State<AppState>, request: axum::extract::Request) -> Response {
     drop_impl(state, request, crate::paths::ResourceKind::D1, "/dbs/").await
@@ -1126,6 +1152,19 @@ async fn drop_impl(
             .body(Body::from(body.to_string()))
             .unwrap()
     };
+    // Drain tracking first, like the query surface: a graceful shutdown
+    // waits for this drop instead of cutting it off between the body read
+    // and the directory deletion.
+    let _inflight = match state.inflight.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return fail(
+                "unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"success": false, "error": "of-sql draining"}),
+            )
+        }
+    };
     if let Some(cl) = request
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -1140,6 +1179,20 @@ async fn drop_impl(
             );
         }
     }
+    // Bounded pre-authentication concurrency, taken before a single body byte
+    // is read: excess drops are refused rather than each buffering a body and
+    // spending HMAC work. The permit is released right after authentication;
+    // the writer permit below still serializes the actual drop.
+    let pre_auth = match state.drop_permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "too many drop requests in progress"}),
+            )
+        }
+    };
     let db_id = request
         .uri()
         .path()
@@ -1180,6 +1233,9 @@ async fn drop_impl(
             );
         }
     }
+    // The peer is authenticated and its body is buffered; the pre-auth slot is
+    // no longer needed. The writer permit below is a separate, later bound.
+    drop(pre_auth);
     let _permit = match acquire_query_permit(&state) {
         Ok(p) => p,
         Err(()) => {

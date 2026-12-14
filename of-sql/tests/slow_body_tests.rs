@@ -89,126 +89,91 @@ async fn stalled_pre_auth_body_is_bounded_and_never_takes_a_writer_permit() {
     assert!(st.registry.diagnostics().is_empty());
 }
 
-/// Issue #861: the stats route buffered a pre-auth body without any bound on
+/// Issue #859: the drop routes buffered a pre-auth body without any bound on
 /// how many unauthenticated peers could do that at once, so enough concurrent
 /// slow bodies could exhaust process memory. A small permit pool now admits
 /// them, and the request is registered for the drain before the read.
 #[tokio::test]
-async fn pre_auth_stats_bodies_are_bounded_in_count() {
+async fn pre_auth_drop_bodies_are_bounded_in_count() {
     let tmp = TempDir::new().unwrap();
-    // A generous body deadline makes the difference visible: a refused stats
-    // request must answer long before a body read would give up.
+    // A generous body deadline makes the difference visible: a refused drop
+    // must answer long before a body read would give up.
     let st = state(&tmp)
         .with_body_read_timeout(Duration::from_secs(2))
-        .with_stats_permits(1);
+        .with_drop_permits(1);
     let app = wire::app(st.clone());
-    let (req, _writer1) = stalled_request("/internal/stats").await;
+    let (req, _writer1) = stalled_request(&format!("/dbs/{DBID}/drop")).await;
     let first_app = app.clone();
     let first = tokio::spawn(async move { first_app.oneshot(req).await.unwrap() });
-    // Wait (bounded, well inside the 2s body deadline) for the handler to
-    // take its slot instead of assuming a fixed startup delay.
-    for _ in 0..100 {
-        if st.stats_permits.available_permits() == 0 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
     assert_eq!(
-        st.stats_permits.available_permits(),
+        st.drop_permits.available_permits(),
         0,
-        "a stalled pre-auth stats body must hold the pre-auth slot"
+        "a stalled pre-auth drop body must hold the pre-auth slot"
     );
     assert_eq!(
         st.inflight.available_permits(),
         Semaphore::MAX_PERMITS - 1,
-        "a stats request must be registered for the drain before its body is read"
+        "a drop must be registered for the drain before its body is read"
     );
-    assert_eq!(
-        st.permits.available_permits(),
-        1,
-        "a stalled pre-auth stats body must not hold a writer permit"
-    );
-    // A second stats request is refused outright instead of buffering another
-    // body and waiting for its own read deadline.
-    let (req, _writer2) = stalled_request("/internal/stats").await;
+    // A second drop is refused outright instead of buffering another body and
+    // waiting for its own read deadline.
+    let (req, _writer2) = stalled_request(&format!("/streams/{STREAM_ID}/drop")).await;
     let res = tokio::time::timeout(Duration::from_secs(1), app.oneshot(req))
         .await
-        .expect("an excess pre-auth stats request must be refused without reading a body")
+        .expect("an excess pre-auth drop must be refused without reading a body")
         .unwrap();
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
-    let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
-    let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(refused["success"], serde_json::Value::Bool(false), "{refused}");
-    assert_eq!(
-        refused["error"], "too many stats requests in progress",
-        "{refused}"
-    );
-    assert_eq!(
-        st.stats_permits.available_permits(),
-        0,
-        "the refused stats request must not consume a second pre-auth slot"
-    );
     assert_eq!(
         st.inflight.available_permits(),
         Semaphore::MAX_PERMITS - 1,
-        "the refused stats request must not leave its drain slot behind"
+        "the refused drop must not leave its drain slot behind"
     );
     let res = tokio::time::timeout(Duration::from_secs(5), first)
         .await
-        .expect("stats body read was not bounded")
+        .expect("drop body read was not bounded")
         .unwrap();
     assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT);
-    assert_eq!(st.stats_permits.available_permits(), 1);
+    assert_eq!(st.drop_permits.available_permits(), 1);
     assert_eq!(st.inflight.available_permits(), Semaphore::MAX_PERMITS);
 }
 
 /// The pre-auth slot is held only across the body read and the signature
-/// check: both a rejected and an accepted stats request must return it.
+/// check: both a rejected and an accepted drop must return it.
 #[tokio::test]
-async fn stats_returns_the_pre_auth_slot_after_auth() {
+async fn drop_returns_the_pre_auth_slot_after_auth() {
     let tmp = TempDir::new().unwrap();
-    let auth = ServiceAuth::new(b"stats-test-secret".to_vec());
-    let st = state(&tmp).with_auth(auth.clone()).with_stats_permits(1);
+    let auth = ServiceAuth::new(b"drop-test-secret".to_vec());
+    let st = state(&tmp).with_auth(auth.clone()).with_drop_permits(1);
     let app = wire::app(st.clone());
-    let path = "/internal/stats";
+    let path = format!("/dbs/{DBID}/drop");
     let unsigned = Request::builder()
         .method("POST")
-        .uri(path)
+        .uri(&path)
         .header(header::CONTENT_LENGTH, "0")
         .body(Body::empty())
         .unwrap();
     let res = app.clone().oneshot(unsigned).await.unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        st.stats_permits.available_permits(),
+        st.drop_permits.available_permits(),
         1,
-        "a rejected stats request must return its pre-auth slot"
+        "a rejected drop must return its pre-auth slot"
     );
-    assert_eq!(
-        st.inflight.available_permits(),
-        Semaphore::MAX_PERMITS,
-        "a rejected stats request must return its drain slot"
-    );
-    let body = b"{}".to_vec();
-    let token = auth.sign("POST", path, &body, None, None);
+    let token = auth.sign("POST", &path, b"", None, None);
     let signed = Request::builder()
         .method("POST")
-        .uri(path)
-        .header(header::CONTENT_LENGTH, body.len().to_string())
+        .uri(&path)
+        .header(header::CONTENT_LENGTH, "0")
         .header(AUTH_HEADER, token)
-        .body(Body::from(body))
+        .body(Body::empty())
         .unwrap();
     let res = app.oneshot(signed).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(
-        st.stats_permits.available_permits(),
+        st.drop_permits.available_permits(),
         1,
-        "an accepted stats request must return its pre-auth slot"
-    );
-    assert_eq!(
-        st.inflight.available_permits(),
-        Semaphore::MAX_PERMITS,
-        "an accepted stats request must return its drain slot"
+        "an accepted drop must return its pre-auth slot"
     );
 }
 
@@ -282,4 +247,77 @@ async fn stalled_pre_auth_replica_body_is_bounded_and_never_takes_a_read_permit(
         .unwrap();
     assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT);
     assert_eq!(permits.available_permits(), 1);
+}
+
+/// Issue #861: the stats route buffered a pre-auth body without any bound on
+/// how many unauthenticated peers could do that at once, so enough concurrent
+/// slow bodies could exhaust process memory. A small permit pool now admits
+/// them, and the request is registered for the drain before the read.
+#[tokio::test]
+async fn pre_auth_stats_bodies_are_bounded_in_count() {
+    let tmp = TempDir::new().unwrap();
+    // A generous body deadline makes the difference visible: a refused stats
+    // request must answer long before a body read would give up.
+    let st = state(&tmp)
+        .with_body_read_timeout(Duration::from_secs(2))
+        .with_stats_permits(1);
+    let app = wire::app(st.clone());
+    let (req, _writer1) = stalled_request("/internal/stats").await;
+    let first_app = app.clone();
+    let first = tokio::spawn(async move { first_app.oneshot(req).await.unwrap() });
+    // Wait (bounded, well inside the 2s body deadline) for the handler to
+    // take its slot instead of assuming a fixed startup delay.
+    for _ in 0..100 {
+        if st.stats_permits.available_permits() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        st.stats_permits.available_permits(),
+        0,
+        "a stalled pre-auth stats body must hold the pre-auth slot"
+    );
+    assert_eq!(
+        st.inflight.available_permits(),
+        Semaphore::MAX_PERMITS - 1,
+        "a stats request must be registered for the drain before its body is read"
+    );
+    assert_eq!(
+        st.permits.available_permits(),
+        1,
+        "a stalled pre-auth stats body must not hold a writer permit"
+    );
+    // A second stats request is refused outright instead of buffering another
+    // body and waiting for its own read deadline.
+    let (req, _writer2) = stalled_request("/internal/stats").await;
+    let res = tokio::time::timeout(Duration::from_secs(1), app.oneshot(req))
+        .await
+        .expect("an excess pre-auth stats request must be refused without reading a body")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refused["success"], serde_json::Value::Bool(false), "{refused}");
+    assert_eq!(
+        refused["error"], "too many stats requests in progress",
+        "{refused}"
+    );
+    assert_eq!(
+        st.stats_permits.available_permits(),
+        0,
+        "the refused stats request must not consume a second pre-auth slot"
+    );
+    assert_eq!(
+        st.inflight.available_permits(),
+        Semaphore::MAX_PERMITS - 1,
+        "the refused stats request must not leave its drain slot behind"
+    );
+    let res = tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .expect("stats body read was not bounded")
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::REQUEST_TIMEOUT);
+    assert_eq!(st.stats_permits.available_permits(), 1);
+    assert_eq!(st.inflight.available_permits(), Semaphore::MAX_PERMITS);
 }

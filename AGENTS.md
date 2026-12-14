@@ -28,6 +28,28 @@ resources and temporary files it created, so the machine does not fill up.
 - If something has to stay for debugging, say so in the PR or report and name
   what is left and where, rather than leaving it silently.
 
+## Identity keys must outlive restarts
+
+When a receiver deduplicates, orders or fences on a key the sender makes up
+(for example `(bootId, seq)`, an idempotency key, a lease owner or a cursor),
+that key must stay unique for as long as the receiver remembers it. The
+receiver usually remembers far longer than the sender lives.
+
+- Do not build "unique per process" ids from the PID, the hostname, the
+  container name or config values alone. In a container the PID is the same
+  (usually 1) on every start, and the hostname often is too. Use OS
+  randomness, a persisted boot counter, or both together with a fine-grained
+  start time.
+- An in-memory counter (a `seq` that starts at 0 or 1) is only safe next to
+  a component that changes on every start.
+- A receiver that answers "duplicate, ignored" with a success status hides
+  data loss. The sender must tell an expected duplicate (a retry of the same
+  body) from an unexpected one (a fresh key that was already taken), and
+  count and log the unexpected case.
+- Test across a restart: run two sender instances against one receiver that
+  keeps state, and assert that the second instance's data is stored. Unit
+  tests that inject a fixed id never exercise the code that generates it.
+
 ## Pull requests
 
 ### Language
