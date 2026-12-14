@@ -880,7 +880,7 @@ mod tests {
             };
             let mut report = crate::key_index::OrphanSweepReport::default();
             index
-                .sweep_orphans(&sweep_dir, 1, key_of, &mut scan, &mut report)
+                .sweep_orphans(&sweep_dir, 16, key_of, &mut scan, &mut report)
                 .map(|()| report)
         });
 

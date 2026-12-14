@@ -147,9 +147,10 @@ impl OrphanScan {
         }
     }
 
-    /// Pull at most `limit` entry-file names from the stream. Raw
+    /// Pull at most `limit` entry-file names from the stream, consuming
+    /// at most `limit` raw entries plus the one-entry lookahead. Raw
     /// directory entries are never re-read by later batches, apart from
-    /// the one-entry lookahead carried in `pending`.
+    /// the lookahead carried in `pending`.
     fn next_batch(&mut self, dir: &Path, limit: usize) -> io::Result<OrphanScanBatch> {
         let mut batch = OrphanScanBatch::default();
         if limit == 0 {
@@ -182,7 +183,7 @@ impl OrphanScan {
                 batch.names.push(name);
             }
         }
-        while batch.names.len() < limit {
+        while batch.names.len() < limit && batch.dir_entries < limit as u64 {
             let Some(entry) = self.next_dir_entry()? else {
                 batch.cycle_elapsed = Some(self.cycle_started.elapsed());
                 return Ok(batch);
@@ -196,8 +197,9 @@ impl OrphanScan {
 
         // Exactly-full batches otherwise would not observe end-of-stream
         // until an otherwise empty extra pass. Read one entry ahead; it
-        // is either the first candidate of the next batch or proof that
-        // this batch completed the cycle.
+        // is either the first entry of the next batch or proof that this
+        // batch completed the cycle. Raw-capped batches use the same
+        // single lookahead, keeping enumeration bounded to `limit + 1`.
         if self.entries.is_some() {
             match self.next_dir_entry()? {
                 Some(entry) => {
@@ -690,8 +692,8 @@ impl Index {
         let mut candidates = Vec::with_capacity(batch.names.len());
         for name in batch.names {
             let path = dir.join(&name);
-            let key = key_of(&path)?;
             report.examined += 1;
+            let key = key_of(&path)?;
             candidates.push((path, key));
         }
 
@@ -1039,6 +1041,40 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), 6, "entries must not repeat within a cycle");
         assert!(scan.is_idle(), "the completed scan closes its stream");
+    }
+
+    /// Non-entry names (`.index`, journals and in-flight atomic-write
+    /// temporaries) count toward enumeration cost too. They must not let
+    /// one batch consume an unbounded run of the directory stream.
+    #[test]
+    fn orphan_scan_bounds_raw_entries_in_each_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..20u32 {
+            std::fs::write(dir.path().join(format!("temporary-{i}")), b"").unwrap();
+        }
+        for i in 0..3u32 {
+            std::fs::write(dir.path().join(format!("{i:064x}")), b"").unwrap();
+        }
+
+        let mut scan = OrphanScan::default();
+        let mut enumerated = 0u64;
+        let mut batches = 0u32;
+        loop {
+            let batch = scan.next_batch(dir.path(), 4).unwrap();
+            assert!(
+                batch.dir_entries <= 5,
+                "batch consumed {} raw entries beyond the bound plus lookahead",
+                batch.dir_entries
+            );
+            enumerated += batch.dir_entries;
+            batches += 1;
+            if batch.cycle_elapsed.is_some() {
+                break;
+            }
+            assert!(batches < 10, "23 raw entries must terminate quickly");
+        }
+        assert_eq!(enumerated, 23);
+        assert!(scan.is_idle());
     }
 
     /// A purge can remove and recreate a namespace at the same path.
