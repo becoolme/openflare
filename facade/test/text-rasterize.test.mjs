@@ -106,6 +106,13 @@ test("rasterizeText: size/color defaults, multi-char", async () => {
   assert.ok(img.width > 15 && img.height > 3);
 });
 
+test("rasterizeText: pixel budget rejects before rasterization", async () => {
+  await assert.rejects(
+    rasterizeText(parseTextSpec('{"text":"HI","size":40}'), FONT, 1),
+    (error) => error?.code === 9401 && /before rasterization/.test(error.message),
+  );
+});
+
 test("rasterizeText: whitespace-only text → 1x1 transparent", async () => {
   const img = await rasterizeText(parseTextSpec('{"text":"   "}'), FONT);
   assert.deepEqual(

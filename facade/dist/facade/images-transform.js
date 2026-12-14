@@ -1,6 +1,6 @@
-import { IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
+import { IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS, IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
 import { EngineError, adjustImage, blurImage, cropImage, drawImage, flipImage, padImage, parseColor, resizeExact, rotateImage, sharpenImage, gaussianSharpenImage } from "./images-engine.js";
-const MAX_DRAW_IMAGES = 16;
+export const MAX_DRAW_IMAGES = 16;
 const TRANSFORM_KEYS = new Set([
     "imageIndex",
     "width",
@@ -59,6 +59,15 @@ function unsupported(msg) {
 function checkTransformPixels(width, height) {
     if (width * height > IMAGES_TRANSFORM_MAX_PIXELS) {
         throw new EngineError(9401, "images: transform result exceeds the pixel cap");
+    }
+}
+function checkAggregateFramePixels(frames, maxPixels) {
+    let total = 0;
+    for (const frame of frames){
+        total += frame.width * frame.height;
+        if (total > maxPixels) {
+            throw new EngineError(9401, "images: frames exceed the cumulative transform pixel budget");
+        }
     }
 }
 async function resizeWithinCap(img, w, h) {
@@ -700,7 +709,7 @@ function applyDraw(frames, op) {
         composite: mode
     });
 }
-export async function applyTransforms(frames, ops) {
+export async function applyTransforms(frames, ops, aggregateMaxPixels = IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS) {
     if (frames.length === 0 || !(frames[0].data instanceof Uint8ClampedArray)) {
         bad("missing canvas image");
     }
@@ -710,6 +719,7 @@ export async function applyTransforms(frames, ops) {
             throw new EngineError(9401, "images: source exceeds the transform pixel cap");
         }
     }
+    checkAggregateFramePixels(frames, aggregateMaxPixels);
     for (const rawOp of ops){
         if (typeof rawOp !== "object" || rawOp === null || Array.isArray(rawOp)) {
             bad("transform op must be an object");
@@ -744,6 +754,7 @@ export async function applyTransforms(frames, ops) {
             }
             frames[idx] = await applyTransform(frames[idx], op);
         }
+        checkAggregateFramePixels(frames, aggregateMaxPixels);
     }
     return frames[0];
 }

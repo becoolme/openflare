@@ -7,7 +7,10 @@
 // Order inside one ImageTransform object (the order CF applies them):
 //   trim → gravity crop → fit resize/pad → rotate → flip → color ops →
 //   blur → sharpen → border paint
-import { IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
+import {
+  IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS,
+  IMAGES_TRANSFORM_MAX_PIXELS,
+} from "./images-wire.js";
 import {
   EngineError,
   adjustImage,
@@ -25,7 +28,7 @@ import {
 } from "./images-engine.js";
 
 /** Overlay count bound. */
-const MAX_DRAW_IMAGES = 16;
+export const MAX_DRAW_IMAGES = 16;
 
 const TRANSFORM_KEYS = new Set([
   "imageIndex",
@@ -76,6 +79,16 @@ function unsupported(msg: string): never {
 function checkTransformPixels(width: number, height: number): void {
   if (width * height > IMAGES_TRANSFORM_MAX_PIXELS) {
     throw new EngineError(9401, "images: transform result exceeds the pixel cap");
+  }
+}
+
+function checkAggregateFramePixels(frames: ImageDataLike[], maxPixels: number): void {
+  let total = 0;
+  for (const frame of frames) {
+    total += frame.width * frame.height;
+    if (total > maxPixels) {
+      throw new EngineError(9401, "images: frames exceed the cumulative transform pixel budget");
+    }
   }
 }
 
@@ -645,7 +658,11 @@ function applyDraw(frames: ImageDataLike[], op: Record<string, unknown>): void {
 /** Run the upstream `transforms` array against decoded frames.
  * `frames[0]` is the canvas; indices ≥1 are `draw_image` attachments in
  * order. Returns the finished canvas. */
-export async function applyTransforms(frames: ImageDataLike[], ops: unknown[]): Promise<ImageDataLike> {
+export async function applyTransforms(
+  frames: ImageDataLike[],
+  ops: unknown[],
+  aggregateMaxPixels: number = IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS,
+): Promise<ImageDataLike> {
   if (frames.length === 0 || !(frames[0].data instanceof Uint8ClampedArray)) {
     bad("missing canvas image");
   }
@@ -655,6 +672,7 @@ export async function applyTransforms(frames: ImageDataLike[], ops: unknown[]): 
       throw new EngineError(9401, "images: source exceeds the transform pixel cap");
     }
   }
+  checkAggregateFramePixels(frames, aggregateMaxPixels);
   for (const rawOp of ops) {
     if (typeof rawOp !== "object" || rawOp === null || Array.isArray(rawOp)) {
       bad("transform op must be an object");
@@ -684,6 +702,7 @@ export async function applyTransforms(frames: ImageDataLike[], ops: unknown[]): 
       }
       frames[idx] = await applyTransform(frames[idx], op);
     }
+    checkAggregateFramePixels(frames, aggregateMaxPixels);
   }
   return frames[0];
 }

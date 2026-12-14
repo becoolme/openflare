@@ -78,10 +78,11 @@ const NODE_MAJOR = process.versions.node.split(".")[0];
 //   DEFAULT_CPU_MS — thin RPC facades; bounds glue pathology only.
 // Memory tiers (legit envelopes derived from the pixel/byte caps in
 // facade/images-wire.ts + facade/egress/cf-image.ts):
-//   IMAGES_MEMORY_MB — src bytes ≤64MiB + decoded bitmap ≤70MP=280MB +
-//                    transform canvas ≤16MP=64MB + wasm module memories +
-//                    a few draw overlays (each ≤70MP decoded, ≤16 entries).
-//                    ~600-700MB peak; 768 bounds the 16×70MP pathology.
+//   IMAGES_MEMORY_MB — src bytes ≤64MiB + decoded/resident frames
+//                    ≤32MP=128MB aggregate + transform temporaries (a
+//                    16MP frame can have input/output and convolution
+//                    copies live together) + wasm module memories.
+//                    768 leaves headroom for those transient copies.
 //   EGRESS_MEMORY_MB — ≤64MiB buffered multipart + ≤64MiB fetched
 //                    payload + ≤20MiB font + JSON parse, ~1.5x headroom.
 //   DEFAULT_MEMORY_MB — tenant default parity; transports stream bodies

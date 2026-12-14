@@ -97,8 +97,9 @@ does not cover it. Budgets are tiered: `facade-kitesurf` (300s CPU,
 1024MB, 10000 subrequests — the vendored browser engine: every CDP
 session spans `env.LOADER` page isolates whose per-page wasm, font
 fetches and frame renders all burn the engine worker's budget),
-`facade-images` (10s CPU, 768MB, 64 subrequests — 64MP bitmaps live in
-V8 external memory; src + draw overlays + fonts fan out), `of-egress`
+`facade-images` (10s CPU, 768MB, 64 subrequests — decoded frames and
+transform temporaries live in V8 external memory; src + draw overlays +
+fonts fan out), `of-egress`
 (2s, 192MB, 64 subrequests — buffered multipart plus payload),
 `facade-kitesurf-front` and the other thin RPC facades plus
 `of-no-network` (1s, 128MB, 8 subrequests — ≤2 binding-backend calls

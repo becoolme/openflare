@@ -9,6 +9,7 @@ export function imagesError(code, message, status = 400) {
 export const IMAGES_BODY_MAX_BYTES = 64 * 1024 * 1024;
 export const IMAGES_MAX_PIXELS = 70_000_000;
 export const IMAGES_TRANSFORM_MAX_PIXELS = 16_000_000;
+export const IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS = IMAGES_TRANSFORM_MAX_PIXELS * 2;
 export class EngineError extends Error {
     code;
     constructor(code, message){

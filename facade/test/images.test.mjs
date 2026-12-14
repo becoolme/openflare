@@ -46,6 +46,16 @@ function gif({ width = 5, height = 4 } = {}) {
   return buf;
 }
 
+function realGifWithLogicalScreen(width, height) {
+  const buf = Uint8Array.from(
+    atob("R0lGODlhAQABAIAAAP///wAAACH5BAEAAAAALAAAAAABAAEAAAICRAEAOw=="),
+    (c) => c.charCodeAt(0),
+  );
+  new DataView(buf.buffer).setUint16(6, width, true);
+  new DataView(buf.buffer).setUint16(8, height, true);
+  return buf;
+}
+
 function jpeg({ width = 7, height = 6 } = {}) {
   // SOI, APP0 (len 16), SOF0 carrying the dims.
   const buf = new Uint8Array(32);
@@ -336,6 +346,49 @@ test("transform: draw_image overlay over the pixel cap is rejected before decode
   assert.equal(resp.status, 415);
   assert.equal(errCode(resp), 9401);
   assert.match(await resp.text(), /draw_image 1 exceeds the transform pixel cap before decode/);
+});
+
+test("transform: seventeenth draw_image is rejected before decode", async () => {
+  const valid = realGifWithLogicalScreen(1, 1);
+  const form = new FormData();
+  form.append("image", imageField(valid));
+  form.append("transforms", "[]");
+  form.append("output_format", "image/png");
+  for (let i = 0; i < 16; i++) {
+    form.append("draw_image", imageField(valid));
+  }
+  form.append("draw_image", imageField(gif({ width: 1, height: 1 })));
+  const resp = await facade.fetch(
+    new Request("https://js.images.cloudflare.com/transform", {
+      method: "POST",
+      body: form,
+    }),
+  );
+  assert.equal(resp.status, 400);
+  assert.equal(errCode(resp), 9423);
+  assert.match(await resp.text(), /too many draw images/);
+});
+
+test("transform: cumulative canvas and draw_image pixels are bounded before decode", async () => {
+  const huge = realGifWithLogicalScreen(4000, 4000);
+  const form = new FormData();
+  form.append("image", imageField(huge));
+  form.append("transforms", "[]");
+  form.append("output_format", "image/png");
+  form.append("draw_image", imageField(huge));
+  form.append("draw_image", imageField(gif({ width: 1, height: 1 })));
+  const resp = await facade.fetch(
+    new Request("https://js.images.cloudflare.com/transform", {
+      method: "POST",
+      body: form,
+    }),
+  );
+  assert.equal(resp.status, 415);
+  assert.equal(errCode(resp), 9401);
+  assert.match(
+    await resp.text(),
+    /draw_image 2 exceeds the cumulative transform pixel budget before decode/,
+  );
 });
 
 test("transform: a header without usable dimensions fails closed", async () => {

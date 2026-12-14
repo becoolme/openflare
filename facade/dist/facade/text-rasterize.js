@@ -1,13 +1,13 @@
 import { initWasm, Resvg } from "../third_party/resvg/index.js";
 import resvgWasm from "../third_party/resvg/index_bg.wasm";
-import { EngineError } from "./images-wire.js";
+import { EngineError, IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
 import { FONT_MAX_BYTES, TEXT_MAX_DIM, looksLikeFont } from "./text-spec.js";
 let resvgReady;
 function ensureResvg() {
     return resvgReady ??= initWasm(resvgWasm);
 }
 const escapeXml = (s)=>s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-export async function rasterizeText(spec, fontBytes) {
+export async function rasterizeText(spec, fontBytes, maxPixels = IMAGES_TRANSFORM_MAX_PIXELS) {
     if (fontBytes.length === 0 || fontBytes.length > FONT_MAX_BYTES) {
         throw new EngineError(9420, "images: font empty or over the 20MiB cap");
     }
@@ -43,12 +43,18 @@ export async function rasterizeText(spec, fontBytes) {
     if (bbox.width >= TEXT_MAX_DIM || bbox.height >= TEXT_MAX_DIM) {
         throw new EngineError(9423, "images: rendered text exceeds the 4096px bound");
     }
+    if (Math.ceil(bbox.width) * Math.ceil(bbox.height) > maxPixels) {
+        throw new EngineError(9401, "images: rendered text exceeds the cumulative transform pixel budget before rasterization");
+    }
     let img;
     try {
         resvg.cropByBBox(bbox);
         img = resvg.render();
     } catch (e) {
         throw new EngineError(9420, `images: text rasterization failed: ${e}`);
+    }
+    if (img.width * img.height > maxPixels) {
+        throw new EngineError(9401, "images: rendered text exceeds the cumulative transform pixel budget");
     }
     const src = img.pixels;
     const data = new Uint8ClampedArray(src.length);

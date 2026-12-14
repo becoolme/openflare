@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
-import { imagesError, sniffImage, sniffSvg, IMAGES_BODY_MAX_BYTES, IMAGES_MAX_PIXELS, IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
+import { imagesError, sniffImage, sniffSvg, IMAGES_BODY_MAX_BYTES, IMAGES_MAX_PIXELS, IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS, IMAGES_TRANSFORM_MAX_PIXELS } from "./images-wire.js";
 import { EngineError, decodeImage, encodeImage, parseColor, composite } from "./images-engine.js";
-import { applyTransforms } from "./images-transform.js";
+import { applyTransforms, MAX_DRAW_IMAGES } from "./images-transform.js";
 import { attachMetadata, extractMetadata, METADATA_MODES } from "./images-metadata.js";
 import { parseTextSpec } from "./text-spec.js";
 import { rasterizeText } from "./text-rasterize.js";
@@ -27,7 +27,7 @@ function wireError(e) {
     }
     return imagesError(9523, "images: internal transform error", 500);
 }
-async function decodeField(file, what) {
+async function decodeField(file, what, availablePixels = IMAGES_TRANSFORM_MAX_PIXELS) {
     const bytes = new Uint8Array(await file.arrayBuffer());
     if (bytes.length === 0 || bytes.length > IMAGES_BODY_MAX_BYTES) {
         throw new EngineError(9409, `images: ${what} empty or over the 64MiB cap`);
@@ -45,12 +45,16 @@ async function decodeField(file, what) {
     if (sniffed.width <= 0 || sniffed.height <= 0) {
         throw new EngineError(9420, `images: ${what} header has no usable dimensions`);
     }
-    if (sniffed.width * sniffed.height > IMAGES_TRANSFORM_MAX_PIXELS) {
+    const declaredPixels = sniffed.width * sniffed.height;
+    if (declaredPixels > IMAGES_TRANSFORM_MAX_PIXELS) {
         throw new EngineError(9401, `images: ${what} exceeds the transform pixel cap before decode`);
+    }
+    if (declaredPixels > availablePixels) {
+        throw new EngineError(9401, `images: ${what} exceeds the cumulative transform pixel budget before decode`);
     }
     let frame;
     try {
-        frame = await decodeImage(bytes, sniffed.format, IMAGES_TRANSFORM_MAX_PIXELS);
+        frame = await decodeImage(bytes, sniffed.format, Math.min(IMAGES_TRANSFORM_MAX_PIXELS, availablePixels));
     } catch (e) {
         if (e instanceof EngineError) throw e;
         throw new EngineError(9420, `images: ${what} decode failed`);
@@ -156,13 +160,19 @@ export class ImagesFacade extends WorkerEntrypoint {
                         const frames = [
                             canvas
                         ];
+                        let framePixels = canvas.width * canvas.height;
                         let pendingText;
                         for (const [name, field] of form.entries()){
                             if (name === "draw_image") {
                                 if (pendingText !== undefined || !(field instanceof File)) {
                                     return imagesError(9423, "images: malformed overlay fields", 400);
                                 }
-                                frames.push((await decodeField(field, `draw_image ${frames.length}`)).frame);
+                                if (frames.length - 1 >= MAX_DRAW_IMAGES) {
+                                    return imagesError(9423, "images: too many draw images", 400);
+                                }
+                                const decoded = await decodeField(field, `draw_image ${frames.length}`, IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS - framePixels);
+                                frames.push(decoded.frame);
+                                framePixels += decoded.frame.width * decoded.frame.height;
                             } else if (name === "draw_text") {
                                 if (pendingText !== undefined || typeof field !== "string") {
                                     return imagesError(9423, "images: malformed `draw_text` field", 400);
@@ -172,7 +182,12 @@ export class ImagesFacade extends WorkerEntrypoint {
                                 if (pendingText === undefined || !(field instanceof File)) {
                                     return imagesError(9423, "images: `draw_font` without `draw_text`", 400);
                                 }
-                                frames.push(await rasterizeText(pendingText, new Uint8Array(await field.arrayBuffer())));
+                                if (frames.length - 1 >= MAX_DRAW_IMAGES) {
+                                    return imagesError(9423, "images: too many draw images", 400);
+                                }
+                                const overlay = await rasterizeText(pendingText, new Uint8Array(await field.arrayBuffer()), IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS - framePixels);
+                                frames.push(overlay);
+                                framePixels += overlay.width * overlay.height;
                                 pendingText = undefined;
                             }
                         }

@@ -266,6 +266,11 @@ resource-identifying keys besides `binding`.
   again before the op chain, and geometry preflights resize,
   letterbox and border dimensions so an over-cap frame is rejected
   (`err=9401`) before the frame is allocated.
+- Canvas plus draw-overlay frames ≤ **32 MP** in aggregate
+  (`IMAGES_TRANSFORM_AGGREGATE_MAX_PIXELS`). Overlay headers are
+  charged against the remaining budget before decode, text overlays
+  against their measured bounding box before rasterization, and the
+  op chain re-checks the resident total as transforms replace frames.
 - `output_quality` is validated in `1–100`; out of range →
   `err=9423`.
 
