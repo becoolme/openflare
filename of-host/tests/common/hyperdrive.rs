@@ -80,6 +80,9 @@ pub fn smoke_root(prefix: &str) -> Option<PathBuf> {
     }
 }
 
+/// pg_ctl start attempts when another test took the picked port first.
+const PG_START_ATTEMPTS: u32 = 5;
+
 pub fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -290,23 +293,36 @@ pub fn start_temp_pg(bin: PathBuf, root_prefix: &str) -> Option<TempPg> {
         "initdb failed: {}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let opts = format!(
-        "-p {port} -c listen_addresses=127.0.0.1 -c unix_socket_directories={} -c fsync=off",
-        root.display()
-    );
-    let out = Command::new(pg.bin.join("pg_ctl"))
-        .arg("-D")
-        .arg(&data)
-        .arg("-l")
-        .arg(root.join("pg.log"))
-        .arg("-o")
-        .arg(&opts)
-        .args(["-w", "start"])
-        .env("LC_ALL", "en_US.UTF-8")
-        .output()
-        .expect("spawn pg_ctl");
-    if !out.status.success() {
-        let log = std::fs::read_to_string(root.join("pg.log")).unwrap_or_default();
+    // free_port() releases the port before PostgreSQL binds it, and other
+    // tests in this process can take it meanwhile (initdb alone takes
+    // seconds). Retry on a fresh port when the bind loses that race.
+    let log_path = root.join("pg.log");
+    for attempt in 1..=PG_START_ATTEMPTS {
+        let opts = format!(
+            "-p {} -c listen_addresses=127.0.0.1 -c unix_socket_directories={} -c fsync=off",
+            pg.port,
+            root.display()
+        );
+        let _ = std::fs::remove_file(&log_path);
+        let out = Command::new(pg.bin.join("pg_ctl"))
+            .arg("-D")
+            .arg(&data)
+            .arg("-l")
+            .arg(&log_path)
+            .arg("-o")
+            .arg(&opts)
+            .args(["-w", "start"])
+            .env("LC_ALL", "en_US.UTF-8")
+            .output()
+            .expect("spawn pg_ctl");
+        if out.status.success() {
+            return Some(pg);
+        }
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        if attempt < PG_START_ATTEMPTS && log.contains("Address already in use") {
+            pg.port = free_port();
+            continue;
+        }
         pg.port = 0; // Drop still stops/cleans
         panic!(
             "pg_ctl start failed: {}\n{}\n-- pg.log --\n{log}",
@@ -314,7 +330,7 @@ pub fn start_temp_pg(bin: PathBuf, root_prefix: &str) -> Option<TempPg> {
             String::from_utf8_lossy(&out.stdout)
         );
     }
-    Some(pg)
+    unreachable!("the last start attempt returns or panics")
 }
 
 // ------------------------------------------------------------ render path
