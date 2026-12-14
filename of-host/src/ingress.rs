@@ -179,8 +179,9 @@ pub enum ClientIpPolicy {
     /// honored — anything in front of the proxy can forge them.
     TrustedXff { trusted: Vec<of_config::Cidr> },
     /// Cloudflare-compatible semantics: a trusted TCP peer AND the
-    /// XFF hop adjacent to it (the LAST chain entry — what the proxy
-    /// appended) inside `cloudflare` — only then is the upstream
+    /// XFF hop adjacent to the trusted proxies (the rightmost chain
+    /// entry that is not itself a trusted proxy — what the outermost
+    /// trusted proxy appended) inside `cloudflare` — only then is the upstream
     /// `cf-connecting-ip` (fallback `true-client-ip`) believed and
     /// injected for the worker. Any mismatch or unparseable value
     /// falls back to the XFF-derived rightmost untrusted hop; an
@@ -276,9 +277,11 @@ fn resolve_client_ip(
         ClientIpPolicy::None => None,
         ClientIpPolicy::TrustedXff { .. } => derived,
         ClientIpPolicy::Cloudflare { .. } => {
-            // The hop ADJACENT to our trusted proxy is the LAST chain
-            // entry — the address the proxy appended for its own
-            // downstream. Only when that hop is a Cloudflare edge may
+            // The hop ADJACENT to our trusted proxies is the rightmost
+            // untrusted chain entry — the address the outermost trusted
+            // proxy appended for its own downstream (each further
+            // trusted hop appends the previous one). Only when that hop
+            // is a Cloudflare edge may
             // the upstream `cf-connecting-ip`/`true-client-ip` be
             // believed; anything else (a direct client, a non-CF
             // front, a forged chain tail) must not propagate.
@@ -316,6 +319,15 @@ const MAX_CF_BLOB_BYTES: usize = 1024;
 /// Cloudflare-edge chain — the same peer+adjacent-hop test that gates
 /// `cf-connecting-ip` injection. Only then may upstream `cf-*`
 /// metadata (country/colo/ray) be believed for the worker.
+///
+/// The "adjacent hop" is the rightmost XFF entry that is NOT itself a
+/// trusted proxy: with more than one trusted proxy in front of the
+/// host (e.g. TLS terminator → edge router → host), each trusted hop
+/// appends its own downstream, so the bare last entry is the previous
+/// trusted proxy, not the address that reached the first one. Walking
+/// right-to-left past trusted entries only skips addresses a trusted
+/// proxy wrote; the first untrusted one is what the outermost trusted
+/// proxy saw, and only that may be a Cloudflare edge.
 fn upstream_is_cloudflare(
     policy: &ClientIpPolicy,
     peer: &std::net::IpAddr,
@@ -331,9 +343,8 @@ fn upstream_is_cloudflare(
     if !trusted.iter().any(|c| c.contains(&canon_ip(*peer))) {
         return false;
     }
-    xff_chain(inbound)
-        .last()
-        .is_some_and(|ip| cloudflare.iter().any(|c| c.contains(ip)))
+    xff_derived_client(&xff_chain(inbound), trusted)
+        .is_some_and(|ip| cloudflare.iter().any(|c| c.contains(&ip)))
 }
 
 /// `cf-ipcountry` value shape — two-letter region code, or CF's
@@ -3814,6 +3825,81 @@ mod cf_blob_tests {
             &peer(),
             &inbound
         ));
+    }
+
+    /// Two trusted proxies in front of the host (TLS terminator → edge
+    /// router → host): the router appends the terminator's address, so
+    /// the bare last XFF entry is a trusted proxy. The adjacent hop is
+    /// the rightmost entry that is not trusted.
+    fn two_proxy_policy() -> ClientIpPolicy {
+        ClientIpPolicy::Cloudflare {
+            trusted: vec![cidr("172.31.42.250/32"), cidr("172.31.42.251/32")],
+            cloudflare: vec![cidr("104.16.0.0/13")],
+        }
+    }
+    fn router_peer() -> std::net::IpAddr {
+        std::net::IpAddr::from_str("172.31.42.251").unwrap()
+    }
+
+    #[test]
+    fn cloudflare_chain_trust_walks_past_trusted_proxies() {
+        let p = two_proxy_policy();
+        // client, CF edge (appended by the terminator), terminator
+        // (appended by the router).
+        let inbound = headers(&[
+            ("x-forwarded-for", "203.0.113.7, 104.16.1.2, 172.31.42.250"),
+            ("cf-connecting-ip", "203.0.113.7"),
+        ]);
+        assert!(upstream_is_cloudflare(&p, &router_peer(), &inbound));
+        assert_eq!(
+            resolve_client_ip(&p, &router_peer(), &inbound),
+            Some(std::net::IpAddr::from_str("203.0.113.7").unwrap())
+        );
+        // The terminator connecting directly keeps working.
+        let direct = headers(&[
+            ("x-forwarded-for", "203.0.113.7, 104.16.1.2"),
+            ("cf-connecting-ip", "203.0.113.7"),
+        ]);
+        let terminator = std::net::IpAddr::from_str("172.31.42.250").unwrap();
+        assert!(upstream_is_cloudflare(&p, &terminator, &direct));
+        assert_eq!(
+            resolve_client_ip(&p, &terminator, &direct),
+            Some(std::net::IpAddr::from_str("203.0.113.7").unwrap())
+        );
+    }
+
+    #[test]
+    fn cloudflare_chain_trust_rejects_non_edge_behind_trusted_proxies() {
+        let p = two_proxy_policy();
+        // A direct (non-CF) client through both proxies: its claimed
+        // cf-connecting-ip is ignored and the XFF-derived address wins.
+        let inbound = headers(&[
+            ("x-forwarded-for", "198.51.100.9, 172.31.42.250"),
+            ("cf-connecting-ip", "192.0.2.1"),
+        ]);
+        assert!(!upstream_is_cloudflare(&p, &router_peer(), &inbound));
+        assert_eq!(
+            resolve_client_ip(&p, &router_peer(), &inbound),
+            Some(std::net::IpAddr::from_str("198.51.100.9").unwrap())
+        );
+        // A CF range written further left than the first untrusted hop
+        // is not the adjacent hop.
+        let inbound = headers(&[
+            ("x-forwarded-for", "104.16.1.2, 198.51.100.9, 172.31.42.250"),
+            ("cf-connecting-ip", "192.0.2.1"),
+        ]);
+        assert!(!upstream_is_cloudflare(&p, &router_peer(), &inbound));
+        // A chain made only of trusted proxies has no adjacent hop.
+        let inbound = headers(&[("x-forwarded-for", "172.31.42.250")]);
+        assert!(!upstream_is_cloudflare(&p, &router_peer(), &inbound));
+        // An untrusted peer is never believed.
+        let inbound = headers(&[
+            ("x-forwarded-for", "203.0.113.7, 104.16.1.2, 172.31.42.250"),
+            ("cf-connecting-ip", "203.0.113.7"),
+        ]);
+        let outsider = std::net::IpAddr::from_str("172.31.42.6").unwrap();
+        assert!(!upstream_is_cloudflare(&p, &outsider, &inbound));
+        assert_eq!(resolve_client_ip(&p, &outsider, &inbound), None);
     }
 
     #[test]
