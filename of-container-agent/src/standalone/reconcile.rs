@@ -1080,6 +1080,18 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             .any(|job| job.request.stop_container && &job.key == key)
     }
 
+    fn assignment_stopped(&self, key: &Key) -> bool {
+        self.assignment.as_ref().is_some_and(|assignment| {
+            assignment.tenants.iter().any(|tenant| {
+                tenant.tenant_id == key.0
+                    && tenant
+                        .standalone_containers
+                        .iter()
+                        .any(|spec| spec.container_id == key.1 && spec.stopped)
+            })
+        })
+    }
+
     async fn adopt(&mut self, now: Instant) -> std::io::Result<()> {
         let listed = self.docker.list_instances().await?;
         for item in listed {
@@ -1102,7 +1114,24 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 let _ = self.docker.remove(&item.name).await;
                 continue;
             };
-            let state = self.containers.entry((tenant, container)).or_default();
+            let key = (tenant, container);
+            let adoption_proves_stopped = !item.running && self.assignment_stopped(&key);
+            let state = self.containers.entry(key).or_default();
+            if adoption_proves_stopped {
+                // The adoption list is current positive evidence, and no
+                // runner start can have happened since it was taken. Seed the
+                // proof here rather than inferring it from a possibly stale
+                // backoff state later.
+                state.retirements.insert(
+                    item.name.clone(),
+                    Retirement {
+                        confirmed_stopped: true,
+                        next_retry: now,
+                        backoff_step: 0,
+                        error: None,
+                    },
+                );
+            }
             if let Some(generation) = naming::instance_generation(&item.name) {
                 state.generation = state.generation.max(generation + 1);
             }
@@ -1602,14 +1631,6 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                     kept.push(instance);
                     continue;
                 }
-                // Backoff/Exited are Docker-observed not-running states.
-                // Docker restart is disabled and the stopped desired state
-                // skips runner restarts, so that evidence cannot go stale
-                // while this branch owns the instance.
-                let already_stopped = matches!(
-                    instance.state,
-                    InstanceState::Backoff | InstanceState::Exited
-                );
                 match self.retire(&instance).await {
                     RetireOutcome::Gone => {
                         state.retirements.remove(&instance.name);
@@ -1622,7 +1643,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                         record_retirement(
                             &mut state.retirements,
                             &instance.name,
-                            already_stopped,
+                            false,
                             Some(error),
                             now,
                         );
