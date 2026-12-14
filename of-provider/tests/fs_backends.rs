@@ -1073,14 +1073,23 @@ async fn kv_sweep_reclaims_entry_files_without_an_index_row() {
     std::fs::write(&corrupt, b"\x01").unwrap();
     assert_eq!(entry_file_count(&ns_dir), 4);
 
-    // One file examined per call: four files need at most four passes,
-    // and no pass may remove the live entry.
+    // One directory entry consumed per call: the resumable scan also
+    // steps over the index's own files, so a full cycle takes at most one
+    // pass per directory entry (plus the lookahead). No pass may remove
+    // more than one file, and none may remove the live entry.
+    let max_passes = std::fs::read_dir(&ns_dir).unwrap().count() + 1;
     let mut orphans = 0;
-    for _ in 0..4 {
+    let mut passes = 0;
+    while orphans < 3 {
+        assert!(
+            passes < max_passes,
+            "orphan scan did not finish within {max_passes} passes"
+        );
         let report = p.sweep_expired(1).unwrap();
         assert_eq!(report.failed, 0);
         assert!(report.orphans <= 1, "one file examined per pass");
         orphans += report.orphans;
+        passes += 1;
     }
     assert_eq!(orphans, 3);
     assert_eq!(entry_file_count(&ns_dir), 1);
