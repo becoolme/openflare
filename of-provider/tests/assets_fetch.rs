@@ -482,6 +482,11 @@ async fn dot_segment_manifest_entries_fail_closed() {
             "{path} must fail closed, not serve"
         );
         assert_eq!(code_of(&res), "ASSET_STORAGE_UNAVAILABLE", "{path}");
+        let body = body_of(res).await;
+        assert!(
+            !body.windows(6).any(|w| w == b"secret"),
+            "{path}: secret bytes leaked in fail-closed response"
+        );
         // Fail closed means the whole manifest: even the legitimate
         // entry in it is not served from a poisoned manifest.
         let res = fetch(&e.app, &e.digest, "GET", "https://x/", &[]).await;

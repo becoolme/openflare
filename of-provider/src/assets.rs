@@ -1930,6 +1930,7 @@ mod normalize_tests {
             "/.well-known/.git/config",
             "/.well-known/.hidden",
             "/.well-known",
+            "/.well-known/",
             "/foo/.well-known/bar",
             "/.well-knownx/foo",
             "/.WELL-KNOWN/foo",
