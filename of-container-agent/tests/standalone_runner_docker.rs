@@ -920,6 +920,16 @@ async fn restore_prepare_apply_copies_archive_into_stopped_volume() {
     let restored = format!("restored integration content {}", std::process::id()).into_bytes();
     let nested = b"nested payload".as_slice();
     let mut builder = tar::Builder::new(Vec::new());
+    let mut root_header = tar::Header::new_gnu();
+    root_header.set_entry_type(tar::EntryType::Directory);
+    root_header.set_size(0);
+    root_header.set_uid(1234);
+    root_header.set_gid(4321);
+    root_header.set_mode(0o750);
+    root_header.set_cksum();
+    builder
+        .append_data(&mut root_header, "data", std::io::empty())
+        .unwrap();
     for (path, bytes) in [
         ("data/restored.txt", restored.as_slice()),
         ("data/nested/payload.bin", nested),
@@ -1082,6 +1092,27 @@ async fn restore_prepare_apply_copies_archive_into_stopped_volume() {
     assert_eq!(
         ownership, "1234:4321",
         "the restore helper did not preserve archive ownership"
+    );
+    let root_stat = docker_stdout(
+        &socket,
+        &[
+            "run",
+            "--rm",
+            "--network",
+            "none",
+            "-v",
+            &format!("{target_volume}:/data:ro"),
+            volume_restore::HELPER_IMAGE,
+            "stat",
+            "-c",
+            "%u:%g:%a",
+            "/data",
+        ],
+    )
+    .expect("reading restored volume root metadata failed");
+    assert_eq!(
+        root_stat, "1234:4321:750",
+        "the restore did not preserve the volume root ownership and mode"
     );
     let nested_readback = docker_stdout(
         &socket,

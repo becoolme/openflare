@@ -192,7 +192,23 @@ pub struct StageMetadata {
     pub file_count: u64,
     pub archive_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root: Option<RootMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applied: Option<AppliedStage>,
+}
+
+/// Ownership and mode of the archive's stripped mount-root directory. Docker
+/// volume copy-up populates a fresh volume root as `root:root`, while the
+/// original volume root often belongs to the service account (a PostgreSQL
+/// data directory is the canonical case). The tar rewrite strips the root
+/// entry itself, so apply must carry and restore this metadata explicitly or
+/// a restore into a fresh volume is unusable by ownership-sensitive services.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RootMetadata {
+    pub uid: u64,
+    pub gid: u64,
+    pub mode: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -422,6 +438,7 @@ pub struct PayloadStats {
     pub bytes: u64,
     pub file_count: u64,
     pub postgres_layout: bool,
+    pub root: Option<RootMetadata>,
 }
 
 struct ReserveWriter<W> {
@@ -475,26 +492,6 @@ fn sanitize_components(raw: &[u8]) -> Result<Vec<Vec<u8>>, String> {
         return Err("tar entry path is too long".into());
     }
     Ok(out)
-}
-
-/// Strip the archive's top-level mount-name component, exactly like the
-/// restore contract's `--strip-components=1`, while rejecting traversal and
-/// absolute paths before they can reach Docker extraction.
-fn stripped_path(raw: &[u8]) -> Result<Option<Vec<u8>>, String> {
-    let components = sanitize_components(raw)?;
-    if components.len() <= 1 {
-        return Ok(None);
-    }
-    if components.len() - 1 > MAX_PATH_DEPTH {
-        return Err("tar entry path exceeds the depth bound".into());
-    }
-    Ok(Some(
-        components[1..]
-            .iter()
-            .map(Vec::as_slice)
-            .collect::<Vec<_>>()
-            .join(&b"/"[..]),
-    ))
 }
 
 fn constrain_link_target(raw: &[u8], hardlink: bool) -> Result<Vec<u8>, String> {
@@ -594,12 +591,14 @@ pub fn decrypt_sanitize(
         bytes: 0,
         file_count: 0,
         postgres_layout: false,
+        root: None,
     };
     let mut pg_version = false;
     let mut pg_version_numeric = false;
     let mut pg_global = false;
     let mut saw_leaf = false;
     let mut entry_count = 0u64;
+    let mut root: Option<RootMetadata> = None;
 
     let entries = archive
         .entries()
@@ -607,9 +606,32 @@ pub fn decrypt_sanitize(
     for entry in entries {
         let mut entry = entry.map_err(|e| invalid_archive(format!("tar entry: {e}")))?;
         let raw_path = entry.path_bytes().into_owned();
-        let Some(stripped) = stripped_path(&raw_path).map_err(invalid_archive)? else {
+        let components = sanitize_components(&raw_path).map_err(invalid_archive)?;
+        if components.len() <= 1 {
+            // The archive root itself (the mounted directory's entry) strips
+            // to nothing. Its ownership/mode are still restore-critical
+            // metadata: capture the first directory root best-effort so apply
+            // can restore the target volume root, which `cp` contents-copying
+            // never carries.
+            if root.is_none() && components.len() == 1 && entry.header().entry_type().is_dir() {
+                root = entry
+                    .header()
+                    .uid()
+                    .ok()
+                    .zip(entry.header().gid().ok())
+                    .zip(entry.header().mode().ok())
+                    .map(|((uid, gid), mode)| RootMetadata { uid, gid, mode });
+            }
             continue;
-        };
+        }
+        if components.len() - 1 > MAX_PATH_DEPTH {
+            return Err(invalid_archive("tar entry path exceeds the depth bound"));
+        }
+        let stripped: Vec<u8> = components[1..]
+            .iter()
+            .map(Vec::as_slice)
+            .collect::<Vec<_>>()
+            .join(&b"/"[..]);
         saw_leaf = true;
         entry_count += 1;
         if entry_count > MAX_FILES {
@@ -690,6 +712,7 @@ pub fn decrypt_sanitize(
             "PostgreSQL data-directory layout is incomplete",
         ));
     }
+    stats.root = root;
     let writer = builder.into_inner()?;
     let mut inner = writer.inner;
     inner.flush()?;
@@ -1401,6 +1424,7 @@ pub async fn prepare<D: DockerApi>(
         bytes: stats.bytes,
         file_count: stats.file_count,
         archive_sha256: request.sha256.clone(),
+        root: stats.root.clone(),
         applied: None,
     };
     if let Err(error) = write_json(&metadata_file, &metadata) {
@@ -1536,6 +1560,43 @@ async fn rollback_target<D: DockerApi>(
 ) -> Result<(), (String, String)> {
     clear_volume(docker, helper, timeout).await?;
     copy_volume(docker, helper, "/pre", "/dst", timeout).await
+}
+
+/// Restore the archived ownership/mode of the volume root itself. `cp -a`
+/// copies the volume's contents but never the root directory's own metadata,
+/// and Docker creates fresh volume roots as `root:root` — without this step a
+/// restore into a fresh volume is unusable by ownership-sensitive services
+/// (the PostgreSQL data-directory check is the canonical failure). Numeric
+/// ids and an octal mode need no shell. Failure is a swap failure: the caller
+/// rolls the target contents back.
+async fn apply_target_root<D: DockerApi>(
+    docker: &mut D,
+    helper: &str,
+    root: Option<&RootMetadata>,
+) -> Result<(), (String, String)> {
+    let Some(root) = root else {
+        return Ok(());
+    };
+    let timeout = Duration::from_secs(25);
+    let ownership = format!("{}:{}", root.uid, root.gid);
+    exec_helper(
+        docker,
+        helper,
+        &timeout_argv(timeout, &["chown", &ownership, "/dst"]),
+        exec_api_timeout(timeout),
+        1,
+    )
+    .await?;
+    let mode = format!("{:o}", root.mode & 0o7777);
+    exec_helper(
+        docker,
+        helper,
+        &timeout_argv(timeout, &["chmod", &mode, "/dst"]),
+        exec_api_timeout(timeout),
+        1,
+    )
+    .await?;
+    Ok(())
 }
 
 /// Apply one validated stage. The destructive sequence is journaled after the
@@ -1717,7 +1778,10 @@ pub async fn apply<D: DockerApi>(
 
         let clear = clear_volume(docker, &helper, timeout).await;
         let swap = match clear {
-            Ok(()) => copy_volume(docker, &helper, "/src", "/dst", timeout).await,
+            Ok(()) => match copy_volume(docker, &helper, "/src", "/dst", timeout).await {
+                Ok(()) => apply_target_root(docker, &helper, metadata.root.as_ref()).await,
+                Err(error) => Err(error),
+            },
             Err(error) => Err(error),
         };
         if let Err((_, swap_message)) = swap {
@@ -1899,6 +1963,42 @@ mod tests {
             Some(b"world".to_vec())
         );
         assert_eq!(tar_file_contents(&output, "data/hello.txt"), None);
+    }
+
+    #[test]
+    fn sanitize_captures_volume_root_ownership_and_mode() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut dir_header = tar::Header::new_gnu();
+        dir_header.set_entry_type(tar::EntryType::Directory);
+        dir_header.set_size(0);
+        dir_header.set_uid(1234);
+        dir_header.set_gid(4321);
+        dir_header.set_mode(0o750);
+        dir_header.set_cksum();
+        builder
+            .append_data(&mut dir_header, "data", io::empty())
+            .unwrap();
+        let mut file_header = tar::Header::new_gnu();
+        file_header.set_size(3);
+        file_header.set_mode(0o640);
+        file_header.set_cksum();
+        builder
+            .append_data(&mut file_header, "data/pgdump", &b"abc"[..])
+            .unwrap();
+        let input = builder.into_inner().unwrap();
+
+        let (stats, output) = sanitize_tar(&tmp, &input).unwrap();
+        assert_eq!(
+            stats.root,
+            Some(RootMetadata {
+                uid: 1234,
+                gid: 4321,
+                mode: 0o750,
+            })
+        );
+        // The root entry itself is stripped, exactly like `--strip-components=1`.
+        assert_eq!(tar_file_contents(&output, "data"), None);
     }
 
     #[test]

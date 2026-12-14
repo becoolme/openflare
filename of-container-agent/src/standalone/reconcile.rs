@@ -6765,6 +6765,16 @@ mod tests {
     /// shapes a mounted `/data` archive). The sanitizer must strip `data/`.
     fn restore_payload_tar() -> Vec<u8> {
         let mut builder = ::tar::Builder::new(Vec::new());
+        let mut root_header = ::tar::Header::new_gnu();
+        root_header.set_entry_type(::tar::EntryType::Directory);
+        root_header.set_size(0);
+        root_header.set_uid(1234);
+        root_header.set_gid(4321);
+        root_header.set_mode(0o750);
+        root_header.set_cksum();
+        builder
+            .append_data(&mut root_header, "data", std::io::empty())
+            .unwrap();
         for (path, contents) in [
             ("data/hello.txt", b"hello restore".as_slice()),
             ("data/nested/value.bin", b"nested bytes".as_slice()),
@@ -7099,6 +7109,20 @@ mod tests {
         assert!(
             !state.containers.contains_key(&helper),
             "apply helper survived"
+        );
+        let execs: Vec<String> = state
+            .execs
+            .iter()
+            .filter(|(name, _)| *name == helper)
+            .map(|(_, argv)| argv.join(" "))
+            .collect();
+        assert!(
+            execs.iter().any(|argv| argv == "timeout 25 chown 1234:4321 /dst"),
+            "volume root ownership was not restored: {execs:?}"
+        );
+        assert!(
+            execs.iter().any(|argv| argv == "timeout 25 chmod 750 /dst"),
+            "volume root mode was not restored: {execs:?}"
         );
     }
 
