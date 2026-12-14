@@ -83,6 +83,11 @@ Further rules:
 - Do not add AI attribution lines such as `Co-Authored-By` or "Generated with"
   to the description or to commits.
 
+## Reviewing pull requests
+
+Scheduled and agent-driven PR reviews (triage, fixing blocked PRs, local
+checks and merging) follow [docs/pr-review.md](docs/pr-review.md).
+
 ## Branch protection on main
 
 main is protected (becoolme/openflare-control#326). The settings are:
