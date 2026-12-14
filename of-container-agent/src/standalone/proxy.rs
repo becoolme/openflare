@@ -28,6 +28,15 @@ pub const DIR_MODE: u32 = 0o750;
 pub const SOCKET_MODE: u32 = 0o660;
 const MAX_CONNECTIONS_PER_PORT: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
+const ACCEPT_RETRY_MIN: Duration = Duration::from_millis(50);
+const ACCEPT_RETRY_MAX: Duration = Duration::from_secs(5);
+
+fn accept_retry_delay(failures: u64) -> Duration {
+    let shift = failures.saturating_sub(1).min(7) as u32;
+    ACCEPT_RETRY_MIN
+        .saturating_mul(1u32 << shift)
+        .min(ACCEPT_RETRY_MAX)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct PortKey {
@@ -269,10 +278,27 @@ impl Drop for ProxyRegistry {
 
 async fn accept_loop(listener: UnixListener, backends: Arc<Backends>) {
     let limit = Arc::new(Semaphore::new(MAX_CONNECTIONS_PER_PORT));
+    let mut accept_failures = 0u64;
     loop {
-        let Ok((client, _)) = listener.accept().await else {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            continue;
+        let (client, _) = match listener.accept().await {
+            Ok(accepted) => {
+                accept_failures = 0;
+                accepted
+            }
+            Err(error) => {
+                accept_failures = accept_failures.saturating_add(1);
+                let delay = accept_retry_delay(accept_failures);
+                if accept_failures == 1 || delay == ACCEPT_RETRY_MAX {
+                    tracing::warn!(
+                        %error,
+                        accept_failures,
+                        retry_ms = delay.as_millis() as u64,
+                        "container port accept failed; retrying with backoff"
+                    );
+                }
+                tokio::time::sleep(delay).await;
+                continue;
+            }
         };
         let Ok(permit) = limit.clone().try_acquire_owned() else {
             drop(client);
@@ -321,6 +347,15 @@ mod tests {
         let mut out = Vec::new();
         stream.read_to_end(&mut out).await.unwrap();
         out
+    }
+
+    #[test]
+    fn accept_retry_delay_doubles_and_caps() {
+        assert_eq!(accept_retry_delay(1), Duration::from_millis(50));
+        assert_eq!(accept_retry_delay(2), Duration::from_millis(100));
+        assert_eq!(accept_retry_delay(7), Duration::from_millis(3200));
+        assert_eq!(accept_retry_delay(8), Duration::from_secs(5));
+        assert_eq!(accept_retry_delay(u64::MAX), Duration::from_secs(5));
     }
 
     #[test]

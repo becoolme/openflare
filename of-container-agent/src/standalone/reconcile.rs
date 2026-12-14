@@ -26,6 +26,7 @@
 //!   `stopped` starts the same deployment.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -44,7 +45,7 @@ use super::inputs::Inputs;
 use super::ipam::Ipam;
 use super::model::{
     public_tcp_plan, Assignment, Egress, HealthCheckDesired, RestartPolicy,
-    StandaloneContainerDesired,
+    StandaloneContainerDesired, MAX_ASSIGNMENT_BYTES,
 };
 use super::naming;
 use super::proxy::{PortKey, ProxyRegistry};
@@ -71,6 +72,7 @@ const HOST_ROLLOUT_FILE: &str = "host-rollout.json";
 const HOST_MIGRATIONS_FILE: &str = "host-migrations.json";
 const IMAGE_AUTHORITY_FILE: &str = "image-authority.json";
 const IMAGE_AUTHORITY_VERSION: u8 = 1;
+const IMAGE_PREPARATION_CONCURRENCY: usize = 2;
 
 pub fn backoff(step: u32) -> Duration {
     Duration::from_secs(1u64 << step.min(9)).min(BACKOFF_CAP)
@@ -402,10 +404,31 @@ fn record_retirement(
     );
 }
 
+type ImagePreparationKey = (String, Option<String>);
+
+struct ImagePreparationJob {
+    force: bool,
+    handle: tokio::task::JoinHandle<Result<(), String>>,
+}
+
+struct ImagePreparationFailure {
+    error: String,
+    next_retry: Instant,
+    backoff_step: u32,
+}
+
+enum ImagePreparationStatus {
+    Ready,
+    Pending { error: Option<String> },
+}
+
 #[derive(Default)]
 struct ContainerState {
     generation: u64,
     instances: Vec<Instance>,
+    /// Volume writers already removed from serving and supervision whose
+    /// stop/removal is not finished. They are retried through `retirements`.
+    retiring: Vec<Instance>,
     /// Retirement progress for instances retained because Docker did not
     /// confirm removal. Keyed by instance name.
     retirements: BTreeMap<String, Retirement>,
@@ -484,6 +507,10 @@ pub struct Runner<D, F, P> {
     /// preparation then fails closed: no container starts from an
     /// unattributable local image.
     image_authority_error: Option<String>,
+    image_preparation_jobs: BTreeMap<ImagePreparationKey, ImagePreparationJob>,
+    image_preparation_failures: BTreeMap<ImagePreparationKey, ImagePreparationFailure>,
+    image_preparation_permits: std::sync::Arc<tokio::sync::Semaphore>,
+    prepared_images: BTreeSet<String>,
 }
 
 struct ExecJob {
@@ -525,6 +552,18 @@ struct RestoreJob {
     handle: tokio::task::JoinHandle<Result<RestoreSuccess, (String, String)>>,
 }
 
+fn read_bounded(reader: impl std::io::Read, cap: u64, what: &str) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader
+        .take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("{what} unreadable: {error}"))?;
+    if bytes.len() as u64 > cap {
+        return Err(format!("{what} exceeds size bound"));
+    }
+    Ok(bytes)
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -532,7 +571,7 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
+impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> {
     pub fn new(config: RunnerConfig, docker: D, firewall: F, prober: P) -> Result<Self, String> {
         config.validate()?;
         let ipam = Ipam::load(config.subnet_pool, &config.standalone_dir.join(IPAM_FILE))?;
@@ -584,6 +623,12 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             image_authority_loaded: false,
             image_authority_dirty: false,
             image_authority_error: None,
+            image_preparation_jobs: BTreeMap::new(),
+            image_preparation_failures: BTreeMap::new(),
+            image_preparation_permits: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                IMAGE_PREPARATION_CONCURRENCY,
+            )),
+            prepared_images: BTreeSet::new(),
         }
     }
 
@@ -598,11 +643,18 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     /// keeps being converged (fail closed).
     fn load_assignment(&mut self) {
         let path = self.config.standalone_dir.join(ASSIGNMENT_FILE);
-        let bytes = match std::fs::read(&path) {
-            Ok(bytes) => bytes,
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
             Err(error) => {
                 self.assignment_error = Some(format!("assignment unreadable: {error}"));
+                return;
+            }
+        };
+        let bytes = match read_bounded(file, MAX_ASSIGNMENT_BYTES, "assignment") {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                self.assignment_error = Some(error);
                 return;
             }
         };
@@ -685,6 +737,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 desired.insert((tenant.tenant_id.clone(), spec.container_id.clone()), spec);
             }
         }
+        self.prune_image_preparations(&desired);
+        self.reap_image_preparations(now).await;
         let conflicts = image_credential_conflicts(&assignment);
         for ((tenant, container), reason) in &conflicts {
             tracing::warn!(
@@ -707,16 +761,23 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             self.proxy
                 .retain_container(&key.0, &key.1, &BTreeSet::new());
             if let Some(mut state) = self.containers.remove(&key) {
-                for instance in std::mem::take(&mut state.instances) {
+                for instance in std::mem::take(&mut state.instances)
+                    .into_iter()
+                    .chain(std::mem::take(&mut state.retiring))
+                {
                     self.retire(&instance).await;
                 }
             }
         }
 
         // 2. Networks for every desired container.
-        for spec in desired.values() {
-            if let Err(error) = self.ensure_network(&spec.network_id).await {
-                tracing::warn!(%error, network = %spec.network_id, "network setup failed");
+        let network_ids: BTreeSet<&str> = desired
+            .values()
+            .map(|spec| spec.network_id.as_str())
+            .collect();
+        for network_id in network_ids {
+            if let Err(error) = self.ensure_network(network_id).await {
+                tracing::warn!(%error, network = network_id, "network setup failed");
             }
         }
 
@@ -858,63 +919,206 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     }
 
     /// Prepare `spec.image` under the requesting container's credential
-    /// authority. A locally present copy is reused only when this authority
-    /// has already proven registry access to the image. Otherwise the runner
-    /// forces a registry pull with exactly the requested authority (anonymous
-    /// or the container's own credential), so local presence prepared by
-    /// another tenant never substitutes for access. Only after that pull
-    /// succeeds is the authority recorded.
+    /// authority without occupying the reconcile loop. A locally present copy
+    /// is reused only when this authority has already proven registry access
+    /// to the image. Otherwise the runner forces a registry pull with exactly
+    /// the requested authority (anonymous or the container's own credential),
+    /// so local presence prepared by another tenant never substitutes for
+    /// access. Only after that pull succeeds is the authority recorded.
     ///
     /// Credential refs are owned by one tenant, so a credentialed authority is
     /// recorded as `tenant/credentialRef`: the same credentialRef name in a
     /// different tenant is a different authority and must prove access itself.
+    fn preparation_key(
+        tenant: &str,
+        spec: &StandaloneContainerDesired,
+    ) -> Result<ImagePreparationKey, String> {
+        let image_key = image_authority_key(&spec.image)
+            .ok_or_else(|| "image must be a digest-pinned reference".to_string())?;
+        let authority = spec
+            .image_credential_ref
+            .as_deref()
+            .map(|credential_ref| image_authority_credential(tenant, credential_ref));
+        Ok((image_key, authority))
+    }
+
+    fn image_ready(&self, key: &ImagePreparationKey) -> bool {
+        self.prepared_images.contains(&key.0)
+            && self
+                .image_authority
+                .get(&key.0)
+                .is_some_and(|authorities| authorities.contains(&key.1))
+    }
+
+    fn prune_image_preparations(&mut self, desired: &BTreeMap<Key, &StandaloneContainerDesired>) {
+        let mut wanted_keys = BTreeSet::new();
+        let mut wanted_images = BTreeSet::new();
+        for ((tenant, _), spec) in desired {
+            if spec.stopped {
+                continue;
+            }
+            if let Ok((image_key, authority)) = Self::preparation_key(tenant, spec) {
+                wanted_images.insert(image_key.clone());
+                wanted_keys.insert((image_key, authority));
+            }
+        }
+        self.prepared_images
+            .retain(|image| wanted_images.contains(image));
+        self.image_preparation_failures
+            .retain(|key, _| wanted_keys.contains(key));
+        let doomed: Vec<ImagePreparationKey> = self
+            .image_preparation_jobs
+            .keys()
+            .filter(|key| !wanted_keys.contains(*key))
+            .cloned()
+            .collect();
+        for key in doomed {
+            if let Some(job) = self.image_preparation_jobs.remove(&key) {
+                job.handle.abort();
+            }
+        }
+    }
+
+    async fn reap_image_preparations(&mut self, now: Instant) {
+        let finished: Vec<ImagePreparationKey> = self
+            .image_preparation_jobs
+            .iter()
+            .filter_map(|(key, job)| job.handle.is_finished().then_some(key.clone()))
+            .collect();
+        for key in finished {
+            let Some(job) = self.image_preparation_jobs.remove(&key) else {
+                continue;
+            };
+            let outcome = job
+                .handle
+                .await
+                .unwrap_or_else(|error| Err(format!("image pull task: {error}")));
+            match outcome {
+                Ok(()) => {
+                    self.image_preparation_failures.remove(&key);
+                    self.prepared_images.insert(key.0.clone());
+                    if job.force {
+                        self.image_authority
+                            .entry(key.0.clone())
+                            .or_default()
+                            .insert(key.1.clone());
+                        self.image_authority_dirty = true;
+                        if let Err(error) = self.persist_image_authority() {
+                            tracing::warn!(%error, image = %key.0, "image authority persistence failed");
+                        }
+                    }
+                }
+                Err(error) => {
+                    let step = self
+                        .image_preparation_failures
+                        .get(&key)
+                        .map(|failure| failure.backoff_step)
+                        .unwrap_or(0);
+                    let retry_in = backoff(step);
+                    tracing::warn!(
+                        %error,
+                        image = %key.0,
+                        retry_ms = retry_in.as_millis() as u64,
+                        "image preparation failed; backing off"
+                    );
+                    self.image_preparation_failures.insert(
+                        key,
+                        ImagePreparationFailure {
+                            error,
+                            next_retry: now + retry_in,
+                            backoff_step: step.saturating_add(1),
+                        },
+                    );
+                }
+            }
+        }
+    }
+
     async fn prepare_image(
         &mut self,
         tenant: &str,
         spec: &StandaloneContainerDesired,
-    ) -> Result<(), String> {
+        now: Instant,
+    ) -> Result<ImagePreparationStatus, String> {
+        self.reap_image_preparations(now).await;
         if let Some(error) = &self.image_authority_error {
             return Err(error.clone());
         }
         if self.image_authority_dirty {
             self.persist_image_authority()?;
         }
-        let reference = spec.image.as_str();
-        let key = image_authority_key(reference)
-            .ok_or_else(|| "image must be a digest-pinned reference".to_string())?;
-        let requested = spec
-            .image_credential_ref
-            .as_deref()
-            .map(|credential_ref| image_authority_credential(tenant, credential_ref));
+        let key = Self::preparation_key(tenant, spec)?;
+        if self.image_ready(&key) {
+            return Ok(ImagePreparationStatus::Ready);
+        }
+        if let Some(failure) = self.image_preparation_failures.get(&key) {
+            if now < failure.next_retry {
+                return Ok(ImagePreparationStatus::Pending {
+                    error: Some(failure.error.clone()),
+                });
+            }
+            self.image_preparation_failures.remove(&key);
+        }
+        if self.image_preparation_jobs.contains_key(&key) {
+            return Ok(ImagePreparationStatus::Pending { error: None });
+        }
+
+        let reference = spec.image.clone();
         let auth = match spec.image_credential_ref.as_deref() {
             Some(credential_ref) => Some(self.inputs.registry_auth(
                 tenant,
                 credential_ref,
-                reference,
+                &reference,
             )?),
             None => None,
         };
-        let proven = self
+        let force = !self
             .image_authority
-            .get(&key)
-            .is_some_and(|authorities| authorities.contains(&requested));
-        if proven {
-            return self
-                .docker
-                .ensure_image(reference, auth.as_deref())
+            .get(&key.0)
+            .is_some_and(|authorities| authorities.contains(&key.1));
+        let mut docker = self.docker.clone();
+        let task_reference = reference.clone();
+        let permits = self.image_preparation_permits.clone();
+        let handle = tokio::spawn(async move {
+            let _permit = permits
+                .acquire_owned()
                 .await
-                .map_err(|error| format!("image pull failed: {error}"));
+                .map_err(|error| format!("image preparation scheduler closed: {error}"))?;
+            let result = if force {
+                docker.pull_image(&task_reference, auth.as_deref()).await
+            } else {
+                docker.ensure_image(&task_reference, auth.as_deref()).await
+            };
+            result.map_err(|error| format!("image pull failed: {error}"))
+        });
+        self.image_preparation_jobs
+            .insert(key.clone(), ImagePreparationJob { force, handle });
+
+        // Give synchronous test doubles (and an instantly failing registry
+        // path) a bounded chance to finish without ever sleeping in the
+        // reconcile loop. Real registry I/O remains on the spawned task.
+        for _ in 0..32 {
+            let Some(job) = self.image_preparation_jobs.get(&key) else {
+                break;
+            };
+            if job.handle.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
         }
-        self.docker
-            .pull_image(reference, auth.as_deref())
-            .await
-            .map_err(|error| format!("image pull failed: {error}"))?;
-        self.image_authority
-            .entry(key)
-            .or_default()
-            .insert(requested);
-        self.image_authority_dirty = true;
-        self.persist_image_authority()
+        self.reap_image_preparations(now).await;
+        if self.image_authority_dirty {
+            self.persist_image_authority()?;
+        }
+        if self.image_ready(&key) {
+            return Ok(ImagePreparationStatus::Ready);
+        }
+        if let Some(failure) = self.image_preparation_failures.get(&key) {
+            return Ok(ImagePreparationStatus::Pending {
+                error: Some(failure.error.clone()),
+            });
+        }
+        Ok(ImagePreparationStatus::Pending { error: None })
     }
 
     /// Load runner-owned host rollout state once per process. The assignment
@@ -937,8 +1141,9 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 // install). The current settings are the only possible baseline
                 // for instances created before host/app hash labels existed.
                 let current = HostSettings::current(&self.config);
-                self.persist_host_settings(&current);
-                self.recorded_host_settings = Some(current);
+                if self.persist_host_settings(&current).is_ok() {
+                    self.recorded_host_settings = Some(current);
+                }
             }
             Err(error) => tracing::warn!(%error, "host settings state unreadable"),
         }
@@ -979,20 +1184,18 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         }
     }
 
-    fn persist_host_settings(&mut self, settings: &HostSettings) {
-        match serde_json::to_vec_pretty(settings) {
-            Ok(bytes) => {
-                if let Err(error) =
-                    of_securefs::atomic_write(&self.host_settings_path(), &bytes, 0o600)
-                {
-                    tracing::warn!(%error, "host settings state write failed");
-                }
-            }
-            Err(error) => tracing::warn!(%error, "host settings state encode failed"),
-        }
+    fn persist_host_settings(&self, settings: &HostSettings) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(settings).map_err(|error| {
+            tracing::warn!(%error, "host settings state encode failed");
+            format!("host settings state encode failed: {error}")
+        })?;
+        of_securefs::atomic_write(&self.host_settings_path(), &bytes, 0o600).map_err(|error| {
+            tracing::warn!(%error, "host settings state write failed");
+            format!("host settings state write failed: {error}")
+        })
     }
 
-    fn persist_host_halt(&self, halt: &HostHalt) {
+    fn persist_host_halt(&self, halt: &HostHalt) -> Result<(), String> {
         let file = HostRolloutFile {
             version: 1,
             target_host_hash: halt.target_host_hash.clone(),
@@ -1002,16 +1205,14 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             app_hash: halt.app_hash.clone(),
             error: halt.error.clone(),
         };
-        match serde_json::to_vec_pretty(&file) {
-            Ok(bytes) => {
-                if let Err(error) =
-                    of_securefs::atomic_write(&self.host_rollout_path(), &bytes, 0o600)
-                {
-                    tracing::warn!(%error, "host rollout state write failed");
-                }
-            }
-            Err(error) => tracing::warn!(%error, "host rollout state encode failed"),
-        }
+        let bytes = serde_json::to_vec_pretty(&file).map_err(|error| {
+            tracing::warn!(%error, "host rollout state encode failed");
+            format!("host rollout state encode failed: {error}")
+        })?;
+        of_securefs::atomic_write(&self.host_rollout_path(), &bytes, 0o600).map_err(|error| {
+            tracing::warn!(%error, "host rollout state write failed");
+            format!("host rollout state write failed: {error}")
+        })
     }
 
     fn sync_host_migrations_file(&mut self) {
@@ -1067,15 +1268,15 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         if self.host_halt.as_ref() == Some(&halt) {
             return;
         }
-        self.persist_host_halt(&halt);
-        self.host_halt = Some(halt);
+        if self.persist_host_halt(&halt).is_ok() {
+            self.host_halt = Some(halt);
+        }
     }
 
     fn clear_host_halt(&mut self) {
-        self.host_halt = None;
         match std::fs::remove_file(self.host_rollout_path()) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Ok(()) => self.host_halt = None,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => self.host_halt = None,
             Err(error) => tracing::warn!(%error, "host rollout state removal failed"),
         }
     }
@@ -1109,8 +1310,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             .values()
             .flat_map(|state| state.instances.iter())
             .any(|instance| instance.host_hash.is_none());
-        if !legacy {
-            self.persist_host_settings(&current);
+        if !legacy && self.persist_host_settings(&current).is_ok() {
             self.recorded_host_settings = Some(current);
         }
     }
@@ -1383,15 +1583,30 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             match instance.state {
                 InstanceState::Backoff => {
                     if instance.next_restart.is_some_and(|at| now >= at) {
-                        self.docker.start(&instance.name).await?;
-                        instance.restarts += 1;
-                        instance.state = InstanceState::Starting;
-                        instance.readiness_confirmed = false;
-                        instance.started_at = now;
-                        instance.started_unix = Some(unix_now());
-                        instance.next_probe = now;
-                        instance.failures = 0;
-                        instance.next_restart = None;
+                        match self.docker.start(&instance.name).await {
+                            Ok(()) => {
+                                instance.restarts += 1;
+                                instance.state = InstanceState::Starting;
+                                instance.readiness_confirmed = false;
+                                instance.started_at = now;
+                                instance.started_unix = Some(unix_now());
+                                instance.next_probe = now;
+                                instance.failures = 0;
+                                instance.next_restart = None;
+                            }
+                            Err(error) => {
+                                let retry_in = backoff(instance.backoff_step);
+                                tracing::warn!(
+                                    %error,
+                                    instance = %instance.name,
+                                    retry_ms = retry_in.as_millis() as u64,
+                                    "restart start failed; backing off"
+                                );
+                                instance.state = InstanceState::Backoff;
+                                instance.next_restart = Some(now + retry_in);
+                                instance.backoff_step = instance.backoff_step.saturating_add(1);
+                            }
+                        }
                     }
                 }
                 InstanceState::Exited => {}
@@ -1681,6 +1896,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             // backoff until Docker confirms removal.
             self.proxy
                 .retain_container(&key.0, &key.1, &BTreeSet::new());
+            self.sweep_retiring_instances(key, &mut state, self.config.stop_grace, now)
+                .await;
             let mut kept = Vec::new();
             for instance in std::mem::take(&mut state.instances) {
                 let due = state
@@ -1713,12 +1930,16 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             }
             state.instances = kept;
             state.host_migration = None;
-            state.error = state.instances.iter().find_map(|instance| {
-                state
-                    .retirements
-                    .get(&instance.name)
-                    .and_then(|retirement| retirement.error.clone())
-            });
+            state.error = state
+                .instances
+                .iter()
+                .chain(state.retiring.iter())
+                .find_map(|instance| {
+                    state
+                        .retirements
+                        .get(&instance.name)
+                        .and_then(|retirement| retirement.error.clone())
+                });
             self.containers.insert(key.clone(), state);
             return;
         }
@@ -1729,7 +1950,10 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             // computed per tenant, so no other tenant is affected.
             self.proxy
                 .retain_container(&key.0, &key.1, &BTreeSet::new());
-            for instance in std::mem::take(&mut state.instances) {
+            for instance in std::mem::take(&mut state.instances)
+                .into_iter()
+                .chain(std::mem::take(&mut state.retiring))
+            {
                 self.retire(&instance).await;
             }
             state.host_migration = None;
@@ -1844,6 +2068,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         } else {
             self.config.stop_grace
         };
+        self.sweep_retiring_instances(key, &mut state, retire_grace, now)
+            .await;
 
         // Scale down / duplicates: active replicas outside 0..replicas, or a
         // second active instance for the same replica.
@@ -1868,9 +2094,14 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             state.instances = active;
             retire.extend(old);
         }
-        for instance in &retire {
-            self.retire_from_container(key, &mut state, instance, retire_grace)
-                .await;
+        for instance in retire {
+            if spec.volumes.is_empty() {
+                self.retire_from_container(key, &instance, retire_grace)
+                    .await;
+            } else {
+                self.retire_volume_instance(key, &mut state, instance, retire_grace, now)
+                    .await;
+            }
         }
 
         // Create missing replicas.
@@ -1883,35 +2114,67 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             })
             .collect();
         let may_create = state.next_create.is_none_or(|at| now >= at);
+        let writer_uncertain =
+            !spec.volumes.is_empty() && Self::unconfirmed_retiring_writer(&state);
         if !missing.is_empty() && may_create {
-            let mut failed = None;
-            for replica in missing {
-                match self
-                    .start_instance(key, spec, &target, replica, state.generation, egress, now)
-                    .await
-                {
-                    Ok(instance) => {
-                        state.generation += 1;
-                        state.instances.push(instance);
+            if writer_uncertain {
+                state.error = Some(
+                    Self::retiring_error(&state)
+                        .unwrap_or_else(|| "waiting for previous volume writer retirement".into()),
+                );
+            } else {
+                match self.prepare_image(&key.0, spec, now).await {
+                    Ok(ImagePreparationStatus::Ready) => {
+                        let mut failed = None;
+                        for replica in missing {
+                            match self
+                                .start_instance(
+                                    key,
+                                    spec,
+                                    &target,
+                                    replica,
+                                    state.generation,
+                                    egress,
+                                    now,
+                                )
+                                .await
+                            {
+                                Ok(instance) => {
+                                    state.generation += 1;
+                                    state.instances.push(instance);
+                                }
+                                Err(error) => {
+                                    state.generation += 1;
+                                    failed = Some(error);
+                                    break;
+                                }
+                            }
+                        }
+                        match failed {
+                            Some(error) => {
+                                tracing::warn!(%error, container = %key.1, "instance start failed");
+                                state.error = Some(error);
+                                state.next_create = Some(now + backoff(state.create_failures));
+                                state.create_failures = state.create_failures.saturating_add(1);
+                            }
+                            None => {
+                                state.error = None;
+                                state.create_failures = 0;
+                                state.next_create = None;
+                            }
+                        }
+                    }
+                    Ok(ImagePreparationStatus::Pending { error }) => {
+                        if error.is_some() {
+                            state.error = error;
+                        }
                     }
                     Err(error) => {
-                        state.generation += 1;
-                        failed = Some(error);
-                        break;
+                        tracing::warn!(%error, container = %key.1, "instance start failed");
+                        state.error = Some(error);
+                        state.next_create = Some(now + backoff(state.create_failures));
+                        state.create_failures = state.create_failures.saturating_add(1);
                     }
-                }
-            }
-            match failed {
-                Some(error) => {
-                    tracing::warn!(%error, container = %key.1, "instance start failed");
-                    state.error = Some(error);
-                    state.next_create = Some(now + backoff(state.create_failures));
-                    state.create_failures = state.create_failures.saturating_add(1);
-                }
-                None => {
-                    state.error = None;
-                    state.create_failures = 0;
-                    state.next_create = None;
                 }
             }
         } else if missing.is_empty() {
@@ -1943,8 +2206,13 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 self.containers.insert(key.clone(), state);
                 self.update_proxy(key, spec);
                 state = self.containers.remove(key).unwrap_or_default();
-                for instance in &old {
-                    self.retire_with_grace(instance, retire_grace).await;
+                for instance in old {
+                    if spec.volumes.is_empty() {
+                        self.retire_with_grace(&instance, retire_grace).await;
+                    } else {
+                        self.retire_volume_instance(key, &mut state, instance, retire_grace, now)
+                            .await;
+                    }
                 }
             }
         }
@@ -1956,10 +2224,9 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     async fn retire_from_container(
         &mut self,
         key: &Key,
-        state: &mut ContainerState,
         instance: &Instance,
         grace: Duration,
-    ) {
+    ) -> RetireOutcome {
         for port in instance.ports.keys() {
             let port_key = PortKey {
                 tenant_id: key.0.clone(),
@@ -1974,8 +2241,93 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 .collect();
             self.proxy.set_backends(&port_key, remaining);
         }
-        let _ = state;
-        self.retire_with_grace(instance, grace).await;
+        self.retire_with_grace(instance, grace).await
+    }
+
+    fn track_retirement_outcome(
+        state: &mut ContainerState,
+        instance: Instance,
+        outcome: RetireOutcome,
+        now: Instant,
+    ) {
+        match outcome {
+            RetireOutcome::Gone => {
+                state.retirements.remove(&instance.name);
+            }
+            RetireOutcome::StoppedPendingRemoval => {
+                record_retirement(&mut state.retirements, &instance.name, true, None, now);
+                state.retiring.push(instance);
+            }
+            RetireOutcome::Unknown(error) => {
+                record_retirement(
+                    &mut state.retirements,
+                    &instance.name,
+                    false,
+                    Some(error),
+                    now,
+                );
+                state.retiring.push(instance);
+            }
+        }
+    }
+
+    async fn retire_volume_instance(
+        &mut self,
+        key: &Key,
+        state: &mut ContainerState,
+        instance: Instance,
+        grace: Duration,
+        now: Instant,
+    ) {
+        let due = state
+            .retirements
+            .get(&instance.name)
+            .is_none_or(|retirement| now >= retirement.next_retry);
+        if !due {
+            state.retiring.push(instance);
+            return;
+        }
+        let outcome = self.retire_from_container(key, &instance, grace).await;
+        Self::track_retirement_outcome(state, instance, outcome, now);
+    }
+
+    async fn sweep_retiring_instances(
+        &mut self,
+        key: &Key,
+        state: &mut ContainerState,
+        grace: Duration,
+        now: Instant,
+    ) {
+        for instance in std::mem::take(&mut state.retiring) {
+            let due = state
+                .retirements
+                .get(&instance.name)
+                .is_none_or(|retirement| now >= retirement.next_retry);
+            if !due {
+                state.retiring.push(instance);
+                continue;
+            }
+            self.retire_volume_instance(key, state, instance, grace, now)
+                .await;
+        }
+    }
+
+    fn unconfirmed_retiring_writer(state: &ContainerState) -> bool {
+        state.retiring.iter().any(|instance| {
+            !state
+                .retirements
+                .get(&instance.name)
+                .is_some_and(|retirement| retirement.confirmed_stopped)
+        })
+    }
+
+    fn retiring_error(state: &ContainerState) -> Option<String> {
+        state.retiring.iter().find_map(|instance| {
+            state
+                .retirements
+                .get(&instance.name)
+                .and_then(|retirement| retirement.error.clone())
+        })
     }
 
     async fn retire(&mut self, instance: &Instance) -> RetireOutcome {
@@ -2037,7 +2389,6 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         now: Instant,
     ) -> Result<Instance, String> {
         let name = naming::instance_name(&key.0, &key.1, &spec.deployment_id, replica, generation);
-        self.prepare_image(&key.0, spec).await?;
         let ip = self.ipam.allocate(&name, &spec.network_id)?;
         let dns = self.container_dns(&spec.network_id);
         let built = create::build(
@@ -2241,6 +2592,20 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         assignment: &Assignment,
         desired: &BTreeMap<Key, &StandaloneContainerDesired>,
     ) {
+        let current_tombstones: BTreeSet<(String, u64)> = assignment
+            .container_deletions
+            .iter()
+            .filter_map(|deletion| {
+                deletion.volume_id.as_ref().map(|volume_id| {
+                    (
+                        naming::volume_name(&deletion.tenant_id, volume_id),
+                        deletion.revision,
+                    )
+                })
+            })
+            .collect();
+        self.purged_volumes
+            .retain(|entry| current_tombstones.contains(entry));
         for deletion in &assignment.container_deletions {
             let Some(volume_id) = &deletion.volume_id else {
                 continue;
@@ -2367,6 +2732,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                     .map(|s| {
                         s.instances
                             .iter()
+                            .chain(s.retiring.iter())
                             .map(|i| {
                                 let state = match s.retirements.get(&i.name) {
                                     Some(retirement) if retirement.confirmed_stopped => "stopped",
@@ -2391,7 +2757,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                     .count() as u32;
                 let verified_stopped = spec.stopped
                     && state.is_none_or(|s| {
-                        s.instances.iter().all(|i| {
+                        s.instances.iter().chain(s.retiring.iter()).all(|i| {
                             s.retirements
                                 .get(&i.name)
                                 .is_some_and(|retirement| retirement.confirmed_stopped)
@@ -7987,5 +8353,233 @@ mod tests {
             state.volumes.contains_key(&foreign_name),
             "ownership-mismatched volume was swept"
         );
+    }
+
+    #[tokio::test]
+    async fn shared_network_is_ensured_once_per_tick() {
+        let mut h = Harness::new();
+        let specs = (1..=4).map(stateless).collect();
+        h.runner
+            .set_assignment(assignment(specs), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(h.docker.state().network_ensures, 1);
+    }
+
+    #[test]
+    fn host_settings_and_halt_state_advance_only_after_persistence() {
+        let mut h = Harness::new();
+        let settings_path = h.runner.host_settings_path();
+        std::fs::create_dir(&settings_path).unwrap();
+        h.runner.sync_host_settings_file();
+        assert!(h.runner.recorded_host_settings.is_none());
+        std::fs::remove_dir(&settings_path).unwrap();
+        h.runner.sync_host_settings_file();
+        assert!(h.runner.recorded_host_settings.is_some());
+        assert!(settings_path.is_file());
+
+        let halt = HostHalt {
+            target_host_hash: "host".into(),
+            key: ("t1".into(), "c1".into()),
+            deployment_id: "d1".into(),
+            app_hash: "app".into(),
+            error: "migration failed".into(),
+        };
+        let halt_path = h.runner.host_rollout_path();
+        std::fs::create_dir(&halt_path).unwrap();
+        h.runner.set_host_halt(halt.clone());
+        assert!(h.runner.host_halt.is_none());
+        std::fs::remove_dir(&halt_path).unwrap();
+        h.runner.set_host_halt(halt);
+        assert!(h.runner.host_halt.is_some());
+        assert!(halt_path.is_file());
+
+        std::fs::remove_file(&halt_path).unwrap();
+        std::fs::create_dir(&halt_path).unwrap();
+        h.runner.clear_host_halt();
+        assert!(h.runner.host_halt.is_some());
+        std::fs::remove_dir(&halt_path).unwrap();
+        h.runner.clear_host_halt();
+        assert!(h.runner.host_halt.is_none());
+    }
+
+    #[tokio::test]
+    async fn purged_volume_entries_are_pruned_with_the_tombstone() {
+        let mut h = Harness::new();
+        let mut with_tombstone = assignment(vec![]);
+        with_tombstone.container_deletions.push(ContainerDeletion {
+            tenant_id: "t1".into(),
+            container_id: "gone".into(),
+            volume_id: Some("vol_gone".into()),
+            revision: 7,
+        });
+        h.runner.set_assignment(with_tombstone, Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(h.runner.purged_volumes.len(), 1);
+
+        h.runner
+            .set_assignment(assignment(vec![]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert!(h.runner.purged_volumes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_restart_start_uses_backoff() {
+        let mut h = Harness::new();
+        h.runner
+            .set_assignment(assignment(vec![stateless(1)]), Inputs::default());
+        let initial_calls = h.tick(Duration::ZERO).await;
+        let name = live_containers(&h, "c1")[0].clone();
+        let initial_starts = count_calls(&initial_calls, "start ");
+        assert_eq!(initial_starts, 1);
+
+        {
+            let mut state = h.docker.state();
+            let container = state.containers.get_mut(&name).unwrap();
+            container.running = false;
+            container.exit_code = 1;
+            state.fail_start = true;
+        }
+        h.tick(Duration::ZERO).await;
+        let due_failure_calls = h.tick(Duration::from_secs(1)).await;
+        assert_eq!(count_calls(&due_failure_calls, "start "), 1);
+
+        let immediate_calls = h.tick(Duration::ZERO).await;
+        assert_eq!(count_calls(&immediate_calls, "start "), 0);
+        let instance = &h.runner.containers[&("t1".into(), "c1".into())].instances[0];
+        assert_eq!(instance.state, InstanceState::Backoff);
+        assert!(instance.next_restart.is_some());
+    }
+
+    #[tokio::test]
+    async fn volume_replacement_waits_for_uncertain_retirement() {
+        let mut h = Harness::new();
+        let original = with_volume(stateless(1));
+        h.runner
+            .set_assignment(assignment(vec![original]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let old = live_containers(&h, "c1")[0].clone();
+
+        {
+            let mut state = h.docker.state();
+            state.fail_stop = true;
+            state.fail_remove = true;
+        }
+        let mut replacement = with_volume(stateless(1));
+        replacement.deployment_id = "d2".into();
+        h.runner
+            .set_assignment(assignment(vec![replacement]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1"), vec![old.clone()]);
+        assert_eq!(running_containers(&h, "c1"), 1);
+        assert!(h.docker.state().containers[&old].running);
+        let state = &h.runner.containers[&("t1".into(), "c1".into())];
+        assert_eq!(state.retiring.len(), 1);
+        assert!(state.error.is_some());
+        let stops_after_first_failure = h.docker.state().stops.len();
+
+        h.tick(Duration::ZERO).await;
+        assert_eq!(h.docker.state().stops.len(), stops_after_first_failure);
+        h.tick(Duration::from_secs(1)).await;
+        assert_eq!(h.docker.state().stops.len(), stops_after_first_failure + 1);
+        assert_eq!(live_containers(&h, "c1"), vec![old.clone()]);
+
+        {
+            let mut state = h.docker.state();
+            state.fail_stop = false;
+            state.fail_remove = false;
+        }
+        h.tick(Duration::from_secs(2)).await;
+        let live = live_containers(&h, "c1");
+        assert_eq!(live.len(), 1);
+        assert_ne!(live[0], old);
+        assert_eq!(running_containers(&h, "c1"), 1);
+        let state = &h.runner.containers[&("t1".into(), "c1".into())];
+        assert!(state.retiring.is_empty());
+        assert!(state.retirements.is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirmed_stopped_volume_retirement_allows_replacement() {
+        let mut h = Harness::new();
+        let original = with_volume(stateless(1));
+        h.runner
+            .set_assignment(assignment(vec![original]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let old = live_containers(&h, "c1")[0].clone();
+
+        h.docker.state().fail_remove = true;
+        let mut replacement = with_volume(stateless(1));
+        replacement.deployment_id = "d2".into();
+        h.runner
+            .set_assignment(assignment(vec![replacement]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1").len(), 2);
+        assert_eq!(running_containers(&h, "c1"), 1);
+        assert!(!h.docker.state().containers[&old].running);
+        let state = &h.runner.containers[&("t1".into(), "c1".into())];
+        assert_eq!(state.retiring.len(), 1);
+        assert!(state.retirements[&old].confirmed_stopped);
+
+        h.docker.state().fail_remove = false;
+        h.tick(Duration::from_secs(1)).await;
+        let live = live_containers(&h, "c1");
+        assert_eq!(live.len(), 1);
+        assert_ne!(live[0], old);
+    }
+
+    #[tokio::test]
+    async fn slow_image_pull_does_not_block_the_reconcile_tick() {
+        let mut h = Harness::new();
+        h.docker.state().pull_delay = Duration::from_millis(250);
+        h.runner
+            .set_assignment(assignment(vec![stateless(1)]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert!(live_containers(&h, "c1").is_empty());
+        assert!(!h.runner.image_preparation_jobs.is_empty());
+
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_image_preparation_is_bounded() {
+        let mut h = Harness::new();
+        h.docker.state().pull_delay = Duration::from_millis(200);
+        let specs: Vec<_> = (1..=5)
+            .map(|index| {
+                let mut spec = stateless(index);
+                spec.image = format!("ghcr.io/acme/api@sha256:{index:064x}");
+                spec
+            })
+            .collect();
+        h.runner
+            .set_assignment(assignment(specs), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(h.runner.image_preparation_jobs.len(), 5);
+        assert!(live_containers(&h, "c1").is_empty());
+        assert_eq!(h.docker.state().active_pulls, IMAGE_PREPARATION_CONCURRENCY);
+        assert_eq!(
+            h.docker.state().max_active_pulls,
+            IMAGE_PREPARATION_CONCURRENCY
+        );
+    }
+
+    #[test]
+    fn oversized_assignment_is_rejected_by_the_bounded_read() {
+        let mut h = Harness::new();
+        let path = h.runner.config.standalone_dir.join(ASSIGNMENT_FILE);
+        std::fs::write(
+            &path,
+            vec![b' '; usize::try_from(MAX_ASSIGNMENT_BYTES).unwrap() + 1],
+        )
+        .unwrap();
+        h.runner.load_assignment();
+        assert!(h.runner.assignment.is_none());
+        assert!(h
+            .runner
+            .assignment_error
+            .as_deref()
+            .is_some_and(|error| error.contains("exceeds")));
     }
 }

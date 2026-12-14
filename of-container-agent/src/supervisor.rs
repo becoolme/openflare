@@ -12,7 +12,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::{engine::general_purpose::URL_SAFE as B64URL, Engine as _};
 use serde::Deserialize;
@@ -28,6 +28,18 @@ use crate::{
 pub const TENANT_DESCRIPTOR_SCHEMA: &str = "of-container-tenant/v5";
 pub const MAX_TENANT_DESCRIPTOR_BYTES: usize = 64 * 1024;
 pub const MAX_TENANT_IMAGE_DIGESTS: usize = 1024;
+const TENANT_RESTART_BACKOFF_BASE: Duration = Duration::from_secs(1);
+const TENANT_RESTART_BACKOFF_CAP: Duration = Duration::from_secs(60);
+
+fn tenant_restart_delay(failures: u32) -> Duration {
+    if failures <= 1 {
+        return Duration::ZERO;
+    }
+    let shift = failures.saturating_sub(2).min(6);
+    TENANT_RESTART_BACKOFF_BASE
+        .saturating_mul(1u32 << shift)
+        .min(TENANT_RESTART_BACKOFF_CAP)
+}
 
 #[derive(Clone, Debug)]
 pub struct SupervisorConfig {
@@ -495,6 +507,20 @@ struct TenantRuntime {
     fingerprint: String,
     shutdown: watch::Sender<bool>,
     task: JoinHandle<crate::Result<()>>,
+    started_at: Instant,
+    observed_alive: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TenantRestartBackoff {
+    failures: u32,
+    next_start: Option<Instant>,
+}
+
+enum TenantTaskOutcome {
+    Completed(crate::Result<()>),
+    JoinFailed(String),
+    ShutdownTimedOut,
 }
 
 /// Node-local singleflight state for image pulls. Waiting tasks hold a strong
@@ -537,6 +563,7 @@ pub struct Supervisor {
     /// still exact for every tenant it holds.
     tenant_uids: BTreeMap<String, u32>,
     tenants: BTreeMap<String, TenantRuntime>,
+    restart_backoff: BTreeMap<String, TenantRestartBackoff>,
     image_pull_permits: Arc<Semaphore>,
     image_pull_coordinator: ImagePullCoordinator,
 }
@@ -549,6 +576,7 @@ impl Supervisor {
             config,
             tenant_uids: BTreeMap::new(),
             tenants: BTreeMap::new(),
+            restart_backoff: BTreeMap::new(),
             image_pull_permits,
             image_pull_coordinator: ImagePullCoordinator::default(),
         })
@@ -814,19 +842,28 @@ impl Supervisor {
                 ),
                 shutdown,
                 task,
+                started_at: Instant::now(),
+                observed_alive: false,
             },
         );
         true
     }
 
-    async fn stop_tenant(runtime: TenantRuntime, shutdown_timeout: Duration) {
+    async fn stop_tenant(runtime: TenantRuntime, shutdown_timeout: Duration) -> TenantTaskOutcome {
         let _ = runtime.shutdown.send(true);
         let mut task = runtime.task;
         let bound = shutdown_timeout.saturating_add(Duration::from_secs(2));
-        if tokio::time::timeout(bound, &mut task).await.is_err() {
-            tracing::warn!("container tenant agent did not stop within shutdown bound; aborting");
-            task.abort();
-            let _ = task.await;
+        match tokio::time::timeout(bound, &mut task).await {
+            Ok(Ok(result)) => TenantTaskOutcome::Completed(result),
+            Ok(Err(error)) => TenantTaskOutcome::JoinFailed(error.to_string()),
+            Err(_) => {
+                tracing::warn!(
+                    "container tenant agent did not stop within shutdown bound; aborting"
+                );
+                task.abort();
+                let _ = task.await;
+                TenantTaskOutcome::ShutdownTimedOut
+            }
         }
     }
 
@@ -921,6 +958,7 @@ impl Supervisor {
     /// name. Capacity failure clears the whole desired set and therefore stops
     /// every tenant rather than guessing a subset.
     pub async fn reconcile_once(&mut self) -> io::Result<()> {
+        let now = Instant::now();
         self.image_pull_coordinator.sweep();
         of_securefs::ensure_secure_dir(&self.config.tenant_config_dir)?;
         of_securefs::ensure_socket_dir(&self.config.socket_dir, self.config.isolation.is_some())?;
@@ -1022,6 +1060,7 @@ impl Supervisor {
         for tenant in stale {
             if let Some(runtime) = self.tenants.remove(&tenant) {
                 tracing::info!(tenant = %tenant, "container tenant agent stopping");
+                self.restart_backoff.remove(&tenant);
                 Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
                 if !desired.contains_key(&tenant) {
                     // The tenant left the desired set, so no agent (and no
@@ -1105,6 +1144,14 @@ impl Supervisor {
             if self.tenants.contains_key(&provision.tenant_id) {
                 continue;
             }
+            if let Some(backoff) = self.restart_backoff.get_mut(&provision.tenant_id) {
+                if let Some(next_start) = backoff.next_start {
+                    if now < next_start {
+                        continue;
+                    }
+                    backoff.next_start = None;
+                }
+            }
             if self.config.provision_tenant_networks {
                 if let Err(error) = self.prepare_tenant_network(&provision.tenant_id).await {
                     tracing::warn!(tenant = %provision.tenant_id, error = %error, "container tenant network provisioning failed");
@@ -1137,21 +1184,73 @@ impl Supervisor {
         // A crashed tenant task must not silently disappear. Restart it after
         // one scan interval using its last provision fingerprint; repeated
         // failures remain visible in logs and bounded by the scan cadence.
+        let scan_interval = self.config.scan_interval;
         let crashed: Vec<String> = self
             .tenants
-            .iter()
-            .filter_map(|(tenant, runtime)| runtime.task.is_finished().then_some(tenant.clone()))
+            .iter_mut()
+            .filter_map(|(tenant, runtime)| {
+                if runtime.task.is_finished() {
+                    Some(tenant.clone())
+                } else {
+                    if now.saturating_duration_since(runtime.started_at) >= scan_interval {
+                        runtime.observed_alive = true;
+                    }
+                    None
+                }
+            })
             .collect();
         for tenant in crashed {
             if let Some(runtime) = self.tenants.remove(&tenant) {
-                Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
+                let observed_alive = runtime.observed_alive;
+                let outcome = Self::stop_tenant(runtime, self.config.shutdown_timeout).await;
+                match &outcome {
+                    TenantTaskOutcome::Completed(Ok(())) => {
+                        tracing::warn!(tenant = %tenant, "container tenant agent exited cleanly")
+                    }
+                    TenantTaskOutcome::Completed(Err(error)) => {
+                        tracing::warn!(tenant = %tenant, error = %error, "container tenant agent exited with an error")
+                    }
+                    TenantTaskOutcome::JoinFailed(error) => {
+                        tracing::warn!(tenant = %tenant, error = %error, "container tenant agent task failed")
+                    }
+                    TenantTaskOutcome::ShutdownTimedOut => {
+                        tracing::warn!(tenant = %tenant, "container tenant agent needed abort after exiting")
+                    }
+                }
                 if let Some(provision) = desired.get(&tenant) {
                     // The stale scan above has already proven that this runtime
                     // still matches the current descriptor/secret fingerprint.
                     // Comparing only the provision fingerprint here would never
                     // match the stored runtime fingerprint, which also carries
                     // the control-secret fingerprint suffix.
-                    tracing::warn!(tenant = %tenant, "container tenant agent exited; restarting");
+                    let previous = self
+                        .restart_backoff
+                        .get(&tenant)
+                        .map(|backoff| backoff.failures)
+                        .unwrap_or(0);
+                    let failures = if observed_alive {
+                        1
+                    } else {
+                        previous.saturating_add(1)
+                    };
+                    let delay = tenant_restart_delay(failures);
+                    self.restart_backoff.insert(
+                        tenant.clone(),
+                        TenantRestartBackoff {
+                            failures,
+                            next_start: (delay > Duration::ZERO).then_some(now + delay),
+                        },
+                    );
+                    if delay > Duration::ZERO {
+                        tracing::warn!(
+                            tenant = %tenant,
+                            failures,
+                            backoff_ms = delay.as_millis() as u64,
+                            "container tenant agent restart backing off"
+                        );
+                        continue;
+                    }
+                    tracing::warn!(tenant = %tenant, "container tenant agent restarting");
                     if self.config.provision_tenant_networks {
                         if let Err(error) = self.prepare_tenant_network(&provision.tenant_id).await
                         {
@@ -1178,9 +1277,13 @@ impl Supervisor {
                         )
                         .await;
                     }
+                } else {
+                    self.restart_backoff.remove(&tenant);
                 }
             }
         }
+        self.restart_backoff
+            .retain(|tenant, _| desired.contains_key(tenant) || self.tenants.contains_key(tenant));
         Ok(())
     }
 
@@ -2084,6 +2187,70 @@ mod tests {
         );
         let socket = of_securefs::socket_path(&config.socket_dir, "tenant:alpha");
         wait_path_exists(&socket, true).await;
+        supervisor.shutdown().await;
+    }
+
+    #[test]
+    fn tenant_restart_delay_is_zero_then_exponential_and_capped() {
+        assert_eq!(tenant_restart_delay(1), Duration::ZERO);
+        assert_eq!(tenant_restart_delay(2), Duration::from_secs(1));
+        assert_eq!(tenant_restart_delay(3), Duration::from_secs(2));
+        assert_eq!(tenant_restart_delay(7), Duration::from_secs(32));
+        assert_eq!(tenant_restart_delay(8), Duration::from_secs(60));
+        assert_eq!(tenant_restart_delay(u32::MAX), Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn repeated_immediate_tenant_crash_backs_off_restart() {
+        let root = of_securefs::ShortRoot::new("of-agent-crash-backoff").unwrap();
+        let config = test_config(root.path());
+        of_securefs::ensure_secure_dir(&config.tenant_config_dir).unwrap();
+        of_securefs::ensure_secure_dir(&config.secret_dir).unwrap();
+        let digest = format!("sha256:{}", "e".repeat(64));
+        let tenant_file = config.tenant_config_dir.join("tenant%3Aalpha.json");
+        of_securefs::atomic_write(
+            &tenant_file,
+            &descriptor("tenant:alpha", &[&digest], true),
+            0o600,
+        )
+        .unwrap();
+        of_securefs::atomic_write(
+            &config.secret_dir.join("tenant%3Aalpha"),
+            b"0123456789abcdef0123456789abcdef",
+            0o600,
+        )
+        .unwrap();
+
+        let mut supervisor = Supervisor::new(config).unwrap();
+        supervisor.reconcile_once().await.unwrap();
+        supervisor.tenants["tenant:alpha"].task.abort();
+        for _ in 0..100 {
+            if supervisor.tenants["tenant:alpha"].task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        supervisor.reconcile_once().await.unwrap();
+        assert_eq!(supervisor.tenants.len(), 1);
+
+        supervisor.tenants["tenant:alpha"].task.abort();
+        for _ in 0..100 {
+            if supervisor.tenants["tenant:alpha"].task.is_finished() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        supervisor.reconcile_once().await.unwrap();
+        assert!(
+            supervisor.tenants.is_empty(),
+            "an immediate repeated crash must not respawn in the same scan"
+        );
+        let backoff = &supervisor.restart_backoff["tenant:alpha"];
+        assert_eq!(backoff.failures, 2);
+        assert!(backoff.next_start.is_some());
+
+        supervisor.reconcile_once().await.unwrap();
+        assert!(supervisor.tenants.is_empty());
         supervisor.shutdown().await;
     }
 
