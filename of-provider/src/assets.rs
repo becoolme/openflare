@@ -267,23 +267,24 @@ fn is_config_path(path: &str) -> bool {
 /// skips dotfiles and never descends into dot-directories, so a forged
 /// manifest entry under `/.git/`, `/.of/` or any other dot-prefixed
 /// segment must fail closed here instead of being served to visitors.
-/// The one exception is a leading `.well-known/` directory (RFC 8615
-/// well-known URIs are public by definition and live at the origin
-/// root); a file literally named `.well-known` is a dotfile like any
-/// other and stays rejected.
+/// The one exception is a `.well-known/` directory (RFC 8615 well-known
+/// URIs are public by definition). The scan descends into `.well-known`
+/// at any depth (`/blog/.well-known/x` is published), so it is allowed
+/// as any non-final segment here too; rejecting a nested one would fail
+/// the whole manifest for a deploy the producer accepted. A file
+/// literally named `.well-known` is a dotfile like any other and stays
+/// rejected.
 ///
 /// The caller first requires the path to equal its
 /// `normalize_asset_path` form, so segments here are already in
 /// decoded form.
 fn manifest_entry_path_allowed(path: &str) -> bool {
     let mut segments = path.split('/').filter(|s| !s.is_empty()).peekable();
-    let mut index = 0;
     while let Some(segment) = segments.next() {
-        let well_known_dir = index == 0 && segment == ".well-known" && segments.peek().is_some();
+        let well_known_dir = segment == ".well-known" && segments.peek().is_some();
         if segment.starts_with('.') && !well_known_dir {
             return false;
         }
-        index += 1;
     }
     true
 }
@@ -1900,11 +1901,11 @@ mod normalize_tests {
     }
 
     /// Manifest revalidation mirrors the producer scan: dotfiles and
-    /// dot-directories are never published, except a leading
-    /// `.well-known/` directory (RFC 8615). Dots inside a segment
+    /// dot-directories are never published, except a `.well-known/`
+    /// directory (RFC 8615) at any depth. Dots inside a segment
     /// (`v1.0`, `release-1.2.html`) are not dot-prefixed segments.
     #[test]
-    fn manifest_entry_path_rejects_dot_segments_except_leading_well_known_dir() {
+    fn manifest_entry_path_rejects_dot_segments_except_well_known_dirs() {
         for allowed in [
             "/",
             "/index.html",
@@ -1915,6 +1916,9 @@ mod normalize_tests {
             "/.well-known/security.txt",
             "/.well-known/acme-challenge/token",
             "/.well-known/oauth-authorization-server",
+            "/foo/.well-known/bar",
+            "/blog/.well-known/acme-challenge/token",
+            "/.well-known/.well-known/x",
         ] {
             assert!(manifest_entry_path_allowed(allowed), "{allowed}");
         }
@@ -1931,7 +1935,8 @@ mod normalize_tests {
             "/.well-known/.hidden",
             "/.well-known",
             "/.well-known/",
-            "/foo/.well-known/bar",
+            "/foo/.well-known",
+            "/foo/.well-known/.env",
             "/.well-knownx/foo",
             "/.WELL-KNOWN/foo",
             "/.../x",

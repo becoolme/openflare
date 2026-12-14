@@ -533,8 +533,9 @@ async fn dot_segment_manifest_entries_fail_closed() {
     assert_eq!(code_of(&res), "ASSET_STORAGE_UNAVAILABLE");
 }
 
-/// The one producer exception stays reachable: a leading `.well-known/`
-/// directory (RFC 8615) is public by definition.
+/// The one producer exception stays reachable: a `.well-known/`
+/// directory (RFC 8615) is public by definition, at the root or nested
+/// (the producer scan descends into it at any depth).
 #[tokio::test]
 async fn well_known_manifest_entries_still_serve() {
     let e = env(
@@ -543,6 +544,7 @@ async fn well_known_manifest_entries_still_serve() {
                 "/.well-known/security.txt",
                 b"Contact: mailto:admin@example.com\n",
             ),
+            ("/blog/.well-known/assetlinks.json", b"[]"),
             ("/index.html", b"i"),
         ],
         "none",
@@ -558,6 +560,16 @@ async fn well_known_manifest_entries_still_serve() {
     .await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(body_of(res).await, b"Contact: mailto:admin@example.com\n");
+    let res = fetch(
+        &e.app,
+        &e.digest,
+        "GET",
+        "https://x/blog/.well-known/assetlinks.json",
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_of(res).await, b"[]");
 }
 
 #[tokio::test]
