@@ -5,8 +5,11 @@
 //! appends redacted, size-bounded records to a per-instance NDJSON spool in
 //! `<standalone_dir>/logs/`. cell-controller tails the spool and ships it
 //! to the plane log pipeline Workers already use (worker id
-//! `ctr:<containerId>`, boot id = instance name, `seq` per instance), whose
-//! `(cell, worker, boot, seq)` dedupe makes re-shipping safe.
+//! `ctr:<containerId>`, boot id = instance name plus the Docker container id,
+//! `seq` per instance), whose `(cell, worker, boot, seq)` dedupe makes
+//! re-shipping safe. The Docker id matters when a name is reused: a stopped
+//! deployment can later receive the same deterministic instance name, but it
+//! must never reuse the old run's `(boot, seq)` keys.
 //!
 //! Bounded on every axis: at most [`TAIL`] entries per instance per poll
 //! (a dropped-lines marker records the gap), messages cut to
@@ -40,6 +43,12 @@ const MIN_REDACT_LEN: usize = 4;
 const LEVEL_INFER_BYTES: usize = 200;
 const INPUTS_REFRESH: Duration = Duration::from_secs(30);
 pub const WORKER_PREFIX: &str = "ctr:";
+/// The plane truncates boot ids at 128 bytes. Keeping the full 64 hex
+/// characters of the Docker id leaves 63 bytes of instance-name context plus
+/// the separator, so the identity-bearing suffix is never truncated away.
+const BOOT_ID_MAX: usize = 128;
+const DOCKER_ID_HEX_LEN: usize = 64;
+const BOOT_ID_INSTANCE_PREFIX_MAX: usize = BOOT_ID_MAX - DOCKER_ID_HEX_LEN - 1;
 
 /// One spool line: the plane log record shape plus the nanosecond
 /// timestamp the collector resumes from.
@@ -48,6 +57,10 @@ pub const WORKER_PREFIX: &str = "ctr:";
 pub struct SpoolRecord {
     pub seq: u64,
     pub worker_id: String,
+    /// Instance name plus the Docker container id. Absent only in spool
+    /// files written before per-create boot ids existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_id: Option<String>,
     pub ts_ms: i64,
     pub ts_ns: u64,
     pub level: String,
@@ -72,6 +85,20 @@ pub struct Entry {
     pub stderr: bool,
     pub ts_ns: u64,
     pub text: String,
+}
+
+/// Boot identity for one created Docker container. The instance name keeps
+/// the value readable; the full Docker id makes it unique when the same
+/// deterministic instance name is created again after a runner restart.
+fn container_boot_id(instance_name: &str, docker_id: &str) -> Option<String> {
+    if docker_id.len() != DOCKER_ID_HEX_LEN || !docker_id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let prefix: String = instance_name
+        .chars()
+        .take(BOOT_ID_INSTANCE_PREFIX_MAX)
+        .collect();
+    Some(format!("{prefix}-{docker_id}"))
 }
 
 pub struct Collector<D: DockerApi> {
@@ -133,9 +160,19 @@ impl<D: DockerApi> Collector<D> {
                 continue;
             };
             live.insert(instance.name.clone());
+            let Some(boot_id) = container_boot_id(&instance.name, &instance.id) else {
+                tracing::warn!(
+                    instance = %instance.name,
+                    "standalone logs: Docker container id invalid"
+                );
+                continue;
+            };
             let worker_id = format!("{WORKER_PREFIX}{container}");
             let secrets = redaction_list(self.inputs.tenant_secret_values(tenant));
-            if let Err(error) = self.collect(&instance.name, &worker_id, &secrets).await {
+            if let Err(error) = self
+                .collect(&instance.name, &instance.id, &boot_id, &worker_id, &secrets)
+                .await
+            {
                 tracing::warn!(instance = %instance.name, %error, "standalone logs: collect failed");
             }
         }
@@ -145,18 +182,28 @@ impl<D: DockerApi> Collector<D> {
         }
     }
 
-    async fn collect(&mut self, name: &str, worker_id: &str, secrets: &[String]) -> io::Result<()> {
+    async fn collect(
+        &mut self,
+        name: &str,
+        docker_id: &str,
+        boot_id: &str,
+        worker_id: &str,
+        secrets: &[String],
+    ) -> io::Result<()> {
         let spool = self.dir.join(format!("{name}{SPOOL_SUFFIX}"));
         let cursor = match self.cursors.get(name) {
             Some(cursor) => *cursor,
             None => recover_cursor(&self.dir, name)?,
         };
         let mut tail = TAIL;
-        let body = match self.docker.logs(name, cursor.ts_ns, tail).await {
+        // Read by id, not by name: a remove/create race may already have
+        // reused the name, and lines from that newer container must never be
+        // stamped with the listed container's boot id.
+        let body = match self.docker.logs(docker_id, cursor.ts_ns, tail).await {
             Ok(body) => body,
             Err(_) => {
                 tail = FALLBACK_TAIL;
-                self.docker.logs(name, cursor.ts_ns, tail).await?
+                self.docker.logs(docker_id, cursor.ts_ns, tail).await?
             }
         };
         let Some(body) = body else {
@@ -164,7 +211,7 @@ impl<D: DockerApi> Collector<D> {
             return Ok(());
         };
         let entries = parse_stream(&body);
-        let (records, next) = build_records(cursor, &entries, tail, worker_id, secrets);
+        let (records, next) = build_records(cursor, &entries, tail, worker_id, boot_id, secrets);
         if !records.is_empty() {
             append(&spool, &records)?;
         }
@@ -180,6 +227,7 @@ fn build_records(
     entries: &[Entry],
     tail: usize,
     worker_id: &str,
+    boot_id: &str,
     secrets: &[String],
 ) -> (Vec<SpoolRecord>, Cursor) {
     let mut next = cursor;
@@ -214,6 +262,7 @@ fn build_records(
         records.push(SpoolRecord {
             seq: next.seq,
             worker_id: worker_id.to_string(),
+            boot_id: Some(boot_id.to_string()),
             ts_ms: (ts_ns / 1_000_000) as i64,
             ts_ns,
             level: "warn".into(),
@@ -236,6 +285,7 @@ fn build_records(
         records.push(SpoolRecord {
             seq: next.seq,
             worker_id: worker_id.to_string(),
+            boot_id: Some(boot_id.to_string()),
             ts_ms: (entry.ts_ns / 1_000_000) as i64,
             ts_ns: entry.ts_ns,
             level: infer_level(&message).into(),
@@ -993,7 +1043,7 @@ mod tests {
             entry(30, "plain stdout line"),
             stderr_plain,
         ];
-        let (records, _) = build_records(Cursor::default(), &entries, TAIL, "ctr:c1", &[]);
+        let (records, _) = build_records(Cursor::default(), &entries, TAIL, "ctr:c1", "boot", &[]);
         let observed: Vec<_> = records
             .iter()
             .map(|record| {
@@ -1020,7 +1070,14 @@ mod tests {
         let secrets = redaction_list(vec!["ERROR".into()]);
         let mut stderr = entry(10, "ERROR failed");
         stderr.stderr = true;
-        let (records, _) = build_records(Cursor::default(), &[stderr], TAIL, "ctr:c1", &secrets);
+        let (records, _) = build_records(
+            Cursor::default(),
+            &[stderr],
+            TAIL,
+            "ctr:c1",
+            "boot",
+            &secrets,
+        );
         assert_eq!(records[0].message, "[REDACTED] failed");
         assert_eq!(records[0].level, "info");
         assert_eq!(records[0].kind, "stderr");
@@ -1037,7 +1094,8 @@ mod tests {
     #[test]
     fn skips_entries_the_cursor_already_covers() {
         let first = [entry(10, "a"), entry(20, "b"), entry(20, "c")];
-        let (records, cursor) = build_records(Cursor::default(), &first, TAIL, "ctr:c1", &[]);
+        let (records, cursor) =
+            build_records(Cursor::default(), &first, TAIL, "ctr:c1", "boot", &[]);
         assert_eq!(records.len(), 3);
         assert_eq!(
             cursor,
@@ -1054,7 +1112,7 @@ mod tests {
             entry(20, "d"),
             entry(30, "e"),
         ];
-        let (records, cursor) = build_records(cursor, &second, TAIL, "ctr:c1", &[]);
+        let (records, cursor) = build_records(cursor, &second, TAIL, "ctr:c1", "boot", &[]);
         let messages: Vec<_> = records.iter().map(|r| r.message.as_str()).collect();
         assert_eq!(messages, ["d", "e"]);
         assert_eq!(records[0].seq, 4);
@@ -1066,7 +1124,8 @@ mod tests {
                 at_ts: 1
             }
         );
-        let (records, unchanged) = build_records(cursor, &[entry(30, "e")], TAIL, "ctr:c1", &[]);
+        let (records, unchanged) =
+            build_records(cursor, &[entry(30, "e")], TAIL, "ctr:c1", "boot", &[]);
         assert!(records.is_empty());
         assert_eq!(unchanged, cursor);
     }
@@ -1079,7 +1138,7 @@ mod tests {
             at_ts: 1,
         };
         let entries = [entry(10, "x"), entry(11, "y")];
-        let (records, next) = build_records(cursor, &entries, 2, "ctr:c1", &[]);
+        let (records, next) = build_records(cursor, &entries, 2, "ctr:c1", "boot", &[]);
         assert_eq!(records.len(), 3);
         assert_eq!(records[0].kind, "system");
         assert_eq!(records[0].level, "warn");
@@ -1088,7 +1147,7 @@ mod tests {
         assert_eq!(next.seq, 10);
         // A full page that starts at the cursor is not a gap.
         let entries = [entry(5, "old"), entry(11, "y")];
-        let (records, _) = build_records(cursor, &entries, 2, "ctr:c1", &[]);
+        let (records, _) = build_records(cursor, &entries, 2, "ctr:c1", "boot", &[]);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].kind, "stdout");
     }
@@ -1103,6 +1162,7 @@ mod tests {
             &[entry(10, "a"), entry(10, "b")],
             TAIL,
             "ctr:c1",
+            "boot",
             &[],
         );
         append(&spool, &records).unwrap();
@@ -1128,6 +1188,7 @@ mod tests {
                 &[entry(cursor.ts_ns + 1, &big)],
                 TAIL,
                 "ctr:c1",
+                "boot",
                 &[],
             );
             append(&spool, &records).unwrap();
@@ -1182,6 +1243,7 @@ mod tests {
                         naming::LABEL_TENANT: "t1",
                         naming::LABEL_CONTAINER: "c1",
                     }}),
+                    id: "a".repeat(64),
                     running: true,
                     exit_code: 0,
                     archives: Vec::new(),
@@ -1206,6 +1268,10 @@ mod tests {
             .collect();
         assert_eq!(records.len(), 2);
         assert_eq!(records[0].worker_id, "ctr:c1");
+        assert_eq!(
+            records[0].boot_id.as_deref(),
+            container_boot_id(name, &"a".repeat(64)).as_deref()
+        );
         assert_eq!(records[0].message, "connecting with [REDACTED]");
         assert_eq!(
             (
@@ -1224,6 +1290,74 @@ mod tests {
         let mut restarted = Collector::new(docker, standalone.path(), inputs.path());
         restarted.tick(Instant::now()).await;
         assert_eq!(std::fs::read_to_string(&spool).unwrap(), text);
+    }
+
+    #[test]
+    fn boot_ids_keep_the_full_docker_id_inside_the_plane_bound() {
+        let docker_id = "e".repeat(64);
+        let instance = format!("ofc-{}", "a".repeat(124));
+        let boot = container_boot_id(&instance, &docker_id).unwrap();
+        assert_eq!(boot.len(), 128);
+        assert!(boot.ends_with(&docker_id));
+        assert!(container_boot_id(&instance, "short").is_none());
+        assert!(container_boot_id(&instance, &"g".repeat(64)).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_recreated_instance_gets_a_fresh_log_boot_id() {
+        use super::super::docker::mock::MockDocker;
+        let standalone = tempfile::tempdir().unwrap();
+        let inputs = tempfile::tempdir().unwrap();
+        let render = inputs.path().join(super::super::inputs::RENDER_INPUTS_FILE);
+        std::fs::write(&render, r#"{"secrets":{}}"#).unwrap();
+        std::fs::set_permissions(&render, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let docker = MockDocker::default();
+        let mut docker_api = docker.clone();
+        let name = "ofc-0123456789abcdef-01234567-r0-g0";
+        let body = serde_json::json!({"Labels": {
+            naming::LABEL_TENANT: "t1",
+            naming::LABEL_CONTAINER: "c1",
+        }});
+        docker_api.create(name, &body).await.unwrap();
+        docker
+            .state()
+            .logs
+            .insert(name.into(), frame(1, &format!("{T0} first\n")));
+        let mut collector = Collector::new(docker.clone(), standalone.path(), inputs.path());
+        collector.tick(Instant::now()).await;
+
+        // Docker may hand the same deterministic name out again for a later
+        // create, but never the same container id.
+        docker_api.remove(name).await.unwrap();
+        docker_api.create(name, &body).await.unwrap();
+        docker
+            .state()
+            .logs
+            .insert(name.into(), frame(1, &format!("{T1} second\n")));
+        let second_id = docker.state().containers[name].id.clone();
+        collector.tick(Instant::now()).await;
+        assert_eq!(
+            docker.state().log_requests.last().map(String::as_str),
+            Some(second_id.as_str()),
+            "the replacement must be read by Docker id, not by its reused name"
+        );
+
+        let spool = standalone
+            .path()
+            .join(LOGS_DIR)
+            .join(format!("{name}{SPOOL_SUFFIX}"));
+        let records: Vec<SpoolRecord> = std::fs::read_to_string(&spool)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(records.len(), 2);
+        let first = records[0].boot_id.as_deref().unwrap();
+        let second = records[1].boot_id.as_deref().unwrap();
+        assert_ne!(first, second);
+        assert!(first.starts_with(name));
+        assert!(second.starts_with(name));
+        assert_eq!(records[1].seq, 2);
     }
 
     #[test]

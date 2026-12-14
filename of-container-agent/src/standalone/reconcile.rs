@@ -6640,6 +6640,7 @@ mod tests {
             helper.clone(),
             crate::standalone::docker::mock::MockContainer {
                 body: helper_body("t1", "c1", "vol_1", "op_gone"),
+                id: "b".repeat(64),
                 running: false,
                 exit_code: 0,
                 archives: vec![],
@@ -6782,6 +6783,7 @@ mod tests {
             stray.clone(),
             crate::standalone::docker::mock::MockContainer {
                 body: helper_body("t1", "c1", "vol_1", "op_stray"),
+                id: "c".repeat(64),
                 running: false,
                 exit_code: 0,
                 archives: vec![],

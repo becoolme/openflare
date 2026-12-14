@@ -3,18 +3,22 @@
 //! `of-container-runner` (which owns the Docker socket) spools each
 //! instance's stdout/stderr into `<standalone.dir>/logs/<instance>.ndjson`
 //! (one previous generation kept as `.ndjson.1`). Every line is a
-//! [`LogRecord`] with worker id `ctr:<containerId>` and a per-instance
-//! contiguous `seq`. This shipper tails those spools and pushes new records
-//! through the same plane endpoint and [`LogSink`] Workers use, with the
-//! instance name as boot id — so the plane's `(cell, worker, boot, seq)`
-//! dedupe makes any re-push (controller restart, retry) idempotent.
+//! [`LogRecord`] with worker id `ctr:<containerId>`, a per-instance
+//! contiguous `seq`, and a boot id that pairs the instance name with the
+//! Docker container id. This shipper tails those spools and pushes new
+//! records through the same plane endpoint and [`LogSink`] Workers use -
+//! so the plane's `(cell, worker, boot, seq)` dedupe makes any re-push
+//! (controller restart, retry) idempotent without confusing a later
+//! container that reuses the same instance name for the one that wrote the
+//! older rows. Spool lines written before boot ids existed fall back to the
+//! instance name, their historical boot id.
 //!
 //! Contract:
 //! - **Observational**: never touches the desired/ack channel.
-//! - **Ordered, no silent holes**: records ship in `seq` order. A hole
-//!   (spool rotated between the two reads of one pass) is re-read once
-//!   before it is accepted as real (rotated away while the controller was
-//!   down).
+//! - **Ordered, no silent holes**: records for one boot ship in `seq`
+//!   order. A hole (spool rotated between the two reads of one pass) is
+//!   re-read once before it is accepted as real (rotated away while the
+//!   controller was down).
 //! - **Bounded**: batches of at most [`MAX_BATCH_RECORDS`] records and
 //!   [`MAX_BATCH_BYTES`] of message text; spool files over
 //!   [`MAX_SPOOL_BYTES`] are skipped; an unchanged spool is not re-read.
@@ -25,6 +29,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use serde::Deserialize;
 
 use crate::logs::{DropCounters, LogRecord, LogSink, PushBatch};
 
@@ -42,9 +48,31 @@ pub const BACKOFF_MAX: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct InstanceCursor {
-    acked: u64,
+    /// Highest acknowledged sequence per boot id. These streams share one
+    /// spool file name but have independent `(boot, seq)` identities in the
+    /// plane, so one boot's high-water mark must never hide another boot's
+    /// restarted sequence.
+    acked: BTreeMap<String, u64>,
     /// Spool sizes when everything in them was acknowledged.
     shipped_sizes: Option<(u64, u64)>,
+}
+
+#[derive(Debug)]
+struct PendingRecord {
+    boot_id: String,
+    record: LogRecord,
+}
+
+/// A spool line is the plane record plus collection-local metadata. The
+/// runner stamps `bootId` on every new line; pre-upgrade lines do not have
+/// it and keep their historical implicit boot id (the instance name).
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SpoolLine {
+    #[serde(flatten)]
+    record: LogRecord,
+    #[serde(default)]
+    boot_id: Option<String>,
 }
 
 /// Outcome of one tick (counts only, never tenant text).
@@ -108,40 +136,67 @@ impl<K: LogSink> ContainerLogShipper<K> {
 
     async fn ship_instance(&mut self, instance: &str) -> Result<usize, String> {
         let sizes = spool_sizes(&self.dir, instance);
-        let cursor = self.cursors.entry(instance.to_string()).or_default();
-        if cursor.shipped_sizes == Some(sizes) {
-            return Ok(0);
+        {
+            let cursor = self.cursors.entry(instance.to_string()).or_default();
+            if cursor.shipped_sizes == Some(sizes) {
+                return Ok(0);
+            }
         }
-        let acked = cursor.acked;
-        let mut records = read_pending(&self.dir, instance, acked)?;
-        if acked > 0 && records.first().is_some_and(|first| first.seq > acked + 1) {
+        let records = read_pending(&self.dir, instance)?;
+        let present: BTreeSet<String> = records
+            .iter()
+            .map(|record| record.boot_id.clone())
+            .collect();
+        let acked = {
+            let cursor = self.cursors.entry(instance.to_string()).or_default();
+            // Boot state is only useful while the spool still contains that
+            // boot's records. Once both rotations have dropped them there is
+            // nothing left to redeliver, and retaining ids would make cursor
+            // memory proportional to instance-create count instead of spool
+            // size.
+            cursor.acked.retain(|boot, _| present.contains(boot));
+            cursor.acked.clone()
+        };
+        let mut records = pending_after_ack(records, &acked);
+        if has_hole(&records, &acked) {
             // A hole: most likely the runner rotated between our two reads.
-            records = read_pending(&self.dir, instance, acked)?;
+            records = pending_after_ack(read_pending(&self.dir, instance)?, &acked);
         }
         let mut shipped = 0;
         let mut start = 0;
         let dropped = DropCounters::default();
         while start < records.len() {
+            let boot_id = records[start].boot_id.clone();
             let mut end = start;
             let mut bytes = 0;
             while end < records.len()
+                && records[end].boot_id == boot_id
                 && end - start < MAX_BATCH_RECORDS
-                && (end == start || bytes + records[end].message.len() <= MAX_BATCH_BYTES)
+                && (end == start || bytes + records[end].record.message.len() <= MAX_BATCH_BYTES)
             {
-                bytes += records[end].message.len();
+                bytes += records[end].record.message.len();
                 end += 1;
             }
-            let batch = &records[start..end];
+            // The plane batch carries one boot id for the whole slice. Clone
+            // at most one bounded batch here rather than mixing generations
+            // or changing the shared worker-log wire type.
+            let batch: Vec<LogRecord> = records[start..end]
+                .iter()
+                .map(|pending| pending.record.clone())
+                .collect();
             self.sink
                 .push(&PushBatch {
                     pod_id: POD_ID,
-                    boot_id: instance,
-                    records: batch,
+                    boot_id: &boot_id,
+                    records: &batch,
                     dropped: &dropped,
                 })
                 .await?;
             let cursor = self.cursors.entry(instance.to_string()).or_default();
-            cursor.acked = batch.last().map_or(cursor.acked, |record| record.seq);
+            if let Some(last) = batch.last() {
+                let ack = cursor.acked.entry(boot_id.clone()).or_insert(0);
+                *ack = (*ack).max(last.seq);
+            }
             shipped += batch.len();
             start = end;
         }
@@ -188,9 +243,12 @@ fn spool_sizes(dir: &Path, instance: &str) -> (u64, u64) {
     (size(ROTATED_SUFFIX), size(SPOOL_SUFFIX))
 }
 
-/// Records with `seq > acked` from both generations, in `seq` order.
-fn read_pending(dir: &Path, instance: &str, acked: u64) -> Result<Vec<LogRecord>, String> {
-    let mut by_seq = BTreeMap::new();
+/// Every complete record from both spool generations, grouped by boot and
+/// ordered by sequence inside it. Exact duplicate `(boot, seq)` lines (a
+/// rotation boundary) collapse; the same sequence under different boots does
+/// not, because those are independent identities in the plane.
+fn read_pending(dir: &Path, instance: &str) -> Result<Vec<PendingRecord>, String> {
+    let mut by_key = BTreeMap::new();
     for suffix in [ROTATED_SUFFIX, SPOOL_SUFFIX] {
         let path = dir.join(format!("{instance}{suffix}"));
         let Some(bytes) = read_spool(&path)? else {
@@ -202,15 +260,64 @@ fn read_pending(dir: &Path, instance: &str, acked: u64) -> Result<Vec<LogRecord>
             None => continue,
         };
         for line in complete.split(|b| *b == b'\n') {
-            let Ok(record) = serde_json::from_slice::<LogRecord>(line) else {
+            let Ok(line) = serde_json::from_slice::<SpoolLine>(line) else {
                 continue;
             };
-            if record.seq > acked {
-                by_seq.insert(record.seq, record);
-            }
+            let boot_id = match line.boot_id {
+                Some(boot_id) if valid_boot_id(&boot_id) => boot_id,
+                // Corrupt local metadata must not be allowed to overwrite a
+                // boot id, but the historical missing field means the
+                // instance name.
+                Some(_) => continue,
+                None => instance.to_string(),
+            };
+            let seq = line.record.seq;
+            by_key.insert(
+                (boot_id.clone(), seq),
+                PendingRecord {
+                    boot_id,
+                    record: line.record,
+                },
+            );
         }
     }
-    Ok(by_seq.into_values().collect())
+    Ok(by_key.into_values().collect())
+}
+
+fn valid_boot_id(boot_id: &str) -> bool {
+    !boot_id.is_empty()
+        && boot_id.len() <= 128
+        && boot_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn pending_after_ack(
+    records: Vec<PendingRecord>,
+    acked: &BTreeMap<String, u64>,
+) -> Vec<PendingRecord> {
+    records
+        .into_iter()
+        .filter(|record| {
+            record.record.seq > acked.get(&record.boot_id).copied().unwrap_or(0)
+        })
+        .collect()
+}
+
+/// The first pending record of a boot must continue that boot's acknowledged
+/// sequence. Anything larger is a hole candidate and gets one re-read.
+fn has_hole(records: &[PendingRecord], acked: &BTreeMap<String, u64>) -> bool {
+    let mut seen = BTreeSet::new();
+    for record in records {
+        if !seen.insert(record.boot_id.as_str()) {
+            continue;
+        }
+        let ack = acked.get(&record.boot_id).copied().unwrap_or(0);
+        if ack > 0 && record.record.seq > ack + 1 {
+            return true;
+        }
+    }
+    false
 }
 
 fn read_spool(path: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -265,11 +372,43 @@ mod tests {
         }
     }
 
+    /// Minimal model of the plane log store: rows persist across shipper
+    /// restarts and `on conflict (boot_id, seq) do nothing` applies.
+    #[derive(Clone, Default)]
+    struct PlaneSink {
+        stored: Arc<Mutex<BTreeMap<(String, u64), String>>>,
+    }
+
+    #[async_trait]
+    impl LogSink for PlaneSink {
+        async fn push(&self, batch: &PushBatch<'_>) -> Result<crate::logs::PushAck, String> {
+            assert_eq!(batch.pod_id, POD_ID);
+            let mut stored = self.stored.lock().unwrap();
+            for record in batch.records {
+                stored
+                    .entry((batch.boot_id.to_string(), record.seq))
+                    .or_insert_with(|| record.message.clone());
+            }
+            Ok(crate::logs::PushAck::default())
+        }
+    }
+
     fn line(seq: u64, message: &str) -> String {
         format!(
             "{{\"seq\":{seq},\"workerId\":\"ctr:c1\",\"tsMs\":{seq},\"tsNs\":{seq}000000,\
              \"level\":\"info\",\"kind\":\"stdout\",\"message\":\"{message}\",\"truncated\":false}}\n"
         )
+    }
+
+    fn line_with_boot(seq: u64, message: &str, boot_id: &str) -> String {
+        format!(
+            "{{\"seq\":{seq},\"workerId\":\"ctr:c1\",\"bootId\":\"{boot_id}\",\"tsMs\":{seq},\"tsNs\":{seq}000000,\
+             \"level\":\"info\",\"kind\":\"stdout\",\"message\":\"{message}\",\"truncated\":false}}\n"
+        )
+    }
+
+    fn boot(name: &str, fill: char) -> String {
+        format!("{}-{}", name, fill.to_string().repeat(64))
     }
 
     fn write(dir: &Path, file: &str, seqs: std::ops::RangeInclusive<u64>) {
@@ -353,6 +492,72 @@ mod tests {
             .map(|p| p.1.clone())
             .collect();
         assert_eq!(pushed, [vec![1, 2], vec![3, 4]]);
+    }
+
+    #[tokio::test]
+    async fn mixed_boot_generations_are_pushed_under_their_own_ids() {
+        let (root, logs) = setup();
+        let name = "ofc-aaaa-bbbb-r0-g1";
+        let first = boot(name, 'a');
+        let second = boot(name, 'b');
+        let body = [
+            line_with_boot(1, "old-a", &first),
+            line_with_boot(2, "old-b", &first),
+            // A restarted sequence belongs to the replacement boot; it must
+            // not collapse into or inherit the previous boot's high-water mark.
+            line_with_boot(1, "new-a", &second),
+        ]
+        .concat();
+        std::fs::write(logs.join(format!("{name}{SPOOL_SUFFIX}")), body).unwrap();
+        let sink = Sink::default();
+        let mut shipper = ContainerLogShipper::new(root.path(), sink.clone());
+        assert_eq!(shipper.tick(Instant::now()).await.shipped, 3);
+        assert_eq!(
+            *sink.pushes.lock().unwrap(),
+            vec![(first, vec![1, 2]), (second, vec![1])]
+        );
+    }
+
+    #[tokio::test]
+    async fn recreated_instance_lines_are_stored_against_the_old_rows() {
+        // Regression for the runner-restart failure: the deployment name,
+        // sequence numbers and spool file name all repeat, while the plane
+        // still contains the previous run's rows. Only the boot id can keep
+        // the new rows from being dropped as duplicates.
+        let (root, logs) = setup();
+        let name = "ofc-aaaa-bbbb-r0-g0";
+        let first = boot(name, 'c');
+        let second = boot(name, 'd');
+        let file = logs.join(format!("{name}{SPOOL_SUFFIX}"));
+        let old: String = (1..=2)
+            .map(|seq| line_with_boot(seq, "old", &first))
+            .collect();
+        std::fs::write(&file, old).unwrap();
+        let sink = PlaneSink::default();
+        let mut first_shipper = ContainerLogShipper::new(root.path(), sink.clone());
+        assert_eq!(first_shipper.tick(Instant::now()).await.shipped, 2);
+        assert_eq!(sink.stored.lock().unwrap().len(), 2);
+
+        std::fs::remove_file(&file).unwrap();
+        let new: String = (1..=2)
+            .map(|seq| line_with_boot(seq, "new", &second))
+            .collect();
+        std::fs::write(&file, new).unwrap();
+        let mut second_shipper = ContainerLogShipper::new(root.path(), sink.clone());
+        assert_eq!(second_shipper.tick(Instant::now()).await.shipped, 2);
+
+        let stored = sink.stored.lock().unwrap();
+        assert_eq!(stored.len(), 4);
+        for seq in 1..=2 {
+            assert_eq!(
+                stored.get(&(first.clone(), seq)).map(String::as_str),
+                Some("old")
+            );
+            assert_eq!(
+                stored.get(&(second.clone(), seq)).map(String::as_str),
+                Some("new")
+            );
+        }
     }
 
     #[tokio::test]
