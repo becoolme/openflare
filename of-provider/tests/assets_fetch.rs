@@ -456,6 +456,70 @@ async fn cross_tenant_manifest_is_invisible() {
     assert_ne!(res.status(), StatusCode::OK);
 }
 
+/// A forged manifest that bypassed the producer scan (e.g. placed via
+/// a direct store upload) must fail closed on read: dot-directory and
+/// dotfile entries (`/.git/`, `/.of/`, `/.env`) are never published by
+/// `scan_assets_dir`, so `manifest()` revalidation rejects the whole
+/// manifest instead of serving the entry to unauthenticated visitors.
+#[tokio::test]
+async fn dot_segment_manifest_entries_fail_closed() {
+    for path in [
+        "/.git/config",
+        "/.of/keys/signing.seed",
+        "/.env",
+        "/foo/.git/config",
+        "/.well-known/.git/config",
+    ] {
+        let files: Vec<(&str, &[u8])> = vec![
+            ("/index.html", b"i".as_slice()),
+            (path, b"secret".as_slice()),
+        ];
+        let e = env(&files, "none", TENANT);
+        let res = fetch(&e.app, &e.digest, "GET", &format!("https://x{path}"), &[]).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path} must fail closed, not serve"
+        );
+        assert_eq!(code_of(&res), "ASSET_STORAGE_UNAVAILABLE", "{path}");
+        // Fail closed means the whole manifest: even the legitimate
+        // entry in it is not served from a poisoned manifest.
+        let res = fetch(&e.app, &e.digest, "GET", "https://x/", &[]).await;
+        assert_eq!(
+            res.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{path}: poisoned manifest must not serve any entry"
+        );
+    }
+}
+
+/// The one producer exception stays reachable: a leading `.well-known/`
+/// directory (RFC 8615) is public by definition.
+#[tokio::test]
+async fn well_known_manifest_entries_still_serve() {
+    let e = env(
+        &[
+            (
+                "/.well-known/security.txt",
+                b"Contact: mailto:admin@example.com\n",
+            ),
+            ("/index.html", b"i"),
+        ],
+        "none",
+        TENANT,
+    );
+    let res = fetch(
+        &e.app,
+        &e.digest,
+        "GET",
+        "https://x/.well-known/security.txt",
+        &[],
+    )
+    .await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(body_of(res).await, b"Contact: mailto:admin@example.com\n");
+}
+
 #[tokio::test]
 async fn forged_object_digest_never_served() {
     // put_object_verified refuses bytes that do not hash to the digest.
