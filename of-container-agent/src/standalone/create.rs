@@ -123,7 +123,7 @@ pub fn build(plan: &InstancePlan<'_>, inputs: &Inputs) -> Result<BuiltCreate, St
         );
         volume_labels.insert(naming::LABEL_TENANT.to_string(), tenant.to_string());
         volume_labels.insert(naming::LABEL_ENV.to_string(), spec.network_id.clone());
-        volume_labels.insert("openflare.volume".to_string(), volume.volume_id.clone());
+        volume_labels.insert(naming::LABEL_VOLUME.to_string(), volume.volume_id.clone());
         volume_labels.insert(naming::LABEL_ROLE.to_string(), "data".into());
         volume_names.insert(name.clone());
         volumes.push((name, volume_labels));

@@ -2457,6 +2457,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             net_tx_bytes: Some(1),
             blk_read_bytes: Some(1),
             blk_write_bytes: Some(1),
+            volumes: vec![],
         }
     }
 

@@ -14,6 +14,8 @@ pub const LABEL_CONTAINER: &str = "openflare.container";
 pub const LABEL_DEPLOYMENT: &str = "openflare.deployment";
 pub const LABEL_REPLICA: &str = "openflare.replica";
 pub const LABEL_ROLE: &str = "openflare.role";
+/// Control-plane volume id on a runner-owned data volume.
+pub const LABEL_VOLUME: &str = "openflare.volume";
 pub const LABEL_SPEC: &str = "openflare.spec";
 /// Hash of the deployment-specific create inputs, excluding host-level
 /// runtime/quota settings. Paired with [`LABEL_HOST_SPEC`] so a restart can
