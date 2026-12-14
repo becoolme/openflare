@@ -668,16 +668,16 @@ impl ObjectStore for FsStore {
         let _guard = self.cas_lock.lock().unwrap_or_else(|e| e.into_inner());
         let _lock = self.lock_key(key)?;
         match std::fs::remove_file(&path) {
-            Ok(()) => {
-                // directory fsync: persists the unlink before delete returns Ok.
-                Self::sync_dir(dir)?;
-                Ok(())
-            }
-            // Delete is idempotent; no mutation happened when the object was
-            // already gone, so there is no removal to fsync.
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(StoreError::unavailable(true, format!("delete: {e}"))),
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(StoreError::unavailable(true, format!("delete: {e}"))),
         }
+        // Whether this call removed the entry or an earlier delete already
+        // did, flush the directory before reporting success: a retry after a
+        // failed first delete must not skip the fsync that makes the absence
+        // durable.
+        Self::sync_dir(dir)?;
+        Ok(())
     }
 }
 

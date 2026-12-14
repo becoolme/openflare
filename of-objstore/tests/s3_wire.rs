@@ -85,6 +85,9 @@ struct MockState {
     /// When set, object GET responses declare this Content-Length instead
     /// of the actual body length (a backend lying about its body size).
     get_declared_content_length: Option<u64>,
+    /// When true, slow object GET responses omit Content-Length, so the body
+    /// is delimited by connection close (exercises the no-declared-length path).
+    slow_body_omit_content_length: bool,
     /// When set, list responses declare this Content-Length instead of the
     /// actual XML body length.
     list_declared_content_length: Option<u64>,
@@ -480,6 +483,7 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
                 let slow = st.slow_body_chunk_delay;
                 let honor_range = st.honor_range;
                 let declared_cl = st.get_declared_content_length.map(|v| v as usize);
+                let omit_cl = st.slow_body_omit_content_length;
                 let range_header = headers
                     .iter()
                     .find(|(k, _)| k == "range")
@@ -523,14 +527,23 @@ fn handle_connection(state: Arc<Mutex<MockState>>, mut stream: std::net::TcpStre
                     // Eight writes with pauses: the whole body takes
                     // 8*delay, well past the client's per-request timeout,
                     // but no single read stalls for that long.
-                    respond_with_length(
-                        &mut stream,
-                        "200 OK",
-                        &[("etag", "\"deadbeef\"")],
-                        bytes.len(),
-                        b"",
-                    )
-                    .unwrap();
+                    if omit_cl {
+                        let head =
+                            "HTTP/1.1 200 OK\r\nconnection: close\r\netag: \"deadbeef\"\r\n\r\n";
+                        stream
+                            .write_all(head.as_bytes())
+                            .and_then(|()| stream.flush())
+                            .unwrap();
+                    } else {
+                        respond_with_length(
+                            &mut stream,
+                            "200 OK",
+                            &[("etag", "\"deadbeef\"")],
+                            bytes.len(),
+                            b"",
+                        )
+                        .unwrap();
+                    }
                     let chunk = bytes.len().div_ceil(8).max(1);
                     for part in bytes.chunks(chunk) {
                         // The client may give up (and close) during the slow
@@ -1251,6 +1264,70 @@ fn get_to_file_overall_deadline_stops_byte_dripping_and_removes_partial() {
     assert!(
         !dst.exists(),
         "a failed streaming download must remove its partial destination"
+    );
+}
+
+/// The fallback deadline applies when the backend declares no Content-Length
+/// at all: an EOF-delimited response must not be able to drip forever either.
+#[test]
+fn get_to_file_overall_deadline_stops_unlengthed_byte_dripping() {
+    let timeout = Duration::from_millis(200);
+    let (store, _state) = spawn_mock_with_timeout(
+        MockState {
+            slow_body_chunk_delay: Some(Duration::from_millis(150)),
+            slow_body_omit_content_length: true,
+            ..Default::default()
+        },
+        timeout,
+    );
+    let payload: Vec<u8> = (0u8..=255).cycle().take(16 * 1024).collect();
+    block(store.put("w/drip-no-len.bin", &payload)).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("dst.bin");
+    let started = Instant::now();
+    let err = block(store.get_to_file("w/drip-no-len.bin", &dst)).unwrap_err();
+    match err {
+        of_objstore::StoreError::Unavailable { retryable, reason } => {
+            assert!(retryable, "overall timeout is retryable: {reason}");
+            assert!(reason.contains("overall deadline"), "reason: {reason}");
+        }
+        other => panic!("expected overall deadline error, got {other:?}"),
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the unlengthed drip must stop at the fallback deadline, took {:?}",
+        started.elapsed()
+    );
+    assert!(!dst.exists());
+}
+
+/// A body that ends before its declared Content-Length is a failed download,
+/// and the partial destination must not remain for a later restore attempt.
+#[test]
+fn get_to_file_short_body_removes_partial_destination() {
+    let (store, state) = spawn_mock(false);
+    let payload: Vec<u8> = (0u8..=255).cycle().take(4096).collect();
+    block(store.put("w/short.bin", &payload)).unwrap();
+    state.lock().unwrap().get_declared_content_length = Some((payload.len() * 2) as u64);
+
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("dst.bin");
+    std::fs::write(&dst, b"preexisting").unwrap();
+    let err = block(store.get_to_file("w/short.bin", &dst)).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            of_objstore::StoreError::Unavailable {
+                retryable: true,
+                ..
+            } | of_objstore::StoreError::Corrupt(_)
+        ),
+        "a short body must fail the download: {err:?}"
+    );
+    assert!(
+        !dst.exists(),
+        "a failed length validation must remove the partial destination"
     );
 }
 
