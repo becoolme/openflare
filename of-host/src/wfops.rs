@@ -283,55 +283,154 @@ async fn dispatch(State(state): State<Arc<WfopsState>>, body: Bytes) -> Response
         }
     };
 
+    // Observability: preserve WHICH stage failed (and a short detail)
+    // server-side. The client-facing bodies below stay fixed — the
+    // underlying error may carry socket paths, but never reaches the
+    // caller; it only lands in the host log + failure counter.
+    #[derive(Debug, Clone, Copy)]
+    enum Stage {
+        Connect,
+        Handshake,
+        Ready,
+        Send,
+        Body,
+        TooLarge,
+        Timeout,
+    }
+    impl Stage {
+        fn name(self) -> &'static str {
+            match self {
+                Stage::Connect => "connect",
+                Stage::Handshake => "handshake",
+                Stage::Ready => "ready",
+                Stage::Send => "send",
+                Stage::Body => "body",
+                Stage::TooLarge => "body_too_large",
+                Stage::Timeout => "timeout",
+            }
+        }
+    }
+    #[derive(Debug)]
+    struct UpstreamFailure {
+        stage: Stage,
+        detail: String,
+    }
+    fn shorten(mut s: String) -> String {
+        const MAX: usize = 200;
+        if s.len() > MAX {
+            s.truncate(MAX);
+        }
+        s
+    }
+    let tenant_for_log = body.tenant_id.clone();
+    let worker_for_log = body.worker_id.clone();
+    let log_failure = |stage: Stage, detail: &str| {
+        crate::metrics::registry().inc(
+            "of_host_wfops_upstream_failures_total",
+            &[("tenant", tenant_for_log.as_str()), ("stage", stage.name())],
+            1.0,
+        );
+        tracing::warn!(
+            tenant = %tenant_for_log,
+            worker = %worker_for_log,
+            stage = stage.name(),
+            error = %detail,
+            "wfops facade call failed; returning typed upstream error"
+        );
+    };
+
     let upstream = tokio::time::timeout(upstream_timeout, async move {
-        let io = endpoint.connect().await.map_err(|_| ())?;
+        let io = endpoint.connect().await.map_err(|e| UpstreamFailure {
+            stage: Stage::Connect,
+            detail: shorten(e.to_string()),
+        })?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake::<
             _,
             http_body_util::combinators::UnsyncBoxBody<Bytes, axum::Error>,
         >(hyper_util::rt::TokioIo::new(io))
         .await
-        .map_err(|_| ())?;
+        .map_err(|e| UpstreamFailure {
+            stage: Stage::Handshake,
+            detail: shorten(e.to_string()),
+        })?;
         tokio::spawn(async move {
             let _ = conn.await;
         });
-        sender.ready().await.map_err(|_| ())?;
-        let resp = sender.send_request(req).await.map_err(|_| ())?;
+        sender.ready().await.map_err(|e| UpstreamFailure {
+            stage: Stage::Ready,
+            detail: shorten(e.to_string()),
+        })?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .map_err(|e| UpstreamFailure {
+                stage: Stage::Send,
+                detail: shorten(e.to_string()),
+            })?;
         let status = resp.status();
-        // Bound the facade answer while streaming it - Err(true) = over cap.
+        // Bound the facade answer while streaming it.
         let body = match http_body_util::Limited::new(resp.into_body(), MAX_UPSTREAM_BODY)
             .collect()
             .await
         {
             Ok(c) => Ok(c.to_bytes()),
-            Err(e) => Err(e
-                .downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some()),
+            Err(e) => {
+                let too_large = e
+                    .downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some();
+                Err(UpstreamFailure {
+                    stage: if too_large {
+                        Stage::TooLarge
+                    } else {
+                        Stage::Body
+                    },
+                    detail: shorten(e.to_string()),
+                })
+            }
         };
-        Ok::<_, ()>((status, body))
+        Ok::<_, UpstreamFailure>((status, body))
     })
     .await;
 
     match upstream {
-        Ok(Ok((status, Err(true)))) => (
-            status,
-            [(header::CONTENT_TYPE, "application/json")],
+        Ok(Ok((status, Err(failure)))) if matches!(failure.stage, Stage::TooLarge) => {
             // Facade exceeded the cap — never proxy an unbounded
-            // body downstream; the executor marks `truncated`.
-            Bytes::from_static(br#"{"error":"upstream body too large","oversize":true}"#),
-        )
-            .into_response(),
+            // body downstream; the executor marks `truncated`. The
+            // facade's own status is preserved, as before.
+            log_failure(failure.stage, &failure.detail);
+            (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                Bytes::from_static(br#"{"error":"upstream body too large","oversize":true}"#),
+            )
+                .into_response()
+        }
         Ok(Ok((status, Ok(bytes)))) => {
             (status, [(header::CONTENT_TYPE, "application/json")], bytes).into_response()
         }
-        Ok(Ok((_, Err(false)))) | Ok(Err(())) => err(
-            StatusCode::BAD_GATEWAY,
-            "OF_WFOPS_DELIVERY_FAILED",
-            "wfops facade did not accept the call",
-        ),
-        Err(_) => err(
-            StatusCode::GATEWAY_TIMEOUT,
-            "OF_WFOPS_TIMEOUT",
-            "wfops facade call timed out",
-        ),
+        Ok(Ok((_, Err(failure)))) => {
+            log_failure(failure.stage, &failure.detail);
+            err(
+                StatusCode::BAD_GATEWAY,
+                "OF_WFOPS_DELIVERY_FAILED",
+                "wfops facade did not accept the call",
+            )
+        }
+        Ok(Err(failure)) => {
+            log_failure(failure.stage, &failure.detail);
+            err(
+                StatusCode::BAD_GATEWAY,
+                "OF_WFOPS_DELIVERY_FAILED",
+                "wfops facade did not accept the call",
+            )
+        }
+        Err(_) => {
+            log_failure(Stage::Timeout, "upstream deadline exceeded");
+            err(
+                StatusCode::GATEWAY_TIMEOUT,
+                "OF_WFOPS_TIMEOUT",
+                "wfops facade call timed out",
+            )
+        }
     }
 }
