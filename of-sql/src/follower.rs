@@ -468,7 +468,47 @@ impl Follower {
     /// start the serving process; callers must release or keep the returned
     /// lease according to how the writer is launched.
     pub fn promote(&self, persister: &Persister) -> Result<PromotedWriter, FollowerError> {
+        self.promote_checked(persister, None, None, None)
+    }
+
+    /// Promote after validating caller-supplied expectations against a plan
+    /// computed inside the sync critical section. Holding `sync_lock` across
+    /// the whole promotion prevents a concurrent poll from publishing a newer
+    /// generation and pruning the exact file being hashed, uploaded and
+    /// adopted. The lock is a blocking-file critical section by design here:
+    /// correctness of disaster-recovery promotion takes precedence over one
+    /// follower poll interval.
+    pub fn promote_checked(
+        &self,
+        persister: &Persister,
+        expected_epoch: Option<u64>,
+        expected_lsn: Option<u64>,
+        generation: Option<&str>,
+    ) -> Result<PromotedWriter, FollowerError> {
+        let _guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
         let plan = self.promotion_plan()?;
+        match (expected_epoch, expected_lsn) {
+            (Some(epoch), Some(lsn)) => {
+                if epoch != plan.expected_epoch || lsn != plan.expected_lsn {
+                    return Err(FollowerError::Corrupt(
+                        "promote expected epoch/lsn does not match the follower plan".into(),
+                    ));
+                }
+            }
+            (None, None) => {}
+            _ => {
+                return Err(FollowerError::Corrupt(
+                    "promote expected epoch/lsn must be supplied together".into(),
+                ));
+            }
+        }
+        if let Some(expected_generation) = generation {
+            if expected_generation != plan.generation {
+                return Err(FollowerError::Corrupt(
+                    "promote generation does not match the follower generation".into(),
+                ));
+            }
+        }
         let generation = self.root.join(&plan.generation);
         Ok(persister.promote_from_generation(
             &self.database_id,
@@ -529,6 +569,7 @@ impl Follower {
     /// one bounded re-bootstrap from the current snapshot.
     pub fn sync_once(&self) -> Result<SyncReport, FollowerError> {
         let _guard = self.sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.sweep_temp_files();
         let mut attempt = 0;
         loop {
             match self.sync_inner() {
@@ -878,16 +919,23 @@ impl Follower {
             .map_err(|e| FollowerError::Corrupt(format!("state json: {e}")))?;
         let path = self.state_path();
         let tmp = self.tmp_path("state");
-        {
+        let write_result = (|| -> Result<(), FollowerError> {
             let mut f = std::fs::File::create(&tmp)
                 .map_err(|e| FollowerError::LocalIo(format!("state create: {e}")))?;
             f.write_all(&bytes)
                 .map_err(|e| FollowerError::LocalIo(format!("state write: {e}")))?;
             f.sync_all()
                 .map_err(|e| FollowerError::LocalIo(format!("state fsync: {e}")))?;
+            Ok(())
+        })();
+        if let Err(e) = write_result {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        std::fs::rename(&tmp, &path)
-            .map_err(|e| FollowerError::LocalIo(format!("state rename: {e}")))?;
+        if let Err(e) = std::fs::rename(&tmp, &path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(FollowerError::LocalIo(format!("state rename: {e}")));
+        }
         fsync_dir(&self.root)
     }
 
@@ -914,6 +962,45 @@ impl Follower {
             if let Err(e) = std::fs::remove_file(self.root.join(&name)) {
                 tracing::warn!(db = %self.database_id, file = %name, error = %e,
                     "follower generation prune failed (retried next round)");
+            }
+        }
+    }
+
+    /// Remove temp files left by a killed bootstrap/apply/state write.
+    ///
+    /// This runs only under `sync_lock`, before this process creates the temp
+    /// file for its current attempt, so no live local attempt can own the
+    /// matching names. The modification-time check is a conservative guard for
+    /// operator error (two follower processes pointed at the same root): a
+    /// file first modified after this attempt started may belong to that other
+    /// process and is left alone.
+    fn sweep_temp_files(&self) {
+        let attempt_started = std::time::SystemTime::now();
+        let Ok(entries) = std::fs::read_dir(&self.root) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            if !(name.starts_with(".bootstrap-")
+                || name.starts_with(".apply-")
+                || name.starts_with(".state-"))
+            {
+                continue;
+            }
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .map(|modified| modified <= attempt_started)
+                .unwrap_or(true);
+            if !stale {
+                continue;
+            }
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                tracing::warn!(db = %self.database_id, file = %name, error = %e,
+                    "follower temp-file sweep failed (retried next sync)");
             }
         }
     }

@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rusqlite::types::Value;
 use rusqlite::{params_from_iter, Connection, OpenFlags};
@@ -621,7 +621,24 @@ struct PersistSlot {
     /// capped at `every*64`; resets to `every` on success. Prevents the pathological loop of
     /// "snapshot over limit / store flapping -> whole db re-uploaded on every commit".
     ckpt_gap: u64,
+    /// Best-effort timeline upload backoff. The lsn is the commit counter the
+    /// writer already exposes, so the retry cadence is measured in acknowledged
+    /// commits rather than wall time.
+    timeline_flush: TimelineFlushState,
 }
+
+#[derive(Default)]
+struct TimelineFlushState {
+    next_retry_lsn: u64,
+    failures: u32,
+}
+
+const TIMELINE_FLUSH_INITIAL_BACKOFF_COMMITS: u64 = 4;
+const TIMELINE_FLUSH_MAX_BACKOFF_COMMITS: u64 = 256;
+/// Flush attempts outside a client commit (checkpoint/release) still have to
+/// finish promptly: they share the writer lock and must not turn a best-effort
+/// history upload into an unbounded stall.
+const TIMELINE_FLUSH_BEST_EFFORT_BUDGET: Duration = Duration::from_secs(2);
 
 pub struct RusqliteEngine {
     inner: Mutex<EngineInner>,
@@ -877,6 +894,7 @@ impl RusqliteEngine {
             ckpt_gap: persister.config().checkpoint_every_commits,
             handle,
             persister,
+            timeline_flush: TimelineFlushState::default(),
         });
     }
 
@@ -900,7 +918,7 @@ impl RusqliteEngine {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = self.lease_epoch();
         // Best effort: persist the timeline tail before the next writer takes over.
-        self.flush_timeline(&mut inner);
+        self.flush_timeline(&mut inner, None);
         if let Some(slot) = inner.persist.as_mut() {
             let p = slot.persister.clone();
             let now = p.clock().now_ms();
@@ -1076,6 +1094,7 @@ impl RusqliteEngine {
             (s0, inner.wal_cksum, inner.wal_be)
         };
         let fsz = (crate::wal::WAL_FRAME_HDR + ps as usize) as u64;
+        let fsz_usize = crate::wal::WAL_FRAME_HDR + ps as usize;
         let start = crate::wal::WAL_HDR as u64 + inner.wal_frames * fsz;
         if wal_len < start {
             return Err(EngineError::Message("wal watermark regressed".into()));
@@ -1083,85 +1102,150 @@ impl RusqliteEngine {
         if wal_len == start {
             return Ok(None); // physical tail exactly at the watermark -> no new bytes
         }
-        let len = wal_len - start;
-        let mut buf = vec![0u8; len as usize];
-        f.read_exact_at(&mut buf, start)
-            .map_err(|e| EngineError::Message(format!("wal read: {e}")))?;
-        // Verify salt + cumulative checksum frame by frame (to keep torn/other-generation frames out of the segment);
-        // capture upper bound = the last commit frame in the chain -- the legitimate continuation frames after it are
-        // rolled-back spill dead frames; they are neither encoded nor counted into the watermark (SQLite's next write overwrites
-        // that region, so the watermark is not polluted by dead frames).
-        let (_vend, heads, _ck) = crate::wal::scan_frames(&buf, 0, ps, be, salt, cksum_seed);
-        if heads.is_empty() {
+
+        // First pass: verify the chain and find the last commit frame using one
+        // reusable frame buffer. This pass deliberately does not retain frame
+        // data: a single transaction can write a multi-GiB WAL tail, and sizing
+        // one Vec from the physical tail multiplied that tail several-fold in
+        // heap (raw tail + copied frames + every encoded segment) before the
+        // first byte was published.
+        let tail_frames = (wal_len - start) / fsz;
+        let mut frame = vec![0u8; fsz_usize];
+        let mut ck = cksum_seed;
+        let mut verified = 0u64;
+        let mut last_commit = None;
+        let mut last_commit_ck = cksum_seed;
+        for index in 0..tail_frames {
+            let off = start + index * fsz;
+            f.read_exact_at(&mut frame, off)
+                .map_err(|e| EngineError::Message(format!("wal frame read: {e}")))?;
+            let salt1 = u32::from_be_bytes(frame[8..12].try_into().unwrap());
+            let salt2 = u32::from_be_bytes(frame[12..16].try_into().unwrap());
+            if (salt1, salt2) != salt {
+                break;
+            }
+            ck = crate::wal::wal_cksum(be, ck, &frame[..8]);
+            ck = crate::wal::wal_cksum(be, ck, &frame[crate::wal::WAL_FRAME_HDR..]);
+            let stored_ck = (
+                u32::from_be_bytes(frame[16..20].try_into().unwrap()),
+                u32::from_be_bytes(frame[20..24].try_into().unwrap()),
+            );
+            if ck != stored_ck {
+                break;
+            }
+            verified += 1;
+            if u32::from_be_bytes(frame[4..8].try_into().unwrap()) != 0 {
+                last_commit = Some(verified - 1);
+                last_commit_ck = ck;
+            }
+        }
+        if verified == 0 {
             return Err(EngineError::Message(
                 "wal unreadable at capture watermark".into(),
             ));
         }
-        let Some(last_commit) = heads.iter().rposition(|h| h.commit_db_size != 0) else {
+        let Some(last_commit) = last_commit else {
             // Only non-commit frames on the chain = a pure dead-frame tail -- no new commit.
             return Ok(None);
         };
         let take = last_commit + 1;
         let frames_before = inner.wal_frames;
-        // Issue #626: one commit may hold more page images than fit in a single `of-seg` object
-        // (seg::SEG_MAX_BYTES); the decoder rejects an oversized segment, so a follower would stall
-        // and restore would fail forever. Split the captured frames into contiguous segments, each
-        // within the cap, and publish them as one lsn chain in a single manifest advance.
         let max_segment_bytes = inner
             .persist
             .as_ref()
             .map(|s| s.persister.max_segment_bytes())
             .unwrap_or(crate::seg::SEG_MAX_BYTES);
-        let chunks = crate::seg::chunk_ranges(ps, take, max_segment_bytes);
+        let frames_per_chunk = crate::seg::frames_per_segment(ps, max_segment_bytes) as u64;
+        let mut publish_ck = cksum_seed;
+        let mut frame_index = 0u64;
         let mut new_lsn = prev_lsn;
-        let mut segments: Vec<(u64, Vec<u8>)> = Vec::with_capacity(chunks.len());
-        for (start, len) in chunks {
-            new_lsn += 1;
-            let frames: Vec<crate::seg::SegFrame> = heads[start..start + len]
-                .iter()
-                .enumerate()
-                .map(|(i, h)| {
-                    let off = (start + i) * fsz as usize + crate::wal::WAL_FRAME_HDR;
-                    crate::seg::SegFrame {
-                        page_no: h.page_no,
-                        commit_db_size: h.commit_db_size,
-                        data: buf[off..off + ps as usize].to_vec(),
+        let publish_result = (|| -> Result<(), crate::persist::PersistError> {
+            let slot = inner.persist.as_mut().expect("persist slot");
+            let p = slot.persister.clone();
+            while frame_index < take {
+                let chunk_frames = (take - frame_index).min(frames_per_chunk);
+                let chunk_len = chunk_frames as usize;
+                new_lsn += 1;
+                let byte_len = chunk_len * fsz_usize;
+                let mut chunk = vec![0u8; byte_len];
+                let chunk_off = start + frame_index * fsz;
+                f.read_exact_at(&mut chunk, chunk_off).map_err(|e| {
+                    crate::persist::PersistError::LocalIo(format!(
+                        "wal chunk read during publish: {e}"
+                    ))
+                })?;
+                let mut frames = Vec::with_capacity(chunk_len);
+                for i in 0..chunk_len {
+                    let fbuf = &chunk[i * fsz_usize..(i + 1) * fsz_usize];
+                    let salt1 = u32::from_be_bytes(fbuf[8..12].try_into().unwrap());
+                    let salt2 = u32::from_be_bytes(fbuf[12..16].try_into().unwrap());
+                    if (salt1, salt2) != salt {
+                        return Err(crate::persist::PersistError::Corrupt(
+                            "wal generation changed during bounded publish".into(),
+                        ));
                     }
-                })
-                .collect();
-            let segment = crate::seg::Segment {
-                database_id: self.database_id.clone(),
-                epoch: slot_epoch,
-                lsn: new_lsn,
-                prev_lsn: new_lsn - 1,
-                page_size: ps,
-                wal_begin: frames_before + start as u64,
-                frames,
-            };
-            segments.push((new_lsn, crate::seg::encode(&segment)));
-        }
-        inner.wal_frames += take as u64;
-        inner.wal_salt = Some(salt);
-        inner.wal_cksum = heads[last_commit].cksum;
-        inner.wal_be = be;
-        // The sidecar records the WAL physical frame count (including the dead-frame tail) -- the baseline for
-        // the local-file integrity check at claim time (truncation / junk bytes both deviate from it).
-        let file_frames = (wal_len - crate::wal::WAL_HDR as u64) / fsz;
-        let slot = inner.persist.as_mut().expect("persist slot");
-        let p = slot.persister.clone();
-        let batch: Vec<(u64, &[u8])> = segments
-            .iter()
-            .map(|(lsn, bytes)| (*lsn, bytes.as_slice()))
-            .collect();
-        match p.publish_batch_until(
-            &self.database_id,
-            &batch,
-            file_frames,
-            &mut slot.handle,
-            Some(deadline),
-        ) {
+                    publish_ck = crate::wal::wal_cksum(be, publish_ck, &fbuf[..8]);
+                    publish_ck = crate::wal::wal_cksum(
+                        be,
+                        publish_ck,
+                        &fbuf[crate::wal::WAL_FRAME_HDR..],
+                    );
+                    let stored_ck = (
+                        u32::from_be_bytes(fbuf[16..20].try_into().unwrap()),
+                        u32::from_be_bytes(fbuf[20..24].try_into().unwrap()),
+                    );
+                    if publish_ck != stored_ck {
+                        return Err(crate::persist::PersistError::Corrupt(
+                            "wal checksum changed during bounded publish".into(),
+                        ));
+                    }
+                    frames.push(crate::seg::SegFrame {
+                        page_no: u32::from_be_bytes(fbuf[0..4].try_into().unwrap()),
+                        commit_db_size: u32::from_be_bytes(fbuf[4..8].try_into().unwrap()),
+                        data: fbuf[crate::wal::WAL_FRAME_HDR
+                            ..crate::wal::WAL_FRAME_HDR + ps as usize]
+                            .to_vec(),
+                    });
+                }
+                let segment = crate::seg::Segment {
+                    database_id: self.database_id.clone(),
+                    epoch: slot_epoch,
+                    lsn: new_lsn,
+                    prev_lsn: new_lsn - 1,
+                    page_size: ps,
+                    wal_begin: frames_before + frame_index,
+                    frames,
+                };
+                let encoded = crate::seg::encode(&segment);
+                p.put_segment_until(
+                    &self.database_id,
+                    new_lsn,
+                    &encoded,
+                    &slot.handle,
+                    Some(deadline),
+                )?;
+                frame_index += chunk_frames;
+            }
+            // The sidecar records the WAL physical frame count (including the dead-frame tail) -- the baseline for
+            // the local-file integrity check at claim time (truncation / junk bytes both deviate from it).
+            let file_frames = (wal_len - crate::wal::WAL_HDR as u64) / fsz;
+            p.finish_publish_until(
+                &self.database_id,
+                prev_lsn + 1,
+                new_lsn,
+                file_frames,
+                &mut slot.handle,
+                Some(deadline),
+            )
+        })();
+        match publish_result {
             Ok(()) => {
+                inner.wal_frames += take;
+                inner.wal_salt = Some(salt);
+                inner.wal_cksum = last_commit_ck;
+                inner.wal_be = be;
                 self.commit_lsn.store(new_lsn, Ordering::SeqCst);
+                let slot = inner.persist.as_ref().expect("persist slot");
                 self.degraded.store(slot.handle.degraded, Ordering::SeqCst);
                 inner.timeline.push(crate::timeline::TimelineEntry {
                     lsn: new_lsn,
@@ -1184,13 +1268,18 @@ impl RusqliteEngine {
             }
         }
         if inner.timeline.len() >= crate::timeline::FLUSH_COMMITS {
-            self.flush_timeline(inner);
+            self.flush_timeline(inner, Some(deadline));
         }
         // Periodic checkpoint: TRUNCATE wal + upload snapshot. Superseded segments and
         // snapshots are not touched here; a successful checkpoint queues the database for
         // the background orphan-GC sweep, which runs off the writer lock.
         // T36b: trigger on the dynamic `ckpt_gap` (exponential backoff on failure) rather than the fixed
         // `every` -- over-limit/flapping dbs do not retry a whole-db upload on every commit.
+        let p = inner
+            .persist
+            .as_ref()
+            .map(|s| s.persister.clone())
+            .expect("persist slot");
         let every = p.config().checkpoint_every_commits;
         let gap_due = every > 0
             && inner
@@ -1265,7 +1354,7 @@ impl RusqliteEngine {
             &self.db_file,
         ) {
             Ok(()) => {
-                self.flush_timeline(inner);
+                self.flush_timeline(inner, None);
                 // Issue #394: the manifest now covers the segments/snapshots the
                 // previous checkpoint published. Queue the bounded sweep for the
                 // background task; this only records the id, so the writer lock
@@ -1281,20 +1370,46 @@ impl RusqliteEngine {
     }
 
     /// Persist the buffered Time Travel timeline (best effort: history must never fail a commit).
-    fn flush_timeline(&self, inner: &mut EngineInner) {
+    ///
+    /// The upload inherits the committing write's deadline when one exists and
+    /// uses a short internal budget otherwise. Consecutive failures back off in
+    /// units of committed lsn, so a permanently rejected timeline chunk cannot
+    /// add a store round trip to every later commit acknowledgement.
+    fn flush_timeline(&self, inner: &mut EngineInner, deadline: Option<Instant>) {
         if inner.timeline.is_empty() {
             return;
         }
-        let Some(slot) = inner.persist.as_ref() else {
+        let Some(slot) = inner.persist.as_mut() else {
             inner.timeline.clear();
             return;
         };
+        let commit_lsn = slot.handle.lsn;
+        if slot.timeline_flush.next_retry_lsn > commit_lsn {
+            return;
+        }
+        let now = Instant::now();
+        let dl = deadline.unwrap_or(now + TIMELINE_FLUSH_BEST_EFFORT_BUDGET);
+        if dl <= now {
+            return;
+        }
         let p = slot.persister.clone();
-        match p.upload_timeline(&self.database_id, &inner.timeline) {
-            Ok(()) => inner.timeline.clear(),
+        match p.upload_timeline_until(&self.database_id, &inner.timeline, Some(dl)) {
+            Ok(()) => {
+                inner.timeline.clear();
+                if let Some(slot) = inner.persist.as_mut() {
+                    slot.timeline_flush = TimelineFlushState::default();
+                }
+            }
             Err(e) => {
-                tracing::warn!(db = %self.database_id, error = %e,
-                    "timeline flush failed; keeping entries for the next attempt");
+                let failures = slot.timeline_flush.failures.saturating_add(1);
+                slot.timeline_flush.failures = failures;
+                let shift = failures.saturating_sub(1).min(16);
+                let backoff = TIMELINE_FLUSH_INITIAL_BACKOFF_COMMITS
+                    .saturating_mul(1u64 << shift)
+                    .min(TIMELINE_FLUSH_MAX_BACKOFF_COMMITS);
+                slot.timeline_flush.next_retry_lsn = commit_lsn.saturating_add(backoff);
+                tracing::warn!(db = %self.database_id, error = %e, backoff_commits = backoff,
+                    "timeline flush failed; keeping entries for a later attempt");
                 if inner.timeline.len() > crate::timeline::MAX_BUFFERED_ENTRIES {
                     let drop = inner.timeline.len() - crate::timeline::MAX_BUFFERED_ENTRIES;
                     inner.timeline.drain(..drop);
@@ -3199,6 +3314,7 @@ pub struct EngineRegistry {
     persist: Option<PersisterPair>,
     restore_backoff_base: std::time::Duration,
     restore_backoff_max: std::time::Duration,
+    max_open_engines: usize,
 }
 
 /// T37r: Persister pair split by kind -- D1 writes `db/{id}`/`dbs/`,
@@ -3257,6 +3373,13 @@ impl PersisterPair {
 /// deletion proceeds after a timeout -- flock/fd do not block unlink+rename).
 const DROP_DRAIN: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// Default hard bound on open database engines in one shared `of-sql` process.
+/// Each engine owns SQLite db/wal/shm descriptors plus the registry lock-file
+/// descriptor. Entries not referenced by any in-flight operation
+/// (`Arc::strong_count == 1`, meaning the registry map is the only owner) are
+/// evicted to stay below this bound and are reopened lazily on the next use.
+pub const MAX_OPEN_ENGINES: usize = 512;
+
 impl EngineRegistry {
     pub fn new(db_root: PathBuf) -> Self {
         let queue_root = paths::queue_root_for(&db_root);
@@ -3298,6 +3421,7 @@ impl EngineRegistry {
             persist: None,
             restore_backoff_base: RESTORE_BACKOFF_BASE,
             restore_backoff_max: RESTORE_BACKOFF_MAX,
+            max_open_engines: MAX_OPEN_ENGINES,
         }
     }
 
@@ -3310,6 +3434,42 @@ impl EngineRegistry {
         self.restore_backoff_base = base;
         self.restore_backoff_max = max;
         self
+    }
+
+    /// Override the open-engine cap (tests and operational tuning). The cap is
+    /// a hard bound for concurrent live engines; idle cached engines are the
+    /// eviction victims, so normal single-database use is unaffected.
+    pub fn with_max_open_engines(mut self, max: usize) -> Self {
+        self.max_open_engines = max.max(1);
+        self
+    }
+
+    /// Detach registry-owned idle engines until `engines <= engine_slots`.
+    /// A strong count of one means the map itself is the only Arc owner; such
+    /// an engine cannot be inside a query or commit. Busy engines are never
+    /// evicted underneath a caller. The detached Arcs are returned so the
+    /// caller drops them after releasing the registry lock: closing SQLite can
+    /// perform file I/O and must not serialize unrelated cold opens.
+    fn detach_idle_engines_locked(
+        state: &mut RegistryState,
+        engine_slots: usize,
+    ) -> Vec<(EngineKey, Arc<RusqliteEngine>)> {
+        let mut detached = Vec::new();
+        while state.engines.len() > engine_slots {
+            let victim = state
+                .engines
+                .iter()
+                .find(|(_, engine)| Arc::strong_count(*engine) == 1)
+                .map(|(key, _)| key.clone());
+            let Some(victim) = victim else {
+                break;
+            };
+            if let Some(engine) = state.engines.remove(&victim) {
+                tracing::debug!(kind = ?victim.0, db = %victim.1, "evicted idle database engine");
+                detached.push((victim, engine));
+            }
+        }
+        detached
     }
 
     /// Record a restore failure and return this backoff duration (base*2^(n-1), capped at max).
@@ -3346,6 +3506,14 @@ impl EngineRegistry {
             crate::paths::ResourceKind::Queue => &self.queue_root,
             crate::paths::ResourceKind::K2 => &self.k2_root,
         }
+    }
+
+    /// Number of engines currently cached in the registry. Exposed for
+    /// capacity tests and operator diagnostics; the value can change immediately
+    /// after it is read.
+    pub fn open_engine_count(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.engines.len()
     }
 
     /// T36: diagnostics snapshot (read-only, for the auth-protected endpoint).
@@ -3423,6 +3591,7 @@ impl EngineRegistry {
         wait_deadline: std::time::Instant,
     ) -> Result<Arc<RusqliteEngine>, EngineError> {
         let key: EngineKey = (kind, database_id.into());
+        let evicted;
         let slot = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             // T36b: shutting down -- all new access is rejected as 503.
@@ -3466,10 +3635,26 @@ impl EngineRegistry {
                     ));
                 }
             }
+            // Reserve capacity before becoming the opener. In-flight openings
+            // count against the cap even though they are not engines yet;
+            // otherwise two cold opens started at cap-1 can both overshoot it.
+            let openings_after_this = state.opening.len().saturating_add(1);
+            if openings_after_this > self.max_open_engines {
+                return Err(EngineError::Unavailable("database engine registry full"));
+            }
+            let engine_slots = self.max_open_engines - openings_after_this;
+            evicted = Self::detach_idle_engines_locked(&mut state, engine_slots);
+            if state.engines.len() > engine_slots {
+                return Err(EngineError::Unavailable("database engine registry full"));
+            }
             let slot = OpenSlot::new();
             state.opening.insert(key.clone(), slot.clone());
             slot
         };
+        // SQLite close and lock-file release can touch the filesystem. Keep
+        // them outside the registry critical section (the detach decision was
+        // already made atomically inside it).
+        drop(evicted);
         // We are the opener. The guard clears the slot on every exit.
         let _guard = OpenGuard {
             reg: self,

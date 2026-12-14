@@ -238,6 +238,7 @@ CREATE TABLE IF NOT EXISTS _of_k2_records(
   content BLOB NOT NULL,
   headers TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS _of_k2_records_ts ON _of_k2_records(ts_ms);
 CREATE TABLE IF NOT EXISTS _of_k2_subs(
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL COLLATE NOCASE,
@@ -261,6 +262,7 @@ CREATE TABLE IF NOT EXISTS _of_k2_dlv(
   PRIMARY KEY(sub_id, seq)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS _of_k2_dlv_batch ON _of_k2_dlv(sub_id, batch_id);
+CREATE INDEX IF NOT EXISTS _of_k2_dlv_seq ON _of_k2_dlv(seq);
 ";
 
 /// Migrate a pre-subscription-scoped `_of_k2_dlv` (primary key `seq` only)
@@ -315,7 +317,8 @@ fn migrate_k2_dlv(tx: &rusqlite::Transaction<'_>) -> Result<(), EngineError> {
            WHERE d.acked = 1;
          DROP TABLE _of_k2_dlv;
          ALTER TABLE _of_k2_dlv_new RENAME TO _of_k2_dlv;
-         CREATE INDEX _of_k2_dlv_batch ON _of_k2_dlv(sub_id, batch_id);",
+         CREATE INDEX _of_k2_dlv_batch ON _of_k2_dlv(sub_id, batch_id);
+         CREATE INDEX _of_k2_dlv_seq ON _of_k2_dlv(seq);",
     )
     .map_err(EngineError::Sqlite)?;
     Ok(())
@@ -1002,7 +1005,11 @@ impl SqliteK2Backend {
 
     /// TTL reaper: delete expired records and every coverage row (for every
     /// subscription) whose record no longer exists — a dead record's
-    /// coverage is dead for all subscriptions. Bounded single transaction.
+    /// coverage is dead for all subscriptions. Work is bounded in both
+    /// dimensions: each `DELETE` selects at most [`K2_REAP_DELETE_CHUNK`]
+    /// rows and one reap runs at most [`K2_REAP_MAX_CHUNKS_PER_TABLE`] chunks
+    /// for each table. A larger backlog converges over later reaper rounds
+    /// instead of monopolizing the writer lock in one unbounded transaction.
     pub async fn reap(&self, stream: &StreamId) -> Result<(u64, u64), K2Error> {
         let engine = self.engine(stream).await?;
         let ctx = self.ctx(&engine);
@@ -1019,18 +1026,40 @@ impl SqliteK2Backend {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(RETENTION_DEFAULT_MS);
             let cutoff = now - retention;
-            let records = tx
-                .execute(
-                    "DELETE FROM _of_k2_records WHERE ts_ms < ?1",
-                    params![cutoff],
-                )
-                .map_err(EngineError::Sqlite)? as u64;
-            let coverage = tx
-                .execute(
-                    "DELETE FROM _of_k2_dlv WHERE seq NOT IN (SELECT seq FROM _of_k2_records)",
-                    [],
-                )
-                .map_err(EngineError::Sqlite)? as u64;
+            let chunk = K2_REAP_DELETE_CHUNK as i64;
+            let mut records = 0u64;
+            for _ in 0..K2_REAP_MAX_CHUNKS_PER_TABLE {
+                let n = tx
+                    .execute(
+                        "DELETE FROM _of_k2_records WHERE seq IN (
+                           SELECT seq FROM _of_k2_records
+                           WHERE ts_ms < ?1 ORDER BY seq LIMIT ?2
+                         )",
+                        params![cutoff, chunk],
+                    )
+                    .map_err(EngineError::Sqlite)? as u64;
+                records = records.saturating_add(n);
+                if n < chunk as u64 {
+                    break;
+                }
+            }
+            let mut coverage = 0u64;
+            for _ in 0..K2_REAP_MAX_CHUNKS_PER_TABLE {
+                let n = tx
+                    .execute(
+                        "DELETE FROM _of_k2_dlv WHERE (sub_id, seq) IN (
+                           SELECT sub_id, seq FROM _of_k2_dlv
+                           WHERE seq NOT IN (SELECT seq FROM _of_k2_records)
+                           ORDER BY seq, sub_id LIMIT ?1
+                         )",
+                        params![chunk],
+                    )
+                    .map_err(EngineError::Sqlite)? as u64;
+                coverage = coverage.saturating_add(n);
+                if n < chunk as u64 {
+                    break;
+                }
+            }
             Ok((records, coverage))
         })
         .await
@@ -1054,6 +1083,13 @@ pub const K2_REAP_INTERVAL: std::time::Duration = std::time::Duration::from_secs
 /// streams; the rotating cursor guarantees each one is reached even when the
 /// registry is larger than one round's bound.
 pub const K2_REAP_MAX_STREAMS_PER_ROUND: usize = 64;
+
+/// Maximum rows removed by one chunked K2 reap `DELETE`.
+pub const K2_REAP_DELETE_CHUNK: usize = 2000;
+/// Maximum chunks deleted from each of the records and coverage tables in one
+/// reap call. The bounds keep one reap transaction finite; leftover rows are
+/// reclaimed by subsequent periodic rounds.
+pub const K2_REAP_MAX_CHUNKS_PER_TABLE: usize = 16;
 
 /// Outcome of one bounded K2 TTL sweep round.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
