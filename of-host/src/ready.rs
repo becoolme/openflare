@@ -308,13 +308,29 @@ pub(crate) async fn probe_all(
     let mut out = BTreeMap::new();
     for (worker, endpoint) in seen.iter() {
         loop {
-            match probe_one(endpoint).await {
+            // Bound every attempt by the REMAINING budget: a wedged
+            // listener (accept queue full) makes connect wait
+            // indefinitely, and neither this budget nor the caller's
+            // ready deadline was ever consulted while it waited.
+            let remain = end.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                return Err(ReadyError::Timeout);
+            }
+            let attempt = match tokio::time::timeout(remain, probe_one(endpoint)).await {
+                Ok(result) => result,
+                Err(_) => Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "probe attempt exceeded its budget",
+                )),
+            };
+            match attempt {
                 Ok(()) => {
                     out.insert(worker.clone(), endpoint.clone());
                     break;
                 }
                 Err(_) if Instant::now() + PROBE_RETRY < end => {
-                    tokio::time::sleep(PROBE_RETRY).await;
+                    let nap = PROBE_RETRY.min(end.saturating_duration_since(Instant::now()));
+                    tokio::time::sleep(nap).await;
                 }
                 Err(_) => return Err(ReadyError::Timeout),
             }
@@ -436,6 +452,101 @@ mod tests {
             let err = resolve_endpoint("w1", &unix_spec(), &ev(0, Some(bad))).unwrap_err();
             assert!(matches!(err, ReadyError::EndpointMismatch), "{bad}: {err}");
         }
+    }
+
+    fn seen_with(path: &std::path::Path) -> BTreeMap<String, WorkerEndpoint> {
+        BTreeMap::from([("w1".to_string(), WorkerEndpoint::Unix(path.to_path_buf()))])
+    }
+
+    #[tokio::test]
+    async fn probe_all_empty_set_is_ok_even_with_zero_budget() {
+        // Tenants with no endpoints of a class (e.g. no qconsumer)
+        // must not fail closed on an exhausted budget.
+        let out = probe_all(&BTreeMap::new(), Duration::ZERO).await.unwrap();
+        assert!(out.is_empty());
+    }
+
+    #[tokio::test]
+    async fn probe_all_zero_budget_times_out_immediately() {
+        let dir = tempfile::tempdir().unwrap();
+        let seen = seen_with(&dir.path().join("absent.sock"));
+        let t0 = Instant::now();
+        let err = probe_all(&seen, Duration::ZERO).await.unwrap_err();
+        assert!(matches!(err, ReadyError::Timeout));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn probe_all_connects_to_live_listener() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let accepted_path = path.clone();
+        let server = std::thread::spawn(move || {
+            // Accept until the listener is dropped underneath us.
+            loop {
+                match listener.accept() {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if !accepted_path.exists() {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let seen = seen_with(&path);
+        let out = probe_all(&seen, Duration::from_secs(2)).await.unwrap();
+        assert_eq!(out.len(), 1);
+        drop(seen);
+        let _ = std::fs::remove_file(&path);
+        let _ = server.join();
+    }
+
+    /// Regression: a listener that exists but never accepts (wedged
+    /// generation, full accept queue) must not hang the probe past
+    /// its budget. Pre-fix the connect awaited indefinitely and
+    /// neither the budget nor the ready deadline ever fired.
+    #[tokio::test]
+    async fn probe_all_wedged_listener_fails_closed_within_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wedged.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        // Fill the accept queue from a detached thread and hold the
+        // connections there: nobody ever accepts. The thread stops at
+        // the first refused/blocked connect the platform reports (on
+        // Linux it may block inside connect — detached, it is reaped
+        // at process exit; the queue stays full either way).
+        let fill_path = path.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..512 {
+                match std::os::unix::net::UnixStream::connect(&fill_path) {
+                    Ok(s) => held.push(s),
+                    Err(_) => break,
+                }
+            }
+            // Keep the queue full for the rest of the test process.
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
+        // Give the filler a moment to saturate a small backlog.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let seen = seen_with(&path);
+        let t0 = Instant::now();
+        let err = probe_all(&seen, Duration::from_millis(300))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ReadyError::Timeout), "{err}");
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "probe must fail closed near its budget, took {:?}",
+            t0.elapsed()
+        );
     }
 
     #[cfg(feature = "dev-stub")]

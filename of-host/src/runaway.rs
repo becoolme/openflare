@@ -197,10 +197,150 @@ impl HeartbeatProbe for OsHeartbeatProbe {
 }
 
 fn unix_probe(path: &Path, timeout: Duration) -> bool {
-    let Ok(s) = std::os::unix::net::UnixStream::connect(path) else {
+    let deadline = Instant::now() + timeout;
+    let Some(s) = connect_unix_bounded(path, deadline) else {
         return false;
     };
     probe_stream(s, timeout)
+}
+
+/// Connect to a unix socket with a hard deadline. A blocking
+/// `UnixStream::connect` waits indefinitely while the listener's
+/// accept queue is full (wedged event loop) — and a caller-side async
+/// timeout cannot cancel the blocked thread, so each retry leaked
+/// another one until the blocking pool stalled host-wide. Connect in
+/// nonblocking mode, poll for writability until the deadline, then
+/// switch the socket back to blocking mode for `probe_stream`'s
+/// read/write timeouts. Connect expiry is a failed probe.
+fn connect_unix_bounded(path: &Path, deadline: Instant) -> Option<std::os::unix::net::UnixStream> {
+    use std::os::unix::io::FromRawFd as _;
+    let path_bytes = path.as_os_str().as_encoded_bytes();
+    // SAFETY: the socket() call creates a valid fd or fails; the
+    // FdGuard below closes it on every non-success path, and success
+    // paths hand ownership to the returned UnixStream exactly once.
+    let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) };
+    if raw_fd < 0 {
+        return None;
+    }
+    struct FdGuard(std::os::unix::io::RawFd);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            // SAFETY: FdGuard owns the only reference to this fd for
+            // its lifetime; closing it here cannot double-close a
+            // stream handed out (success forgets the guard).
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+    let guard = FdGuard(raw_fd);
+    // SAFETY: sockaddr_un is plain C data; zeroing it yields a valid,
+    // NUL-padded address. Only the bytes copied below (the path plus
+    // the zero terminator already present) are read by connect(2).
+    let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    if path_bytes.len() >= addr.sun_path.len() {
+        return None;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        addr.sun_len = std::mem::size_of::<libc::sockaddr_un>() as u8;
+    }
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    for (dst, src) in addr.sun_path.iter_mut().zip(path_bytes.iter()) {
+        *dst = *src as libc::c_char;
+    }
+    // Nonblocking BEFORE connect (the fd is still exclusively ours):
+    // a blocking connect to a full accept queue would wait past the
+    // deadline this probe is supposed to enforce.
+    // SAFETY: F_SETFL on the live, guard-owned fd only toggles
+    // O_NONBLOCK in its file status flags; no other thread uses it.
+    unsafe {
+        let flags = libc::fcntl(raw_fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(raw_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return None;
+        }
+    }
+    // SAFETY: `addr` is a fully initialized sockaddr_un whose sun_path
+    // holds the NUL-terminated path; `len` covers family + path. The
+    // fd is a live nonblocking AF_UNIX socket owned by `guard`.
+    let rc = unsafe {
+        libc::connect(
+            raw_fd,
+            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(e) if e == libc::EINPROGRESS || e == libc::EAGAIN => {}
+            _ => return None,
+        }
+        // Poll for writability until the connect deadline.
+        loop {
+            let remain = deadline.saturating_duration_since(Instant::now());
+            if remain.is_zero() {
+                return None;
+            }
+            let ms = remain.as_millis().min(i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd: raw_fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: `pfd` is a valid one-entry pollfd array for
+            // `raw_fd` (owned by `guard`); poll only reads it and
+            // writes revents. One entry, `nfds == 1`.
+            let prc = unsafe { libc::poll(&mut pfd, 1, ms) };
+            if prc == 0 {
+                continue; // slice elapsed — re-check the deadline
+            }
+            if prc < 0 {
+                if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return None;
+            }
+            if pfd.revents & (libc::POLLOUT | libc::POLLERR | libc::POLLHUP) == 0 {
+                continue;
+            }
+            break;
+        }
+        // The socket is writable (or errored): SO_ERROR carries the
+        // connect verdict.
+        let mut sock_err: libc::c_int = 0;
+        let mut err_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        // SAFETY: `sock_err`/`err_len` describe a valid c_int out-
+        // buffer for getsockopt on the live, guard-owned fd.
+        let grc = unsafe {
+            libc::getsockopt(
+                raw_fd,
+                libc::SOL_SOCKET,
+                libc::SO_ERROR,
+                &mut sock_err as *mut libc::c_int as *mut libc::c_void,
+                &mut err_len,
+            )
+        };
+        if grc != 0 || sock_err != 0 {
+            return None;
+        }
+    }
+    // Back to blocking mode so probe_stream's per-op read/write
+    // timeouts apply.
+    // SAFETY: F_GETFL/F_SETFL on the live, guard-owned fd only toggle
+    // O_NONBLOCK in its file status flags; no other thread uses it.
+    unsafe {
+        let flags = libc::fcntl(raw_fd, libc::F_GETFL);
+        if flags < 0 || libc::fcntl(raw_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) < 0 {
+            return None;
+        }
+    }
+    let fd = guard.0;
+    std::mem::forget(guard);
+    // SAFETY: `fd` is a connected blocking-mode AF_UNIX socket whose
+    // ownership transfers here exactly once (the guard was forgotten).
+    let stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(fd) };
+    Some(stream)
 }
 
 #[cfg(feature = "dev-stub")]
@@ -443,6 +583,64 @@ mod tests {
         assert_eq!(
             d2.observe(tick(b, 11), Some(10.9), false),
             RunawayVerdict::Runaway
+        );
+    }
+
+    #[test]
+    fn unix_probe_missing_socket_fails_fast() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.sock");
+        let t0 = Instant::now();
+        assert!(!unix_probe(&path, Duration::from_secs(2)));
+        assert!(t0.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn unix_probe_live_listener_answers() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let server_path = path.clone();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+            let _ = stream.write_all(b"H");
+            drop(listener);
+            let _ = server_path;
+        });
+        assert!(unix_probe(&path, Duration::from_secs(2)));
+        server.join().unwrap();
+    }
+
+    /// Regression: with the accept queue full (wedged event loop),
+    /// the probe must fail at its deadline instead of blocking in
+    /// connect forever (leaking the blocking thread per retry).
+    #[test]
+    fn unix_probe_wedged_listener_fails_within_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wedged.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let fill_path = path.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for _ in 0..512 {
+                match std::os::unix::net::UnixStream::connect(&fill_path) {
+                    Ok(s) => held.push(s),
+                    Err(_) => break,
+                }
+            }
+            loop {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        let t0 = Instant::now();
+        assert!(!unix_probe(&path, Duration::from_millis(250)));
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "wedged connect must be deadline-bounded, took {:?}",
+            t0.elapsed()
         );
     }
 
