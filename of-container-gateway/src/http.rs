@@ -146,6 +146,11 @@ fn is_upgrade(headers: &HeaderMap) -> bool {
 }
 
 /// Serve one request arriving on `net`'s gateway from `peer`.
+///
+/// The relay to of-host is bounded: connect plus handshake, the response head,
+/// and silence between response body frames each have a deadline, and a
+/// timeout answers 504 (or aborts the body). A 101 upgrade is exempt from the
+/// body deadline.
 pub async fn handle<B>(
     net: Option<NetworkView>,
     ingress_dir: &Path,
