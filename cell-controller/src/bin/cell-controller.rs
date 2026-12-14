@@ -1383,7 +1383,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ReconcileOutcome::AlreadyApplied { .. } => {}
         }
         controller.probe_tick(now).await;
-        let cron_outcome = controller.cron_tick(&mut cron, now).await;
+        let cron_outcome = controller.cron_tick(&mut cron, Utc::now()).await;
         if cron_outcome.not_leader {
             tracing::debug!("cron: not leader");
         }
