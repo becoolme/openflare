@@ -29,6 +29,8 @@ struct Mock {
     ack_bodies: Mutex<Vec<serde_json::Value>>,
     /// Number of ack POSTs to reject with HTTP 500.
     fail_acks: AtomicU32,
+    /// Plane-side abort calls never answer.
+    hang_abort: AtomicBool,
 }
 
 impl Mock {
@@ -129,7 +131,11 @@ async fn handler(
             }))
             .into_response()
         }
-        [_, "complete"] | [_, "abort"] => {
+        [_, "complete"] => axum::Json(serde_json::json!({"ok": true})).into_response(),
+        [_, "abort"] => {
+            if mock.hang_abort.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             axum::Json(serde_json::json!({"ok": true})).into_response()
         }
         _ => StatusCode::NOT_FOUND.into_response(),
@@ -234,6 +240,21 @@ impl Harness {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         panic!("upload task for {op_id} never exited");
+    }
+
+    /// Wait until the mock plane records a call.
+    async fn wait_path(&self, path: &str) {
+        for _ in 0..200 {
+            if self.paths_contains(path) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("plane call {path} never arrived");
+    }
+
+    fn paths_contains(&self, path: &str) -> bool {
+        self.mock.paths().iter().any(|p| p == path)
     }
 
     /// Run maintenance until aborted tasks have exited and every permit is
@@ -679,7 +700,7 @@ async fn expired_ops_are_terminal_and_abort_running_uploads() {
     assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
     let ack = h.settle(&op).await;
     assert_eq!(ack.status, "EXPIRED");
-    assert_eq!(h.mock.paths().last().map(String::as_str), Some("op1/abort"));
+    h.wait_path("op1/abort").await;
     assert!(h.files().is_empty());
     h.reap_until_empty().await;
 }
@@ -757,9 +778,34 @@ async fn expiry_mid_upload_is_reaped_without_redelivery() {
     // No redelivery of op1 happens here: maintenance alone must cancel the
     // task, abort the multipart upload and clean the runner files.
     h.exec.reap().await;
-    assert_eq!(h.mock.paths().last().map(String::as_str), Some("op1/abort"));
+    h.wait_path("op1/abort").await;
     assert!(h.files().is_empty(), "left behind: {:?}", h.files());
     h.reap_until_empty().await;
+}
+
+#[tokio::test]
+async fn expiry_abort_does_not_block_ops_maintenance() {
+    let h = harness().await;
+    h.mark_runner();
+    h.mock.hang_s3.store(true, Ordering::SeqCst);
+    h.mock.hang_abort.store(true, Ordering::SeqCst);
+    let op = op_with("op1", payload(), Some(now_secs() + 2));
+    let (_, sha) = h.write_spool("op1", 1024);
+    h.write_result("op1", &done_result("op1", 1024, &sha));
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let started = Instant::now();
+    h.exec.reap().await;
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "expiry maintenance blocked on the plane abort: {:?}",
+        started.elapsed()
+    );
+    assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+
+    // The best-effort plane abort is still issued, just outside the tick.
+    h.wait_path("op1/abort").await;
 }
 
 #[tokio::test]
@@ -865,6 +911,31 @@ async fn finished_receipt_is_retained_until_the_journal_boundary() {
     h.exec.receipt_persisted("op1");
     assert!(h.exec.uploads.lock().unwrap().is_empty());
     assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+}
+
+#[test]
+fn receipt_persistence_cleans_files_even_without_in_memory_state() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mock_plane = Arc::new(
+        BackupPlane::new(
+            "http://127.0.0.1:1",
+            CELL,
+            TOKEN.into(),
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap(),
+    );
+    let exec = VolumeBackupExecutor::new(tmp.path(), mock_plane).unwrap();
+    let dir = tmp.path().join(DIR);
+    std::fs::write(dir.join(format!("op1{RESULT_SUFFIX}")), b"{}").unwrap();
+    std::fs::write(dir.join(format!("op1{SPOOL_SUFFIX}")), b"spool").unwrap();
+
+    // This is the post-restart replay shape: the journal proves the receipt,
+    // while the executor has no in-memory upload state for the op.
+    exec.receipt_persisted("op1");
+    let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+    assert!(left.is_empty(), "left behind: {left:?}");
 }
 
 #[tokio::test]

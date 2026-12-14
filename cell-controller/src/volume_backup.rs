@@ -17,8 +17,9 @@
 //!    `start` a multipart upload on the plane, `PUT` each part to the
 //!    short-lived presigned URL the plane returns for it, `complete` with
 //!    the ETags, `abort` on any failure;
-//! 4. remove the op's files and return the terminal ack (the loop journals
-//!    it in the executed set before posting, so it is never re-executed).
+//! 4. return the terminal ack; the loop journals it in the executed set
+//!    before posting, then the op's files are removed. Until that journal
+//!    boundary the outcome and files stay available for a redelivery.
 //!
 //! S3 credentials never reach the cell: the plane signs one part URL at a
 //! time. Presigned URLs are bearer secrets — they never appear in logs or
@@ -775,9 +776,15 @@ impl VolumeBackupExecutor {
         for op_id in aborting {
             // The task itself was cancelled above. Abort the multipart upload
             // plane-side as well; the task can no longer do it after a failure.
-            if let Err(error) = self.plane.abort(&op_id).await {
-                tracing::warn!(op_id = %op_id, %error, "volume backup abort failed");
-            }
+            // Keep this best-effort network call off the serial cell-ops tick:
+            // a slow plane must not stall unrelated ops behind expiry cleanup.
+            let plane = self.plane.clone();
+            let abort_op_id = op_id.clone();
+            tokio::spawn(async move {
+                if let Err(error) = plane.abort(&abort_op_id).await {
+                    tracing::warn!(op_id = %abort_op_id, %error, "volume backup abort failed");
+                }
+            });
             self.cleanup(&op_id);
             tracing::info!(op_id = %op_id, "volume backup upload expired");
         }
@@ -811,8 +818,12 @@ impl VolumeBackupExecutor {
                 false
             }
         };
+        // Cleanup is unconditional: after a restart there is no in-memory
+        // `Finished` entry left to remove, but the redelivered journal replay
+        // is still the first point at which the files are known to be backed
+        // by a durable receipt.
+        self.cleanup(op_id);
         if remove {
-            self.cleanup(op_id);
             self.publish_metrics();
         }
     }
