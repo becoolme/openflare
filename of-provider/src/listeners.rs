@@ -5,7 +5,10 @@
 //! disturbs the others.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -54,6 +57,43 @@ impl ListenerSet {
         C: Fn(&str),
     {
         let want: HashSet<&str> = wanted.iter().map(String::as_str).collect();
+
+        // A live-map entry is not proof that its listener still exists:
+        // the serve task may have ended after a listener error or panic.
+        // Finished tasks are already complete, so polling them here does
+        // not block the reconcile loop. Dropping the entry lets the
+        // wanted-tenant pass below bind a replacement on this same tick.
+        let stopped: Vec<String> = self
+            .live
+            .iter()
+            .filter(|(_, entry)| entry.task.is_finished())
+            .map(|(tenant, _)| tenant.clone())
+            .collect();
+        for tenant in stopped {
+            let Some(entry) = self.live.remove(&tenant) else {
+                continue;
+            };
+            let mut task = entry.task;
+            let waker = std::task::Waker::noop().clone();
+            let mut cx = Context::from_waker(&waker);
+            match Pin::new(&mut task).poll(&mut cx) {
+                Poll::Ready(Ok(Ok(()))) => {
+                    tracing::warn!(tenant = %tenant, "tenant listener stopped; respawning")
+                }
+                Poll::Ready(Ok(Err(e))) => {
+                    tracing::warn!(tenant = %tenant, error = %e, "tenant listener failed; respawning")
+                }
+                Poll::Ready(Err(e)) => {
+                    tracing::warn!(tenant = %tenant, error = %e, "tenant listener task failed; respawning")
+                }
+                // `is_finished` was observed first, so this is not
+                // expected. Drop the handle rather than keeping the
+                // tenant unreachable behind a zombie live entry.
+                Poll::Pending => {
+                    tracing::warn!(tenant = %tenant, "tenant listener state changed during reconcile; respawning")
+                }
+            }
+        }
 
         let removed: Vec<String> = self
             .live

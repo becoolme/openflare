@@ -316,11 +316,12 @@ impl ConnectionPool {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
+            let tenant_capped = self.tenant_at_cap(key.tenant());
             // 1. Reuse an idle socket of this key (LIFO, expiry-checked).
             // Reuse needs no new tenant share: the parked socket already
             // counts against its tenant.
             if let Some(idle) = self.take_idle(key) {
-                if let Some(conn) = self.try_reuse(idle, started).await {
+                if let Some(conn) = self.try_reuse(idle, started, tenant_capped).await? {
                     return Ok(conn);
                 }
             }
@@ -331,7 +332,6 @@ impl ConnectionPool {
             // rolled back (and never wakes every queued acquisition). A
             // tenant at its share queues below without holding a global
             // permit, so other tenants keep theirs (#652).
-            let tenant_capped = self.tenant_at_cap(key.tenant());
             if !tenant_capped {
                 if let Ok(permit) = self.sem.clone().try_acquire_owned() {
                     match self.try_reserve_tenant_slot(key.tenant()) {
@@ -363,12 +363,9 @@ impl ConnectionPool {
             // 4. Bounded queue: wake on a return (idle reuse), a
             // capacity free (close/expiry) or a tenant share freeing,
             // never indefinitely.
-            let wait_left = Duration::from_millis(self.cfg.acquire_timeout_ms)
-                .checked_sub(started.elapsed())
-                .unwrap_or_default();
-            if wait_left.is_zero() {
+            let Some(wait_left) = self.acquire_left(started) else {
                 return Err(self.acquire_timeout(started, tenant_capped));
-            }
+            };
             if tenant_capped {
                 tokio::select! {
                     _ = tokio::time::sleep(wait_left) => {
@@ -388,7 +385,10 @@ impl ConnectionPool {
                         // the parked socket over a new dial.
                         if let Some(idle) = self.take_idle(key) {
                             drop(permit);
-                            if let Some(conn) = self.try_reuse(idle, started).await {
+                            if let Some(conn) = self
+                                .try_reuse(idle, started, self.tenant_at_cap(key.tenant()))
+                                .await?
+                            {
                                 return Ok(conn);
                             }
                             continue;
@@ -581,21 +581,44 @@ impl ConnectionPool {
     // ------------------------------------------------------------ internals
 
     /// Probe a parked socket and hand it over, or close it when the
-    /// health check fails (the caller then dials a replacement).
-    async fn try_reuse(&self, idle: IdleConn, started: Instant) -> Option<PooledConn> {
-        match self.probe(idle).await {
+    /// health check fails (the caller then dials a replacement). The
+    /// probe shares the caller's acquisition budget: a row of silently
+    /// hung parked sockets may not multiply `io_timeout` past
+    /// `acquire_timeout_ms`.
+    async fn try_reuse(
+        &self,
+        idle: IdleConn,
+        started: Instant,
+        tenant_capped: bool,
+    ) -> Result<Option<PooledConn>, AcquireError> {
+        let Some(left) = self.acquire_left(started) else {
+            return Err(self.acquire_timeout(started, tenant_capped));
+        };
+        match self.probe(idle, self.io_timeout.min(left)).await {
             Ok(conn) => {
                 reg().inc("of_provider_pgproxy_pool_reused_total", &[], 1.0);
                 self.observe_wait(started);
-                Some(conn)
+                Ok(Some(conn))
             }
             Err(_) => {
-                // Died while idle.
+                // Died while idle — unless the probe consumed the whole
+                // acquisition budget, in which case this is the documented
+                // bounded-acquire denial rather than a broken socket.
+                if self.acquire_left(started).is_none() {
+                    return Err(self.acquire_timeout(started, tenant_capped));
+                }
                 close_metric(CloseReason::Broken);
                 self.publish();
-                None
+                Ok(None)
             }
         }
+    }
+
+    /// Time left in the acquisition budget; `None` once it is spent.
+    fn acquire_left(&self, started: Instant) -> Option<Duration> {
+        Duration::from_millis(self.cfg.acquire_timeout_ms)
+            .checked_sub(started.elapsed())
+            .filter(|left| !left.is_zero())
     }
 
     /// Dial + authenticate a replacement backend, holding the capacity
@@ -608,15 +631,19 @@ impl ConnectionPool {
         tenant_slot: TenantSlot,
         started: Instant,
     ) -> Result<PooledConn, AcquireError> {
+        let Some(left) = self.acquire_left(started) else {
+            return Err(self.acquire_timeout(started, false));
+        };
+        let connect_timeout = self.io_timeout.min(left);
         let connect_started = Instant::now();
         #[cfg(test)]
         let dialed = if self.allow_private_origin {
-            pgwire::connect_unrestricted_for_test(tcp, self.io_timeout).await
+            pgwire::connect_unrestricted_for_test(tcp, connect_timeout).await
         } else {
-            pgwire::connect(tcp, self.io_timeout).await
+            pgwire::connect(tcp, connect_timeout).await
         };
         #[cfg(not(test))]
-        let dialed = pgwire::connect(tcp, self.io_timeout).await;
+        let dialed = pgwire::connect(tcp, connect_timeout).await;
         match dialed {
             Ok(conn) => {
                 reg().observe(
@@ -640,14 +667,18 @@ impl ConnectionPool {
                 drop(permit);
                 drop(tenant_slot);
                 self.publish();
-                Err(AcquireError::Upstream(e))
+                if self.acquire_left(started).is_none() {
+                    Err(self.acquire_timeout(started, false))
+                } else {
+                    Err(AcquireError::Upstream(e))
+                }
             }
         }
     }
 
     /// Health-check a reused socket with `SELECT 1` before handing it to
     /// a tenant session.
-    async fn probe(&self, idle: IdleConn) -> Result<PooledConn, WireError> {
+    async fn probe(&self, idle: IdleConn, timeout: Duration) -> Result<PooledConn, WireError> {
         let IdleConn {
             mut rd,
             mut wr,
@@ -658,7 +689,7 @@ impl ConnectionPool {
             ..
         } = idle;
         let ready = match tokio::time::timeout(
-            self.io_timeout,
+            timeout,
             pgwire::query(&mut rd, &mut wr, "SELECT 1"),
         )
         .await
@@ -1195,6 +1226,79 @@ mod tests {
         pool.checkin(held, CLEAN).await;
         waiter.await.unwrap().expect("queued acquire served");
         assert_eq!(mock.accepted(), 1, "the waiter reused the returned socket");
+    }
+
+    #[tokio::test]
+    async fn acquire_budget_covers_hung_checkout_probes() {
+        let (port, mock) = mock_backend().await;
+        let cred = tcp(port);
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(4, 250, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
+        let key = PoolKey::new("team-a", &cred);
+
+        // Park two independently dialed sockets. Both probes hanging
+        // must still cost one acquisition budget, not two io timeouts.
+        let first = pool.acquire(&key, &cred).await.expect("dial 1");
+        let second = pool.acquire(&key, &cred).await.expect("dial 2");
+        pool.checkin(first, CLEAN).await;
+        pool.checkin(second, CLEAN).await;
+        assert_eq!(mock.accepted(), 2);
+
+        mock.stall_probe(true);
+        let started = Instant::now();
+        match pool.acquire(&key, &cred).await {
+            Err(AcquireError::Timeout) => {}
+            Err(other) => panic!("want acquire timeout, got {other:?}"),
+            Ok(_) => panic!("a hung probe must not be handed out"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "probes ran past the acquire budget: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(mock.accepted(), 2, "the spent budget never reached a redial");
+    }
+
+    #[tokio::test]
+    async fn acquire_budget_covers_a_silent_upstream_dial() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::AsyncReadExt;
+                    let mut buf = [0u8; 1024];
+                    // Read and discard without ever answering the pg
+                    // startup handshake; the socket itself stays open.
+                    while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
+                });
+            }
+        });
+        let cred = tcp(port);
+        let pool = ConnectionPool::new_unrestricted_for_test(
+            cfg(1, 250, 30_000, 60_000),
+            Duration::from_secs(2),
+        );
+        let key = PoolKey::new("team-a", &cred);
+
+        let started = Instant::now();
+        match pool.acquire(&key, &cred).await {
+            Err(AcquireError::Timeout) => {}
+            Err(other) => panic!("want acquire timeout, got {other:?}"),
+            Ok(_) => panic!("a silent upstream must not be handed out"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_millis(900),
+            "the dial ran past the acquire budget: {:?}",
+            started.elapsed()
+        );
     }
 
     #[tokio::test]

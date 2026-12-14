@@ -23,6 +23,7 @@ pub(crate) struct Mock {
     resets: AtomicU64,
     ssl_requests: AtomicU64,
     fail_ping: AtomicBool,
+    stall_ping: AtomicBool,
     fail_reset: AtomicBool,
     suppress_reports: AtomicBool,
     statements: Mutex<Vec<String>>,
@@ -63,6 +64,11 @@ impl Mock {
     /// Drop the socket when the next `SELECT 1` arrives.
     pub(crate) fn fail_probe(&self, on: bool) {
         self.fail_ping.store(on, Ordering::SeqCst);
+    }
+
+    /// Never answer the next `SELECT 1`, while keeping the socket open.
+    pub(crate) fn stall_probe(&self, on: bool) {
+        self.stall_ping.store(on, Ordering::SeqCst);
     }
 
     /// Never send `ParameterStatus` (like a pooler that swallows
@@ -167,6 +173,15 @@ async fn serve(sock: TcpStream, mock: Arc<Mock>) {
                     mock.pings.fetch_add(1, Ordering::SeqCst);
                     if mock.fail_ping.load(Ordering::SeqCst) {
                         return; // the socket dies on the probe
+                    }
+                    if mock.stall_ping.load(Ordering::SeqCst) {
+                        // A silently hung backend: keep the socket open
+                        // but never write the probe response. Read until
+                        // the client side goes away so the task exits
+                        // with the test instead of leaking a parked task.
+                        let mut buf = [0u8; 1024];
+                        while matches!(rd.read(&mut buf).await, Ok(n) if n > 0) {}
+                        return;
                     }
                 } else if sql == "DISCARD ALL" {
                     mock.resets.fetch_add(1, Ordering::SeqCst);

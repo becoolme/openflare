@@ -1351,7 +1351,7 @@ impl R2Provider for FsR2Provider {
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
                     .ok_or(ProviderError::R2ProviderUnavailable(None))?;
                 index
-                    .upsert_with(key.as_bytes(), None, || {
+                    .upsert_with(key.as_bytes(), None, &path, || {
                         write_object(&path, &metadata, &body)
                     })
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
@@ -1389,7 +1389,7 @@ impl R2Provider for FsR2Provider {
                     // cannot observe a file removed before its row
                     // (or the reverse).
                     match index.as_mut() {
-                        Some(index) => index.remove_with(key.as_bytes(), unlink),
+                        Some(index) => index.remove_with(key.as_bytes(), &path, unlink),
                         None => unlink(),
                     }
                     .map_err(|_| ProviderError::R2ProviderUnavailable(None))
@@ -1784,7 +1784,7 @@ impl FsR2Inner {
                         .map_err(|_| ProviderError::R2ProviderUnavailable(None))?
                         .ok_or(ProviderError::R2ProviderUnavailable(None))?;
                     index
-                        .upsert_with(key.as_bytes(), None, || {
+                        .upsert_with(key.as_bytes(), None, &path, || {
                             write_object_streaming(&path, &metadata, &tmp_body)
                         })
                         .map_err(|_| ProviderError::R2ProviderUnavailable(None))

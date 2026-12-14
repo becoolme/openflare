@@ -51,7 +51,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Index file name inside a directory. Dot-prefixed and not 64 hex
@@ -267,6 +267,67 @@ pub(crate) struct Index {
     conn: Connection,
 }
 
+/// Hidden sibling used to preserve the previous contents of `path`
+/// across the filesystem-plus-index mutation. It never has the
+/// 64-character entry-file shape, so index rebuilds and entry scans skip
+/// it. The fixed name is safe because callers hold the index write lock
+/// for the whole mutation; the next mutation of the same key replaces or
+/// removes any link a crash left behind.
+fn backup_path(path: &Path) -> io::Result<PathBuf> {
+    let name = path.file_name().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "entry path has no file name")
+    })?;
+    Ok(path.with_file_name(format!(
+        ".{}.index-backup",
+        name.to_string_lossy()
+    )))
+}
+
+/// Hardlink the current target aside, returning the backup path and
+/// whether the target existed. A stale link from a process crash is
+/// removed first; hardlinking is metadata-only, so even a capped object
+/// costs no extra data copy.
+fn prepare_backup(path: &Path) -> io::Result<(PathBuf, bool)> {
+    let backup = backup_path(path)?;
+    match std::fs::remove_file(&backup) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    match std::fs::hard_link(path, &backup) {
+        Ok(()) => Ok((backup, true)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((backup, false)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Undo the filesystem half of a failed mutation, preserving `primary`
+/// unless the restore itself fails too (in which case the operator must
+/// know the state is worse than the original error).
+fn restore_after_error(
+    path: &Path,
+    backup: &Path,
+    had_file: bool,
+    primary: io::Error,
+) -> io::Error {
+    let restored = if had_file {
+        std::fs::rename(backup, path)
+    } else {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
+    };
+    match restored {
+        Ok(()) => primary,
+        Err(restore) => io::Error::new(
+            primary.kind(),
+            format!("{primary}; previous entry could not be restored: {restore}"),
+        ),
+    }
+}
+
 impl Index {
     /// Open an index only when it already exists. `delete` and expiry
     /// reclaim use this: when no index exists, the next `list` builds
@@ -372,13 +433,18 @@ impl Index {
     }
 
     /// Write the entry file and its index row atomically with respect to
-    /// other writers: `write_file` runs while this transaction holds the
-    /// namespace write lock, so a failed write leaves the previous row
-    /// (and file) in place.
+    /// callers as well as other writers. `write_file` runs while this
+    /// transaction holds the namespace write lock. Because SQLite cannot
+    /// roll a filesystem rename back, the previous entry is first kept as
+    /// a hardlink beside the target; if the row insert or commit fails
+    /// after the new file was renamed into place, that link is moved back
+    /// before the error is returned. On success the backup link is
+    /// dropped best-effort.
     pub(crate) fn upsert_with<F>(
         &mut self,
         key: &[u8],
         expires_at_ms: Option<i64>,
+        path: &Path,
         write_file: F,
     ) -> io::Result<()>
     where
@@ -388,13 +454,30 @@ impl Index {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_io)?;
-        write_file()?;
-        tx.execute(
-            "INSERT OR REPLACE INTO entries (key, expires_at_ms) VALUES (?1, ?2)",
-            params![key, expires_at_ms],
-        )
-        .map_err(sqlite_io)?;
-        tx.commit().map_err(sqlite_io)
+        let (backup, had_file) = prepare_backup(path)?;
+        let mut result = write_file();
+        if result.is_ok() {
+            result = tx
+                .execute(
+                    "INSERT OR REPLACE INTO entries (key, expires_at_ms) VALUES (?1, ?2)",
+                    params![key, expires_at_ms],
+                )
+                .map(|_| ())
+                .map_err(sqlite_io);
+        }
+        if let Err(primary) = result {
+            return Err(restore_after_error(path, &backup, had_file, primary));
+        }
+        match tx.commit() {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&backup);
+                Ok(())
+            }
+            Err(e) => {
+                let primary = sqlite_io(e);
+                Err(restore_after_error(path, &backup, had_file, primary))
+            }
+        }
     }
 
     /// Unlink the entry file and drop its row under the namespace write
@@ -403,8 +486,10 @@ impl Index {
     /// put's write while the row delete lands after its commit, leaving
     /// a live entry file with no index row — readable by `get` but
     /// missing from every `list`, and never re-added because the index
-    /// is only rebuilt when absent.
-    pub(crate) fn remove_with<F>(&mut self, key: &[u8], unlink: F) -> io::Result<()>
+    /// is only rebuilt when absent. As with `upsert_with`, the unlinked
+    /// file is restored when the row delete or commit fails, so the
+    /// caller is never told a delete failed after its value disappeared.
+    pub(crate) fn remove_with<F>(&mut self, key: &[u8], path: &Path, unlink: F) -> io::Result<()>
     where
         F: FnOnce() -> io::Result<()>,
     {
@@ -412,10 +497,27 @@ impl Index {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_io)?;
-        unlink()?;
-        tx.execute("DELETE FROM entries WHERE key = ?1", params![key])
-            .map_err(sqlite_io)?;
-        tx.commit().map_err(sqlite_io)
+        let (backup, had_file) = prepare_backup(path)?;
+        let mut result = unlink();
+        if result.is_ok() {
+            result = tx
+                .execute("DELETE FROM entries WHERE key = ?1", params![key])
+                .map(|_| ())
+                .map_err(sqlite_io);
+        }
+        if let Err(primary) = result {
+            return Err(restore_after_error(path, &backup, had_file, primary));
+        }
+        match tx.commit() {
+            Ok(()) => {
+                let _ = std::fs::remove_file(&backup);
+                Ok(())
+            }
+            Err(e) => {
+                let primary = sqlite_io(e);
+                Err(restore_after_error(path, &backup, had_file, primary))
+            }
+        }
     }
 
     /// Shorten the lock wait for the best-effort cleanup methods below.
@@ -1101,6 +1203,79 @@ mod tests {
         let second = scan.next_batch(&dir, 10).unwrap();
         assert_eq!(second.names, vec![replacement]);
         assert!(scan.is_idle());
+    }
+
+    /// A failing row insert must not leave the replacement entry file
+    /// behind after the caller is told the put failed.
+    #[test]
+    fn upsert_restores_the_previous_entry_when_the_row_insert_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let parse = |_path: &std::path::Path| Ok(None);
+        let mut index = Index::open_with(dir.path(), &parse, None)
+            .unwrap()
+            .unwrap();
+        let target = dir.path().join("entry");
+        index
+            .upsert_with(b"key", None, &target, || {
+                of_securefs::atomic_write(&target, b"old", 0o600)
+            })
+            .unwrap();
+        index
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_entries_insert BEFORE INSERT ON entries                  BEGIN SELECT RAISE(FAIL, 'injected insert failure'); END;",
+            )
+            .unwrap();
+
+        let err = index
+            .upsert_with(b"key", None, &target, || {
+                of_securefs::atomic_write(&target, b"new", 0o600)
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"old",
+            "the acknowledged value survives the failed overwrite"
+        );
+        assert!(
+            !dir.path().join(".entry.index-backup").exists(),
+            "a successful restore removes the backup link"
+        );
+    }
+
+    /// The delete half of the same contract: a row-delete failure must
+    /// not leave a live row pointing at a vanished value file.
+    #[test]
+    fn remove_restores_the_entry_when_the_row_delete_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let parse = |_path: &std::path::Path| Ok(None);
+        let mut index = Index::open_with(dir.path(), &parse, None)
+            .unwrap()
+            .unwrap();
+        let target = dir.path().join("entry");
+        index
+            .upsert_with(b"key", None, &target, || {
+                of_securefs::atomic_write(&target, b"value", 0o600)
+            })
+            .unwrap();
+        index
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER fail_entries_delete BEFORE DELETE ON entries                  BEGIN SELECT RAISE(FAIL, 'injected delete failure'); END;",
+            )
+            .unwrap();
+
+        let err = index
+            .remove_with(b"key", &target, || std::fs::remove_file(&target))
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(
+            std::fs::read(&target).unwrap(),
+            b"value",
+            "the value is restored when its row delete fails"
+        );
+        assert!(!dir.path().join(".entry.index-backup").exists());
     }
 
     #[test]

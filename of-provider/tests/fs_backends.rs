@@ -167,6 +167,47 @@ async fn kv_value_cap_and_expiry_and_stale_cursor() {
 }
 
 #[tokio::test]
+async fn kv_get_rejects_an_oversized_corrupt_entry_instead_of_truncating() {
+    let dir = root();
+    let p = FsKvProvider::new(dir.path().join("kv")).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    let opt = KvPutOptions {
+        expires_at_ms: None,
+        metadata_json: None,
+    };
+    p.put(&c, b"oversized", b"v", &opt).await.unwrap();
+    let ns_dir = dir.path().join("kv").join("team-1").join("ns-9f8e7d6c");
+    let entry = std::fs::read_dir(&ns_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|path| {
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.len() == 64 && n.bytes().all(|b| b.is_ascii_hexdigit()))
+        })
+        .expect("entry file");
+    let mut head = [0u8; 4];
+    use std::io::Read;
+    std::fs::File::open(&entry)
+        .unwrap()
+        .read_exact(&mut head)
+        .unwrap();
+    let header_len = u32::from_le_bytes(head) as u64;
+    // Corruption or a restore can leave bytes past the format cap. Make
+    // the file sparse but oversized; the read must fail closed rather
+    // than return only the first capped slice as if it were complete.
+    std::fs::File::options()
+        .write(true)
+        .open(&entry)
+        .unwrap()
+        .set_len(4 + header_len + of_provider::limits::KV_MAX_VALUE_BYTES as u64 + 1)
+        .unwrap();
+    let err = p.get(&c, b"oversized").await.unwrap_err();
+    assert!(matches!(err, ProviderError::KvUnavailable), "{err:?}");
+}
+
+#[tokio::test]
 async fn kv_filesystem_failure_maps_typed() {
     let dir = root();
     let kv_root = dir.path().join("kv");

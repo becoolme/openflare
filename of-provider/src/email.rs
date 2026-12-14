@@ -944,6 +944,9 @@ impl EmailBackend for EmailAdapter {
 pub fn adapter_from_config(
     cfg: &crate::config::EmailConfig,
 ) -> Result<Arc<dyn EmailBackend>, String> {
+    if cfg.timeout_ms == 0 || cfg.timeout_ms > 600_000 {
+        return Err("email timeoutMs must be within 1..=600000".into());
+    }
     let timeout = Duration::from_millis(cfg.timeout_ms);
     let env_secret = |name: &str, what: &str| -> Result<String, String> {
         std::env::var(name)
@@ -1059,6 +1062,26 @@ mod tests {
         let m = validate(&base()).unwrap();
         assert_eq!(m.attachments[0].content_id.as_deref(), Some("logo@x"));
         assert_eq!(m.attachments[0].content, b"abc");
+    }
+
+    #[test]
+    fn adapter_rejects_an_unbounded_or_instant_timeout() {
+        let cfg = |timeout_ms| crate::config::EmailConfig {
+            backend: "log".to_string(),
+            endpoint: None,
+            api_key_env: "OF_EMAIL_API_KEY".to_string(),
+            host: None,
+            port: None,
+            tls: "starttls".to_string(),
+            username_env: None,
+            password_env: None,
+            helo: None,
+            timeout_ms,
+        };
+        assert!(adapter_from_config(&cfg(0)).is_err());
+        assert!(adapter_from_config(&cfg(600_001)).is_err());
+        assert!(adapter_from_config(&cfg(1)).is_ok());
+        assert!(adapter_from_config(&cfg(600_000)).is_ok());
     }
 
     #[test]

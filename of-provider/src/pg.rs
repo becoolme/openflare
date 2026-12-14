@@ -434,7 +434,16 @@ impl PgBackend {
                 crate::egress_guard::PublicOnlyResolver::system(),
             ));
         }
-        builder.build().unwrap_or_else(|_| reqwest::Client::new())
+        match builder.build() {
+            Ok(client) => client,
+            Err(e) => {
+                // A client without the pinned timeout, redirect policy
+                // or resolver would silently weaken every PG request;
+                // construction must fail visibly instead.
+                tracing::error!(error = %e, public_only, "pg reqwest client construction failed");
+                panic!("pg reqwest client construction failed: {e}");
+            }
+        }
     }
 
     /// Authorize + forward one Neon `/sql` request. `body` is the
