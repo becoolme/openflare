@@ -26,11 +26,11 @@ use crate::encoding::segment_encode;
 use crate::error::{ProviderError, UpstreamDetail};
 use crate::limits::{R2_MAX_KEY_BYTES, R2_MAX_LIST_LIMIT};
 use async_trait::async_trait;
-use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
 use of_objstore::xml::from_str_bounded as xml_from_str;
-use reqwest::Client;
 use reqwest::header::HeaderMap;
+use reqwest::Client;
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -39,13 +39,13 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use super::wire::{
-    MultipartCreateResult, R2Condition, R2HttpMetadata, R2ListEntry, R2ListPage,
-    R2MultipartCreateOptions, R2ObjectMetadata, R2PutOptions, R2Range, R2SsecKey, R2UploadedPart,
     canonical_custom_metadata, check_min_part_sizes, etag_matches, hash_bytes, multipart_etag,
-    resolve_range, validate_complete_parts,
+    resolve_range, validate_complete_parts, MultipartCreateResult, R2Condition, R2HttpMetadata,
+    R2ListEntry, R2ListPage, R2MultipartCreateOptions, R2ObjectMetadata, R2PutOptions, R2Range,
+    R2SsecKey, R2UploadedPart,
 };
 use super::{R2GetResult, R2Provider};
-use crate::egress_guard::{PublicOnlyResolver, check_endpoint_host, is_egress_denied};
+use crate::egress_guard::{check_endpoint_host, is_egress_denied, PublicOnlyResolver};
 use crate::upstream_body::read_body_capped;
 use of_objstore::sigv4::{self, SignedRequest, Signer};
 
@@ -1959,6 +1959,7 @@ impl S3R2Provider {
             key: String,
         }
         let mut start_after: Option<String> = None;
+        let mut continuation_token: Option<String> = None;
         loop {
             if deleted as usize >= max_objects {
                 return Ok(crate::purge::PurgeOutcome {
@@ -1971,7 +1972,9 @@ impl S3R2Provider {
                 ("prefix".to_string(), physical_prefix.clone()),
                 ("max-keys".to_string(), "1000".to_string()),
             ];
-            if let Some(after) = &start_after {
+            if let Some(token) = &continuation_token {
+                query.push(("continuation-token".to_string(), token.clone()));
+            } else if let Some(after) = &start_after {
                 query.push(("start-after".to_string(), after.clone()));
             }
             let req = SignedRequest {
@@ -2018,16 +2021,31 @@ impl S3R2Provider {
                     complete: true,
                 });
             }
-            let next_after = page
+            // A continuation token is opaque, not an object key: it must
+            // be echoed in `continuation-token`. If the endpoint repeats
+            // or omits that token, the page's last key is still a valid
+            // exclusive restart point when it differs from the current
+            // key cursor.
+            let next_token = page
                 .next_token
-                .or_else(|| page.contents.last().map(|c| c.key.clone()));
-            if next_after.is_none() || next_after == start_after {
+                .filter(|token| continuation_token.as_ref() != Some(token));
+            let next_after = if next_token.is_some() {
+                None
+            } else {
+                page.contents.last().map(|c| c.key.clone())
+            };
+            if (next_token.is_none() && next_after.is_none())
+                || (next_token.is_none()
+                    && continuation_token.is_none()
+                    && next_after == start_after)
+            {
                 // A truncated page that neither deletes/advances nor
                 // supplies a new cursor would repeat identically forever
                 // (seen with buggy endpoints and racy deletes). Fail the
                 // pass closed instead of hammering the backend.
                 return Err(ProviderError::R2ProviderUnavailable(None));
             }
+            continuation_token = next_token;
             start_after = next_after;
         }
     }

@@ -133,8 +133,8 @@ fn lock_recoverable<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Take an index mutex without letting a queued request outlive its
 /// operation budget on a blocking-pool thread. `std::sync::Mutex` has
-/// no timed lock, so poll `try_lock` with a short bounded backoff —
-/// the same pattern the SQL engine uses for its single-writer lock.
+/// no timed lock, so poll `try_lock` with a short bounded backoff; this
+/// is the same pattern the SQL engine uses for its single-writer lock.
 fn lock_recoverable_until<T>(
     mutex: &Mutex<T>,
     deadline: Instant,

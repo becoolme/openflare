@@ -326,14 +326,16 @@ impl MountedR2 {
             .await;
 
         // Only control-plane unavailability falls back to a stale cached
-        // incarnation. A definitive authorization/not-found response, or
-        // a syntactically valid but unusable mount record below, fails
-        // closed so deleting or replacing a mount cannot be bypassed by
-        // its old client.
+        // incarnation. A definitive client error, or a syntactically valid
+        // but unusable mount record below, fails closed so deleting or
+        // replacing a mount cannot be bypassed by its old client. Timeouts
+        // and rate limiting remain retryable control-plane pressure.
         let lookup_error = |response: Option<&reqwest::Response>| {
             if let Some((provider, _, _)) = &cached {
-                let hard_rejection = response
-                    .is_some_and(|response| matches!(response.status().as_u16(), 401 | 403 | 404));
+                let hard_rejection = response.is_some_and(|response| {
+                    response.status().is_client_error()
+                        && !matches!(response.status().as_u16(), 408 | 429)
+                });
                 if !hard_rejection {
                     if let Ok(mut cache) = self.clients.lock() {
                         cache.mark_failed(owner, name);

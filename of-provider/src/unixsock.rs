@@ -184,12 +184,12 @@ impl axum::serve::Listener for PeerGuardListener {
                         Some(AcceptLogLevel::Warn) => tracing::warn!(
                             error = %error,
                             consecutive_failures = action.failures,
-                            "of-provider: accept failed — retrying"
+                            "of-provider: accept failed - retrying"
                         ),
                         Some(AcceptLogLevel::Error) => tracing::error!(
                             error = %error,
                             consecutive_failures = action.failures,
-                            "of-provider: accept still failing — retrying"
+                            "of-provider: accept still failing - retrying"
                         ),
                         None => {}
                     }

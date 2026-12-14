@@ -69,6 +69,10 @@ struct MockState {
     /// Answer purge enumeration slowly, so the overall purge deadline
     /// is consumed across more than one request.
     purge_slow: bool,
+    /// Answer purge enumeration with a continuation-token page.
+    purge_token: bool,
+    /// Request targets, for cursor assertions.
+    targets: Vec<String>,
 }
 
 fn read_request(
@@ -126,14 +130,16 @@ fn mock_s3() -> (std::net::SocketAddr, Arc<Mutex<MockState>>) {
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let (method, target, _headers, _body) = read_request(&mut reader);
-                let (canned, hang, purge_empty_truncated, purge_slow) = {
+                let (canned, hang, purge_empty_truncated, purge_slow, purge_token) = {
                     let mut g = st.lock().unwrap();
                     *g.counts.entry(method.clone()).or_insert(0) += 1;
+                    g.targets.push(format!("{method} {target}"));
                     (
                         g.responses.get(&method).cloned(),
                         g.hang,
                         g.purge_empty_truncated,
                         g.purge_slow,
+                        g.purge_token,
                     )
                 };
                 if hang {
@@ -156,6 +162,21 @@ fn mock_s3() -> (std::net::SocketAddr, Arc<Mutex<MockState>>) {
                         "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>"
                     } else {
                         "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                    };
+                    respond(&mut stream, "200 OK", body.as_bytes());
+                    return;
+                }
+                if purge_token && method == "GET" {
+                    let body = if target.contains("uploads") {
+                        "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>".to_string()
+                    } else if target.contains("continuation-token=tok1") {
+                        "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
+                            .to_string()
+                    } else {
+                        let key = "of/team-1/of-0123456789abcdef/object";
+                        format!(
+                            "<ListBucketResult><Contents><Key>{key}</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>tok1</NextContinuationToken></ListBucketResult>"
+                        )
                     };
                     respond(&mut stream, "200 OK", body.as_bytes());
                     return;
@@ -255,6 +276,45 @@ async fn purge_fails_closed_on_a_truncated_empty_tokenless_page() {
         Err(ProviderError::R2ProviderUnavailable(_))
     ));
     assert_eq!(state.lock().unwrap().counts.get("GET"), Some(&2));
+}
+
+#[tokio::test]
+async fn purge_echoes_continuation_tokens_in_the_token_parameter() {
+    let (addr, state) = mock_s3();
+    {
+        let mut g = state.lock().unwrap();
+        g.purge_token = true;
+        g.responses.insert(
+            "POST".to_string(),
+            ("200 OK".to_string(), "<DeleteResult/>".to_string()),
+        );
+    }
+    let p = provider(addr);
+
+    let outcome = p
+        .purge_prefix(
+            "team-1",
+            "of-0123456789abcdef",
+            10,
+            std::time::Duration::from_secs(5),
+        )
+        .await
+        .expect("token-pagination purge completes");
+    assert!(outcome.complete);
+    assert_eq!(outcome.deleted, 1);
+    let targets = state.lock().unwrap().targets.clone();
+    assert!(
+        targets
+            .iter()
+            .any(|target| target.contains("continuation-token=tok1")),
+        "continuation token must be echoed as continuation-token: {targets:?}"
+    );
+    assert!(
+        !targets
+            .iter()
+            .any(|target| target.contains("start-after=tok1")),
+        "opaque continuation token must not be used as an object key: {targets:?}"
+    );
 }
 
 #[tokio::test]
