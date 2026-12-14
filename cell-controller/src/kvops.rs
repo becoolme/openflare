@@ -40,6 +40,12 @@ const KV_OP_RESULT_MAX_BYTES: usize = 1900 * 1024;
 const KV_OP_LIST_MAX_LIMIT: u16 = 1000;
 /// Fixed unix-second granularity required by `expiration`.
 const MIN_EXPIRATION_SECS: u64 = 60;
+/// Hard cap on one bulk op's total run time (issue #915), applied on
+/// top of the op's own `expires_at` deadline: a bulk op loops over
+/// up to [`KV_OP_BULK_MAX_ENTRIES`] sequential backend calls on the
+/// serial cell-ops loop, so its wall-clock budget must be bounded
+/// even when the control plane grants a far-future expiry.
+const KV_BULK_MAX_DURATION: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub const KV_OP_KINDS: &[&str] = &[
     "KV_GET",
@@ -69,6 +75,34 @@ fn failed(op: &CellOp, error: &str) -> CellOpAck {
         status: "FAILED",
         result: None,
         error: Some(crate::execset::truncate_utf16(error, 512).0),
+    }
+}
+
+fn expired(op: &CellOp, error: &str) -> CellOpAck {
+    CellOpAck {
+        seq: op.seq,
+        status: "EXPIRED",
+        result: None,
+        error: Some(crate::execset::truncate_utf16(error, 512).0),
+    }
+}
+
+/// Effective deadline for a bulk op (issue #915): the op's
+/// `expires_at` instant, capped at [`KV_BULK_MAX_DURATION`] from
+/// `started`. Checked before every bulk entry so a degraded backend
+/// cannot run the op far past its expiry on the serial ops loop.
+fn bulk_deadline(op: &CellOp, started: std::time::Instant) -> std::time::Instant {
+    let cap = started + KV_BULK_MAX_DURATION;
+    match op.expires_at {
+        Some(secs) => {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs() as i64;
+            let remaining = (secs - now).max(0) as u64;
+            (started + std::time::Duration::from_secs(remaining)).min(cap)
+        }
+        None => cap,
     }
 }
 
@@ -407,6 +441,7 @@ impl KvOpsExecutor {
     }
 
     async fn bulk_put(&self, op: &CellOp) -> CellOpAck {
+        let bulk_started = std::time::Instant::now();
         let Ok(p) = serde_json::from_value::<KvBulkPutPayload>(op.payload.clone()) else {
             return failed(op, "malformed payload");
         };
@@ -446,7 +481,14 @@ impl KvOpsExecutor {
             staged.push((key, value, options));
         }
         let mut stored = 0u64;
+        let deadline = bulk_deadline(op, bulk_started);
         for (key, value, options) in staged {
+            if std::time::Instant::now() >= deadline {
+                return expired(
+                    op,
+                    &format!("bulk op deadline passed after storing {stored} entries"),
+                );
+            }
             match self
                 .backend
                 .data_put(
@@ -466,6 +508,7 @@ impl KvOpsExecutor {
     }
 
     async fn bulk_delete(&self, op: &CellOp) -> CellOpAck {
+        let bulk_started = std::time::Instant::now();
         let Ok(p) = serde_json::from_value::<KvBulkDeletePayload>(op.payload.clone()) else {
             return failed(op, "malformed payload");
         };
@@ -483,7 +526,14 @@ impl KvOpsExecutor {
             }
         }
         let mut deleted = 0u64;
+        let deadline = bulk_deadline(op, bulk_started);
         for key in keys {
+            if std::time::Instant::now() >= deadline {
+                return expired(
+                    op,
+                    &format!("bulk op deadline passed after deleting {deleted} entries"),
+                );
+            }
             match self
                 .backend
                 .data_delete(&p.scope.tenant_id, &p.scope.namespace_id, &key)
@@ -735,6 +785,165 @@ mod tests {
                 .await;
             assert_eq!(a.status, "FAILED");
         }
+    }
+
+    /// Backend that sleeps per call (issue #915) — a degraded store
+    /// whose per-entry latency would let a bulk op run far past its
+    /// deadline without the per-entry re-check.
+    #[derive(Debug)]
+    struct SlowBackend {
+        inner: Arc<of_provider::kv::memory::MemoryKvProvider>,
+        delay: std::time::Duration,
+        puts: std::sync::atomic::AtomicUsize,
+        deletes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl KvDataBackend for SlowBackend {
+        async fn data_get(
+            &self,
+            t: &str,
+            n: &str,
+            k: &[u8],
+        ) -> Result<Option<of_provider::kv::KvEntry>, ProviderError> {
+            self.inner.data_get(t, n, k).await
+        }
+        async fn data_put(
+            &self,
+            t: &str,
+            n: &str,
+            k: &[u8],
+            v: &[u8],
+            o: &KvPutOptions,
+        ) -> Result<(), ProviderError> {
+            tokio::time::sleep(self.delay).await;
+            let r = self.inner.data_put(t, n, k, v, o).await;
+            if r.is_ok() {
+                self.puts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            r
+        }
+        async fn data_delete(&self, t: &str, n: &str, k: &[u8]) -> Result<(), ProviderError> {
+            tokio::time::sleep(self.delay).await;
+            let r = self.inner.data_delete(t, n, k).await;
+            if r.is_ok() {
+                self.deletes
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            r
+        }
+        async fn data_list(
+            &self,
+            t: &str,
+            n: &str,
+            p: &str,
+            a: Option<&[u8]>,
+            l: u16,
+        ) -> Result<of_provider::kv::KvListPage, ProviderError> {
+            self.inner.data_list(t, n, p, a, l).await
+        }
+    }
+
+    fn now_unix_secs() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[test]
+    fn bulk_deadline_caps_far_future_expiry() {
+        let started = std::time::Instant::now();
+        let mut o = put_op("k", b"v");
+        o.expires_at = Some(now_unix_secs() + 86_400);
+        let d = bulk_deadline(&o, started).duration_since(started);
+        assert!(
+            d <= KV_BULK_MAX_DURATION
+                && d > KV_BULK_MAX_DURATION - std::time::Duration::from_secs(1),
+            "far-future expiry must cap at the max bulk duration: {d:?}"
+        );
+        o.expires_at = Some(now_unix_secs() + 2);
+        let d = bulk_deadline(&o, started).duration_since(started);
+        assert!(
+            d <= std::time::Duration::from_secs(2) && !d.is_zero(),
+            "near expiry must bound the deadline: {d:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_put_aborts_at_deadline_with_stored_count() {
+        let backend = Arc::new(SlowBackend {
+            inner: Arc::new(of_provider::kv::memory::MemoryKvProvider::new()),
+            delay: std::time::Duration::from_millis(250),
+            puts: std::sync::atomic::AtomicUsize::new(0),
+            deletes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let e = KvOpsExecutor::new(backend.clone());
+        let entries: Vec<serde_json::Value> = (0..20)
+            .map(|i| serde_json::json!({"key": format!("k{i:02}"), "valueBase64": b64(b"v")}))
+            .collect();
+        let mut o = op(
+            "KV_BULK_PUT",
+            serde_json::json!({"tenantId":TENANT,"namespaceId":NS,"entries":entries}),
+        );
+        o.expires_at = Some(now_unix_secs() + 1);
+        let started = std::time::Instant::now();
+        let a = e.execute(&o).await;
+        let elapsed = started.elapsed();
+        assert_eq!(a.status, "EXPIRED", "{a:?}");
+        let puts = backend.puts.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            puts >= 1 && puts < 20,
+            "bulk must abort mid-batch, puts={puts}"
+        );
+        assert!(
+            a.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&format!("storing {puts}")),
+            "error must carry the stored count: {:?}",
+            a.error
+        );
+        assert!(
+            elapsed < std::time::Duration::from_millis(2500),
+            "22s of per-entry delay must not all run: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bulk_delete_aborts_at_deadline_with_deleted_count() {
+        let backend = Arc::new(SlowBackend {
+            inner: Arc::new(of_provider::kv::memory::MemoryKvProvider::new()),
+            delay: std::time::Duration::from_millis(250),
+            puts: std::sync::atomic::AtomicUsize::new(0),
+            deletes: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let keys: Vec<String> = (0..20).map(|i| format!("k{i:02}")).collect();
+        for k in &keys {
+            backend
+                .inner
+                .data_put(TENANT, NS, k.as_bytes(), b"v", &KvPutOptions::default())
+                .await
+                .unwrap();
+        }
+        let e = KvOpsExecutor::new(backend.clone());
+        let mut o = op(
+            "KV_BULK_DELETE",
+            serde_json::json!({"tenantId":TENANT,"namespaceId":NS,"keys":keys}),
+        );
+        o.expires_at = Some(now_unix_secs() + 1);
+        let a = e.execute(&o).await;
+        assert_eq!(a.status, "EXPIRED", "{a:?}");
+        let deletes = backend.deletes.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(deletes >= 1 && deletes < 20, "deletes={deletes}");
+        assert!(
+            a.error
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&format!("deleting {deletes}")),
+            "error must carry the deleted count: {:?}",
+            a.error
+        );
     }
 
     #[tokio::test]
