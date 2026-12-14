@@ -2478,7 +2478,7 @@ mod header_bounds_tests {
 }
 
 #[cfg(test)]
-mod bounded_manifest_read_tests {
+mod bounded_read_tests {
     //! Regression for the unbounded manifest read: the size cap must
     //! be enforced while reading (at most cap+1 bytes pulled), not
     //! after the whole store file has been loaded into memory.
