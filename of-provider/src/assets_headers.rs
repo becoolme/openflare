@@ -22,7 +22,7 @@
 //! closing a block, exactly like Cloudflare's `parseHeaders`. A
 //! placeholder-expanded value is capped at [`MAX_JOINED_VALUE_BYTES`]
 //! while it is being built (see that constant), and `Set-Cookie`
-//! appends share the smaller total budgets below.
+//! appends share the separate total budgets below.
 
 pub const MAX_RULES: usize = 100;
 pub const MAX_LINE_BYTES: usize = 2_000;
@@ -297,6 +297,13 @@ fn parse_op(line: &str) -> Option<HeaderOp> {
 /// operation for a name beyond the forwarding bound is skipped rather
 /// than applied without being advertised. Membership is tracked in a
 /// set, so repeated names never trigger a linear scan.
+///
+/// A `Set` write is advertised only once it actually lands: recording
+/// the touch is deferred until the expanded value converts and is
+/// inserted/appended, so a write skipped for size or validity is a
+/// no-op — it neither advertises the name nor turns the next write
+/// into a join against the provider's default value instead of a
+/// replacement of it. (`Detach` still advertises immediately.)
 pub fn apply_headers<'a>(
     rules: &'a [HeaderRule],
     path: &str,
@@ -327,15 +334,23 @@ pub fn apply_headers<'a>(
                     else {
                         continue;
                     };
-                    let Some(first) = touch(name, &mut touched, &mut seen) else {
+                    // Peek without recording yet (see the doc above):
+                    // the forwarding bound still stops expansion work
+                    // for a new name beyond it, but a skipped write
+                    // must not advertise the name or consume the
+                    // "first write" slot.
+                    let first = !seen.contains(name.as_str());
+                    if first && touched.len() >= MAX_FORWARDED_NAMES {
                         continue;
-                    };
+                    }
                     let already = !first;
                     // First `_headers` write replaces the default value
                     // ("headers defined in `_headers` override what
                     // Cloudflare ordinarily sends"); later writes join.
                     if name == "set-cookie" {
-                        if set_cookie_values >= MAX_SET_COOKIE_VALUES {
+                        if set_cookie_values >= MAX_SET_COOKIE_VALUES
+                            || set_cookie_bytes >= MAX_SET_COOKIE_TOTAL_BYTES
+                        {
                             continue;
                         }
                         // Remaining total budget, and never more than
@@ -349,6 +364,7 @@ pub fn apply_headers<'a>(
                             continue;
                         };
                         if let Ok(v) = axum::http::HeaderValue::from_str(&value) {
+                            let _ = touch(name, &mut touched, &mut seen);
                             headers.append(header_name, v);
                             set_cookie_bytes = set_cookie_bytes.saturating_add(value.len());
                             set_cookie_values += 1;
@@ -395,6 +411,7 @@ pub fn apply_headers<'a>(
                         value.into_bytes()
                     };
                     if let Ok(v) = axum::http::HeaderValue::from_bytes(&joined) {
+                        let _ = touch(name, &mut touched, &mut seen);
                         headers.insert(header_name, v);
                     }
                 }
@@ -762,6 +779,31 @@ mod tests {
         // The amplified write is skipped; the later small write to the
         // same (still absent) name applies on its own.
         assert_eq!(h.get("x-big").unwrap(), "small");
+    }
+
+    #[test]
+    fn skipped_first_write_neither_advertises_nor_joins_the_default() {
+        // A skipped oversize first write is a no-op: it must not
+        // advertise its name, and the next successful write still
+        // replaces the provider default instead of joining onto it.
+        let amplified = ":a".repeat(500);
+        let text = format!(
+            "/:a\n  Cache-Control: {amplified}\n  Cache-Control: replacement\n  X-Only: {amplified}\n"
+        );
+        let path = format!("/{}", "a".repeat(2_000));
+        let mut h = HeaderMap::new();
+        h.insert(
+            "cache-control",
+            HeaderValue::from_static("public, max-age=0"),
+        );
+        let names = apply_headers(&parse_headers(&text), &path, &mut h);
+        assert_eq!(h.get("cache-control").unwrap(), "replacement");
+        assert!(h.get("x-only").is_none());
+        assert!(
+            !names.iter().any(|n| n == "x-only"),
+            "skipped write advertised x-only: {names:?}"
+        );
+        assert!(names.iter().any(|n| n == "cache-control"), "{names:?}");
     }
 
     #[test]

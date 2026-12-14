@@ -1860,7 +1860,12 @@ mod substitute_tests {
 
     #[test]
     fn substitution_respects_the_output_cap() {
-        let caps = captures(&[("a", "xyz"), ("splat", "")]);
+        let caps = captures(&[("a", "xyz"), ("b", ":a"), ("splat", "")]);
+        // A captured `:a` is inserted literally, never rescanned.
+        assert_eq!(
+            substitute_placeholders(":b", &caps, 64).as_deref(),
+            Some(":a")
+        );
         // Under and exactly at the cap, unknown tokens stay literal and
         // inserted values are not rescanned.
         assert_eq!(
