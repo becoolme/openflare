@@ -82,7 +82,11 @@ workerd rather than pretending to ingest.
 Accepted events append as raw JSON lines to a bounded per-tenant spool,
 then flush to Parquet. Spool overflow answers `503` (observable loss,
 never fake 2xx); a crash leaves `.flushing` claims that the next flush
-recovers. Layout:
+recovers. A live `.jsonl` is never renamed over an existing `.flushing`
+claim: the older claim drains first and the live file waits for the next
+pass. Appends, claim renames and tail restoration share one write lock,
+so an acknowledged line cannot be renamed away mid-write or interleave
+with a restored tail. Layout:
 
 ```
 <work>/ae/spool/<seg(tenant)>/<dataset>.jsonl        # crash-recoverable buffer
@@ -273,8 +277,9 @@ Deliberate differences:
 
 - `of-host/src/ae.rs` — wire-shape decode (capnp Int64-as-string,
   `Data` byte arrays), reject paths, spool cap, Parquet roundtrip,
-  append/flush/recover lifecycle, partition-window bounds, the
-  per-pass byte budget + tail restore, and 0700 dir creation/healing
+  append/flush/recover lifecycle, retained-claim precedence over a live
+  spool, partition-window bounds, the per-pass byte budget + tail restore,
+  and 0700 dir creation/healing
   (including the listener-created tenant dir that used to block every
   append).
 - `of-config/tests/ae_emit.rs` — binding + per-dataset external

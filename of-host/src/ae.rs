@@ -92,9 +92,11 @@ pub struct AeService {
 struct AeInner {
     data_root: PathBuf,
     limits: AeLimits,
-    /// Serializes appends + caps per-tenant spool bytes. One lock for
-    /// all datasets — appends are µs-scale `write(2)` calls and AE is
-    /// a lossy telemetry path, not a hot data plane.
+    /// Serializes appends, claim renames, tail restoration and per-tenant
+    /// spool-byte accounting. One lock for all datasets: correctness of
+    /// acknowledged lines matters more than the brief backpressure during
+    /// a bounded tail copy, and AE is a lossy telemetry path, not a hot
+    /// data plane.
     write: Mutex<BTreeMap<String /*seg(tenant)*/, u64>>,
 }
 
@@ -581,34 +583,12 @@ fn flush_all(inner: &AeInner) {
             None => continue,
         };
         let dir = seg.path();
-        let Ok(files) = std::fs::read_dir(&dir) else {
-            continue;
-        };
         // Collect claims BEFORE converting any of them: a budget-capped
         // claim restores its unread tail as a fresh `<ds>.jsonl` in this
         // same directory, and that tail belongs to the NEXT pass, not
         // this one (the per-pass byte budget must actually bound one
-        // pass). Read errors on an entry are skipped like before.
-        let mut claims: Vec<(String, PathBuf)> = Vec::new();
-        for f in files.flatten() {
-            let path = f.path();
-            let name = f.file_name();
-            let Some(name) = name.to_str() else { continue };
-            let claim = if let Some(ds) = name.strip_suffix(".jsonl") {
-                let c = dir.join(format!("{ds}.flushing"));
-                if std::fs::rename(&path, &c).is_ok() {
-                    Some((ds.to_string(), c))
-                } else {
-                    None
-                }
-            } else {
-                name.strip_suffix(".flushing")
-                    .map(|ds| (ds.to_string(), path.clone()))
-            };
-            if let Some(claim) = claim {
-                claims.push(claim);
-            }
-        }
+        // pass).
+        let claims = claim_spool_files(inner, &dir);
         for (dataset, claim_path) in claims {
             let claim_len = std::fs::metadata(&claim_path).map(|m| m.len()).unwrap_or(0);
             match flush_one(inner, &tenant, &dataset, &claim_path) {
@@ -616,7 +596,11 @@ fn flush_all(inner: &AeInner) {
                     // Budget-capped claim: hand the unread tail back to
                     // the spool BEFORE deleting the claim. A restore
                     // failure keeps the claim (retry next tick) instead
-                    // of losing the tail.
+                    // of losing the tail. Hold the write lock across both
+                    // steps: appends are complete lines, and a line must
+                    // never interleave with the tail copy nor land in a
+                    // claim inode after the rename.
+                    let mut g = inner.write.lock().unwrap_or_else(|p| p.into_inner());
                     let restored = match tail {
                         None => Ok(0u64),
                         Some(mut t) => restore_spool_tail(inner, &tenant, &dataset, &mut t),
@@ -624,7 +608,6 @@ fn flush_all(inner: &AeInner) {
                     match restored {
                         Ok(restored) => {
                             let _ = std::fs::remove_file(&claim_path);
-                            let mut g = inner.write.lock().unwrap_or_else(|p| p.into_inner());
                             if let Some(t) = g.get_mut(seg_name) {
                                 *t = t.saturating_sub(claim_len).saturating_add(restored);
                             }
@@ -658,6 +641,58 @@ fn flush_all(inner: &AeInner) {
             }
         }
     }
+}
+
+/// Claim one tenant directory's pending spool files. Existing
+/// `.flushing` claims are older than any live `.jsonl` with the same
+/// dataset and are processed first; such a live file is left untouched
+/// for the next pass. Scanning and renaming run under the write lock:
+/// `append` holds the same lock across open+write, so a live file cannot
+/// be renamed out from under an acknowledged append, and the check for
+/// an existing claim cannot race another claim scan or rename.
+fn claim_spool_files(inner: &AeInner, dir: &Path) -> Vec<(String, PathBuf)> {
+    let _guard = inner.write.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(files) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut retained: BTreeMap<String, PathBuf> = BTreeMap::new();
+    let mut live: BTreeMap<String, PathBuf> = BTreeMap::new();
+    for f in files.flatten() {
+        let path = f.path();
+        let name = f.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if let Some(ds) = name.strip_suffix(".flushing") {
+            retained.insert(ds.to_string(), path);
+        } else if let Some(ds) = name.strip_suffix(".jsonl") {
+            live.insert(ds.to_string(), path);
+        }
+    }
+
+    let mut claims: Vec<(String, PathBuf)> = retained
+        .iter()
+        .map(|(ds, path)| (ds.clone(), path.clone()))
+        .collect();
+    for (ds, path) in live {
+        if retained.contains_key(&ds) {
+            continue;
+        }
+        let claim = dir.join(format!("{ds}.flushing"));
+        // Never replace an existing claim. The scan above is serialized
+        // with flush and append, but fail closed even if a foreign or
+        // dangling entry appeared at the destination.
+        let occupied = match std::fs::symlink_metadata(&claim) {
+            Ok(_) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(_) => true,
+        };
+        if occupied {
+            continue;
+        }
+        if std::fs::rename(&path, &claim).is_ok() {
+            claims.push((ds, claim));
+        }
+    }
+    claims
 }
 
 /// CF retention is ~3 months; the event timestamp is tenant-controlled
@@ -806,8 +841,9 @@ fn flush_one_with_budget(
 
 /// Hand the unprocessed tail of a budget-capped claim back to the
 /// spool (`<spool>/<seg>/<dataset>.jsonl`, append-only) and return the
-/// restored byte count. Called before the claim is removed, under the
-/// caller's accounting update — the tail is data, never a drop.
+/// restored byte count. The caller must hold `inner.write` across this
+/// copy and the following claim removal — the tail is data, never a
+/// drop, and its bytes must not interleave with concurrent appends.
 fn restore_spool_tail(
     inner: &AeInner,
     tenant: &str,
@@ -1115,6 +1151,117 @@ mod tests {
         assert_eq!(batch.num_rows(), 2);
     }
 
+    fn flushed_blob1_values(data_root: &Path, tenant: &str, dataset: &str) -> Vec<String> {
+        use arrow::array::Array;
+        let base = data_root
+            .join("out")
+            .join(of_securefs::segment_encode(tenant))
+            .join(dataset);
+        let mut values = Vec::new();
+        let Ok(days) = std::fs::read_dir(base) else {
+            return values;
+        };
+        for day in days.flatten() {
+            let Ok(parts) = std::fs::read_dir(day.path()) else {
+                continue;
+            };
+            for part in parts.flatten() {
+                if !part.path().extension().is_some_and(|x| x == "parquet") {
+                    continue;
+                }
+                let file = std::fs::File::open(part.path()).unwrap();
+                let mut reader =
+                    parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(file)
+                        .unwrap()
+                        .build()
+                        .unwrap();
+                for batch in &mut reader {
+                    let batch = batch.unwrap();
+                    let blob1 = batch
+                        .column(25)
+                        .as_any()
+                        .downcast_ref::<arrow::array::StringArray>()
+                        .unwrap();
+                    for row in 0..batch.num_rows() {
+                        if !blob1.is_null(row) {
+                            values.push(blob1.value(row).to_string());
+                        }
+                    }
+                }
+            }
+        }
+        values.sort();
+        values
+    }
+
+    /// A retained `.flushing` claim is older than the live `.jsonl` and
+    /// must win: the live file is deferred to the next pass instead of
+    /// replacing the claim (and destroying the retained events).
+    #[test]
+    fn retained_flushing_claim_is_not_overwritten_by_live_spool() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("ae");
+        let svc = AeService::new(
+            None,
+            data_root.clone(),
+            AeLimits {
+                max_body_bytes: 1 << 20,
+                max_spool_bytes: 1 << 20,
+                flush_interval: std::time::Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+        let spool_dir = data_root
+            .join("spool")
+            .join(of_securefs::segment_encode("t1"));
+        let live = spool_dir.join("weather.jsonl");
+        let claim = spool_dir.join("weather.flushing");
+
+        let old_body = serde_json::to_vec(&event_json()).unwrap();
+        append(&svc.inner, "t1", "weather", &old_body).unwrap();
+        std::fs::rename(&live, &claim).unwrap();
+
+        let mut new_event = event_json();
+        new_event["blob1"] = serde_json::json!(b"new".to_vec());
+        let new_body = serde_json::to_vec(&new_event).unwrap();
+        append(&svc.inner, "t1", "weather", &new_body).unwrap();
+
+        flush_all(&svc.inner);
+
+        assert!(!claim.exists(), "the retained claim should be processed");
+        assert!(
+            live.exists(),
+            "the live spool must be deferred, not claimed over it"
+        );
+        let mut expected_live = new_body.clone();
+        expected_live.push(b'\n');
+        assert_eq!(std::fs::read(&live).unwrap(), expected_live);
+        let first_pass = flushed_blob1_values(&data_root, "t1", "weather");
+        assert!(
+            first_pass.iter().any(|v| v == "Test"),
+            "retained rows missing: {first_pass:?}"
+        );
+        assert!(
+            !first_pass.iter().any(|v| v == "new"),
+            "deferred rows flushed early: {first_pass:?}"
+        );
+
+        flush_all(&svc.inner);
+        assert!(
+            !live.exists(),
+            "the deferred spool should flush on the next pass"
+        );
+        let second_pass = flushed_blob1_values(&data_root, "t1", "weather");
+        assert!(
+            second_pass.iter().any(|v| v == "Test"),
+            "retained rows missing: {second_pass:?}"
+        );
+        assert!(
+            second_pass.iter().any(|v| v == "new"),
+            "deferred rows missing: {second_pass:?}"
+        );
+    }
+
     #[test]
     fn spool_cap_enforced() {
         let dir = tempfile::tempdir().unwrap();
@@ -1199,9 +1346,13 @@ mod tests {
         let (rows, tail) = flush_one_with_budget(&svc.inner, "t1", "weather", &claim, 1).unwrap();
         assert_eq!(rows, 1);
         let mut tail = tail.expect("budget must stop the pass");
-        let restored = restore_spool_tail(&svc.inner, "t1", "weather", &mut tail).unwrap();
+        let restored = {
+            let _guard = svc.inner.write.lock().unwrap_or_else(|p| p.into_inner());
+            let restored = restore_spool_tail(&svc.inner, "t1", "weather", &mut tail).unwrap();
+            std::fs::remove_file(&claim).unwrap();
+            restored
+        };
         assert_eq!(restored, (body.len() as u64 + 1) * 4);
-        std::fs::remove_file(&claim).unwrap();
         let rest = std::fs::read_to_string(spool_dir.join("weather.jsonl")).unwrap();
         assert_eq!(rest.lines().count(), 4);
         assert!(rest.ends_with('\n'), "restored tail must stay line-framed");
