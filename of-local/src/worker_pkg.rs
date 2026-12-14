@@ -61,6 +61,9 @@ pub(crate) const ASSETS_ONLY_MAIN: &str = "_of_assets_only.mjs";
 pub(crate) const ASSETS_ONLY_SOURCE: &str =
     "export default { fetch() { return new Response(null, { status: 404 }) } }\n";
 
+use crate::module_path::{
+    dot_file_path_allowed, dot_roots_for_main, under_dot_root, NEVER_SCANNED_DOT_DIRS,
+};
 use crate::LocalError;
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -1437,6 +1440,7 @@ fn gather_bundled(
     } else {
         format!("{root}/")
     };
+    let dot_roots = dot_roots(meta);
     let rule_globs: Vec<String> = rules
         .iter()
         .flat_map(|(_, globs)| globs.iter().cloned())
@@ -1506,7 +1510,7 @@ fn gather_bundled(
             Some(b) => b,
             // External resolved inside a scan-excluded tree
             // (`node_modules/`) — reject symlinks and paths escaping worker_dir.
-            None => read_confined_external(worker_dir, &rel)?,
+            None => read_confined_external(worker_dir, &rel, &dot_roots)?,
         };
         // Two different files emitted under the same specifier would
         // silently overwrite — fail closed instead.
@@ -1529,8 +1533,18 @@ fn gather_bundled(
 }
 
 /// Read an external module resolved inside `worker_dir` (e.g. `node_modules/`),
-/// refusing symlinks and any path that escapes the canonicalized `worker_dir`.
-fn read_confined_external(worker_dir: &Path, rel: &str) -> Result<Vec<u8>, LocalError> {
+/// refusing symlinks, hidden trees the module scan skips, and any path that
+/// escapes the canonicalized `worker_dir`. Both the lexical project-relative
+/// path and its canonical resolution are checked: a visible-looking
+/// `node_modules` path must not resolve through `.git` or `.of`.
+fn read_confined_external(
+    worker_dir: &Path,
+    rel: &str,
+    dot_roots: &[String],
+) -> Result<Vec<u8>, LocalError> {
+    if !dot_file_path_allowed(rel, dot_roots) {
+        return Err(LocalError::Worker("external module hidden"));
+    }
     let root_canon =
         std::fs::canonicalize(worker_dir).map_err(|_| LocalError::Worker("external module"))?;
     let full = worker_dir.join(rel);
@@ -1542,6 +1556,16 @@ fn read_confined_external(worker_dir: &Path, rel: &str) -> Result<Vec<u8>, Local
     let canon = std::fs::canonicalize(&full).map_err(|_| LocalError::Worker("external module"))?;
     if !canon.starts_with(&root_canon) {
         return Err(LocalError::Worker("external module escapes project root"));
+    }
+    let canon_rel = canon
+        .strip_prefix(&root_canon)
+        .map_err(|_| LocalError::Worker("external module escapes project root"))?
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().replace('\\', "/"))
+        .collect::<Vec<_>>()
+        .join("/");
+    if !dot_file_path_allowed(&canon_rel, dot_roots) {
+        return Err(LocalError::Worker("external module hidden"));
     }
     std::fs::read(&canon).map_err(|_| LocalError::Worker("external module"))
 }
@@ -2661,9 +2685,6 @@ fn module_root(meta: &WorkerToml) -> Result<String, LocalError> {
 
 use crate::glob::glob_match;
 
-/// Dot-directories never scanned, even under a [`dot_roots`] subtree.
-const NEVER_SCANNED_DOT_DIRS: &[&str] = &[".git", ".of", ".of"];
-
 /// The only dot-directory [`scan_assets_dir`] descends into below the
 /// assets root: RFC 8615 well-known URIs are public by definition.
 const PUBLIC_DOT_ASSET_DIR: &str = ".well-known";
@@ -2679,30 +2700,7 @@ const PUBLIC_DOT_ASSET_DIR: &str = ".well-known";
 /// (`.output/public`, `.open-next/assets`) but never under an
 /// unrelated hidden directory such as `.git` or `.of`.
 pub(crate) fn dot_roots(meta: &WorkerToml) -> Vec<String> {
-    let comps: Vec<&str> = meta.main_module.split('/').collect();
-    let dirs = &comps[..comps.len().saturating_sub(1)];
-    match dirs.iter().position(|c| c.starts_with('.')) {
-        Some(i)
-            if dirs[..=i]
-                .iter()
-                .all(|c| !c.is_empty() && *c != "." && *c != "..")
-                && !NEVER_SCANNED_DOT_DIRS.contains(&dirs[i]) =>
-        {
-            vec![dirs[..=i].join("/")]
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// `rel` (a `/`-separated directory path) is a [`dot_roots`] root or
-/// lies inside one.
-fn under_dot_root(rel: &str, roots: &[String]) -> bool {
-    roots.iter().any(|r| {
-        rel == r
-            || rel
-                .strip_prefix(r.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-    })
+    dot_roots_for_main(&meta.main_module)
 }
 
 /// Is `rel` (the resolved `[assets] dir` relative to the worker root)
@@ -3335,18 +3333,11 @@ fn valid_module_rel(rel: &str, dot_roots: &[String]) -> bool {
     {
         return false;
     }
-    let last = comps.len() - 1;
-    for (i, c) in comps.iter().enumerate() {
-        if *c == "node_modules" {
-            return false;
-        }
-        if c.starts_with('.')
-            && (i == last
-                || NEVER_SCANNED_DOT_DIRS.contains(c)
-                || !under_dot_root(&comps[..=i].join("/"), dot_roots))
-        {
-            return false;
-        }
+    if comps.contains(&"node_modules") {
+        return false;
+    }
+    if !dot_file_path_allowed(rel, dot_roots) {
+        return false;
     }
     if crate::project_cfg::is_config_basename(comps[comps.len() - 1]) {
         return false;
@@ -4588,17 +4579,87 @@ mod dot_dir_scan_tests {
         std::fs::create_dir_all(&nm).unwrap();
         std::fs::write(nm.join("ok.txt"), b"safe").unwrap();
         assert_eq!(
-            read_confined_external(proj.path(), "node_modules/pkg/ok.txt").unwrap(),
+            read_confined_external(proj.path(), "node_modules/pkg/ok.txt", &[]).unwrap(),
             b"safe"
         );
-        assert!(read_confined_external(proj.path(), "../secret.txt").is_err());
+        assert!(read_confined_external(proj.path(), "../secret.txt", &[]).is_err());
 
         #[cfg(unix)]
         {
             std::os::unix::fs::symlink(&secret, nm.join("link.txt")).unwrap();
             assert!(
-                read_confined_external(proj.path(), "node_modules/pkg/link.txt").is_err(),
+                read_confined_external(proj.path(), "node_modules/pkg/link.txt", &[]).is_err(),
                 "symlink inside node_modules must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn read_confined_external_reads_the_pnpm_store() {
+        // Bundled externals from a pnpm install arrive as the resolver's
+        // real path inside node_modules/.pnpm.
+        let proj = tempfile::tempdir().unwrap();
+        let pkg = proj.path().join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
+        std::fs::create_dir_all(pkg.join(".of")).unwrap();
+        std::fs::write(pkg.join("x.wasm"), b"wasm").unwrap();
+        std::fs::write(pkg.join(".of/x.wasm"), b"hidden").unwrap();
+        assert_eq!(
+            read_confined_external(
+                proj.path(),
+                "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/x.wasm",
+                &[]
+            )
+            .unwrap(),
+            b"wasm"
+        );
+        assert!(read_confined_external(
+            proj.path(),
+            "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/.of/x.wasm",
+            &[]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn read_confined_external_rejects_hidden_paths_even_through_symlinked_dirs() {
+        let proj = tempfile::tempdir().unwrap();
+        for d in [".of/keys", ".open-next/.build", "node_modules/pkg"] {
+            std::fs::create_dir_all(proj.path().join(d)).unwrap();
+        }
+        std::fs::write(proj.path().join(".of/keys/signing.seed"), b"ED25519-SEED").unwrap();
+        std::fs::write(proj.path().join(".open-next/.build/data.txt"), b"data").unwrap();
+
+        assert!(matches!(
+            read_confined_external(proj.path(), ".of/keys/signing.seed", &[]),
+            Err(LocalError::Worker("external module hidden"))
+        ));
+        assert!(matches!(
+            read_confined_external(proj.path(), ".git/config", &[]),
+            Err(LocalError::Worker("external module hidden"))
+        ));
+        let roots = vec![".open-next".to_string()];
+        assert_eq!(
+            read_confined_external(proj.path(), ".open-next/.build/data.txt", &roots).unwrap(),
+            b"data"
+        );
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                proj.path().join(".of/keys"),
+                proj.path().join("node_modules/pkg/keys-link"),
+            )
+            .unwrap();
+            assert!(
+                matches!(
+                    read_confined_external(
+                        proj.path(),
+                        "node_modules/pkg/keys-link/signing.seed",
+                        &[],
+                    ),
+                    Err(LocalError::Worker("external module hidden"))
+                ),
+                "a visible node_modules path must not resolve into .of"
             );
         }
     }

@@ -55,6 +55,7 @@ pub mod logtail;
 pub mod mgmt;
 pub mod mgmt_tcp;
 pub mod minimatch;
+mod module_path;
 mod oplog;
 pub mod plane;
 pub mod plane_tail;
@@ -190,6 +191,9 @@ pub fn describe_worker_error(code: &str) -> String {
         "module type" => "a file has a type that cannot be loaded as a Worker module (add a `rules` entry or remove it)",
         "module name collision" => "two files resolve to the same module name",
         "module path" | "external module" => "a module path is outside the project directory",
+        "external module hidden" => {
+            "a module path is inside a hidden directory that is not part of the Worker build output"
+        }
         "module encoding" | "utf8" => "a text module is not valid UTF-8",
         "json module" => "a .json module is not valid JSON",
         "moduleRules type" => "`rules` uses an unknown module type",

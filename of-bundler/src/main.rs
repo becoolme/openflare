@@ -24,6 +24,8 @@ use rolldown_common::{ImportKind, ModuleType, Output, ResolvedExternal};
 mod spec;
 #[path = "../../of-local/src/glob.rs"]
 mod glob;
+#[path = "../../of-local/src/module_path.rs"]
+mod module_path;
 mod unenv;
 
 use spec::{BundleSpec, BundledSpec, BundleOutcome};
@@ -301,6 +303,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     let rule_prefix = spec.rule_prefix.clone();
     let rule_globs: Arc<Vec<String>> = Arc::new(spec.rule_globs.clone());
     let globs = rule_globs.clone();
+    let dot_roots: Arc<Vec<String>> = Arc::new(module_path::dot_roots_for_main(&spec.entry));
     let date = spec.opts.compatibility_date.as_str();
     let flags = &spec.opts.compatibility_flags;
     let (nodejs_by_date, nodejs_v2) = unenv::nodejs_compat(date, flags);
@@ -319,6 +322,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     };
     let vendor_dir = unenv_ctx.as_ref().map(|u| u.root.clone());
     let root_cb = root_c.clone();
+    let dot_roots_cb = dot_roots.clone();
     let is_rule = move |rel: &str| -> bool {
         // Rule globs evaluate the module-root-relative path, but a
         // rule file can escape the module root (`../index_bg.wasm`
@@ -331,12 +335,13 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
             .any(|g| glob::glob_match(g, eval) || glob::glob_match(g, rel))
     };
     let rule = Arc::new(is_rule);
-    let external = IsExternal::Fn(Some(Arc::new(move |spec, importer, _resolved| {
+    let external = IsExternal::Fn(Some(Arc::new(move |spec, importer, is_resolved| {
         let spec = spec.to_string();
         let importer = importer.map(|s| s.to_string());
         let tr = tr.clone();
         let rule = rule.clone();
         let root_cb = root_cb.clone();
+        let dot_roots = dot_roots_cb.clone();
         Box::pin(async move {
             // Runtime built-ins are decided by `RuntimeBuiltins`,
             // which sees the import kind (this hook does not).
@@ -344,8 +349,17 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
                 return Ok(false);
             }
             // Rule-typed file? Resolve the specifier to a project-rel
-            // path, then let the caller's rule table decide.
-            let resolved = if spec.starts_with("./") || spec.starts_with("../") {
+            // path, then let the caller's rule table decide. Rolldown
+            // calls this hook again after resolution with the absolute
+            // id; handle that spelling explicitly because package
+            // exports or symlinks can make it differ from the source
+            // specifier.
+            let spec_path = Path::new(&spec);
+            let resolved = if spec_path.is_absolute() {
+                // Before resolution an absolute specifier already names
+                // the file; after resolution this is the resolved id.
+                (is_resolved || spec_path.is_file()).then(|| spec_path.to_path_buf())
+            } else if spec.starts_with("./") || spec.starts_with("../") {
                 importer
                     .as_deref()
                     .map(Path::new)
@@ -380,6 +394,13 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
             let Some(rel) = rel_norm(&root_cb, &abs) else {
                 return Ok(false);
             };
+            // The module scan never enters hidden trees outside the
+            // framework root `main` opened. Fail instead of returning
+            // `Ok(false)`: non-external would let rolldown read and
+            // inline the same file.
+            if !module_path::dot_file_path_allowed(&rel, dot_roots.as_slice()) {
+                return Err(anyhow::anyhow!("hidden module path forbidden"));
+            }
             if !rule(&rel) {
                 return Ok(false);
             }
@@ -1043,5 +1064,142 @@ mod tests {
         assert!(!src.contains("globalThis[\"process\"]"), "{src}");
         // npm shims apply regardless of date (wrangler parity).
         assert!(!src.contains("from \"node-fetch\""), "{src}");
+    }
+
+    #[test]
+    fn main_dot_root_can_use_hidden_build_modules() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".open-next/.build")).unwrap();
+        fs::write(dir.path().join(".open-next/.build/data.txt"), "framework data").unwrap();
+        fs::write(
+            dir.path().join(".open-next/worker.js"),
+            "import text from './.build/data.txt';\nexport default { fetch() { return new Response(text) } };",
+        )
+        .unwrap();
+        let spec = BundleSpec {
+            root: dir.path().to_string_lossy().into_owned(),
+            entry: ".open-next/worker.js".into(),
+            main_dir: ".open-next".into(),
+            rule_prefix: ".open-next/".into(),
+            rule_globs: vec!["**/*.txt".to_string()],
+            opts: BundleOptsSpec::default(),
+        };
+        let b = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(&spec))
+            .unwrap();
+        assert!(
+            b.externals
+                .iter()
+                .any(|(_, rel)| rel == ".open-next/.build/data.txt"),
+            "{:?}",
+            b.externals
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pnpm_store_dependencies_still_bundle() {
+        // pnpm links node_modules/<pkg> into node_modules/.pnpm/...; the
+        // resolver reports the real path, so the store must not count as
+        // a hidden tree.
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir
+            .path()
+            .join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
+        fs::create_dir_all(&store).unwrap();
+        fs::write(
+            store.join("package.json"),
+            r#"{"name":"pkg","main":"index.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            store.join("index.js"),
+            "import data from './data.txt';\nexport default data;\n",
+        )
+        .unwrap();
+        fs::write(store.join("data.txt"), "hello").unwrap();
+        std::os::unix::fs::symlink(
+            "./.pnpm/pkg@1.0.0/node_modules/pkg",
+            dir.path().join("node_modules/pkg"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import data from 'pkg';\nexport default { fetch() { return new Response(data) } };",
+        )
+        .unwrap();
+        let b = run_spec(dir.path(), "index.js", "", &["**/*.txt"]);
+        assert!(
+            b.externals
+                .iter()
+                .any(|(_, rel)| rel == "node_modules/.pnpm/pkg@1.0.0/node_modules/pkg/data.txt"),
+            "{:?}",
+            b.externals
+        );
+    }
+
+    #[test]
+    fn resolved_hidden_package_module_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("node_modules/pkg");
+        fs::create_dir_all(pkg.join(".of")).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"pkg","exports":{".":"./.of/index.js"}}"#,
+        )
+        .unwrap();
+        fs::write(pkg.join(".of/index.js"), "export default 'hidden';\n").unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import hidden from 'pkg';\nexport default { fetch() { return new Response(hidden) } };",
+        )
+        .unwrap();
+        let spec = BundleSpec {
+            root: dir.path().to_string_lossy().into_owned(),
+            entry: "index.js".into(),
+            main_dir: "".into(),
+            rule_prefix: String::new(),
+            rule_globs: Vec::new(),
+            opts: BundleOptsSpec::default(),
+        };
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(&spec))
+            .err()
+            .expect("a resolver-hidden module must fail closed");
+        assert!(err.contains("hidden module path"), "{err}");
+    }
+
+    #[test]
+    fn hidden_rule_external_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(".of/keys")).unwrap();
+        fs::write(dir.path().join(".of/keys/signing.seed"), b"ED25519-SEED").unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import seed from './.of/keys/signing.seed';\nexport default { fetch() { return new Response(seed) } };",
+        )
+        .unwrap();
+        let spec = BundleSpec {
+            root: dir.path().to_string_lossy().into_owned(),
+            entry: "index.js".into(),
+            main_dir: "".into(),
+            rule_prefix: String::new(),
+            rule_globs: vec!["**/*.seed".to_string()],
+            opts: BundleOptsSpec::default(),
+        };
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(&spec))
+            .err()
+            .expect("a hidden rule-typed import must fail closed");
+        assert!(err.contains("hidden module path"), "{err}");
     }
 }
