@@ -1073,14 +1073,23 @@ async fn kv_sweep_reclaims_entry_files_without_an_index_row() {
     std::fs::write(&corrupt, b"\x01").unwrap();
     assert_eq!(entry_file_count(&ns_dir), 4);
 
-    // One file examined per call: four files need at most four passes,
-    // and no pass may remove the live entry.
+    // One directory entry consumed per call: the resumable scan also
+    // steps over the index's own files, so a full cycle takes at most one
+    // pass per directory entry (plus the lookahead). No pass may remove
+    // more than one file, and none may remove the live entry.
+    let max_passes = std::fs::read_dir(&ns_dir).unwrap().count() + 1;
     let mut orphans = 0;
-    for _ in 0..4 {
+    let mut passes = 0;
+    while orphans < 3 {
+        assert!(
+            passes < max_passes,
+            "orphan scan did not finish within {max_passes} passes"
+        );
         let report = p.sweep_expired(1).unwrap();
         assert_eq!(report.failed, 0);
         assert!(report.orphans <= 1, "one file examined per pass");
         orphans += report.orphans;
+        passes += 1;
     }
     assert_eq!(orphans, 3);
     assert_eq!(entry_file_count(&ns_dir), 1);
@@ -1101,6 +1110,49 @@ async fn kv_sweep_reclaims_entry_files_without_an_index_row() {
         ["live"]
     );
     assert!(page.complete);
+}
+
+/// #830: the orphan scan exposes the cost metrics operators need to
+/// separate directory enumeration, header reads, batch latency and full
+/// cursor-cycle time.
+#[tokio::test]
+async fn kv_orphan_sweep_reports_scan_cost_metrics() {
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    p.put(&c, b"live", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    write_raw_entry(&kv_ns_dir(&kv_root), b"ghost", b"g", None);
+
+    let report = p.sweep_expired(10).unwrap();
+    assert_eq!(report.orphans, 1);
+
+    let rendered = of_provider::metrics::registry().render();
+    let has_series = |name: &str| {
+        rendered.lines().any(|line| {
+            line.starts_with(name)
+                && line
+                    .as_bytes()
+                    .get(name.len())
+                    .is_some_and(|c| matches!(c, b' ' | b'{'))
+        })
+    };
+    for name in [
+        "of_provider_kv_orphan_scan_entries_enumerated_total",
+        "of_provider_kv_orphan_scan_headers_read_total",
+        "of_provider_kv_orphan_scan_last_cursor_wrap_time_seconds",
+    ] {
+        assert!(has_series(name), "missing series for {name}\n{rendered}");
+    }
+    for name in [
+        "of_provider_kv_orphan_sweep_duration_ms",
+        "of_provider_kv_orphan_scan_cursor_wrap_seconds",
+    ] {
+        let count = format!("{name}_count");
+        assert!(has_series(&count), "missing series for {count}\n{rendered}");
+    }
 }
 
 /// #623: a missing index must not let a list or put scan the whole

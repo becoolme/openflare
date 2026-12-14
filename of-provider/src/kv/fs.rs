@@ -34,7 +34,7 @@ use std::io::{Read, Seek};
 use std::path::{Path, PathBuf};
 
 use super::{KvEntry, KvListPage, KvListRow, KvProvider, KvPutOptions};
-use crate::key_index::{Index, IndexEntryParser};
+use crate::key_index::{Index, IndexEntryParser, OrphanScan};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
@@ -199,13 +199,20 @@ fn open_entry_head(
 #[derive(Debug)]
 pub struct FsKvProvider {
     root: PathBuf,
+    /// Resumable orphan scans by namespace directory. States are kept
+    /// only while a large directory scan is mid-cycle; completed and
+    /// deleted namespaces are dropped by `sweep_expired`.
+    orphan_scans: std::sync::Mutex<std::collections::HashMap<PathBuf, OrphanScan>>,
 }
 
 impl FsKvProvider {
     /// `root` must be `0700` — created if absent (service-owned dir).
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
         of_securefs::ensure_secure_dir(&root)?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            orphan_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
+        })
     }
 }
 
@@ -560,9 +567,16 @@ fn unlink_if_expired(dir: &Path, key: &[u8], now: i64) -> std::io::Result<bool> 
 /// header is unreadable: `get` cannot read that file either, so it is
 /// just as unreclaimable as a file no row names.
 fn orphan_entry_key(path: &Path) -> std::io::Result<Option<Vec<u8>>> {
-    match read_entry_key_expiry(path) {
-        Ok(Some((key, _expires))) => Ok(Some(key)),
-        Ok(None) => Ok(None),
+    let mut f = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Count only files that were actually opened. A vanished candidate
+    // is directory-scan fallout, not a header read.
+    crate::metrics::registry().inc("of_provider_kv_orphan_scan_headers_read_total", &[], 1.0);
+    match read_header(&mut f) {
+        Ok((key, _metadata, _expires)) => Ok(Some(key)),
         Err(e) if crate::key_index::is_corrupt_entry(&e) => Ok(None),
         Err(e) => Err(e),
     }
@@ -575,7 +589,11 @@ struct NamespaceSweep {
     orphans: u64,
 }
 
-fn sweep_namespace(dir: &Path, max_entries: usize) -> std::io::Result<NamespaceSweep> {
+fn sweep_namespace(
+    dir: &Path,
+    max_entries: usize,
+    orphan_scan: &mut OrphanScan,
+) -> std::io::Result<NamespaceSweep> {
     if max_entries == 0 {
         return Ok(NamespaceSweep {
             expired: 0,
@@ -590,8 +608,46 @@ fn sweep_namespace(dir: &Path, max_entries: usize) -> std::io::Result<NamespaceS
     };
     let now = now_ms();
     let expired = index.sweep_expired(now, max_entries, |key| unlink_if_expired(dir, key, now))?;
-    let orphans = index.sweep_orphans(dir, max_entries, orphan_entry_key)?;
-    Ok(NamespaceSweep { expired, orphans })
+
+    let orphan_started = std::time::Instant::now();
+    let mut orphan_report = crate::key_index::OrphanSweepReport::default();
+    let orphan_result = index.sweep_orphans(
+        dir,
+        max_entries,
+        orphan_entry_key,
+        orphan_scan,
+        &mut orphan_report,
+    );
+    let orphan_elapsed = orphan_started.elapsed();
+    crate::metrics::registry().observe(
+        "of_provider_kv_orphan_sweep_duration_ms",
+        &[],
+        orphan_elapsed.as_secs_f64() * 1_000.0,
+    );
+    if orphan_report.dir_entries > 0 {
+        crate::metrics::registry().inc(
+            "of_provider_kv_orphan_scan_entries_enumerated_total",
+            &[],
+            orphan_report.dir_entries as f64,
+        );
+    }
+    if let Some(cycle) = orphan_report.cycle_elapsed {
+        crate::metrics::registry().observe(
+            "of_provider_kv_orphan_scan_cursor_wrap_seconds",
+            &[],
+            cycle.as_secs_f64(),
+        );
+        crate::metrics::registry().set(
+            "of_provider_kv_orphan_scan_last_cursor_wrap_time_seconds",
+            &[],
+            chrono::Utc::now().timestamp() as f64,
+        );
+    }
+    orphan_result?;
+    Ok(NamespaceSweep {
+        expired,
+        orphans: orphan_report.removed,
+    })
 }
 
 /// Outcome of one [`FsKvProvider::sweep_expired`] pass.
@@ -623,6 +679,7 @@ impl FsKvProvider {
     /// Blocking filesystem IO — callers run it on a blocking thread.
     pub fn sweep_expired(&self, max_per_namespace: usize) -> std::io::Result<KvSweepReport> {
         let mut report = KvSweepReport::default();
+        let mut seen_scan_dirs = std::collections::HashSet::new();
         let tenants = match std::fs::read_dir(&self.root) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
@@ -663,7 +720,18 @@ impl FsKvProvider {
                     }
                 }
                 report.namespaces += 1;
-                match sweep_namespace(&namespace.path(), max_per_namespace) {
+                let namespace_path = namespace.path();
+                seen_scan_dirs.insert(namespace_path.clone());
+                let swept = {
+                    let mut scans = self.orphan_scans.lock().unwrap_or_else(|e| e.into_inner());
+                    let scan = scans.entry(namespace_path.clone()).or_default();
+                    let swept = sweep_namespace(&namespace_path, max_per_namespace, scan);
+                    if scan.is_idle() {
+                        scans.remove(&namespace_path);
+                    }
+                    swept
+                };
+                match swept {
                     Ok(swept) => {
                         report.entries += swept.expired;
                         report.orphans += swept.orphans;
@@ -672,6 +740,8 @@ impl FsKvProvider {
                 }
             }
         }
+        let mut scans = self.orphan_scans.lock().unwrap_or_else(|e| e.into_inner());
+        scans.retain(|path, _| seen_scan_dirs.contains(path));
         Ok(report)
     }
 }
@@ -762,6 +832,135 @@ impl FsKvProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise the orphan sweep's optimistic header read racing a put
+    /// of the same key. `corrupt` starts the orphan as an unreadable
+    /// file, which forces the delete path to read it again under the
+    /// index write lock before deciding.
+    fn run_orphan_put_race(corrupt: bool) -> crate::key_index::OrphanSweepReport {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ns");
+        of_securefs::ensure_secure_dir(&dir).unwrap();
+        // Build and stamp an empty index first; writing the orphan
+        // afterwards bypasses the index exactly like a put whose row
+        // commit failed.
+        drop(open_index(&dir, None).unwrap().unwrap());
+        let path = entry_path(&dir, b"race");
+        if corrupt {
+            std::fs::write(&path, b"\x01").unwrap();
+        } else {
+            write_entry_for(
+                &path,
+                b"race",
+                &KvEntry {
+                    value: b"old".to_vec(),
+                    metadata_json: None,
+                    expires_at_ms: None,
+                },
+            )
+            .unwrap();
+        }
+
+        let (header_read_tx, header_read_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let sweep_dir = dir.clone();
+        let sweep = std::thread::spawn(move || {
+            let mut index = open_index(&sweep_dir, None).unwrap().unwrap();
+            let mut scan = OrphanScan::default();
+            let first_read = std::sync::atomic::AtomicBool::new(true);
+            let key_of = |path: &Path| {
+                let key = orphan_entry_key(path);
+                if first_read.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    header_read_tx.send(()).unwrap();
+                    release_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                }
+                key
+            };
+            let mut report = crate::key_index::OrphanSweepReport::default();
+            index
+                .sweep_orphans(&sweep_dir, 16, key_of, &mut scan, &mut report)
+                .map(|()| report)
+        });
+
+        header_read_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        put_blocking(&dir, b"race", b"new", &KvPutOptions::default(), None).unwrap();
+        release_tx.send(()).unwrap();
+        let report = sweep.join().unwrap().unwrap();
+        assert_eq!(report.removed, 0, "the live put must not be unlinked");
+        assert_eq!(
+            get_blocking(&dir, b"race").unwrap().unwrap().value,
+            b"new",
+            "the rewritten value must stay readable"
+        );
+        report
+    }
+
+    /// The scanner unit tests prove one `OrphanScan` resumes; this
+    /// exercises the provider wiring that must retain that scan between
+    /// public sweep passes and drop it again when the cycle wraps.
+    #[test]
+    fn provider_retains_midcycle_orphan_scan_until_wrap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kv");
+        let provider = FsKvProvider::new(root.clone()).unwrap();
+        let ns = root
+            .join(of_securefs::segment_encode("tenant"))
+            .join(of_securefs::segment_encode("ns"));
+        of_securefs::ensure_secure_dir(&ns).unwrap();
+        drop(open_index(&ns, None).unwrap().unwrap());
+        for i in 0..4u32 {
+            let key = format!("orphan/{i}");
+            let entry = KvEntry {
+                value: b"v".to_vec(),
+                metadata_json: None,
+                expires_at_ms: None,
+            };
+            write_entry_for(&entry_path(&ns, key.as_bytes()), key.as_bytes(), &entry).unwrap();
+        }
+
+        let first = provider.sweep_expired(2).unwrap();
+        assert!(first.orphans > 0);
+        assert_eq!(
+            provider.orphan_scans.lock().unwrap().len(),
+            1,
+            "an incomplete cycle must keep its resumable scan"
+        );
+
+        let mut orphans = first.orphans;
+        for _ in 0..6 {
+            orphans += provider.sweep_expired(2).unwrap().orphans;
+            if provider.orphan_scans.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(orphans, 4);
+        assert!(
+            provider.orphan_scans.lock().unwrap().is_empty(),
+            "a completed cycle must close and drop its scan"
+        );
+    }
+
+    /// #830: headers are read before the write transaction to keep the
+    /// namespace lock short, so the delete decision must re-check the
+    /// index after a concurrent put commits.
+    #[test]
+    fn orphan_sweep_rechecks_row_written_after_optimistic_header_read() {
+        let report = run_orphan_put_race(false);
+        assert_eq!(report.examined, 1);
+    }
+
+    /// A corrupt optimistic read carries no key to re-check. It must be
+    /// read again under the write lock, or a put that replaced it with a
+    /// valid indexed entry could still be unlinked.
+    #[test]
+    fn orphan_sweep_rereads_corrupt_entry_under_the_write_lock() {
+        let report = run_orphan_put_race(true);
+        assert_eq!(report.examined, 2);
+    }
 
     fn list_keys(dir: &Path, prefix: &[u8]) -> Vec<Vec<u8>> {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
