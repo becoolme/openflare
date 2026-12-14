@@ -82,7 +82,13 @@ pub fn log_shared_failure(op: &'static str, error: &SharedError) {
 /// `Entry::matches`, shared so a non-local tier matches Vary exactly like the
 /// lower store (all variants share a purge identity but not a hit identity).
 pub fn entry_matches(entry: &Entry, req: &HeaderMap) -> bool {
-    entry.vary.iter().all(|(name, want)| {
+    vary_matches(&entry.vary, req)
+}
+
+/// Vary match on bare pairs — the Redis tier matches variant METADATA
+/// (no body loaded) before fetching the one matching variant's body.
+fn vary_matches(vary: &[(String, Option<String>)], req: &HeaderMap) -> bool {
+    vary.iter().all(|(name, want)| {
         let got = req
             .get(name.as_str())
             .and_then(|v| v.to_str().ok())
@@ -404,6 +410,63 @@ impl From<&Entry> for SharedRecord {
     }
 }
 
+/// Match metadata for one variant, stored in a SEPARATE Redis hash
+/// (`of:wc-meta:<base>`, field = variant field) from the bodies.
+/// `get` HGETALLs only this small hash, selects the variant whose
+/// Vary matches and is still live, and HGETs just that body — a
+/// lookup never transfers or parses every variant body of the base.
+/// Deliberately body/status/header-free: the record re-checks
+/// expiry + Vary after the body fetch (a racing rewrite cannot
+/// smuggle in a different variant under the same field).
+#[derive(Debug, Serialize, Deserialize)]
+struct SharedMeta {
+    stored_at_ms: u64,
+    fresh_for_ms: u64,
+    stale_for_ms: u64,
+    swr_for_ms: u64,
+    vary: Vec<(String, Option<String>)>,
+}
+
+impl From<&Entry> for SharedMeta {
+    fn from(entry: &Entry) -> Self {
+        Self {
+            stored_at_ms: entry
+                .stored_at
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            fresh_for_ms: entry.fresh_for.as_millis() as u64,
+            stale_for_ms: entry.stale_for.as_millis() as u64,
+            swr_for_ms: entry.swr_for.as_millis() as u64,
+            vary: entry.vary.clone(),
+        }
+    }
+}
+
+impl SharedMeta {
+    fn expired(&self, now: SystemTime) -> bool {
+        // Checked arithmetic throughout: the metadata is parsed from
+        // Redis on every lookup, so a corrupt/hostile timestamp must
+        // read as "expired", never overflow-panic the request path.
+        let Some(stored_at) = UNIX_EPOCH.checked_add(Duration::from_millis(self.stored_at_ms))
+        else {
+            return true;
+        };
+        let age = now.duration_since(stored_at).unwrap_or_default();
+        let extra =
+            Duration::from_millis(self.stale_for_ms).max(Duration::from_millis(self.swr_for_ms));
+        match Duration::from_millis(self.fresh_for_ms).checked_add(extra) {
+            Some(window) => age >= window,
+            // Absurd-but-valid durations mean "lives forever", not crash.
+            None => false,
+        }
+    }
+
+    fn matches(&self, req: &HeaderMap) -> bool {
+        vary_matches(&self.vary, req)
+    }
+}
+
 impl SharedRecord {
     fn into_entry(self) -> Option<Entry> {
         let status = StatusCode::from_u16(self.status).ok()?;
@@ -467,6 +530,13 @@ fn variant_field(entry: &Entry) -> String {
 fn redis_key(base: &str) -> String {
     format!("of:wc:{base}")
 }
+/// Variant metadata hash for one base (see `SharedMeta`). The
+/// `of:wc-meta:` prefix deliberately does NOT match the
+/// `of:wc:{tenant}<US>*` SCAN pattern the purge walks use for data
+/// keys, so a metadata hash is never mistaken for a charged base.
+fn redis_meta_key(base: &str) -> String {
+    format!("of:wc-meta:{base}")
+}
 fn tag_key(tenant: &str, tag: &str) -> String {
     format!("of:wc:tag:{tenant}:{tag}")
 }
@@ -522,11 +592,12 @@ end
 /// Atomic quota admission + write + tag indexing for one variant.
 ///
 /// KEYS: 1 base hash, 2 tenant counter, 3 global counter, 4 expiry zset,
-/// 5 size hash, 6 tenant tag registry, then one tag SET per planned tag.
+/// 5 size hash, 6 tenant tag registry, then one tag SET per planned tag,
+/// then the variant-metadata hash (last).
 /// ARGV: 1 field, 2 encoded value, 3 ttl_ms, 4 now_ms, 5 tenant limit,
 /// 6 global limit, 7 variant limit, 8 prune batch, 9 registry expiry ms
 /// (0 = keep), 10 planned tag count, then per tag: name, tag expiry ms
-/// (0 = keep), registry score.
+/// (0 = keep), registry score, and finally the encoded metadata value.
 ///
 /// Counters charge encoded bytes of live entries only: expired charged
 /// keys are pruned (bytes credited) before admission, this key's charge
@@ -535,6 +606,7 @@ end
 const REDIS_PUT_SCRIPT_BODY: &str = r#"
 local data, tenant_ctr, global_ctr, exp, sizes = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
 local now = tonumber(ARGV[4])
+local n = tonumber(ARGV[10])
 local expired = redis.call('ZRANGEBYSCORE', exp, '-inf', now, 'LIMIT', 0, tonumber(ARGV[8]))
 for _, member in ipairs(expired) do
   local pttl = redis.call('PTTL', member)
@@ -581,10 +653,14 @@ if tonumber(redis.call('GET', global_ctr) or '0') + delta > tonumber(ARGV[6]) th
 end
 redis.call('HSET', data, ARGV[1], ARGV[2])
 redis.call('PEXPIRE', data, ARGV[3])
+-- Variant metadata in its own hash (last KEYS entry, value = last
+-- ARGV after the per-tag triples) so lookups never load every body.
+local meta_key = KEYS[6 + n + 1]
+redis.call('HSET', meta_key, ARGV[1], ARGV[11 + 3 * n])
+redis.call('PEXPIRE', meta_key, ARGV[3])
 redis.call('HSET', sizes, data, live + delta)
 redis.call('ZADD', exp, now + tonumber(ARGV[3]), data)
 charge(data, global_ctr, delta)
-local n = tonumber(ARGV[10])
 if n > 0 then
   local registry = KEYS[6]
   redis.call('ZREMRANGEBYSCORE', registry, '-inf', now)
@@ -608,6 +684,7 @@ for i = 1, #ARGV do
   local member = ARGV[i]
   local bytes = tonumber(redis.call('HGET', sizes, member) or '0')
   redis.call('DEL', member)
+  redis.call('DEL', 'of:wc-meta:' .. string.sub(member, 7))
   redis.call('HDEL', sizes, member)
   redis.call('ZREM', exp, member)
   charge(member, global_ctr, -bytes)
@@ -616,20 +693,26 @@ return #ARGV
 "#;
 
 /// Delete some variants of one base hash and credit their bytes,
-/// atomically; a hash left empty is deleted and its whole charge released.
-/// KEYS: 1 base hash, 2 expiry zset, 3 size hash, 4 global counter.
+/// atomically; a hash left empty is deleted (with its metadata hash)
+/// and its whole charge released.
+/// KEYS: 1 base hash, 2 expiry zset, 3 size hash, 4 global counter,
+/// 5 metadata hash.
 /// ARGV: fields to delete (may be empty to just settle an emptied hash).
 const REDIS_DROP_FIELDS_SCRIPT_BODY: &str = r#"
-local data, exp, sizes, global_ctr = KEYS[1], KEYS[2], KEYS[3], KEYS[4]
+local data, exp, sizes, global_ctr, meta = KEYS[1], KEYS[2], KEYS[3], KEYS[4], KEYS[5]
 local freed = 0
 for i = 1, #ARGV do
   freed = freed + redis.call('HSTRLEN', data, ARGV[i])
 end
-if #ARGV > 0 then redis.call('HDEL', data, unpack(ARGV)) end
+if #ARGV > 0 then
+  redis.call('HDEL', data, unpack(ARGV))
+  redis.call('HDEL', meta, unpack(ARGV))
+end
 local tracked = tonumber(redis.call('HGET', sizes, data) or '0')
 local credit = freed
 if redis.call('HLEN', data) == 0 then
   redis.call('DEL', data)
+  redis.call('DEL', meta)
   redis.call('HDEL', sizes, data)
   redis.call('ZREM', exp, data)
   credit = tracked
@@ -1069,21 +1152,38 @@ impl SharedTier for RedisSharedTier {
         req: &HeaderMap,
         now: SystemTime,
     ) -> Result<Option<Entry>, SharedError> {
+        // Metadata first: HGETALL only the small per-variant metadata
+        // hash, pick the live variant whose Vary matches, then fetch
+        // THAT body alone. Loading + parsing every variant body per
+        // lookup (the previous shape) let one unmatched Vary value
+        // force a full-base transfer on every request.
         let mut conn = self.connection().await?;
-        let map: HashMap<String, String> = self.cmd(conn.hgetall(redis_key(base))).await?;
-        for raw in map.values() {
-            let Ok(record) = serde_json::from_str::<SharedRecord>(raw) else {
+        let meta_map: HashMap<String, String> =
+            self.cmd(conn.hgetall(redis_meta_key(base))).await?;
+        for (field, raw) in &meta_map {
+            let Ok(meta) = serde_json::from_str::<SharedMeta>(raw) else {
+                continue;
+            };
+            if meta.expired(now) || !meta.matches(req) {
+                continue;
+            }
+            let raw_body: Option<String> = self.cmd(conn.hget(redis_key(base), field)).await?;
+            let Some(raw_body) = raw_body else {
+                continue;
+            };
+            let Ok(record) = serde_json::from_str::<SharedRecord>(&raw_body) else {
                 continue;
             };
             let Some(entry) = record.into_entry() else {
                 continue;
             };
-            if entry_expired(&entry, now) {
+            // Re-check against the fetched record: a racing rewrite
+            // under the same field must not serve a different variant
+            // than the metadata selected.
+            if entry_expired(&entry, now) || !entry_matches(&entry, req) {
                 continue;
             }
-            if entry_matches(&entry, req) {
-                return Ok(Some(entry));
-            }
+            return Ok(Some(entry));
         }
         Ok(None)
     }
@@ -1100,6 +1200,8 @@ impl SharedTier for RedisSharedTier {
             ));
         }
         let value = serde_json::to_string(&SharedRecord::from(entry))
+            .map_err(|e| SharedError(e.to_string()))?;
+        let meta_value = serde_json::to_string(&SharedMeta::from(entry))
             .map_err(|e| SharedError(e.to_string()))?;
         let ttl = (entry.fresh_for + entry.stale_for.max(entry.swr_for))
             .as_millis()
@@ -1147,7 +1249,7 @@ impl SharedTier for RedisSharedTier {
         // per-tag round trips would make a single store cost thousands.
         let mut cmd = redis::cmd("EVAL");
         cmd.arg(quota_script(REDIS_PUT_SCRIPT_BODY))
-            .arg(6 + items.len())
+            .arg(7 + items.len())
             .arg(&key)
             .arg(tenant_quota_key(tenant))
             .arg(GLOBAL_QUOTA_KEY)
@@ -1157,6 +1259,9 @@ impl SharedTier for RedisSharedTier {
         for item in items {
             cmd.arg(tag_key(tenant, &item.tag));
         }
+        // Metadata hash key LAST (the script derives it as
+        // KEYS[6 + tag_count + 1]); its value rides as the final ARGV.
+        cmd.arg(redis_meta_key(base));
         cmd.arg(&field)
             .arg(&value)
             .arg(ttl)
@@ -1172,6 +1277,7 @@ impl SharedTier for RedisSharedTier {
                 .arg(item.tag_expiry_ms.unwrap_or(0))
                 .arg(item.registry_score_ms);
         }
+        cmd.arg(&meta_value);
         let mut conn = self.connection().await?;
         let _: i64 = self.cmd(cmd.query_async(&mut conn)).await?;
         Ok(())
@@ -1236,11 +1342,12 @@ impl SharedTier for RedisSharedTier {
                         .cmd(
                             redis::cmd("EVAL")
                                 .arg(quota_script(REDIS_DROP_FIELDS_SCRIPT_BODY))
-                                .arg(4)
+                                .arg(5)
                                 .arg(key)
                                 .arg(QUOTA_EXPIRY_KEY)
                                 .arg(QUOTA_SIZE_KEY)
                                 .arg(GLOBAL_QUOTA_KEY)
+                                .arg(redis_meta_key(base_of_key(key)))
                                 .arg(&fields)
                                 .query_async(&mut conn),
                         )
@@ -1410,6 +1517,60 @@ mod tests {
             classify_entry(e, SystemTime::now()),
             Lookup::Expired
         ));
+    }
+
+    #[test]
+    fn shared_meta_matches_and_expires_without_body() {
+        // The metadata record alone must drive variant selection:
+        // Vary match + expiry, with no body/status present.
+        let mut e = entry();
+        e.vary = vec![("x-v".to_string(), Some("a".to_string()))];
+        e.body = Bytes::from(vec![7u8; 1024 * 1024]);
+        let meta = SharedMeta::from(&e);
+        // The encoded meta stays small however large the body is.
+        let encoded = serde_json::to_string(&meta).unwrap();
+        assert!(
+            encoded.len() < 512,
+            "meta encoding grew: {} bytes",
+            encoded.len()
+        );
+
+        let mut h = HeaderMap::new();
+        h.insert(
+            HeaderName::from_static("x-v"),
+            HeaderValue::from_static("a"),
+        );
+        assert!(meta.matches(&h));
+        h.insert(
+            HeaderName::from_static("x-v"),
+            HeaderValue::from_static("b"),
+        );
+        assert!(!meta.matches(&h));
+        assert!(!meta.expired(SystemTime::now()));
+
+        let mut stale = entry();
+        stale.stored_at = SystemTime::now() - Duration::from_secs(3600);
+        assert!(SharedMeta::from(&stale).expired(SystemTime::now()));
+    }
+
+    #[test]
+    fn shared_meta_expired_tolerates_absurd_timestamps() {
+        // Metadata is parsed from Redis per lookup: absurd values
+        // must classify, never overflow-panic.
+        let mut meta = SharedMeta::from(&entry());
+        meta.stored_at_ms = u64::MAX;
+        // Representable-but-absurd: a far-future stored_at clamps the
+        // age to zero (the Redis TTL still bounds the entry itself);
+        // the point is classification without overflow-panic.
+        assert!(!meta.expired(SystemTime::now()));
+        meta.stored_at_ms = 0;
+        meta.fresh_for_ms = u64::MAX;
+        meta.stale_for_ms = u64::MAX;
+        meta.swr_for_ms = u64::MAX;
+        assert!(
+            !meta.expired(SystemTime::now()),
+            "absurd fresh window reads as never-expiring"
+        );
     }
 
     #[test]

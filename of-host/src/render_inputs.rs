@@ -101,7 +101,16 @@ impl FileRenderInputs {
 }
 
 fn read_secure_json(path: &PathBuf) -> Result<serde_json::Value, RenderInputsError> {
-    let meta = std::fs::metadata(path).map_err(|_| RenderInputsError::Io)?;
+    use std::io::Read as _;
+    // Open ONCE and take metadata + the bounded read from the same
+    // handle: stat-then-reopen-by-path raced the writer's atomic
+    // rename, so a replacement landing between the checks and the read
+    // was read unbounded (wrong mode / far over the cap).
+    let mut file = std::fs::File::open(path).map_err(|_| RenderInputsError::Io)?;
+    let meta = file.metadata().map_err(|_| RenderInputsError::Io)?;
+    if !meta.is_file() {
+        return Err(RenderInputsError::Io);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -112,7 +121,16 @@ fn read_secure_json(path: &PathBuf) -> Result<serde_json::Value, RenderInputsErr
     if meta.len() > MAX_INPUT_FILE_BYTES {
         return Err(RenderInputsError::TooLarge);
     }
-    let raw = std::fs::read(path).map_err(|_| RenderInputsError::Io)?;
+    // One byte past the cap distinguishes "exactly at the cap" from
+    // "file grew after the metadata check" without buffering more.
+    let mut raw = Vec::with_capacity(meta.len() as usize);
+    file.by_ref()
+        .take(MAX_INPUT_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|_| RenderInputsError::Io)?;
+    if raw.len() as u64 > MAX_INPUT_FILE_BYTES {
+        return Err(RenderInputsError::TooLarge);
+    }
     serde_json::from_slice(&raw).map_err(|_| RenderInputsError::Parse)
 }
 
@@ -245,5 +263,72 @@ pub struct StaticRenderInputs(pub RenderInputs);
 impl RenderInputsProvider for StaticRenderInputs {
     fn load(&self) -> Result<RenderInputs, RenderInputsError> {
         Ok(self.0.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn write_file(path: &std::path::Path, bytes: &[u8], mode: u32) {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(mode);
+        }
+        let mut f = opts.open(path).unwrap();
+        f.write_all(bytes).unwrap();
+    }
+
+    #[test]
+    fn combined_file_loads_at_0600() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inputs.json");
+        write_file(
+            &path,
+            br#"{"vars":{"t":{"A":"1"}},"secrets":{"t":{"S":"x"}}}"#,
+            0o600,
+        );
+        let provider = FileRenderInputs::new_combined(path);
+        let loaded = provider.load().unwrap();
+        assert_eq!(loaded.vars["t"]["A"], "1");
+        assert_eq!(loaded.secrets["t"]["S"].expose(), "x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn insecure_permissions_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inputs.json");
+        write_file(&path, br#"{"vars":{},"secrets":{}}"#, 0o644);
+        // The create mode applies only on creation; chmod is explicit
+        // so a pre-existing file cannot mask the check.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let provider = FileRenderInputs::new_combined(path);
+        assert!(matches!(
+            provider.load(),
+            Err(RenderInputsError::Permissions)
+        ));
+    }
+
+    #[test]
+    fn oversize_file_is_rejected_without_parsing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inputs.json");
+        // One byte past the cap, otherwise valid JSON padding.
+        let mut bytes = br#"{"vars":{},"secrets":{},"pad":""#.to_vec();
+        bytes.resize((MAX_INPUT_FILE_BYTES + 1) as usize - 2, b'a');
+        bytes.extend_from_slice(b"\"}");
+        assert_eq!(bytes.len() as u64, MAX_INPUT_FILE_BYTES + 1);
+        write_file(&path, &bytes, 0o600);
+        let provider = FileRenderInputs::new_combined(path);
+        assert!(matches!(provider.load(), Err(RenderInputsError::TooLarge)));
     }
 }
