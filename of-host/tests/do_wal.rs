@@ -1229,6 +1229,110 @@ async fn wal_r2_upload_budget_bounds_tick_time() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn wal_r2_snapshot_begin_respects_upload_budget() {
+    // A zero tick upload budget drains nothing during ticks. The
+    // snapshot-begin hook must use the same deadline instead of
+    // flushing the whole backlog while holding the class lock — both
+    // in its explicit drain and in the re-tail after an idle release.
+    let dir = tmpdir("snapshot-begin-budget");
+    let class_dir = dir.join("cls");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    let conn = mk_db(&class_dir, "obj1");
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let (tclk, clock) = now_cell();
+    let mut c = cfg();
+    c.max_segment_bytes = 1; // one segment per frame
+    c.tick_upload_budget_ms = 0;
+    c.idle_stop_ms = 0;
+    let rep = DoWalReplicator::new(c, store.clone(), dir.join("tmp"), clock);
+    let sc = scope(class_dir.clone());
+    rep.start(&sc, 5, 0);
+    rep.tick(&sc.class_key);
+    baseline(&rep, &sc, 5);
+    for i in 0..6 {
+        put(&conn, &format!("k{i}"), "v");
+    }
+    rep.tick(&sc.class_key); // cuts a backlog but cannot upload it
+    bump(&tclk, 1);
+    rep.tick(&sc.class_key); // idle-release the pin with the queue intact
+    rep.on_snapshot_begin(&sc.class_key, 6);
+    let old_label = seg_keys(
+        &store,
+        &format!("do/{CK}/wal/obj1/0000000000000005/0000000000000005/"),
+    )
+    .into_iter()
+    .filter(|k| k.ends_with(".seg"))
+    .count();
+    assert_eq!(
+        old_label, 0,
+        "snapshot begin must leave queued segments for later ticks"
+    );
+    assert!(rep.flush_before_replace(&sc));
+    let drained_old_label = seg_keys(
+        &store,
+        &format!("do/{CK}/wal/obj1/0000000000000005/0000000000000005/"),
+    )
+    .into_iter()
+    .filter(|k| k.ends_with(".seg"))
+    .count();
+    assert!(
+        drained_old_label > 0,
+        "leftover segments must keep their old-label keys"
+    );
+    conn.close().ok();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn wal_r2_snapshot_image_taken_respects_upload_budget() {
+    // Frames written inside the image window are cut under the new
+    // label at image-taken. That drain is optional work and must be
+    // bounded by the same upload budget as a tick.
+    let dir = tmpdir("snapshot-image-budget");
+    let class_dir = dir.join("cls");
+    std::fs::create_dir_all(&class_dir).unwrap();
+    let conn = mk_db(&class_dir, "obj1");
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let (_t, clock) = now_cell();
+    let mut c = cfg();
+    c.max_segment_bytes = 1; // one segment per frame
+    c.tick_upload_budget_ms = 0;
+    let rep = DoWalReplicator::new(c, store.clone(), dir.join("tmp"), clock);
+    let sc = scope(class_dir.clone());
+    rep.start(&sc, 5, 0);
+    rep.tick(&sc.class_key);
+    baseline(&rep, &sc, 5);
+    rep.on_snapshot_begin(&sc.class_key, 6);
+    for i in 0..6 {
+        put(&conn, &format!("k{i}"), "v");
+    }
+    rep.on_snapshot_image_taken(&sc.class_key, 6);
+    let new_label = seg_keys(
+        &store,
+        &format!("do/{CK}/wal/obj1/0000000000000005/0000000000000006/"),
+    )
+    .into_iter()
+    .filter(|k| k.ends_with(".seg"))
+    .count();
+    assert_eq!(
+        new_label, 0,
+        "snapshot image-taken must leave queued segments for later ticks"
+    );
+    assert!(rep.flush_before_replace(&sc));
+    let drained_new_label = seg_keys(
+        &store,
+        &format!("do/{CK}/wal/obj1/0000000000000005/0000000000000006/"),
+    )
+    .into_iter()
+    .filter(|k| k.ends_with(".seg"))
+    .count();
+    assert!(
+        drained_new_label > 0,
+        "leftover segments must keep their new-label keys"
+    );
+    conn.close().ok();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn wal_r2_pin_unavailable_retries_with_backoff() {
     // P1-4: a pin failure backs off (bounded) and RECOVERS once the
     // db is readable again — never sticky-fatal. A non-sqlite file

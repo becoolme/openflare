@@ -833,8 +833,8 @@ pub struct DoWalConfig {
     /// Drain flush wall budget (ms). Default 5000; [500, 30_000].
     #[serde(default = "default_wal_flush_max_ms")]
     pub flush_max_ms: u64,
-    /// Per-tick segment-upload wall budget (ms) — bounds how long the
-    /// tail blocks the supervisor actor loop. Default 500; [100, 5000].
+    /// Segment-upload wall budget per tail/snapshot pass (ms) — bounds
+    /// how long uploads block the supervisor actor loop. Default 500; [100, 5000].
     #[serde(default = "default_wal_tick_budget_ms")]
     pub tick_upload_budget_ms: u64,
     /// Total replay bytes bound per class. Default 1GiB; [64MiB, 8GiB].

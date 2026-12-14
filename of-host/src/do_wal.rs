@@ -80,9 +80,10 @@ pub struct WalCfg {
     pub max_segment_bytes: u64,
     /// Per-segment upload attempts (linear backoff 50ms×n).
     pub upload_attempts: u32,
-    /// Per-tick wall budget for segment uploads — the tail shares
+    /// Per-pass wall budget for segment uploads — the tail shares
     /// the supervisor actor thread with lease renewals; leftover
-    /// queue drains on subsequent ticks.
+    /// queue drains on subsequent passes. Ticks and snapshot hooks
+    /// share this budget.
     pub tick_upload_budget_ms: u64,
     /// Idle db stop-tailing window (pin released; resumes on growth).
     pub idle_stop_ms: u64,
@@ -697,6 +698,8 @@ impl DoWalReplicator {
         // unwrap_or(0) is then dead code (flag is false everywhere).
         let seal_ceiling = t.retired_stem_seal_ceiling.unwrap_or(0);
         let stems: Vec<String> = t.dbs.keys().cloned().collect();
+        let upload_deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(self.cfg.tick_upload_budget_ms);
         for stem in stems {
             let Some(d) = t.dbs.get_mut(&stem) else {
                 continue;
@@ -715,7 +718,7 @@ impl DoWalReplicator {
             // and wal_begin continuity across the lost interval →
             // page-level mix on replay.
             if !d.needs_baseline && d.anchored && d.pin.is_none() {
-                let _ = self.tail_db(&info, d, &stem, now, None, true);
+                let _ = self.tail_db(&info, d, &stem, now, Some(upload_deadline), true);
             }
             // W6-r4: an evicted-mark suspect whose live label is
             // still inside the evicted range must never take the
@@ -755,7 +758,7 @@ impl DoWalReplicator {
                     continue;
                 }
                 d.needs_baseline = false;
-                self.rearm(&info, d, &stem, now);
+                self.rearm(&info, d, &stem, now, Some(upload_deadline));
                 if !d.anchored {
                     // Couldn't establish continuity — no adoptable
                     // chain for seq; retry at the next begin.
@@ -775,7 +778,7 @@ impl DoWalReplicator {
                 // pre-begin commits → emit under the OLD label
                 // (keeps that chain complete).
                 self.cut_segments(&info, d, &stem, Cut::CommitBoundary);
-                self.drain_queue(&info, d, None);
+                self.drain_queue(&info, d, Some(upload_deadline));
             }
             // r5: remember the pin generation the anchor's E ≥ M
             // proof will be checked against at image_taken.
@@ -811,6 +814,8 @@ impl DoWalReplicator {
             epoch: t.epoch,
         };
         let stems: Vec<String> = t.dbs.keys().cloned().collect();
+        let upload_deadline = std::time::Instant::now()
+            + std::time::Duration::from_millis(self.cfg.tick_upload_budget_ms);
         for stem in stems {
             let Some(d) = t.dbs.get_mut(&stem) else {
                 continue;
@@ -837,7 +842,7 @@ impl DoWalReplicator {
             // it cannot prove E ≥ M → fail closed.
             let mut reached_end = false;
             for _ in 0..8 {
-                if self.tail_db(&info, d, &stem, now, None, true) {
+                if self.tail_db(&info, d, &stem, now, Some(upload_deadline), true) {
                     t.wants_baseline = true;
                 }
                 if d.needs_baseline || !d.anchored {
@@ -876,7 +881,7 @@ impl DoWalReplicator {
             // Post-B frames (parsed during the image window) emit
             // under the NEW label — the chain crosses E by itself.
             self.cut_segments(&info, d, &stem, Cut::CommitBoundary);
-            self.drain_queue(&info, d, None);
+            self.drain_queue(&info, d, Some(upload_deadline));
         }
     }
 
@@ -1279,7 +1284,14 @@ impl DoWalReplicator {
     /// point (I2). Parsed frames land in `pending`; the caller's
     /// old-label flush emits the committed prefix under the previous
     /// label — all pre-begin commits are inside the new image anyway.
-    fn rearm(&self, info: &TailInfo, d: &mut DbTail, stem: &str, now: u64) {
+    fn rearm(
+        &self,
+        info: &TailInfo,
+        d: &mut DbTail,
+        stem: &str,
+        now: u64,
+        upload_deadline: Option<std::time::Instant>,
+    ) {
         // r6-P0: ANY rearm drops pending/queue and re-anchors from
         // the current generation's head — the outgoing label's chain
         // tail is unprovable from here on → seal it, no exceptions.
@@ -1292,7 +1304,7 @@ impl DoWalReplicator {
         d.queue_bytes = 0;
         d.pin_retry_at_ms = 0;
         d.pin_fail_streak = 0;
-        let _ = self.tail_db(info, d, stem, now, None, true);
+        let _ = self.tail_db(info, d, stem, now, upload_deadline, true);
     }
 
     /// Returns true when the db broke and needs a new baseline.
