@@ -899,6 +899,51 @@ mod tests {
         report
     }
 
+    /// The scanner unit tests prove one `OrphanScan` resumes; this
+    /// exercises the provider wiring that must retain that scan between
+    /// public sweep passes and drop it again when the cycle wraps.
+    #[test]
+    fn provider_retains_midcycle_orphan_scan_until_wrap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kv");
+        let provider = FsKvProvider::new(root.clone()).unwrap();
+        let ns = root
+            .join(of_securefs::segment_encode("tenant"))
+            .join(of_securefs::segment_encode("ns"));
+        of_securefs::ensure_secure_dir(&ns).unwrap();
+        drop(open_index(&ns, None).unwrap().unwrap());
+        for i in 0..4u32 {
+            let key = format!("orphan/{i}");
+            let entry = KvEntry {
+                value: b"v".to_vec(),
+                metadata_json: None,
+                expires_at_ms: None,
+            };
+            write_entry_for(&entry_path(&ns, key.as_bytes()), key.as_bytes(), &entry).unwrap();
+        }
+
+        let first = provider.sweep_expired(2).unwrap();
+        assert!(first.orphans > 0);
+        assert_eq!(
+            provider.orphan_scans.lock().unwrap().len(),
+            1,
+            "an incomplete cycle must keep its resumable scan"
+        );
+
+        let mut orphans = first.orphans;
+        for _ in 0..6 {
+            orphans += provider.sweep_expired(2).unwrap().orphans;
+            if provider.orphan_scans.lock().unwrap().is_empty() {
+                break;
+            }
+        }
+        assert_eq!(orphans, 4);
+        assert!(
+            provider.orphan_scans.lock().unwrap().is_empty(),
+            "a completed cycle must close and drop its scan"
+        );
+    }
+
     /// #830: headers are read before the write transaction to keep the
     /// namespace lock short, so the delete decision must re-check the
     /// index after a concurrent put commits.

@@ -45,7 +45,7 @@
 //! files.
 
 use rusqlite::{
-    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
+    params, params_from_iter, Connection, OpenFlags, OptionalExtension, TransactionBehavior,
 };
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -310,7 +310,7 @@ impl Index {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "index path is not a directory",
-                ));
+                ))
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -929,10 +929,10 @@ fn sqlite_io(e: rusqlite::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{INDEX_FILE, Index, OrphanScan, prefix_upper_bound};
+    use super::{prefix_upper_bound, Index, OrphanScan, INDEX_FILE};
     use std::os::unix::ffi::OsStrExt;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn rebuild_deadline_preserves_committed_batches() {
