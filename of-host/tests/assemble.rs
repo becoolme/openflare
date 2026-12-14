@@ -686,9 +686,12 @@ fn capnp_transfer_source_worker_id_is_validated_before_assembly() {
     }];
     let bad_source = worker("w1", "bad-source.test", bundle.digest());
     let result = assembler.assemble(&tenant("t-invalid", vec![bad_source, bad_target]), 1, 1);
+    let error = result
+        .expect_err("a non-component transfer source worker must fail assembly closed")
+        .to_string();
     assert!(
-        result.is_err(),
-        "a non-component transfer source worker must fail assembly closed"
+        error.contains("durable object transfer source worker id is not a single path component"),
+        "unexpected assembly error: {error}"
     );
     assert!(
         !do_root.join("t-invalid").exists(),
@@ -722,9 +725,12 @@ fn stub_transfer_source_worker_id_is_validated_before_assembly() {
     }];
     let source_worker = worker("w1", "source.test", &digest);
     let result = assembler.assemble(&tenant("t1", vec![source_worker, target]), 1, 1);
+    let error = result
+        .expect_err("a non-component transfer source worker must fail stub assembly closed")
+        .to_string();
     assert!(
-        result.is_err(),
-        "a non-component transfer source worker must fail stub assembly closed"
+        error.contains("durable object transfer source worker id is not a single path component"),
+        "unexpected stub assembly error: {error}"
     );
 }
 

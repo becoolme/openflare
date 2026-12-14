@@ -432,6 +432,7 @@ fn move_class_dir_rejects_non_component_source_worker() {
         std::fs::read(victim_dir.join("payload.bin")).unwrap(),
         b"sqlite-payload"
     );
+    assert!(!attacker.join("w2").exists());
     assert!(!dst.exists());
 }
 

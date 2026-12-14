@@ -1465,10 +1465,9 @@ fn ensure_storage_worker_ids_are_path_components(
     Ok(())
 }
 
-fn validated_transfer_sources(
+fn ensure_transfer_source_worker_ids_are_path_components(
     tenant: &TenantDesired,
-) -> Result<BTreeMap<(String, String), String>, AssembleError> {
-    let mut transfer_sources = BTreeMap::new();
+) -> Result<(), AssembleError> {
     for worker in &tenant.workers {
         for class in &worker.durable_object_classes {
             if let Some(src) = &class.from_worker_id {
@@ -1478,6 +1477,20 @@ fn validated_transfer_sources(
                         "durable object transfer source worker id is not a single path component",
                     )));
                 }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validated_transfer_sources(
+    tenant: &TenantDesired,
+) -> Result<BTreeMap<(String, String), String>, AssembleError> {
+    ensure_transfer_source_worker_ids_are_path_components(tenant)?;
+    let mut transfer_sources = BTreeMap::new();
+    for worker in &tenant.workers {
+        for class in &worker.durable_object_classes {
+            if let Some(src) = &class.from_worker_id {
                 transfer_sources.insert(
                     (worker.worker_id.clone(), class.unique_key.clone()),
                     src.clone(),
@@ -1585,10 +1598,11 @@ fn stub_do_storage(
     // spec feeds the supervisor's placement/stat path joins, so a
     // non-component storage-owner id must never reach it either.
     ensure_storage_worker_ids_are_path_components(&worker_classes)?;
+    ensure_transfer_source_worker_ids_are_path_components(tenant)?;
     Ok(Some(crate::spec::DoStorageSpec {
         tenant_dir: std::path::PathBuf::from("do"),
         worker_classes,
-        transfer_sources: validated_transfer_sources(tenant)?,
+        transfer_sources: std::collections::BTreeMap::new(),
     }))
 }
 
