@@ -66,6 +66,31 @@ pub(crate) fn reg() -> &'static Registry {
             "of_provider_kv_expiry_swept_total",
             "Expired KV entries, unindexed entry files, or expired index members reclaimed by the background sweep.",
         );
+        // #830: orphan-scan cost accounting. No tenant/namespace labels:
+        // the sweep must stay observable without creating one series per
+        // user namespace.
+        r.declare_counter(
+            "of_provider_kv_orphan_scan_entries_enumerated_total",
+            "Raw directory entries enumerated by the filesystem KV orphan scan.",
+        );
+        r.declare_counter(
+            "of_provider_kv_orphan_scan_headers_read_total",
+            "Entry headers opened by the filesystem KV orphan scan.",
+        );
+        r.declare_histogram(
+            "of_provider_kv_orphan_sweep_duration_ms",
+            "Filesystem KV orphan sweep batch duration.",
+            &[1.0, 5.0, 25.0, 100.0, 500.0, 2_500.0, 10_000.0],
+        );
+        r.declare_histogram(
+            "of_provider_kv_orphan_scan_cursor_wrap_seconds",
+            "Wall-clock seconds for a filesystem KV orphan scan cursor to cover a namespace and wrap.",
+            &[1.0, 10.0, 60.0, 300.0, 900.0, 3_600.0, 21_600.0, 86_400.0],
+        );
+        r.declare_gauge(
+            "of_provider_kv_orphan_scan_last_cursor_wrap_time_seconds",
+            "Unix time of the most recent filesystem KV orphan scan cursor wrap.",
+        );
         r.declare_counter("process_cpu_seconds_total", "Self process CPU seconds.");
         // MIG-15: pg-wire proxy accounting. Fixed labels only —
         // `reason` is the typed Deny enum, `binding`/`dir` bounded.

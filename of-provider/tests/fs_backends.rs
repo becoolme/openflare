@@ -1103,6 +1103,49 @@ async fn kv_sweep_reclaims_entry_files_without_an_index_row() {
     assert!(page.complete);
 }
 
+/// #830: the orphan scan exposes the cost metrics operators need to
+/// separate directory enumeration, header reads, batch latency and full
+/// cursor-cycle time.
+#[tokio::test]
+async fn kv_orphan_sweep_reports_scan_cost_metrics() {
+    let dir = root();
+    let kv_root = dir.path().join("kv");
+    let p = FsKvProvider::new(kv_root.clone()).unwrap();
+    let c = ctx(TENANT, NS_ID);
+    p.put(&c, b"live", b"v", &KvPutOptions::default())
+        .await
+        .unwrap();
+    write_raw_entry(&kv_ns_dir(&kv_root), b"ghost", b"g", None);
+
+    let report = p.sweep_expired(10).unwrap();
+    assert_eq!(report.orphans, 1);
+
+    let rendered = of_provider::metrics::registry().render();
+    let has_series = |name: &str| {
+        rendered.lines().any(|line| {
+            line.starts_with(name)
+                && line
+                    .as_bytes()
+                    .get(name.len())
+                    .is_some_and(|c| matches!(c, b' ' | b'{'))
+        })
+    };
+    for name in [
+        "of_provider_kv_orphan_scan_entries_enumerated_total",
+        "of_provider_kv_orphan_scan_headers_read_total",
+        "of_provider_kv_orphan_scan_last_cursor_wrap_time_seconds",
+    ] {
+        assert!(has_series(name), "missing series for {name}\n{rendered}");
+    }
+    for name in [
+        "of_provider_kv_orphan_sweep_duration_ms",
+        "of_provider_kv_orphan_scan_cursor_wrap_seconds",
+    ] {
+        let count = format!("{name}_count");
+        assert!(has_series(&count), "missing series for {count}\n{rendered}");
+    }
+}
+
 /// #623: a missing index must not let a list or put scan the whole
 /// legacy namespace after the binding deadline is already spent. The
 /// refused put must not write its entry, and the rebuild must stay

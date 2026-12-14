@@ -45,15 +45,14 @@
 //! files.
 
 use rusqlite::{
-    params, params_from_iter, Connection, OpenFlags, OptionalExtension, TransactionBehavior,
+    Connection, OpenFlags, OptionalExtension, TransactionBehavior, params, params_from_iter,
 };
-use std::collections::BinaryHeap;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Index file name inside a directory. Dot-prefixed and not 64 hex
 /// characters, so entry-file scans skip it by name.
@@ -67,9 +66,166 @@ pub(crate) fn is_entry_file_name(name: &OsStr) -> bool {
     name.to_str().is_some_and(|n| n.len() == 64)
 }
 
-/// `meta` row holding the orphan-scan cursor: the last entry-file name
-/// examined, as raw bytes.
-const ORPHAN_CURSOR: &str = "orphan_scan_after";
+/// One batch of entry-file names pulled from an [`OrphanScan`].
+#[derive(Debug, Default)]
+struct OrphanScanBatch {
+    /// Entry-file candidates, in the directory stream's order.
+    names: Vec<OsString>,
+    /// Raw directory entries consumed while filling this batch. This
+    /// includes skipped non-entry files such as `.index` and journals.
+    dir_entries: u64,
+    /// Wall-clock time taken to cover the directory when the stream
+    /// wrapped in this batch.
+    cycle_elapsed: Option<Duration>,
+}
+
+/// Resumable in-process directory scan used by the orphan sweep.
+///
+/// The scan keeps the directory iterator open between bounded batches,
+/// so a pass consumes only enough entries to fill its own batch instead
+/// of starting `read_dir` at the first entry every time. Entry names are
+/// not ordered; ordering never mattered for correctness because every
+/// candidate is re-checked under the index write lock before unlinking.
+/// One entry is read ahead after a full batch so end-of-stream is known
+/// (and the scan can close) on the batch that consumed the final entry.
+///
+/// Nothing is persisted: a process restart rescans from the beginning,
+/// which is safe because the scan is only a reclamation hint. Large
+/// namespaces hold at most one open directory stream here; small
+/// namespaces complete in one batch and close it immediately.
+#[derive(Debug)]
+pub(crate) struct OrphanScan {
+    entries: Option<std::fs::ReadDir>,
+    pending: Option<OsString>,
+    cycle_started: Instant,
+    /// Device + inode of the directory the open stream belongs to. A
+    /// purge can remove and recreate a namespace at the same path; the
+    /// old stream must not keep deciding which files in the replacement
+    /// directory are examined.
+    directory: Option<(u64, u64)>,
+}
+
+impl Default for OrphanScan {
+    fn default() -> Self {
+        Self {
+            entries: None,
+            pending: None,
+            cycle_started: Instant::now(),
+            directory: None,
+        }
+    }
+}
+
+impl OrphanScan {
+    /// Whether no resumable stream is held. Callers can drop the scan
+    /// state instead of keeping an idle entry in their namespace map.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.entries.is_none() && self.pending.is_none()
+    }
+
+    fn next_dir_entry(&mut self) -> io::Result<Option<std::fs::DirEntry>> {
+        let next = match self.entries.as_mut() {
+            Some(entries) => entries.next(),
+            None => return Ok(None),
+        };
+        match next {
+            Some(Ok(entry)) => Ok(Some(entry)),
+            Some(Err(e)) => {
+                // Do not pin every later pass on a persistent stream
+                // error. The next batch starts a fresh directory scan.
+                self.entries = None;
+                self.pending = None;
+                self.directory = None;
+                Err(e)
+            }
+            None => {
+                self.entries = None;
+                self.pending = None;
+                self.directory = None;
+                Ok(None)
+            }
+        }
+    }
+
+    /// Pull at most `limit` entry-file names from the stream. Raw
+    /// directory entries are never re-read by later batches, apart from
+    /// the one-entry lookahead carried in `pending`.
+    fn next_batch(&mut self, dir: &Path, limit: usize) -> io::Result<OrphanScanBatch> {
+        let mut batch = OrphanScanBatch::default();
+        if limit == 0 {
+            return Ok(batch);
+        }
+        let metadata = std::fs::metadata(dir)?;
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "orphan scan path is not a directory",
+            ));
+        }
+        let directory = (metadata.dev(), metadata.ino());
+        if self.directory.is_some_and(|open| open != directory) {
+            self.entries = None;
+            self.pending = None;
+            self.directory = None;
+        }
+        if self.entries.is_none() {
+            self.entries = Some(std::fs::read_dir(dir)?);
+            self.pending = None;
+            self.cycle_started = Instant::now();
+            self.directory = Some(directory);
+        }
+
+        if let Some(name) = self.pending.take() {
+            // The lookahead entry was counted when it was consumed from
+            // the directory in the previous batch.
+            if is_entry_file_name(&name) {
+                batch.names.push(name);
+            }
+        }
+        while batch.names.len() < limit {
+            let Some(entry) = self.next_dir_entry()? else {
+                batch.cycle_elapsed = Some(self.cycle_started.elapsed());
+                return Ok(batch);
+            };
+            batch.dir_entries += 1;
+            let name = entry.file_name();
+            if is_entry_file_name(&name) {
+                batch.names.push(name);
+            }
+        }
+
+        // Exactly-full batches otherwise would not observe end-of-stream
+        // until an otherwise empty extra pass. Read one entry ahead; it
+        // is either the first candidate of the next batch or proof that
+        // this batch completed the cycle.
+        if self.entries.is_some() {
+            match self.next_dir_entry()? {
+                Some(entry) => {
+                    batch.dir_entries += 1;
+                    self.pending = Some(entry.file_name());
+                }
+                None => {
+                    batch.cycle_elapsed = Some(self.cycle_started.elapsed());
+                }
+            }
+        }
+        Ok(batch)
+    }
+}
+
+/// Accounting for one bounded orphan-sweep batch.
+#[derive(Debug, Default)]
+pub(crate) struct OrphanSweepReport {
+    /// Entry files removed.
+    pub(crate) removed: u64,
+    /// Candidate files whose header read was attempted.
+    pub(crate) examined: u64,
+    /// Raw directory entries consumed by the resumable scan.
+    pub(crate) dir_entries: u64,
+    /// Wall-clock time to cover the directory, present only when this
+    /// batch reached the end of the scan.
+    pub(crate) cycle_elapsed: Option<Duration>,
+}
 
 /// Parses one entry file into the key plus the backend's storage expiry
 /// (`None` when the backend has none). `Ok(None)` means the file vanished
@@ -152,7 +308,7 @@ impl Index {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "index path is not a directory",
-                ))
+                ));
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
@@ -189,9 +345,8 @@ impl Index {
              CREATE INDEX IF NOT EXISTS entries_expires
                  ON entries(expires_at_ms)
                  WHERE expires_at_ms IS NOT NULL;
-             -- Bookkeeping for derived passes (the orphan-file sweep
-             -- cursor). Adding rows here never invalidates `entries`,
-             -- so it needs no schema bump.
+             -- Bookkeeping for derived passes. Adding rows here never
+             -- invalidates `entries`, so it needs no schema bump.
              CREATE TABLE IF NOT EXISTS meta (
                  name TEXT PRIMARY KEY,
                  value BLOB NOT NULL
@@ -489,71 +644,75 @@ impl Index {
     /// either, which is just as unreclaimable).
     ///
     /// Work is bounded per pass: at most `limit` entry files are
-    /// examined. The scan resumes after the last name it examined
-    /// (cursor kept in the index) and wraps to the start after the last
-    /// file, so a namespace with many files is covered over several
-    /// passes instead of rescanning headers from the start each time.
-    /// Everything runs inside one `BEGIN IMMEDIATE` transaction: a put
-    /// writes its file and row under the same lock, so a file seen
-    /// without a row really is an orphan rather than a put in flight.
+    /// examined. `scan` keeps the directory stream open across passes,
+    /// so filling a batch consumes only enough directory entries for
+    /// that batch instead of re-enumerating the whole namespace every
+    /// time. Nothing is persisted; after a process restart the scan
+    /// starts over, which only repeats header reads and never affects
+    /// correctness.
+    ///
+    /// Headers are read before the write transaction so a large batch
+    /// does not hold the namespace write lock behind disk IO. The delete
+    /// decision is still made under `BEGIN IMMEDIATE`: a key-bearing
+    /// file is removed only after its key is re-checked against
+    /// `entries`, and an unreadable file is read again under the lock
+    /// before removal (it may have been replaced by a valid put since
+    /// the optimistic read). A put writes its file and row under the
+    /// same lock, so a file seen without a row really is an orphan
+    /// rather than a put in flight.
+    /// Scan accounting is written to `report` even when a later header
+    /// read or delete fails, so operators still see the directory work
+    /// that an errored batch performed.
     pub(crate) fn sweep_orphans<F>(
         &mut self,
         dir: &Path,
         limit: usize,
         key_of: F,
-    ) -> io::Result<u64>
+        scan: &mut OrphanScan,
+        report: &mut OrphanSweepReport,
+    ) -> io::Result<()>
     where
         F: Fn(&Path) -> io::Result<Option<Vec<u8>>>,
     {
+        *report = OrphanSweepReport::default();
         if limit == 0 {
-            return Ok(0);
+            return Ok(());
         }
-        let cursor = meta_get(&self.conn, ORPHAN_CURSOR)?;
-        let mut names: BinaryHeap<OsString> = BinaryHeap::new();
-        let mut more_after = false;
-        for entry in std::fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            if !is_entry_file_name(&name) {
-                continue;
-            }
-            if cursor
-                .as_deref()
-                .is_some_and(|c| name.as_os_str().as_bytes() <= c)
-            {
-                continue;
-            }
-            names.push(name);
-            if names.len() > limit {
-                // Keep the smallest `limit` names: covered in key order
-                // across passes without holding the whole directory.
-                names.pop();
-                more_after = true;
-            }
+        let batch = scan.next_batch(dir, limit)?;
+        report.dir_entries = batch.dir_entries;
+        report.cycle_elapsed = batch.cycle_elapsed;
+        if batch.names.is_empty() {
+            // No candidates: nothing to examine, no reason to take the
+            // namespace write lock.
+            return Ok(());
         }
-        let mut batch: Vec<OsString> = names.into_vec();
-        if batch.is_empty() && cursor.is_none() {
-            // A namespace whose scan already wrapped and holds no entry
-            // files: nothing to examine, no reason to take the lock.
-            return Ok(0);
+
+        let mut candidates = Vec::with_capacity(batch.names.len());
+        for name in batch.names {
+            let path = dir.join(&name);
+            let key = key_of(&path)?;
+            report.examined += 1;
+            candidates.push((path, key));
         }
-        batch.sort_unstable();
-        let next: Option<Vec<u8>> = if more_after {
-            batch
-                .last()
-                .map(|name| name.as_os_str().as_bytes().to_vec())
-        } else {
-            None
-        };
+
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(sqlite_io)?;
-        meta_set(&tx, ORPHAN_CURSOR, next.as_deref())?;
-        let mut removed = 0u64;
-        for name in &batch {
-            let path = dir.join(name);
-            if let Some(key) = key_of(&path)? {
+        for (path, key) in candidates {
+            let key = match key {
+                Some(key) => Some(key),
+                None => {
+                    // A corrupt or missing optimistic read has no key
+                    // whose row can be re-checked. Re-read under the
+                    // write lock: if a put replaced the file in the
+                    // meantime, its key is visible now and must be
+                    // checked before any unlink.
+                    report.examined += 1;
+                    key_of(&path)?
+                }
+            };
+            if let Some(key) = key {
                 let indexed = tx
                     .query_row("SELECT 1 FROM entries WHERE key = ?1", params![key], |_| {
                         Ok(())
@@ -566,39 +725,13 @@ impl Index {
                 }
             }
             match std::fs::remove_file(&path) {
-                Ok(()) => removed += 1,
+                Ok(()) => report.removed += 1,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => return Err(e),
             }
         }
         tx.commit().map_err(sqlite_io)?;
-        Ok(removed)
-    }
-}
-
-fn meta_get(conn: &Connection, name: &str) -> io::Result<Option<Vec<u8>>> {
-    conn.query_row(
-        "SELECT value FROM meta WHERE name = ?1",
-        params![name],
-        |row| row.get(0),
-    )
-    .optional()
-    .map_err(sqlite_io)
-}
-
-fn meta_set(conn: &Connection, name: &str, value: Option<&[u8]>) -> io::Result<()> {
-    match value {
-        Some(value) => conn
-            .execute(
-                "INSERT OR REPLACE INTO meta (name, value) VALUES (?1, ?2)",
-                params![name, value],
-            )
-            .map(|_| ())
-            .map_err(sqlite_io),
-        None => conn
-            .execute("DELETE FROM meta WHERE name = ?1", params![name])
-            .map(|_| ())
-            .map_err(sqlite_io),
+        Ok(())
     }
 }
 
@@ -794,10 +927,10 @@ fn sqlite_io(e: rusqlite::Error) -> io::Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{prefix_upper_bound, Index, INDEX_FILE};
+    use super::{INDEX_FILE, Index, OrphanScan, prefix_upper_bound};
     use std::os::unix::ffi::OsStrExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn rebuild_deadline_preserves_committed_batches() {
@@ -872,6 +1005,66 @@ mod tests {
             )
             .unwrap();
         assert_eq!(seen_tables, 0, "rebuild bookkeeping is dropped");
+    }
+
+    /// #830: filling one bounded batch must consume only that batch's
+    /// share of the directory stream, not re-enumerate the whole
+    /// namespace. The one-entry lookahead is still counted, but every
+    /// directory entry is consumed at most once across a cycle.
+    #[test]
+    fn orphan_scan_streams_entries_once_per_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..6u32 {
+            std::fs::write(dir.path().join(format!("{i:064x}")), b"").unwrap();
+        }
+
+        let mut scan = OrphanScan::default();
+        let mut seen = Vec::new();
+        let mut enumerated = 0u64;
+        let mut wrapped = false;
+        for _ in 0..3 {
+            let batch = scan.next_batch(dir.path(), 2).unwrap();
+            assert!(
+                batch.dir_entries < 6,
+                "a batch must not re-enumerate the whole directory"
+            );
+            enumerated += batch.dir_entries;
+            seen.extend(batch.names);
+            wrapped |= batch.cycle_elapsed.is_some();
+        }
+        assert!(wrapped, "three batches of two cover the six entries");
+        assert_eq!(enumerated, 6, "no directory entry was enumerated twice");
+        assert_eq!(seen.len(), 6);
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 6, "entries must not repeat within a cycle");
+        assert!(scan.is_idle(), "the completed scan closes its stream");
+    }
+
+    /// A purge can remove and recreate a namespace at the same path.
+    /// The resumable stream is tied to the old inode and must not leak
+    /// names from it into the replacement directory's scan.
+    #[test]
+    fn orphan_scan_restarts_when_the_directory_is_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("ns");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(format!("{:064x}", 1)), b"").unwrap();
+        std::fs::write(dir.join(format!("{:064x}", 2)), b"").unwrap();
+
+        let mut scan = OrphanScan::default();
+        let first = scan.next_batch(&dir, 1).unwrap();
+        assert_eq!(first.names.len(), 1);
+        assert!(!scan.is_idle());
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        let replacement = std::ffi::OsString::from(format!("{:064x}", 3));
+        std::fs::write(dir.join(&replacement), b"").unwrap();
+
+        let second = scan.next_batch(&dir, 10).unwrap();
+        assert_eq!(second.names, vec![replacement]);
+        assert!(scan.is_idle());
     }
 
     #[test]
