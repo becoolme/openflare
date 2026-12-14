@@ -1202,7 +1202,7 @@ fn get_to_file_completes_when_download_exceeds_request_timeout() {
         },
         timeout,
     );
-    // One MiB spreads the size-scaled budget over about one second at the
+    // One MiB spreads the size-scaled budget over several seconds at the
     // conservative throughput floor, so this slow but sustained transfer fits
     // even though it outlasts the per-request timeout.
     let payload: Vec<u8> = (0u8..=255).cycle().take(1024 * 1024).collect();
@@ -1224,6 +1224,39 @@ fn get_to_file_completes_when_download_exceeds_request_timeout() {
     assert_eq!(got.sha256, sha256_hex(&payload));
 }
 
+/// A backend (or an intermediary) may stream the body chunked, without a
+/// Content-Length. A sustained transfer must still be able to outlast the
+/// two-slice floor: its budget grows with the bytes actually received.
+#[test]
+fn get_to_file_completes_unlengthed_download_that_exceeds_the_floor() {
+    let timeout = Duration::from_millis(500);
+    let (store, _state) = spawn_mock_with_timeout(
+        MockState {
+            slow_body_chunk_delay: Some(Duration::from_millis(150)),
+            slow_body_omit_content_length: true,
+            ..Default::default()
+        },
+        timeout,
+    );
+    let payload: Vec<u8> = (0u8..=255).cycle().take(1024 * 1024).collect();
+    block(store.put("w/slow-no-len.bin", &payload)).unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let dst = dir.path().join("dst.bin");
+    let started = Instant::now();
+    let got = block(store.get_to_file("w/slow-no-len.bin", &dst))
+        .unwrap()
+        .expect("object exists");
+    assert!(
+        started.elapsed() > timeout * 2,
+        "the download must really outlast the two-slice floor, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(std::fs::read(&dst).unwrap(), payload);
+    assert_eq!(got.len, payload.len() as u64);
+    assert_eq!(got.sha256, sha256_hex(&payload));
+}
+
 /// A backend can otherwise keep every individual read below the idle timeout
 /// while dripping bytes forever. The overall deadline must stop that attempt
 /// and remove the partial destination so a retried restore never consumes a
@@ -1235,7 +1268,7 @@ fn get_to_file_overall_deadline_stops_byte_dripping_and_removes_partial() {
         MockState {
             // Eight chunks at 150 ms each: every read is faster than the
             // 200 ms idle timeout, but the 1.2 s body far exceeds the
-            // size-scaled budget for this small object (about 416 ms).
+            // size-scaled budget for this small object (about 460 ms).
             slow_body_chunk_delay: Some(Duration::from_millis(150)),
             ..Default::default()
         },

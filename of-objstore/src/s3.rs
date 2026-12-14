@@ -3,8 +3,8 @@
 //! `put_file` streams files above a small threshold through CreateMultipartUpload /
 //! UploadPart / CompleteMultipartUpload (conditional completion for CAS), so a snapshot
 //! upload never buffers the whole object. `get_to_file` streams the body with a per-read
-//! idle timeout plus an overall deadline scaled by the declared Content-Length,
-//! so restoring a snapshot is not capped at one per-request timeout but also
+//! idle timeout plus an overall deadline scaled by the declared Content-Length
+//! (or, without one, by the bytes received so far), so restoring a snapshot is not capped at one per-request timeout but also
 //! cannot drip bytes forever.
 //!
 //! Compatibility (section 12 unproven item): S3 conditional-write semantics differ across backends (R2/MinIO/newer AWS);
@@ -133,11 +133,13 @@ const MULTIPART_MAX_PARTS: u64 = 10_000;
 /// open longer than that. It gets this multiple of the configured timeout.
 const COMPLETE_TIMEOUT_FACTOR: u32 = 6;
 /// Conservative sustained-throughput floor used to scale one streaming
-/// download's overall deadline by its declared size. 1 MiB/s is far below a
-/// healthy object-store path, so legitimate large snapshots retain a generous
-/// budget while a byte-at-a-time backend cannot reset the per-read idle
+/// download's overall deadline by its declared size. 256 KiB/s is far below a
+/// healthy object-store path (and below a slow cross-region link), so
+/// legitimate large snapshots retain a generous budget -- a restore that
+/// times out restarts from byte zero, so a too-tight floor would never
+/// finish -- while a byte-at-a-time backend cannot reset the per-read idle
 /// timeout forever.
-const DOWNLOAD_MIN_BYTES_PER_SEC: u64 = 1024 * 1024;
+const DOWNLOAD_MIN_BYTES_PER_SEC: u64 = 256 * 1024;
 /// Part size that keeps `len` within the S3 part-count limit while never going
 /// below [`MULTIPART_PART_BYTES`]. Rounded up to whole MiB.
 fn multipart_part_size(len: u64) -> u64 {
@@ -171,8 +173,10 @@ fn proven_multipart_etag(parts: &[(u32, String)]) -> Option<String> {
 /// Overall budget for one download attempt. The floor is two idle-timeout
 /// slices (even a small object can require a slow first read plus trailing
 /// reads); when the backend declares a length, the budget grows linearly at a
-/// very conservative sustained-throughput floor. Without a declared length the
-/// floor is still a hard overall bound.
+/// very conservative sustained-throughput floor. The download loop passes
+/// the bytes received so far when no length is declared, so an EOF-delimited
+/// (chunked) body keeps a budget that grows with real progress instead of a
+/// hard two-slice cap that would fail every large chunked restore.
 fn streaming_download_budget(per_read_timeout: Duration, declared_len: Option<u64>) -> Duration {
     let mut budget = per_read_timeout.saturating_mul(2);
     if let Some(bytes) = declared_len {
@@ -715,10 +719,14 @@ impl S3Store {
         let mut hasher = sha2::Sha256::new();
         let mut len = 0u64;
         let mut stream = resp.bytes_stream();
-        let budget = streaming_download_budget(self.cfg.timeout, declared);
         let started = Instant::now();
         let result = async {
             loop {
+                // Without a declared length the budget scales with the bytes
+                // received so far: sustained progress at the throughput floor
+                // keeps the attempt alive, a drip below it still times out.
+                let budget =
+                    streaming_download_budget(self.cfg.timeout, Some(declared.unwrap_or(len)));
                 // Never hand the potentially enormous whole-body budget to
                 // tokio's timer: this read wait is bounded by both the idle
                 // timeout and the overall time left, so backend-controlled
