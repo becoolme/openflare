@@ -22,9 +22,12 @@ RUN set -eux; \
 COPY --from=builder /out/cell-controller /usr/local/bin/cell-controller
 USER of
 WORKDIR /data
-# /data holds the revision fence + cron-claims.json — MUST be a
-# durable volume: a container restart that loses the fence file
-# rewinds fencing (fail-open regression); emptyDir is acceptable only
-# because the fence is also checked against control-plane revisions.
+# /data holds the revision fence, cron claims and the cron lease
+# epoch — MUST be durable across controller restarts. emptyDir covers
+# a container restart but not pod replacement; use a persistent volume
+# when those guarantees must survive rescheduling. Losing the fence
+# file rewinds fencing (fail-open regression), while losing cron state
+# re-opens claimed minutes or restarts the lease-epoch sequence. The
+# revision fence is also checked against control-plane revisions.
 VOLUME ["/data"]
 CMD ["/usr/local/bin/cell-controller", "/etc/of/cell-controller.toml"]

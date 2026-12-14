@@ -75,20 +75,24 @@ pub struct ProdConfig {
     #[serde(default)]
     pub meter_sources: Vec<crate::meter::MeterSourceConfig>,
     /// T21/F1: declared replica count for THIS controller deployment.
-    /// Cron leadership needs a distributed lease; the in-memory lease
-    /// only covers a single replica, so `replicas > 1` WITHOUT a
-    /// distributed lease store fails closed — cron is disabled and the
-    /// misconfiguration is logged at startup (never silently elected).
+    /// Cron leadership needs a distributed lease; the single-replica
+    /// store (durable epoch, process-local hold) covers only one
+    /// controller process, so
+    /// `replicas > 1` WITHOUT a distributed lease store fails closed —
+    /// cron is disabled and the misconfiguration is logged at startup
+    /// (never silently elected).
     #[serde(default = "default_replicas")]
     pub replicas: u32,
-    /// T21/F2: durable cron claim directory (`cron-claims.json` inside).
-    /// Defaults to the fence file's parent directory, then `.`.
+    /// T21/F2: durable cron state directory (`cron-claims.json` and the
+    /// single-replica lease epoch file inside). Defaults to the fence
+    /// file's parent directory, then `.`.
     #[serde(default)]
     pub cron_state_dir: Option<std::path::PathBuf>,
     /// B9: distributed lease for multi-replica cron. `[cron_lease]
     /// type = "kubernetes"` selects `KubernetesLeaseStore`; absent →
-    /// memory lease (single replica only — `replicas > 1` fails
-    /// closed). Any other `type` is a config error at load.
+    /// single-replica lease with a durable fencing epoch (`replicas > 1`
+    /// fails closed).
+    /// Any other `type` is a config error at load.
     #[serde(default)]
     pub cron_lease: Option<CronLeaseConfig>,
     /// T35: `[d1sql]` — local data-plane endpoint for control-plane
@@ -406,7 +410,7 @@ pub fn load_config(path: &str) -> Result<ProdConfig, String> {
         // RV-R93: `[cron.lease]` is NOT the key — the table is
         // `[cron_lease]`. Name it explicitly; an unknown `cron` table
         // must never be tolerated (it would silently degrade to the
-        // in-memory lease).
+        // single-replica lease).
         let hint = match text.parse::<toml::Table>() {
             Ok(t) if t.contains_key("cron") => {
                 " (hint: the distributed lease table is `[cron_lease]`, not `[cron.lease]`)"
@@ -596,7 +600,8 @@ pub fn build_controller(
 ///   lease config fails startup (fail closed);
 /// - `replicas > 1` WITHOUT a distributed lease → `Unavailable`-style
 ///   fail-closed invoker (`cron_capable == false`, logged — a
-///   multi-replica cell must never elect cron leaders from memory);
+///   multi-replica cell must never elect cron leaders through the
+///   single-replica store);
 /// - `[[pods]]` configured → `HttpCronInvoker` over the same loopback
 ///   bases the file channel probes;
 /// - no pods → the unavailable placeholder fails loudly per trigger.
@@ -616,8 +621,20 @@ pub fn cron_deps(
     // shared holder with a distributed lease would make every replica
     // a leader (fail startup, never elect from a shared identity).
     validate_cron_holder(config)?;
+    let dir = config
+        .cron_state_dir
+        .clone()
+        .or_else(|| {
+            config
+                .fence_file
+                .as_deref()
+                .and_then(|f| std::path::Path::new(f).parent().map(|p| p.to_path_buf()))
+        })
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
     // B9: lease selection is decided before the replicas gate — a
-    // configured kubernetes lease makes multi-replica legal.
+    // configured kubernetes lease makes multi-replica legal. Without it
+    // the single-replica store keeps only the hold in memory; the fencing
+    // epoch is file-backed so a controller restart cannot restart it at 1.
     let (lease, lease_ttl, distributed): (
         std::sync::Arc<dyn crate::lease::LeaseStore>,
         chrono::Duration,
@@ -640,22 +657,16 @@ pub fn cron_deps(
                 true,
             )
         }
-        None => (
-            std::sync::Arc::new(crate::lease::MemoryLeaseStore::default()),
-            chrono::Duration::minutes(3),
-            false,
-        ),
+        None => {
+            let store = crate::lease::FileEpochLeaseStore::open(&dir)
+                .map_err(|e| format!("cron lease: {e}"))?;
+            (
+                std::sync::Arc::new(store),
+                chrono::Duration::minutes(3),
+                false,
+            )
+        }
     };
-    let dir = config
-        .cron_state_dir
-        .clone()
-        .or_else(|| {
-            config
-                .fence_file
-                .as_deref()
-                .and_then(|f| std::path::Path::new(f).parent().map(|p| p.to_path_buf()))
-        })
-        .unwrap_or_else(|| std::path::PathBuf::from("."));
     let log: Box<dyn crate::cron::TriggerLog> =
         Box::new(crate::cron::FileTriggerLog::open(&dir).map_err(|e| format!("cron log: {e}"))?);
     if config.replicas > 1 && !distributed {
@@ -663,7 +674,7 @@ pub fn cron_deps(
         // would elect every replica a leader and double-fire.
         tracing::error!(
             replicas = config.replicas,
-            "cron disabled: replicas>1 requires a distributed lease store (k8s Lease — B9); refusing to elect from memory"
+            "cron disabled: replicas>1 requires a distributed lease store (k8s Lease — B9); refusing to elect through the single-replica store"
         );
         return Ok((
             log,

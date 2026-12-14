@@ -22,7 +22,7 @@
 //! (`of.cell-controller` scope — `deriveClusterEventIngestScopedToken`).
 //! Production pod transport + k8s Lease are unverified here -- the binary uses
 //! `UnavailablePodChannel` (fails loud → PARTIAL, never fake APPLIED) and
-//! an in-memory lease (single replica).
+//! a single-replica lease with a durable fencing epoch.
 
 use cell_controller::controller::ReconcileOutcome;
 use cell_controller::cron::CronRunner;
@@ -535,7 +535,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // B9: lease chosen by cron_deps — `[cron_lease] type="kubernetes"`
     // → KubernetesLeaseStore (multi-replica legal); otherwise the
-    // memory lease ≡ always-leader for single-replica deployments.
+    // single-replica lease with a durable fencing epoch is the leader authority.
     let mut cron = CronRunner::new(
         cron_lease,
         config.cron_holder.clone(),
