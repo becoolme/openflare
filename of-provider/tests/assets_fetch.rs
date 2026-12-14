@@ -1236,6 +1236,52 @@ async fn headers_apply_to_not_modified() {
     assert!(names.contains("x-custom-foo-header"), "{names}");
 }
 
+/// A `_headers` value repeating `:a` against a 2,000-byte captured
+/// segment must not amplify the request: the oversize writes are
+/// skipped while building, later ordinary writes still apply, and
+/// the asset itself is served normally.
+#[tokio::test]
+async fn placeholder_amplified_headers_are_skipped_on_the_request_path() {
+    let segment = "a".repeat(2_000);
+    let long_path = format!("/{segment}");
+    let amplified = ":a".repeat(500);
+    let headers_text = format!(
+        "/:a\n  X-Big: {amplified}\n  Set-Cookie: {amplified}\n  Set-Cookie: a=b\n  X-After: ok\n"
+    );
+    let e = env(
+        &[
+            (long_path.as_str(), b"payload"),
+            ("/_headers", headers_text.as_bytes()),
+        ],
+        "none",
+        TENANT,
+    );
+    let url = format!("https://x{long_path}");
+    let res = fetch(&e.app, &e.digest, "GET", &url, &[]).await;
+    assert_eq!(res.status(), StatusCode::OK);
+    assert!(
+        res.headers().get("x-big").is_none(),
+        "amplified X-Big applied"
+    );
+    let cookies: Vec<_> = res
+        .headers()
+        .get_all("set-cookie")
+        .iter()
+        .map(|v| v.to_str().unwrap().to_string())
+        .collect();
+    assert_eq!(cookies, vec!["a=b".to_string()]);
+    assert_eq!(res.headers().get("x-after").unwrap(), "ok");
+    let names = res
+        .headers()
+        .get("x-open-compute-asset-header-names")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(!names.split(',').any(|n| n == "x-big"), "{names}");
+    assert!(names.split(',').any(|n| n == "set-cookie"), "{names}");
+    assert!(names.split(',').any(|n| n == "x-after"), "{names}");
+}
+
 // ---------------------------------------------------------------------------
 // assets.base_path — manifest mounted under a public URL prefix
 // ---------------------------------------------------------------------------

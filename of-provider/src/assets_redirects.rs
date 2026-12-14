@@ -23,6 +23,13 @@
 pub const MAX_STATIC_RULES: usize = 2_000;
 pub const MAX_DYNAMIC_RULES: usize = 100;
 pub const MAX_LINE_BYTES: usize = 1_000;
+/// Bound on a placeholder-expanded destination, enforced while the
+/// expansion is built. A destination repeating a short `:name` token
+/// against a long captured segment would otherwise allocate the full
+/// expanded `Location` (hundreds of kilobytes from a 1,000-byte line)
+/// on every matching request. A rule whose expansion exceeds this
+/// bound is skipped, like a rule whose destination is unusable.
+pub const MAX_EXPANDED_DESTINATION_BYTES: usize = 8 * 1024;
 /// Bound on the parsed rule file we are willing to read from the store.
 pub const MAX_FILE_BYTES: usize = 512 * 1024;
 
@@ -155,7 +162,13 @@ pub fn match_redirect(
         let Some(captures) = match_rule(rule, path) else {
             continue;
         };
-        let mut location = crate::assets::substitute_placeholders(&rule.destination, &captures);
+        let Some(mut location) = crate::assets::substitute_placeholders(
+            &rule.destination,
+            &captures,
+            MAX_EXPANDED_DESTINATION_BYTES,
+        ) else {
+            continue;
+        };
         if rule.status == 200 {
             let target = location.split(['?', '#']).next().unwrap_or("").to_string();
             if target.starts_with('/') {
@@ -453,6 +466,28 @@ mod tests {
             location(text, "/b/y", None),
             Some((302, "/dynamic".to_string()))
         );
+    }
+
+    #[test]
+    fn expanded_destination_is_capped() {
+        // A destination repeating a short token against a long
+        // captured segment expands far past the cap; the rule is
+        // skipped instead of allocating the expanded `Location`.
+        let amplified = format!("/x{}", ":a".repeat(100));
+        let text = format!("/:a {amplified} 302\n");
+        let path = format!("/{}", "a".repeat(2_000));
+        assert_eq!(match_redirect(&rules(&text), &path, None), None);
+        // A later matching rule with a usable destination still wins.
+        let text = format!("/:a {amplified} 302\n/:a /small 301\n");
+        assert_eq!(
+            location(&text, &path, None),
+            Some((301, "/small".to_string()))
+        );
+        // The same repeats against a short capture stay under the cap.
+        let text = format!("/:a {amplified} 302\n");
+        let (status, loc) = location(&text, "/abc", None).unwrap();
+        assert_eq!(status, 302);
+        assert_eq!(loc.len(), 2 + 3 * 100);
     }
 
     #[test]
