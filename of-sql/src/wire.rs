@@ -130,6 +130,13 @@ pub struct AppState {
     /// stalled pre-auth stream holds one of these slots, never a writer slot
     /// (the #544 rule for peer-controlled waits).
     pub transfer_permits: Arc<tokio::sync::Semaphore>,
+    /// Bounds concurrent pre-auth stats bodies (`POST /internal/stats`).
+    /// The body is buffered in memory up to `body_max` before the service
+    /// signature can be checked, so the number of admitted pre-auth reads
+    /// must be capped in count; see `STATS_PRE_AUTH_PERMITS`. Deliberately
+    /// separate from the writer `permits` (the #544 rule): a stalled
+    /// pre-auth body holds one of these slots, never a writer slot.
+    pub stats_permits: Arc<tokio::sync::Semaphore>,
 }
 
 /// State of one transfer job. `fingerprint` makes a jobId replay with
@@ -184,6 +191,7 @@ impl AppState {
             transfer_max_bytes: 256 * 1024 * 1024,
             transfer_spool,
             transfer_permits: Arc::new(tokio::sync::Semaphore::new(TRANSFER_IMPORT_PERMITS)),
+            stats_permits: Arc::new(tokio::sync::Semaphore::new(STATS_PRE_AUTH_PERMITS)),
         }
     }
 
@@ -214,6 +222,12 @@ impl AppState {
     /// Bound concurrent import-ingress streams (tests).
     pub fn with_transfer_permits(mut self, n: usize) -> Self {
         self.transfer_permits = Arc::new(tokio::sync::Semaphore::new(n));
+        self
+    }
+
+    /// Bound concurrent pre-auth stats bodies (tests).
+    pub fn with_stats_permits(mut self, n: usize) -> Self {
+        self.stats_permits = Arc::new(tokio::sync::Semaphore::new(n));
         self
     }
 
@@ -1231,6 +1245,15 @@ struct StatsRequest {
 }
 
 const STATS_MAX_IDS: usize = 500;
+/// Concurrent stats requests admitted to the pre-authentication body read
+/// and service-auth check. Stats collections are periodic control-plane
+/// operations, so a small pool is enough. Each admitted request may buffer
+/// at most `body_max` bytes (12 MiB by default) and is cut off at
+/// `body_read_timeout`, so pre-auth stats memory is bounded to
+/// `STATS_PRE_AUTH_PERMITS * body_max`. Like the transfer-ingress pool,
+/// this is not the writer pool: a stalled pre-auth body never occupies a
+/// writer slot.
+const STATS_PRE_AUTH_PERMITS: usize = 4;
 /// Overall wall-clock bound for one stats collection (issue #999). The
 /// handler holds a writer permit for the whole collection, so the bound
 /// (further shrunk by the configured transaction budget) is what stops a
@@ -1242,7 +1265,10 @@ const STATS_TOTAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// `POST /internal/stats` -- read-only size/shape for the D1 databases and
 /// queue metrics the control plane asked about. Same ServiceAuth model and
 /// body cap as the D1 endpoints. Per-resource failures are typed inside the
-/// response; one broken database never hides the rest.
+/// response; one broken database never hides the rest. Trust chain: drain
+/// slot -> Content-Length -> bounded pre-auth concurrency -> deadline-bounded
+/// body read -> service-to-service signature -> release of the pre-auth slot
+/// -> writer permit -> collection.
 async fn stats_handler(State(state): State<AppState>, request: axum::extract::Request) -> Response {
     let started = Instant::now();
     let label = "stats";
@@ -1253,6 +1279,19 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
+    };
+    // Drain tracking first, like the query surface: a graceful shutdown
+    // waits for this stats request instead of cutting it off between the
+    // body read and the collection.
+    let _inflight = match state.inflight.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return fail(
+                "unavailable",
+                StatusCode::SERVICE_UNAVAILABLE,
+                json!({"success": false, "error": "of-sql draining"}),
+            )
+        }
     };
     if let Some(cl) = request
         .headers()
@@ -1268,6 +1307,20 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
             );
         }
     }
+    // Bounded pre-authentication concurrency, taken before a single body byte
+    // is read: excess stats requests are refused rather than each buffering a
+    // body and spending HMAC work. The permit is released right after
+    // authentication; the writer permit below still bounds the collection.
+    let pre_auth = match state.stats_permits.clone().try_acquire_owned() {
+        Ok(p) => p,
+        Err(_) => {
+            return fail(
+                "rate_limited",
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"success": false, "error": "too many stats requests in progress"}),
+            )
+        }
+    };
     let method = request.method().clone();
     let path_query = request
         .uri()
@@ -1301,6 +1354,10 @@ async fn stats_handler(State(state): State<AppState>, request: axum::extract::Re
             );
         }
     }
+    // The peer is authenticated (or auth is not configured) and its body is
+    // buffered; the pre-auth slot is no longer needed. The writer permit
+    // below is a separate, later bound.
+    drop(pre_auth);
     let req: StatsRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(_) => {
