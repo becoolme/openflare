@@ -413,6 +413,7 @@ fn volume_restore_fixtures() {
         worker_id: String::new(),
         resource_key: "vol_01".into(),
         payload: serde_json::json!({}),
+        tenant_id: None,
         expires_at: Some(1_767_225_600),
     };
     let prepare_result = RestoreDoneResult {
