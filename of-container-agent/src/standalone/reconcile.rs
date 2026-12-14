@@ -58,6 +58,7 @@ use super::status::{
 };
 use super::tar::{self, TarFile};
 use super::volume_backup::{self, Archived, BackupRequest, BackupResult};
+use super::volume_restore::{self, RestoreRequest, RestoreResult, RestoreSuccess};
 use super::{Mode, RunnerConfig, ASSIGNMENT_FILE, IPAM_FILE, STATUS_FILE};
 use crate::firewall::standalone::{FirewallApi, FirewallNetwork};
 
@@ -438,6 +439,10 @@ pub struct Runner<D, F, P> {
     /// In-flight volume backups by op id. A `stopContainer` job holds its
     /// container: reconcile neither supervises nor rolls it.
     backups: BTreeMap<String, BackupJob>,
+    /// In-flight staged volume restores by op id. Apply jobs hold their
+    /// container even though desired state is already stopped, so a flipped
+    /// assignment cannot start a writer while the swap is in flight.
+    restores: BTreeMap<String, RestoreJob>,
     /// In-flight mediated exec jobs by op id.
     execs: BTreeMap<String, ExecJob>,
     /// Helper containers whose removal failed; retried by the sweep.
@@ -502,6 +507,14 @@ struct BackupJob {
     handle: tokio::task::JoinHandle<Result<Archived, (String, String)>>,
 }
 
+struct RestoreJob {
+    key: Key,
+    request: RestoreRequest,
+    deadline: Instant,
+    started: Instant,
+    handle: tokio::task::JoinHandle<Result<RestoreSuccess, (String, String)>>,
+}
+
 fn unix_now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -542,6 +555,7 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             purged_volumes: BTreeSet::new(),
             adopted: false,
             backups: BTreeMap::new(),
+            restores: BTreeMap::new(),
             execs: BTreeMap::new(),
             backup_helper_cleanup: BTreeSet::new(),
             backup_helper_sweep_at: None,
@@ -1091,6 +1105,10 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     /// A backup holding this container is running (see [`BackupJob::hold`]).
     fn held(&self, key: &Key) -> bool {
         self.backups.values().any(|job| job.hold && &job.key == key)
+            || self
+                .restores
+                .values()
+                .any(|job| job.request.phase == "apply" && &job.key == key)
     }
 
     fn assignment_stopped(&self, key: &Key) -> bool {
@@ -2234,6 +2252,12 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 tracing::warn!(volume = %name, "purge skipped: volume backup in flight");
                 continue;
             }
+            if self.restores.values().any(|job| {
+                volume_restore::target_volume_name(&job.request) == name
+            }) {
+                tracing::warn!(volume = %name, "purge skipped: volume restore is in flight");
+                continue;
+            }
             match self.docker.remove_volume(&name).await {
                 Ok(()) => {
                     self.purged_volumes.insert((name, deletion.revision));
@@ -2644,6 +2668,16 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         let key: Key = (request.tenant.clone(), request.container_id.clone());
         if self.backups.values().any(|job| job.key == key) {
             // One backup per container at a time; this one waits.
+            return;
+        }
+        if self
+            .restores
+            .values()
+            .any(|job| job.key == key && job.request.phase == "apply")
+        {
+            // A backup may look consistency-safe while its container is
+            // stopped, but an apply can be copying rollback/stage bytes below
+            // it. Never read a volume while its restore swap is in flight.
             return;
         }
         let volume = naming::volume_name(&request.tenant, &request.volume_id);

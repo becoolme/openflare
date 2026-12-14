@@ -1283,6 +1283,13 @@ impl CellController {
         }
     }
 
+    /// Restore support is proven by the co-located runner marker, which can
+    /// appear after this controller starts. The reconcile loop refreshes this
+    /// one bit instead of freezing a false negative into every later ACK.
+    pub fn set_container_volume_restore_capability(&mut self, enabled: bool) {
+        self.deps.capabilities.container_volume_restore = enabled;
+    }
+
     /// Apply a rendered NetworkPolicy manifest through
     /// [`ManifestApplier`]. Idempotent per content: an identical
     /// re-render produces zero applier calls. A failed apply is

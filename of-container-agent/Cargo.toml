@@ -27,6 +27,8 @@ of-container-gateway = { path = "../of-container-gateway", default-features = fa
 libc = "0.2"
 age = "0.11"
 zstd = "0.13"
+tar = { version = "0.4.46", default-features = false }
+chrono = "0.4.45"
 
 [[bin]]
 name = "of-container-agent"

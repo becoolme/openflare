@@ -22,6 +22,20 @@ pub struct Listed {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeInfo {
+    pub labels: BTreeMap<String, String>,
+    pub driver: String,
+}
+
+/// A container Docker reports as using a volume. `running` is Docker's own
+/// state at list time; restore treats any running use as a writer conflict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeUse {
+    pub name: String,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inspected {
     pub running: bool,
     pub exit_code: i64,
@@ -130,6 +144,37 @@ pub trait DockerApi: Send {
     /// Names of runner-owned volumes.
     async fn list_volumes(&mut self) -> io::Result<Vec<String>>;
     async fn put_archive(&mut self, name: &str, path: &str, tar: Vec<u8>) -> io::Result<()>;
+    /// Streaming variant for large restore payload tars. Implementations must
+    /// not require the archive to fit in memory.
+    async fn put_archive_file(
+        &mut self,
+        name: &str,
+        path: &str,
+        tar: &std::path::Path,
+    ) -> io::Result<()> {
+        let _ = (name, path, tar);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "archive file put not supported",
+        ))
+    }
+    /// Detailed volume shape; `Ok(None)` = no such volume.
+    async fn volume_info(&mut self, name: &str) -> io::Result<Option<VolumeInfo>> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "volume info not supported",
+        ))
+    }
+    /// Containers Docker associates with `volume`, across ownership labels.
+    /// Restore uses this as a writer-exclusion check, never as a cleanup list.
+    async fn volume_containers(&mut self, volume: &str) -> io::Result<Vec<VolumeUse>> {
+        let _ = volume;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "volume use list not supported",
+        ))
+    }
     /// One stats sample; a missing container is `Ok(None)`.
     async fn stats(&mut self, name: &str) -> io::Result<Option<RawStats>>;
     /// Raw `GET /containers/{name}/logs` body (stdout+stderr, timestamps,
@@ -653,6 +698,10 @@ impl DockerApi for RealDocker {
     }
 
     async fn volume_labels(&mut self, name: &str) -> io::Result<Option<BTreeMap<String, String>>> {
+        Ok(self.volume_info(name).await?.map(|info| info.labels))
+    }
+
+    async fn volume_info(&mut self, name: &str) -> io::Result<Option<VolumeInfo>> {
         let (status, body) = self
             .call("GET", &format!("/volumes/{}", enc(name)), None)
             .await?;
@@ -662,8 +711,14 @@ impl DockerApi for RealDocker {
             _ => return Err(status_error("volume inspect", status)),
         }
         let value = parse(&body, "volume inspect")?;
-        Ok(Some(
-            value
+        if value.get("Name").and_then(Value::as_str) != Some(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker volume inspect name mismatch",
+            ));
+        }
+        Ok(Some(VolumeInfo {
+            labels: value
                 .get("Labels")
                 .and_then(Value::as_object)
                 .map(|labels| {
@@ -673,7 +728,87 @@ impl DockerApi for RealDocker {
                         .collect()
                 })
                 .unwrap_or_default(),
-        ))
+            driver: value
+                .get("Driver")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }))
+    }
+
+    async fn volume_containers(&mut self, volume: &str) -> io::Result<Vec<VolumeUse>> {
+        let filter = json!({ "volume": [volume] });
+        let path = format!(
+            "/containers/json?all=1&filters={}",
+            percent_encode(filter.to_string().as_bytes())
+        );
+        let (status, body) = self.call("GET", &path, None).await?;
+        if status != 200 {
+            return Err(status_error("volume container list", status));
+        }
+        let value = parse(&body, "volume container list")?;
+        let items = value.as_array().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker volume container list was not an array",
+            )
+        })?;
+        let mut out = Vec::new();
+        for item in items {
+            // Newer Docker versions include Mounts in the list response. When
+            // present, re-check the exact volume name client-side; when absent,
+            // keep the filtered row as conservative evidence rather than
+            // accidentally dropping a writer.
+            if let Some(mounts) = item.get("Mounts").and_then(Value::as_array) {
+                let exact = mounts.iter().any(|mount| {
+                    mount.get("Type").and_then(Value::as_str) == Some("volume")
+                        && mount.get("Name").and_then(Value::as_str) == Some(volume)
+                });
+                if !exact {
+                    continue;
+                }
+            }
+            let name = item
+                .get("Names")
+                .and_then(Value::as_array)
+                .and_then(|names| names.first())
+                .and_then(Value::as_str)
+                .map(|name| name.trim_start_matches('/').to_string())
+                .unwrap_or_else(|| {
+                    item.get("Id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(12)
+                        .collect()
+                });
+            out.push(VolumeUse {
+                name,
+                running: item.get("State").and_then(Value::as_str) == Some("running"),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn put_archive_file(
+        &mut self,
+        name: &str,
+        path: &str,
+        tar: &std::path::Path,
+    ) -> io::Result<()> {
+        let status = self
+            .control
+            .stream_put_file(
+                &format!("/containers/{}/archive?path={}", enc(name), enc(path)),
+                tar,
+                "application/x-tar",
+                Duration::from_secs(300),
+            )
+            .await?;
+        if status != 200 {
+            return Err(status_error("archive put", status));
+        }
+        Ok(())
     }
 
     async fn archive_to(
@@ -1098,6 +1233,52 @@ pub mod mock {
         ) -> io::Result<Option<BTreeMap<String, String>>> {
             Ok(self.state().volumes.get(name).cloned())
         }
+        async fn volume_info(&mut self, name: &str) -> io::Result<Option<VolumeInfo>> {
+            Ok(self.state().volumes.get(name).map(|labels| VolumeInfo {
+                labels: labels.clone(),
+                driver: "local".into(),
+            }))
+        }
+
+        async fn volume_containers(&mut self, volume: &str) -> io::Result<Vec<VolumeUse>> {
+            Ok(self
+                .state()
+                .containers
+                .iter()
+                .filter(|(_, container)| {
+                    container.body["HostConfig"]["Mounts"]
+                        .as_array()
+                        .is_some_and(|mounts| {
+                            mounts.iter().any(|mount| {
+                                mount["Type"].as_str() == Some("volume")
+                                    && mount["Source"].as_str() == Some(volume)
+                            })
+                        })
+                })
+                .map(|(name, container)| VolumeUse {
+                    name: name.clone(),
+                    running: container.running,
+                })
+                .collect())
+        }
+
+        async fn put_archive_file(
+            &mut self,
+            name: &str,
+            path: &str,
+            tar: &std::path::Path,
+        ) -> io::Result<()> {
+            self.log(format!("archive-file {name} {path}"));
+            let bytes = std::fs::read(tar)?;
+            let mut state = self.state();
+            let container = state
+                .containers
+                .get_mut(name)
+                .ok_or_else(|| io::Error::other("no such container"))?;
+            container.archives.push((path.to_string(), bytes));
+            Ok(())
+        }
+
         async fn archive_to(
             &mut self,
             name: &str,

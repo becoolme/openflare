@@ -37,6 +37,7 @@ pub mod status;
 pub mod tar;
 pub mod usage;
 pub mod volume_backup;
+pub mod volume_restore;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -65,6 +66,10 @@ pub struct RunnerConfig {
     /// Directory holding cell-controller's `render-inputs.json` and
     /// `container-registry-credentials.json`.
     pub render_inputs_dir: PathBuf,
+    /// Operator-provisioned age restore identities, one 0600 file per
+    /// recipient public key. `None` means this runner cannot decrypt restore
+    /// archives: it must not advertise `restore-runner.json`.
+    pub restore_identity_dir: Option<PathBuf>,
     pub runtime_dir: PathBuf,
     pub docker_socket: PathBuf,
     /// Group (of-host) granted access to the per-port socket dirs.
@@ -147,6 +152,11 @@ impl RunnerConfig {
             self.public_tcp_status_file
                 .as_ref()
                 .map(|file| ("public tcp status file", file)),
+        )
+        .chain(
+            self.restore_identity_dir
+                .as_ref()
+                .map(|dir| ("restore identity dir", dir)),
         ) {
             if !path.is_absolute() {
                 return Err(format!("{label} must be absolute"));
@@ -211,6 +221,15 @@ async fn serve<F: FirewallApi>(
     if let Err(error) = volume_backup::write_marker(&config.standalone_dir) {
         tracing::warn!(%error, "volume backup support marker not written");
     }
+    // The restore marker means both halves are actually available here: the
+    // code path and an operator-provisioned identity directory. Without the
+    // directory the controller must keep the capability off rather than
+    // accepting archives this runner can never decrypt.
+    if config.restore_identity_dir.is_some() {
+        if let Err(error) = volume_restore::write_marker(&config.standalone_dir) {
+            tracing::warn!(%error, "volume restore support marker not written");
+        }
+    }
     if let Err(error) = exec::write_marker(&config.standalone_dir) {
         tracing::warn!(%error, "container exec support marker not written");
     }
@@ -219,6 +238,7 @@ async fn serve<F: FirewallApi>(
     loop {
         runner.tick(Instant::now()).await;
         runner.tick_backups(Instant::now()).await;
+        runner.tick_restores(Instant::now()).await;
         runner.tick_execs(Instant::now()).await;
         tokio::select! {
             _ = &mut shutdown => return Ok(()),
@@ -235,6 +255,7 @@ pub mod tests {
         RunnerConfig {
             standalone_dir: "/var/lib/openflare/standalone".into(),
             render_inputs_dir: "/var/lib/openflare/inputs".into(),
+            restore_identity_dir: None,
             runtime_dir: "/run/openflare/containers".into(),
             docker_socket: "/var/run/docker.sock".into(),
             socket_gid: None,

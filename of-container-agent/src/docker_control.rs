@@ -636,6 +636,64 @@ impl DockerControl {
             .await
     }
 
+    /// `PUT` a potentially large local file with an exact content length,
+    /// then parse the bounded response. `idle` bounds every individual file
+    /// read/socket write/read rather than the total size, so restoring a large
+    /// volume does not hit a fixed total timeout merely because it is big.
+    pub(crate) async fn stream_put_file(
+        &mut self,
+        path: &str,
+        file_path: &std::path::Path,
+        content_type: &str,
+        idle: Duration,
+    ) -> io::Result<u16> {
+        const CHUNK: usize = 64 * 1024;
+        let mut file = tokio::fs::File::open(file_path).await?;
+        let len = file.metadata().await?.len();
+        let connect = UnixStream::connect(&self.upstream_path);
+        let mut stream = match tokio::time::timeout(self.connect_timeout, connect).await {
+            Ok(result) => result?,
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out connecting to Docker control socket",
+                ));
+            }
+        };
+        let request = format!(
+            "PUT {path} HTTP/1.1\r\nHost: docker\r\nUser-Agent: of-container-agent\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {len}\r\n\r\n"
+        );
+        let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "Docker upload stalled");
+        tokio::time::timeout(idle, stream.write_all(request.as_bytes()))
+            .await
+            .map_err(|_| timed_out())??;
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let read = tokio::time::timeout(idle, file.read(&mut buf))
+                .await
+                .map_err(|_| timed_out())??;
+            if read == 0 {
+                break;
+            }
+            tokio::time::timeout(idle, stream.write_all(&buf[..read]))
+                .await
+                .map_err(|_| timed_out())??;
+        }
+        let mut wire = Vec::new();
+        let mut limited = stream.take((MAX_CONTROL_RESPONSE_BYTES + 1) as u64);
+        let read = tokio::time::timeout(idle, limited.read_to_end(&mut wire))
+            .await
+            .map_err(|_| timed_out())??;
+        if read > MAX_CONTROL_RESPONSE_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker upload response exceeded bounded size",
+            ));
+        }
+        let (status, _) = parse_response(&wire)?;
+        Ok(status)
+    }
+
     /// `GET` whose 200 body is forwarded, de-framed, to `tx` in bounded
     /// chunks (the bounded channel is the back-pressure). The response head
     /// and any non-200 body stay bounded. `idle` limits every single read, so

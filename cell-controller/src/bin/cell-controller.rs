@@ -294,6 +294,45 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             );
         }
     }
+    // Container volume restores: a separate destructive-action opt-in. The
+    // controller downloads and digest-checks the object, while the co-located
+    // runner owns decryption, staging and apply. Unlike backups the ACK bit
+    // additionally waits for the runner marker; the reconcile loop refreshes
+    // it because either process can start first.
+    let volume_restore_exec: Option<
+        std::sync::Arc<cell_controller::volume_restore::VolumeRestoreExecutor>,
+    > = match config.standalone.as_ref().filter(|s| s.volume_restore) {
+        Some(standalone) => {
+            let token = std::fs::read_to_string(&config.token_file)
+                .expect("token_file unreadable")
+                .trim()
+                .to_string();
+            cell_controller::volume_restore::RestorePlane::new(
+                &config.control_plane_url,
+                &config.cell_id,
+                token,
+                std::time::Duration::from_secs(30),
+                std::time::Duration::from_secs(6 * 3600),
+            )
+            .and_then(|plane| {
+                cell_controller::volume_restore::VolumeRestoreExecutor::new(
+                    &standalone.dir,
+                    std::sync::Arc::new(plane),
+                )
+            })
+            .map(std::sync::Arc::new)
+            .map_err(|e| tracing::error!(%e, "volume restore executor init failed — capability off"))
+            .ok()
+        }
+        None => None,
+    };
+    if let Some(exec) = &volume_restore_exec {
+        if !exec.runner_ready() {
+            tracing::warn!(
+                "volume restores enabled but the runner has not advertised support yet; capability stays off"
+            );
+        }
+    }
     // Mediated read-only container exec: opt-in per cell because the runner
     // must advertise the fixed-template command support. No plane network
     // channel is needed — the bounded result rides the normal cell-op ack.
@@ -455,9 +494,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         browser_run: browser_run_exec.is_some(),
         container_volume_backup: volume_backup_exec.is_some(),
         container_stopped_volume_archive: volume_backup_exec.is_some(),
-        // Protocol-only in this generation: no executor may claim restore
-        // support until the runner implementation and its opt-in land.
-        container_volume_restore: false,
+        container_volume_restore: volume_restore_exec
+            .as_ref()
+            .is_some_and(|exec| exec.runner_ready()),
         container_exec: container_exec_exec.is_some(),
     };
     let mut controller = cell_controller::prod::build_controller(
@@ -685,6 +724,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         || storage_purge_exec.is_some()
         || browser_run_exec.is_some()
         || volume_backup_exec.is_some()
+        || volume_restore_exec.is_some()
         || container_exec_exec.is_some()
     {
         let cp = config.control_plane_url.clone();
@@ -714,7 +754,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let cronrun_holder = config.cron_holder.clone();
         let cronrun_ttl = cron_lease_ttl;
         let cronrun_lease = cronrun_lease.clone();
+        let volume_restore_exec_ops = volume_restore_exec.clone();
         tokio::spawn(async move {
+            let volume_restore_exec = volume_restore_exec_ops;
             let mut executed = match &dedup_path {
                 Some(p) => cell_controller::wfops::ExecutedSet::load(p.clone()),
                 None => {
@@ -831,6 +873,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && r2_exec.is_none()
                 && browser_run_exec.is_none()
                 && volume_backup_exec.is_none()
+                && volume_restore_exec.is_none()
                 && container_exec_exec.is_none()
             {
                 tracing::error!("no executor wired — cell-ops channel disabled");
@@ -884,6 +927,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cronrun_exec.as_ref(),
                     browser_run_exec.as_deref(),
                     volume_backup_exec.as_deref(),
+                    volume_restore_exec.as_deref(),
                     container_exec_exec.as_deref(),
                     &mut seen,
                     &mut executed,
@@ -1347,6 +1391,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     tracing::warn!(error = %e, "render-inputs pull failed — previous file kept")
                 }
             }
+        }
+        if let Some(exec) = &volume_restore_exec {
+            controller.set_container_volume_restore_capability(exec.runner_ready());
         }
         match controller.reconcile_once(now).await {
             ReconcileOutcome::Applied { revision, .. } => {
