@@ -1527,11 +1527,11 @@ impl RusqliteEngine {
                 let mut rows: Vec<serde_json::Value> = Vec::new();
                 while let Some(row) = rows_cur.next().map_err(EngineError::Sqlite)? {
                     let mut r = Vec::with_capacity(cols.len());
-                    // Serialized headroom left for this row. BLOBs are
-                    // charged their exact expanded width below before
-                    // `value_to_json` builds the per-byte array, so a
-                    // large BLOB can never be amplified past the
-                    // statement budget on its way to the same check.
+                    // Serialized headroom left for this row. Wide TEXT
+                    // and BLOB values are charged their exact expanded
+                    // width below before `value_to_json` clones them, so
+                    // repeated large columns cannot be amplified past the
+                    // statement budget on their way to the same check.
                     let mut remaining = stmt_limit.saturating_sub(result_bytes);
                     for i in 0..cols.len() {
                         let (value, charged) = value_to_json(row.get_ref(i)?, remaining)?;
@@ -2916,17 +2916,60 @@ fn blob_json_width(bytes: &[u8]) -> usize {
     width
 }
 
+/// Width contributed by one byte of valid UTF-8 JSON string content.
+/// serde_json uses the short escapes for backspace, tab, line feed,
+/// form feed, carriage return, quote and backslash; the other C0
+/// controls are emitted as `\u00xx` (six bytes). Non-ASCII UTF-8
+/// bytes are written unchanged.
+fn json_string_byte_width(byte: u8) -> usize {
+    match byte {
+        0x08 | b'\t' | b'\n' | 0x0c | b'\r' | b'"' | b'\\' => 2,
+        0x00..=0x1f => 6,
+        _ => 1,
+    }
+}
+
+fn json_string_run_width(bytes: &[u8]) -> usize {
+    bytes.iter().map(|byte| json_string_byte_width(*byte)).sum()
+}
+
+/// Exact serialized width of TEXT after the wire's lossy UTF-8
+/// conversion, including the surrounding quotes. Valid input is emitted
+/// byte-for-byte apart from JSON escapes; malformed sequences are
+/// replaced with U+FFFD using the same `Utf8Error` segmentation as
+/// `String::from_utf8_lossy`. Computing this from the raw bytes avoids
+/// cloning a wide value only to reject it after the row is serialized.
+fn text_json_width(bytes: &[u8]) -> usize {
+    let mut width = 2usize;
+    let mut rest = bytes;
+    loop {
+        match std::str::from_utf8(rest) {
+            Ok(valid) => {
+                width += json_string_run_width(valid.as_bytes());
+                return width;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                width += json_string_run_width(&rest[..valid_up_to]);
+                // U+FFFD is three UTF-8 bytes and is not JSON-escaped.
+                width += 3;
+                let invalid_len = err.error_len().unwrap_or(rest.len() - valid_up_to);
+                rest = &rest[valid_up_to + invalid_len..];
+            }
+        }
+    }
+}
+
 /// Convert one SQLite value into its wire JSON shape.
 ///
 /// `budget` is the serialized headroom left for the rest of the row.
-/// A BLOB expands to one JSON number per byte, so its exact expanded
-/// width is checked against `budget` *before* the array is materialized:
-/// a 32 MiB BLOB would otherwise build ~33.5 million
-/// `serde_json::Value` numbers (hundreds of megabytes of heap) only to
-/// be rejected by the serialized-size check afterwards. The returned
-/// `usize` is the width already charged against `budget` (zero for
-/// non-BLOB values, whose exact serialized length is counted after the
-/// row is built).
+/// TEXT and BLOB widths are checked against `budget` *before* their
+/// values are materialized: one SQL value can be nearly 32 MiB and one
+/// row can repeat it up to SQLite's column limit, so cloning first
+/// would amplify the process heap far past the serialized-size check.
+/// The returned `usize` is the width already charged against `budget`
+/// (zero for numbers and NULL, whose exact serialized length is counted
+/// after the row is built).
 fn value_to_json(
     v: rusqlite::types::ValueRef,
     budget: usize,
@@ -2935,7 +2978,16 @@ fn value_to_json(
         rusqlite::types::ValueRef::Null => (serde_json::Value::Null, 0),
         rusqlite::types::ValueRef::Integer(i) => (serde_json::json!(i), 0),
         rusqlite::types::ValueRef::Real(f) => (serde_json::json!(f), 0),
-        rusqlite::types::ValueRef::Text(t) => (serde_json::json!(String::from_utf8_lossy(t)), 0),
+        rusqlite::types::ValueRef::Text(t) => {
+            let width = text_json_width(t);
+            if width > budget {
+                return Err(EngineError::Message(D1_RESULT_TOO_LARGE.into()));
+            }
+            (
+                serde_json::Value::String(String::from_utf8_lossy(t).into_owned()),
+                width,
+            )
+        }
         rusqlite::types::ValueRef::Blob(b) => {
             // miniflare convertRows: BLOB -> byte array
             let width = blob_json_width(b);
@@ -3940,6 +3992,80 @@ mod memory_pragma_tests {
         }
         let e = RusqliteEngine::open_immutable(&path, "db", 1, 1).unwrap();
         assert_memory_pragmas(&e);
+    }
+}
+
+#[cfg(test)]
+mod text_budget_tests {
+    use super::*;
+
+    #[test]
+    fn text_width_matches_serialized_lossy_text() {
+        assert_eq!(text_json_width(b""), 2);
+        assert_eq!(text_json_width(b"abc"), 5);
+        assert_eq!(text_json_width(b"a\nb"), 6);
+        assert_eq!(text_json_width(b"\0"), 8);
+        assert_eq!(text_json_width(b"\xff"), 5);
+
+        let cases: [&[u8]; 13] = [
+            b"plain",
+            b"quote\"slash\\",
+            b"\t\n\r\x08\x0c",
+            b"\x00\x01\x1f",
+            "\u{2603}".as_bytes(),
+            b"\xff",
+            b"\xff\xff",
+            b"\xf0\x9f",
+            b"\xf0\x9fabc",
+            b"\xe2\x82",
+            b"\xed\xa0\x80",
+            b"\xf0(\x8c\xbc",
+            b"valid\xffthen\xf0\x9fend",
+        ];
+        for bytes in cases {
+            let expected = serde_json::to_string(&String::from_utf8_lossy(bytes))
+                .unwrap()
+                .len();
+            assert_eq!(text_json_width(bytes), expected, "{bytes:?}");
+        }
+    }
+
+    #[test]
+    fn text_over_budget_is_rejected_before_cloning() {
+        let text = vec![b'a'; 1024];
+        let err = value_to_json(rusqlite::types::ValueRef::Text(&text), 10).unwrap_err();
+        assert_eq!(err.wire_message(), D1_RESULT_TOO_LARGE);
+    }
+
+    #[test]
+    fn text_escape_expansion_counts_against_budget() {
+        // Four NUL bytes are only four raw bytes, but serialize as four
+        // six-byte unicode escapes. A budget that fits the raw string must
+        // still reject the expanded JSON width before cloning it.
+        let text = [0u8; 4];
+        let err =
+            value_to_json(rusqlite::types::ValueRef::Text(&text), text.len() + 2).unwrap_err();
+        assert_eq!(err.wire_message(), D1_RESULT_TOO_LARGE);
+    }
+
+    #[test]
+    fn text_within_budget_is_charged_its_projected_width() {
+        let text = b"a\nb";
+        let width = text_json_width(text);
+        let (value, charged) = value_to_json(rusqlite::types::ValueRef::Text(text), width).unwrap();
+        assert_eq!(value, serde_json::json!("a\nb"));
+        assert_eq!(serde_json::to_vec(&value).unwrap().len(), width);
+        assert_eq!(charged, width);
+    }
+
+    #[test]
+    fn malformed_text_uses_the_same_lossy_value_it_measured() {
+        let text = b"bad\xff\xf0\x9fend";
+        let width = text_json_width(text);
+        let (value, charged) = value_to_json(rusqlite::types::ValueRef::Text(text), width).unwrap();
+        assert_eq!(value, serde_json::json!("bad\u{fffd}\u{fffd}end"));
+        assert_eq!(serde_json::to_vec(&value).unwrap().len(), width);
+        assert_eq!(charged, width);
     }
 }
 
