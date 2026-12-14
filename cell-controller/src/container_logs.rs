@@ -6,7 +6,7 @@
 //! [`LogRecord`] with worker id `ctr:<containerId>`, a per-instance
 //! contiguous `seq`, and a boot id that pairs the instance name with the
 //! Docker container id. This shipper tails those spools and pushes new
-//! records through the same plane endpoint and [`LogSink`] Workers use -
+//! records through the same plane endpoint that [`LogSink`] Workers use,
 //! so the plane's `(cell, worker, boot, seq)` dedupe makes any re-push
 //! (controller restart, retry) idempotent without confusing a later
 //! container that reuses the same instance name for the one that wrote the
@@ -515,6 +515,60 @@ mod tests {
         assert_eq!(
             *sink.pushes.lock().unwrap(),
             vec![(first, vec![1, 2]), (second, vec![1])]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_boot_failure_resumes_from_each_boots_own_ack() {
+        struct FailSecondPush {
+            inner: Sink,
+            calls: Arc<Mutex<usize>>,
+        }
+
+        #[async_trait]
+        impl LogSink for FailSecondPush {
+            async fn push(&self, batch: &PushBatch<'_>) -> Result<crate::logs::PushAck, String> {
+                let call = {
+                    let mut calls = self.calls.lock().unwrap();
+                    *calls += 1;
+                    *calls
+                };
+                if call == 2 {
+                    return Err("down".into());
+                }
+                self.inner.push(batch).await
+            }
+        }
+
+        let (root, logs) = setup();
+        let name = "ofc-aaaa-bbbb-r0-g1";
+        let first = boot(name, 'a');
+        let second = boot(name, 'b');
+        let body = [
+            line_with_boot(1, "old", &first),
+            line_with_boot(1, "new", &second),
+        ]
+        .concat();
+        std::fs::write(logs.join(format!("{name}{SPOOL_SUFFIX}")), body).unwrap();
+        let inner = Sink::default();
+        let sink = FailSecondPush {
+            inner: inner.clone(),
+            calls: Arc::default(),
+        };
+        let mut shipper = ContainerLogShipper::new(root.path(), sink);
+        let t0 = Instant::now();
+        assert!(shipper.tick(t0).await.failed);
+        assert_eq!(
+            *inner.pushes.lock().unwrap(),
+            vec![(first.clone(), vec![1])]
+        );
+
+        // The retry must not re-push the first boot's acknowledged row, and
+        // must not use that boot's ack to hide the replacement boot's seq 1.
+        assert_eq!(shipper.tick(t0 + BACKOFF_BASE).await.shipped, 1);
+        assert_eq!(
+            *inner.pushes.lock().unwrap(),
+            vec![(first, vec![1]), (second, vec![1])]
         );
     }
 

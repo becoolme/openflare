@@ -1673,19 +1673,19 @@ pub mod mock {
 
         async fn logs(
             &mut self,
-            name: &str,
+            id: &str,
             _since_ns: u64,
             _tail: usize,
         ) -> io::Result<Option<Vec<u8>>> {
             let mut state = self.state();
-            state.log_requests.push(name.to_string());
-            let key = if state.containers.contains_key(name) {
-                name.to_string()
+            state.log_requests.push(id.to_string());
+            let key = if state.containers.contains_key(id) {
+                id.to_string()
             } else {
                 let Some((key, _)) = state
                     .containers
                     .iter()
-                    .find(|(_, container)| container.id == name)
+                    .find(|(_, container)| container.id == id)
                 else {
                     return Ok(None);
                 };

@@ -1,7 +1,7 @@
 //! Standalone container log collection.
 //!
 //! cell-controller has no Docker socket, so the runner (which does) reads
-//! each instance's stdout/stderr through `GET /containers/{name}/logs` and
+//! each instance's stdout/stderr through `GET /containers/{id}/logs` and
 //! appends redacted, size-bounded records to a per-instance NDJSON spool in
 //! `<standalone_dir>/logs/`. cell-controller tails the spool and ships it
 //! to the plane log pipeline Workers already use (worker id
@@ -1318,6 +1318,10 @@ mod tests {
             naming::LABEL_TENANT: "t1",
             naming::LABEL_CONTAINER: "c1",
         }});
+        let spool = standalone
+            .path()
+            .join(LOGS_DIR)
+            .join(format!("{name}{SPOOL_SUFFIX}"));
         docker_api.create(name, &body).await.unwrap();
         docker
             .state()
@@ -1325,16 +1329,29 @@ mod tests {
             .insert(name.into(), frame(1, &format!("{T0} first\n")));
         let mut collector = Collector::new(docker.clone(), standalone.path(), inputs.path());
         collector.tick(Instant::now()).await;
+        let first: SpoolRecord = serde_json::from_str(
+            std::fs::read_to_string(&spool)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first.seq, 1);
 
-        // Docker may hand the same deterministic name out again for a later
-        // create, but never the same container id.
+        // The failure mode is a runner restart followed by a create that
+        // reuses the deterministic instance name after the old spool aged
+        // out. The replacement collector therefore starts with no cursor.
         docker_api.remove(name).await.unwrap();
+        std::fs::remove_file(&spool).unwrap();
+        drop(collector);
         docker_api.create(name, &body).await.unwrap();
         docker
             .state()
             .logs
             .insert(name.into(), frame(1, &format!("{T1} second\n")));
         let second_id = docker.state().containers[name].id.clone();
+        let mut collector = Collector::new(docker.clone(), standalone.path(), inputs.path());
         collector.tick(Instant::now()).await;
         assert_eq!(
             docker.state().log_requests.last().map(String::as_str),
@@ -1342,22 +1359,30 @@ mod tests {
             "the replacement must be read by Docker id, not by its reused name"
         );
 
-        let spool = standalone
-            .path()
-            .join(LOGS_DIR)
-            .join(format!("{name}{SPOOL_SUFFIX}"));
-        let records: Vec<SpoolRecord> = std::fs::read_to_string(&spool)
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
-        assert_eq!(records.len(), 2);
-        let first = records[0].boot_id.as_deref().unwrap();
-        let second = records[1].boot_id.as_deref().unwrap();
-        assert_ne!(first, second);
-        assert!(first.starts_with(name));
-        assert!(second.starts_with(name));
-        assert_eq!(records[1].seq, 2);
+        let second: SpoolRecord = serde_json::from_str(
+            std::fs::read_to_string(&spool)
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        let first_boot = first.boot_id.as_deref().unwrap();
+        let second_boot = second.boot_id.as_deref().unwrap();
+        assert_eq!(second.seq, 1);
+        assert_ne!(first_boot, second_boot);
+        assert!(first_boot.starts_with(name));
+        assert!(second_boot.starts_with(name));
+
+        // Model the plane's persistent conflict key: the restarted sequence
+        // is a fresh row, not a duplicate of the previous container's row.
+        let mut stored = std::collections::BTreeMap::new();
+        stored.insert((first_boot.to_string(), first.seq), "first");
+        assert_eq!(
+            stored.insert((second_boot.to_string(), second.seq), "second"),
+            None
+        );
+        assert_eq!(stored.len(), 2);
     }
 
     #[test]
