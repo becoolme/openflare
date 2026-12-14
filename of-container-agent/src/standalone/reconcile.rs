@@ -3983,6 +3983,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stopped_container_does_not_treat_stale_backoff_as_stop_proof() {
+        let mut h = Harness::new();
+        let mut spec = with_volume(container("c1", "d1"));
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let name = live_containers(&h, "c1")[0].clone();
+
+        // The process exits and supervision puts the instance into backoff.
+        h.docker.state().containers.get_mut(&name).unwrap().running = false;
+        h.tick(Duration::ZERO).await;
+        // Docker then applies the restart but reports an ambiguous error. The
+        // in-memory state remains Backoff even though the writer is running.
+        h.docker.state().start_errors_after_start = true;
+        h.tick(Duration::from_secs(1)).await;
+        assert_eq!(running_containers(&h, "c1"), 1);
+        let key = ("t1".to_string(), "c1".to_string());
+        assert_eq!(
+            h.runner.containers[&key].instances[0].state,
+            InstanceState::Backoff
+        );
+
+        h.docker.state().fail_stop = true;
+        h.docker.state().fail_remove = true;
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+
+        let entry = &status_json(&h)["containers"][0];
+        assert!(entry.get("verifiedStopped").is_none(), "{entry}");
+        assert!(entry.get("stopped").is_none(), "{entry}");
+        assert_eq!(entry["instances"].as_array().unwrap().len(), 1);
+        assert_eq!(entry["instances"][0]["state"], "retiring");
+        assert!(entry["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stop failed"));
+    }
+
+    #[tokio::test]
     async fn start_after_pending_removal_reuses_the_same_instance() {
         let mut h = Harness::new();
         let mut spec = with_volume(container("c1", "d1"));

@@ -853,6 +853,8 @@ pub mod mock {
         /// Docker stop/remove calls return an I/O error before changing state.
         pub fail_stop: bool,
         pub fail_remove: bool,
+        /// Docker start applies the state change but reports an ambiguous I/O error.
+        pub start_errors_after_start: bool,
         pub stats: BTreeMap<String, RawStats>,
         pub fail_stats: Vec<String>,
         pub fail_list: bool,
@@ -985,11 +987,15 @@ pub mod mock {
         async fn start(&mut self, name: &str) -> io::Result<()> {
             self.log(format!("start {name}"));
             let mut state = self.state();
+            let error_after_start = state.start_errors_after_start;
             let container = state
                 .containers
                 .get_mut(name)
                 .ok_or_else(|| io::Error::other("no such container"))?;
             container.running = true;
+            if error_after_start {
+                return Err(io::Error::other("start failed"));
+            }
             Ok(())
         }
         async fn stop(&mut self, name: &str, grace: Duration) -> io::Result<()> {
