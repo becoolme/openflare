@@ -519,7 +519,10 @@ mod tests {
         .unwrap();
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         assert!(
-            closed_rx.await.unwrap(),
+            tokio::time::timeout(Duration::from_secs(2), closed_rx)
+                .await
+                .expect("the wedged ingress connection must be closed")
+                .unwrap(),
             "the wedged ingress connection must be closed, not left in flight"
         );
         held.abort();
@@ -577,7 +580,10 @@ mod tests {
             .header(HOST, "web.internal")
             .body(Full::new(Bytes::from_static(b"payload")))
             .unwrap();
-        let response = sender.send_request(request).await.unwrap();
+        let response = tokio::time::timeout(Duration::from_secs(2), sender.send_request(request))
+            .await
+            .expect("the wedged dispatch must answer")
+            .unwrap();
         assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
         held.abort();
     }
@@ -655,10 +661,9 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
-        response
-            .into_body()
-            .collect()
+        tokio::time::timeout(Duration::from_secs(2), response.into_body().collect())
             .await
+            .expect("the upgraded body must not hang")
             .expect("the upgraded body must not be idle-timed-out");
         held.abort();
     }
