@@ -262,38 +262,53 @@ impl Migrator {
             )
             .map_err(MigError::Placement)?;
         let epoch = rec.epoch;
-        freeze_notify();
         let deadline = t0 + self.stage_timeout;
         // The fence CAS has landed: the class is now a dead-marker
-        // reserved for `reserved_for`, and the local writer has been
-        // told to stop. Any failure from here to commit must roll
-        // that fence back before returning (issue #886) — otherwise
-        // every acquire is Reserved/Fenced-rejected until the
-        // reservation lapses, even though nothing was committed and
-        // the source could simply keep serving epoch+1.
-        let drive = self.wait_writer_dead(alive, deadline).and_then(|()| {
-            let seq = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0);
-            self.snapshot_commit(
-                scope,
-                epoch,
-                seq,
-                crate::do_placement_store::SnapKind::Final,
-            )
-            .map(|snap| MigrationOutcome {
-                stage: MigStage::Committed,
-                fenced_epoch: epoch,
-                snapshot: Some(snap),
-                freeze_ms: t0.elapsed().as_millis() as u64,
+        // reserved for `reserved_for`. Any failure from here to
+        // commit must roll that fence back before returning (issue
+        // #886) — otherwise every acquire is Reserved/Fenced-
+        // rejected until the reservation lapses, even though
+        // nothing was committed and the source could simply keep
+        // serving epoch+1. `catch_unwind` covers the panic case
+        // too: a panicking freeze/probe/snapshot stage must not
+        // unwind past the rollback and wedge the class (the admin
+        // handler would otherwise only see a join error).
+        let drive = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            freeze_notify();
+            self.wait_writer_dead(alive, deadline).and_then(|()| {
+                let seq = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                self.snapshot_commit(
+                    scope,
+                    epoch,
+                    seq,
+                    crate::do_placement_store::SnapKind::Final,
+                )
+                .map(|snap| MigrationOutcome {
+                    stage: MigStage::Committed,
+                    fenced_epoch: epoch,
+                    snapshot: Some(snap),
+                    freeze_ms: t0.elapsed().as_millis() as u64,
+                })
             })
-        });
+        }));
         match drive {
-            Ok(out) => Ok(out),
-            Err(e) => {
-                self.rollback_after_failed_migration(scope, epoch, reserved_for, &e);
+            Ok(Ok(out)) => Ok(out),
+            Ok(Err(e)) => {
+                let cause = e.to_string();
+                self.rollback_after_failed_migration(scope, epoch, reserved_for, &cause);
                 Err(e)
+            }
+            Err(payload) => {
+                self.rollback_after_failed_migration(
+                    scope,
+                    epoch,
+                    reserved_for,
+                    "panic in migration drive after fence",
+                );
+                std::panic::resume_unwind(payload);
             }
         }
     }
@@ -307,13 +322,13 @@ impl Migrator {
     /// epoch+1 so the source resumes from its untouched local dir.
     /// Never masks the original migration error: rollback failures
     /// are logged (the reservation expiry remains the backstop) and
-    /// the caller still receives `cause`.
+    /// the caller still receives the original failure.
     fn rollback_after_failed_migration(
         &self,
         scope: &PlacementScope,
         epoch: u64,
         reserved_for: &str,
-        cause: &MigError,
+        cause: &str,
     ) {
         match self
             .placement
