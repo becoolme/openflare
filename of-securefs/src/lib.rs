@@ -143,7 +143,7 @@ pub fn validate_secure_dir(dir: &Path) -> io::Result<()> {
 /// `validate_secure_dir` parametrized on the required mode — see
 /// [`ensure_socket_dir`] for the one consumer of a non-0700 mode.
 fn validate_dir_mode(dir: &Path, mode: libc::mode_t) -> io::Result<()> {
-    let fd = open_dir_chain(dir, None)?;
+    let fd = open_private_dir_chain(dir, None)?;
     let meta = fd.meta()?;
     if meta.uid != euid() {
         return Err(denied("directory is owned by another uid"));
@@ -447,16 +447,64 @@ fn symlink_meta(parent: &DirFd, name: &CStr) -> io::Result<NodeMeta> {
 /// the threat model; a directory owned by another local principal can be
 /// renamed by its owner even when its mode looks narrow.
 fn ensure_safe_ancestor(dir: &DirFd) -> io::Result<()> {
+    match check_ancestor(dir)? {
+        AncestorCheck::Safe => Ok(()),
+        AncestorCheck::Writable(message) => Err(denied(message)),
+    }
+}
+
+/// Result of [`check_ancestor`]: a foreign owner is always an error, while a
+/// group/world-writable, non-sticky directory is reported so the caller can
+/// apply its [`AncestorPolicy`].
+#[derive(Clone, Copy)]
+enum AncestorCheck {
+    Safe,
+    Writable(&'static str),
+}
+
+fn check_ancestor(dir: &DirFd) -> io::Result<AncestorCheck> {
     let meta = dir.meta()?;
     if meta.uid != euid() && meta.uid != 0 {
         return Err(denied("ancestor directory is owned by another uid"));
     }
     if meta.mode & 0o022 != 0 && meta.mode & 0o1000 == 0 {
-        return Err(denied(if meta.mode & 0o002 != 0 {
+        return Ok(AncestorCheck::Writable(if meta.mode & 0o002 != 0 {
             "ancestor directory is world-writable"
         } else {
             "ancestor directory is group-writable"
         }));
+    }
+    Ok(AncestorCheck::Safe)
+}
+
+/// How the walk treats an existing group/world-writable, non-sticky
+/// directory in the chain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AncestorPolicy {
+    /// Refuse it anywhere in the chain ([`validate_ancestors`], the uid
+    /// registry).
+    Strict,
+    /// Tolerate it only as the parent of an EXISTING, non-symlink directory
+    /// owned by us or root that is itself not group/world-writable. Nothing
+    /// is ever created in such a directory and no link is followed out of
+    /// it (both still use [`ensure_safe_ancestor`]), so another principal
+    /// cannot plant the next component; the residual risk is that a writer
+    /// of the ancestor can rename the validated entry aside AFTER the walk.
+    ///
+    /// This is the private-directory helpers' contract for platform mount
+    /// roots that cannot be narrowed without root: a Kubernetes `emptyDir`
+    /// (`root:fsGroup 02777`) or an fsGroup / local-path PV root (`02770`),
+    /// below which an init step pre-creates the 0700 leaves.
+    PinnedByOwnedChild,
+}
+
+/// The entry opened below a writable ancestor under
+/// [`AncestorPolicy::PinnedByOwnedChild`] must be ours or root's and not
+/// writable by group/world; otherwise report the ancestor's own problem.
+fn ensure_pinned_child(child: &DirFd, ancestor_problem: &'static str) -> io::Result<()> {
+    let meta = child.meta()?;
+    if (meta.uid != euid() && meta.uid != 0) || meta.mode & 0o022 != 0 {
+        return Err(denied(ancestor_problem));
     }
     Ok(())
 }
@@ -514,11 +562,26 @@ fn not_a_directory(leaf: bool) -> io::Error {
 /// descriptor and then re-opened and re-validated, so an `EEXIST` race never
 /// adopts a foreign directory or follows a raced symlink.
 fn open_dir_chain(path: &Path, create_mode: Option<libc::mode_t>) -> io::Result<DirFd> {
+    open_dir_chain_with(path, create_mode, AncestorPolicy::Strict)
+}
+
+/// [`open_dir_chain`] for the private-directory helpers, which accept a
+/// pre-created leaf below a platform mount root that is group/world-writable
+/// (see [`AncestorPolicy::PinnedByOwnedChild`]).
+fn open_private_dir_chain(path: &Path, create_mode: Option<libc::mode_t>) -> io::Result<DirFd> {
+    open_dir_chain_with(path, create_mode, AncestorPolicy::PinnedByOwnedChild)
+}
+
+fn open_dir_chain_with(
+    path: &Path,
+    create_mode: Option<libc::mode_t>,
+    policy: AncestorPolicy,
+) -> io::Result<DirFd> {
     if path.as_os_str().is_empty() {
         return Err(invalid_input("path is empty"));
     }
     let fd = DirFd::open_base(path.is_absolute())?;
-    open_dir_chain_from(fd, path, create_mode)
+    open_dir_chain_from(fd, path, create_mode, policy)
 }
 
 /// [`open_dir_chain`] from an already opened base directory. Splitting the
@@ -529,8 +592,15 @@ fn open_dir_chain_from(
     mut fd: DirFd,
     path: &Path,
     create_mode: Option<libc::mode_t>,
+    policy: AncestorPolicy,
 ) -> io::Result<DirFd> {
-    ensure_safe_ancestor(&fd)?;
+    let check = |dir: &DirFd| -> io::Result<AncestorCheck> {
+        match (check_ancestor(dir)?, policy) {
+            (AncestorCheck::Writable(message), AncestorPolicy::Strict) => Err(denied(message)),
+            (result, _) => Ok(result),
+        }
+    };
+    let mut parent_check = check(&fd)?;
     let mut names: Vec<std::ffi::OsString> = Vec::new();
     for component in path.components() {
         match component {
@@ -544,7 +614,10 @@ fn open_dir_chain_from(
         let leaf = index == last;
         let name = std::ffi::CString::new(name.as_bytes())
             .map_err(|_| invalid_input("path component contains a NUL byte"))?;
-        fd = match fd.open_nofollow(&name) {
+        // A missing component is created and a root-owned platform link is
+        // followed only below a safe parent: both re-check the parent with
+        // `ensure_safe_ancestor`, whatever the policy.
+        let child = match fd.open_nofollow(&name) {
             Ok(child) => child,
             Err(error) if error.kind() == io::ErrorKind::NotFound => match create_mode {
                 Some(mode) => create_component(&fd, &name, leaf, mode)?,
@@ -552,9 +625,15 @@ fn open_dir_chain_from(
             },
             Err(_) => open_component(&fd, &name, leaf)?,
         };
-        if !leaf {
-            ensure_safe_ancestor(&fd)?;
+        if let AncestorCheck::Writable(message) = parent_check {
+            ensure_pinned_child(&child, message)?;
         }
+        fd = child;
+        parent_check = if leaf {
+            AncestorCheck::Safe
+        } else {
+            check(&fd)?
+        };
     }
     Ok(fd)
 }
@@ -583,7 +662,9 @@ fn create_component(
 
 /// Validate `dir` via [`validate_secure_dir`]; when missing, create it
 /// (and missing parents) with mode `0700` after checking every existing
-/// ancestor cannot be replaced or written by another principal. Refuses to
+/// ancestor cannot be replaced or written by another principal (a
+/// pre-created leaf below a writable platform mount root is accepted as
+/// described on [`AncestorPolicy::PinnedByOwnedChild`]). Refuses to
 /// create anything but a directory (an existing non-dir path errors).
 pub fn ensure_secure_dir(dir: &Path) -> io::Result<()> {
     ensure_dir_mode(dir, 0o700, true)
@@ -612,7 +693,7 @@ pub fn ensure_socket_dir_exact(dir: &Path, traversable: bool) -> io::Result<()> 
 }
 
 fn ensure_dir_mode(dir: &Path, mode: libc::mode_t, heal_socket_mode: bool) -> io::Result<()> {
-    let fd = open_dir_chain(dir, Some(mode))?;
+    let fd = open_private_dir_chain(dir, Some(mode))?;
     let mut meta = fd.meta()?;
     if meta.uid != euid() {
         return Err(denied("directory is owned by another uid"));
@@ -659,7 +740,7 @@ fn ensure_dir_mode(dir: &Path, mode: libc::mode_t, heal_socket_mode: bool) -> io
 /// [`validate_secure_dir`], the path is walked without following symlinks
 /// and ownership is checked through the opened descriptor before any chmod.
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    let fd = open_dir_chain(dir, Some(0o700))?;
+    let fd = open_private_dir_chain(dir, Some(0o700))?;
     let meta = fd.meta()?;
     if meta.uid != euid() {
         return Err(denied("directory is owned by another uid"));
@@ -934,12 +1015,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// An ancestor that is group/world-writable WITHOUT sticky (an emptyDir
-    /// root can be 02777) is unsafe even when the leaf itself already exists
-    /// with the right owner and mode: anyone who can write the ancestor can
-    /// rename the leaf aside and put their own directory at the path.
+    /// A group/world-writable, non-sticky ancestor (a Kubernetes emptyDir
+    /// root is `02777`, an fsGroup / local-path PV root `02770`) is never
+    /// a parent we create in. The private-directory helpers accept it only
+    /// above a pre-created leaf that is ours and not group/world-writable —
+    /// the layout of-init establishes — while the public ancestor validator
+    /// stays strict.
     #[test]
-    fn secure_dir_helpers_refuse_precreated_leaf_under_writable_ancestor() {
+    fn secure_dir_helpers_accept_only_pinned_leaf_under_writable_ancestor() {
         for (tag, ancestor_mode, message) in [
             ("ww", 0o2777, "world-writable"),
             ("gw", 0o2770, "group-writable"),
@@ -948,26 +1031,67 @@ mod tests {
             std::fs::create_dir_all(&root).unwrap();
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(ancestor_mode))
                 .unwrap();
-            let err = ensure_secure_dir(&root.join("listeners")).unwrap_err();
-            assert!(err.to_string().contains(message), "{tag}: {err}");
-
-            // What of-init does: mkdir + chmod 0700 + chmod g-s. Even this
-            // fully valid pre-created leaf must be refused while its parent
-            // remains replaceable by another principal.
             let leaf = root.join("listeners");
-            std::fs::create_dir(&leaf).unwrap();
-            std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
             for result in [
                 ensure_secure_dir(&leaf),
                 ensure_private_dir(&leaf),
                 ensure_socket_dir(&leaf, false),
-                validate_secure_dir(&leaf),
             ] {
                 let err = result.unwrap_err();
                 assert!(err.to_string().contains(message), "{tag}: {err}");
             }
+            assert!(!leaf.exists(), "{tag}: created below a writable ancestor");
+
+            // What of-init does: mkdir + chmod 0700 + chmod g-s.
+            std::fs::create_dir(&leaf).unwrap();
+            std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+            ensure_secure_dir(&leaf).unwrap();
+            ensure_private_dir(&leaf).unwrap();
+            ensure_socket_dir(&leaf, false).unwrap();
+            validate_secure_dir(&leaf).unwrap();
+            // The pinned leaf is a safe parent for the per-tenant entries
+            // the binaries create below it.
+            ensure_socket_dir(&leaf.join("tenant"), false).unwrap();
+            assert_eq!(mode_of(&leaf.join("tenant")), 0o700);
+            // The public validator keeps refusing any writable ancestor.
+            let err = validate_ancestors(&leaf).unwrap_err();
+            assert!(err.to_string().contains(message), "{tag}: {err}");
+
+            // A pre-created entry that others can write does not pin the
+            // writable ancestor, not even for the narrowing helper.
+            std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o770)).unwrap();
+            for result in [
+                ensure_private_dir(&leaf),
+                validate_secure_dir(&leaf),
+                ensure_secure_dir(&leaf.join("tenant")),
+            ] {
+                let err = result.unwrap_err();
+                assert!(err.to_string().contains(message), "{tag}: {err}");
+            }
+            assert_eq!(mode_of(&leaf), 0o770, "{tag}: must not chmod");
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+
+    /// A pinned child must be ours or root's: an entry owned by another uid
+    /// below a writable ancestor is exactly the planted-directory race.
+    #[test]
+    fn writable_ancestor_is_not_pinned_by_foreign_child() {
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("SKIP: needs root to create a foreign-owned entry");
+            return;
+        }
+        let root = unique_test_dir("writable-anc-foreign");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o2777)).unwrap();
+        let leaf = root.join("listeners");
+        std::fs::create_dir(&leaf).unwrap();
+        std::fs::set_permissions(&leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::chown(&leaf, Some(65534), Some(65534)).unwrap();
+        let err = ensure_secure_dir(&leaf.join("tenant")).unwrap_err();
+        assert!(err.to_string().contains("world-writable"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A relative path starts inside the process cwd, so that directory is
@@ -994,7 +1118,12 @@ mod tests {
         let base = root.join("base");
         std::fs::create_dir_all(&base).unwrap();
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o2777)).unwrap();
-        let err = match open_dir_chain_from(open_base(&base), Path::new("leaf"), Some(0o700)) {
+        let err = match open_dir_chain_from(
+            open_base(&base),
+            Path::new("leaf"),
+            Some(0o700),
+            AncestorPolicy::PinnedByOwnedChild,
+        ) {
             Ok(_) => panic!("a writable non-sticky base accepted a relative path"),
             Err(err) => err,
         };
@@ -1002,7 +1131,12 @@ mod tests {
         assert!(!base.join("leaf").exists(), "created below an unsafe base");
 
         std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let fd = match open_dir_chain_from(open_base(&base), Path::new("leaf"), Some(0o700)) {
+        let fd = match open_dir_chain_from(
+            open_base(&base),
+            Path::new("leaf"),
+            Some(0o700),
+            AncestorPolicy::PinnedByOwnedChild,
+        ) {
             Ok(fd) => fd,
             Err(err) => panic!("safe relative base rejected: {err}"),
         };

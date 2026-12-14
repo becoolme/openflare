@@ -2128,7 +2128,7 @@ mod tests {
     /// replacement at the socket path, so cache init must fail closed even
     /// when the leaf passes every direct ownership and mode check.
     #[test]
-    fn cache_root_rejects_writable_ancestor() {
+    fn cache_root_not_created_below_writable_ancestor() {
         use std::os::unix::fs::PermissionsExt;
         let base =
             PathBuf::from("../target/tmp-cache-anc").join(format!("root-{}", std::process::id()));
@@ -2142,9 +2142,14 @@ mod tests {
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o711)).unwrap();
         assert!(CacheService::new(Some(root.clone()), small_limits()).is_ok());
 
+        // A writable platform mount root (k8s fsGroup PV root) above a
+        // pre-created, owned 0711 cache root is the of-init layout: the
+        // existing root pins it. Creating the root there is refused.
         std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o2777)).unwrap();
+        assert!(CacheService::new(Some(root.clone()), small_limits()).is_ok());
+        std::fs::remove_dir_all(&root).unwrap();
         let err = match CacheService::new(Some(root.clone()), small_limits()) {
-            Ok(_) => panic!("cache root accepted below a writable ancestor"),
+            Ok(_) => panic!("cache root created below a writable ancestor"),
             Err(err) => err,
         };
         assert_eq!(cache_init_failure_reason(&err), "root-insecure");
