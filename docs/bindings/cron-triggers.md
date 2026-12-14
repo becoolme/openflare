@@ -53,9 +53,10 @@ operator-supplied flag.
 
 ## Backends
 
-None — no data plane. The claim log lives under the state root
-(`state/cron`); the schedule source of truth is the signed
-`compute.desired` snapshot.
+None — no data plane. The claim log (`cron-claims.json`) and the
+single-instance lease fencing epoch (`cron-lease-epoch.json`) live
+under the state root (`state/cron`) and must survive process restarts;
+the schedule source of truth is the signed `compute.desired` snapshot.
 
 ## Known differences from Cloudflare
 

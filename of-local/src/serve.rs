@@ -157,10 +157,11 @@ pub async fn run(root: &Path, opts: &ServeOptions) -> Result<(), LocalError> {
         let _ = axum::serve(listener, router).await;
     });
     // T21/F1d: standalone cron — the SAME `cell_controller::cron::
-    // CronRunner`, single-instance MemoryLeaseStore (the state lock
-    // already guarantees one serve), durable FileTriggerLog claims,
-    // and HttpCronInvoker into of-host's control listener — the same
-    // `/v1/cron/trigger` contract the platform cell uses.
+    // CronRunner`, a single-instance FileEpochLeaseStore whose fencing epochs
+    // survive restarts (the state lock already guarantees one serve),
+    // durable FileTriggerLog claims, and HttpCronInvoker into of-host's
+    // control listener — the same `/v1/cron/trigger` contract the
+    // platform cell uses.
     let cron_root = root.to_path_buf();
     let mut cron_task = tokio::task::spawn(async move {
         cron_loop(&cron_root).await;
@@ -511,11 +512,20 @@ async fn cron_loop(root: &Path) {
             return std::future::pending::<()>().await;
         }
     };
-    let log = match cell_controller::cron::FileTriggerLog::open(&root.join("state").join("cron")) {
+    let cron_state_dir = root.join("state").join("cron");
+    let log = match cell_controller::cron::FileTriggerLog::open(&cron_state_dir) {
         Ok(l) => l,
         Err(e) => {
             tracing::error!(error = %e, "cron disabled: claim log unavailable");
             disabled("claim log unavailable");
+            return std::future::pending::<()>().await;
+        }
+    };
+    let lease = match cell_controller::lease::FileEpochLeaseStore::open(&cron_state_dir) {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!(error = %e, "cron disabled: lease state unavailable");
+            disabled("lease state unavailable");
             return std::future::pending::<()>().await;
         }
     };
@@ -544,7 +554,7 @@ async fn cron_loop(root: &Path) {
     let trusted_keys = [trusted];
     let mut guard = snapshot_protocol::envelope::RevisionGuard::new();
     let mut runner = cell_controller::cron::CronRunner::new(
-        cell_controller::lease::MemoryLeaseStore::default(),
+        lease,
         "of-serve",
         chrono::Duration::minutes(3),
         Box::new(log),

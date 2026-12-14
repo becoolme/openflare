@@ -3,6 +3,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use cell_controller::lease::{FileEpochLeaseStore, LeaseOutcome, LeaseStore};
 use of_host::artifact::ArtifactError;
 use of_host::asset_sync::{AssetSource, AssetSync};
 use of_host::cron_trigger;
@@ -253,6 +254,93 @@ async fn cron_trigger_rejects_stale_lease_epoch() {
     assert!(std::str::from_utf8(&body)
         .unwrap()
         .contains("OF_CRON_STALE_EPOCH"));
+}
+
+fn cron_epoch_req(epoch: u64, scheduled_time: &str) -> Request<Body> {
+    let body = serde_json::json!({
+        "tenantId": "tenant-1",
+        "workerId": "worker-lease",
+        "versionId": "v1",
+        "scheduleId": "s",
+        "scheduledTime": scheduled_time,
+        "cron": "* * * * *",
+        "leaseEpoch": epoch,
+    })
+    .to_string();
+    Request::builder()
+        .method("POST")
+        .uri("/v1/cron/trigger")
+        .header("content-type", "application/json")
+        .header(
+            "x-of-cron-idempotency-key",
+            format!("worker-lease:v1:s:{scheduled_time}"),
+        )
+        .body(Body::from(body))
+        .unwrap()
+}
+
+fn lease_time(secs: i64) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc)
+        + chrono::Duration::seconds(secs)
+}
+
+async fn file_claim_epoch(store: &FileEpochLeaseStore, secs: i64) -> u64 {
+    let LeaseOutcome::Held(claim) = store
+        .claim("ctrl", chrono::Duration::seconds(5), lease_time(secs))
+        .await
+        .unwrap()
+    else {
+        panic!("test claim must hold")
+    };
+    claim.epoch
+}
+
+/// Issue #1046: restarting the single-replica lease store against ONE
+/// of-host fence must produce an epoch above every epoch the previous
+/// process already presented. Unknown tenants return 404 here, but only
+/// after the fencing gate has accepted the epoch.
+#[tokio::test]
+async fn file_lease_restart_epoch_passes_existing_host_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = cron_trigger::router(TenantRegistry::new());
+
+    let first = FileEpochLeaseStore::open(dir.path()).unwrap();
+    let epoch1 = file_claim_epoch(&first, 0).await;
+    assert_eq!(epoch1, 1);
+    // Let the first hold expire and re-acquire in the same process,
+    // matching the missed-renewal failure shape; presenting epoch 2
+    // below records it in the host fence.
+    let epoch2 = file_claim_epoch(&first, 10).await;
+    assert_eq!(epoch2, 2);
+    let res = app
+        .clone()
+        .oneshot(cron_epoch_req(epoch2, "2026-01-01T00:10:00Z"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    // The 404 alone does not prove the fence moved (tenant resolution
+    // could have happened first): the older epoch must now lose to it.
+    let res = app
+        .clone()
+        .oneshot(cron_epoch_req(epoch1, "2026-01-01T00:05:00Z"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    drop(first);
+
+    // The restarted store has an empty in-memory hold, but its durable
+    // epoch floor makes the next presented token 3 rather than 1.
+    let restarted = FileEpochLeaseStore::open(dir.path()).unwrap();
+    let epoch3 = file_claim_epoch(&restarted, 20).await;
+    assert_eq!(epoch3, 3);
+    assert!(epoch3 > epoch2);
+    let res = app
+        .oneshot(cron_epoch_req(epoch3, "2026-01-01T00:20:00Z"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
 }
 
 /// CR1-r2: a single request cannot ratchet `max_epoch` beyond the
