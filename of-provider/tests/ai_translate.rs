@@ -339,10 +339,7 @@ async fn sse_translate_stops_consuming_upstream_after_downstream_drop_on_no_outp
     }
     impl Stream for EndlessNoOutput {
         type Item = Result<bytes::Bytes, AiStreamError>;
-        fn poll_next(
-            mut self: Pin<&mut Self>,
-            cx: &mut Context<'_>,
-        ) -> Poll<Option<Self::Item>> {
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
             self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if self.yielded {
                 self.yielded = false;

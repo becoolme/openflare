@@ -755,8 +755,8 @@ fn default_conditional_writes() -> bool {
 }
 
 /// Validate a background sweep/GC interval: `0` is the documented
-/// disable value, and any enabled interval must be at least 1000 ms —
-/// a 1–999 ms pass would saturate the shared blocking pool with
+/// disable value, and any enabled interval must be at least 1000 ms;
+/// a 1-999 ms pass would saturate the shared blocking pool with
 /// back-to-back full sweeps.
 fn validate_sweep_interval<F>(value: u64, field: &'static str, err: F) -> Result<(), ConfigError>
 where
