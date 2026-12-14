@@ -75,9 +75,12 @@ pub struct PipeCfg {
     /// checked before every op; past it, unstarted ops fail `Budget`.
     pub total_budget: Duration,
     /// MIG-17-r2 (B1): bound on the WHOLE restore unit (snapshot
-    /// download + epoch mark + WAL replay) — judged only after the
-    /// unit completes, never mid-unit. Wider than `op_timeout`:
-    /// snapshot pulls legitimately outlive a placement round trip.
+    /// download + epoch mark + WAL replay). The download stage
+    /// aborts at this deadline between files (an aborted download
+    /// leaves the local dir untouched and `pre_place` unrun); the
+    /// replay portion is still judged only after the unit
+    /// completes. Wider than `op_timeout`: snapshot pulls
+    /// legitimately outlive a placement round trip.
     pub restore_timeout: Duration,
 }
 
@@ -757,8 +760,17 @@ fn phase_one(
                 mark()
             };
             let unit_t0 = Instant::now();
+            // Total deadline for the download stage: `restore_timeout`
+            // bounds the whole unit, and the snapshot download is the
+            // part that can trickle indefinitely — thread the same
+            // bound into it so the abort lands between files instead
+            // of only being judged after a completed download (the
+            // post-unit verdict below still covers replay). A local
+            // dir that wins outright never reaches the download, so
+            // this cannot reintroduce the #448 local-wins loop.
+            let restore_deadline = unit_t0.checked_add(deps.cfg.restore_timeout);
             let (res, _el) = timed(tenant, "restore_read", || {
-                crate::do_snapshot::restore_snapshot(
+                crate::do_snapshot::restore_snapshot_with_deadline(
                     snap.store,
                     &r,
                     scope,
@@ -766,6 +778,7 @@ fn phase_one(
                     snap.wal
                         .is_some()
                         .then_some(&pre_place as &dyn Fn() -> std::io::Result<()>),
+                    restore_deadline,
                 )
             });
             match res {
@@ -965,9 +978,7 @@ fn phase_one(
                     // cannot shorten the hold and every retry would repeat
                     // the same integrity checks without making progress
                     // (#448).
-                    if (restored || needs_replay)
-                        && unit_t0.elapsed() > deps.cfg.restore_timeout
-                    {
+                    if (restored || needs_replay) && unit_t0.elapsed() > deps.cfg.restore_timeout {
                         tracing::error!(
                             tenant = %tenant,
                             class = %scope.class_key,
