@@ -524,6 +524,9 @@ impl VectorizeStore {
             Ok(ix) => ix,
             Err(e) => return e,
         };
+        if let Err(e) = check_deadline(deadline) {
+            return e;
+        }
         let r = match op {
             "info" => ix.info(),
             "query" => ix.query(body, deadline),

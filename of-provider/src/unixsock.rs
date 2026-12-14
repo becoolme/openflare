@@ -127,7 +127,7 @@ impl AcceptBackoff {
         let due = self.failures == 1
             || self
                 .last_log
-                .map_or(false, |last| now.duration_since(last) >= Self::LOG_INTERVAL);
+                .is_some_and(|last| now.duration_since(last) >= Self::LOG_INTERVAL);
         let log = if due {
             self.last_log = Some(now);
             Some(if now.duration_since(first) >= Self::ESCALATE_AFTER {

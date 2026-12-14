@@ -77,6 +77,8 @@ fn write_object(
     of_securefs::atomic_write(path, &out, 0o600)
 }
 
+type StoredObjectRead = (R2ObjectMetadata, Option<Vec<u8>>, usize);
+
 /// `(metadata, body, header_bytes)` — `body=None` reads the header only.
 /// When `max_body_bytes` is present, body reads are bounded by both the
 /// object's recorded size and that provider cap: a corrupt or oversized
@@ -85,7 +87,7 @@ fn read_object_with_header_len_and_cap(
     path: &std::path::Path,
     body: bool,
     max_body_bytes: Option<u64>,
-) -> std::io::Result<Option<(R2ObjectMetadata, Option<Vec<u8>>, usize)>> {
+) -> std::io::Result<Option<StoredObjectRead>> {
     let mut f = match std::fs::File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -116,10 +118,10 @@ fn read_object_with_header_len_and_cap(
         let mut v = Vec::new();
         f.take(metadata.size.saturating_add(1))
             .read_to_end(&mut v)?;
-        if v.len() as u64 > metadata.size {
+        if v.len() as u64 != metadata.size {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "object body exceeds recorded size",
+                "object body length does not match recorded size",
             ));
         }
         Some(v)
@@ -132,7 +134,7 @@ fn read_object_with_header_len_and_cap(
 fn read_object_with_header_len(
     path: &std::path::Path,
     body: bool,
-) -> std::io::Result<Option<(R2ObjectMetadata, Option<Vec<u8>>, usize)>> {
+) -> std::io::Result<Option<StoredObjectRead>> {
     read_object_with_header_len_and_cap(path, body, None)
 }
 
@@ -2672,6 +2674,14 @@ mod tests {
         // bytes after it.
         meta.size = 2;
         write_object(&path, &meta, b"abc").unwrap();
+        assert!(matches!(
+            provider.get(&ctx, "k", None, None, None).await,
+            Err(ProviderError::R2ProviderUnavailable(_))
+        ));
+
+        // A truncated backing file is corrupt too: metadata and body
+        // must describe the same object bytes.
+        write_object(&path, &meta, b"a").unwrap();
         assert!(matches!(
             provider.get(&ctx, "k", None, None, None).await,
             Err(ProviderError::R2ProviderUnavailable(_))

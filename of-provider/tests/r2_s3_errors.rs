@@ -71,6 +71,8 @@ struct MockState {
     purge_slow: bool,
     /// Answer purge enumeration with a continuation-token page.
     purge_token: bool,
+    /// Repeat the same token and object key on every object-list page.
+    purge_repeating_token: bool,
     /// Request targets, for cursor assertions.
     targets: Vec<String>,
 }
@@ -130,7 +132,7 @@ fn mock_s3() -> (std::net::SocketAddr, Arc<Mutex<MockState>>) {
             std::thread::spawn(move || {
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let (method, target, _headers, _body) = read_request(&mut reader);
-                let (canned, hang, purge_empty_truncated, purge_slow, purge_token) = {
+                let (canned, hang, purge_empty_truncated, purge_slow, purge_token, purge_repeating) = {
                     let mut g = st.lock().unwrap();
                     *g.counts.entry(method.clone()).or_insert(0) += 1;
                     g.targets.push(format!("{method} {target}"));
@@ -140,6 +142,7 @@ fn mock_s3() -> (std::net::SocketAddr, Arc<Mutex<MockState>>) {
                         g.purge_empty_truncated,
                         g.purge_slow,
                         g.purge_token,
+                        g.purge_repeating_token,
                     )
                 };
                 if hang {
@@ -166,14 +169,14 @@ fn mock_s3() -> (std::net::SocketAddr, Arc<Mutex<MockState>>) {
                     respond(&mut stream, "200 OK", body.as_bytes());
                     return;
                 }
-                if purge_token && method == "GET" {
+                if (purge_token || purge_repeating) && method == "GET" {
+                    let key = "of/team-1/of-0123456789abcdef/object";
                     let body = if target.contains("uploads") {
                         "<ListMultipartUploadsResult><IsTruncated>false</IsTruncated></ListMultipartUploadsResult>".to_string()
-                    } else if target.contains("continuation-token=tok1") {
+                    } else if purge_token && target.contains("continuation-token=tok1") {
                         "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"
                             .to_string()
                     } else {
-                        let key = "of/team-1/of-0123456789abcdef/object";
                         format!(
                             "<ListBucketResult><Contents><Key>{key}</Key></Contents><IsTruncated>true</IsTruncated><NextContinuationToken>tok1</NextContinuationToken></ListBucketResult>"
                         )
@@ -315,6 +318,41 @@ async fn purge_echoes_continuation_tokens_in_the_token_parameter() {
             .any(|target| target.contains("start-after=tok1")),
         "opaque continuation token must not be used as an object key: {targets:?}"
     );
+}
+
+#[tokio::test]
+async fn purge_fails_closed_when_token_and_key_stop_advancing() {
+    let (addr, state) = mock_s3();
+    {
+        let mut g = state.lock().unwrap();
+        g.purge_repeating_token = true;
+        g.responses.insert(
+            "POST".to_string(),
+            ("200 OK".to_string(), "<DeleteResult/>".to_string()),
+        );
+    }
+    let p = provider(addr);
+
+    // The second object page repeats both the token and the last key.
+    // Treating either cursor shape as new merely because the request
+    // parameter changed would alternate cursors until the overall purge
+    // deadline instead of failing closed immediately.
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        p.purge_prefix(
+            "team-1",
+            "of-0123456789abcdef",
+            10,
+            std::time::Duration::from_secs(5),
+        ),
+    )
+    .await
+    .expect("a repeated cursor must fail before the purge deadline");
+    assert!(matches!(
+        result,
+        Err(ProviderError::R2ProviderUnavailable(_))
+    ));
+    assert_eq!(state.lock().unwrap().counts.get("GET"), Some(&3));
 }
 
 #[tokio::test]

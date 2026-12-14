@@ -879,7 +879,7 @@ impl S3R2Provider {
                     status,
                     "",
                     UpstreamDetail::response(status, "", ""),
-                );
+                )
             }
         };
         let text = std::str::from_utf8(&bytes).unwrap_or("");
@@ -1960,6 +1960,8 @@ impl S3R2Provider {
         }
         let mut start_after: Option<String> = None;
         let mut continuation_token: Option<String> = None;
+        let mut previous_returned_token: Option<String> = None;
+        let mut furthest_key: Option<String> = None;
         loop {
             if deleted as usize >= max_objects {
                 return Ok(crate::purge::PurgeOutcome {
@@ -2022,31 +2024,40 @@ impl S3R2Provider {
                 });
             }
             // A continuation token is opaque, not an object key: it must
-            // be echoed in `continuation-token`. If the endpoint repeats
-            // or omits that token, the page's last key is still a valid
-            // exclusive restart point when it differs from the current
-            // key cursor.
-            let next_token = page
-                .next_token
-                .filter(|token| continuation_token.as_ref() != Some(token));
-            let next_after = if next_token.is_some() {
-                None
-            } else {
-                page.contents.last().map(|c| c.key.clone())
-            };
-            if (next_token.is_none() && next_after.is_none())
-                || (next_token.is_none()
-                    && continuation_token.is_none()
-                    && next_after == start_after)
-            {
+            // be echoed in `continuation-token`. The token itself cannot
+            // be ordered, so a changed token is the endpoint's claim of
+            // progress. A repeated token only makes progress when the
+            // page's last key advanced in S3's key order; otherwise the
+            // next request would repeat this page (or alternate between
+            // equivalent cursors) without deleting anything new.
+            let returned_token = page.next_token;
+            let page_last_key = page.contents.last().map(|c| c.key.clone());
+            let token_progress = returned_token
+                .as_ref()
+                .is_some_and(|token| previous_returned_token.as_ref() != Some(token));
+            let key_progress = page_last_key
+                .as_ref()
+                .is_some_and(|key| furthest_key.as_ref().is_none_or(|furthest| key > furthest));
+            if !token_progress && !key_progress {
                 // A truncated page that neither deletes/advances nor
                 // supplies a new cursor would repeat identically forever
                 // (seen with buggy endpoints and racy deletes). Fail the
                 // pass closed instead of hammering the backend.
                 return Err(ProviderError::R2ProviderUnavailable(None));
             }
-            continuation_token = next_token;
-            start_after = next_after;
+            if let Some(key) = &page_last_key {
+                if key_progress {
+                    furthest_key = Some(key.clone());
+                }
+            }
+            if token_progress {
+                continuation_token = returned_token.clone();
+                start_after = None;
+            } else {
+                continuation_token = None;
+                start_after = page_last_key;
+            }
+            previous_returned_token = returned_token;
         }
     }
 
