@@ -464,11 +464,11 @@ async fn client_ip_ipv4_mapped_is_canonicalized() {
 }
 
 /// A chain whose LAST entry is itself a trusted proxy (a second
-/// internal hop appended after the CF edge) — the adjacent hop is
-/// not CF, so the header is not believed; fallback skips the trusted
-/// tail and lands on the CF edge.
+/// internal hop appended after the CF edge): the adjacent hop is the
+/// rightmost entry that is not trusted, here the CF edge, so the
+/// header is believed exactly as with a single trusted proxy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn client_ip_trailing_trusted_hop_defeats_cf_header() {
+async fn client_ip_trailing_trusted_hop_still_finds_cf_edge() {
     let (ig, rt, handle) = client_ip_fixture(cf_policy()).await;
     let (status, _, body) = http_get(
         ig.addr,
@@ -483,8 +483,33 @@ async fn client_ip_trailing_trusted_hop_defeats_cf_header() {
     assert_eq!(status, 200);
     assert_eq!(
         echoed_client_ip(&body).as_deref(),
-        Some("172.70.80.147"),
-        "trailing trusted hop → derived edge, never the header: {body}"
+        Some("203.0.113.7"),
+        "CF edge behind a trailing trusted hop → the header: {body}"
+    );
+    proto_teardown(ig, rt, handle).await;
+}
+
+/// A trailing trusted hop does not launder a non-CF adjacent hop: the
+/// rightmost untrusted entry is not a CF edge, so the header is not
+/// believed and the fallback lands on that untrusted entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn client_ip_trailing_trusted_hop_defeats_cf_header_from_non_edge() {
+    let (ig, rt, handle) = client_ip_fixture(cf_policy()).await;
+    let (status, _, body) = http_get(
+        ig.addr,
+        "app.example.com",
+        "/",
+        &[
+            ("x-forwarded-for", "203.0.113.7, 198.51.100.9, 127.0.0.2"),
+            ("cf-connecting-ip", "203.0.113.7"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        echoed_client_ip(&body).as_deref(),
+        Some("198.51.100.9"),
+        "non-edge behind a trailing trusted hop → derived hop, never the header: {body}"
     );
     proto_teardown(ig, rt, handle).await;
 }
