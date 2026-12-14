@@ -523,6 +523,7 @@ fn append(inner: &AeInner, tenant: &str, dataset: &str, body: &[u8]) -> Result<(
     let tracked = guard.entry(seg.clone()).or_insert_with(|| {
         // Restart seed: count existing bytes once so the cap survives
         // a process bounce (in-memory counters would silently reset).
+        // Retained `.flushing` claims are still unflushed spool bytes.
         spool_dir_bytes(&dir)
     });
     if *tracked + body.len() as u64 > inner.limits.max_spool_bytes {
@@ -554,7 +555,10 @@ fn spool_dir_bytes(dir: &Path) -> u64 {
     let mut total = 0u64;
     if let Ok(rd) = std::fs::read_dir(dir) {
         for e in rd.flatten() {
-            if e.path().extension().is_some_and(|x| x == "jsonl") {
+            if e.path()
+                .extension()
+                .is_some_and(|x| x == "jsonl" || x == "flushing")
+            {
                 total += e.metadata().map(|m| m.len()).unwrap_or(0);
             }
         }
@@ -597,9 +601,9 @@ fn flush_all(inner: &AeInner) {
                     // the spool BEFORE deleting the claim. A restore
                     // failure keeps the claim (retry next tick) instead
                     // of losing the tail. Hold the write lock across both
-                    // steps: appends are complete lines, and a line must
-                    // never interleave with the tail copy nor land in a
-                    // claim inode after the rename.
+                    // steps so the tail copy cannot interleave with append
+                    // lines and the claim's final state is serialized with
+                    // appends.
                     let mut g = inner.write.lock().unwrap_or_else(|p| p.into_inner());
                     let restored = match tail {
                         None => Ok(0u64),
@@ -1282,6 +1286,42 @@ mod tests {
             append(&svc.inner, "t1", "weather", &body),
             Err(AppendError::Overflow)
         ));
+    }
+
+    /// A retained claim is still unflushed spool data after a process
+    /// restart: it must occupy the tenant's byte budget before any new
+    /// live line is admitted, then release that budget when flushed.
+    #[test]
+    fn retained_claim_counts_toward_restart_spool_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("ae");
+        let body = serde_json::to_vec(&event_json()).unwrap();
+        let line_bytes = body.len() as u64 + 1;
+        let limits = AeLimits {
+            max_body_bytes: 1 << 20,
+            max_spool_bytes: line_bytes,
+            flush_interval: std::time::Duration::from_secs(60),
+        };
+        let svc = AeService::new(None, data_root.clone(), limits).unwrap();
+        append(&svc.inner, "t1", "weather", &body).unwrap();
+        let spool_dir = data_root
+            .join("spool")
+            .join(of_securefs::segment_encode("t1"));
+        std::fs::rename(
+            spool_dir.join("weather.jsonl"),
+            spool_dir.join("weather.flushing"),
+        )
+        .unwrap();
+
+        // A new service over the same root simulates the process bounce:
+        // its in-memory accounting starts empty and is seeded from disk.
+        let restarted = AeService::new(None, data_root.clone(), limits).unwrap();
+        assert!(matches!(
+            append(&restarted.inner, "t1", "weather", &body),
+            Err(AppendError::Overflow)
+        ));
+        flush_all(&restarted.inner);
+        assert!(append(&restarted.inner, "t1", "weather", &body).is_ok());
     }
 
     #[test]
