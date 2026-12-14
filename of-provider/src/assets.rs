@@ -188,39 +188,71 @@ fn encode_segment(seg: &str) -> String {
     out
 }
 
-/// Substitute `:name` / `:splat` placeholders in one pass.
+/// Substitute `:name` / `:splat` placeholders in one pass, with the
+/// output size bounded while building.
 ///
 /// Shared by `_redirects` destinations and `_headers` values. Only
 /// complete, longest-match tokens are recognized, and inserted capture
 /// values are never rescanned — so `:id` cannot eat the prefix of
 /// `:id2`, and a captured literal `:other` stays literal.
-pub(crate) fn substitute_placeholders(template: &str, captures: &[(String, String)]) -> String {
-    let mut out = String::with_capacity(template.len());
+///
+/// When the next literal chunk, token, or captured value would push
+/// the output past `max_output_bytes`, this returns `None` instead of
+/// appending it. The check runs before each append, so a short
+/// template repeating `:a` against a long capture costs the template
+/// scan plus at most `max_output_bytes` of copying — never the full
+/// expanded size. Callers skip the operation on `None`.
+pub(crate) fn substitute_placeholders(
+    template: &str,
+    captures: &[(String, String)],
+    max_output_bytes: usize,
+) -> Option<String> {
+    // Invariant: `out.len() <= max_output_bytes`, so the remaining
+    // budget below never underflows.
+    let mut out = String::with_capacity(template.len().min(max_output_bytes));
     let mut rest = template;
     while let Some(idx) = rest.find(':') {
-        out.push_str(&rest[..idx]);
+        let literal = &rest[..idx];
+        if literal.len() > max_output_bytes - out.len() {
+            return None;
+        }
+        out.push_str(literal);
         let after = &rest[idx + 1..];
         let name_len = after
             .bytes()
             .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
             .count();
         if name_len == 0 {
+            if out.len() >= max_output_bytes {
+                return None;
+            }
             out.push(':');
             rest = after;
             continue;
         }
         let name = &after[..name_len];
         match captures.iter().find(|(n, _)| n == name) {
-            Some((_, value)) => out.push_str(value),
+            Some((_, value)) => {
+                if value.len() > max_output_bytes - out.len() {
+                    return None;
+                }
+                out.push_str(value);
+            }
             None => {
+                if 1 + name_len > max_output_bytes - out.len() {
+                    return None;
+                }
                 out.push(':');
                 out.push_str(name);
             }
         }
         rest = &after[name_len..];
     }
+    if rest.len() > max_output_bytes - out.len() {
+        return None;
+    }
     out.push_str(rest);
-    out
+    Some(out)
 }
 
 /// `_headers` / `_redirects` / `_routes.json` are configuration, never
@@ -1812,6 +1844,52 @@ mod normalize_tests {
         assert!(normalize_asset_path("/%5C").is_err());
         // Plain paths unchanged.
         assert_eq!(normalize_asset_path("/index.html").unwrap(), "/index.html");
+    }
+}
+
+#[cfg(test)]
+mod substitute_tests {
+    use super::substitute_placeholders;
+
+    fn captures(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn substitution_respects_the_output_cap() {
+        let caps = captures(&[("a", "xyz"), ("splat", "")]);
+        // Under and exactly at the cap, unknown tokens stay literal and
+        // inserted values are not rescanned.
+        assert_eq!(
+            substitute_placeholders("/:a/:missing", &caps, 64).as_deref(),
+            Some("/xyz/:missing")
+        );
+        assert_eq!(
+            substitute_placeholders(":a:a", &caps, 6).as_deref(),
+            Some("xyzxyz")
+        );
+        // An empty expansion fits a zero budget.
+        assert_eq!(
+            substitute_placeholders(":splat", &caps, 0).as_deref(),
+            Some("")
+        );
+        // One byte over the cap is rejected, whether the overflow comes
+        // from a repeated capture, a literal chunk, a bare `:`, or the
+        // tail after the last token.
+        assert_eq!(substitute_placeholders(":a:a", &caps, 5), None);
+        assert_eq!(substitute_placeholders("abcdef", &caps, 5), None);
+        assert_eq!(substitute_placeholders("abcde:", &caps, 5), None);
+        assert_eq!(substitute_placeholders(":a!", &caps, 3), None);
+        assert_eq!(substitute_placeholders(":missing", &caps, 7), None);
+        // A long capture repeated by a short token must not be copied
+        // out in full before the cap is noticed.
+        let long = "a".repeat(2_000);
+        let caps = vec![("a".to_string(), long)];
+        let template = ":a".repeat(500);
+        assert_eq!(substitute_placeholders(&template, &caps, 8 * 1024), None);
     }
 }
 

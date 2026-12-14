@@ -156,7 +156,13 @@ content may have pre-existed or may be shared by another concurrent deploy.
   Cloudflare's `attachCustomHeaders` tail. Multiple matches accumulate,
   `! Name` detaches earlier values, `:splat`/`:name` substitute in
   values (in one pass, `:name` may be combined with a trailing `*`),
-  and duplicates are comma-joined. `_headers`/`_redirects` are
+  and duplicates are comma-joined. Placeholder expansion is bounded
+  while it is built: a value whose expansion would pass 8 KiB (the
+  joined-value bound) is skipped, `Set-Cookie` appends share an 8 KiB
+  total across at most 256 values, and a `_redirects` destination
+  whose expansion passes 8 KiB is skipped, so a short repeated token
+  against a long captured segment cannot amplify one request into
+  unbounded copying. `_headers`/`_redirects` are
   configuration and are never served as assets — neither directly nor
   through a `200` rewrite destination. The assets facade only forwards
   the names the provider marks as `_headers`-touched, so
