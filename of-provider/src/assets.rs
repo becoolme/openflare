@@ -1166,6 +1166,12 @@ impl AssetStore {
                     match older_than_grace(&e.path()) {
                         Some(true) => {
                             if std::fs::remove_file(e.path()).is_ok() {
+                                // A cached copy would keep answering for a
+                                // manifest that is gone, so a later reference
+                                // to this digest would skip the not-found path.
+                                if let Ok(mut cache) = self.manifest_cache.lock() {
+                                    cache.remove(&format!("{tenant}:{digest}"));
+                                }
                                 out.manifests_deleted += 1;
                                 budget -= 1;
                             } else {
@@ -2111,6 +2117,10 @@ mod gc_sweep_tests {
         store
             .put_manifest_verified(t, &dead_man_d, dead_man_json.as_bytes())
             .unwrap();
+
+        // Warm the manifest cache so the sweep must evict the entry it
+        // deletes rather than leave a stale hit behind.
+        assert!(store.manifest(t, &dead_man_d).unwrap().is_some());
 
         let rep = store.gc_sweep(&keep(t, &[&man_d]), ZERO, 256);
         assert_eq!(rep.manifests_deleted, 1);
