@@ -1404,3 +1404,61 @@ fn db_enforces_max_page_count_against_zeroblob_disk_amplification() {
         "zeroblob exceeding max_page_count must fail with database full, got: {res:?}"
     );
 }
+
+#[test]
+fn registry_evicts_idle_engines_to_stay_within_the_open_cap() {
+    use of_sql::engine::EngineRegistry;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("dbs");
+    std::fs::create_dir(&root).unwrap();
+    let reg = EngineRegistry::new(root).with_max_open_engines(2);
+    let db1 = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let db2 = "bbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let db3 = "cccccccccccccccccccccccccc";
+
+    // Populate the cache, then drop the caller Arcs: the registry map is the
+    // only remaining owner, making those engines eviction candidates.
+    let first = reg.get(D1, db1).unwrap();
+    batch(&first, &["CREATE TABLE t(x)", "INSERT INTO t VALUES (1)"]).unwrap();
+    drop(first);
+    drop(reg.get(D1, db2).unwrap());
+    assert_eq!(reg.open_engine_count(), 2);
+
+    let third = reg.get(D1, db3).unwrap();
+    assert_eq!(
+        reg.open_engine_count(),
+        2,
+        "opening a third database must evict an idle cached engine"
+    );
+
+    // Eviction is a cache event, not deletion: the evicted database cold-opens
+    // lazily on the next use with its data intact.
+    batch(&third, &["CREATE TABLE t(x)", "INSERT INTO t VALUES (1)"]).unwrap();
+    drop(third);
+    let first = reg.get(D1, db1).unwrap();
+    let rows = batch(&first, &["SELECT x FROM t"]).unwrap();
+    assert_eq!(rows[0].results, serde_json::json!([{ "x": 1 }]));
+}
+
+#[test]
+fn registry_cap_refuses_to_evict_busy_engines() {
+    use of_sql::engine::EngineRegistry;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("dbs");
+    std::fs::create_dir(&root).unwrap();
+    let reg = EngineRegistry::new(root).with_max_open_engines(2);
+    let db1 = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let db2 = "bbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let db3 = "cccccccccccccccccccccccccc";
+
+    // Holding both Arcs means neither engine is idle; a third cold open must
+    // receive bounded backpressure rather than growing fd/memory use past the cap.
+    let _first = reg.get(D1, db1).unwrap();
+    let _second = reg.get(D1, db2).unwrap();
+    let err = match reg.get(D1, db3) {
+        Ok(_) => panic!("third database opened while every cached engine was busy"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, EngineError::Unavailable(_)), "{err:?}");
+    assert_eq!(reg.open_engine_count(), 2);
+}

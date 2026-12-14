@@ -549,8 +549,13 @@ impl Persister {
         Ok(of_objstore::block_on_store(self.store.get(key))?)
     }
     /// Unconditional put (timeline chunks / snapshot metadata: immutable-by-content, safe to rewrite).
-    fn store_put(&self, key: &str, body: &[u8]) -> Result<(), PersistError> {
-        of_objstore::block_on_store(self.store.put(key, body))?;
+    fn store_put_dl(
+        &self,
+        key: &str,
+        body: &[u8],
+        dl: Option<std::time::Instant>,
+    ) -> Result<(), PersistError> {
+        self.bridge(dl, self.store.put(key, body))?;
         Ok(())
     }
     fn store_put_inm(&self, key: &str, body: &[u8]) -> Result<String, PersistError> {
@@ -932,6 +937,13 @@ impl Persister {
                                 }
                                 _ => false,
                             };
+                        if sidecar_ok {
+                            // A crash can interrupt adoption between the durable sidecar
+                            // write and backup cleanup. The trusted local image is the
+                            // recovery input now, so finish that cleanup on the next claim
+                            // instead of leaving one full database copy behind forever.
+                            prune_promote_backups(&dir);
+                        }
                         let restore = if sidecar_ok || (m.lsn == 0 && m.snapshot.is_none()) {
                             // No restore needed; but a local file exists while the manifest is entirely empty ->
                             // local data was never acked -> treat as uncommitted and clear it.
@@ -1092,14 +1104,52 @@ impl Persister {
             }
         }
         for (lsn, bytes) in segments {
-            let key = seg::seg_key(self.kind, database_id, handle.epoch, *lsn);
-            self.store_put_inm_dl(&key, bytes, dl)
-                .map_err(|e| match e {
-                    // A segment with the same epoch+lsn already exists = we cannot collide with ourselves (serial) -> semantic conflict.
-                    PersistError::Store(StoreError::PreconditionFailed) => PersistError::Fenced,
-                    other => other,
-                })?;
+            self.put_segment_until(database_id, *lsn, bytes, handle, dl)?;
         }
+        self.finish_publish_until(
+            database_id,
+            segments[0].0,
+            new_lsn,
+            wal_file_frames,
+            handle,
+            dl,
+        )
+    }
+
+    /// Upload one immutable segment of the current epoch. This is split from
+    /// manifest advancement so the engine can encode and publish a large commit
+    /// one bounded segment at a time instead of materializing all segment bytes.
+    pub(crate) fn put_segment_until(
+        &self,
+        database_id: &str,
+        lsn: u64,
+        bytes: &[u8],
+        handle: &ManifestHandle,
+        dl: Option<std::time::Instant>,
+    ) -> Result<(), PersistError> {
+        let key = seg::seg_key(self.kind, database_id, handle.epoch, lsn);
+        self.store_put_inm_dl(&key, bytes, dl)
+            .map_err(|e| match e {
+                // A segment with the same epoch+lsn already exists = we cannot collide with ourselves (serial) -> semantic conflict.
+                PersistError::Store(StoreError::PreconditionFailed) => PersistError::Fenced,
+                other => other,
+            })?;
+        Ok(())
+    }
+
+    /// Advance the manifest after every segment of one commit has been uploaded.
+    /// `first_lsn` is the first segment of the commit (used only for the lsn=0
+    /// baseline snapshot rule); `new_lsn` is the final segment and therefore the
+    /// committed head.
+    pub(crate) fn finish_publish_until(
+        &self,
+        database_id: &str,
+        first_lsn: u64,
+        new_lsn: u64,
+        wal_file_frames: u64,
+        handle: &mut ManifestHandle,
+        dl: Option<std::time::Instant>,
+    ) -> Result<(), PersistError> {
         let mut next = handle.clone();
         next.lsn = new_lsn;
         next.commits_since_ckpt = handle.commits_since_ckpt + 1;
@@ -1108,7 +1158,7 @@ impl Persister {
         // and necessarily yields a malformed db (integrity_check refuses to open). On publishing the first segment the current
         // db.sqlite (exactly the post-TRUNCATE baseline) is uploaded as snap-0, landing in the same batch as
         // the manifest CAS; an upload failure follows publish semantics -> Err.
-        if segments[0].0 == 1 && handle.snapshot.is_none() {
+        if first_lsn == 1 && handle.snapshot.is_none() {
             let snap = self.upload_snapshot_dl(
                 database_id,
                 handle.epoch,
@@ -1239,12 +1289,19 @@ impl Persister {
             return Err(PersistError::SnapshotTooLarge(len));
         }
         let key = seg::snap_key(self.kind, database_id, epoch, lsn);
-        let out = self
-            .bridge(dl, self.store.put_file(&key, db_file, true))
-            .map_err(|e| match e {
-                StoreError::PreconditionFailed => PersistError::Fenced,
-                other => PersistError::Store(other),
-            })?;
+        let (sha256, size) = match self.bridge(dl, self.store.put_file(&key, db_file, true)) {
+            Ok(out) => (out.sha256, out.len),
+            Err(StoreError::PreconditionFailed) => {
+                // Snapshot keys are immutable content addresses in everything but name.
+                // A promotion retry can therefore see the object its previous attempt
+                // already uploaded before losing the manifest CAS race. Treat that
+                // object as a successful upload only after re-downloading it and
+                // proving byte-for-byte identity; a divergent object at the same key
+                // remains fail-closed corruption.
+                self.verify_existing_snapshot(&key, db_file, len, dl)?
+            }
+            Err(other) => return Err(PersistError::Store(other)),
+        };
         let committed_at_ms = self.clock.now_ms();
         // Time Travel sidecar. Ordinary checkpoints keep it best-effort: their
         // segment chain remains replayable without it, so a transient metadata
@@ -1256,14 +1313,14 @@ impl Persister {
             database_id: database_id.into(),
             epoch,
             lsn,
-            sha256: out.sha256.clone(),
-            size: out.len,
+            sha256: sha256.clone(),
+            size,
             committed_at_ms,
         };
         let bytes = serde_json::to_vec(&meta)
             .map_err(|e| PersistError::Corrupt(format!("snapshot meta json: {e}")))?;
         let meta_key = seg::snap_meta_key(self.kind, database_id, epoch, lsn);
-        if let Err(e) = self.store_put(&meta_key, &bytes) {
+        if let Err(e) = self.store_put_dl(&meta_key, &bytes, dl) {
             if require_meta {
                 return Err(e);
             }
@@ -1273,10 +1330,51 @@ impl Persister {
         Ok(SnapshotRef {
             key,
             lsn,
-            sha256: out.sha256,
-            size: out.len,
+            sha256,
+            size,
             committed_at_ms,
         })
+    }
+
+    /// Verify that an already-existing immutable snapshot object is byte-identical
+    /// to `db_file`. The object key is write-once (`If-None-Match`), so once the
+    /// object exists it cannot be replaced; streaming it back to a temporary file
+    /// keeps the verification bounded for multi-GiB snapshots. The temporary file
+    /// is removed on every non-panic path.
+    fn verify_existing_snapshot(
+        &self,
+        key: &str,
+        db_file: &Path,
+        len: u64,
+        dl: Option<std::time::Instant>,
+    ) -> Result<(String, u64), PersistError> {
+        // Verification is serialized with the operation that can create these
+        // files (the writer lock for checkpoints, the follower sync lock for
+        // promotion). Sweep leftovers from a killed earlier attempt before
+        // adding a new one; the modification-time guard is the same conservative
+        // protection used for follower temp files.
+        prune_snap_verify_temps(
+            db_file.parent().unwrap_or_else(|| Path::new(".")),
+            std::time::SystemTime::now(),
+        );
+        let source_sha = sha256_file(db_file)?;
+        let tmp = db_file.with_file_name(format!(".snap-verify-{}.tmp", unique_suffix()));
+        let got = self.bridge(dl, self.store.get_to_file(key, &tmp));
+        let _ = std::fs::remove_file(&tmp);
+        let got = got.map_err(PersistError::Store)?;
+        let Some(out) = got else {
+            return Err(PersistError::Corrupt(
+                "existing snapshot object vanished during verification".into(),
+            ));
+        };
+        if out.len == len && out.sha256 == source_sha {
+            Ok((out.sha256, out.len))
+        } else {
+            Err(PersistError::Corrupt(format!(
+                "existing snapshot object content mismatch (len {} != {len} or sha256 differs)",
+                out.len
+            )))
+        }
     }
 
     /// RV-R31 #5: lease renewal during restore -- renew as soon as the remaining lease drops below half a period
@@ -1661,8 +1759,9 @@ impl Persister {
     ///
     /// The generation is copied to a temp file in the writer's own db dir,
     /// fsynced and integrity-checked before it can replace `db.sqlite`. An
-    /// existing local image is preserved as `db.sqlite.promote-backup-<id>`
-    /// instead of being deleted. The sidecar is written last (at the promoted
+    /// existing local image is moved aside as `db.sqlite.promote-backup-<id>`
+    /// only for the replacement window, then removed once the promoted image
+    /// and sidecar are durable. The sidecar is written last (at the promoted
     /// lsn with zero WAL frames, matching a fully checkpointed main file), so
     /// a later claim trusts the image without restoring.
     fn adopt_generation(
@@ -1680,6 +1779,10 @@ impl Persister {
         if db_file.exists() {
             if let Some(sc) = self.read_sidecar(&dir) {
                 if sc.trusted(lsn) {
+                    // Adoption already completed. Older backups are not a recovery
+                    // input anymore (the trusted image is the recovery input), so
+                    // do not let crash-interrupted attempts accumulate them.
+                    prune_promote_backups(&dir);
                     return Ok(db_file);
                 }
             }
@@ -1729,6 +1832,13 @@ impl Persister {
                 intent: false,
             },
         )?;
+        // The promoted image and sidecar are durable now (and, in the caller's
+        // ordering, the promotion manifest CAS has already succeeded). Every
+        // backup under this prefix -- including the one just produced and any
+        // left by an older version or a crash -- is therefore safe to remove.
+        // Cleanup is best-effort: a removal failure must not fail the completed
+        // promotion, and the next adoption retries it.
+        prune_promote_backups(&dir);
         Ok(db_file)
     }
 
@@ -2012,13 +2122,26 @@ impl Persister {
         database_id: &str,
         entries: &[TimelineEntry],
     ) -> Result<(), PersistError> {
+        self.upload_timeline_until(database_id, entries, None)
+    }
+
+    /// [`Self::upload_timeline`] bounded by the caller's deadline. A deadline
+    /// cut leaves the chunk outcome unknown; because chunk keys and contents
+    /// are derived from the same entries, a later re-upload is idempotent.
+    pub fn upload_timeline_until(
+        &self,
+        database_id: &str,
+        entries: &[TimelineEntry],
+        dl: Option<std::time::Instant>,
+    ) -> Result<(), PersistError> {
         let Some(last) = entries.last() else {
             return Ok(());
         };
         let bytes = timeline::encode_chunk(database_id, entries);
-        self.store_put(
+        self.store_put_dl(
             &timeline::chunk_key(self.kind, database_id, last.lsn),
             &bytes,
+            dl,
         )
     }
 
@@ -2428,6 +2551,53 @@ fn clear_sqlite_sidecars(path: &Path) {
         let mut side = path.as_os_str().to_os_string();
         side.push(suffix);
         let _ = std::fs::remove_file(PathBuf::from(side));
+    }
+}
+
+/// Best-effort cleanup of promotion backup images. A backup is useful only
+/// while adoption is in progress; once the promoted image and its sidecar are
+/// durable, keeping one copy per failover would leak a full database file.
+fn prune_promote_backups(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name.starts_with("db.sqlite.promote-backup-") {
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                tracing::warn!(file = %entry.path().display(), error = %e,
+                    "promotion backup cleanup failed (retried on the next adoption or trusted claim)");
+            }
+        }
+    }
+}
+
+/// Remove verification downloads left behind by a killed snapshot-conflict
+/// retry. Files modified after the current attempt started are left alone as a
+/// conservative guard against operator error sharing one directory.
+fn prune_snap_verify_temps(dir: &Path, attempt_started: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with(".snap-verify-") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|modified| modified <= attempt_started)
+            .unwrap_or(true);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
+        }
     }
 }
 

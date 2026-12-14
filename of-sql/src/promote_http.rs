@@ -197,26 +197,12 @@ async fn promote(
     let db = follower.database_id().to_string();
     let task_db = db.clone();
     let task = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, FollowerError> {
-        let plan = follower.promotion_plan()?;
-        if let Some(epoch) = request.expected_epoch {
-            if request.expected_lsn != Some(plan.expected_lsn) || epoch != plan.expected_epoch {
-                return Err(FollowerError::Corrupt(
-                    "promote expected epoch/lsn does not match the follower plan".into(),
-                ));
-            }
-        } else if request.expected_lsn.is_some() {
-            return Err(FollowerError::Corrupt(
-                "promote expected epoch/lsn must be supplied together".into(),
-            ));
-        }
-        if let Some(generation) = &request.generation {
-            if generation != &plan.generation {
-                return Err(FollowerError::Corrupt(
-                    "promote generation does not match the follower generation".into(),
-                ));
-            }
-        }
-        let outcome = follower.promote(&persister)?;
+        let outcome = follower.promote_checked(
+            &persister,
+            request.expected_epoch,
+            request.expected_lsn,
+            request.generation.as_deref(),
+        )?;
         let mut handle = outcome.handle.clone();
         let released = persister
             .release(&task_db, &mut handle, persister.clock().now_ms())

@@ -90,6 +90,228 @@ fn row_count(path: &std::path::Path) -> i64 {
         .unwrap()
 }
 
+
+
+/// Object-store wrapper that fails timeline chunk uploads while `fail` is set
+/// and counts every attempt. Segment and manifest writes use the real backend,
+/// isolating the commit-ack tax described by the timeline retry regression.
+struct TimelineFailStore {
+    inner: Arc<MemoryStore>,
+    fail: Arc<AtomicBool>,
+    timeline_puts: Arc<AtomicUsize>,
+    delay: Option<Duration>,
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for TimelineFailStore {
+    async fn get(&self, key: &str) -> Result<Option<of_objstore::StoredObject>, StoreError> {
+        self.inner.get(key).await
+    }
+    async fn head(&self, key: &str) -> Result<Option<of_objstore::ObjectMeta>, StoreError> {
+        self.inner.head(key).await
+    }
+    async fn put_if_none_match(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {
+        self.inner.put_if_none_match(key, body).await
+    }
+    async fn put_if_match(
+        &self,
+        key: &str,
+        expected: &str,
+        body: &[u8],
+    ) -> Result<String, StoreError> {
+        self.inner.put_if_match(key, expected, body).await
+    }
+    async fn put(&self, key: &str, body: &[u8]) -> Result<String, StoreError> {
+        if key.contains("/timeline/") {
+            self.timeline_puts.fetch_add(1, Ordering::SeqCst);
+            if let Some(delay) = self.delay {
+                tokio::time::sleep(delay).await;
+            }
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(StoreError::unavailable(
+                    true,
+                    "injected timeline upload failure",
+                ));
+            }
+        }
+        self.inner.put(key, body).await
+    }
+    async fn list(&self, prefix: &str) -> Result<of_objstore::ListPage, StoreError> {
+        self.inner.list(prefix).await
+    }
+    async fn delete(&self, key: &str) -> Result<(), StoreError> {
+        self.inner.delete(key).await
+    }
+    async fn put_file(
+        &self,
+        key: &str,
+        src: &std::path::Path,
+        if_none_match: bool,
+    ) -> Result<of_objstore::FilePutOutcome, StoreError> {
+        self.inner.put_file(key, src, if_none_match).await
+    }
+}
+
+#[test]
+fn timeline_upload_respects_the_caller_deadline() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let timeline_puts = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(TimelineFailStore {
+        inner: mem,
+        fail: Arc::new(AtomicBool::new(false)),
+        timeline_puts,
+        delay: Some(Duration::from_secs(5)),
+    });
+    let store: Arc<dyn ObjectStore> = probe;
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store, clock, root, 0);
+    let entries = vec![of_sql::timeline::TimelineEntry {
+        lsn: 1,
+        epoch: 1,
+        committed_at_ms: 1_000_000,
+    }];
+
+    let started = Instant::now();
+    let err = p
+        .upload_timeline_until(
+            DB,
+            &entries,
+            Some(started + Duration::from_millis(100)),
+        )
+        .unwrap_err();
+    assert!(of_sql::persist::is_deadline(&err), "{err:?}");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "deadline did not cut the timeline upload"
+    );
+}
+
+#[test]
+fn failed_timeline_flush_backs_off_instead_of_taxing_every_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let fail = Arc::new(AtomicBool::new(true));
+    let timeline_puts = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(TimelineFailStore {
+        inner: mem,
+        fail: fail.clone(),
+        timeline_puts: timeline_puts.clone(),
+        delay: None,
+    });
+    let store: Arc<dyn ObjectStore> = probe;
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store, clock.clone(), root.clone(), 0);
+    let reg = registry(root, p.clone());
+    let e = reg.get(D1, DB).unwrap();
+
+    write(&e, "CREATE TABLE t(v INTEGER)");
+    for i in 0..15 {
+        write(&e, &format!("INSERT INTO t VALUES ({i})"));
+    }
+    assert_eq!(e.commit_lsn(), 16);
+    assert_eq!(
+        timeline_puts.load(Ordering::SeqCst),
+        1,
+        "the threshold crossing should make exactly one flush attempt"
+    );
+
+    // First failure backs off for four commit lsn values: 17, 18 and 19 do
+    // not retry; 20 does.
+    for i in 15..18 {
+        write(&e, &format!("INSERT INTO t VALUES ({i})"));
+    }
+    assert_eq!(e.commit_lsn(), 19);
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 1);
+    write(&e, "INSERT INTO t VALUES (18)");
+    assert_eq!(e.commit_lsn(), 20);
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 2);
+
+    // The second failure backs off exponentially (eight commits). Once the
+    // store recovers, that single scheduled retry uploads the retained entries.
+    fail.store(false, Ordering::SeqCst);
+    for i in 19..26 {
+        write(&e, &format!("INSERT INTO t VALUES ({i})"));
+    }
+    assert_eq!(e.commit_lsn(), 27);
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 2);
+    write(&e, "INSERT INTO t VALUES (26)");
+    assert_eq!(e.commit_lsn(), 28);
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 3);
+    let timeline = p.read_timeline(DB).unwrap();
+    assert_eq!(timeline.latest().map(|entry| entry.lsn), Some(28));
+}
+
+#[test]
+fn engine_eviction_flushes_the_buffered_timeline_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let fail = Arc::new(AtomicBool::new(false));
+    let timeline_puts = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(TimelineFailStore {
+        inner: mem,
+        fail,
+        timeline_puts: timeline_puts.clone(),
+        delay: None,
+    });
+    let store: Arc<dyn ObjectStore> = probe;
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store, clock.clone(), root.clone(), 0);
+    let reg = registry(root, p).with_max_open_engines(1);
+    let other_db = "bcdefghijklmnopqrstuvwxyza";
+
+    // One commit is below the periodic sixteen-commit flush threshold. When
+    // capacity pressure evicts the now-idle engine, the tail must still be
+    // uploaded before the SQLite connection and lock fd are closed.
+    let first = reg.get(D1, DB).unwrap();
+    write(&first, "CREATE TABLE t(v INTEGER)");
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 0);
+    drop(first);
+
+    let _second = reg.get(D1, other_db).unwrap();
+    assert_eq!(
+        timeline_puts.load(Ordering::SeqCst),
+        1,
+        "idle engine eviction must not silently drop the in-memory timeline tail"
+    );
+}
+
+#[test]
+fn lease_release_forces_one_final_timeline_flush_despite_backoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let fail = Arc::new(AtomicBool::new(true));
+    let timeline_puts = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(TimelineFailStore {
+        inner: mem,
+        fail,
+        timeline_puts: timeline_puts.clone(),
+        delay: None,
+    });
+    let store: Arc<dyn ObjectStore> = probe;
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store, clock.clone(), root.clone(), 0);
+    let reg = registry(root, p);
+    let e = reg.get(D1, DB).unwrap();
+
+    write(&e, "CREATE TABLE t(v INTEGER)");
+    for i in 0..15 {
+        write(&e, &format!("INSERT INTO t VALUES ({i})"));
+    }
+    assert_eq!(e.commit_lsn(), 16);
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 1);
+
+    // The failed threshold flush is backed off on the commit path, but lease
+    // release is the last chance for the in-memory tail: it must still make
+    // one bounded final attempt instead of silently discarding every entry.
+    e.release_lease();
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 2);
+}
+
 #[test]
 fn timeline_is_flushed_every_sixteen_commits() {
     let tmp = tempfile::tempdir().unwrap();

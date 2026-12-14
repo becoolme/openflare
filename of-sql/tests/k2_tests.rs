@@ -828,6 +828,54 @@ async fn coverage_is_per_subscription() {
 }
 
 #[tokio::test]
+async fn reap_chunks_large_backlogs_and_cleans_coverage() {
+    let tmp = TempDir::new().unwrap();
+    let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+    let clock = Arc::new(of_sql::clock::TestClock::new(1_700_000_000_000));
+    let be = SqliteK2Backend::new(reg.clone()).with_clock(clock.clone());
+    let s = sid();
+    be.configure(&s, "orders", of_sql::k2::RETENTION_MIN_MS)
+        .await
+        .unwrap();
+
+    // One more record than one reap's fixed chunk budget. The rows are small,
+    // but the count is enough to prove the DELETE is chunked and capped rather
+    // than unbounded.
+    let total = of_sql::k2::K2_REAP_DELETE_CHUNK * of_sql::k2::K2_REAP_MAX_CHUNKS_PER_TABLE + 1;
+    let mut remaining = total;
+    while remaining > 0 {
+        let n = remaining.min(of_sql::k2::BATCH_MAX_RECORDS);
+        let records: Vec<K2Record> = (0..n)
+            .map(|_| K2Record {
+                content: b"x".to_vec(),
+                headers: "{}".into(),
+            })
+            .collect();
+        be.produce(&s, &records).await.unwrap();
+        remaining -= n;
+    }
+
+    // Lease a few records so the reap must also remove per-subscription
+    // coverage rows whose records disappeared.
+    let sub = be.create_subscription(&s, "c", "earliest").await.unwrap();
+    let leased = be.consume(&s, &sub.id, "w", 100).await.unwrap();
+    assert_eq!(leased.records.len(), 100);
+
+    clock.advance(of_sql::k2::RETENTION_MIN_MS as u64 + 1);
+    let first = be.reap(&s).await.unwrap();
+    assert_eq!(
+        first,
+        (
+            (of_sql::k2::K2_REAP_DELETE_CHUNK * of_sql::k2::K2_REAP_MAX_CHUNKS_PER_TABLE) as u64,
+            100
+        ),
+        "first reap must stop at its bounded chunk budget"
+    );
+    let second = be.reap(&s).await.unwrap();
+    assert_eq!(second, (1, 0), "the leftover record must converge next round");
+}
+
+#[tokio::test]
 async fn lease_ms_matches_cf_five_minutes() {
     assert_eq!(LEASE_MS, 300_000);
 }

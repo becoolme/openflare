@@ -559,6 +559,143 @@ fn promote_resumes_local_adoption_after_a_crash_between_cas_and_install() {
     assert_eq!(count(&f), 1);
 }
 
+#[test]
+fn promote_reuses_an_identical_snapshot_already_uploaded() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let reg = writer(store.clone(), clock.clone(), tmp.path().join("writer"), 0);
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&e, "INSERT INTO t VALUES (1)").unwrap();
+
+    let f = follower(store.clone(), clock.clone(), tmp.path().join("replica"));
+    f.sync_once().unwrap();
+    let plan = f.promotion_plan().unwrap();
+    let generation = f.root().join(&plan.generation);
+
+    // This is the object a previous promotion attempt had already uploaded
+    // before losing the manifest CAS race. Re-uploading the same key must be
+    // treated as an idempotent success after byte verification, not as fencing.
+    let key = seg::snap_key(D1, DB, plan.next_epoch, plan.expected_lsn);
+    of_objstore::block_on_store(store.put_file(&key, &generation, false)).unwrap();
+    // Verification uses a temporary download beside the generation. A leftover
+    // from a killed earlier attempt is swept before the retry adds a new one.
+    let stale_verify = f.root().join(".snap-verify-killed.tmp");
+    std::fs::write(&stale_verify, b"partial").unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+
+    let p = promoter(store, clock, tmp.path().join("promoted"), "promoter");
+    let out = f.promote(&p).unwrap();
+    assert_eq!(out.epoch, plan.next_epoch);
+    assert_eq!(out.lsn, plan.expected_lsn);
+    assert!(!out.resumed);
+    assert!(!stale_verify.exists(), "snapshot verification temp leaked");
+}
+
+#[test]
+fn promote_checked_rejects_stale_expected_values() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let reg = writer(store.clone(), clock.clone(), tmp.path().join("writer"), 0);
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&e, "INSERT INTO t VALUES (1)").unwrap();
+
+    let f = follower(store.clone(), clock.clone(), tmp.path().join("replica"));
+    f.sync_once().unwrap();
+    let plan = f.promotion_plan().unwrap();
+    let p = promoter(store, clock, tmp.path().join("promoted"), "promoter");
+
+    let err = f
+        .promote_checked(&p, Some(plan.expected_epoch), Some(plan.expected_lsn + 1), None)
+        .unwrap_err();
+    assert!(matches!(err, FollowerError::Corrupt(_)), "{err:?}");
+    let err = f
+        .promote_checked(&p, None, None, Some("gen-not-the-current-one"))
+        .unwrap_err();
+    assert!(matches!(err, FollowerError::Corrupt(_)), "{err:?}");
+}
+
+#[test]
+fn sync_sweeps_temp_files_left_by_killed_attempts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let reg = writer(store.clone(), clock.clone(), tmp.path().join("writer"), 0);
+    let e = reg.get(D1, DB).unwrap();
+    write(&e, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&e, "INSERT INTO t VALUES (1)").unwrap();
+
+    let root = tmp.path().join("replica");
+    let f = follower(store, clock, root.clone());
+    for name in [".bootstrap-killed", ".apply-killed", ".state-killed"] {
+        std::fs::write(root.join(name), b"partial").unwrap();
+    }
+    let keep = root.join(".unrelated-temp");
+    std::fs::write(&keep, b"keep").unwrap();
+    // The sweep deliberately leaves files newer than the attempt start alone
+    // as a conservative guard against a misconfigured second follower process.
+    std::thread::sleep(Duration::from_millis(10));
+
+    f.sync_once().unwrap();
+    for name in [".bootstrap-killed", ".apply-killed", ".state-killed"] {
+        assert!(!root.join(name).exists(), "{name} was not swept");
+    }
+    assert!(keep.exists());
+}
+
+#[test]
+fn successful_promotion_prunes_backup_images() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let old_reg = writer(store.clone(), clock.clone(), tmp.path().join("old"), 0);
+    let old = old_reg.get(D1, DB).unwrap();
+    write(&old, "CREATE TABLE t(v INTEGER)").unwrap();
+    write(&old, "INSERT INTO t VALUES (1)").unwrap();
+
+    let f = follower(store.clone(), clock.clone(), tmp.path().join("replica"));
+    f.sync_once().unwrap();
+
+    // A previous untrusted writer image forces adoption through the backup
+    // rename path; one older backup simulates a version killed before cleanup.
+    let writer_root = tmp.path().join("promoted");
+    let db_file = of_sql::paths::derive_db_file(&writer_root, DB).unwrap();
+    let dir = db_file.parent().unwrap();
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(&db_file, b"untrusted previous image").unwrap();
+    std::fs::write(dir.join("db.sqlite.promote-backup-old"), b"old backup").unwrap();
+
+    let p = promoter(store.clone(), clock.clone(), writer_root.clone(), "promoter");
+    let out = f.promote(&p).unwrap();
+    let backups: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|entry| entry.ok())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("db.sqlite.promote-backup-"))
+        })
+        .collect();
+    assert!(backups.is_empty(), "promotion backups leaked: {backups:?}");
+
+    // If the process dies in the tiny window between the durable sidecar write
+    // and adoption cleanup, the next trusted claim finishes the cleanup rather
+    // than leaving a full database copy behind for the process lifetime.
+    let mut handle = out.handle.clone();
+    p.release(DB, &mut handle, clock.now_ms()).unwrap();
+    std::fs::write(dir.join("db.sqlite.promote-backup-crash"), b"crash leftover").unwrap();
+    let new_reg = writer(store, clock, writer_root, 0);
+    let _new = new_reg.get(D1, DB).unwrap();
+    assert!(
+        !dir.join("db.sqlite.promote-backup-crash").exists(),
+        "trusted claim did not finish crash-interrupted backup cleanup"
+    );
+}
+
 #[tokio::test]
 async fn promote_http_cas_requires_service_auth_and_promotes() {
     use std::sync::Arc as StdArc;
