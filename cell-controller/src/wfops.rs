@@ -679,6 +679,26 @@ pub fn is_wf_kind(kind: &str) -> bool {
     )
 }
 
+fn note_volume_backup_receipt(
+    volume_backup_exec: Option<&crate::volume_backup::VolumeBackupExecutor>,
+    op: &CellOp,
+) {
+    if crate::volume_backup::is_volume_backup_kind(&op.kind) {
+        if let Some(exec) = volume_backup_exec {
+            exec.receipt_persisted(&op.id);
+        }
+    }
+}
+
+fn note_volume_backup_acked(
+    volume_backup_exec: Option<&crate::volume_backup::VolumeBackupExecutor>,
+    op_id: &str,
+) {
+    if let Some(exec) = volume_backup_exec {
+        exec.receipt_acked(op_id);
+    }
+}
+
 pub async fn wfops_tick(
     source: &HttpCellOpsSource,
     sink: &HttpCellOpsAckSink,
@@ -702,6 +722,12 @@ pub async fn wfops_tick(
     order: &crate::d1ops::D1OrderGuard,
     limit: u32,
 ) -> Result<usize, String> {
+    // Volume uploads keep running after their op leaves the pending page
+    // (short poll outage or expiry). Maintain them before the fetch so even
+    // an empty page reaps expired tasks and frees their permits.
+    if let Some(exec) = volume_backup_exec {
+        exec.reap().await;
+    }
     let ops = source.fetch(limit).await?;
     if ops.is_empty() {
         return Ok(0);
@@ -714,7 +740,11 @@ pub async fn wfops_tick(
         }
         let ack = if let Some(rec) = executed.get(&op.id) {
             // Already executed — replay the persisted outcome, never
-            // re-enter the engine (at-most-once for replayed ops).
+            // re-enter the engine (at-most-once for replayed ops). A volume
+            // upload keeps its outcome/files until this durable receipt exists;
+            // replay is also the cleanup point after a crash in the narrow
+            // journal-to-cleanup window.
+            note_volume_backup_receipt(volume_backup_exec, op);
             CellOpAck {
                 seq: op.seq,
                 status: match rec.status.as_str() {
@@ -877,6 +907,11 @@ pub async fn wfops_tick(
             if !is_pure_read_kind(&op.kind) {
                 executed.record(&op.id, &ack);
             }
+            // Volume-backup upload outcomes are independent of the op page:
+            // now that the receipt is durable, the runner files can go. The
+            // in-memory outcome stays until the ack lands or the op expires.
+            // Deferred ops never reach this line.
+            note_volume_backup_receipt(volume_backup_exec, op);
             ack
         };
         acks.push(ack);
@@ -894,6 +929,7 @@ pub async fn wfops_tick(
             sink.ack(&acks[range.clone()]).await?;
             for id in &done_ids[range] {
                 seen.insert(id.clone(), ());
+                note_volume_backup_acked(volume_backup_exec, id);
             }
         }
         while seen.len() > crate::execset::SEEN_CAP {
