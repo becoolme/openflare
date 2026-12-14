@@ -114,6 +114,35 @@ pub struct CellOpAck {
 pub const SEEN_CAP: usize = 4096;
 pub type SeenSet = std::collections::BTreeMap<String, ()>;
 
+/// Split `acks` into contiguous ranges whose serialized size stays
+/// within `budget` (each ack counted with its trailing comma, so the
+/// comma-separated joined form fits too — callers subtract their own
+/// envelope overhead from their body cap). A single ack larger than
+/// `budget` is always its own batch: it cannot be split across POSTs,
+/// and every executor caps its results well below the ack caps its
+/// channel posts under.
+pub fn ack_batches<T: serde::Serialize>(
+    acks: &[T],
+    budget: usize,
+) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut used = 0usize;
+    for (i, a) in acks.iter().enumerate() {
+        let sz = serde_json::to_vec(a).map(|v| v.len()).unwrap_or(budget) + 1;
+        if i > start && used.saturating_add(sz) > budget {
+            out.push(start..i);
+            start = i;
+            used = 0;
+        }
+        used = used.saturating_add(sz);
+    }
+    if start < acks.len() {
+        out.push(start..acks.len());
+    }
+    out
+}
+
 /// Persisted executed-op set (W3-r2/W3-r3, extracted W4).
 ///
 /// Per-op durability: `record` appends `(op_id, outcome)` to

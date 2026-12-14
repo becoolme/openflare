@@ -282,6 +282,11 @@ const MAX_OPS_PAGE_BYTES: usize = 2 * 1024 * 1024;
 /// the control-plane bound.
 const MAX_RESULT_BYTES: usize = 192 * 1024;
 const MAX_ACK_BODY_BYTES: usize = 1024 * 1024;
+/// Envelope overhead of one ack POST body (`{"acks":[...]}` is 11
+/// bytes) plus slack — subtracted from [`MAX_ACK_BODY_BYTES`] by the
+/// ack chunker so every serialized chunk body stays within the cap
+/// the sink enforces (issue #881).
+const ACK_BODY_OVERHEAD_BYTES: usize = 16;
 const DATABASE_ID_LEN: usize = 26;
 
 /// Outcome of reading a response body under a hard byte cap.
@@ -1356,7 +1361,11 @@ pub use crate::execset::{SeenSet, SEEN_CAP};
 /// `executed` records the terminal outcome durably BEFORE the ack POST
 /// — a crash between execute and ack replays the stored outcome on
 /// redelivery instead of re-executing the write. `seen` marks an id
-/// only after its ACK POSTed.
+/// only after its ACK POSTed. Acks POST in byte-budgeted chunks (each
+/// serialized body within `MAX_ACK_BODY_BYTES`): a page can carry
+/// several results each just under `MAX_RESULT_BYTES`, and one
+/// oversized POST would otherwise fail identically on every tick and
+/// poison the whole page (issue #881).
 pub async fn ops_tick(
     source: &HttpD1OpsSource,
     sink: &HttpD1OpsAckSink,
@@ -1413,16 +1422,24 @@ pub async fn ops_tick(
         done_dbs.push((op.database_id.clone(), op.id.clone()));
     }
     if !acks.is_empty() {
-        sink.ack(&acks).await?;
-        for id in done_ids {
-            seen.insert(id, ());
-        }
-        for (db, op_id) in done_dbs {
-            order.release(&db, &op_id);
-        }
-        while seen.len() > SEEN_CAP {
-            if let Some(k) = seen.keys().next().cloned() {
-                seen.remove(&k);
+        // One page can carry several results each just under
+        // MAX_RESULT_BYTES (six ~190 KiB results exceed the 1 MiB ack
+        // cap) — POST in byte-budgeted chunks so no single body is
+        // rejected for size. Ids are marked seen and order entries
+        // released only after THEIR chunk lands; a failed chunk leaves
+        // exactly its ops un-acked, and the next tick replays just
+        // their journaled outcomes instead of re-executing (issue #881).
+        let budget = MAX_ACK_BODY_BYTES.saturating_sub(ACK_BODY_OVERHEAD_BYTES);
+        for range in crate::execset::ack_batches(&acks, budget) {
+            sink.ack(&acks[range.clone()]).await?;
+            for i in range {
+                seen.insert(done_ids[i].clone(), ());
+                order.release(&done_dbs[i].0, &done_dbs[i].1);
+            }
+            while seen.len() > SEEN_CAP {
+                if let Some(k) = seen.keys().next().cloned() {
+                    seen.remove(&k);
+                }
             }
         }
     }
@@ -2542,6 +2559,416 @@ mod tests {
             }
         });
         (format!("http://127.0.0.1:{port}"), h)
+    }
+
+    #[test]
+    fn ack_batches_keep_each_posted_body_within_cap() {
+        // Issue #881: six results just under MAX_RESULT_BYTES exceed
+        // the 1 MiB ack cap in one POST — chunking must split them so
+        // every serialized body the sink would send fits the cap.
+        let mk = |seq: i64| D1OpAck {
+            seq,
+            status: "DONE",
+            result: Some(serde_json::json!({ "blob": "x".repeat(190 * 1024) })),
+            error: None,
+        };
+        let acks: Vec<D1OpAck> = (1..=6).map(mk).collect();
+        let budget = MAX_ACK_BODY_BYTES - ACK_BODY_OVERHEAD_BYTES;
+        let ranges = crate::execset::ack_batches(&acks, budget);
+        assert!(ranges.len() > 1, "oversized page must chunk: {ranges:?}");
+        let mut covered = 0;
+        for r in &ranges {
+            let body = serde_json::json!({ "acks": &acks[r.clone()] }).to_string();
+            assert!(
+                body.len() <= MAX_ACK_BODY_BYTES,
+                "chunk body {} bytes over cap",
+                body.len()
+            );
+            assert_eq!(r.start, covered);
+            covered = r.end;
+        }
+        assert_eq!(covered, acks.len());
+        assert!(crate::execset::ack_batches::<D1OpAck>(&[], budget).is_empty());
+        // A single ack over budget is still its own batch (never dropped).
+        let huge = vec![D1OpAck {
+            seq: 1,
+            status: "DONE",
+            result: Some(serde_json::json!({ "blob": "x".repeat(2 * MAX_ACK_BODY_BYTES) })),
+            error: None,
+        }];
+        assert_eq!(crate::execset::ack_batches(&huge, budget), vec![0..1]);
+        // Exact fit: two acks whose (serialized len + comma) sizes sum
+        // exactly to budget stay one batch (the split test is `>`),
+        // and the posted body still fits — envelope included. A third
+        // such ack splits off.
+        let base_len = serde_json::to_vec(&D1OpAck {
+            seq: 1,
+            status: "DONE",
+            result: Some(serde_json::json!({ "blob": "" })),
+            error: None,
+        })
+        .unwrap()
+        .len();
+        let fit_blob = budget / 2 - 1 - base_len;
+        let fit = |seq: i64| D1OpAck {
+            seq,
+            status: "DONE",
+            result: Some(serde_json::json!({ "blob": "x".repeat(fit_blob) })),
+            error: None,
+        };
+        let two = vec![fit(1), fit(2)];
+        assert_eq!(crate::execset::ack_batches(&two, budget), vec![0..2]);
+        let body = serde_json::json!({ "acks": &two }).to_string();
+        assert!(body.len() <= MAX_ACK_BODY_BYTES, "exact-fit body over cap");
+        let three = vec![fit(1), fit(2), fit(3)];
+        assert_eq!(
+            crate::execset::ack_batches(&three, budget),
+            vec![0..2, 2..3]
+        );
+    }
+
+    /// Recording stub for issue #881: like [`stub_d1_plane`] but reads
+    /// each request in full (ack bodies run to ~1 MiB), records every
+    /// ack POST's body length and acked seqs, and can fail one ack
+    /// attempt (1-based; 0 = never) with a 500.
+    async fn stub_d1_plane_recording_acks(
+        ops_json: String,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ack_seqs: std::sync::Arc<std::sync::Mutex<Vec<Vec<i64>>>>,
+        ack_lens: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        ack_attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        fail_ack_attempt: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let h = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let ops = ops_json.clone();
+                let hits = hits.clone();
+                let ack_seqs = ack_seqs.clone();
+                let ack_lens = ack_lens.clone();
+                let ack_attempts = ack_attempts.clone();
+                tokio::spawn(async move {
+                    use std::sync::atomic::Ordering::SeqCst;
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf: Vec<u8> = Vec::new();
+                    let mut tmp = [0u8; 8192];
+                    let header_pos = loop {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break None,
+                            Ok(n) => {
+                                buf.extend_from_slice(&tmp[..n]);
+                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                    break Some(pos);
+                                }
+                            }
+                        }
+                    };
+                    let Some(pos) = header_pos else { return };
+                    let header_text = String::from_utf8_lossy(&buf[..pos]).into_owned();
+                    let content_len = header_text
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                v.trim().parse::<usize>().ok()
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or(0);
+                    let target = pos + 4 + content_len;
+                    while buf.len() < target {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body: Vec<u8> = buf[pos + 4..target.min(buf.len())].to_vec();
+                    let line = header_text.lines().next().unwrap_or("").to_string();
+                    let (status, resp_body) = if line.starts_with("POST /dbs/") {
+                        hits.fetch_add(1, SeqCst);
+                        ("200 OK", r#"{"success":true}"#.to_string())
+                    } else if line.starts_with("POST ") && line.contains("-ops/ack") {
+                        let attempt = ack_attempts.fetch_add(1, SeqCst) + 1;
+                        ack_lens.lock().unwrap().push(body.len());
+                        let seqs = serde_json::from_slice::<serde_json::Value>(&body)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("acks")?.as_array().map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|a| a.get("seq").and_then(|s| s.as_i64()))
+                                        .collect::<Vec<i64>>()
+                                })
+                            })
+                            .unwrap_or_default();
+                        ack_seqs.lock().unwrap().push(seqs);
+                        if attempt == fail_ack_attempt {
+                            ("500 Internal Server Error", "{}".to_string())
+                        } else {
+                            ("200 OK", "{}".to_string())
+                        }
+                    } else if line.starts_with("GET ") && line.contains("/d1-ops") {
+                        ("200 OK", ops)
+                    } else {
+                        ("404 Not Found", "{}".to_string())
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\ncontent-length: {}\r\ncontent-type: application/json\r\nconnection: close\r\n\r\n{resp_body}",
+                        resp_body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), h)
+    }
+
+    struct BigAckFixture {
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ack_seqs: std::sync::Arc<std::sync::Mutex<Vec<Vec<i64>>>>,
+        ack_lens: std::sync::Arc<std::sync::Mutex<Vec<usize>>>,
+        src: HttpD1OpsSource,
+        sink: HttpD1OpsAckSink,
+        exec: D1OpsExecutor,
+        executed: crate::execset::ExecutedSet,
+        guard: D1OrderGuard,
+        db: String,
+        ids: Vec<String>,
+        _server: tokio::task::JoinHandle<()>,
+        _dir: tempfile::TempDir,
+    }
+
+    /// Journaled EXECUTE outcomes with one `blob` result string of
+    /// `blob_lens[i]` bytes per op (the issue #881 poison shape when
+    /// each is ~190 KiB): replay needs no data-plane hits.
+    async fn big_result_fixture(fail_ack_attempt: usize, blob_lens: &[usize]) -> BigAckFixture {
+        let db = "f".repeat(26);
+        let ids: Vec<String> = (1..=blob_lens.len())
+            .map(|seq| format!("d1-op-{seq}"))
+            .collect();
+        let ops: Vec<serde_json::Value> = (1..=blob_lens.len())
+            .map(|seq| {
+                serde_json::json!({
+                    "id": format!("d1-op-{seq}"), "seq": seq, "kind": "EXECUTE",
+                    "databaseId": db, "payload": {"sql":"select 1"},
+                    "expiresAt": 9999999999i64
+                })
+            })
+            .collect();
+        let ops_json = serde_json::json!({ "data": { "ops": ops } }).to_string();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ack_seqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ack_lens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let ack_attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, server) = stub_d1_plane_recording_acks(
+            ops_json,
+            hits.clone(),
+            ack_seqs.clone(),
+            ack_lens.clone(),
+            ack_attempts,
+            fail_ack_attempt,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: base.clone(),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 2,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let src =
+            HttpD1OpsSource::new(&base, "cell-1", "t".into(), Duration::from_secs(2)).unwrap();
+        let sink =
+            HttpD1OpsAckSink::new(&base, "cell-1", "t".into(), Duration::from_secs(2)).unwrap();
+        let mut executed = crate::execset::ExecutedSet::memory();
+        for (i, id) in ids.iter().enumerate() {
+            executed.record(
+                id,
+                &crate::execset::CellOpAck {
+                    seq: (i + 1) as i64,
+                    status: "DONE",
+                    result: Some(serde_json::json!({ "blob": "x".repeat(blob_lens[i]) })),
+                    error: None,
+                },
+            );
+        }
+        BigAckFixture {
+            hits,
+            ack_seqs,
+            ack_lens,
+            src,
+            sink,
+            exec,
+            executed,
+            guard: D1OrderGuard::default(),
+            db,
+            ids,
+            _server: server,
+            _dir: dir,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_page_over_ack_cap_posts_in_chunks() {
+        // Issue #881: the whole page in one POST exceeds the 1 MiB ack
+        // cap and fails on every tick forever. Chunked, every POST
+        // fits, and all ops reach seen/released exactly once.
+        let mut fx = big_result_fixture(0, &[190 * 1024; 6]).await;
+        let mut seen = SeenSet::default();
+        assert_eq!(
+            ops_tick(
+                &fx.src,
+                &fx.sink,
+                &fx.exec,
+                &mut seen,
+                &mut fx.executed,
+                &fx.guard,
+                8
+            )
+            .await
+            .unwrap(),
+            6
+        );
+        assert_eq!(
+            fx.hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "journaled outcomes replay — no re-execution"
+        );
+        assert_eq!(
+            *fx.ack_seqs.lock().unwrap(),
+            vec![vec![1, 2, 3, 4, 5], vec![6]],
+            "page POSTs in cap-sized chunks, in order"
+        );
+        for len in fx.ack_lens.lock().unwrap().iter() {
+            assert!(*len <= MAX_ACK_BODY_BYTES, "ack body {len} over cap");
+        }
+        for id in &fx.ids {
+            assert!(seen.contains_key(id), "{id} not marked seen");
+        }
+        assert!(!fx.guard.is_blocked(&fx.db), "all ops acked — released");
+    }
+
+    #[tokio::test]
+    async fn failed_ack_chunk_leaves_only_its_ops_for_replay() {
+        // Issue #881: seen/release happen per chunk. When the second
+        // chunk's POST fails, the first chunk's ops stay acked and
+        // released, the failed chunk's op stays unseen and blocked,
+        // and the next tick replays just that op from the journal.
+        let mut fx = big_result_fixture(2, &[190 * 1024; 6]).await;
+        let mut seen = SeenSet::default();
+        let err = ops_tick(
+            &fx.src,
+            &fx.sink,
+            &fx.exec,
+            &mut seen,
+            &mut fx.executed,
+            &fx.guard,
+            8,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("500"), "{err}");
+        assert_eq!(
+            *fx.ack_seqs.lock().unwrap(),
+            vec![vec![1, 2, 3, 4, 5], vec![6]]
+        );
+        for id in &fx.ids[..5] {
+            assert!(seen.contains_key(id), "{id} acked in chunk 1");
+        }
+        assert!(
+            !seen.contains_key(&fx.ids[5]),
+            "failed chunk's op must stay unseen for replay"
+        );
+        assert!(
+            fx.guard.is_blocked(&fx.db),
+            "failed chunk's op must stay blocked"
+        );
+        // Recovery tick: only the stranded op replays and acks.
+        assert_eq!(
+            ops_tick(
+                &fx.src,
+                &fx.sink,
+                &fx.exec,
+                &mut seen,
+                &mut fx.executed,
+                &fx.guard,
+                8
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(fx.ack_seqs.lock().unwrap().last().cloned(), Some(vec![6]));
+        assert!(
+            seen.contains_key(&fx.ids[5]),
+            "stranded op acked on recovery"
+        );
+        assert!(!fx.guard.is_blocked(&fx.db), "released after recovery");
+        assert_eq!(
+            fx.hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "recovery replays the journal — no re-execution"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_ack_chunking_subtracts_envelope_overhead() {
+        // Boundary pin for issue #881: the first three acks'
+        // (serialized len + comma) sizes sum to MAX_ACK_BODY_BYTES - 5.
+        // Chunking only stays within the cap if the budget subtracts
+        // the `{"acks":[...]}` envelope overhead — with a raw-cap
+        // budget they would ride in one POST whose body exceeds the
+        // cap by the envelope, and the sink would reject the page.
+        let base_len = |seq: i64| {
+            serde_json::to_vec(&D1OpAck {
+                seq,
+                status: "DONE",
+                result: Some(serde_json::json!({ "blob": "" })),
+                error: None,
+            })
+            .unwrap()
+            .len()
+        };
+        // (serialized len + 1 comma) per ack, summing to cap - 5.
+        let want = [400_000usize, 400_000, MAX_ACK_BODY_BYTES - 5 - 800_000];
+        let mut blob_lens: Vec<usize> = want
+            .iter()
+            .enumerate()
+            .map(|(i, w)| w - 1 - base_len((i + 1) as i64))
+            .collect();
+        blob_lens.push(10); // a small trailing ack
+        let mut fx = big_result_fixture(0, &blob_lens).await;
+        let mut seen = SeenSet::default();
+        assert_eq!(
+            ops_tick(
+                &fx.src,
+                &fx.sink,
+                &fx.exec,
+                &mut seen,
+                &mut fx.executed,
+                &fx.guard,
+                8
+            )
+            .await
+            .unwrap(),
+            4
+        );
+        assert_eq!(
+            *fx.ack_seqs.lock().unwrap(),
+            vec![vec![1, 2], vec![3, 4]],
+            "third ack must split off once envelope overhead is charged"
+        );
+        for len in fx.ack_lens.lock().unwrap().iter() {
+            assert!(*len <= MAX_ACK_BODY_BYTES, "ack body {len} over cap");
+        }
     }
 
     #[tokio::test]
