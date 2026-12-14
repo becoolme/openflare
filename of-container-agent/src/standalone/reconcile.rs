@@ -18,9 +18,12 @@
 //! - a tenant absent from the assignment, or a container absent from its
 //!   tenant, has its instances and sockets removed; its volumes are retained.
 //!   Only a `containerDeletions` entry with a `volumeId` purges a volume.
-//! - a container present with `stopped: true` has every replica retired
-//!   and none restarted, but stays in desired state (volumes retained)
-//!   until a later spec without `stopped` starts the same deployment.
+//! - a container present with `stopped: true` retires every replica and
+//!   starts none. Retirement failures keep the instance tracked and are
+//!   retried: only confirmed removal may forget it, and only confirmed
+//!   stop/removal state may become no-writer evidence. The container stays
+//!   in desired state (volumes retained) until a later spec without
+//!   `stopped` starts the same deployment.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
@@ -348,10 +351,63 @@ struct Instance {
     host_hash: Option<String>,
 }
 
+/// Progress of a stopped desired state's instance retirement. Unlike ordinary
+/// rollout retirement this tracking must survive a failed Docker call: the
+/// instance may still be the container's writer, so forgetting it would fabricate
+/// quiescence evidence.
+#[derive(Clone, Debug)]
+struct Retirement {
+    /// Docker positively confirmed the instance stopped. Once true this stays
+    /// sticky: a container cannot start itself again, while later stop/remove
+    /// calls may still fail ambiguously.
+    confirmed_stopped: bool,
+    next_retry: Instant,
+    backoff_step: u32,
+    /// Last ambiguous retirement failure. Confirmed-stopped instances do not
+    /// carry this as a container error because they no longer prove a writer.
+    error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RetireOutcome {
+    /// Docker removed the object (or reported it absent), so all runner-owned
+    /// resources may be released.
+    Gone,
+    /// Stop succeeded but removal did not. The writer is verifiably stopped,
+    /// yet the Docker object and its lease still belong to it.
+    StoppedPendingRemoval,
+    /// Neither the stopped state nor removal is proven.
+    Unknown(String),
+}
+
+fn record_retirement(
+    retirements: &mut BTreeMap<String, Retirement>,
+    instance: &str,
+    confirmed_stopped: bool,
+    error: Option<String>,
+    now: Instant,
+) {
+    let previous = retirements.get(instance);
+    let step = previous.map(|r| r.backoff_step).unwrap_or(0);
+    let confirmed_stopped = confirmed_stopped || previous.is_some_and(|r| r.confirmed_stopped);
+    retirements.insert(
+        instance.to_string(),
+        Retirement {
+            confirmed_stopped,
+            next_retry: now + backoff(step),
+            backoff_step: step.saturating_add(1),
+            error: if confirmed_stopped { None } else { error },
+        },
+    );
+}
+
 #[derive(Default)]
 struct ContainerState {
     generation: u64,
     instances: Vec<Instance>,
+    /// Retirement progress for instances retained because Docker did not
+    /// confirm removal. Keyed by instance name.
+    retirements: BTreeMap<String, Retirement>,
     error: Option<String>,
     create_failures: u32,
     next_create: Option<Instant>,
@@ -1024,6 +1080,18 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             .any(|job| job.request.stop_container && &job.key == key)
     }
 
+    fn assignment_stopped(&self, key: &Key) -> bool {
+        self.assignment.as_ref().is_some_and(|assignment| {
+            assignment.tenants.iter().any(|tenant| {
+                tenant.tenant_id == key.0
+                    && tenant
+                        .standalone_containers
+                        .iter()
+                        .any(|spec| spec.container_id == key.1 && spec.stopped)
+            })
+        })
+    }
+
     async fn adopt(&mut self, now: Instant) -> std::io::Result<()> {
         let listed = self.docker.list_instances().await?;
         for item in listed {
@@ -1046,7 +1114,24 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 let _ = self.docker.remove(&item.name).await;
                 continue;
             };
-            let state = self.containers.entry((tenant, container)).or_default();
+            let key = (tenant, container);
+            let adoption_proves_stopped = !item.running && self.assignment_stopped(&key);
+            let state = self.containers.entry(key).or_default();
+            if adoption_proves_stopped {
+                // The adoption list is current positive evidence, and no
+                // runner start can have happened since it was taken. Seed the
+                // proof here rather than inferring it from a possibly stale
+                // backoff state later.
+                state.retirements.insert(
+                    item.name.clone(),
+                    Retirement {
+                        confirmed_stopped: true,
+                        next_retry: now,
+                        backoff_step: 0,
+                        error: None,
+                    },
+                );
+            }
             if let Some(generation) = naming::instance_generation(&item.name) {
                 state.generation = state.generation.max(generation + 1);
             }
@@ -1531,14 +1616,49 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             // again. Unlike disappearance this is not teardown — the
             // state entry stays so status keeps reporting the
             // container. No fingerprint, image pull or secret is
-            // needed to stay stopped.
+            // needed to stay stopped. A failed stop/remove is not proof
+            // of quiescence: keep the instance tracked and retry it with
+            // backoff until Docker confirms removal.
             self.proxy
                 .retain_container(&key.0, &key.1, &BTreeSet::new());
+            let mut kept = Vec::new();
             for instance in std::mem::take(&mut state.instances) {
-                self.retire(&instance).await;
+                let due = state
+                    .retirements
+                    .get(&instance.name)
+                    .is_none_or(|retirement| now >= retirement.next_retry);
+                if !due {
+                    kept.push(instance);
+                    continue;
+                }
+                match self.retire(&instance).await {
+                    RetireOutcome::Gone => {
+                        state.retirements.remove(&instance.name);
+                    }
+                    RetireOutcome::StoppedPendingRemoval => {
+                        record_retirement(&mut state.retirements, &instance.name, true, None, now);
+                        kept.push(instance);
+                    }
+                    RetireOutcome::Unknown(error) => {
+                        record_retirement(
+                            &mut state.retirements,
+                            &instance.name,
+                            false,
+                            Some(error),
+                            now,
+                        );
+                        kept.push(instance);
+                    }
+                }
             }
+            state.instances = kept;
             state.host_migration = None;
-            state.error = None;
+            state.error = state.instances.iter().find_map(|instance| {
+                state
+                    .retirements
+                    .get(&instance.name)
+                    .and_then(|retirement| retirement.error.clone())
+            });
             self.containers.insert(key.clone(), state);
             return;
         }
@@ -1569,8 +1689,12 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         let is_active = |instance: &Instance| {
             instance.deployment_id == spec.deployment_id && instance.spec_hash == target.hash
         };
-        // Active instances adopt the current spec's runtime settings.
+        // Active instances adopt the current spec's runtime settings. A start
+        // after `stopped` cancels retirement for the exact active instance:
+        // no replacement was created while it was stopped, so reusing it cannot
+        // create a second writer.
         for instance in state.instances.iter_mut().filter(|i| is_active(i)) {
+            state.retirements.remove(&instance.name);
             instance.health = spec.health_check.clone();
             instance.restart_policy = spec.restart_policy;
             instance.ports = spec
@@ -1794,16 +1918,32 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         self.retire_with_grace(instance, grace).await;
     }
 
-    async fn retire(&mut self, instance: &Instance) {
+    async fn retire(&mut self, instance: &Instance) -> RetireOutcome {
         self.retire_with_grace(instance, self.config.stop_grace)
-            .await;
+            .await
     }
 
-    async fn retire_with_grace(&mut self, instance: &Instance, grace: Duration) {
-        if let Err(error) = self.docker.stop(&instance.name, grace).await {
-            tracing::warn!(%error, instance = %instance.name, "stop failed");
+    async fn retire_with_grace(&mut self, instance: &Instance, grace: Duration) -> RetireOutcome {
+        let stop_error = match self.docker.stop(&instance.name, grace).await {
+            Ok(()) => None,
+            Err(error) => {
+                tracing::warn!(%error, instance = %instance.name, "stop failed");
+                Some(error.to_string())
+            }
+        };
+        if let Err(error) = self.docker.remove(&instance.name).await {
+            tracing::warn!(%error, instance = %instance.name, "remove failed");
+            let remove_error = error.to_string();
+            return match stop_error {
+                Some(stop_error) => RetireOutcome::Unknown(format!(
+                    "instance {}: stop failed: {stop_error}; forced remove failed: {remove_error}",
+                    instance.name
+                )),
+                None => RetireOutcome::StoppedPendingRemoval,
+            };
         }
-        self.release(instance).await;
+        self.release_resources(instance).await;
+        RetireOutcome::Gone
     }
 
     async fn release(&mut self, instance: &Instance) {
@@ -1811,6 +1951,10 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             tracing::warn!(%error, instance = %instance.name, "remove failed");
             return;
         }
+        self.release_resources(instance).await;
+    }
+
+    async fn release_resources(&mut self, instance: &Instance) {
         if let Some(volume) = &instance.secret_volume {
             if let Err(error) = self.docker.remove_volume(volume).await {
                 tracing::warn!(%error, volume, "secret volume removal failed");
@@ -1967,6 +2111,13 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     }
 
     fn update_proxy(&mut self, key: &Key, spec: &StandaloneContainerDesired) {
+        if spec.stopped {
+            // Retained retirement failures may still be running; while the
+            // desired state is stopped they never re-enter a serving socket.
+            self.proxy
+                .retain_container(&key.0, &key.1, &BTreeSet::new());
+            return;
+        }
         let Some(state) = self.containers.get(key) else {
             return;
         };
@@ -2137,13 +2288,20 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                     .map(|s| {
                         s.instances
                             .iter()
-                            .map(|i| InstanceStatus {
-                                id: i.name.clone(),
-                                deployment_id: i.deployment_id.clone(),
-                                state: i.state.as_str(),
-                                restarts: i.restarts,
-                                started_at: i.started_unix,
-                                last_exit: i.last_exit,
+                            .map(|i| {
+                                let state = match s.retirements.get(&i.name) {
+                                    Some(retirement) if retirement.confirmed_stopped => "stopped",
+                                    Some(_) => "retiring",
+                                    None => i.state.as_str(),
+                                };
+                                InstanceStatus {
+                                    id: i.name.clone(),
+                                    deployment_id: i.deployment_id.clone(),
+                                    state,
+                                    restarts: i.restarts,
+                                    started_at: i.started_unix,
+                                    last_exit: i.last_exit,
+                                }
                             })
                             .collect()
                     })
@@ -2152,13 +2310,23 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                     .iter()
                     .filter(|i| i.deployment_id == spec.deployment_id && i.state == "ready")
                     .count() as u32;
+                let verified_stopped = spec.stopped
+                    && state.is_none_or(|s| {
+                        s.instances.iter().all(|i| {
+                            s.retirements
+                                .get(&i.name)
+                                .is_some_and(|retirement| retirement.confirmed_stopped)
+                        })
+                    });
                 ContainerStatus {
                     tenant_id: key.0.clone(),
                     container_id: key.1.clone(),
                     deployment_id: spec.deployment_id.clone(),
                     desired_replicas: spec.replicas,
                     ready_replicas: ready,
-                    stopped: spec.stopped,
+                    desired_stopped: spec.stopped,
+                    verified_stopped,
+                    stopped: verified_stopped,
                     error: state.and_then(|s| s.error.clone()),
                     instances,
                     public_tcp: exposures.remove(key).unwrap_or_default(),
@@ -3027,6 +3195,19 @@ mod tests {
             .collect()
     }
 
+    fn running_containers(h: &Harness, container_id: &str) -> usize {
+        h.docker
+            .state()
+            .containers
+            .values()
+            .filter(|container| {
+                container.running
+                    && container.body["Labels"][naming::LABEL_CONTAINER].as_str()
+                        == Some(container_id)
+            })
+            .count()
+    }
+
     fn runtime_of(h: &Harness, name: &str) -> String {
         h.docker.state().containers[name].body["HostConfig"]["Runtime"]
             .as_str()
@@ -3676,6 +3857,283 @@ mod tests {
         assert_eq!(live_containers(&h, "c1").len(), 1);
         let status = status_json(&h);
         assert!(status["containers"][0].get("stopped").is_none());
+    }
+
+    #[tokio::test]
+    async fn stopped_container_force_remove_after_stop_failure_confirms_gone() {
+        let mut h = Harness::new();
+        let mut spec = with_volume(container("c1", "d1"));
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1").len(), 1);
+
+        h.docker.state().fail_stop = true;
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+
+        assert!(
+            live_containers(&h, "c1").is_empty(),
+            "forced remove succeeded even though stop failed"
+        );
+        let entry = &status_json(&h)["containers"][0];
+        assert_eq!(entry["desiredStopped"], true);
+        assert_eq!(entry["verifiedStopped"], true);
+        assert_eq!(entry["stopped"], true);
+        assert_eq!(entry["readyReplicas"], 0);
+        assert!(entry.get("error").is_none(), "{entry}");
+        assert!(entry["instances"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopped_container_pending_remove_is_verified_stopped() {
+        let mut h = Harness::new();
+        let mut spec = with_volume(container("c1", "d1"));
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1").len(), 1);
+
+        h.docker.state().fail_remove = true;
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+
+        assert_eq!(live_containers(&h, "c1").len(), 1);
+        assert_eq!(running_containers(&h, "c1"), 0);
+        let entry = &status_json(&h)["containers"][0];
+        assert_eq!(entry["desiredStopped"], true);
+        assert_eq!(entry["verifiedStopped"], true);
+        assert_eq!(entry["stopped"], true);
+        assert_eq!(entry["readyReplicas"], 0);
+        assert!(entry.get("error").is_none(), "{entry}");
+        assert_eq!(entry["instances"][0]["state"], "stopped");
+
+        h.docker.state().fail_remove = false;
+        h.tick(Duration::from_secs(30)).await;
+        assert!(
+            live_containers(&h, "c1").is_empty(),
+            "the pending removal is retried and finishes"
+        );
+        let entry = &status_json(&h)["containers"][0];
+        assert_eq!(entry["verifiedStopped"], true);
+        assert!(entry["instances"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopped_container_keeps_retrying_when_stop_and_remove_fail() {
+        let mut h = Harness::new();
+        let mut spec = with_volume(container("c1", "d1"));
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1").len(), 1);
+
+        h.docker.state().fail_stop = true;
+        h.docker.state().fail_remove = true;
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1").len(), 1);
+        assert_eq!(running_containers(&h, "c1"), 1);
+
+        let entry = &status_json(&h)["containers"][0];
+        assert_eq!(entry["desiredStopped"], true);
+        assert!(entry.get("verifiedStopped").is_none(), "{entry}");
+        assert!(entry.get("stopped").is_none(), "{entry}");
+        assert_eq!(entry["readyReplicas"], 0);
+        assert_eq!(entry["instances"].as_array().unwrap().len(), 1);
+        assert_eq!(entry["instances"][0]["state"], "retiring");
+        let error = entry["error"].as_str().unwrap_or_default();
+        assert!(error.contains("stop failed"), "{error}");
+        assert!(error.contains("remove failed"), "{error}");
+
+        // A same-time reconcile respects the retry backoff; the next tick
+        // after it retries the same still-running instance instead of
+        // forgetting it.
+        let calls = h.tick(Duration::ZERO).await;
+        assert_eq!(count_calls(&calls, "stop ofc-"), 0, "{calls:?}");
+        let calls = h.tick(Duration::from_secs(30)).await;
+        assert_eq!(count_calls(&calls, "stop ofc-"), 1, "{calls:?}");
+        assert_eq!(count_calls(&calls, "remove ofc-"), 1, "{calls:?}");
+        assert_eq!(running_containers(&h, "c1"), 1);
+        assert_eq!(
+            status_json(&h)["containers"][0]["instances"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // When Docker recovers the same runner converges without a restart.
+        h.docker.state().fail_stop = false;
+        h.docker.state().fail_remove = false;
+        h.tick(Duration::from_secs(30)).await;
+        assert!(live_containers(&h, "c1").is_empty());
+        let entry = &status_json(&h)["containers"][0];
+        assert_eq!(entry["desiredStopped"], true);
+        assert_eq!(entry["verifiedStopped"], true);
+        assert_eq!(entry["stopped"], true);
+        assert!(entry.get("error").is_none(), "{entry}");
+        assert!(entry["instances"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopped_container_does_not_treat_stale_backoff_as_stop_proof() {
+        let mut h = Harness::new();
+        let mut spec = with_volume(container("c1", "d1"));
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let name = live_containers(&h, "c1")[0].clone();
+
+        // The process exits and supervision puts the instance into backoff.
+        h.docker.state().containers.get_mut(&name).unwrap().running = false;
+        h.tick(Duration::ZERO).await;
+        // Docker then applies the restart but reports an ambiguous error. The
+        // in-memory state remains Backoff even though the writer is running.
+        h.docker.state().start_errors_after_start = true;
+        h.tick(Duration::from_secs(1)).await;
+        assert_eq!(running_containers(&h, "c1"), 1);
+        let key = ("t1".to_string(), "c1".to_string());
+        assert_eq!(
+            h.runner.containers[&key].instances[0].state,
+            InstanceState::Backoff
+        );
+
+        h.docker.state().fail_stop = true;
+        h.docker.state().fail_remove = true;
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+
+        let entry = &status_json(&h)["containers"][0];
+        assert!(entry.get("verifiedStopped").is_none(), "{entry}");
+        assert!(entry.get("stopped").is_none(), "{entry}");
+        assert_eq!(entry["instances"].as_array().unwrap().len(), 1);
+        assert_eq!(entry["instances"][0]["state"], "retiring");
+        assert!(entry["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("stop failed"));
+    }
+
+    #[tokio::test]
+    async fn start_after_pending_removal_reuses_the_same_instance() {
+        let mut h = Harness::new();
+        let mut spec = with_volume(container("c1", "d1"));
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let original = live_containers(&h, "c1");
+        assert_eq!(original.len(), 1);
+
+        h.docker.state().fail_remove = true;
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(running_containers(&h, "c1"), 0);
+
+        spec.stopped = false;
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert_eq!(count_calls(&calls, "start ofc-"), 1, "{calls:?}");
+        assert_eq!(count_calls(&calls, "create ofc-"), 0, "{calls:?}");
+        assert_eq!(live_containers(&h, "c1"), original);
+        assert_eq!(running_containers(&h, "c1"), 1);
+        let key = ("t1".to_string(), "c1".to_string());
+        assert!(h.runner.containers[&key].retirements.is_empty());
+        let entry = &status_json(&h)["containers"][0];
+        assert!(entry.get("desiredStopped").is_none(), "{entry}");
+        assert!(entry.get("verifiedStopped").is_none(), "{entry}");
+    }
+
+    #[tokio::test]
+    async fn stopped_container_restart_readopts_leftover_instance() {
+        let mut h = Harness::new();
+        let mut spec = with_volume(container("c1", "d1"));
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let original = live_containers(&h, "c1");
+        assert_eq!(original.len(), 1);
+
+        h.docker.state().fail_stop = true;
+        h.docker.state().fail_remove = true;
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(running_containers(&h, "c1"), 1);
+
+        h.restart(|_| {});
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1"), original);
+        let key = ("t1".to_string(), "c1".to_string());
+        assert_eq!(h.runner.containers[&key].instances.len(), 1);
+        h.tick(Duration::from_secs(30)).await;
+        assert_eq!(
+            h.runner.containers[&key].instances.len(),
+            1,
+            "retries do not duplicate the adopted leftover"
+        );
+
+        h.docker.state().fail_stop = false;
+        h.docker.state().fail_remove = false;
+        h.tick(Duration::from_secs(30)).await;
+        assert!(live_containers(&h, "c1").is_empty());
+        let entry = &status_json(&h)["containers"][0];
+        assert_eq!(entry["verifiedStopped"], true);
+        assert!(entry["instances"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stopped_container_restart_readopts_stopped_leftover_without_losing_proof() {
+        let mut h = Harness::new();
+        let mut spec = with_volume(container("c1", "d1"));
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(live_containers(&h, "c1").len(), 1);
+
+        h.docker.state().fail_remove = true;
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert_eq!(running_containers(&h, "c1"), 0);
+        assert_eq!(status_json(&h)["containers"][0]["verifiedStopped"], true);
+
+        h.restart(|_| {});
+        h.docker.state().fail_stop = true;
+        h.runner
+            .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let key = ("t1".to_string(), "c1".to_string());
+        assert_eq!(
+            h.runner.containers[&key].instances.len(),
+            1,
+            "the stopped leftover is adopted"
+        );
+        let entry = &status_json(&h)["containers"][0];
+        assert_eq!(entry["verifiedStopped"], true, "{entry}");
+        assert_eq!(entry["instances"][0]["state"], "stopped");
+        assert!(entry.get("error").is_none(), "{entry}");
+
+        h.docker.state().fail_stop = false;
+        h.docker.state().fail_remove = false;
+        h.tick(Duration::from_secs(30)).await;
+        assert!(live_containers(&h, "c1").is_empty());
     }
 
     #[tokio::test]
