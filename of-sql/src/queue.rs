@@ -3677,6 +3677,28 @@ mod counters_tests {
         let sent = be.send(&q, &[msg("fresh".into(), 0)], later).await.unwrap();
         assert_eq!(sent.metrics.backlog_count, 1);
         assert_eq!(sent.metrics.visible_count, 1);
+
+        // The maintained row itself (not just the scan-equivalent metrics)
+        // must track the physically present rows. (The fresh send's own
+        // bounded purge drained the 101 expired rows the earlier metrics
+        // call had left behind, leaving only the fresh message present.)
+        let engine = be.engine(&q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        let (counter_count, present_count, counter_bytes, present_bytes) =
+            run_internal_read(engine, ctx, |tx| {
+                let c = read_counters(tx)?.expect("counters installed");
+                let (n, b): (i64, i64) = tx.query_row(
+                    "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0) FROM _of_q_messages",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok((c.msg_count, n, c.msg_bytes, b))
+            })
+            .await
+            .unwrap();
+        assert_eq!(counter_count, present_count);
+        assert_eq!(counter_bytes, present_bytes);
+        assert_eq!(counter_count, 1, "only the fresh message is present");
     }
 
     /// Dead-lettering the same message id twice replaces the audit row
