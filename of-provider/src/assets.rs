@@ -1772,11 +1772,12 @@ pub fn can_fetch(
                                 assets
                             } else {
                                 // Redirect rules match the raw request path, the
-                                // same input `fetch` gives them.
+                                // same input `fetch` gives them. The probe only
+                                // needs to know whether a rule fires, so it does
+                                // not build the `Location` or its query suffix.
                                 let redirect_hit = match store.redirect_rules(tenant, &manifest) {
                                     Ok(rules) => rules.as_deref().is_some_and(|rules| {
-                                        assets_redirects::match_redirect(rules, raw_path, None)
-                                            .is_some()
+                                        assets_redirects::matches_redirect(rules, raw_path)
                                     }),
                                     Err(_) => {
                                         crate::metrics::assets_outcome(&worker_id, "route_error");

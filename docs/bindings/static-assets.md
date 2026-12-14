@@ -162,7 +162,9 @@ content may have pre-existed or may be shared by another concurrent deploy.
   total across at most 256 values, and a `_redirects` destination
   whose expansion passes 8 KiB is skipped, so a short repeated token
   against a long captured segment cannot amplify one request into
-  unbounded copying. `_headers`/`_redirects` are
+  unbounded copying. The `can-fetch` existence probe applies the same
+  bound but checks only whether a rule fires, without building the
+  `Location`. `_headers`/`_redirects` are
   configuration and are never served as assets — neither directly nor
   through a `200` rewrite destination. The assets facade only forwards
   the names the provider marks as `_headers`-touched, so

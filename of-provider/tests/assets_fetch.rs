@@ -820,6 +820,33 @@ async fn can_fetch_hits_and_misses() {
 }
 
 #[tokio::test]
+async fn can_fetch_agrees_with_fetch_on_capped_redirects() {
+    // A destination repeating `:a` against a 2,000-byte segment
+    // expands past the cap. The probe must skip that rule exactly like
+    // `fetch` does, without building the `Location`.
+    let segment = "a".repeat(2_000);
+    let long_path = format!("/{segment}");
+    let url = format!("https://w.test{long_path}");
+    let amplified = format!("/x{}", ":a".repeat(100));
+
+    let redirects = format!("/:a {amplified} 302\n/:a /small 301\n");
+    let e = env(&[("/_redirects", redirects.as_bytes())], "none", TENANT);
+    assert!(can_fetch_body(&e.app, &e.digest, &url, true).await);
+    let res = fetch(&e.app, &e.digest, "GET", &url, &[]).await;
+    assert_eq!(res.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(res.headers().get("location").unwrap(), "/small");
+
+    // With only the over-cap rule, neither the probe nor `fetch`
+    // reports a redirect.
+    let only = format!("/:a {amplified} 302\n");
+    let e = env(&[("/_redirects", only.as_bytes())], "none", TENANT);
+    assert!(!can_fetch_body(&e.app, &e.digest, &url, true).await);
+    let res = fetch(&e.app, &e.digest, "GET", &url, &[]).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(code_of(&res), "ASSET_NOT_FOUND");
+}
+
+#[tokio::test]
 async fn can_fetch_navigation_unlocks_spa_fallback() {
     // SPA manifest: a non-navigation probe must NOT see /index.html
     // through the fallback — Miniflare forces not_found_handling=none
