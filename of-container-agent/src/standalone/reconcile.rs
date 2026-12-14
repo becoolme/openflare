@@ -559,7 +559,7 @@ fn read_bounded(reader: impl std::io::Read, cap: u64, what: &str) -> Result<Vec<
         .read_to_end(&mut bytes)
         .map_err(|error| format!("{what} unreadable: {error}"))?;
     if bytes.len() as u64 > cap {
-        return Err(format!("{what} exceeds size bound"));
+        return Err(format!("{what} exceeds the read size bound"));
     }
     Ok(bytes)
 }
@@ -8566,6 +8566,14 @@ mod tests {
     }
 
     #[test]
+    fn read_bounded_stops_at_the_cap_plus_one() {
+        let mut reader = std::io::Cursor::new(vec![b' '; 100]);
+        let error = read_bounded(&mut reader, 16, "assignment").unwrap_err();
+        assert!(error.contains("read size bound"), "{error}");
+        assert_eq!(reader.position(), 17);
+    }
+
+    #[test]
     fn oversized_assignment_is_rejected_by_the_bounded_read() {
         let mut h = Harness::new();
         let path = h.runner.config.standalone_dir.join(ASSIGNMENT_FILE);
@@ -8580,6 +8588,6 @@ mod tests {
             .runner
             .assignment_error
             .as_deref()
-            .is_some_and(|error| error.contains("exceeds")));
+            .is_some_and(|error| error.contains("read size bound")));
     }
 }
