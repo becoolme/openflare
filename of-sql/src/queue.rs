@@ -1865,9 +1865,13 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
         // transaction): fall back to the retained-window aggregate scans.
         return metrics_of_scan(tx, now_ms);
     }
-    advance_counters(tx, now_ms)?;
+    // Read-only on the counter row: the time transitions are applied in
+    // memory (`adjusted_counters`), so an idle metrics poll writes no WAL
+    // frames and a persisted queue publishes no segment for it. The purge
+    // only writes when something expired; its delete triggers classify at
+    // the stored clock, which `adjusted_counters` then advances.
     purge_expired(tx, now_ms)?;
-    let counters = read_counters(tx)?.expect("advance_counters installs the row");
+    let counters = adjusted_counters(tx, now_ms)?.expect("counters checked above");
     let cutoff = retention_cutoff(now_ms);
     // Retained-window adjustment: the counters classify every present row,
     // including expired rows the bounded purge above could not drain yet.
@@ -3699,6 +3703,51 @@ mod counters_tests {
         assert_eq!(counter_count, present_count);
         assert_eq!(counter_bytes, present_bytes);
         assert_eq!(counter_count, 1, "only the fresh message is present");
+    }
+
+    async fn counter_as_of(be: &SqliteQueueBackend, q: &QueueId) -> i64 {
+        let engine = be.engine(q).await.unwrap();
+        let ctx = be.ctx(&engine);
+        run_internal_read(engine, ctx, |tx| {
+            Ok(read_counters(tx)?.expect("counters installed").as_of_ms)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// A metrics poll on an idle queue must not rewrite the counter row:
+    /// persisting the clock advance would publish a WAL segment for every
+    /// stats poll on a persisted queue. Transitions are still reflected.
+    #[tokio::test]
+    async fn idle_metrics_does_not_write_the_counter_row() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteQueueBackend::new(reg);
+        let q = QueueId::parse(&"g".repeat(26)).unwrap();
+        let now = 1_800_000_000_000i64;
+        be.send(&q, &[msg("delayed".into(), 10)], now)
+            .await
+            .unwrap();
+        let before = counter_as_of(&be, &q).await;
+        for t in [now + 5_000, now + 10_000, now + 20_000] {
+            let m = be.metrics(&q, t).await.unwrap();
+            let expect = if t >= now + 10_000 { (1, 0) } else { (0, 1) };
+            assert_eq!((m.visible_count, m.delayed_count), expect, "at {t}");
+        }
+        assert_eq!(
+            counter_as_of(&be, &q).await,
+            before,
+            "idle metrics must not persist the advance"
+        );
+        // A later mutation still advances and stays consistent.
+        let sent = be
+            .send(&q, &[msg("now".into(), 0)], now + 30_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            (sent.metrics.visible_count, sent.metrics.delayed_count),
+            (2, 0)
+        );
     }
 
     /// Dead-lettering the same message id twice replaces the audit row
