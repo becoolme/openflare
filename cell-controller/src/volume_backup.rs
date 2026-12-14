@@ -18,8 +18,8 @@
 //!    short-lived presigned URL the plane returns for it, `complete` with
 //!    the ETags, `abort` on any failure;
 //! 4. return the terminal ack; the loop journals it in the executed set
-//!    before posting, then the op's files are removed. Until that journal
-//!    boundary the outcome and files stay available for a redelivery.
+//!    before posting, then the op's files are removed. The outcome itself
+//!    stays available for redelivery until the ack lands or the op expires.
 //!
 //! S3 credentials never reach the cell: the plane signs one part URL at a
 //! time. Presigned URLs are bearer secrets — they never appear in logs or
@@ -802,11 +802,22 @@ impl VolumeBackupExecutor {
         self.publish_metrics();
     }
 
-    /// Drop a finished upload outcome after the generic cell-ops loop has
-    /// durably journaled it. Until then the outcome stays in memory and the
-    /// runner files stay on disk, so a crash in the execute-to-journal gap
-    /// falls back to the documented re-upload instead of losing the receipt.
+    /// Mark the journal boundary for a finished upload outcome. The outcome
+    /// itself stays in memory until [`Self::receipt_acked`] or expiry, but
+    /// the runner files are no longer needed once the receipt is durable.
+    ///
+    /// Cleanup is unconditional: after a restart there is no in-memory
+    /// `Finished` entry left, while the redelivered journal replay is still
+    /// the first point at which orphaned files are known to be backed by a
+    /// durable receipt.
     pub fn receipt_persisted(&self, op_id: &str) {
+        self.cleanup(op_id);
+    }
+
+    /// Drop a finished upload outcome after its terminal ack has been
+    /// accepted by the control plane. Entries that never reach this point
+    /// are still bounded by the op deadline and reaped on expiry.
+    pub fn receipt_acked(&self, op_id: &str) {
         let remove = {
             let mut uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(
@@ -818,12 +829,8 @@ impl VolumeBackupExecutor {
                 false
             }
         };
-        // Cleanup is unconditional: after a restart there is no in-memory
-        // `Finished` entry left to remove, but the redelivered journal replay
-        // is still the first point at which the files are known to be backed
-        // by a durable receipt.
-        self.cleanup(op_id);
         if remove {
+            self.cleanup(op_id);
             self.publish_metrics();
         }
     }
@@ -858,10 +865,10 @@ impl VolumeBackupExecutor {
             Finished(CellOpAck),
         }
         // A finished outcome is only cloned here. It is removed by
-        // `receipt_persisted` after the generic loop has journaled the
-        // terminal ack; until then a redelivery returns the same outcome and
-        // can never fall through into a duplicate upload. The lock is never
-        // held across an await.
+        // `receipt_acked` after the control plane accepts the terminal ack;
+        // until then a redelivery returns the same outcome and can never fall
+        // through into a duplicate upload. The lock is never held across an
+        // await.
         let existing = {
             let uploads = self.uploads.lock().unwrap_or_else(|e| e.into_inner());
             match uploads.get(&op.id).map(|upload| &upload.state) {

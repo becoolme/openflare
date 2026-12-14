@@ -690,6 +690,15 @@ fn note_volume_backup_receipt(
     }
 }
 
+fn note_volume_backup_acked(
+    volume_backup_exec: Option<&crate::volume_backup::VolumeBackupExecutor>,
+    op_id: &str,
+) {
+    if let Some(exec) = volume_backup_exec {
+        exec.receipt_acked(op_id);
+    }
+}
+
 pub async fn wfops_tick(
     source: &HttpCellOpsSource,
     sink: &HttpCellOpsAckSink,
@@ -899,8 +908,9 @@ pub async fn wfops_tick(
                 executed.record(&op.id, &ack);
             }
             // Volume-backup upload outcomes are independent of the op page:
-            // now that the receipt is durable, their in-memory copy and
-            // runner files can go. Deferred ops never reach this line.
+            // now that the receipt is durable, the runner files can go. The
+            // in-memory outcome stays until the ack lands or the op expires.
+            // Deferred ops never reach this line.
             note_volume_backup_receipt(volume_backup_exec, op);
             ack
         };
@@ -919,6 +929,7 @@ pub async fn wfops_tick(
             sink.ack(&acks[range.clone()]).await?;
             for id in &done_ids[range] {
                 seen.insert(id.clone(), ());
+                note_volume_backup_acked(volume_backup_exec, id);
             }
         }
         while seen.len() > crate::execset::SEEN_CAP {

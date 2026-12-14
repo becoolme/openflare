@@ -211,9 +211,11 @@ impl Harness {
     async fn settle(&self, op: &CellOp) -> CellOpAck {
         for _ in 0..400 {
             if let VolumeBackupExecution::Terminal(ack) = self.exec.execute(op).await {
-                // Direct executor tests use the same persistence boundary as
-                // the generic cell-ops loop before expecting cleanup.
+                // Direct executor tests use the same journal and ack
+                // boundaries as the generic cell-ops loop before expecting
+                // the receipt entry to be dropped.
                 self.exec.receipt_persisted(&op.id);
+                self.exec.receipt_acked(&op.id);
                 return ack;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -850,6 +852,10 @@ async fn ack_failure_replays_stored_outcome_without_reuploading() {
         .expect_err("the forced ack failure must surface");
     assert!(error.contains("ack status 500"), "{error}");
     assert!(executed.get("op1").is_some());
+    assert!(
+        h.exec.uploads.lock().unwrap().contains_key("op1"),
+        "the outcome is still awaiting ack"
+    );
 
     // The redelivery replays the journaled outcome. It does not enter the
     // executor again, so no second multipart upload starts.
@@ -872,7 +878,7 @@ async fn ack_failure_replays_stored_outcome_without_reuploading() {
 }
 
 #[tokio::test]
-async fn finished_receipt_is_retained_until_the_journal_boundary() {
+async fn finished_receipt_is_retained_until_ack() {
     let h = harness().await;
     h.mark_runner();
     let op = mkop("op1");
@@ -909,8 +915,18 @@ async fn finished_receipt_is_retained_until_the_journal_boundary() {
     );
 
     h.exec.receipt_persisted("op1");
-    assert!(h.exec.uploads.lock().unwrap().is_empty());
     assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+    assert!(
+        h.exec.uploads.lock().unwrap().contains_key("op1"),
+        "journaled but unacked outcome must still be retained"
+    );
+    match h.exec.execute(&op).await {
+        VolumeBackupExecution::Terminal(again) => assert_eq!(again, ack),
+        other => panic!("expected retained journaled outcome, got {other:?}"),
+    }
+
+    h.exec.receipt_acked("op1");
+    assert!(h.exec.uploads.lock().unwrap().is_empty());
 }
 
 #[test]
