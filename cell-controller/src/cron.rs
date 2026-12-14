@@ -277,6 +277,10 @@ pub struct CronTickOutcome {
     /// minute is recorded as missed (never claimed, never retried) so a
     /// slow tenant cannot spill into the next minute.
     pub skipped_deadline: usize,
+    /// Due triggers not dispatched because the desired state's expiry
+    /// passed mid-tick. A trigger already handed to the invoker may
+    /// complete; no new send starts after authority expired.
+    pub skipped_config_expired: usize,
     /// MIG-11: retry attempts issued this tick after a host-confirmed
     /// non-delivery (`CronError::NotDelivered`). Counts ATTEMPTS, not
     /// triggers — a trigger retried twice contributes 2.
@@ -300,6 +304,29 @@ pub fn tick_live_now(tick_now: DateTime<Utc>, elapsed: std::time::Duration) -> D
 /// RV-R56: has the per-tick dispatch budget been exhausted?
 pub fn tick_deadline_exceeded(elapsed: std::time::Duration) -> bool {
     elapsed.as_secs() as i64 >= TICK_DISPATCH_DEADLINE_SECS
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CronSkipReason {
+    LeaseLost,
+    ConfigExpired,
+    Deadline,
+}
+
+impl CronTickOutcome {
+    fn record_skip(&mut self, reason: CronSkipReason) {
+        match reason {
+            CronSkipReason::LeaseLost => self.skipped_lease_lost += 1,
+            CronSkipReason::ConfigExpired => self.skipped_config_expired += 1,
+            CronSkipReason::Deadline => self.skipped_deadline += 1,
+        }
+    }
+}
+
+#[derive(Debug)]
+enum CronDispatchError {
+    Invoke,
+    Skipped(CronSkipReason),
 }
 
 impl<L: LeaseStore> CronRunner<L> {
@@ -354,9 +381,34 @@ impl<L: LeaseStore> CronRunner<L> {
             outcome.not_leader,
             outcome.post_takeover_blackout,
             outcome.skipped_deadline,
+            outcome.skipped_config_expired,
             outcome.retried_switching,
         );
         outcome
+    }
+
+    fn dispatch_gate(
+        &self,
+        claim: &crate::lease::LeaseClaim,
+        tick_now: DateTime<Utc>,
+        tick_started: &std::time::Instant,
+        desired_expires_at: DateTime<Utc>,
+    ) -> Result<(), CronSkipReason> {
+        let elapsed = tick_started.elapsed();
+        if tick_deadline_exceeded(elapsed) {
+            return Err(CronSkipReason::Deadline);
+        }
+        let live_now = tick_live_now(tick_now, elapsed);
+        if live_now >= desired_expires_at {
+            return Err(CronSkipReason::ConfigExpired);
+        }
+        if !self.lease.held(
+            claim,
+            live_now + Duration::seconds(LEASE_DISPATCH_MARGIN_SECS),
+        ) {
+            return Err(CronSkipReason::LeaseLost);
+        }
+        Ok(())
     }
 
     /// MIG-11: dispatch ONE claimed trigger, retrying ONLY provably
@@ -365,33 +417,33 @@ impl<L: LeaseStore> CronRunner<L> {
     /// which proves no facade dispatch was attempted and no dedupe key
     /// was consumed — re-sending the same idempotency key is safe.
     /// `Delivery`/`Unassigned` are ambiguous or final and return
-    /// immediately. Before EVERY retry the tick deadline and the live
-    /// lease hold (+ margin) are re-checked, so a retry never fires
-    /// into the next minute or a lost tenure.
+    /// immediately. Before EVERY send the desired expiry, tick deadline
+    /// and live lease hold (+ margin) are re-checked, so neither the
+    /// first dispatch nor a retry fires without current authority.
     async fn dispatch_bounded(
         &self,
         pod: &str,
         trigger: &CronTrigger,
         claim: &crate::lease::LeaseClaim,
         tick_now: DateTime<Utc>,
+        desired_expires_at: DateTime<Utc>,
         tick_started: std::time::Instant,
         outcome: &mut CronTickOutcome,
-    ) -> Result<(), CronError> {
+    ) -> Result<(), CronDispatchError> {
         let mut retries = 0usize;
         loop {
+            if let Err(reason) =
+                self.dispatch_gate(claim, tick_now, &tick_started, desired_expires_at)
+            {
+                return Err(CronDispatchError::Skipped(reason));
+            }
             if retries > 0 {
-                let elapsed = tick_started.elapsed();
-                let live_now = tick_live_now(tick_now, elapsed)
-                    + Duration::seconds(LEASE_DISPATCH_MARGIN_SECS);
-                if tick_deadline_exceeded(elapsed) || !self.lease.held(claim, live_now) {
-                    return Err(CronError::NotDelivered);
-                }
+                outcome.retried_switching += 1;
             }
             match self.invoker.trigger(pod, trigger).await {
                 Err(CronError::NotDelivered) if retries < self.retry_backoff.len() => {
                     let delay = self.retry_backoff[retries];
                     retries += 1;
-                    outcome.retried_switching += 1;
                     tracing::warn!(
                         tenant = %trigger.tenant_id,
                         worker = %trigger.worker_id,
@@ -401,8 +453,13 @@ impl<L: LeaseStore> CronRunner<L> {
                         "cron trigger confirmed undelivered during tenant switch; bounded retry"
                     );
                     tokio::time::sleep(delay).await;
+                    if let Err(reason) =
+                        self.dispatch_gate(claim, tick_now, &tick_started, desired_expires_at)
+                    {
+                        return Err(CronDispatchError::Skipped(reason));
+                    }
                 }
-                other => return other,
+                other => return other.map_err(|_| CronDispatchError::Invoke),
             }
         }
     }
@@ -496,21 +553,14 @@ impl<L: LeaseStore> CronRunner<L> {
                     {
                         continue; // watermark already past this minute
                     }
-                    // Queued-but-not-executed stop: re-check the hold
-                    // between every dispatch. Claims happen only while
-                    // the lease is held, so a lost lease never consumes
-                    // a slot it cannot deliver.
-                    // RV-R56: bounded total dispatch time, then the lease
-                    // check against LIVE time (+ margin), not tick-start.
-                    let elapsed = tick_started.elapsed();
-                    if tick_deadline_exceeded(elapsed) {
-                        outcome.skipped_deadline += 1;
-                        continue;
-                    }
-                    let live_now =
-                        tick_live_now(now, elapsed) + Duration::seconds(LEASE_DISPATCH_MARGIN_SECS);
-                    if !self.lease.held(&claim, live_now) {
-                        outcome.skipped_lease_lost += 1;
+                    // Queued-but-not-executed stop: re-check dispatch
+                    // authority between every dispatch. Claims happen only
+                    // while the desired is unexpired, the lease is held,
+                    // and the tick budget remains, so an expired or lost
+                    // authority never consumes a slot it cannot deliver.
+                    if let Err(reason) = self.dispatch_gate(&claim, now, &tick_started, expires_at)
+                    {
+                        outcome.record_skip(reason);
                         continue;
                     }
                     // T21/F2 — DURABLE CLAIM BEFORE DISPATCH: the slot
@@ -534,11 +584,22 @@ impl<L: LeaseStore> CronRunner<L> {
                         continue;
                     };
                     match self
-                        .dispatch_bounded(pod, &trigger, &claim, now, tick_started, &mut outcome)
+                        .dispatch_bounded(
+                            pod,
+                            &trigger,
+                            &claim,
+                            now,
+                            expires_at,
+                            tick_started,
+                            &mut outcome,
+                        )
                         .await
                     {
                         Ok(()) => outcome.fired.push(key),
-                        Err(_) => {
+                        Err(CronDispatchError::Skipped(reason)) => {
+                            outcome.record_skip(reason);
+                        }
+                        Err(CronDispatchError::Invoke) => {
                             // Claimed-but-undelivered: recorded, alerted
                             // via the tick outcome — never retried beyond
                             // the bounded NotDelivered schedule, never
@@ -2142,6 +2203,115 @@ mod tests {
             }),
             calls,
         )
+    }
+
+    fn desired_with_two_crons() -> ComputeDesired {
+        let payload = serde_json::json!({
+            "schemaVersion": 1, "cellId": "cell-1", "revision": 3,
+            "tenants": [{
+                "tenantId": "team-a",
+                "workers": [{
+                    "workerId": "w1", "name": "w1",
+                    "activeVersion": {
+                        "versionId": "of_v1",
+                        "artifactDigest": "a".repeat(64),
+                        "compatibilityDate": "2024-01-01",
+                        "compatibilityFlags": []
+                    },
+                    "bindings": [],
+                    "crons": [
+                        {"scheduleId": "c-1", "expression": "* * * * *"},
+                        {"scheduleId": "c-2", "expression": "* * * * *"}
+                    ],
+                    "quotas": {"cpuMs": 10, "memoryMb": 32, "outboundConnections": 4, "subrequests": 10},
+                    "routes": []
+                }]
+            }]
+        });
+        serde_json::from_value(payload).unwrap()
+    }
+
+    #[tokio::test]
+    async fn desired_expiry_mid_queue_stops_pending_dispatches() {
+        struct SlowFirst {
+            sent: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl CronInvoker for SlowFirst {
+            async fn trigger(&self, _pod: &str, t: &CronTrigger) -> Result<(), CronError> {
+                self.sent.lock().unwrap().push(t.schedule_id.clone());
+                if t.schedule_id == "c-1" {
+                    tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+                }
+                Ok(())
+            }
+        }
+
+        let desired = desired_with_two_crons();
+        let due = at("2026-11-08T12:34:00Z");
+        let expires = due + Duration::seconds(1);
+        let assigns = assignments();
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::new(MemoryTriggerLog::default());
+        struct LogHandle(std::sync::Arc<MemoryTriggerLog>);
+        impl TriggerLog for LogHandle {
+            fn watermark(&self, w: &str, v: &str, s: &str) -> Option<String> {
+                self.0.watermark(w, v, s)
+            }
+            fn claim(&mut self, key: &TriggerKey) {
+                self.0.claim_shared(key)
+            }
+        }
+        let mut r = runner(
+            MemoryLeaseStore::default(),
+            Box::new(LogHandle(log.clone())),
+            Box::new(SlowFirst { sent: sent.clone() }),
+        );
+        r.tick(
+            Some(&desired),
+            Some(expires),
+            &assigns,
+            at("2026-11-08T12:33:00Z"),
+        )
+        .await;
+        let o = r.tick(Some(&desired), Some(expires), &assigns, due).await;
+        assert_eq!(o.fired.len(), 1);
+        assert!(o.failed.is_empty());
+        assert_eq!(o.skipped_config_expired, 1);
+        assert_eq!(sent.lock().unwrap().as_slice(), ["c-1"]);
+        assert_eq!(
+            log.watermark("w1", "of_v1", "c-1").as_deref(),
+            Some("2026-11-08T12:34:00Z")
+        );
+        assert_eq!(log.watermark("w1", "of_v1", "c-2"), None);
+    }
+
+    #[tokio::test]
+    async fn desired_expiry_during_not_delivered_backoff_stops_retry() {
+        let desired = desired_with_cron();
+        let due = at("2026-11-08T12:34:00Z");
+        let expires = due + Duration::seconds(1);
+        let assigns = assignments();
+        let (inv, calls) = script_inv(vec![Err(CronError::NotDelivered), Ok(())]);
+        let mut r = runner(
+            MemoryLeaseStore::default(),
+            Box::new(MemoryTriggerLog::default()),
+            inv,
+        );
+        r.set_retry_backoff(vec![std::time::Duration::from_millis(1300)]);
+        r.tick(
+            Some(&desired),
+            Some(expires),
+            &assigns,
+            at("2026-11-08T12:33:00Z"),
+        )
+        .await;
+        let o = r.tick(Some(&desired), Some(expires), &assigns, due).await;
+        assert!(o.fired.is_empty());
+        assert!(o.failed.is_empty());
+        assert_eq!(o.skipped_config_expired, 1);
+        assert_eq!(o.retried_switching, 0);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// MIG-11: a confirmed-undelivered 503 (OF_CRON_SWITCHING /

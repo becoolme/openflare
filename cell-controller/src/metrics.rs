@@ -20,7 +20,7 @@ fn reg() -> &'static Registry {
         r.declare_counter("of_cell_snapshot_verify_failures_total", "Envelope verification rejections by reason.");
         r.declare_gauge("of_cell_lease_held", "Cron lease currently held (1/0).");
         r.declare_gauge("of_cell_lease_epoch", "Cron lease fencing epoch.");
-        r.declare_counter("of_cell_cron_dispatch_total", "Cron dispatch outcomes (delivered|failed|retried_switching|skipped_lease_lost|skipped_no_lease|blackout|missed_deadline).");
+        r.declare_counter("of_cell_cron_dispatch_total", "Cron dispatch outcomes (delivered|failed|retried_switching|skipped_lease_lost|skipped_config_expired|skipped_no_lease|blackout|missed_deadline).");
         r.declare_counter("of_cell_logs_total", "Worker log shipping events by outcome (shipped records|drain_failed|push_failed).");
         r.declare_counter("of_cell_meter_push_total", "Usage meter pushes by outcome (pushed|scrape_failed|push_failed).");
         r.declare_counter("of_cell_meter_entries_total", "Worker usage entries accepted by the control plane.");
@@ -109,6 +109,7 @@ pub fn cron_tick(
     not_leader: bool,
     blackout: bool,
     skipped_deadline: usize,
+    skipped_config_expired: usize,
     retried_switching: usize,
 ) {
     let r = reg();
@@ -119,6 +120,7 @@ pub fn cron_tick(
         ("skipped_no_lease", usize::from(not_leader)),
         ("skipped_blackout", usize::from(blackout)),
         ("missed_deadline", skipped_deadline),
+        ("skipped_config_expired", skipped_config_expired),
         // MIG-11: confirmed-undelivered switching retries (attempts).
         ("retried_switching", retried_switching),
     ] {
