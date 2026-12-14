@@ -95,7 +95,8 @@ impl UidRegistry {
     ///
     /// Creates the parent directory (`0755`) when missing. Fails closed
     /// (`Err`) when the directory or the file is not owned by this
-    /// process's euid, is group/world-writable, or the file does not
+    /// process's euid, is group/world-writable, when an ancestor can be
+    /// replaced or redirected by another principal, or the file does not
     /// parse — callers must then refuse every tenant, never fall back
     /// to the hash.
     pub fn allocate(&self, tenants: &[String]) -> io::Result<UidAllocation> {
@@ -123,8 +124,9 @@ impl UidRegistry {
     /// an empty registry (the writer has not registered anyone yet).
     ///
     /// Fails closed (`Err`) when the file or its directory is
-    /// group/world-writable, when the file and its directory have
-    /// different owners, when the owner is a uid inside the tenant
+    /// group/world-writable, when an ancestor can be replaced or
+    /// redirected by another principal, when the file and its directory
+    /// have different owners, when the owner is a uid inside the tenant
     /// range, or when the file does not parse.
     pub fn load(&self) -> io::Result<BTreeMap<String, u32>> {
         Ok(self.read_entries(false)?.unwrap_or_default())
@@ -189,11 +191,12 @@ impl UidRegistry {
                 return Err(denied("uid registry is owned by another uid"));
             }
         } else {
-            let dir_meta = std::fs::metadata(self.parent_dir()?)?;
-            if dir_meta.permissions().mode() & 0o022 != 0 {
+            let dir_fd = crate::open_dir_chain(self.parent_dir()?, None)?;
+            let dir_meta = dir_fd.meta()?;
+            if dir_meta.mode & 0o022 != 0 {
                 return Err(denied("uid registry directory is group/world-writable"));
             }
-            if dir_meta.uid() != meta.uid() {
+            if dir_meta.uid != meta.uid() {
                 return Err(denied(
                     "uid registry and its directory have different owners",
                 ));
@@ -312,25 +315,16 @@ fn render(entries: &BTreeMap<String, u32>) -> String {
 
 /// Create the registry directory (`0755`, traversable and readable by
 /// the reader processes) when missing, then require it to be a real
-/// directory owned by our euid that nobody else can write.
+/// directory owned by our euid that nobody else can write. The walk and
+/// creation use the shared descriptor-based helper, so planted symlinks and
+/// replaceable ancestors are refused here as well.
 fn ensure_registry_dir(dir: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(_) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(dir)?;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))?;
-        }
-        Err(error) => return Err(error),
-    }
-    let meta = std::fs::symlink_metadata(dir)?;
-    if !meta.file_type().is_dir() {
-        return Err(invalid("uid registry directory is not a directory"));
-    }
-    // SAFETY: geteuid(2) has no preconditions and cannot fail.
-    if meta.uid() != unsafe { libc::geteuid() } {
+    let fd = crate::open_dir_chain(dir, Some(0o755))?;
+    let meta = fd.meta()?;
+    if meta.uid != crate::euid() {
         return Err(denied("uid registry directory is owned by another uid"));
     }
-    if meta.permissions().mode() & 0o022 != 0 {
+    if meta.mode & 0o022 != 0 {
         return Err(denied("uid registry directory is group/world-writable"));
     }
     Ok(())
@@ -506,6 +500,64 @@ mod tests {
         assert_eq!(reader.load().unwrap(), got.uids);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o644);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The registry is only as safe as the directories above it. A valid
+    /// leaf below a group/world-writable non-sticky ancestor can be renamed
+    /// aside and replaced, so both the writer and the reader must fail
+    /// closed even when the registry directory itself still looks correct.
+    #[test]
+    fn writable_ancestor_fails_writer_and_reader_closed() {
+        let dir = scratch("writable-ancestor");
+        let shared = dir.join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let path = shared.join("registry").join("uids");
+        let reg = UidRegistry::new(&path, BASE, SPAN).unwrap();
+        reg.allocate(&ids(&["alpha"])).unwrap();
+        assert_eq!(reg.load().unwrap().len(), 1);
+
+        std::fs::set_permissions(&shared, std::fs::Permissions::from_mode(0o2777)).unwrap();
+        let err = reg.allocate(&ids(&["beta"])).unwrap_err();
+        assert!(err.to_string().contains("world-writable"), "{err}");
+        let err = reg.load().unwrap_err();
+        assert!(err.to_string().contains("world-writable"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// A symlinked ancestor must not be resolved on either side of the
+    /// registry, even when the directory behind it passes every mode check.
+    #[test]
+    fn symlinked_ancestor_fails_writer_and_reader_closed() {
+        let dir = scratch("symlink-ancestor");
+        let outside = dir.join("outside");
+        let registry = outside.join("registry");
+        std::fs::create_dir_all(&registry).unwrap();
+        for path in [&outside, &registry] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let link = dir.join("linked");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        // SAFETY: `path` is a valid NUL-terminated path; lchown(2) only
+        // reads it and the result is checked.
+        let c_link = std::ffi::CString::new(link.as_os_str().as_encoded_bytes()).unwrap();
+        if unsafe { libc::lchown(c_link.as_ptr(), 65_534, 65_534) } != 0 && crate::euid() == 0 {
+            eprintln!("SKIP: cannot re-own the planted symlink on this host");
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        let path = link.join("registry").join("uids");
+        let reg = UidRegistry::new(&path, BASE, SPAN).unwrap();
+        let err = reg.allocate(&ids(&["alpha"])).unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
+
+        // Seed a valid registry behind the link without going through the
+        // link, then verify the reader refuses the symlinked path as well.
+        let direct = UidRegistry::new(registry.join("uids"), BASE, SPAN).unwrap();
+        direct.allocate(&ids(&["alpha"])).unwrap();
+        let err = reg.load().unwrap_err();
+        assert!(err.to_string().contains("symlink"), "{err}");
         let _ = std::fs::remove_dir_all(dir);
     }
 

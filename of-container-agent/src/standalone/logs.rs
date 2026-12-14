@@ -16,7 +16,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -97,7 +97,7 @@ impl<D: DockerApi> Collector<D> {
 
     /// One collection pass over every runner-labelled instance.
     pub async fn tick(&mut self, now: Instant) {
-        if let Err(error) = ensure_private_dir(&self.dir) {
+        if let Err(error) = of_securefs::ensure_private_dir(&self.dir) {
             tracing::warn!(%error, "standalone logs dir unavailable");
             return;
         }
@@ -679,18 +679,6 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => Ok(()),
-        Ok(_) => Err(io::Error::other("logs path is not a directory")),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir(dir)?;
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-        }
-        Err(error) => Err(error),
-    }
-}
-
 fn append(spool: &Path, records: &[SpoolRecord]) -> io::Result<()> {
     let mut buffer = Vec::new();
     for record in records {
@@ -776,6 +764,7 @@ fn remove_orphans(dir: &Path, live: &BTreeSet<String>, now: SystemTime) -> io::R
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
 
     fn frame(stream: u8, payload: &str) -> Vec<u8> {
         let mut out = vec![stream, 0, 0, 0];
