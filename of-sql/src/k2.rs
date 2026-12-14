@@ -1005,8 +1005,11 @@ impl SqliteK2Backend {
 
     /// TTL reaper: delete expired records and every coverage row (for every
     /// subscription) whose record no longer exists — a dead record's
-    /// coverage is dead for all subscriptions. Work is bounded in both
-    /// dimensions: each `DELETE` selects at most [`K2_REAP_DELETE_CHUNK`]
+    /// coverage is dead for all subscriptions. Expired rows are selected in
+    /// the `(ts_ms, seq)` order of the retention index so one chunk does not
+    /// sort the whole expired backlog before applying its `LIMIT`. Work is
+    /// bounded in both dimensions: each `DELETE` selects at most
+    /// [`K2_REAP_DELETE_CHUNK`]
     /// rows and one reap runs at most [`K2_REAP_MAX_CHUNKS_PER_TABLE`] chunks
     /// for each table. A larger backlog converges over later reaper rounds
     /// instead of monopolizing the writer lock in one unbounded transaction.
@@ -1031,10 +1034,7 @@ impl SqliteK2Backend {
             for _ in 0..K2_REAP_MAX_CHUNKS_PER_TABLE {
                 let n = tx
                     .execute(
-                        "DELETE FROM _of_k2_records WHERE seq IN (
-                           SELECT seq FROM _of_k2_records
-                           WHERE ts_ms < ?1 ORDER BY seq LIMIT ?2
-                         )",
+                        K2_REAP_RECORD_CHUNK_DELETE_SQL,
                         params![cutoff, chunk],
                     )
                     .map_err(EngineError::Sqlite)? as u64;
@@ -1086,6 +1086,11 @@ pub const K2_REAP_MAX_STREAMS_PER_ROUND: usize = 64;
 
 /// Maximum rows removed by one chunked K2 reap `DELETE`.
 pub const K2_REAP_DELETE_CHUNK: usize = 2000;
+
+const K2_REAP_RECORD_CHUNK_DELETE_SQL: &str = "DELETE FROM _of_k2_records WHERE seq IN (
+   SELECT seq FROM _of_k2_records
+   WHERE ts_ms < ?1 ORDER BY ts_ms, seq LIMIT ?2
+ )";
 /// Maximum chunks deleted from each of the records and coverage tables in one
 /// reap call. The bounds keep one reap transaction finite; leftover rows are
 /// reclaimed by subsequent periodic rounds.
@@ -1261,6 +1266,32 @@ mod tests {
             content: b.to_vec(),
             headers: "{}".into(),
         }
+    }
+
+    #[test]
+    fn reap_record_chunk_selection_uses_the_retention_index() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        let mut st = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {K2_REAP_RECORD_CHUNK_DELETE_SQL}"
+            ))
+            .unwrap();
+        let details = st
+            .query_map(params![0, K2_REAP_DELETE_CHUNK as i64], |r| {
+                r.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(
+            details.iter().any(|d| d.contains("_of_k2_records_ts")),
+            "retention index is not used: {details:?}"
+        );
+        assert!(
+            details.iter().all(|d| !d.contains("USE TEMP B-TREE")),
+            "chunk selection must not sort the whole expired backlog: {details:?}"
+        );
     }
 
     #[tokio::test]

@@ -940,6 +940,13 @@ impl Persister {
                                 }
                                 _ => false,
                             };
+                        if sidecar_ok {
+                            // A crash can interrupt adoption between the durable sidecar
+                            // write and backup cleanup. The trusted local image is the
+                            // recovery input now, so finish that cleanup on the next claim
+                            // instead of leaving one full database copy behind forever.
+                            prune_promote_backups(&dir);
+                        }
                         let restore = if sidecar_ok || (m.lsn == 0 && m.snapshot.is_none()) {
                             // No restore needed; but a local file exists while the manifest is entirely empty ->
                             // local data was never acked -> treat as uncommitted and clear it.
@@ -1344,6 +1351,15 @@ impl Persister {
         len: u64,
         dl: Option<std::time::Instant>,
     ) -> Result<(String, u64), PersistError> {
+        // Verification is serialized with the operation that can create these
+        // files (the writer lock for checkpoints, the follower sync lock for
+        // promotion). Sweep leftovers from a killed earlier attempt before
+        // adding a new one; the modification-time guard is the same conservative
+        // protection used for follower temp files.
+        prune_snap_verify_temps(
+            db_file.parent().unwrap_or_else(|| Path::new(".")),
+            std::time::SystemTime::now(),
+        );
         let source_sha = sha256_file(db_file)?;
         let tmp = db_file.with_file_name(format!(".snap-verify-{}.tmp", unique_suffix()));
         let got = self.bridge(dl, self.store.get_to_file(key, &tmp));
@@ -2558,6 +2574,32 @@ fn prune_promote_backups(dir: &Path) {
                 tracing::warn!(file = %entry.path().display(), error = %e,
                     "promotion backup cleanup failed (retried on the next adoption)");
             }
+        }
+    }
+}
+
+/// Remove verification downloads left behind by a killed snapshot-conflict
+/// retry. Files modified after the current attempt started are left alone as a
+/// conservative guard against operator error sharing one directory.
+fn prune_snap_verify_temps(dir: &Path, attempt_started: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with(".snap-verify-") && name.ends_with(".tmp")) {
+            continue;
+        }
+        let stale = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .map(|modified| modified <= attempt_started)
+            .unwrap_or(true);
+        if stale {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }

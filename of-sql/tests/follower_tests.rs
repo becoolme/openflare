@@ -580,12 +580,18 @@ fn promote_reuses_an_identical_snapshot_already_uploaded() {
     // treated as an idempotent success after byte verification, not as fencing.
     let key = seg::snap_key(D1, DB, plan.next_epoch, plan.expected_lsn);
     of_objstore::block_on_store(store.put_file(&key, &generation, false)).unwrap();
+    // Verification uses a temporary download beside the generation. A leftover
+    // from a killed earlier attempt is swept before the retry adds a new one.
+    let stale_verify = f.root().join(".snap-verify-killed.tmp");
+    std::fs::write(&stale_verify, b"partial").unwrap();
+    std::thread::sleep(Duration::from_millis(10));
 
     let p = promoter(store, clock, tmp.path().join("promoted"), "promoter");
     let out = f.promote(&p).unwrap();
     assert_eq!(out.epoch, plan.next_epoch);
     assert_eq!(out.lsn, plan.expected_lsn);
     assert!(!out.resumed);
+    assert!(!stale_verify.exists(), "snapshot verification temp leaked");
 }
 
 #[test]
@@ -663,8 +669,8 @@ fn successful_promotion_prunes_backup_images() {
     std::fs::write(&db_file, b"untrusted previous image").unwrap();
     std::fs::write(dir.join("db.sqlite.promote-backup-old"), b"old backup").unwrap();
 
-    let p = promoter(store, clock, writer_root, "promoter");
-    f.promote(&p).unwrap();
+    let p = promoter(store.clone(), clock.clone(), writer_root.clone(), "promoter");
+    let out = f.promote(&p).unwrap();
     let backups: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
         .filter_map(|entry| entry.ok())
@@ -676,6 +682,19 @@ fn successful_promotion_prunes_backup_images() {
         })
         .collect();
     assert!(backups.is_empty(), "promotion backups leaked: {backups:?}");
+
+    // If the process dies in the tiny window between the durable sidecar write
+    // and adoption cleanup, the next trusted claim finishes the cleanup rather
+    // than leaving a full database copy behind for the process lifetime.
+    let mut handle = out.handle.clone();
+    p.release(DB, &mut handle, clock.now_ms()).unwrap();
+    std::fs::write(dir.join("db.sqlite.promote-backup-crash"), b"crash leftover").unwrap();
+    let new_reg = writer(store, clock, writer_root, 0);
+    let _new = new_reg.get(D1, DB).unwrap();
+    assert!(
+        !dir.join("db.sqlite.promote-backup-crash").exists(),
+        "trusted claim did not finish crash-interrupted backup cleanup"
+    );
 }
 
 #[tokio::test]

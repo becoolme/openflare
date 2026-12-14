@@ -204,6 +204,72 @@ fn failed_timeline_flush_backs_off_instead_of_taxing_every_commit() {
 }
 
 #[test]
+fn engine_eviction_flushes_the_buffered_timeline_tail() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let fail = Arc::new(AtomicBool::new(false));
+    let timeline_puts = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(TimelineFailStore {
+        inner: mem,
+        fail,
+        timeline_puts: timeline_puts.clone(),
+    });
+    let store: Arc<dyn ObjectStore> = probe;
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store, clock.clone(), root.clone(), 0);
+    let reg = registry(root, p).with_max_open_engines(1);
+    let other_db = "bcdefghijklmnopqrstuvwxyza";
+
+    // One commit is below the periodic sixteen-commit flush threshold. When
+    // capacity pressure evicts the now-idle engine, the tail must still be
+    // uploaded before the SQLite connection and lock fd are closed.
+    let first = reg.get(D1, DB).unwrap();
+    write(&first, "CREATE TABLE t(v INTEGER)");
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 0);
+    drop(first);
+
+    let _second = reg.get(D1, other_db).unwrap();
+    assert_eq!(
+        timeline_puts.load(Ordering::SeqCst),
+        1,
+        "idle engine eviction must not silently drop the in-memory timeline tail"
+    );
+}
+
+#[test]
+fn lease_release_forces_one_final_timeline_flush_despite_backoff() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mem = Arc::new(MemoryStore::new());
+    let fail = Arc::new(AtomicBool::new(true));
+    let timeline_puts = Arc::new(AtomicUsize::new(0));
+    let probe = Arc::new(TimelineFailStore {
+        inner: mem,
+        fail,
+        timeline_puts: timeline_puts.clone(),
+    });
+    let store: Arc<dyn ObjectStore> = probe;
+    let clock = Arc::new(TestClock::new(1_000_000));
+    let root = tmp.path().join("writer");
+    let p = persister(store, clock.clone(), root.clone(), 0);
+    let reg = registry(root, p);
+    let e = reg.get(D1, DB).unwrap();
+
+    write(&e, "CREATE TABLE t(v INTEGER)");
+    for i in 0..15 {
+        write(&e, &format!("INSERT INTO t VALUES ({i})"));
+    }
+    assert_eq!(e.commit_lsn(), 16);
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 1);
+
+    // The failed threshold flush is backed off on the commit path, but lease
+    // release is the last chance for the in-memory tail: it must still make
+    // one bounded final attempt instead of silently discarding every entry.
+    e.release_lease();
+    assert_eq!(timeline_puts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
 fn timeline_is_flushed_every_sixteen_commits() {
     let tmp = tempfile::tempdir().unwrap();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());

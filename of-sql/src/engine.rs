@@ -639,6 +639,11 @@ const TIMELINE_FLUSH_MAX_BACKOFF_COMMITS: u64 = 256;
 /// finish promptly: they share the writer lock and must not turn a best-effort
 /// history upload into an unbounded stall.
 const TIMELINE_FLUSH_BEST_EFFORT_BUDGET: Duration = Duration::from_secs(2);
+/// Cache eviction shares one short deadline across every victim. Flushing the
+/// small in-memory timeline tail keeps an idle eviction transparent to Time
+/// Travel without letting a store outage turn a cold open into an unbounded
+/// serial drain of the cache.
+const EVICTION_TIMELINE_FLUSH_BUDGET: Duration = Duration::from_millis(500);
 
 pub struct RusqliteEngine {
     inner: Mutex<EngineInner>,
@@ -917,8 +922,10 @@ impl RusqliteEngine {
     pub fn release_lease(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let epoch = self.lease_epoch();
-        // Best effort: persist the timeline tail before the next writer takes over.
-        self.flush_timeline(&mut inner, None);
+        // Best effort: persist the timeline tail before the next writer takes
+        // over. This final flush ignores the commit-path retry backoff: after
+        // release there is no later commit that can retry the buffered entries.
+        self.flush_timeline_final(&mut inner);
         if let Some(slot) = inner.persist.as_mut() {
             let p = slot.persister.clone();
             let now = p.clock().now_ms();
@@ -1207,6 +1214,10 @@ impl RusqliteEngine {
                             .to_vec(),
                     });
                 }
+                // The copied page images now own the bytes the segment needs;
+                // release the raw WAL chunk before encode() builds the object
+                // body so the peak stays bounded rather than holding both copies.
+                drop(chunk);
                 let segment = crate::seg::Segment {
                     database_id: self.database_id.clone(),
                     epoch: slot_epoch,
@@ -1376,6 +1387,22 @@ impl RusqliteEngine {
     /// units of committed lsn, so a permanently rejected timeline chunk cannot
     /// add a store round trip to every later commit acknowledgement.
     fn flush_timeline(&self, inner: &mut EngineInner, deadline: Option<Instant>) {
+        self.flush_timeline_impl(inner, deadline, false);
+    }
+
+    /// Final flush before lease release. Commit-path backoff must not suppress
+    /// this attempt: once the lease is gone there is no later commit on this
+    /// engine that can carry the buffered timeline tail.
+    fn flush_timeline_final(&self, inner: &mut EngineInner) {
+        self.flush_timeline_impl(inner, None, true);
+    }
+
+    fn flush_timeline_impl(
+        &self,
+        inner: &mut EngineInner,
+        deadline: Option<Instant>,
+        force: bool,
+    ) {
         if inner.timeline.is_empty() {
             return;
         }
@@ -1384,7 +1411,7 @@ impl RusqliteEngine {
             return;
         };
         let commit_lsn = slot.handle.lsn;
-        if slot.timeline_flush.next_retry_lsn > commit_lsn {
+        if !force && slot.timeline_flush.next_retry_lsn > commit_lsn {
             return;
         }
         let now = Instant::now();
@@ -3651,16 +3678,30 @@ impl EngineRegistry {
             state.opening.insert(key.clone(), slot.clone());
             slot
         };
-        // SQLite close and lock-file release can touch the filesystem. Keep
-        // them outside the registry critical section (the detach decision was
-        // already made atomically inside it).
-        drop(evicted);
-        // We are the opener. The guard clears the slot on every exit.
+        // We are the opener. Install the cleanup guard before any fallible or
+        // panicking eviction work so the opening slot can never wedge the key.
         let _guard = OpenGuard {
             reg: self,
             key: key.clone(),
             slot: slot.clone(),
         };
+        // Give each victim one bounded final timeline flush before closing it.
+        // The entries exist only in memory, so simply dropping the engine would
+        // make routine cache eviction lose time-based restore history even
+        // though the commit path itself is durable. All victims share one
+        // deadline: eviction must not serialize a store outage multiplied by
+        // the cache size into the cold open.
+        if !evicted.is_empty() {
+            let flush_deadline = Instant::now() + EVICTION_TIMELINE_FLUSH_BUDGET;
+            for (_, engine) in &evicted {
+                let mut inner = engine.inner.lock().unwrap_or_else(|e| e.into_inner());
+                engine.flush_timeline_impl(&mut inner, Some(flush_deadline), true);
+            }
+        }
+        // SQLite close and lock-file release can touch the filesystem. Keep
+        // them outside the registry critical section (the detach decision was
+        // already made atomically inside it).
+        drop(evicted);
         let opened = self.open_claimed(kind, database_id);
         let result = {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
