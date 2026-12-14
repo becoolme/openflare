@@ -499,16 +499,24 @@ fn is_transient_accept_error(error: &io::Error) -> bool {
     if matches!(
         error.kind(),
         io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
             | io::ErrorKind::Interrupted
             | io::ErrorKind::WouldBlock
             | io::ErrorKind::OutOfMemory
     ) {
         return true;
     }
-    matches!(
+    if matches!(
         error.raw_os_error(),
         Some(code) if matches!(code, libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
-    )
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if error.raw_os_error() == Some(libc::EPROTO) {
+        return true;
+    }
+    false
 }
 
 fn is_expected_disconnect(error: &io::Error) -> bool {
@@ -538,6 +546,14 @@ mod tests {
                 "os error {code}"
             );
         }
+        assert!(is_transient_accept_error(&io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "reset before accept"
+        )));
+        #[cfg(target_os = "linux")]
+        assert!(is_transient_accept_error(&io::Error::from_raw_os_error(
+            libc::EPROTO
+        )));
         assert!(!is_transient_accept_error(&io::Error::from_raw_os_error(
             libc::EBADF
         )));

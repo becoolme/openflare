@@ -312,4 +312,14 @@ mod tests {
         let inputs = Inputs::load(dir.path()).unwrap();
         assert!(inputs.secret("t", "r").is_none());
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn bytes_read_after_metadata_are_still_bounded() {
+        // Linux procfs files often report st_size zero even though the opened
+        // snapshot yields bytes. That shape reproduces the
+        // metadata-then-read race deterministically: the old unbounded read
+        // accepted those bytes, while the bounded reader must reject them.
+        assert!(read_private(Path::new("/proc/self/environ"), 1).is_err());
+    }
 }

@@ -386,7 +386,7 @@ pub mod tests {
             timeout: Duration::from_millis(100),
             ..StandaloneFirewall::default()
         };
-        let input = "x".repeat(1024 * 1024);
+        let input = "x".repeat(4 * 1024 * 1024);
         let result = tokio::time::timeout(
             Duration::from_secs(2),
             firewall.run(
