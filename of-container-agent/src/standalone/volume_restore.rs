@@ -549,6 +549,25 @@ impl<R: Read> Read for ValidatingReader<R> {
     }
 }
 
+/// Yields exactly `remaining` bytes from `inner` or fails: `tar::Builder`
+/// pads by the bytes actually copied, so a short read would otherwise write
+/// an entry whose header size disagrees with its data.
+struct ExactReader<R> {
+    inner: R,
+    remaining: u64,
+}
+
+impl<R: Read> Read for ExactReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 && self.remaining > 0 && !buf.is_empty() {
+            return Err(invalid_archive("tar entry data is truncated"));
+        }
+        self.remaining = self.remaining.saturating_sub(n as u64);
+        Ok(n)
+    }
+}
+
 /// Decrypt, decompress, validate and rewrite one backup tar into a plain tar
 /// whose paths are already relative to the volume root. The output preserves
 /// regular files, directories, symlinks and hardlinks with their modes,
@@ -647,20 +666,32 @@ pub fn decrypt_sanitize(
                 "unsupported tar entry type at {path_text}"
             )));
         }
+        if stripped.starts_with(b"global/") {
+            pg_global = true;
+        }
+        // The output entry is rebuilt from validated values only. The cloned
+        // ustar header still carries the raw on-disk size and link-name
+        // fields, which PAX/GNU extensions may override for the reader we
+        // validated with; never let those raw fields (or any data blocks a
+        // non-file entry declares) reach the output, or a second tar reader
+        // could see entries this validator never did.
         let mut header = entry.header().clone();
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             let link = entry
                 .link_name_bytes()
                 .map(|v| v.into_owned())
                 .ok_or_else(|| invalid_archive(format!("missing link target at {path_text}")))?;
-            let rewritten =
-                constrain_link_target(&link, entry_type.is_hard_link()).map_err(invalid_archive)?;
-            if entry_type.is_hard_link() {
-                header
-                    .set_link_name(path_from_bytes(&rewritten))
-                    .map_err(|e| invalid_archive(format!("hardlink target: {e}")))?;
-            }
+            let target = if entry_type.is_hard_link() {
+                constrain_link_target(&link, true).map_err(invalid_archive)?
+            } else {
+                constrain_link_target(&link, false).map_err(invalid_archive)?;
+                link
+            };
             header.set_size(0);
+            builder
+                .append_link(&mut header, &path, path_from_bytes(&target))
+                .map_err(|e| invalid_archive(format!("rewrite {path_text}: {e}")))?;
+            continue;
         }
         if entry_type.is_dir() {
             header.set_size(0);
@@ -668,17 +699,16 @@ pub fn decrypt_sanitize(
                 pg_global = true;
             }
         }
-        if stripped.starts_with(b"global/") {
-            pg_global = true;
-        }
         if is_file {
             stats.file_count += 1;
             if stats.file_count > MAX_FILES {
                 return Err(invalid_archive("tar contains too many files"));
             }
-            let size = header
-                .size()
-                .map_err(|e| invalid_archive(format!("tar size: {e}")))?;
+            // `entry.size()` honours a PAX `size` override; the raw header
+            // field does not, so it is neither a sound bound nor a sound
+            // output size.
+            let size = entry.size();
+            header.set_size(size);
             stats.bytes = stats.bytes.saturating_add(size);
             if stats.bytes > MAX_PAYLOAD_BYTES {
                 return Err(invalid_archive("tar plaintext exceeds the restore bound"));
@@ -699,9 +729,22 @@ pub fn decrypt_sanitize(
                 continue;
             }
         }
-        builder
-            .append_data(&mut header, &path, &mut entry)
-            .map_err(|e| invalid_archive(format!("rewrite {path_text}: {e}")))?;
+        if is_file {
+            let size = header
+                .size()
+                .map_err(|e| invalid_archive(format!("tar size: {e}")))?;
+            let mut data = ExactReader {
+                inner: (&mut entry).take(size),
+                remaining: size,
+            };
+            builder
+                .append_data(&mut header, &path, &mut data)
+                .map_err(|e| invalid_archive(format!("rewrite {path_text}: {e}")))?;
+        } else {
+            builder
+                .append_data(&mut header, &path, io::empty())
+                .map_err(|e| invalid_archive(format!("rewrite {path_text}: {e}")))?;
+        }
     }
     if !saw_leaf || stats.file_count == 0 {
         return Err(invalid_archive("volume payload is empty"));
@@ -1941,6 +1984,108 @@ mod tests {
             }
         }
         None
+    }
+
+    /// One hand-built ustar header block with an arbitrary declared size,
+    /// type flag and raw link-name field.
+    fn raw_header(path: &str, kind: u8, size: usize, link: &str) -> Vec<u8> {
+        assert!(path.len() < 100 && link.len() < 100);
+        let mut header = [0u8; 512];
+        header[..path.len()].copy_from_slice(path.as_bytes());
+        header[100..108].copy_from_slice(b"0000640\0");
+        header[108..116].copy_from_slice(b"0000000\0");
+        header[116..124].copy_from_slice(b"0000000\0");
+        header[124..136].copy_from_slice(format!("{size:011o}\0").as_bytes());
+        header[136..148].copy_from_slice(b"00000000000\0");
+        header[148..156].copy_from_slice(b"        ");
+        header[156] = kind;
+        header[157..157 + link.len()].copy_from_slice(link.as_bytes());
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum: u32 = header.iter().map(|byte| u32::from(*byte)).sum();
+        header[148..156].copy_from_slice(format!("{checksum:06o}\0 ").as_bytes());
+        header.to_vec()
+    }
+
+    fn padded(data: &[u8]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        out.resize(out.len() + (512 - data.len() % 512) % 512, 0);
+        out
+    }
+
+    fn output_entries(tar: &[u8]) -> Vec<(String, tar::EntryType, Option<String>)> {
+        let mut archive = tar::Archive::new(tar);
+        archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.path().unwrap().to_string_lossy().into_owned(),
+                    entry.header().entry_type(),
+                    entry
+                        .link_name()
+                        .unwrap()
+                        .map(|link| link.to_string_lossy().into_owned()),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sanitize_drops_data_blocks_smuggled_behind_non_file_entries() {
+        // A directory entry that declares a 512-byte body. The validating
+        // reader skips that body; the output must not copy it, or a second
+        // reader would parse the embedded header as a character device.
+        let mut input = raw_header("data/d/", b'5', 512, "");
+        input.extend(raw_header("pwn", b'3', 0, ""));
+        input.extend(raw_header("data/f", b'0', 2, ""));
+        input.extend(padded(b"ok"));
+        input.extend([0u8; 1024]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, output) = sanitize_tar(&tmp, &input).unwrap();
+        let entries = output_entries(&output);
+        assert_eq!(
+            entries.iter().map(|e| e.0.as_str()).collect::<Vec<_>>(),
+            vec!["d", "f"],
+            "{entries:?}"
+        );
+        assert!(entries.iter().all(|e| e.1 != tar::EntryType::Char));
+        assert_eq!(tar_file_contents(&output, "f"), Some(b"ok".to_vec()));
+    }
+
+    #[test]
+    fn sanitize_writes_the_validated_pax_link_target_not_the_raw_field() {
+        let mut input = raw_header("data/././@PaxHeader", b'x', 21, "");
+        input.extend(padded(b"21 linkpath=harmless\n"));
+        input.extend(raw_header("data/link", b'2', 0, "/etc/passwd"));
+        input.extend(raw_header("data/f", b'0', 2, ""));
+        input.extend(padded(b"ok"));
+        input.extend([0u8; 1024]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (_, output) = sanitize_tar(&tmp, &input).unwrap();
+        let link = output_entries(&output)
+            .into_iter()
+            .find(|entry| entry.0 == "link")
+            .unwrap();
+        assert_eq!(link.1, tar::EntryType::Symlink);
+        assert_eq!(link.2.as_deref(), Some("harmless"));
+    }
+
+    #[test]
+    fn sanitize_bounds_and_copies_files_by_their_pax_size() {
+        let mut input = raw_header("data/././@PaxHeader", b'x', 11, "");
+        input.extend(padded(b"11 size=10\n"));
+        input.extend(raw_header("data/f", b'0', 0, ""));
+        input.extend(padded(b"0123456789"));
+        input.extend([0u8; 1024]);
+        let tmp = tempfile::tempdir().unwrap();
+        let (stats, output) = sanitize_tar(&tmp, &input).unwrap();
+        assert_eq!(stats.bytes, 10);
+        assert_eq!(
+            tar_file_contents(&output, "f"),
+            Some(b"0123456789".to_vec())
+        );
     }
 
     #[test]

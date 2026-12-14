@@ -784,7 +784,13 @@ impl DockerApi for RealDocker {
                 });
             out.push(VolumeUse {
                 name,
-                running: item.get("State").and_then(Value::as_str) == Some("running"),
+                // Only states that cannot be writing count as idle; running,
+                // restarting, paused, removing or an unknown state may still
+                // write (or resume writing) and must block an apply.
+                running: !matches!(
+                    item.get("State").and_then(Value::as_str),
+                    Some("created" | "exited" | "dead")
+                ),
             });
         }
         Ok(out)
