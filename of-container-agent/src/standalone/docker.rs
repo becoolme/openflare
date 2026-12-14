@@ -208,11 +208,11 @@ pub trait DockerApi: Send {
     /// across a name reuse race. `Ok(None)` = no such container.
     async fn logs(
         &mut self,
-        name: &str,
+        id: &str,
         since_ns: u64,
         tail: usize,
     ) -> io::Result<Option<Vec<u8>>> {
-        let _ = (name, since_ns, tail);
+        let _ = (id, since_ns, tail);
         Ok(Some(Vec::new()))
     }
     /// Labels of a volume; `Ok(None)` = no such volume.
@@ -589,13 +589,13 @@ impl DockerApi for RealDocker {
 
     async fn logs(
         &mut self,
-        name: &str,
+        id: &str,
         since_ns: u64,
         tail: usize,
     ) -> io::Result<Option<Vec<u8>>> {
         let path = format!(
             "/containers/{}/logs?stdout=1&stderr=1&timestamps=1&since={}.{:09}&tail={tail}",
-            enc(name),
+            enc(id),
             since_ns / 1_000_000_000,
             since_ns % 1_000_000_000
         );

@@ -27,6 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -53,8 +54,10 @@ struct InstanceCursor {
     /// plane, so one boot's high-water mark must never hide another boot's
     /// restarted sequence.
     acked: BTreeMap<String, u64>,
-    /// Spool sizes when everything in them was acknowledged.
-    shipped_sizes: Option<(u64, u64)>,
+    /// Spool file identity when everything in it was acknowledged. Size
+    /// alone is not enough: a recreated instance may replace a deleted spool
+    /// with a new file of exactly the same length.
+    shipped_fingerprint: Option<SpoolFingerprint>,
 }
 
 #[derive(Debug)]
@@ -135,10 +138,10 @@ impl<K: LogSink> ContainerLogShipper<K> {
     }
 
     async fn ship_instance(&mut self, instance: &str) -> Result<usize, String> {
-        let sizes = spool_sizes(&self.dir, instance);
+        let fingerprint = spool_fingerprint(&self.dir, instance);
         {
             let cursor = self.cursors.entry(instance.to_string()).or_default();
-            if cursor.shipped_sizes == Some(sizes) {
+            if cursor.shipped_fingerprint == Some(fingerprint) {
                 return Ok(0);
             }
         }
@@ -201,7 +204,7 @@ impl<K: LogSink> ContainerLogShipper<K> {
             start = end;
         }
         let cursor = self.cursors.entry(instance.to_string()).or_default();
-        cursor.shipped_sizes = Some(sizes);
+        cursor.shipped_fingerprint = Some(fingerprint);
         Ok(shipped)
     }
 }
@@ -234,13 +237,16 @@ fn list_instances(dir: &Path) -> std::io::Result<BTreeSet<String>> {
     Ok(instances)
 }
 
-fn spool_sizes(dir: &Path, instance: &str) -> (u64, u64) {
-    let size = |suffix: &str| {
+type FileFingerprint = (u64, u64, i64);
+type SpoolFingerprint = (FileFingerprint, FileFingerprint);
+
+fn spool_fingerprint(dir: &Path, instance: &str) -> SpoolFingerprint {
+    let fingerprint = |suffix: &str| {
         std::fs::symlink_metadata(dir.join(format!("{instance}{suffix}")))
-            .map(|meta| meta.len())
-            .unwrap_or(0)
+            .map(|meta| (meta.ino(), meta.len(), meta.mtime_nsec()))
+            .unwrap_or((0, 0, 0))
     };
-    (size(ROTATED_SUFFIX), size(SPOOL_SUFFIX))
+    (fingerprint(ROTATED_SUFFIX), fingerprint(SPOOL_SUFFIX))
 }
 
 /// Every complete record from both spool generations, grouped by boot and
@@ -588,17 +594,22 @@ mod tests {
             .collect();
         std::fs::write(&file, old).unwrap();
         let sink = PlaneSink::default();
-        let mut first_shipper = ContainerLogShipper::new(root.path(), sink.clone());
-        assert_eq!(first_shipper.tick(Instant::now()).await.shipped, 2);
+        let mut shipper = ContainerLogShipper::new(root.path(), sink.clone());
+        assert_eq!(shipper.tick(Instant::now()).await.shipped, 2);
         assert_eq!(sink.stored.lock().unwrap().len(), 2);
 
+        // The controller commonly survives the runner restart. Its cursor
+        // therefore still remembers the first boot's high-water mark when the
+        // replacement sequence restarts, which is exactly what used to hide
+        // these rows before ack state became boot-scoped. The replacement
+        // lines deliberately have the same byte length as the old ones: a
+        // delete/recreate must still invalidate the unchanged-spool fast path.
         std::fs::remove_file(&file).unwrap();
         let new: String = (1..=2)
             .map(|seq| line_with_boot(seq, "new", &second))
             .collect();
         std::fs::write(&file, new).unwrap();
-        let mut second_shipper = ContainerLogShipper::new(root.path(), sink.clone());
-        assert_eq!(second_shipper.tick(Instant::now()).await.shipped, 2);
+        assert_eq!(shipper.tick(Instant::now()).await.shipped, 2);
 
         let stored = sink.stored.lock().unwrap();
         assert_eq!(stored.len(), 4);
