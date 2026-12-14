@@ -129,6 +129,18 @@ async fn pre_auth_stats_bodies_are_bounded_in_count() {
         .expect("an excess pre-auth stats request must be refused without reading a body")
         .unwrap();
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
+    let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+    let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(refused["success"], serde_json::Value::Bool(false), "{refused}");
+    assert_eq!(
+        refused["error"], "too many stats requests in progress",
+        "{refused}"
+    );
+    assert_eq!(
+        st.stats_permits.available_permits(),
+        0,
+        "the refused stats request must not consume a second pre-auth slot"
+    );
     assert_eq!(
         st.inflight.available_permits(),
         Semaphore::MAX_PERMITS - 1,
@@ -165,6 +177,11 @@ async fn stats_returns_the_pre_auth_slot_after_auth() {
         1,
         "a rejected stats request must return its pre-auth slot"
     );
+    assert_eq!(
+        st.inflight.available_permits(),
+        Semaphore::MAX_PERMITS,
+        "a rejected stats request must return its drain slot"
+    );
     let body = b"{}".to_vec();
     let token = auth.sign("POST", path, &body, None, None);
     let signed = Request::builder()
@@ -180,6 +197,11 @@ async fn stats_returns_the_pre_auth_slot_after_auth() {
         st.stats_permits.available_permits(),
         1,
         "an accepted stats request must return its pre-auth slot"
+    );
+    assert_eq!(
+        st.inflight.available_permits(),
+        Semaphore::MAX_PERMITS,
+        "an accepted stats request must return its drain slot"
     );
 }
 
