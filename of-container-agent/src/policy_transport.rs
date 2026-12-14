@@ -13,6 +13,7 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::{copy_bidirectional, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -29,7 +30,8 @@ use crate::reaper::{valid_activity_base, OwnershipGuard, OwnershipTracker};
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
 /// Bound on client bytes buffered (pipelined requests) while a response is
-/// relayed. Past it the client is simply not read until the response is done.
+/// relayed. Past it the connection closes after the response; further bytes
+/// are read and discarded only so a disconnect is still observed promptly.
 const PIPELINE_BUFFER_LIMIT: usize = 1024 * 1024;
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an idle keep-alive client connection may wait for its next request.
@@ -442,22 +444,27 @@ async fn relay_response(
     let (mut client_read, mut client_write) = client.stream.split();
     let client_buf = &mut client.buf;
     let client_eof = &mut client.eof;
+    let pipeline_overflow = AtomicBool::new(client_buf.len() >= PIPELINE_BUFFER_LIMIT);
 
     let watch_client = async {
         let mut chunk = [0u8; 8192];
         loop {
-            if *client_eof || client_buf.len() >= PIPELINE_BUFFER_LIMIT {
-                // The client is no longer observed (gone, or not read until
-                // this response is done): it cannot keep owning a container.
+            if *client_eof {
+                // The client is gone: it cannot keep owning a container, and
+                // half-closing the upstream request lets Docker cancel an
+                // otherwise idle streaming operation.
                 ownership.take();
-                if *client_eof {
-                    let _ = upstream_write.shutdown().await;
-                }
+                let _ = upstream_write.shutdown().await;
                 return std::future::pending::<io::Error>().await;
+            }
+            let discard = client_buf.len() >= PIPELINE_BUFFER_LIMIT;
+            if discard {
+                pipeline_overflow.store(true, Ordering::Relaxed);
             }
             match client_read.read(&mut chunk).await {
                 Ok(0) => *client_eof = true,
-                Ok(read) => client_buf.extend_from_slice(&chunk[..read]),
+                Ok(read) if !discard => client_buf.extend_from_slice(&chunk[..read]),
+                Ok(_) => {}
                 Err(error) => return error,
             }
         }
@@ -532,9 +539,18 @@ async fn relay_response(
 
     tokio::pin!(watch_client);
     tokio::pin!(relay);
-    tokio::select! {
+    let result = tokio::select! {
         relayed = &mut relay => relayed,
         error = &mut watch_client => Err(error),
+    };
+    match result {
+        Ok(mut relayed) => {
+            if pipeline_overflow.load(Ordering::Relaxed) {
+                relayed.keep_alive = false;
+            }
+            Ok(relayed)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -1953,6 +1969,56 @@ mod tests {
         let read = tokio::time::timeout(Duration::from_millis(500), upstream.read(&mut byte))
             .await
             .expect("client EOF must half-close the upstream request")
+            .unwrap();
+        assert_eq!(read, 0);
+
+        drop(upstream);
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pipeline_overflow_still_observes_client_eof() {
+        let ownership = OwnershipTracker::default();
+        let (agent_client, mut client) = UnixStream::pair().unwrap();
+        let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
+        let task = tokio::spawn({
+            let ownership = ownership.clone();
+            async move {
+                proxy_with_policy(
+                    agent_client,
+                    agent_upstream,
+                    &policy(),
+                    &ownership,
+                    PathBuf::from("/nonexistent-docker.sock"),
+                    Duration::from_millis(10),
+                )
+                .await
+            }
+        });
+        client
+            .write_all(
+                b"GET /containers/app/logs?follow=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.windows(4).any(|window| window == b"\r\n\r\n") {
+            assert!(upstream.read_buf(&mut head).await.unwrap() > 0);
+        }
+
+        let chunk = vec![b'x'; 8192];
+        for _ in 0..=(PIPELINE_BUFFER_LIMIT / chunk.len()) {
+            client.write_all(&chunk).await.unwrap();
+        }
+        client.shutdown().await.unwrap();
+        let mut byte = [0u8; 1];
+        let read = tokio::time::timeout(Duration::from_millis(500), upstream.read(&mut byte))
+            .await
+            .expect("client EOF must be observed after pipeline overflow")
             .unwrap();
         assert_eq!(read, 0);
 
