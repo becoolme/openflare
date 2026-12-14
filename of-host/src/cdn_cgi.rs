@@ -22,12 +22,28 @@ use crate::supervisor::TenantRuntime;
 use axum::body::Body;
 use axum::body::Bytes;
 use axum::http::{header, HeaderMap, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full, Limited};
+use futures_util::stream;
+use http_body::Frame;
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use std::sync::Arc;
+use tokio::sync::Semaphore;
 
 const PREFIX: &str = "/cdn-cgi/image/";
-/// Source-image bound — mirrors the binding's 64MiB body cap.
+/// Per-input bound - mirrors the binding's 64MiB body cap.
 const MAX_SRC_BYTES: usize = 64 * 1024 * 1024;
+/// Aggregate byte budget for the source plus every overlay/font input.
+/// Twice the per-input cap mirrors the facade's aggregate resident-frame
+/// budget: one maximum-size source can still carry one maximum-size
+/// overlay, while a source plus sixteen maximum-size draw inputs can
+/// no longer be buffered by one transform.
+const MAX_TRANSFORM_INPUT_BYTES: usize = MAX_SRC_BYTES * 2;
+/// Host-wide bound on transforms holding buffered image inputs. Two
+/// concurrent worst-case requests can therefore buffer at most twice
+/// the aggregate input budget in this process; additional requests wait
+/// inside the ordinary upstream timeout before opening any socket.
+const MAX_CONCURRENT_TRANSFORMS: usize = 2;
+static TRANSFORM_PERMITS: std::sync::LazyLock<Semaphore> =
+    std::sync::LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_TRANSFORMS));
 const UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 fn error_body(code: u32, status: StatusCode) -> Response<Body> {
@@ -1271,6 +1287,67 @@ async fn collect_capped(body: Body, max_bytes: usize) -> Result<Bytes, u16> {
     }
 }
 
+/// Collect a response under `max_bytes`, using a declared length as an
+/// early rejection only. The streaming cap remains authoritative because
+/// a missing or incorrect `Content-Length` must not weaken enforcement.
+async fn collect_response_capped(resp: Response<Body>, max_bytes: usize) -> Result<Bytes, u16> {
+    if let Some(len) = resp
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        if len > max_bytes as u64 {
+            return Err(9424u16);
+        }
+    }
+    collect_capped(resp.into_body(), max_bytes).await
+}
+
+/// Append one multipart field as framing chunks plus a zero-copy value
+/// chunk. This is byte-for-byte the layout the previous contiguous
+/// assembly produced, but large image values are shared rather than
+/// copied into a second allocation.
+fn push_multipart_field(
+    chunks: &mut Vec<Bytes>,
+    boundary: &str,
+    name: &str,
+    filename: Option<&str>,
+    value: Bytes,
+) {
+    let mut head = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"");
+    if let Some(f) = filename {
+        head.push_str(&format!(
+            "; filename=\"{f}\"\r\nContent-Type: application/octet-stream"
+        ));
+    }
+    head.push_str("\r\n\r\n");
+    chunks.push(Bytes::from(head));
+    chunks.push(value);
+    chunks.push(Bytes::from_static(b"\r\n"));
+}
+
+fn multipart_stream_body(
+    chunks: Vec<Bytes>,
+) -> (
+    http_body_util::combinators::UnsyncBoxBody<Bytes, axum::Error>,
+    usize,
+) {
+    let len = chunks.iter().map(Bytes::len).sum();
+    let frames = stream::iter(
+        chunks
+            .into_iter()
+            .map(|chunk| Ok::<Frame<Bytes>, axum::Error>(Frame::data(chunk))),
+    );
+    (StreamBody::new(frames).boxed_unsync(), len)
+}
+
+struct TransformLimits<'a> {
+    permits: &'a Semaphore,
+    per_input_bytes: usize,
+    total_input_bytes: usize,
+}
+
 /// Sibling of the tenant-ingress socket: `<workerId>.sock` →
 /// `<workerId>-images.sock` in the same generation socket dir.
 fn images_endpoint(worker_ep: &WorkerEndpoint) -> Option<WorkerEndpoint> {
@@ -1295,18 +1372,23 @@ async fn run_transform(
     runtime: &Arc<TenantRuntime>,
     host: &str,
 ) -> Result<Response<Body>, IngressError> {
-    run_transform_with_cap(
+    run_transform_with_limits(
         headers,
         src_path,
         parsed,
         target,
         runtime,
         host,
-        MAX_SRC_BYTES,
+        TransformLimits {
+            permits: &TRANSFORM_PERMITS,
+            per_input_bytes: MAX_SRC_BYTES,
+            total_input_bytes: MAX_TRANSFORM_INPUT_BYTES,
+        },
     )
     .await
 }
 
+#[cfg(test)]
 async fn run_transform_with_cap(
     headers: &HeaderMap,
     src_path: &str,
@@ -1315,6 +1397,31 @@ async fn run_transform_with_cap(
     runtime: &Arc<TenantRuntime>,
     host: &str,
     max_src_bytes: usize,
+) -> Result<Response<Body>, IngressError> {
+    run_transform_with_limits(
+        headers,
+        src_path,
+        parsed,
+        target,
+        runtime,
+        host,
+        TransformLimits {
+            permits: &TRANSFORM_PERMITS,
+            per_input_bytes: max_src_bytes,
+            total_input_bytes: max_src_bytes.saturating_mul(2),
+        },
+    )
+    .await
+}
+
+async fn run_transform_with_limits(
+    headers: &HeaderMap,
+    src_path: &str,
+    parsed: Parsed,
+    target: &WorkerRoute,
+    runtime: &Arc<TenantRuntime>,
+    host: &str,
+    limits: TransformLimits<'_>,
 ) -> Result<Response<Body>, IngressError> {
     let slot = runtime
         .endpoint_slot(&target.worker_id)
@@ -1328,6 +1435,11 @@ async fn run_transform_with_cap(
     // Errors surface as u16 codes: 4xx/5xx upstream statuses pass
     // through, transport/build failures collapse to 9411.
     let upstream: Result<Response<Body>, u16> = tokio::time::timeout(UPSTREAM_TIMEOUT, async {
+        // Gate before opening either upstream socket. Waiting consumes no
+        // tenant connection or image buffer, and the outer timeout bounds
+        // the queueing time as well as the transform itself.
+        let _permit = limits.permits.acquire().await.map_err(|_| 9411u16)?;
+
         // 1. Fetch the source through the tenant's own worker socket —
         //    this is the same-origin semantic (worker, assets, or the
         //    platform asset route all resolve naturally).
@@ -1347,7 +1459,12 @@ async fn run_transform_with_cap(
         if !src_resp.status().is_success() {
             return Err(src_resp.status().as_u16());
         }
-        let src = collect_capped(src_resp.into_body(), max_src_bytes).await?;
+        let mut remaining_input_bytes = limits.total_input_bytes;
+        let src_cap = remaining_input_bytes.min(limits.per_input_bytes);
+        let src = collect_response_capped(src_resp, src_cap).await?;
+        remaining_input_bytes = remaining_input_bytes
+            .checked_sub(src.len())
+            .ok_or(9424u16)?;
 
         // Upstream never rasterizes SVG: the image-resizing service
         // sanitizes the source (svg-hush) and ignores every transform
@@ -1386,53 +1503,82 @@ async fn run_transform_with_cap(
             if !over_resp.status().is_success() {
                 return Err(over_resp.status().as_u16());
             }
-            let over = collect_capped(over_resp.into_body(), max_src_bytes).await?;
+            let over_cap = remaining_input_bytes.min(limits.per_input_bytes);
+            let over = collect_response_capped(over_resp, over_cap).await?;
+            remaining_input_bytes = remaining_input_bytes
+                .checked_sub(over.len())
+                .ok_or(9424u16)?;
             overlays.push(over);
         }
 
-        // 3. Multipart POST to the facade-images socket.
+        // 3. Multipart POST to the facade-images socket. The source and
+        //    overlays already sit in memory because the transform wire
+        //    needs them complete; keep them zero-copy here instead of
+        //    duplicating the whole input budget in a contiguous Vec.
         let boundary = "ofcdnimage0a1b2c3d4e5f60718293a4b5c6d7e8f9";
-        let mut body = Vec::with_capacity(src.len() + 1024);
-        let mut field = |name: &str, filename: Option<&str>, value: &[u8]| {
-            body.extend_from_slice(
-                format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"")
-                    .as_bytes(),
-            );
-            if let Some(f) = filename {
-                body.extend_from_slice(
-                    format!("; filename=\"{f}\"\r\nContent-Type: application/octet-stream")
-                        .as_bytes(),
-                );
-            }
-            body.extend_from_slice(b"\r\n\r\n");
-            body.extend_from_slice(value);
-            body.extend_from_slice(b"\r\n");
-        };
-        field("image", Some("source"), &src);
-        field("transforms", None, parsed.transforms.as_bytes());
+        let mut chunks = Vec::new();
+        push_multipart_field(&mut chunks, boundary, "image", Some("source"), src);
+        push_multipart_field(
+            &mut chunks,
+            boundary,
+            "transforms",
+            None,
+            Bytes::copy_from_slice(parsed.transforms.as_bytes()),
+        );
         if let Some(f) = &parsed.output_format {
-            field("output_format", None, f.as_bytes());
+            push_multipart_field(
+                &mut chunks,
+                boundary,
+                "output_format",
+                None,
+                Bytes::copy_from_slice(f.as_bytes()),
+            );
         }
         if let Some(q) = parsed.output_quality {
-            field("output_quality", None, q.to_string().as_bytes());
+            push_multipart_field(
+                &mut chunks,
+                boundary,
+                "output_quality",
+                None,
+                Bytes::from(q.to_string()),
+            );
         }
         if parsed.anim {
-            field("anim", None, b"true");
+            push_multipart_field(
+                &mut chunks,
+                boundary,
+                "anim",
+                None,
+                Bytes::from_static(b"true"),
+            );
         }
         if let Some(md) = &parsed.wire_metadata {
-            field("metadata", None, md.as_bytes());
+            push_multipart_field(
+                &mut chunks,
+                boundary,
+                "metadata",
+                None,
+                Bytes::copy_from_slice(md.as_bytes()),
+            );
         }
-        for (e, over) in parsed.draws.iter().zip(&overlays) {
+        for (e, over) in parsed.draws.iter().zip(overlays) {
             if let Some(spec) = &e.text_spec {
                 // draw_text must precede its draw_font file — the
                 // facade rasterizes on the font field.
-                field("draw_text", None, spec.as_bytes());
-                field("draw_font", Some("font"), over);
+                push_multipart_field(
+                    &mut chunks,
+                    boundary,
+                    "draw_text",
+                    None,
+                    Bytes::copy_from_slice(spec.as_bytes()),
+                );
+                push_multipart_field(&mut chunks, boundary, "draw_font", Some("font"), over);
             } else {
-                field("draw_image", Some("overlay"), over);
+                push_multipart_field(&mut chunks, boundary, "draw_image", Some("overlay"), over);
             }
         }
-        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+        chunks.push(Bytes::from(format!("--{boundary}--\r\n")));
+        let (body, body_len) = multipart_stream_body(chunks);
 
         let ep = images_endpoint(&worker_ep).ok_or(9411u16)?;
         let post = Request::builder()
@@ -1443,12 +1589,9 @@ async fn run_transform_with_cap(
                 header::CONTENT_TYPE,
                 format!("multipart/form-data; boundary={boundary}"),
             )
+            .header(header::CONTENT_LENGTH, body_len.to_string())
             .header(header::ACCEPT, accept)
-            .body(
-                Full::new(Bytes::from(body))
-                    .map_err(axum::Error::new)
-                    .boxed_unsync(),
-            )
+            .body(body)
             .map_err(|_| 9411u16)?;
         let io = ep.connect().await.map_err(|_| 9411u16)?;
         http1(io, post).await.map_err(|_| 9411u16)
@@ -1568,12 +1711,16 @@ mod tests {
         socket: PathBuf,
         oversized_path: Option<&'static str>,
         bodies: Vec<(&'static str, Vec<u8>)>,
-    ) {
+    ) -> Arc<AtomicUsize> {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
         let bodies = Arc::new(bodies);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let server_hits = hits.clone();
         let app = Router::new().fallback(any(move |req: AxumRequest| {
             let bodies = bodies.clone();
+            let hits = server_hits.clone();
             async move {
+                hits.fetch_add(1, Ordering::Relaxed);
                 let path = req.uri().path();
                 if Some(path) == oversized_path {
                     (StatusCode::OK, oversize_body())
@@ -1589,14 +1736,27 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
+        hits
     }
 
-    fn spawn_images_server(socket: PathBuf, hits: Arc<AtomicUsize>) {
+    type CapturedPost = Arc<std::sync::Mutex<Option<(String, Option<String>, Vec<u8>)>>>;
+
+    fn spawn_images_server(socket: PathBuf, hits: Arc<AtomicUsize>) -> CapturedPost {
         let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let captured: CapturedPost = Arc::new(std::sync::Mutex::new(None));
+        let server_captured = captured.clone();
         let app = Router::new().fallback(any(move |req: AxumRequest| {
             let hits = hits.clone();
+            let captured = server_captured.clone();
             async move {
-                let _ = req.into_body().collect().await;
+                let path = req.uri().path().to_string();
+                let content_length = req
+                    .headers()
+                    .get(header::CONTENT_LENGTH)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body = req.into_body().collect().await.unwrap().to_bytes().to_vec();
+                *captured.lock().unwrap() = Some((path, content_length, body));
                 hits.fetch_add(1, Ordering::Relaxed);
                 "transformed"
             }
@@ -1604,6 +1764,7 @@ mod tests {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
+        captured
     }
 
     fn install_test_runtime(socket_dir: &std::path::Path) -> Arc<TenantRuntime> {
@@ -1794,6 +1955,135 @@ mod tests {
             .unwrap();
         assert_eq!(&body[..], b"transformed");
         assert_eq!(hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transform_input_budget_spans_source_and_overlay_bytes() {
+        // No input exceeds the 1024-byte per-input cap on its own,
+        // but together they exceed the 2048-byte aggregate budget.
+        // The transform must stop before posting the buffered inputs.
+        let dir = tempfile::tempdir().unwrap();
+        spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            None,
+            vec![
+                ("/base.png", vec![b'a'; 700]),
+                ("/overlay-one.png", vec![b'b'; 700]),
+                ("/overlay-two.png", vec![b'c'; 700]),
+            ],
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir.path().join("w1-images.sock"), hits.clone());
+        let runtime = install_test_runtime(dir.path());
+
+        let resp = run_capped(
+            &runtime,
+            "/base.png",
+            "width=100,draw=((url='/overlay-one.png'),(url='/overlay-two.png'))",
+            1024,
+        )
+        .await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ERROR 9424\n");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn multipart_chunks_share_input_allocations() {
+        let boundary = "test-boundary";
+        let src = Bytes::from(vec![b'a'; 128]);
+        let mut chunks = Vec::new();
+        push_multipart_field(&mut chunks, boundary, "image", Some("source"), src.clone());
+
+        assert_eq!(chunks[1].as_ptr(), src.as_ptr());
+        assert_eq!(chunks[1].len(), src.len());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transform_posts_the_streaming_multipart_body_in_draw_order() {
+        let dir = tempfile::tempdir().unwrap();
+        spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            None,
+            vec![
+                ("/base.png", b"base".to_vec()),
+                ("/overlay.png", b"overlay".to_vec()),
+                ("/font.otf", b"font".to_vec()),
+            ],
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        let captured = spawn_images_server(dir.path().join("w1-images.sock"), hits.clone());
+        let runtime = install_test_runtime(dir.path());
+        let raw_options =
+            "width=100,draw=((url='/overlay.png',top=0),(text='T',font=(url='/font.otf'),left=4))";
+
+        let resp = run_capped(&runtime, "/base.png", raw_options, 1024).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
+
+        let (path, content_length, body) = captured.lock().unwrap().clone().unwrap();
+        assert_eq!(path, "/transform");
+        let boundary = "ofcdnimage0a1b2c3d4e5f60718293a4b5c6d7e8f9";
+        let transforms = parse_options(raw_options, &HeaderMap::new(), "example.com")
+            .unwrap()
+            .transforms;
+        let expected = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"source\"\r\nContent-Type: application/octet-stream\r\n\r\nbase\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"transforms\"\r\n\r\n{transforms}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"draw_image\"; filename=\"overlay\"\r\nContent-Type: application/octet-stream\r\n\r\noverlay\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"draw_text\"\r\n\r\n{{\"text\":\"T\"}}\r\n--{boundary}\r\nContent-Disposition: form-data; name=\"draw_font\"; filename=\"font\"\r\nContent-Type: application/octet-stream\r\n\r\nfont\r\n--{boundary}--\r\n"
+        );
+        assert_eq!(content_length, Some(expected.len().to_string()));
+        assert_eq!(body, expected.into_bytes());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn transform_permit_is_acquired_before_the_source_fetch() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_hits = spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            None,
+            vec![("/base.png", b"base".to_vec())],
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir.path().join("w1-images.sock"), hits);
+        let runtime = install_test_runtime(dir.path());
+
+        let permits = Arc::new(Semaphore::new(1));
+        let held = permits.clone().acquire_owned().await.unwrap();
+        let transform_permits = permits.clone();
+        let transform_runtime = runtime.clone();
+        let task = tokio::spawn(async move {
+            let headers = HeaderMap::new();
+            let parsed = parse_options("width=100", &headers, "example.com").unwrap();
+            let route = images_route();
+            run_transform_with_limits(
+                &headers,
+                "/base.png",
+                parsed,
+                &route,
+                &transform_runtime,
+                "example.com",
+                TransformLimits {
+                    permits: &transform_permits,
+                    per_input_bytes: 1024,
+                    total_input_bytes: 1024,
+                },
+            )
+            .await
+        });
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        assert_eq!(tenant_hits.load(Ordering::Relaxed), 0);
+
+        drop(held);
+        let resp = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("queued transform did not finish")
+            .expect("transform task panicked")
+            .expect("transform failed at the ingress layer");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(tenant_hits.load(Ordering::Relaxed), 1);
     }
 
     #[test]
