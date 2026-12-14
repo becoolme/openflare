@@ -219,7 +219,7 @@ impl ReloadWarnThrottle {
         let throttled = self.last_error.as_deref() == Some(error)
             && self
                 .last_warned
-                .is_some_and(|t| now.duration_since(t) < RELOAD_WARN_THROTTLE);
+                .is_some_and(|t| now.saturating_duration_since(t) < RELOAD_WARN_THROTTLE);
         if throttled {
             self.suppressed += 1;
             return None;
