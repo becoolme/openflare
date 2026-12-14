@@ -265,6 +265,38 @@ test("wire transform rejects an over-cap squeeze target", async () => {
   assert.equal(errCode(resp), 9401);
 });
 
+test("aggregate frame budget rejects an oversized initial frame set", async () => {
+  await assert.rejects(
+    applyTransforms([
+      solid(2, 2, [0, 0, 0, 255]),
+      solid(3, 3, [0, 0, 0, 255]),
+    ], [], 12),
+    (error) => error?.code === 9401 && /cumulative transform pixel budget/.test(error.message),
+  );
+});
+
+test("aggregate frame budget allows the exact boundary", async () => {
+  const done = await applyTransforms([
+    solid(2, 2, [0, 0, 0, 255]),
+    solid(2, 2, [0, 0, 0, 255]),
+  ], [
+    { imageIndex: 1, width: 4, height: 4, fit: "squeeze" },
+  ], 20);
+  assert.equal(done.width, 2);
+});
+
+test("aggregate frame budget tracks frames enlarged by transform ops", async () => {
+  await assert.rejects(
+    applyTransforms([
+      solid(2, 2, [0, 0, 0, 255]),
+      solid(2, 2, [0, 0, 0, 255]),
+    ], [
+      { imageIndex: 1, width: 5, height: 4, fit: "squeeze" },
+    ], 20),
+    (error) => error?.code === 9401 && /cumulative transform pixel budget/.test(error.message),
+  );
+});
+
 /** Large-dimension frame without its pixel payload. Geometry must not
  * read `data` at all when the cap rejects it before resize/pad; the one
  * allowed read is applyTransforms' initial Uint8ClampedArray check. */

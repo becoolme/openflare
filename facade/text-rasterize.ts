@@ -8,7 +8,11 @@
 
 import { initWasm, Resvg } from "../third_party/resvg/index.js";
 import resvgWasm from "../third_party/resvg/index_bg.wasm";
-import { EngineError, type ImageDataLike } from "./images-wire.js";
+import {
+  EngineError,
+  IMAGES_TRANSFORM_MAX_PIXELS,
+  type ImageDataLike,
+} from "./images-wire.js";
 import {
   FONT_MAX_BYTES,
   TEXT_MAX_DIM,
@@ -33,6 +37,7 @@ const escapeXml = (s: string): string =>
 export async function rasterizeText(
   spec: TextSpec,
   fontBytes: Uint8Array,
+  maxPixels: number = IMAGES_TRANSFORM_MAX_PIXELS,
 ): Promise<ImageDataLike> {
   if (fontBytes.length === 0 || fontBytes.length > FONT_MAX_BYTES) {
     throw new EngineError(9420, "images: font empty or over the 20MiB cap");
@@ -62,6 +67,12 @@ export async function rasterizeText(
   const bbox = resvg.innerBBox();
   if (bbox === undefined || bbox.width < 1 || bbox.height < 1) {
     // Only whitespace rendered — or every glyph missing.
+    if (maxPixels < 1) {
+      throw new EngineError(
+        9401,
+        "images: rendered text exceeds the cumulative transform pixel budget",
+      );
+    }
     return {
       data: new Uint8ClampedArray(4),
       width: 1,
@@ -73,12 +84,24 @@ export async function rasterizeText(
   if (bbox.width >= TEXT_MAX_DIM || bbox.height >= TEXT_MAX_DIM) {
     throw new EngineError(9423, "images: rendered text exceeds the 4096px bound");
   }
+  if (Math.ceil(bbox.width) * Math.ceil(bbox.height) > maxPixels) {
+    throw new EngineError(
+      9401,
+      "images: rendered text exceeds the cumulative transform pixel budget before rasterization",
+    );
+  }
   let img;
   try {
     resvg.cropByBBox(bbox);
     img = resvg.render();
   } catch (e) {
     throw new EngineError(9420, `images: text rasterization failed: ${e}`);
+  }
+  if (img.width * img.height > maxPixels) {
+    throw new EngineError(
+      9401,
+      "images: rendered text exceeds the cumulative transform pixel budget",
+    );
   }
   const src = img.pixels;
   const data = new Uint8ClampedArray(src.length);
