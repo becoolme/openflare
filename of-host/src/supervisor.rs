@@ -2836,6 +2836,15 @@ impl Drop for Actor {
                 t.abort();
             }
         }
+        // Issue #1019: same for a departing flight — abort the
+        // wrapper; the blocking upload runs to its own end and its
+        // result drops with the closed channel. The on-disk marker
+        // re-seeds the retry if the tenant returns.
+        if let Some(f) = &self.departing_snap_in_flight {
+            if let Some(t) = &f.task {
+                t.abort();
+            }
+        }
         // #409: dying entries' tasks were already aborted when the
         // entry was parked; abort again as a belt-and-braces (the
         // actor itself is going away, so the bounded fence below
