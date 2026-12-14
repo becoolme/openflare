@@ -1255,6 +1255,102 @@ mod tests {
         values
     }
 
+    fn pipe() -> std::io::Result<(std::fs::File, std::fs::File)> {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        // SAFETY: `fds` is a valid two-element output buffer for `pipe`.
+        let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: a successful `pipe` returned two fresh descriptors, and
+        // each descriptor is moved into exactly one owning `File`.
+        Ok(unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        })
+    }
+
+    /// The write lock must cover the whole tail copy, not just be taken
+    /// somewhere near it. A pipe whose writer stays open pauses `io::copy`
+    /// after its first chunk without closing the reader; once the copied
+    /// bytes are visible, the copy is definitely in progress. The lock
+    /// must still be unavailable at that point, because `append` uses the
+    /// same mutex to serialize lines.
+    #[test]
+    fn tail_restore_holds_write_lock_until_copy_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = AeService::new(
+            None,
+            dir.path().join("ae"),
+            AeLimits {
+                max_body_bytes: 1 << 20,
+                max_spool_bytes: 1 << 20,
+                flush_interval: std::time::Duration::from_secs(60),
+            },
+        )
+        .unwrap();
+        let body = serde_json::to_vec(&event_json()).unwrap();
+        append(&svc.inner, "t1", "weather", &body).unwrap();
+        let spool_dir = dir
+            .path()
+            .join("ae/spool")
+            .join(of_securefs::segment_encode("t1"));
+        let live = spool_dir.join("weather.jsonl");
+        let claim = spool_dir.join("weather.flushing");
+        std::fs::rename(&live, &claim).unwrap();
+
+        let mut tail_bytes = body.clone();
+        tail_bytes.push(b'\n');
+        let tail_len = tail_bytes.len() as u64;
+        let (tail_read, mut tail_write) = pipe().unwrap();
+        tail_write.write_all(&tail_bytes).unwrap();
+
+        let inner = svc.inner.clone();
+        let finish_claim = claim.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            finish_flushed_claim(
+                &inner,
+                &of_securefs::segment_encode("t1"),
+                "t1",
+                "weather",
+                &finish_claim,
+                0,
+                Some(std::io::BufReader::new(tail_read)),
+            );
+            done_tx.send(()).unwrap();
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let copied = std::fs::metadata(&live).map(|m| m.len()).unwrap_or(0);
+            if copied == tail_len {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "tail copy did not reach the live spool"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        match svc.inner.write.try_lock() {
+            Err(std::sync::TryLockError::WouldBlock) => {}
+            Ok(_) => panic!("tail copy ran without the append/flush write lock"),
+            Err(std::sync::TryLockError::Poisoned(_)) => panic!("write lock poisoned"),
+        }
+
+        drop(tail_write);
+        done_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("tail copy must finish after the pipe writer closes");
+        worker.join().unwrap();
+        assert!(!claim.exists(), "claim removed after the tail copy");
+        assert_eq!(std::fs::read(&live).unwrap(), tail_bytes);
+    }
+
     /// A retained `.flushing` claim is older than the live `.jsonl` and
     /// must win: the live file is deferred to the next pass instead of
     /// replacing the claim (and destroying the retained events).
