@@ -19,6 +19,14 @@
 //!   pending batch per pod and replays it byte-identical (same entries,
 //!   same `(bootId, seq)`) on the next tick; the control plane dedupes
 //!   by that key, so a partially-delivered tick can never double count.
+//! - **Unique boot id per process start**: the control plane dedupes on
+//!   `(cellId, podId, bootId, seq)` and `seq` restarts at 1 with every
+//!   process, so `bootId` must never repeat across restarts. It comes from
+//!   [`new_boot_id`] (wall clock + per-process OS randomness), never from
+//!   the PID alone: in a container the PID is 1 on every start, which made
+//!   every post-restart batch collide with an old one and get dropped as a
+//!   "duplicate". A fresh batch the control plane reports as a duplicate is
+//!   counted (`outcome="duplicate"`) and logged, never silently accepted.
 //! - **Unique seq allocation** (issue #959): `seq` is drawn from one
 //!   monotonic allocator at batch-build time and never reused for
 //!   different data — a failed push for pod A can therefore never
@@ -240,9 +248,37 @@ pub trait MeterSource: Send + Sync {
     async fn scrape(&self, pod: &str) -> Result<Vec<Sample>, String>;
 }
 
+/// What the control plane said about an accepted batch.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PushAck {
+    /// The `(podId, bootId, seq)` key was already stored, so this body was
+    /// not written. Expected for a retry of an ambiguous attempt; for a
+    /// freshly built batch it means the key collided with different data.
+    pub duplicate: bool,
+}
+
 #[async_trait]
 pub trait MeterSink: Send + Sync {
-    async fn push(&self, batch: &MeterBatch) -> Result<(), String>;
+    async fn push(&self, batch: &MeterBatch) -> Result<PushAck, String>;
+}
+
+/// A boot id that is unique to this process start. The meter `seq` restarts
+/// at 1 with every process, so the boot id is what keeps
+/// `(podId, bootId, seq)` from repeating across restarts. The PID is not
+/// enough: in a container it is the same (usually 1) on every start.
+pub fn new_boot_id(cell: &str) -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    // `RandomState` keys come from OS randomness once per process and are
+    // bumped on every `new()`, so two starts in the same nanosecond (or two
+    // calls in one process) still differ.
+    let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+    h.write_u128(nanos);
+    h.write_u32(std::process::id());
+    format!("{cell}-{nanos:x}-{:016x}", h.finish())
 }
 
 /// Additional trusted counters; these endpoints are never host routing targets.
@@ -388,7 +424,7 @@ impl HttpMeterSink {
 
 #[async_trait]
 impl MeterSink for HttpMeterSink {
-    async fn push(&self, batch: &MeterBatch) -> Result<(), String> {
+    async fn push(&self, batch: &MeterBatch) -> Result<PushAck, String> {
         let body = serde_json::to_vec(batch).map_err(|e| format!("meter encode: {e}"))?;
         if body.len() > MAX_PUSH_BYTES {
             return Err("meter push body too large".into());
@@ -405,7 +441,15 @@ impl MeterSink for HttpMeterSink {
         if !resp.status().is_success() {
             return Err(format!("meter push status {}", resp.status()));
         }
-        Ok(())
+        // `{"data":{"duplicate":true,...}}`; an unreadable body is still an
+        // accepted push (2xx), just without the duplicate signal.
+        let duplicate = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.pointer("/data/duplicate").and_then(|d| d.as_bool()))
+            .unwrap_or(false);
+        Ok(PushAck { duplicate })
     }
 }
 
@@ -455,6 +499,8 @@ pub struct TickResult {
     pub scraped: usize,
     pub scrape_failed: usize,
     pub pushed: bool,
+    /// Fresh batches the control plane reported as already stored.
+    pub duplicates: usize,
 }
 
 /// A built batch whose push has not been accepted yet (issue #959).
@@ -511,7 +557,9 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
             // scrape below an exact incremental delta.
             if let Some(pending) = self.pending.get(&pod).cloned() {
                 match self.sink.push(&pending.batch).await {
-                    Ok(()) => {
+                    // A duplicate here is the expected outcome when the
+                    // original attempt landed but its response was lost.
+                    Ok(_) => {
                         self.prev.insert(pod.clone(), pending.current);
                         self.pending.remove(&pod);
                         result.entries += pending.batch.entries.len();
@@ -621,13 +669,30 @@ impl<S: MeterSource, K: MeterSink> MeterShipper<S, K> {
                 },
             );
             match self.sink.push(&batch).await {
-                Ok(()) => {
+                Ok(ack) => {
                     // Commit: the same deltas must never be pushed again.
                     self.prev.insert(pod.clone(), current);
                     self.pending.remove(&pod);
-                    result.entries += batch.entries.len();
-                    result.pushed = true;
-                    crate::metrics::meter_event("pushed", batch.entries.len());
+                    if ack.duplicate {
+                        // This seq was never sent before, so the stored row
+                        // holds different data: the key collided (a reused
+                        // boot id) and these deltas were not recorded.
+                        // Re-sending under the same key cannot fix that, so
+                        // make the loss visible instead of calling it pushed.
+                        result.duplicates += 1;
+                        tracing::warn!(
+                            pod = %pod,
+                            boot_id = %self.boot_id,
+                            seq,
+                            entries = batch.entries.len(),
+                            "meter batch key collided with an already stored batch; usage not recorded"
+                        );
+                        crate::metrics::meter_event("duplicate", 0);
+                    } else {
+                        result.entries += batch.entries.len();
+                        result.pushed = true;
+                        crate::metrics::meter_event("pushed", batch.entries.len());
+                    }
                 }
                 Err(e) => {
                     // Pending batch stays for an identical retry next
@@ -731,29 +796,47 @@ of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
         }
     }
 
+    type Plane = std::sync::Arc<Mutex<BTreeMap<(String, String, u64), MeterBatch>>>;
+
+    /// Models the control plane: `batches` is every push it saw, and it
+    /// stores (and dedupes) on `(podId, bootId, seq)` like
+    /// `on conflict (cell_id, pod_id, boot_id, seq) do nothing`. `stored` is
+    /// shared, so two shippers (a restart) can talk to the same plane.
     struct FakeSink {
         fail: Mutex<bool>,
         fail_pods: Mutex<std::collections::BTreeSet<String>>,
         batches: Mutex<Vec<MeterBatch>>,
+        stored: Plane,
     }
 
     fn fake_sink() -> FakeSink {
+        fake_sink_sharing(Default::default())
+    }
+
+    fn fake_sink_sharing(stored: Plane) -> FakeSink {
         FakeSink {
             fail: Mutex::new(false),
             fail_pods: Mutex::new(std::collections::BTreeSet::new()),
             batches: Mutex::new(vec![]),
+            stored,
         }
     }
 
     #[async_trait]
     impl MeterSink for FakeSink {
-        async fn push(&self, batch: &MeterBatch) -> Result<(), String> {
+        async fn push(&self, batch: &MeterBatch) -> Result<PushAck, String> {
             if *self.fail.lock().unwrap() || self.fail_pods.lock().unwrap().contains(&batch.pod_id)
             {
                 return Err("down".into());
             }
             self.batches.lock().unwrap().push(batch.clone());
-            Ok(())
+            let key = (batch.pod_id.clone(), batch.boot_id.clone(), batch.seq);
+            let mut stored = self.stored.lock().unwrap();
+            if stored.contains_key(&key) {
+                return Ok(PushAck { duplicate: true });
+            }
+            stored.insert(key, batch.clone());
+            Ok(PushAck { duplicate: false })
         }
     }
 
@@ -950,5 +1033,154 @@ of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
         // is re-reported and no push happens.
         let r3 = shipper.tick(2_000, 3_000).await;
         assert!(!r3.pushed);
+    }
+
+    #[test]
+    fn boot_ids_never_repeat_even_with_the_same_pid() {
+        // The PID is the same on every start of a container (usually 1), so
+        // it must not be what makes the boot id unique.
+        let ids: std::collections::BTreeSet<String> =
+            (0..1000).map(|_| new_boot_id("local")).collect();
+        assert_eq!(ids.len(), 1000);
+        assert!(ids.iter().all(|id| id.starts_with("local-")));
+        assert!(ids.iter().all(|id| id.len() <= 128));
+    }
+
+    /// Two scrapes of a steadily growing counter: the first is the
+    /// baseline, the following ones carry deltas.
+    fn growing(pod: &str, from: f64, ticks: usize) -> (&str, Vec<Vec<Sample>>) {
+        (
+            pod,
+            (0..ticks)
+                .map(|i| vec![sample("w1", from + 5.0 * i as f64)])
+                .collect(),
+        )
+    }
+
+    async fn run(shipper: &mut MeterShipper<FakeSource, FakeSink>, ticks: usize) -> TickResult {
+        let mut total = TickResult::default();
+        for i in 0..ticks {
+            let r = shipper
+                .tick(i as i64 * 10_000, (i as i64 + 1) * 10_000)
+                .await;
+            total.entries += r.entries;
+            total.duplicates += r.duplicates;
+            total.pushed |= r.pushed;
+        }
+        total
+    }
+
+    #[tokio::test]
+    async fn a_restarted_shipper_with_a_fresh_boot_id_is_recorded() {
+        // Regression: the controller restarts while the control plane keeps
+        // the old run's batches. Every batch of the new process must be
+        // stored, even though its seq starts at 1 again.
+        let plane = std::sync::Arc::new(Mutex::new(BTreeMap::new()));
+        let mut first = MeterShipper::new(
+            fake_source(vec![growing("p1", 10.0, 6)]),
+            fake_sink_sharing(plane.clone()),
+            vec!["p1".into()],
+            new_boot_id("local"),
+        );
+        assert_eq!(run(&mut first, 6).await.entries, 5);
+
+        let mut second = MeterShipper::new(
+            fake_source(vec![growing("p1", 100.0, 4)]),
+            fake_sink_sharing(plane.clone()),
+            vec!["p1".into()],
+            new_boot_id("local"),
+        );
+        let after = run(&mut second, 4).await;
+        assert_eq!(after.duplicates, 0);
+        assert_eq!(after.entries, 3);
+        assert_eq!(plane.lock().unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn a_reused_boot_id_is_reported_as_duplicates_not_as_pushed() {
+        // What production did with `{cell}-{pid}` in a container: the second
+        // process reuses the boot id, its seqs collide, and the control plane
+        // keeps the old rows. The shipper must surface that, not report
+        // the batches as pushed.
+        let plane = std::sync::Arc::new(Mutex::new(BTreeMap::new()));
+        let mut first = MeterShipper::new(
+            fake_source(vec![growing("p1", 10.0, 6)]),
+            fake_sink_sharing(plane.clone()),
+            vec!["p1".into()],
+            "local-1".into(),
+        );
+        run(&mut first, 6).await;
+        let mut second = MeterShipper::new(
+            fake_source(vec![growing("p1", 100.0, 4)]),
+            fake_sink_sharing(plane.clone()),
+            vec!["p1".into()],
+            "local-1".into(),
+        );
+        let after = run(&mut second, 4).await;
+        assert_eq!(after.duplicates, 3);
+        assert_eq!(after.entries, 0);
+        assert!(!after.pushed);
+        // Committed anyway: re-sending under the same key cannot land.
+        assert!(second.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_retried_pending_batch_that_is_a_duplicate_counts_as_landed() {
+        // The original attempt was stored but the response was lost; the
+        // byte-identical retry is a duplicate and must not be flagged.
+        let plane = std::sync::Arc::new(Mutex::new(BTreeMap::new()));
+        let mut shipper = MeterShipper::new(
+            fake_source(vec![growing("p1", 10.0, 3)]),
+            fake_sink_sharing(plane.clone()),
+            vec!["p1".into()],
+            new_boot_id("local"),
+        );
+        shipper.tick(0, 10_000).await;
+        *shipper.sink.fail.lock().unwrap() = true;
+        shipper.tick(10_000, 20_000).await;
+        let pending = shipper.pending.get("p1").unwrap().batch.clone();
+        // Simulate "stored, response lost".
+        plane.lock().unwrap().insert(
+            (pending.pod_id.clone(), pending.boot_id.clone(), pending.seq),
+            pending.clone(),
+        );
+        *shipper.sink.fail.lock().unwrap() = false;
+        let r = shipper.tick(20_000, 30_000).await;
+        assert_eq!(r.duplicates, 0);
+        assert!(r.pushed);
+        assert!(shipper.pending.is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_sink_reads_the_duplicate_flag() {
+        use axum::{routing::post, Json, Router};
+        let app = Router::new().route(
+            "/api/internal/clusters/local/of/meter/batch",
+            post(|Json(b): Json<serde_json::Value>| async move {
+                let dup = b["seq"].as_u64() == Some(2);
+                Json(serde_json::json!({"data": {"stored": !dup, "duplicate": dup}}))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let sink = HttpMeterSink::new(
+            &format!("http://{addr}"),
+            "local",
+            "t".into(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let batch = |seq| MeterBatch {
+            schema_version: 1,
+            pod_id: "p1".into(),
+            boot_id: "b".into(),
+            seq,
+            window_start: rfc3339_ms(0),
+            window_end: rfc3339_ms(10_000),
+            entries: vec![],
+        };
+        assert_eq!(sink.push(&batch(1)).await, Ok(PushAck { duplicate: false }));
+        assert_eq!(sink.push(&batch(2)).await, Ok(PushAck { duplicate: true }));
     }
 }

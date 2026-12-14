@@ -1029,7 +1029,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ) {
             (Ok(src), Ok(sink)) => {
                 let ids = src.pod_ids();
-                let boot_id = format!("{}-{}", cell, std::process::id());
+                let boot_id = cell_controller::meter::new_boot_id(&cell);
                 tokio::spawn(async move {
                     let mut shipper =
                         cell_controller::meter::MeterShipper::new(src, sink, ids, boot_id);
