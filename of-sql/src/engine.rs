@@ -4057,6 +4057,16 @@ mod text_budget_tests {
         assert_eq!(serde_json::to_vec(&value).unwrap().len(), width);
         assert_eq!(charged, width);
     }
+
+    #[test]
+    fn malformed_text_uses_the_same_lossy_value_it_measured() {
+        let text = b"bad\xff\xf0\x9fend";
+        let width = text_json_width(text);
+        let (value, charged) = value_to_json(rusqlite::types::ValueRef::Text(text), width).unwrap();
+        assert_eq!(value, serde_json::json!("bad\u{fffd}\u{fffd}end"));
+        assert_eq!(serde_json::to_vec(&value).unwrap().len(), width);
+        assert_eq!(charged, width);
+    }
 }
 
 #[cfg(test)]
