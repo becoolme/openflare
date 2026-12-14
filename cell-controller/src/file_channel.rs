@@ -396,32 +396,41 @@ impl PodChannel for FileEnvelopePodChannel {
     async fn probe(&self, pod_id: &str) -> Result<PodProbeResult, PodError> {
         let target = self.pods.get(pod_id).ok_or(PodError::UnknownPod)?;
         let url = format!("{}/readyz", target.readyz);
-        let mut resp = match tokio::time::timeout(self.timeout, self.client.get(&url).send()).await
-        {
-            Ok(Ok(r)) => r,
-            Ok(Err(e)) => {
-                return Err(if e.is_timeout() || e.is_connect() {
+        // Issue #899: ONE deadline for the whole probe — send plus
+        // body read. (The old loop re-armed `self.timeout` per chunk,
+        // so a pod trickling one byte just under the timeout could
+        // stall sequential probing indefinitely.)
+        let timeout = self.timeout;
+        let client = self.client.clone();
+        let fetch = async move {
+            let mut resp = client.get(&url).send().await.map_err(|e| {
+                if e.is_timeout() || e.is_connect() {
                     PodError::Unreachable
                 } else {
                     PodError::ProbeFailed
-                })
+                }
+            })?;
+            // Bounded body read — never buffer an unbounded response.
+            let mut body = Vec::with_capacity(1024);
+            loop {
+                match resp.chunk().await {
+                    Ok(Some(chunk)) => {
+                        if body.len() + chunk.len() > MAX_PROBE_BYTES {
+                            return Err(PodError::ProbeFailed);
+                        }
+                        body.extend_from_slice(&chunk);
+                    }
+                    Ok(None) => break,
+                    Err(_) => return Err(PodError::ProbeFailed),
+                }
             }
+            Ok::<Vec<u8>, PodError>(body)
+        };
+        let body = match tokio::time::timeout(timeout, fetch).await {
+            Ok(Ok(body)) => body,
+            Ok(Err(e)) => return Err(e),
             Err(_) => return Err(PodError::Unreachable),
         };
-        // Bounded body read — never buffer an unbounded response.
-        let mut body = Vec::with_capacity(1024);
-        loop {
-            match tokio::time::timeout(self.timeout, resp.chunk()).await {
-                Ok(Ok(Some(chunk))) => {
-                    if body.len() + chunk.len() > MAX_PROBE_BYTES {
-                        return Err(PodError::ProbeFailed);
-                    }
-                    body.extend_from_slice(&chunk);
-                }
-                Ok(Ok(None)) => break,
-                Ok(Err(_)) | Err(_) => return Err(PodError::ProbeFailed),
-            }
-        }
         // Non-2xx still counts as a probe answer when the body parses —
         // a 503 readyz IS the not-ready signal carrying a typed reason.
         match serde_json::from_slice::<PodReadyz>(&body) {
@@ -441,4 +450,64 @@ impl PodChannel for FileEnvelopePodChannel {
 /// `assignment.envelope_digest` with this so the host can pair-check.
 pub fn envelope_digest_of(envelope_raw: &[u8]) -> String {
     hex::encode(Sha256::digest(envelope_raw))
+}
+
+#[cfg(test)]
+mod probe_deadline_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn trickling_pod_cannot_stall_probe_past_total_timeout() {
+        // Issue #899: headers arrive promptly, then the body trickles
+        // one chunk every 50 ms — each chunk well under the 300 ms
+        // per-chunk budget the old loop re-armed. The probe must
+        // still fail at the TOTAL deadline, not read forever.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                return;
+            };
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\r\n")
+                .await;
+            // Trickle for up to ~10 s; exits early once the client
+            // hangs up at its deadline (write fails).
+            for _ in 0..200 {
+                if sock.write_all(b"x").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let channel = FileEnvelopePodChannel::new(
+            &[FilePodSpec {
+                id: "p0".into(),
+                dir: dir.path().to_string_lossy().into_owned(),
+                readyz: format!("http://127.0.0.1:{port}"),
+            }],
+            Duration::from_millis(300),
+        )
+        .unwrap();
+
+        let started = std::time::Instant::now();
+        let result = channel.probe("p0").await;
+        let elapsed = started.elapsed();
+        assert!(result.is_err(), "trickling probe must fail: {result:?}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "probe escaped its total deadline: {elapsed:?}"
+        );
+        server.abort();
+    }
 }
