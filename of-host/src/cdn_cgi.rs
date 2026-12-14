@@ -22,7 +22,7 @@ use crate::supervisor::TenantRuntime;
 use axum::body::Body;
 use axum::body::Bytes;
 use axum::http::{header, HeaderMap, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use std::sync::Arc;
 
 const PREFIX: &str = "/cdn-cgi/image/";
@@ -1248,6 +1248,29 @@ async fn http1(
     Ok(Response::from_parts(parts, Body::new(body)))
 }
 
+async fn collect_capped(body: Body, max_bytes: usize) -> Result<Bytes, u16> {
+    match Limited::new(body, max_bytes.saturating_add(1))
+        .collect()
+        .await
+    {
+        Ok(collected) => {
+            let bytes = collected.to_bytes();
+            if bytes.len() > max_bytes {
+                Err(9424)
+            } else {
+                Ok(bytes)
+            }
+        }
+        Err(e)
+            if e.downcast_ref::<http_body_util::LengthLimitError>()
+                .is_some() =>
+        {
+            Err(9424)
+        }
+        Err(_) => Err(9411),
+    }
+}
+
 /// Sibling of the tenant-ingress socket: `<workerId>.sock` →
 /// `<workerId>-images.sock` in the same generation socket dir.
 fn images_endpoint(worker_ep: &WorkerEndpoint) -> Option<WorkerEndpoint> {
@@ -1271,6 +1294,27 @@ async fn run_transform(
     target: &WorkerRoute,
     runtime: &Arc<TenantRuntime>,
     host: &str,
+) -> Result<Response<Body>, IngressError> {
+    run_transform_with_cap(
+        headers,
+        src_path,
+        parsed,
+        target,
+        runtime,
+        host,
+        MAX_SRC_BYTES,
+    )
+    .await
+}
+
+async fn run_transform_with_cap(
+    headers: &HeaderMap,
+    src_path: &str,
+    parsed: Parsed,
+    target: &WorkerRoute,
+    runtime: &Arc<TenantRuntime>,
+    host: &str,
+    max_src_bytes: usize,
 ) -> Result<Response<Body>, IngressError> {
     let slot = runtime
         .endpoint_slot(&target.worker_id)
@@ -1303,15 +1347,7 @@ async fn run_transform(
         if !src_resp.status().is_success() {
             return Err(src_resp.status().as_u16());
         }
-        let src = src_resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|_| 9411u16)?
-            .to_bytes();
-        if src.len() > MAX_SRC_BYTES {
-            return Err(9424u16);
-        }
+        let src = collect_capped(src_resp.into_body(), max_src_bytes).await?;
 
         // Upstream never rasterizes SVG: the image-resizing service
         // sanitizes the source (svg-hush) and ignores every transform
@@ -1350,15 +1386,7 @@ async fn run_transform(
             if !over_resp.status().is_success() {
                 return Err(over_resp.status().as_u16());
             }
-            let over = over_resp
-                .into_body()
-                .collect()
-                .await
-                .map_err(|_| 9411u16)?
-                .to_bytes();
-            if over.len() > MAX_SRC_BYTES {
-                return Err(9424u16);
-            }
+            let over = collect_capped(over_resp.into_body(), max_src_bytes).await?;
             overlays.push(over);
         }
 
@@ -1501,6 +1529,15 @@ fn sanitize_svg(src: &[u8]) -> Result<Vec<u8>, svg_hush::FError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::extract::Request as AxumRequest;
+    use axum::routing::any;
+    use axum::Router;
+    use futures_util::StreamExt;
+    use std::collections::BTreeMap;
+    use std::convert::Infallible;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
 
     fn opts(raw: &str) -> Parsed {
         parse_options(raw, &HeaderMap::new(), "example.com").expect(raw)
@@ -1517,6 +1554,91 @@ mod tests {
             cache: None,
             traffic_collect_paths: false,
         }
+    }
+
+    fn oversize_body() -> Body {
+        let chunk = Bytes::from(vec![b'x'; 256]);
+        let chunks =
+            futures_util::stream::iter((0..8).map(move |_| Ok::<Bytes, Infallible>(chunk.clone())));
+        let pending = futures_util::stream::pending::<Result<Bytes, Infallible>>();
+        Body::from_stream(chunks.chain(pending))
+    }
+
+    fn spawn_tenant_server(
+        socket: PathBuf,
+        oversized_path: Option<&'static str>,
+        bodies: Vec<(&'static str, Vec<u8>)>,
+    ) {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let bodies = Arc::new(bodies);
+        let app = Router::new().fallback(any(move |req: AxumRequest| {
+            let bodies = bodies.clone();
+            async move {
+                let path = req.uri().path();
+                if Some(path) == oversized_path {
+                    (StatusCode::OK, oversize_body())
+                } else if let Some((_, body)) =
+                    bodies.iter().find(|(candidate, _)| *candidate == path)
+                {
+                    (StatusCode::OK, Body::from(body.clone()))
+                } else {
+                    (StatusCode::NOT_FOUND, Body::from("missing"))
+                }
+            }
+        }));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+    }
+
+    fn spawn_images_server(socket: PathBuf, hits: Arc<AtomicUsize>) {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let app = Router::new().fallback(any(move |req: AxumRequest| {
+            let hits = hits.clone();
+            async move {
+                let _ = req.into_body().collect().await;
+                hits.fetch_add(1, Ordering::Relaxed);
+                "transformed"
+            }
+        }));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+    }
+
+    fn install_test_runtime(socket_dir: &std::path::Path) -> Arc<TenantRuntime> {
+        let runtime = TenantRuntime::new("t-sec");
+        runtime.test_install(BTreeMap::from([(
+            "w1".to_string(),
+            WorkerEndpoint::Unix(socket_dir.join("w1.sock")),
+        )]));
+        runtime
+    }
+
+    async fn run_capped(
+        runtime: &Arc<TenantRuntime>,
+        src_path: &str,
+        raw_options: &str,
+        max_src_bytes: usize,
+    ) -> Response<Body> {
+        let headers = HeaderMap::new();
+        let parsed = parse_options(raw_options, &headers, "example.com").unwrap();
+        let route = images_route();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            run_transform_with_cap(
+                &headers,
+                src_path,
+                parsed,
+                &route,
+                runtime,
+                "example.com",
+                max_src_bytes,
+            ),
+        )
+        .await
+        .expect("capped source fetch did not complete")
+        .expect("transform failed at the ingress layer")
     }
 
     #[test]
@@ -1580,6 +1702,98 @@ mod tests {
         .await
         .expect("cdn-cgi path is owned by the host");
         assert!(result.is_err());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn source_body_over_cap_is_rejected_before_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        spawn_tenant_server(dir.path().join("w1.sock"), Some("/big.png"), vec![]);
+        let hits = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir.path().join("w1-images.sock"), hits.clone());
+        let runtime = install_test_runtime(dir.path());
+
+        let resp = run_capped(&runtime, "/big.png", "width=100", 1024).await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ERROR 9424\n");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn complete_source_body_over_cap_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            None,
+            vec![("/big.png", vec![b'x'; 1025])],
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir.path().join("w1-images.sock"), hits.clone());
+        let runtime = install_test_runtime(dir.path());
+
+        let resp = run_capped(&runtime, "/big.png", "width=100", 1024).await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ERROR 9424\n");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn overlay_body_over_cap_is_rejected_before_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            Some("/overlay.png"),
+            vec![("/base.png", b"base".to_vec())],
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir.path().join("w1-images.sock"), hits.clone());
+        let runtime = install_test_runtime(dir.path());
+
+        let resp = run_capped(
+            &runtime,
+            "/base.png",
+            "width=100,draw=((url='/overlay.png'))",
+            1024,
+        )
+        .await;
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ERROR 9424\n");
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn source_and_overlay_bodies_at_cap_are_accepted() {
+        let dir = tempfile::tempdir().unwrap();
+        spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            None,
+            vec![
+                ("/base.png", vec![b'a'; 1024]),
+                ("/overlay.png", vec![b'b'; 1024]),
+            ],
+        );
+        let hits = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir.path().join("w1-images.sock"), hits.clone());
+        let runtime = install_test_runtime(dir.path());
+
+        let resp = run_capped(
+            &runtime,
+            "/base.png",
+            "width=100,draw=((url='/overlay.png'))",
+            1024,
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"transformed");
+        assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
 
     #[test]
