@@ -362,7 +362,14 @@ async fn fetch_and_install(
         .map_err(|e| format!("rename: {e}"))?;
     let sha = hex::encode(hasher.finalize());
     write_state(&cfg.mmdb_path, tag.as_deref().unwrap_or(""), &sha, bytes).await;
-    geo.reload();
+    // The reload reads the whole (~100 MB) database synchronously;
+    // run it on the blocking pool so this async task's worker is
+    // never stalled by the swap.
+    let geo_reload = geo.clone();
+    if let Err(e) = tokio::task::spawn_blocking(move || geo_reload.reload()).await {
+        tracing::warn!(error = %e,
+            "geoip: reload task failed — next lookup reschedules it in the background");
+    }
     crate::metrics::registry().set(
         "of_host_geoip_last_sync_unix",
         &[],
