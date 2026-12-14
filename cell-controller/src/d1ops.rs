@@ -3365,7 +3365,9 @@ mod tests {
                                 r#"{"status":"done","outcome":{"restored":true}}"#.to_string(),
                             )
                         }
-                    } else if line.starts_with("GET ") && line.contains("/d1-ops") {
+                    } else if line.starts_with("GET ")
+                        && (line.contains("/d1-ops") || line.contains("/cell-ops"))
+                    {
                         ("200 OK", ops)
                     } else {
                         ("404 Not Found", "{}".to_string())
@@ -3477,6 +3479,136 @@ mod tests {
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(!tracker.is_inflight("tt-1"));
         assert!(!guard.is_blocked(&db_a), "released after completion acks");
+    }
+
+    #[tokio::test]
+    async fn generic_long_poll_op_does_not_block_short_ops() {
+        // Issue #880 on the GENERIC channel: TIME_TRAVEL (seq 1)
+        // spawns; the EXECUTE for another database (seq 2) acks in
+        // the same tick, the database stays order-blocked while the
+        // restore polls, and the completion lands on a later tick.
+        let db_a = "e".repeat(26);
+        let db_b = "f".repeat(26);
+        let ops = serde_json::json!({
+            "data": {"ops": [
+                {"id":"tt-1","seq":1,"kind":"TIME_TRAVEL","workerId":"w1",
+                 "resourceKey": db_a, "payload":{"atMs":1700000000},
+                 "expiresAt":9999999999i64},
+                {"id":"ex-b","seq":2,"kind":"EXECUTE","workerId":"w1",
+                 "resourceKey": db_b, "payload":{"sql":"select 1"},
+                 "expiresAt":9999999999i64}
+            ]}
+        })
+        .to_string();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ack_seqs = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (base, _h) =
+            stub_d1_plane_long_op(ops, hits.clone(), ack_seqs.clone(), polls.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let d1_exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: base.clone(),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 5,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let src = crate::wfops::HttpCellOpsSource::new(
+            &base,
+            "cell-1",
+            "t".into(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let sink = crate::wfops::HttpCellOpsAckSink::new(
+            &base,
+            "cell-1",
+            "t".into(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut seen = SeenSet::default();
+        let mut executed = crate::execset::ExecutedSet::memory();
+        let guard = D1OrderGuard::default();
+        let mut tracker = D1LongOpTracker::default();
+
+        let started = std::time::Instant::now();
+        let n1 = crate::wfops::wfops_tick(
+            &src,
+            &sink,
+            None,
+            Some(&d1_exec),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut seen,
+            &mut executed,
+            None,
+            None,
+            &guard,
+            &mut tracker,
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(n1, 1, "only the short EXECUTE acks in tick 1");
+        assert!(
+            started.elapsed() < Duration::from_millis(1200),
+            "generic tick must not await the restore poll"
+        );
+        assert_eq!(*ack_seqs.lock().unwrap(), vec![vec![2]]);
+        assert!(tracker.is_inflight("tt-1"));
+        assert!(
+            guard.is_blocked(&db_a),
+            "spawned long op holds the db order block"
+        );
+        assert!(!guard.is_blocked(&db_b));
+
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        let n2 = crate::wfops::wfops_tick(
+            &src,
+            &sink,
+            None,
+            Some(&d1_exec),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            &mut seen,
+            &mut executed,
+            None,
+            None,
+            &guard,
+            &mut tracker,
+            8,
+        )
+        .await
+        .unwrap();
+        assert_eq!(n2, 1, "the completion ack lands on tick 2");
+        assert_eq!(*ack_seqs.lock().unwrap(), vec![vec![2], vec![1]]);
+        assert!(!tracker.is_inflight("tt-1"));
+        assert!(!guard.is_blocked(&db_a), "released after completion ack");
+        assert!(executed.get("tt-1").is_some(), "long outcome journaled");
     }
 
     #[tokio::test]
