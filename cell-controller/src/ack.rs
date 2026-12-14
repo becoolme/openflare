@@ -381,6 +381,12 @@ pub struct AckCapabilities {
     /// while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_volume_backup: bool,
+    /// Instance-less archive of a volume whose container is stopped: the
+    /// runner uses a networkless, read-only helper rather than starting the
+    /// business process. Rides with `containerVolumeBackup` in this
+    /// generation. Omitted while false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub container_stopped_volume_archive: bool,
     /// `CONTAINER_VOLUME_RESTORE` staged prepare/apply ops are executed here.
     /// The protocol exists before the executor rollout; cells therefore report
     /// this bit only once the operator has opted in and the co-located runner
@@ -731,6 +737,17 @@ mod tests {
             serde_json::json!({"address": "203.0.113.10", "portRange": [20000, 20999]})
         );
         assert!(wire["capabilities"].get("containerStoppedState").is_none());
+        assert!(wire["capabilities"]
+            .get("containerStoppedVolumeArchive")
+            .is_none());
+
+        capabilities.container_stopped_volume_archive = true;
+        report.capabilities = Some(capabilities.clone());
+        let wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            wire["capabilities"]["containerStoppedVolumeArchive"],
+            serde_json::json!(true)
+        );
 
         capabilities.container_stopped_state = true;
         report.capabilities = Some(capabilities);

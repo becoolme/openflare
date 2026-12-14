@@ -595,6 +595,7 @@ fn desired_ack_fixture() {
             container_volume_restore: false,
             container_exec: false,
             container_stopped_state: false,
+            container_stopped_volume_archive: false,
         }),
     };
     check(
@@ -760,6 +761,19 @@ fn kv_capability_wire_shape() {
     })
     .unwrap();
     assert_eq!(vb_on["containerVolumeBackup"], serde_json::json!(true));
+    // Stopped-container volume archive through the read-only helper: same
+    // omit-while-false rolling-upgrade shape — a cell that omits it must not
+    // receive stopped-volume backup or migration ops.
+    assert!(off.get("containerStoppedVolumeArchive").is_none());
+    let sv_on = serde_json::to_value(AckCapabilities {
+        container_stopped_volume_archive: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        sv_on["containerStoppedVolumeArchive"],
+        serde_json::json!(true)
+    );
     // Staged container volume restore: protocol capability, still omitted
     // while false and reported only by a generation with the executor wired.
     assert!(off.get("containerVolumeRestore").is_none());
@@ -794,6 +808,7 @@ fn kv_capability_wire_shape() {
     assert!(!back.analytics_engine);
     assert!(!back.browser_run);
     assert!(!back.container_volume_backup);
+    assert!(!back.container_stopped_volume_archive);
     assert!(!back.json_bindings);
     assert!(!back.container_exec);
 }

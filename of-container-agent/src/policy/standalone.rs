@@ -41,6 +41,22 @@ pub struct StandaloneCreateExpectation {
     pub ip: Ipv4Addr,
 }
 
+pub const BACKUP_HELPER_ROLE: &str = "volume-backup-helper";
+pub const BACKUP_HELPER_ENTRYPOINT: &str = "/bin/false";
+
+pub struct BackupHelperCreateExpectation {
+    pub image: String,
+    pub runtime: String,
+    pub multi_tenant: bool,
+    pub network_id: String,
+    pub tenant: String,
+    pub container: String,
+    pub volume: String,
+    pub op: String,
+    pub volume_name: String,
+    pub mount_path: String,
+}
+
 const TOP_LEVEL: &[&str] = &[
     "Image",
     "Hostname",
@@ -73,6 +89,26 @@ const HOST_CONFIG: &[&str] = &[
     "Dns",
     "Tmpfs",
     "StorageOpt",
+];
+
+const HELPER_HOST_CONFIG: &[&str] = &[
+    "Runtime",
+    "Privileged",
+    "CapDrop",
+    "CapAdd",
+    "SecurityOpt",
+    "NetworkMode",
+    "PortBindings",
+    "PublishAllPorts",
+    "NanoCpus",
+    "Memory",
+    "MemorySwap",
+    "PidsLimit",
+    "Ulimits",
+    "ReadonlyRootfs",
+    "Mounts",
+    "RestartPolicy",
+    "LogConfig",
 ];
 
 fn reject(reason: impl Into<String>) -> PolicyError {
@@ -229,20 +265,164 @@ pub(crate) fn assert_standalone_create(
     assert_networking(top, expected)
 }
 
+fn assert_runtime_value(
+    actual: Option<&str>,
+    expected: &str,
+    multi_tenant: bool,
+) -> Result<(), PolicyError> {
+    if actual != Some(expected) {
+        return Err(reject("Runtime must be the configured runtime"));
+    }
+    match expected {
+        "runsc" => Ok(()),
+        "runc" if !multi_tenant => Ok(()),
+        "runc" => Err(reject("runc is refused in multi-tenant mode")),
+        other => Err(reject(format!("runtime {other} is not allowed"))),
+    }
+}
+
 fn assert_runtime(
     host: &Map<String, Value>,
     expected: &StandaloneCreateExpectation,
 ) -> Result<(), PolicyError> {
-    let runtime = host.get("Runtime").and_then(Value::as_str);
-    if runtime != Some(expected.runtime.as_str()) {
-        return Err(reject("Runtime must be the configured runtime"));
+    assert_runtime_value(
+        host.get("Runtime").and_then(Value::as_str),
+        &expected.runtime,
+        expected.multi_tenant,
+    )
+}
+
+pub(crate) fn assert_backup_helper_create(
+    body: &Value,
+    expected: &BackupHelperCreateExpectation,
+) -> Result<(), PolicyError> {
+    let top = body
+        .as_object()
+        .ok_or_else(|| reject("create body must be an object"))?;
+    only_keys(top, TOP_LEVEL, "create")?;
+    if top.contains_key("NetworkingConfig") {
+        return Err(reject("backup helper must not join a network"));
     }
-    match expected.runtime.as_str() {
-        "runsc" => Ok(()),
-        "runc" if !expected.multi_tenant => Ok(()),
-        "runc" => Err(reject("runc is refused in multi-tenant mode")),
-        other => Err(reject(format!("runtime {other} is not allowed"))),
+    if top.get("Image").and_then(Value::as_str) != Some(expected.image.as_str())
+        || !of_config::valid_digest_image_reference(&expected.image)
+    {
+        return Err(reject("Image must be the expected digest reference"));
     }
+    if let Some(hostname) = top.get("Hostname") {
+        hostname
+            .as_str()
+            .ok_or_else(|| reject("Hostname must be a string"))?;
+    }
+    if !string_list(top.get("Env").unwrap_or(&Value::Null), "Env")?.is_empty()
+        || !string_list(top.get("Cmd").unwrap_or(&Value::Null), "Cmd")?.is_empty()
+    {
+        return Err(reject("backup helper env and command must be empty"));
+    }
+    if string_list(top.get("Entrypoint").unwrap_or(&Value::Null), "Entrypoint")?
+        != [BACKUP_HELPER_ENTRYPOINT.to_string()]
+    {
+        return Err(reject(
+            "backup helper entrypoint must be the fixed non-business argv",
+        ));
+    }
+
+    let labels = object(top.get("Labels"), "Labels")?;
+    for value in labels.values() {
+        value
+            .as_str()
+            .ok_or_else(|| reject("Labels values must be strings"))?;
+    }
+    let expected_labels = [
+        ("openflare.runner", "standalone"),
+        ("openflare.tenant", expected.tenant.as_str()),
+        ("openflare.env", expected.network_id.as_str()),
+        ("openflare.container", expected.container.as_str()),
+        ("openflare.role", BACKUP_HELPER_ROLE),
+        ("openflare.volume", expected.volume.as_str()),
+        ("openflare.backup.op", expected.op.as_str()),
+    ];
+    if labels.len() != expected_labels.len()
+        || expected_labels
+            .iter()
+            .any(|(key, value)| labels.get(*key).and_then(Value::as_str) != Some(*value))
+    {
+        return Err(reject(
+            "backup helper labels must exactly match its owned purpose",
+        ));
+    }
+
+    let host = object(top.get("HostConfig"), "HostConfig")?;
+    only_keys(host, HELPER_HOST_CONFIG, "HostConfig")?;
+    assert_runtime_value(
+        host.get("Runtime").and_then(Value::as_str),
+        &expected.runtime,
+        expected.multi_tenant,
+    )?;
+    if host.get("Privileged") != Some(&Value::Bool(false)) {
+        return Err(reject("Privileged must be false"));
+    }
+    if host.get("PublishAllPorts") != Some(&Value::Bool(false)) {
+        return Err(reject("PublishAllPorts must be false"));
+    }
+    if !object(host.get("PortBindings"), "PortBindings")?.is_empty() {
+        return Err(reject("host port bindings are forbidden"));
+    }
+    if string_list(host.get("CapDrop").unwrap_or(&Value::Null), "CapDrop")? != ["ALL"] {
+        return Err(reject("CapDrop must be exactly [ALL]"));
+    }
+    if !string_list(host.get("CapAdd").unwrap_or(&Value::Null), "CapAdd")?.is_empty() {
+        return Err(reject("backup helper must not add capabilities"));
+    }
+    if string_list(
+        host.get("SecurityOpt").unwrap_or(&Value::Null),
+        "SecurityOpt",
+    )? != ["no-new-privileges"]
+    {
+        return Err(reject("SecurityOpt must be exactly [no-new-privileges]"));
+    }
+    if host.get("NetworkMode").and_then(Value::as_str) != Some("none") {
+        return Err(reject("backup helper NetworkMode must be none"));
+    }
+    assert_resources(host)?;
+    if host.get("ReadonlyRootfs") != Some(&Value::Bool(true)) {
+        return Err(reject("backup helper root filesystem must be read-only"));
+    }
+    let mounts = host
+        .get("Mounts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| reject("backup helper needs exactly one volume mount"))?;
+    if mounts.len() != 1 {
+        return Err(reject("backup helper needs exactly one volume mount"));
+    }
+    let mount = object(mounts.first(), "Mounts entry")?;
+    only_keys(
+        mount,
+        &["Type", "Source", "Target", "ReadOnly", "VolumeOptions"],
+        "Mounts",
+    )?;
+    if mount.get("Type").and_then(Value::as_str) != Some("volume")
+        || mount.get("Source").and_then(Value::as_str) != Some(expected.volume_name.as_str())
+        || mount.get("Target").and_then(Value::as_str) != Some(expected.mount_path.as_str())
+        || mount.get("ReadOnly") != Some(&Value::Bool(true))
+    {
+        return Err(reject(
+            "backup helper mount must be the owned volume read-only",
+        ));
+    }
+    let options = object(mount.get("VolumeOptions"), "VolumeOptions")?;
+    only_keys(options, &["NoCopy"], "VolumeOptions")?;
+    if options.get("NoCopy") != Some(&Value::Bool(true)) {
+        return Err(reject("backup helper mount must not copy image data"));
+    }
+    let restart = object(host.get("RestartPolicy"), "RestartPolicy")?;
+    if restart.len() != 1 || restart.get("Name").and_then(Value::as_str) != Some("no") {
+        return Err(reject("RestartPolicy must be {Name: no}"));
+    }
+    let log = object(host.get("LogConfig"), "LogConfig")?;
+    if log.get("Type").and_then(Value::as_str) != Some("json-file") {
+        return Err(reject("LogConfig.Type must be json-file"));
+    }
+    Ok(())
 }
 
 fn assert_resources(host: &Map<String, Value>) -> Result<(), PolicyError> {
@@ -443,5 +623,157 @@ mod tests {
         assert_standalone_create(&value, &single).unwrap();
         single.multi_tenant = true;
         assert!(assert_standalone_create(&value, &single).is_err());
+    }
+
+    const HELPER_VOLUME: &str = "ofv-t1-vol-1";
+
+    fn helper_plan(runtime: &str, multi_tenant: bool) -> (Value, BackupHelperCreateExpectation) {
+        let image = format!("ghcr.io/a/b@sha256:{}", "b".repeat(64));
+        let plan = crate::standalone::volume_backup::BackupHelperPlan {
+            op_id: "op-1",
+            tenant: "t1",
+            container_id: "ctr-1",
+            volume_id: "vol-1",
+            mount_path: "/data",
+            volume_name: HELPER_VOLUME,
+            network_id: "ofn-0123456789a",
+            image: &image,
+            runtime,
+            multi_tenant,
+        };
+        let body = crate::standalone::volume_backup::helper_create_body(&plan).unwrap();
+        let expected = BackupHelperCreateExpectation {
+            image: image.clone(),
+            runtime: runtime.into(),
+            multi_tenant,
+            network_id: "ofn-0123456789a".into(),
+            tenant: "t1".into(),
+            container: "ctr-1".into(),
+            volume: "vol-1".into(),
+            op: "op-1".into(),
+            volume_name: HELPER_VOLUME.into(),
+            mount_path: "/data".into(),
+        };
+        (body, expected)
+    }
+
+    fn assert_helper_rejected(case: &str, mutate: impl FnOnce(&mut Value)) {
+        let (mut value, expected) = helper_plan("runsc", true);
+        mutate(&mut value);
+        assert!(
+            assert_backup_helper_create(&value, &expected).is_err(),
+            "{case}: accepted {value}"
+        );
+    }
+
+    #[test]
+    fn backup_helper_accepts_its_own_shape() {
+        let (body, expected) = helper_plan("runsc", true);
+        assert_backup_helper_create(&body, &expected).unwrap();
+        let (body, expected) = helper_plan("runc", false);
+        assert_backup_helper_create(&body, &expected).unwrap();
+    }
+
+    #[test]
+    fn backup_helper_rejects_privilege_network_and_process_drift() {
+        assert_helper_rejected("privileged", |v| {
+            v["HostConfig"]["Privileged"] = json!(true)
+        });
+        assert_helper_rejected("cap add", |v| {
+            v["HostConfig"]["CapAdd"] = json!(["SYS_ADMIN"])
+        });
+        assert_helper_rejected("cap drop", |v| v["HostConfig"]["CapDrop"] = json!([]));
+        assert_helper_rejected("security opt", |v| {
+            v["HostConfig"]["SecurityOpt"] = json!(["seccomp=unconfined"])
+        });
+        assert_helper_rejected("bridge network", |v| {
+            v["HostConfig"]["NetworkMode"] = json!("ofn-0123456789a")
+        });
+        assert_helper_rejected("networking config", |v| {
+            v["NetworkingConfig"] = json!({ "EndpointsConfig": {} })
+        });
+        assert_helper_rejected("published ports", |v| {
+            v["HostConfig"]["PublishAllPorts"] = json!(true)
+        });
+        assert_helper_rejected("port bindings", |v| {
+            v["HostConfig"]["PortBindings"] = json!({ "80/tcp": [{ "HostPort": "80" }] })
+        });
+        assert_helper_rejected("writable rootfs", |v| {
+            v["HostConfig"]["ReadonlyRootfs"] = json!(false)
+        });
+        assert_helper_rejected("unknown host field", |v| {
+            v["HostConfig"]["Binds"] = json!(["/:/host"])
+        });
+        assert_helper_rejected("restart policy", |v| {
+            v["HostConfig"]["RestartPolicy"] = json!({ "Name": "always" })
+        });
+        assert_helper_rejected("business entrypoint", |v| {
+            v["Entrypoint"] = json!(["/bin/sh"])
+        });
+        assert_helper_rejected("command", |v| v["Cmd"] = json!(["-c", "id"]));
+        assert_helper_rejected("env", |v| v["Env"] = json!(["A=1"]));
+    }
+
+    #[test]
+    fn backup_helper_rejects_foreign_mounts_images_labels_and_runtime() {
+        assert_helper_rejected("writable mount", |v| {
+            v["HostConfig"]["Mounts"][0]["ReadOnly"] = json!(false)
+        });
+        assert_helper_rejected("foreign volume", |v| {
+            v["HostConfig"]["Mounts"][0]["Source"] = json!("ofv-t2-vol-1")
+        });
+        assert_helper_rejected("bind mount", |v| {
+            v["HostConfig"]["Mounts"][0]["Type"] = json!("bind")
+        });
+        assert_helper_rejected("other target", |v| {
+            v["HostConfig"]["Mounts"][0]["Target"] = json!("/")
+        });
+        assert_helper_rejected("image copy", |v| {
+            v["HostConfig"]["Mounts"][0]["VolumeOptions"]["NoCopy"] = json!(false)
+        });
+        assert_helper_rejected("second mount", |v| {
+            let extra = v["HostConfig"]["Mounts"][0].clone();
+            v["HostConfig"]["Mounts"]
+                .as_array_mut()
+                .unwrap()
+                .push(extra);
+        });
+        assert_helper_rejected("tag image", |v| v["Image"] = json!("ghcr.io/a/b:latest"));
+        assert_helper_rejected("other digest", |v| {
+            v["Image"] = json!(format!("ghcr.io/a/b@sha256:{}", "c".repeat(64)))
+        });
+        assert_helper_rejected("foreign tenant label", |v| {
+            v["Labels"]["openflare.tenant"] = json!("t2")
+        });
+        assert_helper_rejected("other role", |v| {
+            v["Labels"]["openflare.role"] = json!("business")
+        });
+        assert_helper_rejected("extra label", |v| v["Labels"]["x"] = json!("y"));
+        assert_helper_rejected("missing op label", |v| {
+            v["Labels"]
+                .as_object_mut()
+                .unwrap()
+                .remove("openflare.backup.op");
+        });
+        assert_helper_rejected("runc in multi-tenant", |v| {
+            v["HostConfig"]["Runtime"] = json!("runc")
+        });
+
+        // The builder runs the same assertion, so it never emits runc for a
+        // multi-tenant cell.
+        let image = format!("ghcr.io/a/b@sha256:{}", "b".repeat(64));
+        let plan = crate::standalone::volume_backup::BackupHelperPlan {
+            op_id: "op-1",
+            tenant: "t1",
+            container_id: "ctr-1",
+            volume_id: "vol-1",
+            mount_path: "/data",
+            volume_name: HELPER_VOLUME,
+            network_id: "ofn-0123456789a",
+            image: &image,
+            runtime: "runc",
+            multi_tenant: true,
+        };
+        assert!(crate::standalone::volume_backup::helper_create_body(&plan).is_err());
     }
 }

@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 
 mod standalone;
 pub(crate) use standalone::{
-    assert_standalone_create, StandaloneCreateExpectation, STANDALONE_CAP_ADD,
+    assert_backup_helper_create, assert_standalone_create, BackupHelperCreateExpectation,
+    StandaloneCreateExpectation, BACKUP_HELPER_ENTRYPOINT, BACKUP_HELPER_ROLE, STANDALONE_CAP_ADD,
 };
 
 /// The current platform egress interceptor manipulates rtnetlink/netfilter in

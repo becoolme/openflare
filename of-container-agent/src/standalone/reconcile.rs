@@ -440,6 +440,11 @@ pub struct Runner<D, F, P> {
     backups: BTreeMap<String, BackupJob>,
     /// In-flight mediated exec jobs by op id.
     execs: BTreeMap<String, ExecJob>,
+    /// Helper containers whose removal failed; retried by the sweep.
+    backup_helper_cleanup: BTreeSet<String>,
+    /// When the helper sweep may run next; `None` until a helper backup or
+    /// a failed removal first arms it.
+    backup_helper_sweep_at: Option<Instant>,
     free_space: volume_backup::FreeSpace,
     /// How old a file of an op without a live job must be before
     /// [`volume_backup::sweep_orphans`] removes it.
@@ -486,6 +491,14 @@ struct BackupJob {
     started: Instant,
     /// Instances this job stopped (and must start again).
     stopped: Vec<String>,
+    /// While set, reconcile must not supervise or roll this container: a
+    /// `stopContainer` backup holds what it stopped, and a helper backup of
+    /// an instance-less volume must not race the business process writing
+    /// to the volume mid-archive.
+    hold: bool,
+    /// Helper container this job archives through, removed when the job
+    /// ends however it ends.
+    helper: Option<String>,
     handle: tokio::task::JoinHandle<Result<Archived, (String, String)>>,
 }
 
@@ -530,6 +543,8 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
             adopted: false,
             backups: BTreeMap::new(),
             execs: BTreeMap::new(),
+            backup_helper_cleanup: BTreeSet::new(),
+            backup_helper_sweep_at: None,
             free_space: volume_backup::free_bytes,
             orphan_ttl: volume_backup::ORPHAN_TTL,
             recorded_host_settings: None,
@@ -1073,11 +1088,9 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
         }
     }
 
-    /// A `stopContainer` backup is running for this container.
+    /// A backup holding this container is running (see [`BackupJob::hold`]).
     fn held(&self, key: &Key) -> bool {
-        self.backups
-            .values()
-            .any(|job| job.request.stop_container && &job.key == key)
+        self.backups.values().any(|job| job.hold && &job.key == key)
     }
 
     fn assignment_stopped(&self, key: &Key) -> bool {
@@ -1095,6 +1108,16 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
     async fn adopt(&mut self, now: Instant) -> std::io::Result<()> {
         let listed = self.docker.list_instances().await?;
         for item in listed {
+            if item.labels.get(naming::LABEL_ROLE).map(String::as_str)
+                == Some(crate::policy::BACKUP_HELPER_ROLE)
+            {
+                if let Err(error) = self.docker.remove(&item.name).await {
+                    tracing::warn!(%error, helper = %item.name, "removing leftover backup helper failed");
+                    self.backup_helper_cleanup.insert(item.name.clone());
+                    self.backup_helper_sweep_at = Some(now + Duration::from_secs(5));
+                }
+                continue;
+            }
             let label = |name: &str| item.labels.get(name).cloned();
             let (Some(tenant), Some(container), Some(deployment), Some(spec_hash)) = (
                 label(naming::LABEL_TENANT),
@@ -2200,6 +2223,17 @@ impl<D: DockerApi, F: FirewallApi, P: Prober> Runner<D, F, P> {
                 tracing::warn!(volume = %name, "purge skipped: volume still mounted by a desired container");
                 continue;
             }
+            // A live backup reads the volume even while nothing mounts it
+            // yet: a stopped container has no instance, and its archive
+            // helper may still be waiting on the image pull. Purging now
+            // would make the helper create re-create an empty volume and
+            // report an empty archive as a successful backup.
+            if self.backups.values().any(|job| {
+                job.request.tenant == deletion.tenant_id && &job.request.volume_id == volume_id
+            }) {
+                tracing::warn!(volume = %name, "purge skipped: volume backup in flight");
+                continue;
+            }
             match self.docker.remove_volume(&name).await {
                 Ok(()) => {
                     self.purged_volumes.insert((name, deletion.revision));
@@ -2523,12 +2557,14 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 &job.key,
                 &job.request,
                 &job.stopped,
+                job.helper.clone(),
                 job.started,
                 outcome,
                 now,
             )
             .await;
         }
+        self.sweep_backup_helpers(now).await;
         // Files of an op no job owns any more (an expired op whose archive
         // finished late, a runner that crashed mid-archive) are never read
         // again; bound the spool instead of filling the filesystem.
@@ -2600,11 +2636,11 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 "request deadline passed".into(),
             );
         }
-        let deployment_id =
-            match volume_backup::check_assignment(self.assignment.as_ref(), &request) {
-                Ok(spec) => spec.deployment_id.clone(),
-                Err((code, message)) => return Self::backup_failed(dir, id, code, message),
-            };
+        let spec = match volume_backup::check_assignment(self.assignment.as_ref(), &request) {
+            Ok(spec) => spec.clone(),
+            Err((code, message)) => return Self::backup_failed(dir, id, code, message),
+        };
+        let deployment_id = spec.deployment_id.clone();
         let key: Key = (request.tenant.clone(), request.container_id.clone());
         if self.backups.values().any(|job| job.key == key) {
             // One backup per container at a time; this one waits.
@@ -2660,18 +2696,77 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     .collect()
             })
             .unwrap_or_default();
-        let Some(source) = names
+        let existing_source = names
             .iter()
             .find(|(_, active)| *active)
             .or_else(|| names.first())
-            .map(|(name, _)| name.clone())
-        else {
-            return Self::backup_failed(
-                dir,
-                id,
-                volume_backup::E_NOT_FOUND,
-                "container has no instance on this cell".into(),
-            );
+            .map(|(name, _)| name.clone());
+        let mut hold = request.stop_container;
+        let mut helper_archive = None;
+        let source = match existing_source {
+            Some(source) => source,
+            None if spec.stopped => {
+                hold = true;
+                let helper_name = naming::volume_backup_helper_name(
+                    &request.tenant,
+                    &request.container_id,
+                    &request.volume_id,
+                    &request.op_id,
+                );
+                let registry_auth = match spec.image_credential_ref.as_deref() {
+                    Some(credential) => match self.inputs.registry_auth(
+                        &request.tenant,
+                        credential,
+                        &spec.image,
+                    ) {
+                        Ok(auth) => Some(auth),
+                        Err(error) => {
+                            return Self::backup_failed(
+                                dir,
+                                id,
+                                volume_backup::E_ARCHIVE,
+                                format!("registry credential: {error}"),
+                            )
+                        }
+                    },
+                    None => None,
+                };
+                let create_body =
+                    match volume_backup::helper_create_body(&volume_backup::BackupHelperPlan {
+                        op_id: &request.op_id,
+                        tenant: &request.tenant,
+                        container_id: &request.container_id,
+                        volume_id: &request.volume_id,
+                        mount_path: &request.mount_path,
+                        volume_name: &volume,
+                        network_id: &spec.network_id,
+                        image: &spec.image,
+                        runtime: &self.config.runtime,
+                        multi_tenant: self.config.mode == Mode::MultiTenant,
+                    }) {
+                        Ok(body) => body,
+                        Err(error) => {
+                            return Self::backup_failed(dir, id, volume_backup::E_ARCHIVE, error)
+                        }
+                    };
+                helper_archive = Some(volume_backup::HelperArchive {
+                    helper_name: helper_name.clone(),
+                    image: spec.image.clone(),
+                    registry_auth,
+                    create_body,
+                    mount_path: request.mount_path.clone(),
+                });
+                self.backup_helper_sweep_at = Some(now + Duration::from_secs(5));
+                helper_name
+            }
+            None => {
+                return Self::backup_failed(
+                    dir,
+                    id,
+                    volume_backup::E_NOT_FOUND,
+                    "container has no instance on this cell".into(),
+                )
+            }
         };
         let started = now;
         let mut stopped = Vec::new();
@@ -2712,15 +2807,28 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             stopped = stopped.len(),
             "volume backup started"
         );
-        let handle = tokio::spawn(volume_backup::archive(
-            self.docker.clone(),
-            source,
-            request.mount_path.clone(),
-            recipients,
-            dir.to_path_buf(),
-            id.to_string(),
-            self.free_space,
-        ));
+        let helper_name = helper_archive
+            .as_ref()
+            .map(|helper| helper.helper_name.clone());
+        let handle = match helper_archive {
+            Some(helper) => tokio::spawn(volume_backup::archive_with_helper(
+                self.docker.clone(),
+                helper,
+                recipients,
+                dir.to_path_buf(),
+                id.to_string(),
+                self.free_space,
+            )),
+            None => tokio::spawn(volume_backup::archive(
+                self.docker.clone(),
+                source,
+                request.mount_path.clone(),
+                recipients,
+                dir.to_path_buf(),
+                id.to_string(),
+                self.free_space,
+            )),
+        };
         self.backups.insert(
             id.to_string(),
             BackupJob {
@@ -2729,9 +2837,71 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 request,
                 started,
                 stopped,
+                hold,
+                helper: helper_name,
                 handle,
             },
         );
+    }
+
+    async fn sweep_backup_helpers(&mut self, now: Instant) {
+        if self
+            .backup_helper_sweep_at
+            .is_none_or(|sweep_at| now < sweep_at)
+        {
+            return;
+        }
+        // The sweep is armed by a helper backup start or a failed removal.
+        // Scanning is rare while everything is clean; failing removals are
+        // retried faster but never once per reconcile tick, so a Docker
+        // outage does not turn into per-tick list/remove noise.
+        self.backup_helper_sweep_at = Some(
+            now + if self.backup_helper_cleanup.is_empty() {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(5)
+            },
+        );
+        let mut active: BTreeSet<String> = self
+            .backups
+            .values()
+            .filter_map(|job| job.helper.clone())
+            .collect();
+        active.extend(self.backup_helper_cleanup.iter().cloned());
+        match self.docker.list_instances().await {
+            Ok(listed) => {
+                for item in listed {
+                    if item.labels.get(naming::LABEL_ROLE).map(String::as_str)
+                        != Some(crate::policy::BACKUP_HELPER_ROLE)
+                        || active.contains(&item.name)
+                    {
+                        continue;
+                    }
+                    if let Err(error) = self.docker.remove(&item.name).await {
+                        tracing::warn!(%error, helper = %item.name, "removing stale backup helper failed");
+                        self.backup_helper_cleanup.insert(item.name.clone());
+                    }
+                }
+            }
+            Err(error) => {
+                tracing::warn!(%error, "listing backup helpers failed");
+                return;
+            }
+        }
+        let retry = std::mem::take(&mut self.backup_helper_cleanup);
+        for helper in retry {
+            if self
+                .backups
+                .values()
+                .any(|job| job.helper.as_ref() == Some(&helper))
+            {
+                continue;
+            }
+            if let Err(error) = self.docker.remove(&helper).await {
+                tracing::warn!(%error, helper = %helper, "retrying backup helper removal failed");
+                self.backup_helper_cleanup.insert(helper);
+            }
+        }
     }
 
     /// Start again exactly the instances a backup stopped.
@@ -2772,10 +2942,18 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         key: &Key,
         request: &BackupRequest,
         stopped: &[String],
+        helper: Option<String>,
         started: Instant,
         outcome: Result<Archived, (String, String)>,
         now: Instant,
     ) {
+        if let Some(helper) = helper {
+            if let Err(error) = self.docker.remove(&helper).await {
+                tracing::warn!(%error, helper = %helper, "removing backup helper failed");
+                self.backup_helper_cleanup.insert(helper);
+                self.backup_helper_sweep_at = Some(now + Duration::from_secs(5));
+            }
+        }
         self.restore_instances(key, stopped, now).await;
         let duration_ms = now.saturating_duration_since(started).as_millis() as u64;
         // The controller removes the request when it stops waiting for the
@@ -5416,6 +5594,384 @@ mod tests {
         // Supervision resumes normally after the hold.
         let calls = h.tick(Duration::from_secs(5)).await;
         assert!(!calls.iter().any(|c| c.starts_with("stop ")), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn stopped_container_volume_archive() {
+        let (mut h, _, _, id) = backup_harness().await;
+        let file_contents = b"known volume contents: migration source";
+        let volume_archive = tar::build(&[TarFile {
+            name: "known.txt",
+            contents: file_contents,
+            mode: 0o600,
+            uid: 1000,
+            gid: 1000,
+        }])
+        .unwrap();
+        let volume_name = naming::volume_name("t1", "vol_1");
+        h.docker
+            .state()
+            .volume_data
+            .insert(volume_name, volume_archive.clone());
+        let mut spec = container("c1", "d1");
+        spec.volumes.push(VolumeMountDesired {
+            volume_id: "vol_1".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+        });
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let business_instances = |h: &Harness| {
+            h.docker
+                .state()
+                .containers
+                .values()
+                .filter(|container| {
+                    container.body["Labels"][naming::LABEL_CONTAINER].as_str() == Some("c1")
+                        && container.body["Labels"][naming::LABEL_DEPLOYMENT]
+                            .as_str()
+                            .is_some()
+                })
+                .count()
+        };
+        assert_eq!(
+            business_instances(&h),
+            0,
+            "stopped container still has an instance"
+        );
+
+        h.docker.take_calls();
+        let dir = drop_request(&h, &request("op_1", false, &id));
+        let result = settle(&mut h, &dir, "op_1").await;
+        assert_eq!(
+            result.status,
+            "DONE",
+            "{}",
+            serde_json::to_string(&result).unwrap()
+        );
+        assert!(!result.stopped_container);
+        let spool = dir.join(result.spool_file.as_deref().unwrap());
+        let on_disk = std::fs::read(&spool).unwrap();
+        assert_eq!(result.bytes, Some(on_disk.len() as u64));
+        assert_eq!(
+            result.sha256.as_deref(),
+            Some(hex::encode(sha2::Sha256::digest(&on_disk)).as_str())
+        );
+        let decrypted = volume_backup::tests::decrypt(&spool, &id);
+        assert_eq!(decrypted, volume_archive);
+        let archived_file = &decrypted[512..512 + file_contents.len()];
+        assert_eq!(archived_file, file_contents);
+        assert_eq!(
+            hex::encode(sha2::Sha256::digest(archived_file)),
+            hex::encode(sha2::Sha256::digest(file_contents))
+        );
+
+        let helper = naming::volume_backup_helper_name("t1", "c1", "vol_1", "op_1");
+        let state = h.docker.state();
+        assert_eq!(
+            state.archive_business_instances,
+            vec![(helper.clone(), 0)],
+            "archive saw a business instance"
+        );
+        let body = state
+            .create_bodies
+            .get(&helper)
+            .expect("backup helper was not created");
+        assert_eq!(
+            body["Entrypoint"],
+            serde_json::json!([crate::policy::BACKUP_HELPER_ENTRYPOINT])
+        );
+        assert_eq!(body["HostConfig"]["NetworkMode"], "none");
+        assert_eq!(body["HostConfig"]["CapAdd"], serde_json::json!([]));
+        assert_eq!(body["HostConfig"]["Mounts"][0]["ReadOnly"], true);
+        assert_eq!(
+            body["HostConfig"]["Mounts"][0]["VolumeOptions"]["NoCopy"],
+            true
+        );
+        assert!(
+            !state.containers.contains_key(&helper),
+            "helper was not removed"
+        );
+        assert!(state.containers.values().all(|container| !container.running
+            || container.body["Labels"][naming::LABEL_CONTAINER].as_str() != Some("c1")));
+        drop(state);
+        let calls = h.docker.take_calls();
+        assert!(
+            !calls.iter().any(|call| call.starts_with("start ")),
+            "backup started a container: {calls:?}"
+        );
+        assert_eq!(business_instances(&h), 0);
+    }
+
+    fn helper_body(tenant: &str, container: &str, volume: &str, op: &str) -> serde_json::Value {
+        serde_json::json!({
+            "Image": digest_image(),
+            "Labels": {
+                naming::LABEL_RUNNER: naming::RUNNER_VALUE,
+                naming::LABEL_TENANT: tenant,
+                naming::LABEL_CONTAINER: container,
+                naming::LABEL_ROLE: crate::policy::BACKUP_HELPER_ROLE,
+                "openflare.volume": volume,
+                naming::LABEL_BACKUP_OP: op,
+            },
+            "HostConfig": { "NetworkMode": "none", "Mounts": [] },
+        })
+    }
+
+    /// A runner restart must adopt-and-remove a helper a crashed predecessor
+    /// left behind, without touching business instances.
+    #[tokio::test]
+    async fn restart_removes_leftover_backup_helper() {
+        let mut h = Harness::new();
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        let business: BTreeSet<String> = h.docker.state().containers.keys().cloned().collect();
+        assert_eq!(business.len(), 1, "setup did not create one instance");
+        let helper = naming::volume_backup_helper_name("t1", "c1", "vol_1", "op_gone");
+        h.docker
+            .state()
+            .containers
+            .insert(
+                helper.clone(),
+                crate::standalone::docker::mock::MockContainer {
+                    body: helper_body("t1", "c1", "vol_1", "op_gone"),
+                    running: false,
+                    exit_code: 0,
+                    archives: vec![],
+                },
+            );
+        // Restart: a new runner over the same Docker state.
+        let config = h.runner.config.clone();
+        drop(std::mem::replace(
+            &mut h.runner,
+            Runner::with_ipam(
+                config,
+                h.docker.clone(),
+                MockFirewall(h.docker.clone()),
+                h.healthy.clone(),
+                Ipam::in_memory(crate::standalone::ipam::Pool::default()),
+            ),
+        ));
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        assert!(
+            !h.docker.state().containers.contains_key(&helper),
+            "leftover helper survived adoption"
+        );
+        assert_eq!(
+            h.docker
+                .state()
+                .containers
+                .keys()
+                .cloned()
+                .collect::<BTreeSet<_>>(),
+            business,
+            "business instance was recreated or removed"
+        );
+    }
+
+    /// A helper whose removal fails at backup end stays out of the result:
+    /// the backup is DONE, the helper is retried off the sweep throttle and
+    /// removed once Docker recovers.
+    #[tokio::test]
+    async fn backup_helper_removal_failure_is_retried() {
+        let (mut h, _, _, id) = backup_harness().await;
+        let mut spec = container("c1", "d1");
+        spec.volumes.push(VolumeMountDesired {
+            volume_id: "vol_1".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+        });
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.docker.state().archive_hang = true;
+        let dir = drop_request(&h, &request("op_1", false, &id));
+        h.runner.tick_backups(h.now).await;
+        for _ in 0..100 {
+            if h.docker
+                .state()
+                .calls
+                .iter()
+                .any(|call| call.starts_with("archive-get"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        // The helper exists now; fail only its end-of-backup removal, then
+        // finish the job by aborting the hung archive task.
+        h.docker.state().fail_remove = true;
+        h.runner.backups.get_mut("op_1").unwrap().handle.abort();
+        let result = settle(&mut h, &dir, "op_1").await;
+        assert_eq!(
+            result.status, "FAILED",
+            "{}",
+            serde_json::to_string(&result).unwrap()
+        );
+        let helper = naming::volume_backup_helper_name("t1", "c1", "vol_1", "op_1");
+        assert!(h.docker.state().containers.contains_key(&helper));
+        assert!(h.runner.backup_helper_cleanup.contains(&helper));
+
+        // Throttled: ten seconds of ticks while Docker keeps failing produce
+        // few removal attempts, not one per tick.
+        h.docker.take_calls();
+        for _ in 0..10 {
+            h.now += Duration::from_secs(1);
+            h.runner.tick_backups(h.now).await;
+        }
+        let attempts = h
+            .docker
+            .take_calls()
+            .iter()
+            .filter(|call| call.as_str() == format!("remove {helper}"))
+            .count();
+        assert!(attempts <= 3, "removal retried once per tick: {attempts}");
+
+        h.docker.state().fail_remove = false;
+        h.now += Duration::from_secs(6);
+        h.runner.tick_backups(h.now).await;
+        assert!(
+            !h.docker.state().containers.contains_key(&helper),
+            "helper was not retried away"
+        );
+        assert!(!h.runner.backup_helper_cleanup.contains(&helper));
+    }
+
+    /// The sweep removes stray helpers but never one an in-flight backup is
+    /// archiving through.
+    #[tokio::test]
+    async fn sweep_keeps_active_backup_helper() {
+        let (mut h, _, _, id) = backup_harness().await;
+        let mut spec = container("c1", "d1");
+        spec.volumes.push(VolumeMountDesired {
+            volume_id: "vol_1".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+        });
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.docker.state().archive_hang = true;
+        let dir = drop_request(&h, &request("op_1", false, &id));
+        h.runner.tick_backups(h.now).await;
+        let helper = naming::volume_backup_helper_name("t1", "c1", "vol_1", "op_1");
+        for _ in 0..100 {
+            if h.docker
+                .state()
+                .calls
+                .iter()
+                .any(|call| call.starts_with("archive-get"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        assert!(h.docker.state().containers.contains_key(&helper));
+        let stray = naming::volume_backup_helper_name("t1", "c1", "vol_1", "op_stray");
+        h.docker
+            .state()
+            .containers
+            .insert(
+                stray.clone(),
+                crate::standalone::docker::mock::MockContainer {
+                    body: helper_body("t1", "c1", "vol_1", "op_stray"),
+                    running: false,
+                    exit_code: 0,
+                    archives: vec![],
+                },
+            );
+
+        // Past the scan deadline (but inside the request deadline) the
+        // stray is removed while the active helper survives.
+        h.now += Duration::from_secs(30);
+        h.runner.tick_backups(h.now).await;
+        assert!(
+            h.docker.state().containers.contains_key(&helper),
+            "the sweep removed the active helper"
+        );
+        assert!(
+            !h.docker.state().containers.contains_key(&stray),
+            "the sweep left the stray helper"
+        );
+
+        h.runner.backups.get_mut("op_1").unwrap().handle.abort();
+        let result = settle(&mut h, &dir, "op_1").await;
+        assert_eq!(result.status, "FAILED", "{result:?}");
+        assert!(!h.docker.state().containers.contains_key(&helper));
+    }
+
+    /// A volume tombstone must not purge a volume whose backup is in
+    /// flight: the stopped container has no instance protecting it and the
+    /// helper may not exist yet.
+    #[tokio::test]
+    async fn backup_blocks_volume_purge() {
+        let (mut h, _, _, id) = backup_harness().await;
+        let mut spec = container("c1", "d1");
+        spec.volumes.push(VolumeMountDesired {
+            volume_id: "vol_1".into(),
+            mount_path: "/data".into(),
+            read_only: false,
+        });
+        spec.stopped = true;
+        h.runner
+            .set_assignment(assignment(vec![spec]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.docker.state().archive_hang = true;
+        let dir = drop_request(&h, &request("op_1", false, &id));
+        h.runner.tick_backups(h.now).await;
+        for _ in 0..100 {
+            if h.docker
+                .state()
+                .calls
+                .iter()
+                .any(|call| call.starts_with("archive-get"))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+
+        // The deletion lands mid-backup: the purge skips the volume.
+        let mut next = assignment(vec![]);
+        next.container_deletions = vec![
+            ContainerDeletion {
+                tenant_id: "t1".into(),
+                container_id: "c1".into(),
+                volume_id: None,
+                revision: 2,
+            },
+            ContainerDeletion {
+                tenant_id: "t1".into(),
+                container_id: "c1".into(),
+                volume_id: Some("vol_1".into()),
+                revision: 2,
+            },
+        ];
+        h.runner.set_assignment(next, Inputs::default());
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert!(
+            !calls.iter().any(|c| c.starts_with("volume-remove")),
+            "purged mid-backup: {calls:?}"
+        );
+        assert!(!h.docker.state().volumes.is_empty());
+
+        // Once the backup ends the tombstone purge proceeds.
+        h.runner.backups.get_mut("op_1").unwrap().handle.abort();
+        let result = settle(&mut h, &dir, "op_1").await;
+        assert_eq!(result.status, "FAILED", "{result:?}");
+        let calls = h.tick(Duration::from_secs(1)).await;
+        assert!(
+            calls.iter().any(|c| c.starts_with("volume-remove")),
+            "purge never resumed: {calls:?}"
+        );
+        assert!(h.docker.state().volumes.is_empty());
     }
 
     #[tokio::test]
