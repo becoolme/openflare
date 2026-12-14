@@ -617,6 +617,7 @@ pub fn decrypt_sanitize(
     let mut pg_global = false;
     let mut saw_leaf = false;
     let mut entry_count = 0u64;
+    let mut payload_bytes = 0u64;
     let mut root: Option<RootMetadata> = None;
 
     let entries = archive
@@ -624,6 +625,14 @@ pub fn decrypt_sanitize(
         .map_err(|e| invalid_archive(format!("tar entries: {e}")))?;
     for entry in entries {
         let mut entry = entry.map_err(|e| invalid_archive(format!("tar entry: {e}")))?;
+        entry_count += 1;
+        if entry_count > MAX_FILES {
+            return Err(invalid_archive("tar contains too many entries"));
+        }
+        payload_bytes = payload_bytes.saturating_add(entry.size());
+        if payload_bytes > MAX_PAYLOAD_BYTES {
+            return Err(invalid_archive("tar plaintext exceeds the restore bound"));
+        }
         let raw_path = entry.path_bytes().into_owned();
         let components = sanitize_components(&raw_path).map_err(invalid_archive)?;
         if components.len() <= 1 {
@@ -652,10 +661,6 @@ pub fn decrypt_sanitize(
             .collect::<Vec<_>>()
             .join(&b"/"[..]);
         saw_leaf = true;
-        entry_count += 1;
-        if entry_count > MAX_FILES {
-            return Err(invalid_archive("tar contains too many entries"));
-        }
         let path = path_from_bytes(&stripped);
         let path_text = String::from_utf8_lossy(&stripped).into_owned();
         let entry_type = entry.header().entry_type();
@@ -710,9 +715,6 @@ pub fn decrypt_sanitize(
             let size = entry.size();
             header.set_size(size);
             stats.bytes = stats.bytes.saturating_add(size);
-            if stats.bytes > MAX_PAYLOAD_BYTES {
-                return Err(invalid_archive("tar plaintext exceeds the restore bound"));
-            }
             if stripped == b"PG_VERSION" {
                 pg_version = true;
                 let mut content = Vec::new();
@@ -2013,6 +2015,15 @@ mod tests {
         out
     }
 
+    fn pax_size_record(size: u64) -> Vec<u8> {
+        let suffix = format!(" size={size}\n");
+        let mut record_len = suffix.len() + 1;
+        while record_len.to_string().len() + suffix.len() != record_len {
+            record_len = record_len.to_string().len() + suffix.len();
+        }
+        format!("{record_len} size={size}\n").into_bytes()
+    }
+
     fn output_entries(tar: &[u8]) -> Vec<(String, tar::EntryType, Option<String>)> {
         let mut archive = tar::Archive::new(tar);
         archive
@@ -2086,6 +2097,42 @@ mod tests {
             tar_file_contents(&output, "f"),
             Some(b"0123456789".to_vec())
         );
+    }
+
+    #[test]
+    fn sanitize_counts_single_component_entries_toward_entry_bound() {
+        let entry = raw_header("root", b'0', 0, "");
+        let mut input = Vec::with_capacity(entry.len() * (MAX_FILES as usize + 1));
+        for _ in 0..=MAX_FILES {
+            input.extend_from_slice(&entry);
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let error = sanitize_tar(&tmp, &input).unwrap_err();
+        assert!(error.to_string().contains("too many entries"), "{error}");
+    }
+
+    #[test]
+    fn sanitize_counts_single_component_file_size_toward_payload_bound() {
+        let record = pax_size_record(MAX_PAYLOAD_BYTES + 1);
+        let mut input = raw_header("data/././@PaxHeader", b'x', record.len(), "");
+        input.extend(padded(&record));
+        input.extend(raw_header("root", b'0', 0, ""));
+        input.extend([0u8; 1024]);
+        let tmp = tempfile::tempdir().unwrap();
+        let error = sanitize_tar(&tmp, &input).unwrap_err();
+        assert!(error.to_string().contains("plaintext exceeds"), "{error}");
+    }
+
+    #[test]
+    fn sanitize_counts_non_file_entry_data_toward_payload_bound() {
+        let record = pax_size_record(MAX_PAYLOAD_BYTES + 1);
+        let mut input = raw_header("data/././@PaxHeader", b'x', record.len(), "");
+        input.extend(padded(&record));
+        input.extend(raw_header("data/d/", b'5', 0, ""));
+        input.extend([0u8; 1024]);
+        let tmp = tempfile::tempdir().unwrap();
+        let error = sanitize_tar(&tmp, &input).unwrap_err();
+        assert!(error.to_string().contains("plaintext exceeds"), "{error}");
     }
 
     #[test]

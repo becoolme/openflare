@@ -1072,6 +1072,7 @@ pub mod mock {
         /// after removal so tests can inspect short-lived helpers.
         pub create_bodies: BTreeMap<String, Value>,
         pub networks: BTreeMap<String, String>,
+        pub network_ensures: usize,
         pub volumes: BTreeMap<String, BTreeMap<String, String>>,
         pub image_user: String,
         /// Locally present images, by Docker-normalized `identity@digest`.
@@ -1080,6 +1081,12 @@ pub mod mock {
         /// anonymous pulls (private images).
         pub private_images: BTreeSet<String>,
         pub fail_create: bool,
+        /// Docker start returns an I/O error before changing state.
+        pub fail_start: bool,
+        /// Artificial registry latency for image preparation tests.
+        pub pull_delay: Duration,
+        pub active_pulls: usize,
+        pub max_active_pulls: usize,
         /// Docker stop/remove calls return an I/O error before changing state.
         pub fail_stop: bool,
         pub fail_remove: bool,
@@ -1272,16 +1279,39 @@ pub mod mock {
     impl DockerApi for MockDocker {
         async fn ensure_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()> {
             self.log(format!("pull {reference} auth={}", auth.is_some()));
-            let key = mock_image_key(reference);
-            if self.state().images.contains(&key) {
-                return Ok(());
+            {
+                let mut state = self.state();
+                state.active_pulls += 1;
+                state.max_active_pulls = state.max_active_pulls.max(state.active_pulls);
             }
-            self.registry_pull(&key, auth)
+            let delay = self.state().pull_delay;
+            if delay > Duration::ZERO {
+                tokio::time::sleep(delay).await;
+            }
+            let key = mock_image_key(reference);
+            let result = if self.state().images.contains(&key) {
+                Ok(())
+            } else {
+                self.registry_pull(&key, auth)
+            };
+            self.state().active_pulls -= 1;
+            result
         }
         async fn pull_image(&mut self, reference: &str, auth: Option<&str>) -> io::Result<()> {
             self.log(format!("force-pull {reference} auth={}", auth.is_some()));
+            {
+                let mut state = self.state();
+                state.active_pulls += 1;
+                state.max_active_pulls = state.max_active_pulls.max(state.active_pulls);
+            }
+            let delay = self.state().pull_delay;
+            if delay > Duration::ZERO {
+                tokio::time::sleep(delay).await;
+            }
             let key = mock_image_key(reference);
-            self.registry_pull(&key, auth)
+            let result = self.registry_pull(&key, auth);
+            self.state().active_pulls -= 1;
+            result
         }
         async fn image_user(&mut self, _reference: &str) -> io::Result<String> {
             Ok(self.state().image_user.clone())
@@ -1364,6 +1394,9 @@ pub mod mock {
         async fn start(&mut self, name: &str) -> io::Result<()> {
             self.log(format!("start {name}"));
             let mut state = self.state();
+            if state.fail_start {
+                return Err(io::Error::other("start failed"));
+            }
             let error_after_start = state.start_errors_after_start;
             let container = state
                 .containers
@@ -1411,6 +1444,7 @@ pub mod mock {
             _gateway: &str,
         ) -> io::Result<()> {
             let mut state = self.state();
+            state.network_ensures += 1;
             if !state.networks.contains_key(name) {
                 state.calls.push(format!("network-create {name} {subnet}"));
                 state.networks.insert(name.to_string(), subnet.to_string());
