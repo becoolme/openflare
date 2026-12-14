@@ -1594,10 +1594,12 @@ mod tests {
     }
 
     /// Restore deadline: a store that trickles (25ms per file)
-    /// against a 40ms total deadline aborts between files with
+    /// against a 90ms total deadline aborts between files with
     /// `Timeout`, places nothing, never runs `pre_place`, and
     /// discards the stage — while the same restore with a generous
-    /// deadline succeeds.
+    /// deadline succeeds. (90ms ≈ 3–4 files: enough slack that a
+    /// loaded runner cannot eat the whole budget before the first
+    /// between-files check, itself a `Timeout` abort.)
     #[test]
     fn restore_deadline_aborts_between_files_leaving_local_dir_untouched() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering};
@@ -1722,7 +1724,7 @@ mod tests {
             placed2.store(true, AtomicOrdering::SeqCst);
             Ok(())
         };
-        let deadline = std::time::Instant::now() + StdDuration::from_millis(40);
+        let deadline = std::time::Instant::now() + StdDuration::from_millis(90);
         let err = restore_snapshot_with_deadline(
             &store,
             &snap,
