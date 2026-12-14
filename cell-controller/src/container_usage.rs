@@ -29,6 +29,9 @@ pub const MAX_USAGE_BYTES: usize = 4 * 1024 * 1024;
 pub const STALE_AFTER_MS: i64 = 90_000;
 /// Control-plane cap on `containers` per report.
 pub const MAX_CONTAINERS: usize = 2000;
+/// Control-plane caps on `volumes` per container entry and on a volume id.
+pub const MAX_VOLUMES: usize = 64;
+const MAX_VOLUME_ID_LEN: usize = 256;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -51,6 +54,17 @@ pub struct ContainerUsageReport {
     pub blk_read_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub blk_write_bytes: Option<u64>,
+    /// Bytes used per data volume (a gauge). The control plane must accept
+    /// this key before cells send it: its report schema is strict.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeUsageReport>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeUsageReport {
+    pub volume_id: String,
+    pub used_bytes: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +89,8 @@ struct UsageInstance {
     net_tx_bytes: u64,
     blk_read_bytes: u64,
     blk_write_bytes: u64,
+    #[serde(default)]
+    volumes: Vec<VolumeUsageReport>,
 }
 
 #[derive(Clone, Copy)]
@@ -157,6 +173,13 @@ impl ContainerUsageReader {
                 net_tx_bytes: None,
                 blk_read_bytes: None,
                 blk_write_bytes: None,
+                volumes: inst
+                    .volumes
+                    .iter()
+                    .filter(|v| !v.volume_id.is_empty() && v.volume_id.len() <= MAX_VOLUME_ID_LEN)
+                    .take(MAX_VOLUMES)
+                    .cloned()
+                    .collect(),
             };
             if let Some((docker_id, base)) = self.baselines.get(&inst.instance) {
                 if *docker_id == inst.docker_id && !cur.regressed_from(base) {
@@ -228,7 +251,13 @@ mod tests {
       "netRxBytes": 110,
       "netTxBytes": 55,
       "blkReadBytes": 15,
-      "blkWriteBytes": 27
+      "blkWriteBytes": 27,
+      "volumes": [
+        {
+          "volumeId": "vol_1",
+          "usedBytes": 2048
+        }
+      ]
     },
     {
       "tenantId": "t1",
@@ -279,6 +308,40 @@ mod tests {
             a.net_tx_bytes.is_none() && a.blk_read_bytes.is_none() && a.blk_write_bytes.is_none()
         );
         assert_eq!(out[1].memory_max_bytes, None);
+        assert_eq!(
+            a.volumes,
+            vec![VolumeUsageReport {
+                volume_id: "vol_1".into(),
+                used_bytes: 2048,
+            }]
+        );
+        assert!(out[1].volumes.is_empty());
+        let json = serde_json::to_value(&out[1]).unwrap();
+        assert!(
+            json.get("volumes").is_none(),
+            "empty volumes must be omitted"
+        );
+    }
+
+    #[test]
+    fn drops_invalid_volume_ids_and_caps_volumes() {
+        let (dir, mut reader) = setup();
+        let long = "v".repeat(MAX_VOLUME_ID_LEN + 1);
+        let mut volumes = vec![
+            format!(r#"{{"volumeId":"","usedBytes":1}}"#),
+            format!(r#"{{"volumeId":"{long}","usedBytes":1}}"#),
+        ];
+        for i in 0..MAX_VOLUMES + 5 {
+            volumes.push(format!(r#"{{"volumeId":"vol_{i}","usedBytes":{i}}}"#));
+        }
+        let text = file(1000, "d1", 0, 0).replace(
+            r#""blkWriteBytes":7}"#,
+            &format!(r#""blkWriteBytes":7,"volumes":[{}]}}"#, volumes.join(",")),
+        );
+        put(&dir, &text);
+        let out = reader.read(1000);
+        assert_eq!(out[0].volumes.len(), MAX_VOLUMES);
+        assert_eq!(out[0].volumes[0].volume_id, "vol_0");
     }
 
     #[test]
@@ -419,6 +482,7 @@ mod tests {
             "netTxBytes",
             "blkReadBytes",
             "blkWriteBytes",
+            "volumes",
         ];
         want.sort_unstable();
         assert_eq!(keys, want);
@@ -435,6 +499,7 @@ mod tests {
             net_tx_bytes: None,
             blk_read_bytes: None,
             blk_write_bytes: None,
+            volumes: vec![],
         })
         .unwrap();
         assert_eq!(v.as_object().unwrap().len(), 4);

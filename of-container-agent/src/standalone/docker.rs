@@ -42,7 +42,20 @@ pub struct Inspected {
     pub started_at: Option<String>,
     /// `HostConfig.Memory`; `None` when unlimited (0).
     pub memory_max_bytes: Option<u64>,
+    /// Names of the Docker named volumes mounted into the container.
+    pub volume_names: Vec<String>,
 }
+
+/// Disk usage of one local volume, from `GET /system/df`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeSize {
+    pub labels: BTreeMap<String, String>,
+    pub used_bytes: u64,
+}
+
+/// `/system/df` walks every volume on disk; give it longer than ordinary
+/// calls but keep it under the usage reader's 90 s staleness window.
+const VOLUME_SIZES_TIMEOUT: Duration = Duration::from_secs(45);
 
 /// Raw cumulative counters from one Docker stats sample.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -177,6 +190,14 @@ pub trait DockerApi: Send {
     }
     /// One stats sample; a missing container is `Ok(None)`.
     async fn stats(&mut self, name: &str) -> io::Result<Option<RawStats>>;
+    /// Bytes used per local volume, by volume name. Volumes Docker could not
+    /// size are left out.
+    async fn volume_sizes(&mut self) -> io::Result<BTreeMap<String, VolumeSize>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "volume sizes not supported",
+        ))
+    }
     /// Raw `GET /containers/{name}/logs` body (stdout+stderr, timestamps,
     /// multiplexed unless the container has a TTY): at most the last `tail`
     /// entries at or after `since_ns` (unix nanoseconds). `Ok(None)` = no
@@ -267,6 +288,49 @@ impl RealDocker {
             json!({ "label": [format!("{}={}", naming::LABEL_RUNNER, naming::RUNNER_VALUE)] });
         percent_encode(filter.to_string().as_bytes())
     }
+}
+
+/// Names of `Type: volume` entries in a Docker mounts array (`key` is `Name`
+/// in inspect output, `Source` in a create body).
+fn volume_mount_names(mounts: Option<&Value>, key: &str) -> Vec<String> {
+    mounts
+        .and_then(Value::as_array)
+        .map(|mounts| {
+            mounts
+                .iter()
+                .filter(|mount| mount.get("Type").and_then(Value::as_str) == Some("volume"))
+                .filter_map(|mount| mount.get(key).and_then(Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `Volumes` of a `/system/df` response. `UsageData.Size` is `-1` when Docker
+/// could not size a volume; such volumes are left out.
+pub(crate) fn parse_volume_sizes(value: &Value) -> BTreeMap<String, VolumeSize> {
+    let Some(volumes) = value.get("Volumes").and_then(Value::as_array) else {
+        return BTreeMap::new();
+    };
+    volumes
+        .iter()
+        .filter_map(|volume| {
+            let name = volume.get("Name")?.as_str()?;
+            let used_bytes = volume.pointer("/UsageData/Size")?.as_i64()?;
+            let used_bytes = u64::try_from(used_bytes).ok()?;
+            let labels = volume
+                .get("Labels")
+                .and_then(Value::as_object)
+                .map(|labels| {
+                    labels
+                        .iter()
+                        .filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            Some((name.to_string(), VolumeSize { labels, used_bytes }))
+        })
+        .collect()
 }
 
 fn status_error(operation: &str, status: u16) -> io::Error {
@@ -457,7 +521,25 @@ impl DockerApi for RealDocker {
                 .pointer("/HostConfig/Memory")
                 .and_then(Value::as_u64)
                 .filter(|bytes| *bytes > 0),
+            volume_names: volume_mount_names(value.get("Mounts"), "Name"),
         }))
+    }
+
+    async fn volume_sizes(&mut self) -> io::Result<BTreeMap<String, VolumeSize>> {
+        let (status, body) = self
+            .control
+            .call(
+                "GET",
+                "/system/df?type=volume",
+                "application/json",
+                &[],
+                VOLUME_SIZES_TIMEOUT,
+            )
+            .await?;
+        if status != 200 {
+            return Err(status_error("system df", status));
+        }
+        Ok(parse_volume_sizes(&parse(&body, "system df")?))
     }
 
     async fn create(&mut self, name: &str, body: &Value) -> io::Result<()> {
@@ -1006,6 +1088,10 @@ pub mod mock {
         pub stats: BTreeMap<String, RawStats>,
         pub fail_stats: Vec<String>,
         pub fail_list: bool,
+        /// Bytes used per volume name, served by `volume_sizes` with the
+        /// volume's labels from `volumes`.
+        pub volume_sizes: BTreeMap<String, u64>,
+        pub fail_volume_sizes: bool,
         /// Raw logs body per container (returned whatever `since` is, as
         /// Docker's inclusive `since` may repeat entries).
         pub logs: BTreeMap<String, Vec<u8>>,
@@ -1231,7 +1317,31 @@ pub mod mock {
                 memory_max_bytes: c.body["HostConfig"]["Memory"]
                     .as_u64()
                     .filter(|bytes| *bytes > 0),
+                volume_names: super::volume_mount_names(
+                    c.body.pointer("/HostConfig/Mounts"),
+                    "Source",
+                ),
             }))
+        }
+        async fn volume_sizes(&mut self) -> io::Result<BTreeMap<String, VolumeSize>> {
+            let state = self.state();
+            if state.fail_volume_sizes {
+                return Err(io::Error::other("system df failed"));
+            }
+            Ok(state
+                .volume_sizes
+                .iter()
+                .map(|(name, used_bytes)| {
+                    let labels = state.volumes.get(name).cloned().unwrap_or_default();
+                    (
+                        name.clone(),
+                        VolumeSize {
+                            labels,
+                            used_bytes: *used_bytes,
+                        },
+                    )
+                })
+                .collect())
         }
         async fn create(&mut self, name: &str, body: &Value) -> io::Result<()> {
             self.log(format!("create {name}"));

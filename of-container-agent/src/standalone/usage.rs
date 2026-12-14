@@ -1,19 +1,25 @@
 //! `<standalone.dir>/usage.json`: raw cumulative per-instance Docker stats,
 //! sampled every [`USAGE_INTERVAL`]. Counters are not deltas; cell-controller
 //! computes deltas when it reports to the control plane.
+//!
+//! Data volume sizes come from Docker's `/system/df`, which walks every volume
+//! on disk, so they are refreshed only every [`VOLUME_USAGE_INTERVAL`] and the
+//! last result is attached to each write in between.
 
+use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use super::docker::DockerApi;
 use super::naming;
 
-pub use super::docker::RawStats;
+pub use super::docker::{RawStats, VolumeSize};
 
 pub const USAGE_FILE: &str = "usage.json";
 pub const USAGE_INTERVAL: Duration = Duration::from_secs(30);
+pub const VOLUME_USAGE_INTERVAL: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -38,13 +44,53 @@ pub struct InstanceUsage {
     pub net_tx_bytes: u64,
     pub blk_read_bytes: u64,
     pub blk_write_bytes: u64,
+    /// Bytes used on each runner-owned data volume the instance mounts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<VolumeUsage>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeUsage {
+    /// Control-plane volume id (the volume's `openflare.volume` label).
+    pub volume_id: String,
+    pub used_bytes: u64,
+}
+
+/// Data volumes in `names` that `sizes` covers, are runner-owned, and belong
+/// to `tenant_id`, as control-plane volume ids.
+fn instance_volumes(
+    names: &[String],
+    tenant_id: &str,
+    sizes: &BTreeMap<String, VolumeSize>,
+) -> Vec<VolumeUsage> {
+    names
+        .iter()
+        .filter_map(|name| {
+            let size = sizes.get(name)?;
+            let label = |key: &str| size.labels.get(key).map(String::as_str);
+            if label(naming::LABEL_RUNNER) != Some(naming::RUNNER_VALUE)
+                || label(naming::LABEL_TENANT) != Some(tenant_id)
+            {
+                return None;
+            }
+            Some(VolumeUsage {
+                volume_id: label(naming::LABEL_VOLUME)?.to_string(),
+                used_bytes: size.used_bytes,
+            })
+        })
+        .collect()
 }
 
 /// Sample every running standalone instance. An instance whose inspect or
 /// stats call fails (or that vanished meanwhile) is skipped. `None` when the
 /// Docker list itself fails: the caller must not overwrite `usage.json`, so the
 /// old file ages out through the reader's staleness rule.
-pub async fn sample_usage<D: DockerApi>(docker: &mut D, now_ms: i64) -> Option<UsageFile> {
+pub async fn sample_usage<D: DockerApi>(
+    docker: &mut D,
+    now_ms: i64,
+    volume_sizes: &BTreeMap<String, VolumeSize>,
+) -> Option<UsageFile> {
     let listed = match docker.list_instances().await {
         Ok(listed) => listed,
         Err(error) => {
@@ -66,8 +112,8 @@ pub async fn sample_usage<D: DockerApi>(docker: &mut D, now_ms: i64) -> Option<U
         ) else {
             continue;
         };
-        let memory_max_bytes = match docker.inspect(&item.name).await {
-            Ok(Some(inspected)) => inspected.memory_max_bytes,
+        let inspected = match docker.inspect(&item.name).await {
+            Ok(Some(inspected)) => inspected,
             Ok(None) => continue,
             Err(error) => {
                 tracing::debug!(instance = %item.name, %error, "usage: inspect failed");
@@ -89,17 +135,30 @@ pub async fn sample_usage<D: DockerApi>(docker: &mut D, now_ms: i64) -> Option<U
             docker_id: stats.docker_id,
             cpu_usage_ns: stats.cpu_usage_ns,
             memory_bytes: stats.memory_bytes,
-            memory_max_bytes,
+            memory_max_bytes: inspected.memory_max_bytes,
             net_rx_bytes: stats.net_rx_bytes,
             net_tx_bytes: stats.net_tx_bytes,
             blk_read_bytes: stats.blk_read_bytes,
             blk_write_bytes: stats.blk_write_bytes,
+            volumes: instance_volumes(&inspected.volume_names, tenant_id, volume_sizes),
         });
     }
     Some(UsageFile {
         sampled_at_ms: now_ms,
         instances,
     })
+}
+
+/// A failed `/system/df` drops every size, so stale values are not reported
+/// until the next successful refresh.
+async fn refresh_volume_sizes<D: DockerApi>(docker: &mut D) -> BTreeMap<String, VolumeSize> {
+    match docker.volume_sizes().await {
+        Ok(sizes) => sizes,
+        Err(error) => {
+            tracing::warn!(%error, "usage: volume sizes failed; reporting none until next refresh");
+            BTreeMap::new()
+        }
+    }
 }
 
 /// Atomic (tmp + rename), 0600, like `status.json`.
@@ -118,8 +177,14 @@ fn now_ms() -> i64 {
 
 /// Sample and write forever; the caller drops the future to stop it.
 pub async fn run_loop<D: DockerApi>(mut docker: D, dir: &Path) -> ! {
+    let mut volume_sizes = BTreeMap::new();
+    let mut sized_at: Option<Instant> = None;
     loop {
-        if let Some(file) = sample_usage(&mut docker, now_ms()).await {
+        if sized_at.map_or(true, |at| at.elapsed() >= VOLUME_USAGE_INTERVAL) {
+            sized_at = Some(Instant::now());
+            volume_sizes = refresh_volume_sizes(&mut docker).await;
+        }
+        if let Some(file) = sample_usage(&mut docker, now_ms(), &volume_sizes).await {
             if let Err(error) = write_usage(dir, &file) {
                 tracing::warn!(%error, "usage sampling write failed");
             }
@@ -225,7 +290,9 @@ mod tests {
                 state.stats.insert(name.into(), raw(name, 9));
             }
         }
-        let file = sample_usage(&mut docker, 1_700_000_000_000).await.unwrap();
+        let file = sample_usage(&mut docker, 1_700_000_000_000, &BTreeMap::new())
+            .await
+            .unwrap();
         assert_eq!(file.sampled_at_ms, 1_700_000_000_000);
         assert_eq!(file.instances.len(), 1);
         let instance = &file.instances[0];
@@ -235,6 +302,86 @@ mod tests {
         assert_eq!(instance.docker_id, "ofc-a");
         assert_eq!(instance.memory_max_bytes, Some(536870912));
         assert_eq!(instance.cpu_usage_ns, 9);
+    }
+
+    fn volume_labels(tenant: &str, volume_id: &str) -> BTreeMap<String, String> {
+        BTreeMap::from([
+            ("openflare.runner".to_string(), "standalone".to_string()),
+            ("openflare.tenant".to_string(), tenant.to_string()),
+            ("openflare.volume".to_string(), volume_id.to_string()),
+        ])
+    }
+
+    #[tokio::test]
+    async fn attaches_owned_data_volume_sizes() {
+        let mut docker = MockDocker::default();
+        {
+            let mut state = docker.state();
+            let mut c = container("standalone", true, 0);
+            c.body["HostConfig"]["Mounts"] = json!([
+                { "Type": "volume", "Source": "ofv-data", "Target": "/data" },
+                { "Type": "volume", "Source": "ofv-foreign", "Target": "/other" },
+                { "Type": "volume", "Source": "ofv-unsized", "Target": "/u" },
+                { "Type": "bind", "Source": "/host", "Target": "/host" },
+            ]);
+            state.containers.insert("ofc-a".into(), c);
+            state.stats.insert("ofc-a".into(), raw("ofc-a", 1));
+            state
+                .volumes
+                .insert("ofv-data".into(), volume_labels("t1", "vol_data"));
+            state
+                .volumes
+                .insert("ofv-foreign".into(), volume_labels("t2", "vol_foreign"));
+            state
+                .volumes
+                .insert("ofv-unsized".into(), volume_labels("t1", "vol_unsized"));
+            state.volume_sizes.insert("ofv-data".into(), 4096);
+            state.volume_sizes.insert("ofv-foreign".into(), 1);
+        }
+        let sizes = docker.volume_sizes().await.unwrap();
+        let file = sample_usage(&mut docker, 1, &sizes).await.unwrap();
+        assert_eq!(
+            file.instances[0].volumes,
+            vec![VolumeUsage {
+                volume_id: "vol_data".into(),
+                used_bytes: 4096,
+            }]
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_volume_refresh_reports_no_sizes() {
+        let mut docker = MockDocker::default();
+        {
+            let mut state = docker.state();
+            state
+                .volumes
+                .insert("ofv-data".into(), volume_labels("t1", "vol_data"));
+            state.volume_sizes.insert("ofv-data".into(), 4096);
+        }
+        assert_eq!(refresh_volume_sizes(&mut docker).await.len(), 1);
+        docker.state().fail_volume_sizes = true;
+        assert!(refresh_volume_sizes(&mut docker).await.is_empty());
+    }
+
+    #[test]
+    fn parses_system_df_volumes() {
+        let value = json!({
+            "Volumes": [
+                {
+                    "Name": "ofv-data",
+                    "Labels": { "openflare.volume": "vol_data" },
+                    "UsageData": { "Size": 12345, "RefCount": 1 },
+                },
+                { "Name": "unsized", "Labels": null, "UsageData": { "Size": -1, "RefCount": 0 } },
+                { "Name": "no-usage" },
+            ],
+        });
+        let sizes = super::super::docker::parse_volume_sizes(&value);
+        assert_eq!(sizes.len(), 1);
+        assert_eq!(sizes["ofv-data"].used_bytes, 12345);
+        assert_eq!(sizes["ofv-data"].labels["openflare.volume"], "vol_data");
+        assert!(super::super::docker::parse_volume_sizes(&json!({ "Volumes": null })).is_empty());
     }
 
     #[tokio::test]
@@ -247,7 +394,9 @@ mod tests {
                 .insert("ofc-a".into(), container("standalone", true, 0));
             state.stats.insert("ofc-a".into(), raw("ofc-a", 1));
         }
-        let file = sample_usage(&mut docker, 1).await.unwrap();
+        let file = sample_usage(&mut docker, 1, &BTreeMap::new())
+            .await
+            .unwrap();
         assert_eq!(file.instances[0].memory_max_bytes, None);
     }
 
@@ -264,7 +413,9 @@ mod tests {
             }
             state.fail_stats.push("ofc-a".into());
         }
-        let file = sample_usage(&mut docker, 1).await.unwrap();
+        let file = sample_usage(&mut docker, 1, &BTreeMap::new())
+            .await
+            .unwrap();
         assert_eq!(file.instances.len(), 1);
         assert_eq!(file.instances[0].instance, "ofc-b");
     }
@@ -281,7 +432,9 @@ mod tests {
         let mut docker = MockDocker::default();
         docker.state().fail_list = true;
         // run_loop writes only when sample_usage returns Some.
-        assert!(sample_usage(&mut docker, 99).await.is_none());
+        assert!(sample_usage(&mut docker, 99, &BTreeMap::new())
+            .await
+            .is_none());
         assert_eq!(std::fs::read(dir.path().join(USAGE_FILE)).unwrap(), before);
     }
 
@@ -325,6 +478,10 @@ mod tests {
                     net_tx_bytes: 55,
                     blk_read_bytes: 15,
                     blk_write_bytes: 27,
+                    volumes: vec![VolumeUsage {
+                        volume_id: "vol_1".into(),
+                        used_bytes: 2048,
+                    }],
                 },
                 InstanceUsage {
                     tenant_id: "t1".into(),
@@ -338,6 +495,7 @@ mod tests {
                     net_tx_bytes: 0,
                     blk_read_bytes: 0,
                     blk_write_bytes: 0,
+                    volumes: vec![],
                 },
             ],
         };
@@ -357,7 +515,13 @@ mod tests {
       "netRxBytes": 110,
       "netTxBytes": 55,
       "blkReadBytes": 15,
-      "blkWriteBytes": 27
+      "blkWriteBytes": 27,
+      "volumes": [
+        {
+          "volumeId": "vol_1",
+          "usedBytes": 2048
+        }
+      ]
     },
     {
       "tenantId": "t1",
