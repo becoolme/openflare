@@ -33,6 +33,12 @@ pub struct StandaloneConfig {
     /// ships volume backups; claims the `containerVolumeBackup` capability.
     #[serde(default)]
     pub volume_backup: bool,
+    /// Opt-in: execute staged `CONTAINER_VOLUME_RESTORE` prepare/apply ops
+    /// through the runner (`<dir>/volume-restores/`). Only set where the
+    /// runner generation ships restores; the capability is advertised after
+    /// the runner marker appears.
+    #[serde(default)]
+    pub volume_restore: bool,
     /// Opt-in: execute mediated read-only `CONTAINER_EXEC` ops through the
     /// runner (`<dir>/container-exec/`). Only set where the runner generation
     /// ships mediated exec; claims the `containerExec` capability.

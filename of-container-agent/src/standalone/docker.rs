@@ -22,6 +22,20 @@ pub struct Listed {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeInfo {
+    pub labels: BTreeMap<String, String>,
+    pub driver: String,
+}
+
+/// A container Docker reports as using a volume. `running` is Docker's own
+/// state at list time; restore treats any running use as a writer conflict.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VolumeUse {
+    pub name: String,
+    pub running: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Inspected {
     pub running: bool,
     pub exit_code: i64,
@@ -130,6 +144,37 @@ pub trait DockerApi: Send {
     /// Names of runner-owned volumes.
     async fn list_volumes(&mut self) -> io::Result<Vec<String>>;
     async fn put_archive(&mut self, name: &str, path: &str, tar: Vec<u8>) -> io::Result<()>;
+    /// Streaming variant for large restore payload tars. Implementations must
+    /// not require the archive to fit in memory.
+    async fn put_archive_file(
+        &mut self,
+        name: &str,
+        path: &str,
+        tar: &std::path::Path,
+    ) -> io::Result<()> {
+        let _ = (name, path, tar);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "archive file put not supported",
+        ))
+    }
+    /// Detailed volume shape; `Ok(None)` = no such volume.
+    async fn volume_info(&mut self, name: &str) -> io::Result<Option<VolumeInfo>> {
+        let _ = name;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "volume info not supported",
+        ))
+    }
+    /// Containers Docker associates with `volume`, across ownership labels.
+    /// Restore uses this as a writer-exclusion check, never as a cleanup list.
+    async fn volume_containers(&mut self, volume: &str) -> io::Result<Vec<VolumeUse>> {
+        let _ = volume;
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "volume use list not supported",
+        ))
+    }
     /// One stats sample; a missing container is `Ok(None)`.
     async fn stats(&mut self, name: &str) -> io::Result<Option<RawStats>>;
     /// Raw `GET /containers/{name}/logs` body (stdout+stderr, timestamps,
@@ -653,6 +698,10 @@ impl DockerApi for RealDocker {
     }
 
     async fn volume_labels(&mut self, name: &str) -> io::Result<Option<BTreeMap<String, String>>> {
+        Ok(self.volume_info(name).await?.map(|info| info.labels))
+    }
+
+    async fn volume_info(&mut self, name: &str) -> io::Result<Option<VolumeInfo>> {
         let (status, body) = self
             .call("GET", &format!("/volumes/{}", enc(name)), None)
             .await?;
@@ -662,8 +711,14 @@ impl DockerApi for RealDocker {
             _ => return Err(status_error("volume inspect", status)),
         }
         let value = parse(&body, "volume inspect")?;
-        Ok(Some(
-            value
+        if value.get("Name").and_then(Value::as_str) != Some(name) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker volume inspect name mismatch",
+            ));
+        }
+        Ok(Some(VolumeInfo {
+            labels: value
                 .get("Labels")
                 .and_then(Value::as_object)
                 .map(|labels| {
@@ -673,7 +728,97 @@ impl DockerApi for RealDocker {
                         .collect()
                 })
                 .unwrap_or_default(),
-        ))
+            driver: value
+                .get("Driver")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+        }))
+    }
+
+    async fn volume_containers(&mut self, volume: &str) -> io::Result<Vec<VolumeUse>> {
+        let filter = json!({ "volume": [volume] });
+        let path = format!(
+            "/containers/json?all=1&filters={}",
+            percent_encode(filter.to_string().as_bytes())
+        );
+        let (status, body) = self.call("GET", &path, None).await?;
+        if status != 200 {
+            return Err(status_error("volume container list", status));
+        }
+        let value = parse(&body, "volume container list")?;
+        let items = value.as_array().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Docker volume container list was not an array",
+            )
+        })?;
+        let mut out = Vec::new();
+        for item in items {
+            // Newer Docker versions include Mounts in the list response. When
+            // present, re-check the exact volume name client-side; when absent,
+            // keep the filtered row as conservative evidence rather than
+            // accidentally dropping a writer.
+            if let Some(mounts) = item.get("Mounts").and_then(Value::as_array) {
+                let exact = mounts.iter().any(|mount| {
+                    mount.get("Type").and_then(Value::as_str) == Some("volume")
+                        && mount.get("Name").and_then(Value::as_str) == Some(volume)
+                });
+                if !exact {
+                    continue;
+                }
+            }
+            let name = item
+                .get("Names")
+                .and_then(Value::as_array)
+                .and_then(|names| names.first())
+                .and_then(Value::as_str)
+                .map(|name| name.trim_start_matches('/').to_string())
+                .unwrap_or_else(|| {
+                    item.get("Id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .chars()
+                        .take(12)
+                        .collect()
+                });
+            out.push(VolumeUse {
+                name,
+                // Only states that cannot be writing count as idle; running,
+                // restarting, paused, removing or an unknown state may still
+                // write (or resume writing) and must block an apply.
+                running: !matches!(
+                    item.get("State").and_then(Value::as_str),
+                    Some("created" | "exited" | "dead")
+                ),
+            });
+        }
+        Ok(out)
+    }
+
+    async fn put_archive_file(
+        &mut self,
+        name: &str,
+        path: &str,
+        tar: &std::path::Path,
+    ) -> io::Result<()> {
+        let status = self
+            .control
+            .stream_put_file(
+                &format!("/containers/{}/archive?path={}", enc(name), enc(path)),
+                tar,
+                "application/x-tar",
+                // A validated restore tar is plaintext-bounded, not small:
+                // 256 GiB over the local Docker socket can legitimately take
+                // far longer than the backup inspection timeout. Keep the
+                // same six-hour outer bound as restore apply.
+                Duration::from_secs(6 * 3600),
+            )
+            .await?;
+        if status != 200 {
+            return Err(status_error("archive put", status));
+        }
+        Ok(())
     }
 
     async fn archive_to(
@@ -870,6 +1015,10 @@ pub mod mock {
         pub exec_result: Option<ExecOutput>,
         /// Error message for every exec.
         pub exec_error: Option<String>,
+        /// `(argv substring, exit code)` failures for otherwise emulated
+        /// volume-copy commands. The copy is applied partially before the
+        /// nonzero exit, as a real interrupted copy can be.
+        pub exec_exit_failures: Vec<(String, i64)>,
         /// Tar body served by `archive_to`, per (container, path).
         pub archive_out: BTreeMap<(String, String), Vec<u8>>,
         /// Persistent volume tar body used when a mounted container has no
@@ -923,6 +1072,114 @@ pub mod mock {
             state.images.insert(key.to_string());
             Ok(())
         }
+    }
+
+    fn mount_source(body: &Value, target: &str) -> Option<String> {
+        body["HostConfig"]["Mounts"]
+            .as_array()?
+            .iter()
+            .find(|mount| {
+                mount["Type"].as_str() == Some("volume") && mount["Target"].as_str() == Some(target)
+            })?
+            .get("Source")?
+            .as_str()
+            .map(str::to_string)
+    }
+
+    fn empty_exec(exit_code: i64, stdout: Vec<u8>, stderr: Vec<u8>) -> ExecOutput {
+        ExecOutput {
+            exit_code,
+            stdout_bytes: stdout.len() as u64,
+            stderr_bytes: stderr.len() as u64,
+            stdout,
+            stderr,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    /// Emulate just the fixed volume-copy shell commands the restore helper
+    /// issues. Volume bytes remain opaque tar bytes in `volume_data`; what is
+    /// tested here is copy direction, clearing, partial failure and rollback.
+    fn emulate_volume_command(
+        state: &mut MockState,
+        name: &str,
+        argv: &[String],
+    ) -> Option<ExecOutput> {
+        let body = state.containers.get(name)?.body.clone();
+        let volume_at = |path: &str| mount_source(&body, path);
+        let text = argv.join(" ");
+        let injected = state
+            .exec_exit_failures
+            .iter()
+            .find(|(needle, _)| text.contains(needle))
+            .cloned();
+        let command = if argv.len() > 2 && argv[0] == "timeout" {
+            &argv[2..]
+        } else {
+            argv
+        };
+
+        if command
+            == [
+                "find",
+                "/dst",
+                "-mindepth",
+                "1",
+                "-maxdepth",
+                "1",
+                "-exec",
+                "rm",
+                "-rf",
+                "{}",
+                "+",
+            ]
+        {
+            if let Some(dst) = volume_at("/dst") {
+                state.volume_data.insert(dst, Vec::new());
+            }
+            return injected
+                .map(|(_, code)| empty_exec(code, Vec::new(), b"clear failed".to_vec()))
+                .or_else(|| Some(empty_exec(0, Vec::new(), Vec::new())));
+        }
+        if command == ["sh", "-c", "ls -A /dst 2>/dev/null | head -n 1"] {
+            let empty = volume_at("/dst")
+                .and_then(|dst| state.volume_data.get(&dst).cloned())
+                .is_none_or(|data| data.is_empty());
+            let stdout = if empty { Vec::new() } else { b"x\n".to_vec() };
+            return Some(empty_exec(0, stdout, Vec::new()));
+        }
+        let copy = if command.len() == 4 && command[0] == "cp" && command[1] == "-a" {
+            let from = command[2].strip_suffix("/.")?;
+            let to = command[3].strip_suffix('/')?;
+            Some((from.to_string(), to.to_string()))
+        } else {
+            None
+        };
+        if let Some((from, to)) = copy {
+            let from_volume = volume_at(&from)?;
+            let to_volume = volume_at(&to)?;
+            if let Some((_, code)) = injected {
+                let source = state
+                    .volume_data
+                    .get(&from_volume)
+                    .cloned()
+                    .unwrap_or_default();
+                let partial_len = source.len() / 2;
+                state
+                    .volume_data
+                    .insert(to_volume, source[..partial_len].to_vec());
+                return Some(empty_exec(code, Vec::new(), b"copy failed".to_vec()));
+            }
+            let data = state
+                .volume_data
+                .get(&from_volume)
+                .cloned()
+                .unwrap_or_default();
+            state.volume_data.insert(to_volume, data);
+            return Some(empty_exec(0, Vec::new(), Vec::new()));
+        }
+        None
     }
 
     #[async_trait]
@@ -1098,6 +1355,55 @@ pub mod mock {
         ) -> io::Result<Option<BTreeMap<String, String>>> {
             Ok(self.state().volumes.get(name).cloned())
         }
+        async fn volume_info(&mut self, name: &str) -> io::Result<Option<VolumeInfo>> {
+            Ok(self.state().volumes.get(name).map(|labels| VolumeInfo {
+                labels: labels.clone(),
+                driver: "local".into(),
+            }))
+        }
+
+        async fn volume_containers(&mut self, volume: &str) -> io::Result<Vec<VolumeUse>> {
+            Ok(self
+                .state()
+                .containers
+                .iter()
+                .filter(|(_, container)| {
+                    container.body["HostConfig"]["Mounts"]
+                        .as_array()
+                        .is_some_and(|mounts| {
+                            mounts.iter().any(|mount| {
+                                mount["Type"].as_str() == Some("volume")
+                                    && mount["Source"].as_str() == Some(volume)
+                            })
+                        })
+                })
+                .map(|(name, container)| VolumeUse {
+                    name: name.clone(),
+                    running: container.running,
+                })
+                .collect())
+        }
+
+        async fn put_archive_file(
+            &mut self,
+            name: &str,
+            path: &str,
+            tar: &std::path::Path,
+        ) -> io::Result<()> {
+            self.log(format!("archive-file {name} {path}"));
+            let bytes = std::fs::read(tar)?;
+            let mut state = self.state();
+            let container = state
+                .containers
+                .get_mut(name)
+                .ok_or_else(|| io::Error::other("no such container"))?;
+            container.archives.push((path.to_string(), bytes.clone()));
+            if let Some(source) = mount_source(&container.body, path) {
+                state.volume_data.insert(source, bytes);
+            }
+            Ok(())
+        }
+
         async fn archive_to(
             &mut self,
             name: &str,
@@ -1177,6 +1483,9 @@ pub mod mock {
             state.execs.push((name.to_string(), argv.to_vec()));
             if let Some(error) = state.exec_error.clone() {
                 return Err(io::Error::other(error));
+            }
+            if let Some(output) = emulate_volume_command(&mut state, name, argv) {
+                return Ok(Some(output));
             }
             Ok(Some(state.exec_result.clone().unwrap_or(ExecOutput {
                 exit_code: 0,

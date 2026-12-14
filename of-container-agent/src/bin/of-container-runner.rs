@@ -18,7 +18,8 @@ const USAGE: &str = "usage: of-container-runner --assignment-dir DIR --render-in
   [--runtime runsc|runc (default runsc)] [--allow-runc-single-owner]
   [--socket-gid GID] [--subnet-pool CIDR (default 10.200.0.0/16)]
   [--dns IPV4]... [--gateway-map-dir DIR]
-  [--public-tcp-dir DIR] [--public-tcp-status-file PATH] [--enforce-disk-quota] [--reconcile-interval-secs N]
+  [--public-tcp-dir DIR] [--public-tcp-status-file PATH] [--restore-identity-dir DIR]
+  [--enforce-disk-quota] [--reconcile-interval-secs N]
   [--host-rollout-concurrency N (default 4)] [--volume-stop-grace-secs N (default 60)]
   [--stop-grace-secs N (default 60)]
   [--no-firewall (development only)]";
@@ -41,6 +42,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut gateway_map_dir: Option<PathBuf> = None;
     let mut public_tcp_dir: Option<PathBuf> = None;
     let mut public_tcp_status_file: Option<PathBuf> = None;
+    let mut restore_identity_dir: Option<PathBuf> = None;
     let mut enforce_disk_quota = false;
     let mut manage_firewall = true;
     let mut reconcile_interval = Duration::from_secs(2);
@@ -79,6 +81,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "--gateway-map-dir" => gateway_map_dir = Some(value()?.into()),
             "--public-tcp-dir" => public_tcp_dir = Some(value()?.into()),
             "--public-tcp-status-file" => public_tcp_status_file = Some(value()?.into()),
+            "--restore-identity-dir" => restore_identity_dir = Some(value()?.into()),
             "--enforce-disk-quota" => enforce_disk_quota = true,
             "--no-firewall" => manage_firewall = false,
             "--reconcile-interval-secs" => {
@@ -143,6 +146,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
         gateway_map_dir,
         public_tcp_dir,
         public_tcp_status_file,
+        restore_identity_dir,
         default_start_grace: Duration::from_secs(5),
     };
     config.validate()?;
@@ -279,6 +283,27 @@ mod tests {
         assert!(parse_args(&args(&["--volume-stop-grace-secs", "3601"])).is_err());
         assert!(parse_args(&args(&["--stop-grace-secs", "0"])).is_err());
         assert!(parse_args(&args(&["--stop-grace-secs", "3601"])).is_err());
+    }
+
+    #[test]
+    fn restore_identity_dir_is_optional_absolute_and_must_exist() {
+        let Ok(Parsed::Run(config)) = parse_args(&args(&[])) else {
+            panic!("parse failed");
+        };
+        assert_eq!(config.restore_identity_dir, None);
+        assert!(parse_args(&args(&["--restore-identity-dir", "ids"])).is_err());
+        assert!(parse_args(&args(&[
+            "--restore-identity-dir",
+            "/definitely/missing/ids"
+        ]))
+        .is_err());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().to_string_lossy().into_owned();
+        let Ok(Parsed::Run(config)) = parse_args(&args(&["--restore-identity-dir", &path])) else {
+            panic!("parse failed");
+        };
+        assert_eq!(config.restore_identity_dir, Some(tmp.path().to_path_buf()));
     }
 
     #[test]

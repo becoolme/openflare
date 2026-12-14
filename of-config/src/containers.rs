@@ -60,6 +60,16 @@ pub fn normalized_image_identity(reference: &str) -> Option<(String, &str)> {
         return None;
     }
     let (repository, digest) = reference.rsplit_once('@')?;
+    // A tag belongs to the final path component. Strip it before registry
+    // detection; otherwise the colon in docker.io shorthand such as
+    // `alpine:3.22@sha256:...` looks like a registry port and the image can
+    // never match Docker's tagless `RepoDigests` entry.
+    let repository = match repository.rfind(':') {
+        Some(colon) if repository.rfind('/').is_none_or(|slash| colon > slash) => {
+            &repository[..colon]
+        }
+        _ => repository,
+    };
     let mut parts = repository.split('/');
     let first = parts.next()?;
     let (registry, path) = if first.contains('.') || first.contains(':') || first == "localhost" {
@@ -116,6 +126,16 @@ mod tests {
                 normalized_image_identity(&equivalent)
             );
         }
+        let tagged = format!("alpine:3.22@{digest}");
+        assert_eq!(
+            normalized_image_identity(&tagged),
+            normalized_image_identity(&format!("docker.io/library/alpine@{digest}"))
+        );
+        let tagged_with_registry = format!("example.test:5000/ns/image:1.0@{digest}");
+        assert_eq!(
+            normalized_image_identity(&tagged_with_registry),
+            normalized_image_identity(&format!("example.test:5000/ns/image@{digest}"))
+        );
         for different in [
             format!("other/nginx@{digest}"),
             format!("evil.example/library/nginx@{digest}"),

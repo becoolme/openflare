@@ -699,6 +699,26 @@ fn note_volume_backup_acked(
     }
 }
 
+fn note_volume_restore_receipt(
+    volume_restore_exec: Option<&crate::volume_restore::VolumeRestoreExecutor>,
+    op: &CellOp,
+) {
+    if crate::volume_restore::is_volume_restore_kind(&op.kind) {
+        if let Some(exec) = volume_restore_exec {
+            exec.receipt_persisted(&op.id);
+        }
+    }
+}
+
+fn note_volume_restore_acked(
+    volume_restore_exec: Option<&crate::volume_restore::VolumeRestoreExecutor>,
+    op_id: &str,
+) {
+    if let Some(exec) = volume_restore_exec {
+        exec.receipt_acked(op_id);
+    }
+}
+
 pub async fn wfops_tick(
     source: &HttpCellOpsSource,
     sink: &HttpCellOpsAckSink,
@@ -714,6 +734,7 @@ pub async fn wfops_tick(
     cronrun_exec: Option<&crate::cronrun::CronRunExecutor>,
     browser_run_exec: Option<&crate::browserops::BrowserRunExecutor>,
     volume_backup_exec: Option<&crate::volume_backup::VolumeBackupExecutor>,
+    volume_restore_exec: Option<&crate::volume_restore::VolumeRestoreExecutor>,
     container_exec_exec: Option<&crate::container_exec::ContainerExecExecutor>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
@@ -726,6 +747,9 @@ pub async fn wfops_tick(
     // (short poll outage or expiry). Maintain them before the fetch so even
     // an empty page reaps expired tasks and frees their permits.
     if let Some(exec) = volume_backup_exec {
+        exec.reap().await;
+    }
+    if let Some(exec) = volume_restore_exec {
         exec.reap().await;
     }
     let ops = source.fetch(limit).await?;
@@ -745,6 +769,7 @@ pub async fn wfops_tick(
             // replay is also the cleanup point after a crash in the narrow
             // journal-to-cleanup window.
             note_volume_backup_receipt(volume_backup_exec, op);
+            note_volume_restore_receipt(volume_restore_exec, op);
             CellOpAck {
                 seq: op.seq,
                 status: match rec.status.as_str() {
@@ -879,6 +904,19 @@ pub async fn wfops_tick(
                     },
                     None => continue,
                 },
+                // CONTAINER_VOLUME_RESTORE: prepare downloads happen in a
+                // bounded background task and both phases hand off to the
+                // co-located runner. `Defer` until a terminal runner/download
+                // outcome exists; never let the workflow fallback consume it.
+                k if crate::volume_restore::is_volume_restore_kind(k) => {
+                    match volume_restore_exec {
+                        Some(x) => match x.execute(op).await {
+                            crate::volume_restore::VolumeRestoreExecution::Terminal(a) => a,
+                            crate::volume_restore::VolumeRestoreExecution::Defer => continue,
+                        },
+                        None => continue,
+                    }
+                }
                 k if crate::container_exec::is_container_exec_kind(k) => {
                     match container_exec_exec {
                         Some(x) => match x.execute(op).await {
@@ -912,6 +950,7 @@ pub async fn wfops_tick(
             // in-memory outcome stays until the ack lands or the op expires.
             // Deferred ops never reach this line.
             note_volume_backup_receipt(volume_backup_exec, op);
+            note_volume_restore_receipt(volume_restore_exec, op);
             ack
         };
         acks.push(ack);
@@ -930,6 +969,7 @@ pub async fn wfops_tick(
             for id in &done_ids[range] {
                 seen.insert(id.clone(), ());
                 note_volume_backup_acked(volume_backup_exec, id);
+                note_volume_restore_acked(volume_restore_exec, id);
             }
         }
         while seen.len() > crate::execset::SEEN_CAP {
@@ -1103,6 +1143,7 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            None,
             None,
             None,
             None,
