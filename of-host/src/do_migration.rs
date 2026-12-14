@@ -74,6 +74,23 @@ pub struct MigrationOutcome {
     pub freeze_ms: u64,
 }
 
+/// Staging dir for one migration snapshot attempt. `seq` is
+/// wall-clock milliseconds, so two concurrent drives for the same
+/// class can land in the same millisecond — the stage name must
+/// therefore carry a process-unique counter (and pid, in case the
+/// tmp root is ever shared across processes), mirroring
+/// `do_snapshot::upload_snapshot`. Without it the drives share one
+/// stage dir and each `remove_dir_all` deletes the other's files
+/// mid-snapshot/upload.
+fn migration_stage_path(tmp_root: &Path, class_key: &str, seq: u64) -> PathBuf {
+    static STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let stage_n = STAGE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tmp_root.join(format!(
+        "mig-{class_key}-{seq}-{}-{stage_n}",
+        std::process::id()
+    ))
+}
+
 /// Source-side frozen-migration driver.
 pub struct Migrator {
     pub store: Arc<dyn ObjectStore>,
@@ -149,7 +166,7 @@ impl Migrator {
         seq: u64,
         kind: crate::do_placement_store::SnapKind,
     ) -> Result<SnapRef, MigError> {
-        let stage = self.tmp_root.join(format!("mig-{}-{seq}", scope.class_key));
+        let stage = migration_stage_path(&self.tmp_root, &scope.class_key, seq);
         let _ = std::fs::remove_dir_all(&stage);
         // `catch_unwind` so the stage cleanup below also runs when
         // the staged drive panics (round-2 review) — the panic then
@@ -944,6 +961,14 @@ pub mod admin {
                 Json(serde_json::json!({"error":"idempotency key mismatch"})),
             );
         }
+        // Claim the idempotency key BEFORE driving: check-and-insert
+        // under one lock hold, so a concurrent retry with the same
+        // key (e.g. the controller retrying while this drive is
+        // blocked in snapshot upload) sees the in-flight marker and
+        // returns duplicate instead of driving a second fence /
+        // snapshot / rollback against the same class. Every exit
+        // below that does not complete successfully removes the
+        // marker again, so a sequential retry can re-drive.
         {
             let mut seen = st.seen.lock().unwrap();
             if seen.contains_key(&idem) {
@@ -955,10 +980,14 @@ pub mod admin {
             if seen.len() > 4096 {
                 seen.clear();
             }
+            seen.insert(idem.clone(), ());
         }
         let scope = match resolve_scope(&st, &req.tenant_id, &req.worker_id, &req.unique_key) {
             Ok(s) => s,
-            Err((code, body)) => return (code, Json(body)),
+            Err((code, body)) => {
+                st.seen.lock().unwrap().remove(&idem);
+                return (code, Json(body));
+            }
         };
         // P3c-2-r1 standalone semantics: there is no remote target
         // cell in a single-host deployment, so the reservation is
@@ -971,10 +1000,11 @@ pub mod admin {
         let rt = match st.registry.get(&req.tenant_id) {
             Some(rt) => rt,
             None => {
+                st.seen.lock().unwrap().remove(&idem);
                 return (
                     StatusCode::NOT_FOUND,
                     Json(serde_json::json!({"error":"unknown tenant"})),
-                )
+                );
             }
         };
         let reserved_for = match &req.reserved_for {
@@ -982,10 +1012,11 @@ pub mod admin {
             // a mistyped target id would otherwise fence the class
             // for a reservation nobody can take.
             Some(s) if !valid_id(s) => {
+                st.seen.lock().unwrap().remove(&idem);
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({"error":"reservedFor shape"})),
-                )
+                );
             }
             Some(s) => s.clone(),
             None => format!("{}:mig", st.migrator.placement.holder()),
@@ -1030,8 +1061,9 @@ pub mod admin {
         };
         match result {
             Ok(out) => {
+                // The claim from before the drive becomes the
+                // completed marker — replays stay no-ops.
                 crate::metrics::registry().observe("of_do_migration_duration_seconds", &[], secs);
-                st.seen.lock().unwrap().insert(idem, ());
                 (
                     StatusCode::OK,
                     Json(serde_json::json!({
@@ -1043,6 +1075,9 @@ pub mod admin {
                 )
             }
             Err(e) => {
+                // Release the claim so a sequential retry with the
+                // same key can re-drive the migration.
+                st.seen.lock().unwrap().remove(&idem);
                 let stage = match &e {
                     MigError::Timeout(s) => *s,
                     MigError::Placement(_) => "fence",
@@ -1062,6 +1097,31 @@ pub mod admin {
                     })),
                 )
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two attempts for the same class in the same millisecond share
+    /// `seq` — their staging dirs must still differ, or each drive's
+    /// `remove_dir_all` deletes the other's staged files.
+    #[test]
+    fn migration_stage_paths_are_unique_per_attempt() {
+        let root = Path::new("/tmp/of-mig-stage-test");
+        let class_key = "a".repeat(64);
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..128 {
+            let p = migration_stage_path(root, &class_key, 1_700_000_000_000);
+            assert!(seen.insert(p.clone()), "stage path collision: {p:?}");
+            let name = p.file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.starts_with(&format!("mig-{class_key}-1700000000000-")),
+                "stage name keeps class/seq prefix: {name}"
+            );
+            assert_eq!(p.parent(), Some(root));
         }
     }
 }
