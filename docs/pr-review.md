@@ -30,7 +30,8 @@ apply.
 3. Fix the most blocked PRs first: merge conflicts, then failing required
    checks. One or two per round is enough; finish them properly.
 4. Review every PR you will merge (see below), then enqueue the green ones in
-   ascending PR number.
+   ascending PR number, or batch them (see "Batching") when the backlog is
+   large.
 5. Report in a few lines: what you fixed, what you enqueued or merged, and
    what is still blocked and why.
 
@@ -107,3 +108,34 @@ Run the checks CI runs for the touched area, with the same flags:
 - To push a fix to a PR that is already enqueued, dequeue it first, then
   re-review and enqueue the new head after CI passes.
 - Respect stacked PRs and the merge order stated in `Notes`.
+
+## Batching
+
+The merge queue runs full CI for every entry, and all repositories share one
+pool of runners (GitHub Free: 20 concurrent jobs; one Control CI run is about
+50 runner-minutes). When more than about 10 PRs are ready, or the queue lands
+PRs more slowly than they arrive, merge reviewed PRs through a batch PR
+instead of enqueueing each one.
+
+- Candidates: PRs reviewed at their current head, with no open blocker and
+  no failing required check. Keep these out of batches and merge them alone:
+  `OPENFLARE_CONTRACT_REV` bumps, schema or data migrations, release and CI
+  changes, and anything you would want to revert on its own.
+- Build: branch `train/<name>` from `origin/main`, then
+  `git merge --no-ff <head sha>` each PR in ascending number. A PR that
+  conflicts with another PR in the batch goes to a later batch; do not
+  resolve cross-PR conflicts inside the batch.
+- Size: three to eight PRs. Fewer when the changes are risky, because a red
+  batch has to be bisected.
+- Title `chore: batch-merge N reviewed fixes (#a, #b, ...)`. The body lists
+  every included PR and repeats each original `Closes #N`, so the issues
+  close when the batch lands.
+- Before enqueueing the batch, dequeue the included PRs and stop any watcher
+  that would enqueue them.
+- Several batches may be in flight only if each one merges cleanly on top of
+  main plus every earlier batch that has not landed (chain
+  `git merge-tree`).
+- If batch CI fails, find the PR that broke it, drop it, rebuild the batch
+  and fix that PR on its own branch. Do not patch PRs inside the batch.
+- After the batch lands, close any included PR that GitHub did not mark as
+  merged, with a comment linking the batch PR.
