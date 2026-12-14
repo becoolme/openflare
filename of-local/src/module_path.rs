@@ -4,11 +4,11 @@
 //! lives under that framework build root (Nitro `.output`, OpenNext
 //! `.open-next`). The bundler and every filesystem fallback must apply
 //! the same policy: scan exclusions are a security boundary, not just a
-//! size optimization. These helpers are lexical - callers still own
+//! size optimization. These helpers are lexical; callers still own
 //! canonicalization, containment and symlink checks.
 
 /// Dot-directories never scanned, even under a [`dot_roots_for_main`] subtree.
-pub(crate) const NEVER_SCANNED_DOT_DIRS: &[&str] = &[".git", ".of", ".of"];
+pub(crate) const NEVER_SCANNED_DOT_DIRS: &[&str] = &[".git", ".of"];
 
 /// `.`-prefixed directory subtrees the module scan must enter because
 /// `main` explicitly lives inside one. The root is the OUTERMOST dot

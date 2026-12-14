@@ -335,7 +335,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
             .any(|g| glob::glob_match(g, eval) || glob::glob_match(g, rel))
     };
     let rule = Arc::new(is_rule);
-    let external = IsExternal::Fn(Some(Arc::new(move |spec, importer, _resolved| {
+    let external = IsExternal::Fn(Some(Arc::new(move |spec, importer, is_resolved| {
         let spec = spec.to_string();
         let importer = importer.map(|s| s.to_string());
         let tr = tr.clone();
@@ -349,8 +349,17 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
                 return Ok(false);
             }
             // Rule-typed file? Resolve the specifier to a project-rel
-            // path, then let the caller's rule table decide.
-            let resolved = if spec.starts_with("./") || spec.starts_with("../") {
+            // path, then let the caller's rule table decide. Rolldown
+            // calls this hook again after resolution with the absolute
+            // id; handle that spelling explicitly because package
+            // exports or symlinks can make it differ from the source
+            // specifier.
+            let spec_path = Path::new(&spec);
+            let resolved = if spec_path.is_absolute() {
+                // Before resolution an absolute specifier already names
+                // the file; after resolution this is the resolved id.
+                (is_resolved || spec_path.is_file()).then(|| spec_path.to_path_buf())
+            } else if spec.starts_with("./") || spec.starts_with("../") {
                 importer
                     .as_deref()
                     .map(Path::new)
@@ -1088,6 +1097,40 @@ mod tests {
             "{:?}",
             b.externals
         );
+    }
+
+    #[test]
+    fn resolved_hidden_package_module_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = dir.path().join("node_modules/pkg");
+        fs::create_dir_all(pkg.join(".of")).unwrap();
+        fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"pkg","exports":{".":"./.of/index.js"}}"#,
+        )
+        .unwrap();
+        fs::write(pkg.join(".of/index.js"), "export default 'hidden';\n").unwrap();
+        fs::write(
+            dir.path().join("index.js"),
+            "import hidden from 'pkg';\nexport default { fetch() { return new Response(hidden) } };",
+        )
+        .unwrap();
+        let spec = BundleSpec {
+            root: dir.path().to_string_lossy().into_owned(),
+            entry: "index.js".into(),
+            main_dir: "".into(),
+            rule_prefix: String::new(),
+            rule_globs: Vec::new(),
+            opts: BundleOptsSpec::default(),
+        };
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(run(&spec))
+            .err()
+            .expect("a resolver-hidden module must fail closed");
+        assert!(err.contains("hidden module path"), "{err}");
     }
 
     #[test]

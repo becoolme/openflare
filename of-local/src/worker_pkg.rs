@@ -3333,7 +3333,7 @@ fn valid_module_rel(rel: &str, dot_roots: &[String]) -> bool {
     {
         return false;
     }
-    if comps.iter().any(|c| *c == "node_modules") {
+    if comps.contains(&"node_modules") {
         return false;
     }
     if !dot_file_path_allowed(rel, dot_roots) {
