@@ -956,12 +956,45 @@ impl ManifestDoPlacement {
         scope: &PlacementScope,
         at_epoch: u64,
     ) -> Result<(), PlacementError> {
+        self.release_reservation_inner(scope, at_epoch, None)
+            .map(|_| ())
+    }
+
+    /// Guarded release (issue #886): like [`Self::release_reservation`]
+    /// but clears the reservation only when the record is STILL the
+    /// dead-marker at `at_epoch` reserved for `reserved_for` — the
+    /// check is inside the CAS loop, so a concurrent re-fence to a
+    /// different target, or a foreign takeover at epoch+1, can never
+    /// be released by a stale rollback. Returns `true` only when
+    /// this call cleared the reservation; `false` means the record
+    /// was left untouched (moved on, live-held, never reserved, or
+    /// reserved for someone else).
+    pub fn release_reservation_for(
+        &self,
+        scope: &PlacementScope,
+        at_epoch: u64,
+        reserved_for: &str,
+    ) -> Result<bool, PlacementError> {
+        self.release_reservation_inner(scope, at_epoch, Some(reserved_for))
+    }
+
+    fn release_reservation_inner(
+        &self,
+        scope: &PlacementScope,
+        at_epoch: u64,
+        expected_reserved_for: Option<&str>,
+    ) -> Result<bool, PlacementError> {
         for _ in 0..self.retries {
             let Some((mut rec, etag)) = self.get(scope)? else {
-                return Ok(());
+                return Ok(false);
             };
             if rec.epoch != at_epoch || !rec.holder.is_empty() || rec.reserved_for.is_none() {
-                return Ok(()); // moved on / never reserved — nothing to do
+                return Ok(false); // moved on / never reserved — nothing to do
+            }
+            if expected_reserved_for
+                .is_some_and(|t| rec.reserved_for.as_deref() != Some(t))
+            {
+                return Ok(false); // another drive's reservation — untouched
             }
             rec.reserved_for = None;
             rec.reserve_until_ms = 0;
@@ -973,7 +1006,7 @@ impl ManifestDoPlacement {
                 &etag,
                 &body,
             )) {
-                Ok(_) => return Ok(()),
+                Ok(_) => return Ok(true),
                 Err(StoreError::PreconditionFailed) => continue,
                 Err(e) => return Err(PlacementError::Store(io(e))),
             }
