@@ -144,8 +144,8 @@ pub struct PersistenceConfig {
     /// Snapshot byte cap (T36b): databases over it recover via the segment chain (cost grows linearly with chain length).
     /// Defaults to the D1 per-database ceiling (10 GiB, `maxPageCount` at 4096-byte pages), so a database
     /// that is legal for D1 can always checkpoint. Both backends stream the upload (fs copy, S3 multipart)
-    /// and the S3 download is bounded per read plus by a capped size-scaled overall deadline rather
-    /// than one per-request timeout, so the cap bounds stored bytes and throughput, not process memory.
+    /// and the S3 download is bounded per read plus by a size-scaled overall deadline rather than one
+    /// per-request timeout, so the cap bounds stored bytes and throughput, not process memory.
     #[serde(default = "default_snapshot_max_bytes")]
     pub snapshot_max_bytes: u64,
     /// MIG-9: total startup self-check retry budget (ms). A transiently not-ready peer (R2/DNS/
@@ -400,7 +400,7 @@ pub struct S3Persistence {
     #[serde(default = "default_conditional_writes")]
     pub conditional_writes: bool,
     /// Request timeout (ms). Streaming snapshot downloads apply it per read
-    /// (an idle timeout) and use a capped size-scaled overall deadline, so a large
+    /// (an idle timeout) and use a size-scaled overall deadline, so a large
     /// restore may take longer overall; multipart completion uses a longer
     /// multiple of it to finalize large objects.
     #[serde(default = "default_s3_timeout_ms")]

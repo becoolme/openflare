@@ -1299,7 +1299,10 @@ fn get_to_file_overall_deadline_stops_unlengthed_byte_dripping() {
         "the unlengthed drip must stop at the fallback deadline, took {:?}",
         started.elapsed()
     );
-    assert!(!dst.exists());
+    assert!(
+        !dst.exists(),
+        "a failed unlengthed download must remove its partial destination"
+    );
 }
 
 /// A body that ends before its declared Content-Length is a failed download,
