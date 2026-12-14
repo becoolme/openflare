@@ -407,6 +407,61 @@ fn move_class_dir_no_local_source() {
     assert!(!dst.exists(), "must not fabricate an empty dst dir");
 }
 
+#[test]
+fn move_class_dir_rejects_non_component_source_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("do");
+    let attacker = root.join("t-attacker");
+    let victim = root.join("t-victim");
+    std::fs::create_dir_all(&attacker).unwrap();
+    let key = key64(b'a');
+    seed_class_dir(&victim, "w1", &key);
+    let victim_dir = victim.join("w1").join(&key);
+    let dst = attacker.join("w2").join(&key);
+
+    let result = of_host::do_transfer::move_class_dir(&attacker, "../t-victim/w1", &key, &dst);
+    assert!(
+        matches!(
+            &result,
+            Err(of_host::do_transfer::HandoffError::Io(error))
+                if error.kind() == std::io::ErrorKind::InvalidInput
+        ),
+        "non-component source worker must fail closed: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read(victim_dir.join("payload.bin")).unwrap(),
+        b"sqlite-payload"
+    );
+    assert!(!attacker.join("w2").exists());
+    assert!(!dst.exists());
+}
+
+#[test]
+fn quarantine_src_rejects_non_component_source_worker() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("do");
+    let attacker = root.join("t-attacker");
+    let victim = root.join("t-victim");
+    std::fs::create_dir_all(&attacker).unwrap();
+    let key = key64(b'a');
+    seed_class_dir(&victim, "w1", &key);
+    let victim_worker = victim.join("w1");
+
+    let result = of_host::do_transfer::quarantine_src(&attacker, "../t-victim/w1", &key);
+    assert_eq!(
+        result.as_ref().map_err(|error| error.kind()),
+        Err(std::io::ErrorKind::InvalidInput),
+        "non-component source worker must fail closed"
+    );
+    assert_eq!(
+        std::fs::read(victim_worker.join(&key).join("payload.bin")).unwrap(),
+        b"sqlite-payload"
+    );
+    assert!(!victim_worker
+        .join(format!("{key}.xfer-quarantine"))
+        .exists());
+}
+
 // ---------- supervisor-level ----------
 
 /// Same-cell: the dst spec carries the lineage marker and the source

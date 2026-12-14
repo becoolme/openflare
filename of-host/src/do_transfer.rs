@@ -212,6 +212,16 @@ impl std::fmt::Display for HandoffError {
 }
 impl std::error::Error for HandoffError {}
 
+fn validate_src_worker(src_worker: &str) -> std::io::Result<()> {
+    if crate::wf_delete::is_single_component(src_worker) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::InvalidInput,
+        "transfer source worker id is not a single path component",
+    ))
+}
+
 /// Move `<tenant_dir>/<src_worker>/<class_key>` → `dst_dir`
 /// (`<tenant_dir>/<dst_worker>/<class_key>`) including the sibling
 /// epoch files. Caller MUST hold the destination's placement lease —
@@ -230,6 +240,7 @@ pub fn move_class_dir(
     class_key: &str,
     dst_dir: &Path,
 ) -> Result<HandoffMove, HandoffError> {
+    validate_src_worker(src_worker).map_err(HandoffError::Io)?;
     let src_dir = tenant_dir.join(src_worker).join(class_key);
     if !src_dir.is_dir() {
         return Ok(HandoffMove::NoLocalSource);
@@ -446,6 +457,7 @@ pub fn quarantine_src(
     src_worker: &str,
     class_key: &str,
 ) -> Result<(), std::io::Error> {
+    validate_src_worker(src_worker)?;
     let src_dir = tenant_dir.join(src_worker).join(class_key);
     let src_worker_dir = tenant_dir.join(src_worker);
     let siblings: Vec<PathBuf> = sibling_paths(&src_worker_dir, class_key)

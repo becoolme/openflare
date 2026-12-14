@@ -1407,6 +1407,7 @@ impl Assembler {
         // dir's parent (a `..` worker would chown the shared storage
         // root to this tenant's uid).
         ensure_storage_worker_ids_are_path_components(&worker_classes)?;
+        let transfer_sources = validated_transfer_sources(tenant)?;
         let root = self.do_storage_root.clone().ok_or_else(|| {
             AssembleError::Io(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -1414,7 +1415,6 @@ impl Assembler {
             ))
         })?;
         let tenant_dir = root.join(of_securefs::segment_encode(&tenant.tenant_id));
-        let mut transfer_sources = std::collections::BTreeMap::new();
         for worker_id in worker_classes.keys() {
             // Validated as one normal path component by
             // `ensure_storage_worker_ids_are_path_components` above
@@ -1431,16 +1431,6 @@ impl Assembler {
                     worker = worker_id,
                     "do storage dir created"
                 );
-            }
-        }
-        for worker in &tenant.workers {
-            for c in &worker.durable_object_classes {
-                if let Some(src) = &c.from_worker_id {
-                    transfer_sources.insert(
-                        (worker.worker_id.clone(), c.unique_key.clone()),
-                        src.clone(),
-                    );
-                }
             }
         }
         Ok(Some(crate::spec::DoStorageSpec {
@@ -1473,6 +1463,42 @@ fn ensure_storage_worker_ids_are_path_components(
         }
     }
     Ok(())
+}
+
+fn ensure_transfer_source_worker_ids_are_path_components(
+    tenant: &TenantDesired,
+) -> Result<(), AssembleError> {
+    for worker in &tenant.workers {
+        for class in &worker.durable_object_classes {
+            if let Some(src) = &class.from_worker_id {
+                if !crate::wf_delete::is_single_component(src) {
+                    return Err(AssembleError::Io(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "durable object transfer source worker id is not a single path component",
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validated_transfer_sources(
+    tenant: &TenantDesired,
+) -> Result<BTreeMap<(String, String), String>, AssembleError> {
+    ensure_transfer_source_worker_ids_are_path_components(tenant)?;
+    let mut transfer_sources = BTreeMap::new();
+    for worker in &tenant.workers {
+        for class in &worker.durable_object_classes {
+            if let Some(src) = &class.from_worker_id {
+                transfer_sources.insert(
+                    (worker.worker_id.clone(), class.unique_key.clone()),
+                    src.clone(),
+                );
+            }
+        }
+    }
+    Ok(transfer_sources)
 }
 
 /// W1-r4 + issue #452: EVERY DO namespace's storage owner — user
@@ -1572,6 +1598,7 @@ fn stub_do_storage(
     // spec feeds the supervisor's placement/stat path joins, so a
     // non-component storage-owner id must never reach it either.
     ensure_storage_worker_ids_are_path_components(&worker_classes)?;
+    ensure_transfer_source_worker_ids_are_path_components(tenant)?;
     Ok(Some(crate::spec::DoStorageSpec {
         tenant_dir: std::path::PathBuf::from("do"),
         worker_classes,

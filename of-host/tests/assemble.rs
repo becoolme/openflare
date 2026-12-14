@@ -627,6 +627,114 @@ fn stub_dotdot_workflow_worker_fails_assembly() {
 }
 
 #[test]
+fn capnp_transfer_source_worker_id_is_validated_before_assembly() {
+    let fx = Fixture::new();
+    let source = Arc::new(MemoryBundleSource::default());
+    let cache = Arc::new(BundleCache::new(fx.dir.path().join("cache")));
+    let bundle = of_config::VersionBundle::from_pack(&serde_json::json!({
+        "mainModule": "main.js",
+        "modules": { "main.js": "export default { fetch() { return new Response('ok') } }" },
+        "compatibilityDate": "2024-04-03",
+    }))
+    .unwrap();
+    source.insert_aliased(bundle.digest(), bundle.stored_document());
+    let sys_digest =
+        source.insert(b"export default class { fetch() { return new Response('sys') } }");
+    let params = assemble_test_params(sys_digest);
+    let do_root = fx.dir.path().join("do");
+    mkdir700(&do_root);
+    let assembler = Assembler::new(
+        PathBuf::from("/bin/true"),
+        fx.work_root(),
+        cache,
+        source,
+        EmitMode::Capnp { params },
+        Default::default(),
+        Default::default(),
+        vec![],
+        std::sync::Arc::new(of_host::render_inputs::StaticRenderInputs(
+            Default::default(),
+        )),
+    )
+    .with_do_storage(do_root.clone());
+
+    let key = "a".repeat(64);
+    let mut target = worker("w2", "target.test", bundle.digest());
+    target.active_version.compatibility_date = "2024-04-03".to_string();
+    target.durable_object_classes = vec![snapshot_protocol::compute_desired::DoClassDesired {
+        class_name: "Counter".into(),
+        unique_key: key.clone(),
+        enable_sql: true,
+        from_worker_id: Some("w1".into()),
+    }];
+    let source_worker = worker("w1", "source.test", bundle.digest());
+    let spec = assembler
+        .assemble(&tenant("t-valid", vec![source_worker, target]), 1, 1)
+        .expect("a single-component transfer source worker must assemble");
+    assert_eq!(
+        spec.do_storage.as_ref().unwrap().transfer_sources,
+        std::collections::BTreeMap::from([(("w2".to_string(), key), "w1".to_string())])
+    );
+
+    let mut bad_target = worker("w2", "bad-target.test", bundle.digest());
+    bad_target.active_version.compatibility_date = "2024-04-03".to_string();
+    bad_target.durable_object_classes = vec![snapshot_protocol::compute_desired::DoClassDesired {
+        class_name: "Counter".into(),
+        unique_key: "b".repeat(64),
+        enable_sql: true,
+        from_worker_id: Some("../t-victim/w1".into()),
+    }];
+    let bad_source = worker("w1", "bad-source.test", bundle.digest());
+    let result = assembler.assemble(&tenant("t-invalid", vec![bad_source, bad_target]), 1, 1);
+    let error = result
+        .expect_err("a non-component transfer source worker must fail assembly closed")
+        .to_string();
+    assert!(
+        error.contains("durable object transfer source worker id is not a single path component"),
+        "unexpected assembly error: {error}"
+    );
+    assert!(
+        !do_root.join("t-invalid").exists(),
+        "no tenant DO dir may be created for the refused assembly"
+    );
+}
+
+#[test]
+fn stub_transfer_source_worker_id_is_validated_before_assembly() {
+    let fx = Fixture::new();
+    let (source, digest) = seeded_bundle();
+    let assembler = Assembler::new(
+        stub_binary(),
+        fx.work_root(),
+        Arc::new(BundleCache::new(fx.dir.path().join("cache"))),
+        source,
+        EmitMode::StubJson,
+        Default::default(),
+        Default::default(),
+        vec![],
+        std::sync::Arc::new(of_host::render_inputs::StaticRenderInputs(
+            Default::default(),
+        )),
+    );
+    let mut target = worker("w2", "target.test", &digest);
+    target.durable_object_classes = vec![snapshot_protocol::compute_desired::DoClassDesired {
+        class_name: "Counter".into(),
+        unique_key: "a".repeat(64),
+        enable_sql: true,
+        from_worker_id: Some("../t-victim/w1".into()),
+    }];
+    let source_worker = worker("w1", "source.test", &digest);
+    let result = assembler.assemble(&tenant("t1", vec![source_worker, target]), 1, 1);
+    let error = result
+        .expect_err("a non-component transfer source worker must fail stub assembly closed")
+        .to_string();
+    assert!(
+        error.contains("durable object transfer source worker id is not a single path component"),
+        "unexpected stub assembly error: {error}"
+    );
+}
+
+#[test]
 fn capnp_assembly_renders_and_materializes_embeds() {
     let fx = Fixture::new();
     let source = Arc::new(MemoryBundleSource::default());
