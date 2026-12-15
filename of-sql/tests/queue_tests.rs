@@ -2060,7 +2060,7 @@ async fn http_dlq_visibility_expiry_forwards_after_service_restart_without_sourc
         .unwrap();
     }
     let (reg, be) = backend(&tmp);
-    let task = of_sql::queue::spawn_http_dlq_sweeper(reg, tmp.path().join("dbs"));
+    let task = of_sql::queue::spawn_http_dlq_sweeper(reg);
     let delivered = tokio::time::timeout(Duration::from_secs(4), async {
         loop {
             if be.metrics(&target, now + 100).await.unwrap().backlog_count == 1
@@ -2077,6 +2077,26 @@ async fn http_dlq_visibility_expiry_forwards_after_service_restart_without_sourc
     assert_eq!(
         be.metrics(&source, now + 100).await.unwrap().backlog_count,
         0
+    );
+}
+
+#[tokio::test]
+async fn persisted_queue_ids_survive_restart_without_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let q = qid();
+    {
+        let (_, be) = backend(&tmp);
+        be.send(&q, &[msg(b"persisted", "text")], NOW)
+            .await
+            .unwrap();
+    }
+    // Fresh registry (restart): the queue is not open, but the DLQ sweeper's
+    // persisted-queue recovery must still be able to enumerate it.
+    let (reg, _be) = backend(&tmp);
+    assert!(reg.queue_ids().is_empty(), "queue must not be reopened yet");
+    assert_eq!(
+        reg.persisted_ids(ResourceKind::Queue),
+        vec![q.as_str().to_string()]
     );
 }
 

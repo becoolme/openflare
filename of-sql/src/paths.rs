@@ -259,6 +259,63 @@ pub fn scan_gc_pending_ids(db_root: &Path) -> Vec<String> {
     ids
 }
 
+/// Persisted databases under `db_root`: ids whose leaf directory
+/// `{shard}/{id}/` exists and holds a regular `db.sqlite` file. This is the
+/// on-disk counterpart of the registry's open-engine map -- after a restart
+/// the map is empty while these leaves survive, so periodic sweeps that must
+/// reach every database (the K2 TTL reaper, HTTP DLQ recovery) enumerate
+/// them from here instead of trusting in-memory state. The shard component
+/// must be the id's derived shard, symlinks are never followed (a symlinked
+/// leaf or db file is skipped, matching `derive_db_file`), `.trash` is
+/// skipped, and a leaf without `db.sqlite` (creation or restore still in
+/// flight) is picked up by a later round. Sorted for determinism.
+pub fn scan_persisted_ids(db_root: &Path, kind: ResourceKind) -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(shards) = fs::read_dir(db_root) else {
+        return out;
+    };
+    for shard in shards.flatten() {
+        // DirEntry::file_type does not follow symlinks, so a symlinked shard
+        // is not a directory here and is skipped.
+        if !shard.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let shard_name = shard.file_name().to_string_lossy().into_owned();
+        if shard_name == ".trash" {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(shard.path()) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            if validate_id_for_kind(kind, &id).is_err() {
+                continue;
+            }
+            // The leaf must live in the shard derive_db_file would use;
+            // a stray directory that merely reuses a valid id elsewhere
+            // must not resurrect a database at the derived path.
+            let derived_shard = &hex::encode(sha2::Sha256::digest(id.as_bytes()))[..8];
+            if shard_name != derived_shard {
+                continue;
+            }
+            let db_file = entry.path().join("db.sqlite");
+            let is_db_file = fs::symlink_metadata(&db_file)
+                .map(|m| m.is_file())
+                .unwrap_or(false);
+            if is_db_file {
+                out.push(id);
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Startup sweep: `.trash` can only hold debris that was "tombstoned, crashed before remove",
 /// clear it all. Best-effort: a single failure does not block startup.
 pub fn sweep_trash(db_root: &Path) {
@@ -357,6 +414,75 @@ mod tests {
             derive_db_file(&root, id()),
             Err(PathError::Traversal)
         ));
+    }
+
+    #[test]
+    fn scan_persisted_ids_finds_leaves_and_skips_debris() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("streams");
+        std::fs::create_dir(&root).unwrap();
+        let stream = "ab".repeat(16);
+        let leaf = derive_db_file(&root, &stream).unwrap();
+        // derive creates the leaf dir; a persisted database also has the file.
+        std::fs::write(&leaf, b"sqlite").unwrap();
+        let other = "cd".repeat(16);
+        let other_leaf = derive_db_file(&root, &other).unwrap();
+        std::fs::write(&other_leaf, b"sqlite").unwrap();
+        // No db.sqlite yet (creation in flight): not persisted.
+        let missing = "ef".repeat(16);
+        let _ = derive_db_file(&root, &missing).unwrap();
+        // Debris that must never be reported: a tombstone marker, an invalid
+        // directory name, a leaf under .trash, and a valid id in the wrong shard.
+        let shard = leaf.parent().unwrap().parent().unwrap().to_path_buf();
+        std::fs::write(shard.join(format!("{other}.dropped")), b"dropped\n").unwrap();
+        std::fs::create_dir(shard.join("not-a-stream-id")).unwrap();
+        let trash_leaf = root.join(".trash").join(&stream);
+        std::fs::create_dir_all(&trash_leaf).unwrap();
+        std::fs::write(trash_leaf.join("db.sqlite"), b"sqlite").unwrap();
+        let wrong_shard = root.join("deadbeef");
+        std::fs::create_dir_all(wrong_shard.join("12".repeat(16))).unwrap();
+        std::fs::write(wrong_shard.join("12".repeat(16)).join("db.sqlite"), b"x").unwrap();
+        // A symlinked db file is not a persisted database (never follow it).
+        #[cfg(unix)]
+        {
+            let link_file = derive_db_file(&root, &"99".repeat(16)).unwrap();
+            let target = tmp.path().join("victim.sqlite");
+            std::fs::write(&target, b"sqlite").unwrap();
+            std::os::unix::fs::symlink(&target, &link_file).unwrap();
+        }
+
+        // A ULID-shaped leaf is a queue/database leaf, never a K2 stream.
+        let ulid = "01jqqm3b4y6zq8f0v2w5x7k9ae";
+        let ulid_leaf = derive_db_file(&root, ulid).unwrap();
+        std::fs::write(&ulid_leaf, b"sqlite").unwrap();
+
+        assert_eq!(
+            scan_persisted_ids(&root, ResourceKind::K2),
+            vec![stream.clone(), other.clone()],
+            "only real persisted leaves in their derived shards are reported"
+        );
+        // The path layer accepts both id shapes for D1/Queue roots (strict
+        // per-kind shape is the API layer's job); K2 accepts hex streams only.
+        assert_eq!(
+            scan_persisted_ids(&root, ResourceKind::Queue),
+            vec![ulid.to_string(), stream.clone(), other.clone()],
+        );
+        assert_eq!(
+            scan_persisted_ids(&missing_leaf_root(&tmp), ResourceKind::K2),
+            Vec::<String>::new(),
+            "a missing root scans as empty, not an error"
+        );
+        // Once the in-flight leaf gets its db file, a later scan picks it up.
+        let missing_leaf = derive_db_file(&root, &missing).unwrap();
+        std::fs::write(&missing_leaf, b"sqlite").unwrap();
+        assert_eq!(
+            scan_persisted_ids(&root, ResourceKind::K2),
+            vec![stream, other, missing],
+        );
+    }
+
+    fn missing_leaf_root(tmp: &tempfile::TempDir) -> std::path::PathBuf {
+        tmp.path().join("does-not-exist")
     }
 
     #[test]

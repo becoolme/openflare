@@ -1105,10 +1105,13 @@ pub struct K2ReapReport {
     pub failures: usize,
 }
 
-/// Issue #625: periodic, bounded TTL reaper over the registry's open K2
-/// streams. [`SqliteK2Backend::reap`] only runs when called, so without this
-/// task expired records stay on disk forever and one tenant's stream can grow
-/// the shared volume without bound.
+/// Issue #625: periodic, bounded TTL reaper over the registry's K2 streams,
+/// open in memory or persisted on disk. [`SqliteK2Backend::reap`] only runs
+/// when called, so without this task expired records stay on disk forever
+/// and one tenant's stream can grow the shared volume without bound.
+/// Enumerating only open engines would miss every stream that has not been
+/// reopened since a restart (or since idle eviction): those records would
+/// never be reaped even though the sweep runs.
 pub struct K2Reaper {
     backend: SqliteK2Backend,
     registry: Arc<EngineRegistry>,
@@ -1140,11 +1143,31 @@ impl K2Reaper {
         self
     }
 
-    /// Reap one bounded round. Stream ids are sorted and a contiguous window
-    /// of at most `max_streams` ids is reaped starting at the rotating cursor;
-    /// failures are isolated per stream and retried on the next round.
+    /// Reap one bounded round. Stream ids are the sorted union of open and
+    /// persisted streams (see [`EngineRegistry::k2_ids_including_persisted`]),
+    /// so a stream that is only on disk is cold-opened by its reap; a
+    /// contiguous window of at most `max_streams` ids is reaped starting at
+    /// the rotating cursor; failures are isolated per stream and retried on
+    /// the next round.
     pub async fn round(&mut self) -> K2ReapReport {
-        let mut ids = self.registry.k2_ids();
+        // The persisted-id scan walks the k2 root's directories; keep that
+        // filesystem work off the async runtime like the other sweeps.
+        let registry = self.registry.clone();
+        let mut ids = match tokio::task::spawn_blocking(move || {
+            registry.k2_ids_including_persisted()
+        })
+        .await
+        {
+            Ok(ids) => ids,
+            Err(e) => {
+                tracing::warn!(error = %e, "k2 reap round: persisted stream scan failed; skipping round");
+                crate::metrics::k2_reap_round(0, 0, 1);
+                return K2ReapReport {
+                    failures: 1,
+                    ..K2ReapReport::default()
+                };
+            }
+        };
         ids.sort_unstable();
         let mut report = K2ReapReport::default();
         if ids.is_empty() {
