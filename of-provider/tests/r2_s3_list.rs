@@ -16,18 +16,21 @@ use std::sync::{Arc, Mutex};
 use support::*;
 
 const TOKEN: &str = "opaque-token";
+const TOKEN_TWO: &str = "opaque-token-two";
 const ROOT: &str = "of/team-1/bucket-1/";
 
 #[derive(Clone, Copy)]
 enum ListMode {
-    /// First page returns `a` plus an opaque token; the token request
-    /// returns `b` and completes the enumeration.
+    /// First page returns `a0` and `a1` plus an opaque token; the
+    /// token request returns `b` and completes the enumeration.
     TokenPages,
-    /// First page returns `a` with no token; a real-key `start-after`
-    /// request returns `b` and completes the enumeration.
+    /// First page returns `a0` and `a1` with no token; a real-key
+    /// `start-after` request returns `b` and completes the enumeration.
     KeyFallbackPages,
     /// Every page repeats the same object key and continuation token.
     RepeatingToken,
+    /// The same object key alternates between two continuation tokens.
+    AlternatingToken,
 }
 
 struct MockState {
@@ -178,23 +181,32 @@ fn mock_s3(mode: ListMode) -> (std::net::SocketAddr, Arc<Mutex<MockState>>) {
                     g.mode
                 };
                 if method == "GET" && target.contains("list-type=2") {
-                    let key_fallback_start = "start-after=of%2Fteam-1%2Fbucket-1%2Fa";
+                    let key_fallback_start = "start-after=of%2Fteam-1%2Fbucket-1%2Fa1";
                     let body = match mode {
                         ListMode::TokenPages => {
                             if target.contains(&format!("continuation-token={TOKEN}")) {
                                 list_page(&["b"], false, None)
                             } else {
-                                list_page(&["a"], true, Some(TOKEN))
+                                list_page(&["a0", "a1"], true, Some(TOKEN))
                             }
                         }
                         ListMode::KeyFallbackPages => {
                             if target.contains(key_fallback_start) {
                                 list_page(&["b"], false, None)
                             } else {
-                                list_page(&["a"], true, None)
+                                list_page(&["a0", "a1"], true, None)
                             }
                         }
                         ListMode::RepeatingToken => list_page(&["a"], true, Some(TOKEN)),
+                        ListMode::AlternatingToken => {
+                            if target.contains(&format!("continuation-token={TOKEN}")) {
+                                list_page(&["a"], true, Some(TOKEN_TWO))
+                            } else if target.contains(&format!("continuation-token={TOKEN_TWO}")) {
+                                list_page(&["a"], true, Some(TOKEN))
+                            } else {
+                                list_page(&["a"], true, Some(TOKEN))
+                            }
+                        }
                     };
                     respond(&mut stream, "200 OK", &[], body.as_bytes());
                 } else if method == "HEAD" {
@@ -224,14 +236,14 @@ async fn list_echoes_next_continuation_token_in_the_token_parameter() {
     let (addr, state) = mock_s3(ListMode::TokenPages);
     let p = provider(addr);
 
-    let page = p.list(&ctx(), "", None, None, 10).await.unwrap();
+    let page = p.list(&ctx(), "", None, Some("0"), 10).await.unwrap();
 
     let keys: Vec<&str> = page
         .objects
         .iter()
         .map(|object| object.key.as_str())
         .collect();
-    assert_eq!(keys, vec!["a", "b"]);
+    assert_eq!(keys, vec!["a0", "a1", "b"]);
     assert!(page.next_after.is_none());
     let targets = list_targets(&state);
     assert_eq!(
@@ -240,8 +252,16 @@ async fn list_echoes_next_continuation_token_in_the_token_parameter() {
         "list must span exactly two physical pages"
     );
     assert!(
+        targets[0].contains("start-after=of%2Fteam-1%2Fbucket-1%2F0"),
+        "the caller cursor is the first real-key start-after: {targets:?}"
+    );
+    assert!(
         !targets[0].contains("continuation-token="),
         "the first request has no continuation token: {targets:?}"
+    );
+    assert!(
+        !targets[1].contains("start-after="),
+        "a continuation-token request must not also carry start-after: {targets:?}"
     );
     assert!(
         targets[1].contains(&format!("continuation-token={TOKEN}")),
@@ -267,12 +287,12 @@ async fn list_falls_back_to_the_pages_last_key_when_no_token_is_returned() {
         .iter()
         .map(|object| object.key.as_str())
         .collect();
-    assert_eq!(keys, vec!["a", "b"]);
+    assert_eq!(keys, vec!["a0", "a1", "b"]);
     assert!(page.next_after.is_none());
     let targets = list_targets(&state);
     assert_eq!(targets.len(), 2);
     assert!(
-        targets[1].contains("start-after=of%2Fteam-1%2Fbucket-1%2Fa"),
+        targets[1].contains("start-after=of%2Fteam-1%2Fbucket-1%2Fa1"),
         "tokenless pages must resume from the real last key: {targets:?}"
     );
 }
@@ -306,5 +326,27 @@ async fn repeated_token_without_key_progress_ends_the_scan_truncated() {
     assert!(
         targets[1].contains(&format!("continuation-token={TOKEN}")),
         "the first retry still uses the token parameter: {targets:?}"
+    );
+}
+
+#[tokio::test]
+async fn nonconsecutive_repeated_token_without_key_progress_also_stops() {
+    let (addr, state) = mock_s3(ListMode::AlternatingToken);
+    let p = provider(addr);
+
+    let page = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        p.list(&ctx(), "", None, None, 10),
+    )
+    .await
+    .expect("an alternating repeated cursor must end the scan promptly")
+    .unwrap();
+
+    assert_eq!(page.next_after.as_deref(), Some("a"));
+    let targets = list_targets(&state);
+    assert_eq!(
+        targets.len(),
+        3,
+        "a token seen earlier in the same scan must not be treated as progress: {targets:?}"
     );
 }
