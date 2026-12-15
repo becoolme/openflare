@@ -666,7 +666,9 @@ mod tests {
         // The deadline is checked before payload parsing (same order
         // as the KV/R2/queue executors): an expired op acks EXPIRED
         // even when its payload would not have validated.
-        let ack = exec.execute(&expired(serde_json::json!({"storage": "kv"}))).await;
+        let ack = exec
+            .execute(&expired(serde_json::json!({"storage": "kv"})))
+            .await;
         assert_eq!(ack.status, "EXPIRED");
         assert!(kv_file.exists(), "expired malformed purge deleted data");
 
