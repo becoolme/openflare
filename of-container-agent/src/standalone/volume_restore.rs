@@ -1,12 +1,22 @@
 //! Runner half of `CONTAINER_VOLUME_RESTORE` (see
 //! `cell-controller/src/volume_restore.rs` for the protocol).
 //!
-//! Prepare decrypts a controller-verified archive only after re-checking its
-//! byte count and sha256, validates and sanitizes the tar stream, and extracts
-//! a fresh runner-owned staging volume through an unprivileged networkless
-//! helper container. Apply re-checks stage and target ownership, snapshots the
-//! target into a labelled pre-restore volume, swaps the staged bytes in, and
-//! rolls back from the snapshot when the swap copy fails.
+//! Prepare hashes the archive ciphertext while decrypting it, so the bytes
+//! whose count and sha256 are checked are exactly the bytes decrypted from
+//! the one open spool file; it then validates and sanitizes the tar stream
+//! and extracts a fresh runner-owned staging volume through an unprivileged
+//! networkless helper container. Setuid and setgid bits are masked off every
+//! restored entry (the sticky bit is kept) so an archive cannot plant
+//! privileged executables in a data volume. Apply re-checks stage and target
+//! ownership, verifies free space for a full target snapshot plus the staged
+//! copy before touching anything, snapshots the target into a labelled
+//! pre-restore volume, swaps the staged bytes in, and rolls back from the
+//! snapshot — contents and volume-root ownership/mode — when the swap fails.
+//! The apply journal records the target root metadata captured before the
+//! snapshot and advances from `snapshot` to `swap` before the first target
+//! write, which is what makes same-op-id retries resumable and new-op-id
+//! retries after a mid-swap crash refuse instead of snapshotting a
+//! half-written target.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read, Write};
@@ -220,7 +230,12 @@ pub struct AppliedStage {
 
 /// Internal crash-recovery journal for the destructive part of apply. It is
 /// written only after the pre-restore copy is complete, so its presence proves
-/// that rollback data exists.
+/// that rollback data exists. `status` is `snapshot` while the target is still
+/// untouched and advances to `swap` immediately before the first target write;
+/// a `swap` journal therefore means the target may be half-written and must
+/// never be re-snapshotted by a different op. `target_root` is the target
+/// volume root's ownership/mode captured before the snapshot, restored on
+/// rollback (a contents-only copy never carries the root's own metadata).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApplyState {
@@ -230,6 +245,8 @@ pub struct ApplyState {
     pub target_volume: String,
     pub pre_restore_volume: String,
     pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_root: Option<RootMetadata>,
 }
 
 impl RestoreRequest {
@@ -439,6 +456,50 @@ pub struct PayloadStats {
     pub file_count: u64,
     pub postgres_layout: bool,
     pub root: Option<RootMetadata>,
+    /// Ciphertext evidence gathered while decrypting: the exact bytes fed to
+    /// the age decryptor, so verification covers the decrypted object itself
+    /// rather than a separate earlier read of the spool path.
+    pub archive_bytes: u64,
+    pub archive_sha256: String,
+}
+
+/// Plaintext an encoder may legitimately leave after the tar end-of-archive
+/// blocks (the final zstd block plus padding). Draining the decrypted stream
+/// to its end is required to hash every ciphertext byte and to let age verify
+/// its trailing authentication tag; the bound keeps a hostile trailing
+/// plaintext from turning that drain into unbounded work.
+const MAX_TAR_TRAILING_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Modes keep the sticky bit but lose setuid/setgid on restore: a data-volume
+/// archive has no legitimate need to plant privileged executables, and a
+/// setuid root binary in a restored volume is a persistence foothold.
+const RESTORE_MODE_MASK: u32 = 0o1777;
+
+/// Shared-kept because the hashing reader is moved into the age decryptor and
+/// cannot be recovered from the boxed plaintext reader afterwards.
+struct CiphertextEvidence {
+    hasher: Sha256,
+    total: u64,
+}
+
+struct HashingReader<R> {
+    inner: R,
+    evidence: std::sync::Arc<std::sync::Mutex<CiphertextEvidence>>,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            let mut evidence = self
+                .evidence
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            evidence.hasher.update(&buf[..read]);
+            evidence.total = evidence.total.saturating_add(read as u64);
+        }
+        Ok(read)
+    }
 }
 
 struct ReserveWriter<W> {
@@ -570,8 +631,9 @@ impl<R: Read> Read for ExactReader<R> {
 
 /// Decrypt, decompress, validate and rewrite one backup tar into a plain tar
 /// whose paths are already relative to the volume root. The output preserves
-/// regular files, directories, symlinks and hardlinks with their modes,
-/// ownership and timestamps; devices, FIFOs, sparse entries, absolute paths,
+/// regular files, directories, symlinks and hardlinks with their modes
+/// (setuid/setgid masked off), ownership and timestamps; devices, FIFOs,
+/// sparse entries, absolute paths,
 /// traversal and escaping links are rejected before anything is extracted.
 ///
 /// Returns content evidence in payload terms: regular-file bytes and count.
@@ -584,8 +646,37 @@ pub fn decrypt_sanitize(
     free: volume_backup::FreeSpace,
 ) -> Result<PayloadStats, io::Error> {
     let file = std::fs::File::open(encrypted)?;
+    decrypt_sanitize_reader(file, identity, output, free, None)
+}
+
+/// Decrypt from `reader` while hashing every ciphertext byte it yields, then
+/// compare the result against `expected` when given. Prepare passes the signed
+/// byte count and sha256 here so there is exactly one open of the spool and
+/// the verified bytes are the decrypted bytes; there is no hash-then-reopen
+/// window in which the path could be swapped for a different object.
+///
+/// The encrypted stream is drained to its end after the tar entries, within
+/// [`MAX_TAR_TRAILING_BYTES`]: until the age reader reaches EOF its final
+/// authentication tag is unchecked and trailing ciphertext unhashed, and the
+/// tar reader alone may stop long before either. A count or digest mismatch
+/// is an integrity failure (`InvalidData`), never a successful validation.
+pub fn decrypt_sanitize_reader<R: Read>(
+    encrypted: R,
+    identity: &age::x25519::Identity,
+    output: &Path,
+    free: volume_backup::FreeSpace,
+    expected: Option<(u64, &str)>,
+) -> Result<PayloadStats, io::Error> {
+    let evidence = std::sync::Arc::new(std::sync::Mutex::new(CiphertextEvidence {
+        hasher: Sha256::new(),
+        total: 0,
+    }));
+    let hashing = HashingReader {
+        inner: encrypted,
+        evidence: evidence.clone(),
+    };
     let decryptor =
-        age::Decryptor::new(file).map_err(|e| invalid_archive(format!("age header: {e}")))?;
+        age::Decryptor::new(hashing).map_err(|e| invalid_archive(format!("age header: {e}")))?;
     let reader = decryptor
         .decrypt(std::iter::once(identity as &dyn age::Identity))
         .map_err(|e| invalid_archive(format!("age decrypt: {e}")))?;
@@ -611,6 +702,8 @@ pub fn decrypt_sanitize(
         file_count: 0,
         postgres_layout: false,
         root: None,
+        archive_bytes: 0,
+        archive_sha256: String::new(),
     };
     let mut pg_version = false;
     let mut pg_version_numeric = false;
@@ -648,7 +741,11 @@ pub fn decrypt_sanitize(
                     .ok()
                     .zip(entry.header().gid().ok())
                     .zip(entry.header().mode().ok())
-                    .map(|((uid, gid), mode)| RootMetadata { uid, gid, mode });
+                    .map(|((uid, gid), mode)| RootMetadata {
+                        uid,
+                        gid,
+                        mode: mode & RESTORE_MODE_MASK,
+                    });
             }
             continue;
         }
@@ -681,6 +778,15 @@ pub fn decrypt_sanitize(
         // non-file entry declares) reach the output, or a second tar reader
         // could see entries this validator never did.
         let mut header = entry.header().clone();
+        // Strip setuid/setgid from the rewritten header (sticky is kept), so
+        // neither the raw mode field nor a PAX mode override can restore them.
+        // Some writers leave the mode field empty; extraction would default
+        // such entries anyway, so fall back to the conventional safe mode
+        // instead of rejecting an otherwise valid archive.
+        let mode = header
+            .mode()
+            .unwrap_or(if entry_type.is_dir() { 0o755 } else { 0o644 });
+        header.set_mode(mode & RESTORE_MODE_MASK);
         if entry_type.is_symlink() || entry_type.is_hard_link() {
             let link = entry
                 .link_name_bytes()
@@ -758,6 +864,39 @@ pub fn decrypt_sanitize(
         ));
     }
     stats.root = root;
+    // Drain the decrypted stream to its end (bounded): only then has the
+    // hashing reader seen every ciphertext byte and age verified its final
+    // authentication tag. The tar reader stops at the end-of-archive blocks,
+    // well before either guarantee.
+    let mut rest = archive.into_inner();
+    let mut drained = 0u64;
+    let mut sink = [0u8; 8192];
+    loop {
+        let read = rest.read(&mut sink)?;
+        if read == 0 {
+            break;
+        }
+        drained = drained.saturating_add(read as u64);
+        if drained > MAX_TAR_TRAILING_BYTES {
+            return Err(invalid_archive(
+                "tar stream has implausible trailing plaintext",
+            ));
+        }
+    }
+    {
+        let evidence = evidence
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        stats.archive_bytes = evidence.total;
+        stats.archive_sha256 = hex::encode(evidence.hasher.clone().finalize());
+    }
+    if let Some((expected_bytes, expected_sha256)) = expected {
+        if stats.archive_bytes != expected_bytes || stats.archive_sha256 != expected_sha256 {
+            return Err(invalid_archive(
+                "archive spool bytes or sha256 do not match the signed op",
+            ));
+        }
+    }
     let writer = builder.into_inner()?;
     let mut inner = writer.inner;
     inner.flush()?;
@@ -1319,9 +1458,11 @@ fn incomplete_stage_owned(
 }
 
 /// Prepare one archive in a fresh staging volume. The target volume is only
-/// inspected, never created or written. Retrying the same prepare op first
-/// looks for its stage metadata, so a result-write retry does not duplicate or
-/// rewrite an already validated stage.
+/// inspected, never created or written. Retrying prepare — with the same op
+/// or a replacement op for the same restore and archive digest — first looks
+/// for its stage metadata, so a result-write retry (or an expired first op)
+/// does not duplicate, rewrite, or permanently conflict with an already
+/// validated stage.
 pub async fn prepare<D: DockerApi>(
     docker: &mut D,
     request: &RestoreRequest,
@@ -1338,8 +1479,14 @@ pub async fn prepare<D: DockerApi>(
     if metadata_file.exists() {
         let metadata: StageMetadata = read_json(&metadata_file)
             .map_err(|e| conflict(format!("stage metadata is invalid: {e}")))?;
+        // A retry minted as a new op for the same restore and the same signed
+        // archive reuses the validated stage instead of conflicting forever:
+        // the stage id is derived from the restore identity, and the metadata
+        // proves this exact archive digest was already extracted and checked.
+        // The prepare op id is deliberately not part of the match — pinning it
+        // stranded every retry after the first op expired. A different digest
+        // still conflicts, because the stage holds a different payload.
         if metadata.restore_id == request.restore_id
-            && metadata.op_id == request.op_id
             && metadata.stage_id == stage
             && metadata.tenant == request.tenant
             && metadata.container_id == request.container_id
@@ -1352,7 +1499,11 @@ pub async fn prepare<D: DockerApi>(
             let info = volume_info(docker, &stage)
                 .await?
                 .ok_or_else(|| conflict("validated staging volume is missing"))?;
-            validate_volume_shape(&info, &stage_labels(request), "staging volume")?;
+            validate_volume_shape(
+                &info,
+                &stage_labels_for_prepare_op(request, &metadata.op_id),
+                "staging volume",
+            )?;
             return Ok(RestoreSuccess {
                 stage_id: stage,
                 validation: metadata.validation,
@@ -1374,13 +1525,6 @@ pub async fn prepare<D: DockerApi>(
         return Err((E_INVALID.into(), "prepare missing spoolFile".into()));
     };
     let spool = dir.join(spool_name);
-    let (bytes, sha256) = sha256_file(&spool).map_err(|e| io_failure("read archive spool", e))?;
-    if bytes != request.bytes || sha256 != request.sha256 {
-        return Err((
-            E_INTEGRITY.into(),
-            "archive spool bytes or sha256 do not match the signed op".into(),
-        ));
-    }
     let identity = load_identity(identity_dir, &request.recipient_public_key)
         .map_err(|e| (E_INVALID.into(), e))?;
 
@@ -1388,10 +1532,22 @@ pub async fn prepare<D: DockerApi>(
     let tar_final = dir.join(format!("{}{TAR_SUFFIX}", request.op_id));
     remove_file_quietly(&tar_partial);
     remove_file_quietly(&tar_final);
-    let decrypt_input = spool.clone();
+    // One open of the spool: decrypt_sanitize_reader hashes the ciphertext as
+    // the age decryptor consumes it and compares count and sha256 against the
+    // signed op before reporting success, so the verified bytes are exactly
+    // the decrypted bytes (no hash-then-reopen window on the path).
+    let expected_bytes = request.bytes;
+    let expected_sha256 = request.sha256.clone();
     let decrypt_output = tar_partial.clone();
     let stats = tokio::task::spawn_blocking(move || {
-        decrypt_sanitize(&decrypt_input, &identity, &decrypt_output, free)
+        let file = std::fs::File::open(&spool)?;
+        decrypt_sanitize_reader(
+            file,
+            &identity,
+            &decrypt_output,
+            free,
+            Some((expected_bytes, &expected_sha256)),
+        )
     })
     .await
     .map_err(|e| runner_failure(format!("restore sanitize task: {e}")))?
@@ -1513,7 +1669,10 @@ fn validate_pre_volume_shape(
     Ok(())
 }
 
-fn read_apply_state(dir: &Path, op_id: &str) -> Result<Option<ApplyState>, (String, String)> {
+pub(crate) fn read_apply_state(
+    dir: &Path,
+    op_id: &str,
+) -> Result<Option<ApplyState>, (String, String)> {
     let path = apply_state_path(dir, op_id);
     if !path.exists() {
         return Ok(None);
@@ -1521,6 +1680,102 @@ fn read_apply_state(dir: &Path, op_id: &str) -> Result<Option<ApplyState>, (Stri
     read_json(&path)
         .map(Some)
         .map_err(|e| conflict(format!("apply recovery state is invalid: {e}")))
+}
+
+/// True when stage metadata proves this exact apply op already completed the
+/// swap. The reconcile loop uses it to let an idempotent replay skip the
+/// stopped-desired-state gate: after a successful apply the operator may have
+/// restarted the container, and a replay must return the original result, not
+/// a conflict. This only relaxes that one gate — assignment, volume ownership
+/// and the applied short-circuit in [`apply`] still run in full.
+pub fn applied_replay(dir: &Path, request: &RestoreRequest) -> bool {
+    if request.phase != "apply" {
+        return false;
+    }
+    let Some(stage) = request.stage_id.as_deref() else {
+        return false;
+    };
+    let Ok(Some(metadata)) = read_stage_metadata(dir, stage) else {
+        return false;
+    };
+    metadata
+        .applied
+        .as_ref()
+        .is_some_and(|applied| applied.op_id == request.op_id)
+        && metadata.restore_id == request.restore_id
+        && metadata.stage_id == stage
+        && metadata.tenant == request.tenant
+        && metadata.container_id == request.container_id
+        && metadata.volume_id == request.volume_id
+        && metadata.target_volume == target_volume_name(request)
+        && metadata.validation == request.validation
+        && metadata.archive_sha256 == request.sha256
+}
+
+/// Free bytes apply needs before it snapshots: a fresh apply copies the whole
+/// target into the pre-restore volume and then the whole stage into the
+/// target, so it requires both sizes (plus the standing reserve) up front,
+/// before the target is cleared. A resumed apply already paid for the
+/// snapshot, so only the staged copy remains.
+pub(crate) fn required_apply_free_bytes(
+    target_used: u64,
+    stage_used: u64,
+    resume_snapshot: bool,
+) -> u64 {
+    let copies = if resume_snapshot {
+        stage_used
+    } else {
+        target_used.saturating_add(stage_used)
+    };
+    copies.saturating_add(RESERVE_FREE_BYTES)
+}
+
+/// A different op's journal in `swap` status for this stage means a previous
+/// apply may have left the target half-written. Returns a refusal detail
+/// naming the older pre-restore volume (the only copy of the original bytes)
+/// when such a journal exists; a `snapshot` journal needs no refusal because
+/// the target was provably not yet written. An unreadable journal is also
+/// blocking: its stage cannot be proven unrelated.
+fn blocking_foreign_swap_journal(
+    dir: &Path,
+    request: &RestoreRequest,
+    stage: &str,
+    target: &str,
+) -> Option<String> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    let mut names: Vec<String> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|name| {
+            name.strip_suffix(APPLY_STATE_SUFFIX)
+                .is_some_and(|op| op != request.op_id && volume_backup::safe_id(op))
+        })
+        .collect();
+    names.sort();
+    for name in names {
+        let op = name.strip_suffix(APPLY_STATE_SUFFIX).unwrap_or_default();
+        match read_json::<ApplyState>(&dir.join(&name)) {
+            Ok(state)
+                if state.restore_id == request.restore_id
+                    && state.stage_id == stage
+                    && state.target_volume == target
+                    && state.status == "swap" =>
+            {
+                return Some(format!(
+                    "apply op {} is mid-swap; its pre-restore volume {} holds the original bytes, \
+                     so this op refuses to snapshot the target again — retry the original op",
+                    state.op_id, state.pre_restore_volume
+                ));
+            }
+            Ok(_) => {}
+            Err(_) => {
+                return Some(format!(
+                    "apply journal of op {op} is unreadable and cannot be proven unrelated"
+                ));
+            }
+        }
+    }
+    None
 }
 
 async fn no_running_writers<D: DockerApi>(
@@ -1598,13 +1853,78 @@ async fn copy_volume<D: DockerApi>(
     .map(|_| ())
 }
 
+/// Roll the target contents back from the pre-restore snapshot and restore
+/// the root ownership/mode recorded before the snapshot. The swap applies the
+/// archived root metadata to `/dst` before some failures can surface (a failed
+/// chmod, or the applied-metadata write), so a contents-only rollback would
+/// leave the volume root owned by the archive's account. The root restore is
+/// attempted even when the contents copy fails; the contents error is the one
+/// reported.
 async fn rollback_target<D: DockerApi>(
     docker: &mut D,
     helper: &str,
     timeout: Duration,
+    original_root: Option<&RootMetadata>,
 ) -> Result<(), (String, String)> {
     clear_volume(docker, helper, timeout).await?;
-    copy_volume(docker, helper, "/pre", "/dst", timeout).await
+    let copied = copy_volume(docker, helper, "/pre", "/dst", timeout).await;
+    let rooted = apply_target_root(docker, helper, original_root).await;
+    match (copied, rooted) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), _) => Err(error),
+        (Ok(()), Err(error)) => Err(error),
+    }
+}
+
+/// Parse `stat -c '%u %g %a'` output for a volume root. The mode is octal as
+/// printed; anything else is a helper failure, never a guessed default.
+fn parse_root_stat(stdout: &[u8]) -> Result<RootMetadata, (String, String)> {
+    let text = String::from_utf8_lossy(stdout);
+    let mut fields = text.split_whitespace();
+    let invalid = || {
+        apply_failure(format!(
+            "target volume root metadata is unreadable: {:?}",
+            text.trim()
+        ))
+    };
+    let uid = fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let gid = fields
+        .next()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(invalid)?;
+    let mode = fields
+        .next()
+        .and_then(|value| u32::from_str_radix(value, 8).ok())
+        .ok_or_else(invalid)?;
+    if fields.next().is_some() || mode > 0o7777 {
+        return Err(invalid());
+    }
+    Ok(RootMetadata {
+        uid,
+        gid,
+        mode: mode & RESTORE_MODE_MASK,
+    })
+}
+
+/// Capture `/dst` root ownership/mode inside the helper, before any snapshot
+/// or swap write, so rollback can restore them exactly.
+async fn capture_target_root<D: DockerApi>(
+    docker: &mut D,
+    helper: &str,
+) -> Result<RootMetadata, (String, String)> {
+    let timeout = Duration::from_secs(25);
+    let output = exec_helper(
+        docker,
+        helper,
+        &timeout_argv(timeout, &["stat", "-c", "%u %g %a", "/dst"]),
+        exec_api_timeout(timeout),
+        64,
+    )
+    .await?;
+    parse_root_stat(&output.stdout)
 }
 
 /// Restore the archived ownership/mode of the volume root itself. `cp -a`
@@ -1632,7 +1952,7 @@ async fn apply_target_root<D: DockerApi>(
         1,
     )
     .await?;
-    let mode = format!("{:o}", root.mode & 0o7777);
+    let mode = format!("{:o}", root.mode & RESTORE_MODE_MASK);
     exec_helper(
         docker,
         helper,
@@ -1645,14 +1965,18 @@ async fn apply_target_root<D: DockerApi>(
 }
 
 /// Apply one validated stage. The destructive sequence is journaled after the
-/// pre-restore snapshot completes: an interrupted retry can therefore resume
-/// the swap instead of mistaking a partial pre-restore copy for rollback data.
+/// pre-restore snapshot completes and again as `swap` before the first target
+/// write: an interrupted same-op retry can therefore resume the swap instead
+/// of mistaking a partial pre-restore copy for rollback data, while a new op
+/// is refused (see [`blocking_foreign_swap_journal`]) rather than
+/// snapshotting a half-written target.
 pub async fn apply<D: DockerApi>(
     docker: &mut D,
     request: &RestoreRequest,
     spec: &StandaloneContainerDesired,
     dir: &Path,
     helper_config: &HelperConfig,
+    free: volume_backup::FreeSpace,
 ) -> Result<RestoreSuccess, (String, String)> {
     let Some(stage) = request.stage_id.clone() else {
         return Err((E_INVALID.into(), "apply missing stageId".into()));
@@ -1702,6 +2026,23 @@ pub async fn apply<D: DockerApi>(
         });
     }
 
+    // The applied short-circuit above runs before the stopped check so an
+    // idempotent replay after the container restarted still returns the
+    // original result instead of a conflict. Any real swap from here on
+    // requires the stopped desired state.
+    if !spec.stopped {
+        return Err(conflict("target container is not stopped in desired state"));
+    }
+    // A previous op may have crashed mid-swap, leaving the target
+    // half-written with the original bytes only in its pre-restore volume.
+    // Refuse this new op instead of snapshotting the partial target as fresh
+    // rollback evidence; the refusal names that older volume.
+    if let Some(detail) = blocking_foreign_swap_journal(dir, request, &stage, &target) {
+        return Err(conflict(format!(
+            "another apply already started the swap for this stage: {detail}"
+        )));
+    }
+
     let expected_stage = stage_labels_for_prepare_op(request, &metadata.op_id);
     validate_volume_shape(
         &volume_info(docker, &stage)
@@ -1725,9 +2066,39 @@ pub async fn apply<D: DockerApi>(
             || state.stage_id != stage
             || state.target_volume != target
             || state.pre_restore_volume != pre
-            || state.status != "snapshot"
+            || !matches!(state.status.as_str(), "snapshot" | "swap")
         {
             return Err(conflict("apply recovery state does not match this op"));
+        }
+    }
+
+    // Free-space precheck before the snapshot/swap copies: a fresh apply must
+    // have room for the whole target snapshot plus the whole staged copy (and
+    // the standing reserve) while both still exist, instead of discovering a
+    // full disk midway through the swap with the target already cleared.
+    // Sizes come from Docker's own volume accounting; the stage falls back to
+    // its validated regular-file bytes when Docker has no row for it. A
+    // resumed apply already paid for its snapshot, so only the stage counts.
+    {
+        let sizes = docker
+            .volume_sizes()
+            .await
+            .map_err(|e| runner_failure(format!("volume sizes for restore precheck: {e}")))?;
+        let target_used = sizes.get(&target).map(|size| size.used_bytes).unwrap_or(0);
+        let stage_used = sizes
+            .get(&stage)
+            .map(|size| size.used_bytes)
+            .unwrap_or(metadata.bytes);
+        let required = required_apply_free_bytes(target_used, stage_used, prior_state.is_some());
+        let free_now = free(dir).map_err(|e| runner_failure(format!("free space check: {e}")))?;
+        if free_now < required {
+            return Err((
+                E_NO_SPACE.into(),
+                format!(
+                    "not enough free space for restore apply: have {free_now} bytes, need {required} \
+                     (target used {target_used}, stage used {stage_used}, plus reserve; checked before snapshot)"
+                ),
+            ));
         }
     }
 
@@ -1772,6 +2143,7 @@ pub async fn apply<D: DockerApi>(
     // The runner deadline still controls whether apply may start and whether
     // its result is useful to the plane.
     let timeout = Duration::from_secs(6 * 3600);
+    let mut rolled_back = false;
     let work = async {
         start_helper(
             docker,
@@ -1801,7 +2173,18 @@ pub async fn apply<D: DockerApi>(
             }
         }
 
+        // The target root's own metadata is recorded before the snapshot so a
+        // rollback can restore it: `cp -a /dst/.` carries contents only, and
+        // the swap overwrites the root ownership/mode from the archive. On a
+        // resumed apply the journaled value (captured by the first attempt)
+        // is the original again — the current root may already be the
+        // archive's if the crash happened late in the swap.
+        let mut original_root = prior_state
+            .as_ref()
+            .and_then(|state| state.target_root.clone());
+
         if !resume_snapshot {
+            original_root = Some(capture_target_root(docker, &helper).await?);
             copy_volume(docker, &helper, "/dst", "/pre", timeout).await?;
             let state = ApplyState {
                 op_id: request.op_id.clone(),
@@ -1810,6 +2193,7 @@ pub async fn apply<D: DockerApi>(
                 target_volume: target.clone(),
                 pre_restore_volume: pre.clone(),
                 status: "snapshot".into(),
+                target_root: original_root.clone(),
             };
             write_json(&state_file, &state)
                 .map_err(|e| io_failure("write apply recovery state", e))?;
@@ -1821,6 +2205,22 @@ pub async fn apply<D: DockerApi>(
         // job holds the container; a foreign running writer is a conflict.
         no_running_writers(docker, &target, &helper).await?;
 
+        // Advance the journal to `swap` before clearing the target. From here
+        // the target may be half-written, so a retry must be this same op
+        // resuming from the journaled snapshot; a new op is refused above
+        // instead of re-snapshotting the partial target.
+        let swap_state = ApplyState {
+            op_id: request.op_id.clone(),
+            restore_id: request.restore_id.clone(),
+            stage_id: stage.clone(),
+            target_volume: target.clone(),
+            pre_restore_volume: pre.clone(),
+            status: "swap".into(),
+            target_root: original_root.clone(),
+        };
+        write_json(&state_file, &swap_state)
+            .map_err(|e| io_failure("write apply swap state", e))?;
+
         let clear = clear_volume(docker, &helper, timeout).await;
         let swap = match clear {
             Ok(()) => match copy_volume(docker, &helper, "/src", "/dst", timeout).await {
@@ -1830,8 +2230,9 @@ pub async fn apply<D: DockerApi>(
             Err(error) => Err(error),
         };
         if let Err((_, swap_message)) = swap {
-            match rollback_target(docker, &helper, timeout).await {
+            match rollback_target(docker, &helper, timeout, original_root.as_ref()).await {
                 Ok(()) => {
+                    rolled_back = true;
                     return Err(apply_failure(format!(
                         "target swap failed and was rolled back: {swap_message}"
                     )))
@@ -1857,10 +2258,13 @@ pub async fn apply<D: DockerApi>(
         };
         if let Err(error) = write_json(&metadata_file, &completed_metadata) {
             let write_message = format!("record applied stage: {error}");
-            return match rollback_target(docker, &helper, timeout).await {
-                Ok(()) => Err(apply_failure(format!(
-                    "{write_message}; target was rolled back"
-                ))),
+            return match rollback_target(docker, &helper, timeout, original_root.as_ref()).await {
+                Ok(()) => {
+                    rolled_back = true;
+                    Err(apply_failure(format!(
+                        "{write_message}; target was rolled back"
+                    )))
+                }
                 Err((_, rollback_message)) => Err(apply_failure(format!(
                     "{write_message}; rollback also failed ({rollback_message}); pre-restore volume retained"
                 ))),
@@ -1877,6 +2281,20 @@ pub async fn apply<D: DockerApi>(
         // the journal exists it must stay: it is the rollback evidence.
         if !state_file.exists() {
             let _ = docker.remove_volume(&pre).await;
+        } else if rolled_back {
+            // The rollback completed, so the target again holds exactly the
+            // snapshot contents. Return the journal to `snapshot` status:
+            // the target is provably untouched-by-swap now, and a retry may
+            // legitimately arrive under a new op id (which the foreign-journal
+            // refusal would otherwise block until the journal is swept).
+            // A crash before this rewrite leaves `swap` in place, which is
+            // the safe direction.
+            if let Ok(Some(mut state)) = read_apply_state(dir, &request.op_id) {
+                state.status = "snapshot".into();
+                if let Err(error) = write_json(&state_file, &state) {
+                    tracing::warn!(%error, op_id = %request.op_id, "downgrading apply journal after rollback failed");
+                }
+            }
         }
         return Err(error);
     }
@@ -2319,5 +2737,155 @@ mod tests {
         let error = sanitize_tar(&tmp, &input).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert!(error.to_string().contains("PostgreSQL"));
+    }
+
+    fn output_modes(tar: &[u8]) -> Vec<(String, u32)> {
+        let mut archive = tar::Archive::new(tar);
+        archive
+            .entries()
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (
+                    entry.path().unwrap().to_string_lossy().into_owned(),
+                    entry.header().mode().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn sanitize_masks_setuid_and_setgid_but_keeps_sticky() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut builder = tar::Builder::new(Vec::new());
+        // Archive root with setuid+setgid: captured root metadata is masked.
+        let mut root_header = tar::Header::new_gnu();
+        root_header.set_entry_type(tar::EntryType::Directory);
+        root_header.set_size(0);
+        root_header.set_uid(10);
+        root_header.set_gid(11);
+        root_header.set_mode(0o6750);
+        root_header.set_cksum();
+        builder
+            .append_data(&mut root_header, "data", io::empty())
+            .unwrap();
+        for (path, kind, mode) in [
+            ("data/tool", tar::EntryType::Regular, 0o4755),
+            ("data/grp", tar::EntryType::Directory, 0o2755),
+            ("data/sticky", tar::EntryType::Directory, 0o1755),
+            ("data/plain", tar::EntryType::Regular, 0o640),
+        ] {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(kind);
+            header.set_size(if kind.is_file() { 1 } else { 0 });
+            header.set_mode(mode);
+            header.set_cksum();
+            let data: &[u8] = if kind.is_file() { b"x" } else { b"" };
+            builder.append_data(&mut header, path, data).unwrap();
+        }
+        let input = builder.into_inner().unwrap();
+        let (stats, output) = sanitize_tar(&tmp, &input).unwrap();
+        assert_eq!(
+            stats.root,
+            Some(RootMetadata {
+                uid: 10,
+                gid: 11,
+                mode: 0o750,
+            }),
+            "root mode must lose setuid/setgid"
+        );
+        let modes: std::collections::BTreeMap<String, u32> =
+            output_modes(&output).into_iter().collect();
+        assert_eq!(modes.get("tool"), Some(&0o755), "setuid file not masked");
+        assert_eq!(modes.get("grp"), Some(&0o755), "setgid dir not masked");
+        assert_eq!(modes.get("sticky"), Some(&0o1755), "sticky bit dropped");
+        assert_eq!(modes.get("plain"), Some(&0o640));
+    }
+
+    #[test]
+    fn verified_decrypt_hashes_the_bytes_it_decrypts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let identity = age::x25519::Identity::generate();
+        let tar = make_tar(&[("data/hello.txt", b"hello".as_slice())]);
+        let encrypted = encrypt(&tar, &identity);
+        let sha256 = hex::encode(Sha256::digest(&encrypted));
+        let output = tmp.path().join("verified.tar");
+        let stats = decrypt_sanitize_reader(
+            io::Cursor::new(encrypted.clone()),
+            &identity,
+            &output,
+            |_| Ok(u64::MAX),
+            Some((encrypted.len() as u64, &sha256)),
+        )
+        .unwrap();
+        assert_eq!(stats.archive_bytes, encrypted.len() as u64);
+        assert_eq!(stats.archive_sha256, sha256);
+
+        for (bytes, digest) in [
+            (encrypted.len() as u64, "0".repeat(64)),
+            (encrypted.len() as u64 + 1, sha256.clone()),
+        ] {
+            let output = tmp.path().join("rejected.tar");
+            let error = decrypt_sanitize_reader(
+                io::Cursor::new(encrypted.clone()),
+                &identity,
+                &output,
+                |_| Ok(u64::MAX),
+                Some((bytes, &digest)),
+            )
+            .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+            assert!(error.to_string().contains("do not match"), "{error}");
+            let _ = std::fs::remove_file(&output);
+        }
+    }
+
+    #[test]
+    fn required_apply_space_counts_snapshot_and_stage_unless_resumed() {
+        let gib = 1024 * 1024 * 1024;
+        assert_eq!(
+            required_apply_free_bytes(3 * gib, 2 * gib, false),
+            5 * gib + RESERVE_FREE_BYTES
+        );
+        assert_eq!(
+            required_apply_free_bytes(3 * gib, 2 * gib, true),
+            2 * gib + RESERVE_FREE_BYTES,
+            "a resumed snapshot is already paid for"
+        );
+        assert_eq!(
+            required_apply_free_bytes(u64::MAX, u64::MAX, false),
+            u64::MAX,
+            "size addition must saturate, never wrap below the requirement"
+        );
+    }
+
+    #[test]
+    fn root_stat_parsing_accepts_helper_output_and_rejects_garbage() {
+        assert_eq!(
+            parse_root_stat(b"1234 4321 750\n").unwrap(),
+            RootMetadata {
+                uid: 1234,
+                gid: 4321,
+                mode: 0o750,
+            }
+        );
+        assert_eq!(
+            parse_root_stat(b"0 0 4755").unwrap(),
+            RootMetadata {
+                uid: 0,
+                gid: 0,
+                mode: 0o755,
+            },
+            "setuid must be masked at capture"
+        );
+        for garbage in [
+            &b""[..],
+            b"1 2",
+            b"1 2 not-a-mode",
+            b"1 2 750 extra",
+            b"-1 2 750",
+        ] {
+            assert!(parse_root_stat(garbage).is_err(), "{garbage:?}");
+        }
     }
 }
