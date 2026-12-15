@@ -4,7 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -3373,6 +3373,10 @@ pub struct EngineRegistry {
     restore_backoff_base: std::time::Duration,
     restore_backoff_max: std::time::Duration,
     max_open_engines: usize,
+    /// Issue #848: round-robin start kind for the aggregate orphan-GC budget.
+    /// Rotating the start kind prevents a permanently busy kind from starving
+    /// the queues of the other kinds when they share one per-round cap.
+    orphan_gc_cursor: Arc<AtomicUsize>,
 }
 
 /// T37r: Persister pair split by kind -- D1 writes `db/{id}`/`dbs/`,
@@ -3480,6 +3484,7 @@ impl EngineRegistry {
             restore_backoff_base: RESTORE_BACKOFF_BASE,
             restore_backoff_max: RESTORE_BACKOFF_MAX,
             max_open_engines: MAX_OPEN_ENGINES,
+            orphan_gc_cursor: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -4156,26 +4161,35 @@ impl EngineRegistry {
         out
     }
 
-    /// Issue #394: drain the queued post-checkpoint orphan GC of every kind.
+    /// Issues #394/#848: drain a bounded share of the queued post-checkpoint
+    /// orphan GC of every kind.
     ///
     /// Checkpoints only queue database ids; this round reads each current manifest
-    /// and runs the bounded, rate-limited pass loop off the writer lock. Work left
-    /// after a round's bound stays queued for the next one.
+    /// and runs the bounded, rate-limited pass loop off the writer lock. At most
+    /// [`crate::persist::ORPHAN_GC_MAX_DATABASES_PER_ROUND`] queued databases are
+    /// examined across all kinds; the rest stay queued for later rounds. The
+    /// starting kind rotates so a busy kind cannot starve the other kinds of the
+    /// shared budget.
     pub fn gc_orphans_round(&self) -> crate::persist::OrphanGcRoundReport {
         let mut out = crate::persist::OrphanGcRoundReport::default();
         let Some(pair) = &self.persist else {
             return out;
         };
-        for kind in [
+        const KINDS: [crate::paths::ResourceKind; 3] = [
             crate::paths::ResourceKind::D1,
             crate::paths::ResourceKind::Queue,
             crate::paths::ResourceKind::K2,
-        ] {
-            let rep = pair.for_kind(kind).gc_pending_orphans();
+        ];
+        let start = self.orphan_gc_cursor.fetch_add(1, Ordering::Relaxed) % KINDS.len();
+        let mut remaining = crate::persist::ORPHAN_GC_MAX_DATABASES_PER_ROUND;
+        for offset in 0..KINDS.len() {
+            let kind = KINDS[(start + offset) % KINDS.len()];
+            let rep = pair.for_kind(kind).gc_pending_orphans(remaining);
             out.databases += rep.databases;
             out.deleted += rep.deleted;
             out.failed += rep.failed;
             out.requeued += rep.requeued;
+            remaining = remaining.saturating_sub(rep.databases);
         }
         crate::metrics::orphan_gc_round(out.deleted, out.failed, out.requeued);
         out

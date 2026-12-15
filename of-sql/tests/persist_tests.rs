@@ -6,7 +6,9 @@ use of_sql::clock::{Clock, SystemClock, TestClock};
 use of_sql::engine::{EngineError, EngineRegistry, ResultsFormat, SqlStmt, TxnCtx};
 use of_sql::paths::queue_root_for;
 use of_sql::paths::ResourceKind::{self, D1};
-use of_sql::persist::{EpochSpan, Manifest, PersistConfig, Persister};
+use of_sql::persist::{
+    EpochSpan, Manifest, PersistConfig, Persister, ORPHAN_GC_MAX_DATABASES_PER_ROUND,
+};
 use of_sql::seg;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2329,7 +2331,7 @@ fn queued_orphan_gc_loops_past_the_per_pass_cap() {
     }
 
     p.schedule_orphan_gc(DB);
-    let rep = p.gc_pending_orphans();
+    let rep = p.gc_pending_orphans(ORPHAN_GC_MAX_DATABASES_PER_ROUND);
     assert_eq!(rep.databases, 1);
     assert_eq!(rep.deleted, doomed);
     assert_eq!(rep.requeued, 0);
@@ -2381,12 +2383,12 @@ fn queued_orphan_gc_requeues_after_list_failure() {
     .unwrap();
     store.inject_list_failures(vec![StoreError::unavailable(true, "injected")]);
     p.schedule_orphan_gc(DB);
-    let rep = p.gc_pending_orphans();
+    let rep = p.gc_pending_orphans(ORPHAN_GC_MAX_DATABASES_PER_ROUND);
     assert_eq!(rep.databases, 1);
     assert_eq!(rep.deleted, 0);
     assert_eq!(rep.requeued, 1);
     // The next round (with the store healthy) drains the empty prefix.
-    let rep2 = p.gc_pending_orphans();
+    let rep2 = p.gc_pending_orphans(ORPHAN_GC_MAX_DATABASES_PER_ROUND);
     assert_eq!(rep2.databases, 1);
     assert_eq!(rep2.requeued, 0);
 }
@@ -2434,17 +2436,150 @@ fn queued_orphan_gc_requeues_after_delete_failure() {
 
     store.inject_delete_failures(vec![StoreError::unavailable(true, "injected")]);
     p.schedule_orphan_gc(DB);
-    let rep = p.gc_pending_orphans();
+    let rep = p.gc_pending_orphans(ORPHAN_GC_MAX_DATABASES_PER_ROUND);
     assert_eq!(rep.databases, 1);
     assert_eq!(rep.deleted, 0);
     assert_eq!(rep.failed, 1);
     assert_eq!(rep.requeued, 1);
     assert!(store.keys().iter().any(|k| *k == orphan_key));
 
-    let rep2 = p.gc_pending_orphans();
+    let rep2 = p.gc_pending_orphans(ORPHAN_GC_MAX_DATABASES_PER_ROUND);
     assert_eq!(rep2.databases, 1);
     assert_eq!(rep2.deleted, 1);
     assert_eq!(rep2.failed, 0);
     assert_eq!(rep2.requeued, 0);
     assert!(!store.keys().iter().any(|k| *k == orphan_key));
+}
+
+fn orphan_gc_db_id(n: usize) -> String {
+    format!("gc{:024x}", n)
+}
+
+fn orphan_gc_manifest() -> Manifest {
+    Manifest {
+        v: 1,
+        epoch: 1,
+        lsn: 1,
+        holder: "A".into(),
+        expires_at_ms: u64::MAX,
+        tombstone: false,
+        snapshot: None,
+        chain: vec![EpochSpan {
+            epoch: 1,
+            first_lsn: 1,
+        }],
+        promotion: None,
+    }
+}
+
+fn put_orphan_gc_manifest(store: &MemoryStore, kind: ResourceKind, database_id: &str) {
+    of_objstore::block_on_store(store.put(
+        &seg::manifest_key(kind, database_id),
+        &serde_json::to_vec(&orphan_gc_manifest()).unwrap(),
+    ))
+    .unwrap();
+}
+
+fn orphan_gc_test_persister(
+    store: Arc<MemoryStore>,
+    db_root: PathBuf,
+    kind: ResourceKind,
+) -> Persister {
+    Persister::new(
+        store,
+        PersistConfig {
+            lease_ms: 10_000,
+            clock_skew_margin_ms: 500,
+            holder: "A".into(),
+            checkpoint_every_commits: 0,
+            retention_ms: 60_000,
+            snapshot_max_bytes: 1 << 30,
+        },
+        Arc::new(TestClock::new(1_000_000)),
+        db_root,
+        kind,
+    )
+}
+
+#[test]
+fn queued_orphan_gc_database_cap_preserves_fifo_order() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let p = orphan_gc_test_persister(store.clone(), tmp.path().join("db"), D1);
+    let first = orphan_gc_db_id(1);
+    let failing = orphan_gc_db_id(2);
+    let deferred = orphan_gc_db_id(3);
+    for id in [&first, &failing, &deferred] {
+        put_orphan_gc_manifest(&store, D1, id);
+    }
+    let orphan_key = seg::seg_key(D1, &failing, 9, 1);
+    of_objstore::block_on_store(store.put(&orphan_key, b"x")).unwrap();
+
+    for id in [&first, &failing, &deferred] {
+        p.schedule_orphan_gc(id);
+    }
+    store.inject_delete_failures(vec![StoreError::unavailable(true, "injected")]);
+    let rep = p.gc_pending_orphans(2);
+    assert_eq!(rep.databases, 2);
+    assert_eq!(rep.deleted, 0);
+    assert_eq!(rep.failed, 1);
+    assert_eq!(rep.requeued, 2);
+
+    let rep2 = p.gc_pending_orphans(1);
+    assert_eq!(rep2.databases, 1);
+    assert_eq!(rep2.deleted, 0);
+    assert_eq!(rep2.failed, 0);
+    assert_eq!(rep2.requeued, 1);
+    assert!(store.keys().iter().any(|k| *k == orphan_key));
+
+    let rep3 = p.gc_pending_orphans(1);
+    assert_eq!(rep3.databases, 1);
+    assert_eq!(rep3.deleted, 1);
+    assert_eq!(rep3.failed, 0);
+    assert_eq!(rep3.requeued, 0);
+    assert!(!store.keys().iter().any(|k| *k == orphan_key));
+}
+
+#[test]
+fn orphan_gc_round_caps_shared_database_budget_and_rotates_kinds() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let root = tmp.path().join("dbs");
+    let d1 = Arc::new(orphan_gc_test_persister(store.clone(), root.clone(), D1));
+    let queue = Arc::new(orphan_gc_test_persister(
+        store.clone(),
+        queue_root_for(&root),
+        ResourceKind::Queue,
+    ));
+    let k2 = Arc::new(orphan_gc_test_persister(
+        store.clone(),
+        of_sql::paths::k2_root_for(&root),
+        ResourceKind::K2,
+    ));
+    let reg = EngineRegistry::new(root.clone()).with_persisters(of_sql::engine::PersisterPair {
+        d1: d1.clone(),
+        queue: queue.clone(),
+        k2,
+    });
+
+    for i in 0..(2 * ORPHAN_GC_MAX_DATABASES_PER_ROUND) {
+        let id = orphan_gc_db_id(i);
+        put_orphan_gc_manifest(&store, D1, &id);
+        d1.schedule_orphan_gc(&id);
+    }
+    let queued_db = orphan_gc_db_id(10_000);
+    put_orphan_gc_manifest(&store, ResourceKind::Queue, &queued_db);
+    let queue_orphan_key = seg::seg_key(ResourceKind::Queue, &queued_db, 9, 1);
+    of_objstore::block_on_store(store.put(&queue_orphan_key, b"x")).unwrap();
+    queue.schedule_orphan_gc(&queued_db);
+
+    let first = reg.gc_orphans_round();
+    assert_eq!(first.databases, ORPHAN_GC_MAX_DATABASES_PER_ROUND);
+    assert_eq!(first.requeued, ORPHAN_GC_MAX_DATABASES_PER_ROUND + 1);
+    assert!(store.keys().iter().any(|k| *k == queue_orphan_key));
+
+    let second = reg.gc_orphans_round();
+    assert_eq!(second.databases, ORPHAN_GC_MAX_DATABASES_PER_ROUND);
+    assert_eq!(second.requeued, 1);
+    assert!(!store.keys().iter().any(|k| *k == queue_orphan_key));
 }

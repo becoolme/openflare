@@ -11,7 +11,7 @@ use crate::timeline::{self, TimelineEntry, TimelineIndex};
 use of_objstore::{ObjectStore, StoreError};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -304,6 +304,11 @@ pub const MAX_GC_PASSES_PER_ROUND: usize = 64;
 /// not saturate the object store with listing/deleting calls.
 pub const GC_PASS_PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
 
+/// Issue #848: maximum number of queued databases examined in one orphan-GC
+/// round across every resource kind. Per-database passes are already bounded
+/// by [`MAX_GC_PASSES_PER_ROUND`], so this cap bounds the whole round.
+pub const ORPHAN_GC_MAX_DATABASES_PER_ROUND: usize = 32;
+
 /// How many baseline snapshots GC keeps (the newest N). More than one lets a reader/follower that
 /// is one checkpoint behind continue with the segment chain instead of a full re-bootstrap.
 /// This is bounded retention, not PITR: GC still deletes everything older than the window.
@@ -363,8 +368,36 @@ pub struct OrphanGcRoundReport {
     pub databases: usize,
     pub deleted: usize,
     pub failed: usize,
-    /// Databases with work left that were put back in the queue for a later round.
+    /// Databases left queued for a later round, either because this round's
+    /// database budget was exhausted or because their own work was incomplete.
     pub requeued: usize,
+}
+
+/// FIFO queue of database ids waiting for orphan GC. The set coalesces repeat
+/// schedules while the deque preserves round-robin order: an id whose work is
+/// incomplete goes behind ids that have not been examined yet.
+#[derive(Default)]
+struct PendingOrphanGc {
+    ids: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+impl PendingOrphanGc {
+    fn schedule(&mut self, database_id: &str) {
+        if self.ids.insert(database_id.to_string()) {
+            self.order.push_back(database_id.to_string());
+        }
+    }
+
+    fn pop_front(&mut self) -> Option<String> {
+        let database_id = self.order.pop_front()?;
+        self.ids.remove(&database_id);
+        Some(database_id)
+    }
+
+    fn len(&self) -> usize {
+        self.order.len()
+    }
 }
 
 /// MIG-9/MIG-10: the self-check retry policy and URL sanitization now live in the shared crate
@@ -403,7 +436,7 @@ pub struct Persister {
     /// Issue #394: databases whose post-checkpoint orphan GC is queued for the
     /// periodic sweeper. Checkpoints run under the writer lock, so they only
     /// record the id here; listing/deleting happens off that lock.
-    pending_orphan_gc: Mutex<HashSet<String>>,
+    pending_orphan_gc: Mutex<PendingOrphanGc>,
 }
 
 impl std::fmt::Debug for Persister {
@@ -460,7 +493,7 @@ impl Persister {
             kind,
             time_travel_retention_ms: 0,
             max_segment_bytes: seg::SEG_MAX_BYTES,
-            pending_orphan_gc: Mutex::new(HashSet::new()),
+            pending_orphan_gc: Mutex::new(PendingOrphanGc::default()),
         }
     }
 
@@ -1862,24 +1895,40 @@ impl Persister {
             .pending_orphan_gc
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        pending.insert(database_id.to_string());
+        pending.schedule(database_id);
     }
 
-    /// Drain this Persister's queued orphan-GC work (issue #394).
+    /// Drain up to `max_databases` of this Persister's queued orphan-GC work
+    /// (issues #394 and #848).
     ///
     /// Runs off the writer lock. Each database is GC'd against a freshly read
-    /// manifest; passes loop until the per-round bound or until no deleteable
-    /// object remains. Work left over is queued again for the next sweep.
-    pub fn gc_pending_orphans(&self) -> OrphanGcRoundReport {
-        let pending: Vec<String> = {
-            let mut pending = self
+    /// manifest; passes loop until the per-database round bound or until no
+    /// deleteable object remains. Ids beyond `max_databases` stay queued, and
+    /// work left over is queued again behind them for the next sweep.
+    pub fn gc_pending_orphans(&self, max_databases: usize) -> OrphanGcRoundReport {
+        let (pending, deferred) = {
+            let mut queued = self
                 .pending_orphan_gc
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            pending.drain().collect()
+            let mut pending = Vec::new();
+            for _ in 0..max_databases {
+                let Some(database_id) = queued.pop_front() else {
+                    break;
+                };
+                pending.push(database_id);
+            }
+            (pending, queued.len())
         };
-        let mut out = OrphanGcRoundReport::default();
+        let mut out = OrphanGcRoundReport {
+            requeued: deferred,
+            ..OrphanGcRoundReport::default()
+        };
         for database_id in pending {
+            // Reading the manifest is billable work even when the database has
+            // since vanished or been tombstoned, so every popped id consumes
+            // part of the round's database budget.
+            out.databases += 1;
             let manifest = match self.read_manifest_doc(&database_id) {
                 Ok(Some(m)) => m,
                 // No manifest left (dropped/reclaimed): nothing to collect.
@@ -1898,7 +1947,6 @@ impl Persister {
             if manifest.tombstone {
                 continue;
             }
-            out.databases += 1;
             let baseline_lsn = manifest.snapshot.as_ref().map(|s| s.lsn).unwrap_or(0);
             let rep = self.gc_orphans_until_clean(
                 &database_id,
