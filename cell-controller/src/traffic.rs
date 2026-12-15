@@ -1661,6 +1661,34 @@ mod tests {
         assert_eq!(w.visitors.len(), 2);
     }
 
+    #[test]
+    fn corrupt_state_payload_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let minute = NOW - 2 * MINUTE;
+        let mut acc = TrafficAccumulator::new();
+        acc.merge(&collection(minute, vec![host("app.example.com", 2)]), NOW);
+        let keys: Vec<BucketKey> = acc.buckets.keys().cloned().collect();
+        let rows = acc.rows_for_keys(&keys);
+        {
+            let (mut store, _) = TrafficStateStore::open(&state_dir).expect("open state");
+            store.upsert_rows(&rows).expect("write state");
+        }
+        let conn = rusqlite::Connection::open(state_dir.join("traffic-buckets.sqlite3"))
+            .expect("open corruption connection");
+        conn.execute(
+            "UPDATE buckets SET payload = ?",
+            params![b"not-json".as_slice()],
+        )
+        .expect("corrupt payload");
+        drop(conn);
+
+        assert!(
+            TrafficStateStore::open(&state_dir).is_err(),
+            "corrupt state must not be silently discarded"
+        );
+    }
+
     #[tokio::test]
     async fn restart_merges_late_pod_data_into_the_reloaded_snapshot() {
         let dir = tempfile::tempdir().unwrap();

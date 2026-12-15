@@ -44,11 +44,13 @@ Both containers must read the token from the same secret.
   `cron_state_dir`, then the controller working directory as the local-dev
   fallback. Clean buckets stay there for the merge horizon. A controller
   restart reloads them, so late pod data is added to the same total instead
-  of replacing the stored minute with only that pod's partial counts. If
-  that state cannot be opened or written, the collector stays off or skips
-  the push rather than risking a partial overwrite. A crash after a pod
-  drain but before the pre-push write can still lose the newly drained
-  data; it cannot make an already stored count go down.
+  of replacing the stored minute with only that pod's partial counts. This
+  guarantee requires one collector at a time and a state directory that
+  itself survives the restart (normally the durable volume used for the
+  revision fence). If that state cannot be opened or written, the collector
+  stays off or skips the push rather than risking a partial overwrite. A
+  crash after a pod drain but before the pre-push write can still lose the
+  newly drained data; it cannot make an already stored count go down.
 - A bucket stays pending until a push that contains it succeeds. Pending
   buckets are kept for up to 60 minutes while the control plane is
   unreachable, then dropped (`of_cell_traffic_push_total{outcome="dropped"}`).
