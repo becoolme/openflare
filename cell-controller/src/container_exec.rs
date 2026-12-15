@@ -37,8 +37,17 @@ pub const SWEEP_INTERVAL_MS: u64 = 60_000;
 /// paired request, counts as an orphan: far beyond the longest
 /// legitimate op lifetime (`MAX_TIMEOUT_MS` plus redelivery slack),
 /// mirroring the volume-backup `ORPHAN_TTL` sweep. Parsable requests
-/// instead expire at their own `deadline_unix_ms`.
+/// instead expire at their own `deadline_unix_ms`, plus
+/// [`DEADLINE_GRACE_MS`].
 pub const ORPHAN_TTL_MS: u64 = (2 * 3600 + MAX_TIMEOUT_MS / 1000) * 1000;
+/// Grace after a parsable request's deadline before its files are
+/// swept. The sweep runs inside `execute` of the CURRENT op and can
+/// only exempt that op, so an op still pending later in the same tick
+/// must not lose its (unconsumed) result the instant its deadline
+/// passes: the tick that delivers it runs within this window and its
+/// own `execute` consumes the result first. Abandoned pairs are still
+/// reclaimed, one interval late.
+pub const DEADLINE_GRACE_MS: u64 = SWEEP_INTERVAL_MS;
 /// Requests this controller writes are a few hundred bytes; a larger
 /// file in the dir is not trusted enough to parse for a deadline.
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
@@ -391,10 +400,11 @@ impl ContainerExecExecutor {
         let mut removed = 0;
         for (stem, slot) in &stems {
             let stale = match slot.deadline_ms {
-                // Parsable request: expire at its own deadline. The
-                // runner stops at `timeoutMs`, strictly inside this
-                // deadline (which adds a poll/readback margin).
-                Some(deadline) => now_ms >= deadline,
+                // Parsable request: expire at its deadline plus the
+                // grace above. The runner stops at `timeoutMs`,
+                // strictly inside this deadline (which adds a
+                // poll/readback margin).
+                Some(deadline) => now_ms >= deadline.saturating_add(DEADLINE_GRACE_MS),
                 None if slot.has_request => orphan_past_ttl(slot),
                 None => orphan_past_ttl(slot),
             };
@@ -649,9 +659,13 @@ mod tests {
         let dir = root.path().join(DIR);
         std::fs::create_dir_all(&dir).unwrap();
         let now = now_ms();
-        // Abandoned pair past its deadline: must be swept.
-        write_request(&dir, "op-old", now - 1);
+        // Abandoned pair past its deadline plus the grace: swept.
+        write_request(&dir, "op-old", now - DEADLINE_GRACE_MS - 1);
         std::fs::write(dir.join(format!("op-old{RESULT_SUFFIX}")), b"{}").unwrap();
+        // Deadline just passed, inside the grace: kept, so an op
+        // still pending later in this tick can consume its result.
+        write_request(&dir, "op-grace", now - 1);
+        std::fs::write(dir.join(format!("op-grace{RESULT_SUFFIX}")), b"{}").unwrap();
         // Fresh pair with a future deadline: runner may still take it.
         write_request(&dir, "op-fresh", now + 3_600_000);
         std::fs::write(dir.join(format!("op-fresh{RESULT_SUFFIX}")), b"{}").unwrap();
@@ -675,6 +689,10 @@ mod tests {
         assert!(dir.join(format!("op-fresh{REQUEST_SUFFIX}")).exists());
         assert!(dir.join(format!("op-fresh{RESULT_SUFFIX}")).exists());
         assert!(
+            dir.join(format!("op-grace{RESULT_SUFFIX}")).exists(),
+            "result inside the deadline grace is not swept under a pending op"
+        );
+        assert!(
             dir.join(format!("op1{REQUEST_SUFFIX}")).exists(),
             "current op is exempt from the sweep"
         );
@@ -683,7 +701,7 @@ mod tests {
 
         // Throttled: a second execute inside the interval does not
         // re-sweep, even for a newly abandoned expired pair.
-        write_request(&dir, "op-old2", now - 1);
+        write_request(&dir, "op-old2", now - DEADLINE_GRACE_MS - 1);
         assert!(matches!(
             executor.execute(&op()).await,
             ContainerExecExecution::Defer

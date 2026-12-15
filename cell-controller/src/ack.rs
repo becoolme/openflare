@@ -509,7 +509,8 @@ pub const MAX_RETRY_AFTER: std::time::Duration = std::time::Duration::from_secs(
 
 /// Parse a `Retry-After` header value: delay-seconds or an HTTP-date
 /// (IMF-fixdate, as sent by reqwest/chrono parsers). Returns `None`
-/// for unparsable values and past dates.
+/// for unparsable values; a date at or before `now` means "retry now"
+/// (`Some(Duration::ZERO)`). Results are capped at [`MAX_RETRY_AFTER`].
 fn parse_retry_after(value: &str, now: DateTime<Utc>) -> Option<std::time::Duration> {
     let value = value.trim();
     if let Ok(secs) = value.parse::<u64>() {

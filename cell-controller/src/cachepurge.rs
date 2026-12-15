@@ -474,6 +474,53 @@ mod tests {
         assert_eq!(ack.result.as_ref().unwrap()["pods"], 1);
     }
 
+    /// Raw loopback server answering one request with a chunked body
+    /// (no Content-Length, so `bounded_purged` must enforce the cap
+    /// while streaming chunks, not via the length shortcut).
+    async fn spawn_chunked(chunks: Vec<Vec<u8>>) -> String {
+        let listener = TokListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 16384];
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(2), sock.read(&mut buf)).await;
+            let mut resp =
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n"
+                    .to_vec();
+            for chunk in &chunks {
+                resp.extend_from_slice(format!("{:x}\r\n", chunk.len()).as_bytes());
+                resp.extend_from_slice(chunk);
+                resp.extend_from_slice(b"\r\n");
+            }
+            resp.extend_from_slice(b"0\r\n\r\n");
+            let _ = sock.write_all(&resp).await;
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[tokio::test]
+    async fn chunked_oversize_body_is_capped_while_streaming() {
+        // One chunk far beyond the cap, no Content-Length.
+        let mut big = br#"{"purged":9,"pad":""#.to_vec();
+        big.extend(std::iter::repeat_n(b'x', MAX_PURGE_RESPONSE_BYTES * 4));
+        big.extend_from_slice(br#""}"#);
+        let url = spawn_chunked(vec![big]).await;
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        assert!(resp.content_length().is_none(), "chunked has no length");
+        assert_eq!(
+            bounded_purged(resp).await,
+            0,
+            "oversize chunked body dropped"
+        );
+
+        // A small chunked body still yields its count.
+        let url = spawn_chunked(vec![br#"{"purged":"#.to_vec(), b"7}".to_vec()]).await;
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        assert_eq!(bounded_purged(resp).await, 7);
+    }
+
     #[tokio::test]
     async fn malformed_payload_fails_before_any_io() {
         let (base, hits) = spawn_stub("test-token", StatusCode::OK).await;
