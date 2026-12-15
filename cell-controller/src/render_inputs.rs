@@ -455,12 +455,6 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
         }
     }
     let doc = serde_json::json!({ "vars": vars, "secrets": secrets });
-    of_securefs::atomic_write(
-        &dir.join(RENDER_INPUTS_FILE),
-        serde_json::to_string(&doc).unwrap_or_default().as_bytes(),
-        0o600,
-    )
-    .map_err(|e| format!("{RENDER_INPUTS_FILE}: {e}"))?;
 
     // P1: provider credentials in a SEPARATE file — the host's render
     // path must stay byte-compatible (it knows only vars/secrets).
@@ -507,14 +501,6 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
         }
     }
     let pg_doc = serde_json::json!({ "tenants": pg });
-    of_securefs::atomic_write(
-        &dir.join(PG_CREDENTIALS_FILE),
-        serde_json::to_string(&pg_doc)
-            .unwrap_or_default()
-            .as_bytes(),
-        0o600,
-    )
-    .map_err(|e| format!("{PG_CREDENTIALS_FILE}: {e}"))?;
 
     let registry_credentials =
         serde_json::Map::from_iter(payload.container_registry.iter().filter_map(
@@ -536,14 +522,45 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
             },
         ));
     let registry_doc = serde_json::json!({ "credentials": registry_credentials });
-    of_securefs::atomic_write(
+
+    // Stage all three documents as fsynced temp files FIRST: every
+    // fallible write (disk full, permissions) fails here, before any
+    // target is replaced, so the previous three-file set stays intact
+    // as one generation. The rename phase then replaces the credential
+    // files first and render-inputs.json LAST — the host renders new
+    // vars/secrets only after the credentials they reference are
+    // already in place, never against a stale pg-credentials.json.
+    let staged_render = of_securefs::stage_write(
+        &dir.join(RENDER_INPUTS_FILE),
+        serde_json::to_string(&doc).unwrap_or_default().as_bytes(),
+        0o600,
+    )
+    .map_err(|e| format!("{RENDER_INPUTS_FILE}: {e}"))?;
+    let staged_pg = of_securefs::stage_write(
+        &dir.join(PG_CREDENTIALS_FILE),
+        serde_json::to_string(&pg_doc)
+            .unwrap_or_default()
+            .as_bytes(),
+        0o600,
+    )
+    .map_err(|e| format!("{PG_CREDENTIALS_FILE}: {e}"))?;
+    let staged_registry = of_securefs::stage_write(
         &dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE),
         serde_json::to_string(&registry_doc)
             .unwrap_or_default()
             .as_bytes(),
         0o600,
     )
-    .map_err(|e| format!("{CONTAINER_REGISTRY_CREDENTIALS_FILE}: {e}"))
+    .map_err(|e| format!("{CONTAINER_REGISTRY_CREDENTIALS_FILE}: {e}"))?;
+    staged_pg
+        .commit()
+        .map_err(|e| format!("{PG_CREDENTIALS_FILE}: {e}"))?;
+    staged_registry
+        .commit()
+        .map_err(|e| format!("{CONTAINER_REGISTRY_CREDENTIALS_FILE}: {e}"))?;
+    staged_render
+        .commit()
+        .map_err(|e| format!("{RENDER_INPUTS_FILE}: {e}"))
 }
 
 /// Default render-inputs dir under the host work dir (the config maps
@@ -642,6 +659,44 @@ mod tests {
                 assert_eq!(std::fs::read(dir.join(RENDER_INPUTS_FILE)).unwrap(), before);
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mid_sequence_failure_keeps_all_three_files_on_previous_generation() {
+        // pg-credentials.json as a directory makes its rename fail. The
+        // old sequential write replaced render-inputs.json first, so a
+        // failure here left new vars/secrets against stale PG
+        // credentials. Staging must leave all three files untouched
+        // (render-inputs is renamed last, after the credentials).
+        let dir = tmp("mixedgen");
+        write_render_inputs(&dir, &payload()).unwrap();
+        let before_render = std::fs::read(dir.join(RENDER_INPUTS_FILE)).unwrap();
+        let before_registry = std::fs::read(dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE)).unwrap();
+        std::fs::remove_file(dir.join(PG_CREDENTIALS_FILE)).unwrap();
+        std::fs::create_dir(dir.join(PG_CREDENTIALS_FILE)).unwrap();
+        let changed: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"new","tenants":{"t1":{"vars":{"ofvar:w:k":"v2"},"secrets":{}}}}"#,
+        )
+        .unwrap();
+        assert!(write_render_inputs(&dir, &changed).is_err());
+        assert_eq!(
+            std::fs::read(dir.join(RENDER_INPUTS_FILE)).unwrap(),
+            before_render,
+            "render-inputs must stay on the previous generation"
+        );
+        assert_eq!(
+            std::fs::read(dir.join(CONTAINER_REGISTRY_CREDENTIALS_FILE)).unwrap(),
+            before_registry
+        );
+        assert!(dir.join(PG_CREDENTIALS_FILE).is_dir());
+        // No staged temp files may linger.
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

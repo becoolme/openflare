@@ -75,6 +75,49 @@ pub const CLAIM_BUDGET_DEFAULT_BYTES: u64 = 4 * 1024 * 1024;
 /// Upper bound of the budget -- aligned with of-sql `CLAIM_BYTES_MAX`; a larger budget has no
 /// point (producer batch is 288KB, claim cap is 100x128KB=12.8MB).
 pub const CLAIM_BUDGET_MAX_BYTES: u64 = 32 * 1024 * 1024;
+/// Hard cap on one pod dispatch response body (outcome or typed error).
+/// A QueueOutcome only carries batch-sized id lists, so 1 MiB is generous;
+/// a pod streaming past it is rejected as malformed instead of being
+/// buffered whole into the shared cell-controller's memory.
+pub const MAX_INVOKER_BODY_BYTES: usize = 1024 * 1024;
+/// Hard cap on one of-sql response body. Claim responses carry
+/// hex-encoded message bodies (2x the raw claim byte budget) plus the
+/// envelope, so the cap is twice the largest claim budget plus slack —
+/// still a hard bound, streamed, never buffered unbounded.
+pub const MAX_SQL_BODY_BYTES: usize = (CLAIM_BUDGET_MAX_BYTES * 2) as usize + 1024 * 1024;
+
+/// Why a capped body read failed: the peer exceeded `cap`, or the
+/// transport did.
+#[derive(Debug)]
+enum CappedBodyError {
+    TooLarge,
+    Transport(reqwest::Error),
+}
+
+/// Stream a response body under a hard `cap`, aborting as soon as the cap
+/// is crossed instead of buffering the whole body first. A truthful
+/// Content-Length over the cap is refused before any body byte is read;
+/// a missing or lying one is still caught by the streaming bound, so the
+/// peer controls at most `cap` plus one chunk of memory.
+async fn read_body_capped(
+    mut resp: reqwest::Response,
+    cap: usize,
+) -> Result<Vec<u8>, CappedBodyError> {
+    let declared = resp.content_length();
+    if declared.map(|len| len > cap as u64).unwrap_or(false) {
+        return Err(CappedBodyError::TooLarge);
+    }
+    // Never reserve more than the cap, even for a declared length.
+    let mut bytes = Vec::with_capacity(declared.unwrap_or(0).min(cap as u64) as usize);
+    while let Some(chunk) = resp.chunk().await.map_err(CappedBodyError::Transport)? {
+        let total = bytes.len().saturating_add(chunk.len());
+        if total > cap {
+            return Err(CappedBodyError::TooLarge);
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
 fn unix_nanos() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -271,7 +314,9 @@ impl QueueSqlClient {
             .await
             .map_err(|_| SqlCallError::Transport)?;
         let status = resp.status().as_u16();
-        let text = resp.bytes().await.map_err(|_| SqlCallError::Transport)?;
+        let text = read_body_capped(resp, MAX_SQL_BODY_BYTES)
+            .await
+            .map_err(|_| SqlCallError::Transport)?;
         let doc: serde_json::Value =
             serde_json::from_slice(&text).map_err(|_| SqlCallError::Transport)?;
         if doc.get("success").and_then(|v| v.as_bool()) == Some(true) {
@@ -601,10 +646,21 @@ impl QueueInvoker for HttpQueueInvoker {
                 detail: Some(e.to_string()),
             })?;
         let status = resp.status().as_u16();
-        let bytes = resp.bytes().await.map_err(|e| DeliveryError {
-            reason: "transport",
-            detail: Some(format!("status={status} body-read: {e}")),
-        })?;
+        let bytes = match read_body_capped(resp, MAX_INVOKER_BODY_BYTES).await {
+            Ok(bytes) => bytes,
+            Err(CappedBodyError::TooLarge) => {
+                return Err(DeliveryError {
+                    reason: "malformed",
+                    detail: Some(format!("status={status} body too large")),
+                })
+            }
+            Err(CappedBodyError::Transport(e)) => {
+                return Err(DeliveryError {
+                    reason: "transport",
+                    detail: Some(format!("status={status} body-read: {e}")),
+                })
+            }
+        };
         // Judge the of-host typed error first (the `{delivered:false,error:{code}}`
         // shape would also be swallowed by QueueOutcome's all-default parse -> it must be checked first).
         if let Some(code) = platform_error_code(&bytes) {
@@ -955,6 +1011,25 @@ async fn lane_handle(
     map.get(qid).cloned()
 }
 
+/// Lane-identity fence for a delivery task that is settling long after
+/// it spawned: the task must mutate the EXACT lane it was spawned from.
+/// A queue id alone is not enough — `tick` clears or retains lanes away
+/// (desired expired/changed) and a later snapshot recreates a fresh lane
+/// for the same queue id; the stale task settling against the new lane
+/// would steal its pending messages, erase its real in-flight count, or
+/// reset its backoffs. Returns the expected lane only while the map
+/// still registers that very `Arc` for `qid`.
+async fn live_lane(
+    lanes: &Mutex<BTreeMap<String, Arc<Mutex<Lane>>>>,
+    qid: &str,
+    expected: &Arc<Mutex<Lane>>,
+) -> Option<Arc<Mutex<Lane>>> {
+    let map = lanes.lock().await;
+    map.get(qid)
+        .filter(|current| Arc::ptr_eq(current, expected))
+        .cloned()
+}
+
 impl QueueDispatcher {
     pub fn new(
         sql: Arc<QueueSqlClient>,
@@ -1119,7 +1194,8 @@ impl QueueDispatcher {
                 lane.worker_id = entry.worker_id;
                 lane.pod_id = entry.pod_id;
                 lane.cfg = entry.cfg;
-                self.process_lane(&entry.qid, &mut lane, now_ms).await
+                self.process_lane(&entry.qid, &entry.lane, &mut lane, now_ms)
+                    .await
             }
         });
         for lane_out in futures::future::join_all(futs).await {
@@ -1139,7 +1215,13 @@ impl QueueDispatcher {
 
     /// One lane's share of a tick. The caller already holds this lane's mutex;
     /// other lanes run independently.
-    async fn process_lane(&self, qid: &str, lane: &mut Lane, now_ms: i64) -> LaneTick {
+    async fn process_lane(
+        &self,
+        qid: &str,
+        lane_arc: &Arc<Mutex<Lane>>,
+        lane: &mut Lane,
+        now_ms: i64,
+    ) -> LaneTick {
         let mut out = LaneTick::default();
         // T37b-r6 release retry: groups whose backend call failed on the previous tick are retried once
         // per group per tick (delay=0 -- the lane backoff has passed, make visible again immediately);
@@ -1338,7 +1420,7 @@ impl QueueDispatcher {
             lane.pending_bytes = 0;
             lane.pending_since_ms = None;
             lane.inflight += 1;
-            self.spawn_deliver(qid.to_string(), lane, batch, now_ms);
+            self.spawn_deliver(qid.to_string(), lane_arc, lane, batch, now_ms);
             out.dispatched += 1;
         }
         out
@@ -1346,11 +1428,23 @@ impl QueueDispatcher {
 
     /// Asynchronous delivery + settlement -- tick does not block; global semaphore + lane inflight
     /// double gate.
-    fn spawn_deliver(&self, queue_id: String, lane: &Lane, batch: Vec<PendingMsg>, _now_ms: i64) {
+    fn spawn_deliver(
+        &self,
+        queue_id: String,
+        lane_arc: &Arc<Mutex<Lane>>,
+        lane: &Lane,
+        batch: Vec<PendingMsg>,
+        _now_ms: i64,
+    ) {
         let sql = self.sql.clone();
         let invoker = self.invoker.clone();
         let sem = self.global_sem.clone();
         let lanes = self.lanes.clone();
+        // The exact lane this batch came from. Settlement below may only
+        // touch lane bookkeeping (pending/inflight/backoff/release-retry)
+        // while this Arc is still the lane registered for the queue id;
+        // batch settlement itself always proceeds by lease ids.
+        let expected_lane = lane_arc.clone();
         let pod = lane.pod_id.clone();
         let tenant = lane.tenant_id.clone();
         let worker = lane.worker_id.clone();
@@ -1455,7 +1549,7 @@ impl QueueDispatcher {
                     // Give back the pending ones too -- the lease of a partial batch would expire during
                     // the backoff window, the backend would make it visible again, and a duplicate claim would burn
                     // attempts / cause double delivery; a platform failure always releases everything.
-                    let (delay_secs, rest) = match lane_handle(&lanes, &qid2).await {
+                    let (delay_secs, rest) = match live_lane(&lanes, &qid2, &expected_lane).await {
                         Some(lane) => {
                             let mut l = lane.lock().await;
                             l.platform_streak = l.platform_streak.saturating_add(1);
@@ -1482,7 +1576,7 @@ impl QueueDispatcher {
                         );
                     }
                     let failed = settle_release(&sql, &throttle, &queue_id, &all, delay_secs).await;
-                    if let Some(lane) = lane_handle(&lanes, &qid2).await {
+                    if let Some(lane) = live_lane(&lanes, &qid2, &expected_lane).await {
                         let mut l = lane.lock().await;
                         l.inflight = l.inflight.saturating_sub(1);
                         if !failed.is_empty() {
@@ -1517,7 +1611,7 @@ impl QueueDispatcher {
                     });
                     let settle_failure =
                         settle(&sql, &throttle, &queue_id, &tenant, &cfg, &batch, &result).await;
-                    if let Some(lane) = lane_handle(&lanes, &qid2).await {
+                    if let Some(lane) = live_lane(&lanes, &qid2, &expected_lane).await {
                         let mut l = lane.lock().await;
                         l.inflight = l.inflight.saturating_sub(1);
                         if settle_failure.backs_off_source_lane() {
@@ -2777,6 +2871,224 @@ mod tests {
             2,
             "in-flight batches must never exceed max_concurrency"
         );
+    }
+
+    /// A delivery task that finishes after its lane was cleared and a
+    /// fresh lane recreated for the same queue id must settle its own
+    /// batch by lease id but leave the NEW lane's bookkeeping alone:
+    /// decrementing the new lane's `inflight` would erase a real
+    /// in-flight batch and break `max_concurrency`, and resetting its
+    /// platform backoff would cancel a backoff the new lane earned.
+    #[tokio::test]
+    async fn stale_delivery_task_does_not_mutate_recreated_lane() {
+        let (addr, world) = spawn_fake_sql().await;
+        {
+            let mut w = world.lock().unwrap();
+            let q = w.queues.entry(QID.into()).or_default();
+            for id in ["m1", "m2"] {
+                q.msgs.insert(
+                    id.into(),
+                    FakeMsg {
+                        body_hex: "aa".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        let inv = Arc::new(GatedInvoker::new());
+        let d = dispatcher(&addr, inv.clone(), cfg("h1"));
+        let desired = desired_with(json!([{
+            "queueId": QID, "queueName": "q", "maxBatchSize": 1
+        }]));
+        let exp = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let assigns = assignments();
+
+        // First lane dispatches m1 into the gated invoker.
+        for _ in 0..100 {
+            if inv.started.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            d.tick(Some(&desired), Some(exp), &assigns, chrono::Utc::now())
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(inv.started.load(Ordering::SeqCst), 1);
+
+        // Desired lapses: all lanes cleared. The next tick recreates a
+        // fresh lane for the same queue id and dispatches m2 into it.
+        d.lanes.lock().await.clear();
+        for _ in 0..100 {
+            if inv.started.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            d.tick(Some(&desired), Some(exp), &assigns, chrono::Utc::now())
+                .await;
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(inv.started.load(Ordering::SeqCst), 2);
+        let lane2 = lane_handle(&d.lanes, QID).await.expect("recreated lane");
+        {
+            let mut l = lane2.lock().await;
+            assert_eq!(l.inflight, 1);
+            l.platform_streak = 3;
+            l.platform_not_before_ms = 123_456;
+        }
+
+        // Release exactly the oldest (stale) delivery. It acks m1 in the
+        // backend, then must NOT touch lane2.
+        inv.gate.add_permits(1);
+        settle_until(&world, |w| {
+            w.queues
+                .get(QID)
+                .map(|q| !q.msgs.contains_key("m1"))
+                .unwrap_or(false)
+        })
+        .await;
+        // Grace for the stale task's post-settle lane update attempt.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        {
+            let l = lane2.lock().await;
+            assert_eq!(
+                l.inflight, 1,
+                "stale task must not decrement the recreated lane's inflight"
+            );
+            assert_eq!(
+                l.platform_streak, 3,
+                "stale task must not reset platform streak"
+            );
+            assert_eq!(
+                l.platform_not_before_ms, 123_456,
+                "stale task must not clear the recreated lane's backoff"
+            );
+        }
+
+        // The recreated lane's own batch still settles normally.
+        inv.release_all();
+        settle_until(&world, |w| {
+            w.queues
+                .get(QID)
+                .map(|q| q.msgs.is_empty())
+                .unwrap_or(false)
+        })
+        .await;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            if lane2.lock().await.inflight == 0 {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "lane2 never drained"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Platform-failure twin of the stale-task race: the stale task's
+    /// release-backoff path used to steal the recreated lane's pending
+    /// messages (and set its platform backoff) when it looked the lane
+    /// up by queue id alone. The stale batch is still released by lease
+    /// id; the new lane's pending queue stays intact.
+    #[tokio::test]
+    async fn stale_platform_failure_does_not_steal_recreated_lane_pending() {
+        struct GatedPlatformFail {
+            started: AtomicU64,
+            gate: tokio::sync::Semaphore,
+        }
+        #[async_trait::async_trait]
+        impl QueueInvoker for GatedPlatformFail {
+            async fn dispatch(
+                &self,
+                _pod: &str,
+                _req: DispatchRequest,
+            ) -> Result<QueueOutcome, DeliveryError> {
+                self.started.fetch_add(1, Ordering::SeqCst);
+                let permit = self.gate.acquire().await.expect("gate semaphore open");
+                permit.forget();
+                Err(DeliveryError::of("transport"))
+            }
+        }
+
+        let (addr, world) = spawn_fake_sql().await;
+        {
+            let mut w = world.lock().unwrap();
+            w.queues.entry(QID.into()).or_default().msgs.insert(
+                "m1".into(),
+                FakeMsg {
+                    body_hex: "aa".into(),
+                    ..Default::default()
+                },
+            );
+        }
+        let inv = Arc::new(GatedPlatformFail {
+            started: AtomicU64::new(0),
+            gate: tokio::sync::Semaphore::new(0),
+        });
+        let d = dispatcher(&addr, inv.clone(), cfg("h1"));
+        let desired = desired_with(json!([{
+            "queueId": QID, "queueName": "q", "maxBatchSize": 3
+        }]));
+        let exp = chrono::Utc::now() + chrono::Duration::minutes(5);
+        let assigns = assignments();
+
+        // First lane claims m1 and, after the batch timeout, dispatches
+        // it into the gated failing invoker.
+        tick_pair(&d, &desired, exp, &assigns).await;
+        for _ in 0..100 {
+            if inv.started.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(inv.started.load(Ordering::SeqCst), 1);
+
+        // Lanes cleared and recreated; the new lane claims m2+m3 into
+        // pending (batch of 3 not full yet, so nothing dispatches).
+        d.lanes.lock().await.clear();
+        {
+            let mut w = world.lock().unwrap();
+            let q = w.queues.entry(QID.into()).or_default();
+            for id in ["m2", "m3"] {
+                q.msgs.insert(
+                    id.into(),
+                    FakeMsg {
+                        body_hex: "bb".into(),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+        d.tick(Some(&desired), Some(exp), &assigns, chrono::Utc::now())
+            .await;
+        let lane2 = lane_handle(&d.lanes, QID).await.expect("recreated lane");
+        {
+            let l = lane2.lock().await;
+            let pending: Vec<&str> = l.pending.iter().map(|m| m.id.as_str()).collect();
+            assert_eq!(pending, ["m2", "m3"]);
+        }
+
+        // The stale delivery now fails platform-side: m1 is released by
+        // lease id (attempts given back), but lane2 keeps its pending.
+        inv.gate.add_permits(1);
+        settle_until(&world, |w| {
+            w.queues
+                .get(QID)
+                .and_then(|q| q.msgs.get("m1"))
+                .map(|m| m.lease_id.is_none() && m.attempts == 0)
+                .unwrap_or(false)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let l = lane2.lock().await;
+        let pending: Vec<&str> = l.pending.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(
+            pending,
+            ["m2", "m3"],
+            "stale platform failure must not steal the recreated lane's pending"
+        );
+        assert_eq!(l.platform_streak, 0);
+        assert_eq!(l.platform_not_before_ms, 0);
+        assert_eq!(l.inflight, 0);
     }
 
     #[tokio::test]
@@ -4147,6 +4459,91 @@ mod tests {
         let detail = err.detail.unwrap();
         assert!(detail.contains("status=500"), "{detail}");
         assert!(detail.contains("not json at all"), "{detail}");
+    }
+
+    /// A chunked pod response with no Content-Length must be aborted at
+    /// the cap while streaming, not buffered whole (a multi-GB body on
+    /// loopback would OOM the shared cell-controller).
+    #[tokio::test]
+    async fn capped_body_read_bounds_streaming_and_declared_bodies() {
+        use axum::body::Body;
+        let app = axum::Router::new()
+            .route(
+                "/big",
+                axum::routing::get(|| async {
+                    Body::from_stream(futures::stream::iter((0..64).map(|_| {
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(vec![b'x'; 4096]))
+                    })))
+                }),
+            )
+            .route(
+                "/small",
+                axum::routing::get(|| async { Body::from("hello") }),
+            )
+            .route(
+                "/declared",
+                axum::routing::get(|| async { vec![b'y'; 4096] }),
+            );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let client = reqwest::Client::new();
+
+        let resp = client.get(format!("{addr}/big")).send().await.unwrap();
+        assert!(
+            resp.content_length().is_none(),
+            "chunked: no declared length"
+        );
+        let err = read_body_capped(resp, 1024).await;
+        assert!(
+            matches!(err, Err(CappedBodyError::TooLarge)),
+            "streaming body over the cap must be rejected while streaming"
+        );
+
+        let resp = client.get(format!("{addr}/small")).send().await.unwrap();
+        let ok = read_body_capped(resp, 1024).await;
+        assert_eq!(ok.unwrap(), b"hello");
+
+        let resp = client.get(format!("{addr}/declared")).send().await.unwrap();
+        assert_eq!(resp.content_length(), Some(4096));
+        let err = read_body_capped(resp, 1024).await;
+        assert!(
+            matches!(err, Err(CappedBodyError::TooLarge)),
+            "a declared length over the cap is refused before reading"
+        );
+    }
+
+    #[tokio::test]
+    async fn invoker_rejects_oversize_pod_body_as_malformed() {
+        use axum::body::Body;
+        let app = axum::Router::new().route(
+            "/v1/queue/dispatch",
+            axum::routing::post(|| async {
+                // 2 MiB chunked — twice the invoker cap, no Content-Length
+                // to pre-check against.
+                Body::from_stream(futures::stream::iter((0..128).map(|_| {
+                    Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(vec![b'x'; 16 * 1024]))
+                })))
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let inv = HttpQueueInvoker::new(&[("local".into(), addr)], Duration::from_secs(5)).unwrap();
+        let err = inv
+            .dispatch(
+                "local",
+                DispatchRequest {
+                    tenant_id: "t1".into(),
+                    worker_id: "w1".into(),
+                    dispatch: json!({"queue":"q","messages":[]}),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.reason, "malformed");
+        let detail = err.detail.unwrap();
+        assert!(detail.contains("body too large"), "{detail}");
     }
 
     #[tokio::test]

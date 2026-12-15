@@ -560,6 +560,48 @@ async fn runner_failure_becomes_a_failed_ack_and_cleans_up() {
 }
 
 #[tokio::test]
+async fn oversized_runner_result_is_a_terminal_runner_failure() {
+    let h = harness().await;
+    h.mark_runner();
+    let op = mkop("op1");
+    assert_eq!(h.exec.execute(&op).await, VolumeBackupExecution::Defer);
+    // A buggy runner generation writes a valid FAILED result whose
+    // message blows past the 64 KiB result bound.
+    let mut big = done_result("op1", 1, &"a".repeat(64));
+    big.status = "FAILED".into();
+    big.message = Some("x".repeat(128 * 1024));
+    std::fs::write(
+        h.dir.join(format!("op1{RESULT_SUFFIX}")),
+        serde_json::to_vec(&big).unwrap(),
+    )
+    .unwrap();
+    let error = failed_code(h.exec.execute(&op).await);
+    assert!(
+        error.starts_with(E_RUNNER) && error.contains("exceeds the 64 KiB bound"),
+        "{error}"
+    );
+    assert!(h.files().is_empty(), "left behind: {:?}", h.files());
+}
+
+#[tokio::test]
+async fn read_part_retries_share_one_allocation() {
+    // Each PUT attempt clones the part body; with `Bytes` the clones
+    // share the one allocation read from disk instead of doubling the
+    // peak memory of a ≤256 MiB part on every attempt.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool");
+    std::fs::write(&path, b"abcdef").unwrap();
+    let body = read_part(&path, 2, 3).await.unwrap();
+    let retry = body.clone();
+    assert_eq!(&body[..], b"cde");
+    assert_eq!(
+        body.as_ptr(),
+        retry.as_ptr(),
+        "a retry clone must not copy the part body"
+    );
+}
+
+#[tokio::test]
 async fn done_result_is_uploaded_in_parts() {
     let h = harness().await;
     h.mark_runner();

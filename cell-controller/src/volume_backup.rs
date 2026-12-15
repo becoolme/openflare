@@ -67,6 +67,12 @@ pub const MAX_UPLOADS: usize = 2;
 /// Attempts per part (each with a freshly presigned URL).
 const PART_ATTEMPTS: u32 = 3;
 const MAX_ERROR_CHARS: usize = 2 * 1024;
+/// Runner result files are small JSON proofs; cap the read before
+/// parsing so a buggy runner generation writing an oversized
+/// `<opId>.result.json` (its message field is unbounded) cannot turn
+/// op polling into unbounded memory use — mirrors
+/// `volume_restore.rs`.
+const MAX_RESULT_BYTES: u64 = 64 * 1024;
 
 pub fn is_volume_backup_kind(kind: &str) -> bool {
     kind == VOLUME_BACKUP_KIND
@@ -351,8 +357,9 @@ impl BackupPlane {
     }
 
     /// `PUT` one part to its presigned URL; returns the ETag (quotes kept,
-    /// as S3 expects them back).
-    pub async fn put_part(&self, url: &PresignedUrl, body: Vec<u8>) -> Result<String, String> {
+    /// as S3 expects them back). The body is a `Bytes`: a retry passes a
+    /// cheap refcount clone, never a second full copy of a ≤256 MiB part.
+    pub async fn put_part(&self, url: &PresignedUrl, body: bytes::Bytes) -> Result<String, String> {
         let resp = self
             .s3
             .put(url.0.clone())
@@ -476,13 +483,15 @@ async fn hash_file(path: PathBuf) -> std::io::Result<(u64, String)> {
     .map_err(std::io::Error::other)?
 }
 
-async fn read_part(path: &Path, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+async fn read_part(path: &Path, offset: u64, len: usize) -> std::io::Result<bytes::Bytes> {
     use tokio::io::{AsyncReadExt, AsyncSeekExt};
     let mut file = tokio::fs::File::open(path).await?;
     file.seek(std::io::SeekFrom::Start(offset)).await?;
     let mut body = vec![0u8; len];
     file.read_exact(&mut body).await?;
-    Ok(body)
+    // `Bytes::from(Vec)` wraps without copying; every PUT attempt then
+    // clones the refcounted handle instead of the whole part body.
+    Ok(bytes::Bytes::from(body))
 }
 
 /// What the upload task needs from the op.
@@ -942,9 +951,19 @@ impl VolumeBackupExecutor {
         path: &Path,
         expires_ms: u64,
     ) -> VolumeBackupExecution {
-        let parsed = std::fs::read(path)
+        let parsed = std::fs::File::open(path)
             .map_err(|e| e.to_string())
-            .and_then(|b| serde_json::from_slice::<RunnerResult>(&b).map_err(|e| e.to_string()));
+            .and_then(|file| {
+                use std::io::Read;
+                let mut bytes = Vec::new();
+                file.take(MAX_RESULT_BYTES + 1)
+                    .read_to_end(&mut bytes)
+                    .map_err(|e| e.to_string())?;
+                if bytes.len() as u64 > MAX_RESULT_BYTES {
+                    return Err("runner result exceeds the 64 KiB bound".to_string());
+                }
+                serde_json::from_slice::<RunnerResult>(&bytes).map_err(|e| e.to_string())
+            });
         let result = match parsed {
             Ok(r) => r,
             Err(error) => {
