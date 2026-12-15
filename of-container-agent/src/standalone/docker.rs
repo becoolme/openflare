@@ -1142,6 +1142,10 @@ pub mod mock {
         /// Persistent volume tar body used when a mounted container has no
         /// explicit `archive_out` fixture.
         pub volume_data: BTreeMap<String, Vec<u8>>,
+        /// `(uid, gid, mode)` per volume name, served to the emulated
+        /// `stat`/`chown`/`chmod` root-metadata commands. Absent volumes read
+        /// as a fresh Docker root (`0:0`, mode `0755`).
+        pub volume_roots: BTreeMap<String, (u64, u64, u32)>,
         /// `(archive source, business instances sharing its container id)`
         /// counted synchronously when the archive starts.
         pub archive_business_instances: Vec<(String, usize)>,
@@ -1259,6 +1263,35 @@ pub mod mock {
             return injected
                 .map(|(_, code)| empty_exec(code, Vec::new(), b"clear failed".to_vec()))
                 .or_else(|| Some(empty_exec(0, Vec::new(), Vec::new())));
+        }
+        if command == ["stat", "-c", "%u %g %a", "/dst"] {
+            let root = volume_at("/dst")
+                .and_then(|volume| state.volume_roots.get(&volume).copied())
+                .unwrap_or((0, 0, 0o755));
+            if let Some((_, code)) = injected {
+                return Some(empty_exec(code, Vec::new(), b"stat failed".to_vec()));
+            }
+            let stdout = format!("{} {} {:o}\n", root.0, root.1, root.2).into_bytes();
+            return Some(empty_exec(0, stdout, Vec::new()));
+        }
+        if command.len() == 3 && (command[0] == "chown" || command[0] == "chmod") {
+            if let Some((_, code)) = injected {
+                return Some(empty_exec(code, Vec::new(), b"metadata failed".to_vec()));
+            }
+            if let Some(volume) = volume_at(&command[2]) {
+                let root = state.volume_roots.entry(volume).or_insert((0, 0, 0o755));
+                if command[0] == "chown" {
+                    if let Some((uid, gid)) = command[1].split_once(':') {
+                        if let (Ok(uid), Ok(gid)) = (uid.parse::<u64>(), gid.parse::<u64>()) {
+                            root.0 = uid;
+                            root.1 = gid;
+                        }
+                    }
+                } else if let Ok(mode) = u32::from_str_radix(&command[1], 8) {
+                    root.2 = mode;
+                }
+            }
+            return Some(empty_exec(0, Vec::new(), Vec::new()));
         }
         if command == ["sh", "-c", "ls -A /dst 2>/dev/null | head -n 1"] {
             let empty = volume_at("/dst")
