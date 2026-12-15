@@ -38,6 +38,16 @@ use crate::key_index::{Index, IndexEntryParser, OrphanScan};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
+/// Maximum number of orphan scans whose directory streams are retained
+/// between sweep passes. Each retained scan holds one open directory
+/// descriptor, so without a bound a host with many large namespaces
+/// could approach the process `nofile` limit and start failing
+/// unrelated puts and gets with `EMFILE`. A scan that cannot be retained
+/// is dropped when its batch ends and restarted from the beginning on a
+/// later pass, which is safe because the scan is only a reclamation hint
+/// (see [`crate::key_index::OrphanScan`]).
+const MAX_RETAINED_ORPHAN_SCANS: usize = 32;
+
 /// One index range-scan chunk. A page needs at most `limit + 1` live
 /// rows and stale rows are rare, so this bounds the SQL work per step
 /// while keeping the usual single-page case to one query.
@@ -211,8 +221,14 @@ pub struct FsKvProvider {
     root: PathBuf,
     /// Resumable orphan scans by namespace directory. States are kept
     /// only while a large directory scan is mid-cycle; completed and
-    /// deleted namespaces are dropped by `sweep_expired`.
+    /// deleted namespaces are dropped by `sweep_expired`. The map holds
+    /// at most `max_retained_orphan_scans` entries, each with one open
+    /// directory stream.
     orphan_scans: std::sync::Mutex<std::collections::HashMap<PathBuf, OrphanScan>>,
+    /// Bound on retained orphan scans (see
+    /// [`MAX_RETAINED_ORPHAN_SCANS`]); a field rather than a literal at
+    /// the use site so tests can exercise the bound with few namespaces.
+    max_retained_orphan_scans: usize,
 }
 
 impl FsKvProvider {
@@ -222,6 +238,7 @@ impl FsKvProvider {
         Ok(Self {
             root,
             orphan_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
+            max_retained_orphan_scans: MAX_RETAINED_ORPHAN_SCANS,
         })
     }
 }
@@ -721,6 +738,58 @@ pub struct KvSweepReport {
 }
 
 impl FsKvProvider {
+    /// Sweep one namespace, retaining its orphan scan only under the
+    /// retained-stream bound.
+    ///
+    /// A scan already retained keeps its slot until its cycle completes
+    /// or its namespace disappears; it is never evicted to admit a new
+    /// namespace. Evicting the least-recently-used retained scan during
+    /// this sequential full sweep would livelock: namespaces are visited
+    /// in the same order every pass, so a pass with more large namespaces
+    /// than slots would evict each early scan before its second batch and
+    /// no cycle would ever finish. Instead a new scan runs with a
+    /// transient stream (so a namespace small enough to finish in one
+    /// batch still drains) and is retained only if a slot is free when
+    /// its batch ends. A slot freed earlier in the same pass by a
+    /// completing cycle is therefore reused by a later namespace in that
+    /// pass, and groups of namespaces rotate through the slots as their
+    /// cycles complete. A dropped scan rescans from the beginning on a
+    /// later pass, which only repeats header reads.
+    fn sweep_one_namespace(
+        &self,
+        dir: &Path,
+        max_per_namespace: usize,
+    ) -> std::io::Result<NamespaceSweep> {
+        let mut scans = self.orphan_scans.lock().unwrap_or_else(|e| e.into_inner());
+        if scans.contains_key(dir) {
+            let (swept, idle) = {
+                let scan = scans.get_mut(dir).expect("presence checked above");
+                let swept = sweep_namespace(dir, max_per_namespace, scan);
+                (swept, scan.is_idle())
+            };
+            if idle {
+                scans.remove(dir);
+            }
+            return swept;
+        }
+        let mut scan = OrphanScan::default();
+        let swept = sweep_namespace(dir, max_per_namespace, &mut scan);
+        if !scan.is_idle() {
+            if scans.len() < self.max_retained_orphan_scans {
+                scans.insert(dir.to_path_buf(), scan);
+            } else {
+                // Dropping `scan` closes its directory stream; the next
+                // pass restarts this namespace's scan from the beginning.
+                crate::metrics::registry().inc(
+                    "of_provider_kv_orphan_scan_dropped_total",
+                    &[],
+                    1.0,
+                );
+            }
+        }
+        swept
+    }
+
     /// Bounded expired-entry sweep over every namespace under the root.
     ///
     /// Each namespace reclaims at most `max_per_namespace` expired
@@ -738,7 +807,19 @@ impl FsKvProvider {
         let mut seen_scan_dirs = std::collections::HashSet::new();
         let tenants = match std::fs::read_dir(&self.root) {
             Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(report),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // No namespaces exist, so no scan may be retained. Drop
+                // any left over from a since-deleted root instead of
+                // holding their streams (and slots) indefinitely.
+                let mut scans = self.orphan_scans.lock().unwrap_or_else(|e| e.into_inner());
+                scans.clear();
+                crate::metrics::registry().set(
+                    "of_provider_kv_orphan_scan_retained_streams",
+                    &[],
+                    0.0,
+                );
+                return Ok(report);
+            }
             Err(e) => return Err(e),
         };
         for tenant in tenants {
@@ -778,15 +859,7 @@ impl FsKvProvider {
                 report.namespaces += 1;
                 let namespace_path = namespace.path();
                 seen_scan_dirs.insert(namespace_path.clone());
-                let swept = {
-                    let mut scans = self.orphan_scans.lock().unwrap_or_else(|e| e.into_inner());
-                    let scan = scans.entry(namespace_path.clone()).or_default();
-                    let swept = sweep_namespace(&namespace_path, max_per_namespace, scan);
-                    if scan.is_idle() {
-                        scans.remove(&namespace_path);
-                    }
-                    swept
-                };
+                let swept = self.sweep_one_namespace(&namespace_path, max_per_namespace);
                 match swept {
                     Ok(swept) => {
                         report.entries += swept.expired;
@@ -798,6 +871,11 @@ impl FsKvProvider {
         }
         let mut scans = self.orphan_scans.lock().unwrap_or_else(|e| e.into_inner());
         scans.retain(|path, _| seen_scan_dirs.contains(path));
+        crate::metrics::registry().set(
+            "of_provider_kv_orphan_scan_retained_streams",
+            &[],
+            scans.len() as f64,
+        );
         Ok(report)
     }
 }
@@ -997,6 +1075,73 @@ mod tests {
         assert!(
             provider.orphan_scans.lock().unwrap().is_empty(),
             "a completed cycle must close and drop its scan"
+        );
+    }
+
+    /// #841: with more large namespaces than the retained-stream cap,
+    /// the number of scans (and therefore open directory descriptors)
+    /// held between passes must stay at the cap, and every namespace
+    /// must still drain: dropped scans restart safely and groups of
+    /// namespaces rotate through the slots as cycles complete.
+    #[test]
+    fn orphan_scan_retention_is_bounded_when_namespaces_exceed_the_cap() {
+        const NAMESPACES: u32 = 5;
+        const ORPHANS_PER_NS: u32 = 4;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kv");
+        let mut provider = FsKvProvider::new(root.clone()).unwrap();
+        provider.max_retained_orphan_scans = 2;
+        let tenant = root.join(of_securefs::segment_encode("tenant"));
+        for ns_index in 0..NAMESPACES {
+            let ns = tenant.join(of_securefs::segment_encode(&format!("ns-{ns_index}")));
+            of_securefs::ensure_secure_dir(&ns).unwrap();
+            drop(open_index(&ns, None).unwrap().unwrap());
+            for i in 0..ORPHANS_PER_NS {
+                let key = format!("orphan/{ns_index}/{i}");
+                let entry = KvEntry {
+                    value: b"v".to_vec(),
+                    metadata_json: None,
+                    expires_at_ms: None,
+                };
+                write_entry_for(&entry_path(&ns, key.as_bytes()), key.as_bytes(), &entry).unwrap();
+            }
+        }
+
+        let total = NAMESPACES * ORPHANS_PER_NS;
+        let mut orphans = 0u64;
+        for pass in 0..60 {
+            orphans += provider.sweep_expired(2).unwrap().orphans;
+            let retained = provider.orphan_scans.lock().unwrap().len();
+            assert!(
+                retained <= 2,
+                "pass {pass}: retained {retained} orphan scans exceeds the cap of 2"
+            );
+            if pass == 0 {
+                // Every namespace is larger than one batch, so the first
+                // two visited must occupy both retention slots.
+                assert_eq!(retained, 2, "the retention cap must actually be engaged");
+            }
+            if orphans == u64::from(total) && retained == 0 {
+                break;
+            }
+        }
+        assert_eq!(
+            orphans,
+            u64::from(total),
+            "every namespace's orphans must be reclaimed despite the cap"
+        );
+        assert!(
+            provider.orphan_scans.lock().unwrap().is_empty(),
+            "all scans must close once every cycle has completed"
+        );
+        // The namespaces dropped at the cap on the first pass must be
+        // accounted on the dropped counter.
+        let rendered = crate::metrics::registry().render();
+        assert!(
+            rendered.lines().any(|line| {
+                line.starts_with("of_provider_kv_orphan_scan_dropped_total ")
+            }),
+            "dropped scans must be counted\n{rendered}"
         );
     }
 

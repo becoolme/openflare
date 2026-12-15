@@ -92,7 +92,10 @@ struct OrphanScanBatch {
 /// Nothing is persisted: a process restart rescans from the beginning,
 /// which is safe because the scan is only a reclamation hint. Large
 /// namespaces hold at most one open directory stream here; small
-/// namespaces complete in one batch and close it immediately.
+/// namespaces complete in one batch and close it immediately. A caller
+/// may also discard a scan between batches (for example to bound how
+/// many streams it retains across namespaces); the replacement scan
+/// simply restarts from the beginning.
 #[derive(Debug)]
 pub(crate) struct OrphanScan {
     entries: Option<std::fs::ReadDir>,
