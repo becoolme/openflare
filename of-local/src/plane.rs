@@ -295,10 +295,15 @@ pub fn resolve_profile_with<'a>(
                     .to_string()
             }
         })?;
-    let profile = cfg
-        .profiles
-        .get(&name)
-        .ok_or_else(|| format!("profile '{name}' does not exist"))?;
+    let profile = cfg.profiles.get(&name).ok_or_else(|| {
+        if cfg.profiles.is_empty() {
+            format!("profile '{name}' does not exist; not signed in; {}", sign_in_hint())
+        } else {
+            format!(
+                "profile '{name}' does not exist; choose one with `of profiles` or run `of login`"
+            )
+        }
+    })?;
     Ok((name, profile))
 }
 
@@ -343,7 +348,7 @@ fn missing_deploy_target_error(overrides: &PlaneDeployOverrides) -> String {
     let verb = if missing.len() == 1 { "flag" } else { "flags" };
     let login_hint = if missing.len() == 4 {
         format!(
-            "run `of login` first (for the local all-in-one plane, `of login --site {LOCAL_ALL_IN_ONE_PLANE_URL}`)"
+            "not signed in; run `of login` first (for the local all-in-one plane, `of login --site {LOCAL_ALL_IN_ONE_PLANE_URL}`)"
         )
     } else {
         "run `of login` first".to_string()
@@ -4723,6 +4728,17 @@ mod tests {
         assert!(empty.contains("not signed in"), "{empty}");
         assert!(empty.contains("of login --site http://127.0.0.1:8787"), "{empty}");
         assert!(!empty.contains("error sending request"), "{empty}");
+        let missing =
+            resolve_profile_with(&PlaneConfig::default(), Some("default"), None).unwrap_err();
+        assert!(missing.contains("profile 'default' does not exist"), "{missing}");
+        assert!(missing.contains("not signed in"), "{missing}");
+        assert!(
+            missing.contains("of login --site http://127.0.0.1:8787"),
+            "{missing}"
+        );
+        let missing =
+            resolve_profile_with(&two_profile_config(), Some("gamma"), None).unwrap_err();
+        assert!(missing.contains("of profiles"), "{missing}");
     }
 
     #[test]
@@ -4787,6 +4803,7 @@ mod tests {
             &PlaneDeployOverrides::default(),
         )
         .unwrap_err();
+        assert!(err.contains("not signed in"), "{err}");
         assert!(err.contains("run `of login` first"), "{err}");
         assert!(
             err.contains("of login --site http://127.0.0.1:8787"),

@@ -1851,7 +1851,7 @@ fn cmd_check_as(args: &[String], mode: OfflineValidationMode) -> Result<(), Stri
     println!("  checked: configuration, bundle assembly, bindings, and desired-state validation");
     match mode {
         OfflineValidationMode::Check => {
-            println!("  artifact: none (validation-only; nothing written or deployed)")
+            println!("  artifact: none (validation-only; no artifact file written)")
         }
         OfflineValidationMode::Build => {
             let byte_unit = if report.bundle_bytes == 1 {
@@ -1860,7 +1860,7 @@ fn cmd_check_as(args: &[String], mode: OfflineValidationMode) -> Result<(), Stri
                 "bytes"
             };
             println!(
-                "  artifact: bundle digest {} ({} {byte_unit}); in-memory only, nothing written",
+                "  artifact: bundle digest {} ({} {byte_unit}); in-memory only, no artifact file written",
                 report.bundle_digest, report.bundle_bytes
             );
         }
@@ -2852,6 +2852,10 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
         return Err("of profiles takes no positional arguments".into());
     }
     let cfg = load_plane_config()?;
+    if cfg.profiles.is_empty() {
+        println!("no profiles configured; {}", of_local::plane::sign_in_hint());
+        return Ok(());
+    }
     for (name, profile) in &cfg.profiles {
         let cur = if cfg.current_profile.as_deref() == Some(name) {
             "*"

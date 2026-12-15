@@ -432,6 +432,8 @@ fn unconfigured_plane_commands_print_sign_in_guidance_without_network_probe() {
     let sandbox = Sandbox::new();
     for args in [
         vec!["whoami".into()],
+        vec!["whoami".into(), "--profile".into(), "default".into()],
+        vec!["logout".into()],
         vec!["kv".into(), "namespace".into(), "list".into()],
         vec!["status".into(), "--worker".into(), "w".into()],
     ] {
@@ -460,6 +462,16 @@ fn unconfigured_plane_commands_print_sign_in_guidance_without_network_probe() {
             );
         }
     }
+
+    let profiles = run_with_isolated_plane_env(&sandbox, &["profiles".into()]);
+    assert!(profiles.status.success(), "{}", text(&profiles.stderr));
+    let output = format!("{}{}", text(&profiles.stdout), text(&profiles.stderr));
+    assert!(output.contains("no profiles configured"), "{output}");
+    assert!(
+        output.contains("of login --site http://127.0.0.1:8787"),
+        "{output}"
+    );
+    assert!(!output.contains("error sending request"), "{output}");
 }
 
 #[test]
@@ -521,7 +533,7 @@ fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
         "{check_stdout}"
     );
     assert!(
-        check_stdout.contains("artifact: none (validation-only; nothing written or deployed)"),
+        check_stdout.contains("artifact: none (validation-only; no artifact file written)"),
         "{check_stdout}"
     );
     assert!(!check_stdout.contains("in-memory bundle"), "{check_stdout}");
@@ -541,7 +553,10 @@ fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
         "{build_stdout}"
     );
     assert!(build_stdout.contains("in-memory only"), "{build_stdout}");
-    assert!(build_stdout.contains("nothing written"), "{build_stdout}");
+    assert!(
+        build_stdout.contains("no artifact file written"),
+        "{build_stdout}"
+    );
     let marker = "artifact: bundle digest ";
     let digest_start = build_stdout
         .find(marker)

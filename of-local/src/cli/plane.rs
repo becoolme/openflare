@@ -17,13 +17,16 @@ pub fn plane_unreachable_message(
     transport_error: impl std::fmt::Display,
 ) -> String {
     let raw = transport_error.to_string().to_ascii_lowercase();
-    let reason = if raw.contains("certificate") || raw.contains("tls") {
-        "TLS verification failed"
-    } else if raw.contains("timed out") || raw.contains("timeout") {
+    let reason = if raw.contains("timed out") {
         "the request timed out"
-    } else if raw.contains("dns")
+    } else if raw.contains("certificate") {
+        "TLS certificate verification failed"
+    } else if raw.contains("tls handshake") {
+        "TLS handshake failed"
+    } else if raw.contains("dns error")
         || raw.contains("failed to lookup")
         || raw.contains("name or service not known")
+        || raw.contains("nodename nor servname")
     {
         "DNS lookup failed"
     } else if raw.contains("connection refused") {
@@ -198,13 +201,28 @@ mod tests {
         for (raw, reason) in [
             ("plane request failed: operation timed out", "timed out"),
             ("plane request failed: dns error: failed to lookup address", "DNS lookup failed"),
-            ("plane request failed: tls certificate verify failed", "TLS verification failed"),
+            (
+                "plane request failed: tls certificate verify failed",
+                "TLS certificate verification failed",
+            ),
+            ("plane request failed: tls handshake eof", "TLS handshake failed"),
         ] {
             let err = plane_unreachable_message("https://plane.example.com", raw);
             assert!(err.contains(reason), "{err}");
             assert!(err.contains("https://plane.example.com"), "{err}");
             assert!(!err.contains("plane request failed:"), "{err}");
         }
+    }
+
+    #[test]
+    fn unreachable_message_does_not_classify_from_url_words() {
+        let err = plane_unreachable_message(
+            "https://tls.dns.example.com",
+            "plane request failed: error sending request for url (https://tls.dns.example.com/api/v1/identity): client error (Connect): tcp connect error: Connection refused (os error 61)",
+        );
+        assert!(err.contains("connection refused"), "{err}");
+        assert!(!err.contains("TLS"), "{err}");
+        assert!(!err.contains("DNS"), "{err}");
     }
 
     #[tokio::test]
