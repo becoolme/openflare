@@ -418,8 +418,12 @@ pub const CONTAINER_REGISTRY_CREDENTIALS_FILE: &str = "container-registry-creden
 /// atomically replaced (same rules as render-inputs.json).
 pub const PG_CREDENTIALS_FILE: &str = "pg-credentials.json";
 
-/// Materialize a payload into `<dir>/render-inputs.json` — ONE atomic
-/// write, so the host never observes a mixed vars/secrets generation.
+/// Materialize a payload into `<dir>/render-inputs.json` together with
+/// the PG and container-registry credential files. All three documents
+/// are staged as fsynced temp files first and renamed (credentials
+/// before render-inputs) only once every stage succeeded, so a failed
+/// write leaves the previous three-file generation untouched and the
+/// host never renders new vars/secrets against stale credentials.
 /// Secrets for `unavailable` tenants are dropped (B5): referencing
 /// generations then hit host's render-inputs-unavailable, unaffected
 /// tenants keep working.

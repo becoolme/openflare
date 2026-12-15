@@ -2043,7 +2043,10 @@ async fn drain_response_body(mut resp: reqwest::Response, cap: usize) -> usize {
     let mut drained = 0usize;
     while drained < cap {
         match resp.chunk().await {
-            Ok(Some(chunk)) if !chunk.is_empty() => {
+            // An empty chunk is not end-of-body (reqwest signals that
+            // with `None`); keep draining so a peer sending empty
+            // frames first cannot cut the keep-alive reuse short.
+            Ok(Some(chunk)) => {
                 drained = drained.saturating_add(chunk.len());
             }
             _ => break,
