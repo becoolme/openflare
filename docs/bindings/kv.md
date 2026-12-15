@@ -78,8 +78,7 @@ restarting only once a slot is free — a scan already retained is never
 evicted mid-cycle to admit a new one, so groups of namespaces rotate
 through the slots as their cycles complete instead of repeatedly
 restarting each other. Files whose header cannot be read at all are
-removed too,
-since they can never be served.
+removed too, since they can never be served.
 The Kvrocks backend keeps two sorted sets per namespace: a
 lexicographic index for `list` (all members score `0`) and an expiry
 index whose score is the key's absolute expiry in milliseconds.

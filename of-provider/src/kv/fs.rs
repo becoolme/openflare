@@ -1108,9 +1108,9 @@ mod tests {
         }
 
         // A namespace small enough to finish in one batch must still
-        // drain on the first pass even though the cap is full by the
-        // time it is visited (its transient stream completes the cycle
-        // and needs no retention slot).
+        // drain on the first pass even when the retention cap is full:
+        // its transient stream completes the cycle and needs no
+        // retention slot.
         let small_ns = tenant.join(of_securefs::segment_encode("small"));
         of_securefs::ensure_secure_dir(&small_ns).unwrap();
         drop(open_index(&small_ns, None).unwrap().unwrap());
@@ -1161,9 +1161,9 @@ mod tests {
         // accounted on the dropped counter.
         let rendered = crate::metrics::registry().render();
         assert!(
-            rendered.lines().any(|line| {
-                line.starts_with("of_provider_kv_orphan_scan_dropped_total ")
-            }),
+            rendered
+                .lines()
+                .any(|line| { line.starts_with("of_provider_kv_orphan_scan_dropped_total ") }),
             "dropped scans must be counted\n{rendered}"
         );
     }
