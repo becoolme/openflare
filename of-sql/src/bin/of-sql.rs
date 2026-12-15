@@ -170,13 +170,14 @@ async fn run() -> ExitCode {
         }
     }
     let state = std::sync::Arc::new(state);
-    let _http_dlq_sweeper =
-        of_sql::queue::spawn_http_dlq_sweeper(state.registry.clone(), config.db_root.clone());
+    let _http_dlq_sweeper = of_sql::queue::spawn_http_dlq_sweeper(state.registry.clone());
 
     // Issue #625: K2 records are only deleted when `reap` is called, and no
     // scheduler did. Reap the registered streams on a fixed cadence, bounded
     // per round and under the normal K2 write budget, so one tenant's expired
-    // records cannot grow the shared volume forever.
+    // records cannot grow the shared volume forever. The round covers open
+    // and persisted streams alike, so a restart cannot strand records in
+    // streams nobody reopens.
     let _k2_reaper = of_sql::k2::spawn_k2_reaper(state.registry.clone());
 
     // RV-R53.3: periodic bounded tombstone GC — every GC_SWEEP_INTERVAL

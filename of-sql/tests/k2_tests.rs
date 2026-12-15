@@ -764,6 +764,58 @@ async fn reaper_rotates_over_streams_beyond_one_round() {
     assert_eq!(third.records, 0, "reaped records came back: {third:?}");
 }
 
+// Issue #625 (residual gap): the reaper used to enumerate only engines open
+// in memory, so a stream persisted before a restart and never reopened was
+// never reaped. The sweep must cover persisted streams too.
+#[tokio::test]
+async fn periodic_reaper_deletes_expired_records_after_restart_without_reopen() {
+    let tmp = TempDir::new().unwrap();
+    let clock = Arc::new(of_sql::clock::TestClock::new(1_700_000_000_000));
+    let s = sid();
+    {
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let be = SqliteK2Backend::new(reg.clone()).with_clock(clock.clone());
+        be.configure(&s, "orders", of_sql::k2::RETENTION_MIN_MS)
+            .await
+            .unwrap();
+        be.produce(
+            &s,
+            &[K2Record {
+                content: b"expired".to_vec(),
+                headers: "{}".into(),
+            }],
+        )
+        .await
+        .unwrap();
+    }
+    clock.advance(of_sql::k2::RETENTION_MIN_MS as u64 + 1);
+
+    // Fresh registry over the same root (process restart): no engine is
+    // open, and nothing in this test reopens the stream before the sweep.
+    let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+    assert!(
+        reg.k2_ids().is_empty(),
+        "stream must not be open before the sweep"
+    );
+    assert!(
+        reg.persisted_ids(of_sql::paths::ResourceKind::K2)
+            .contains(&s.as_str().to_string()),
+        "stream leaf must be reported as persisted"
+    );
+    let be = SqliteK2Backend::new(reg.clone()).with_clock(clock.clone());
+    let mut reaper = K2Reaper::new(be, reg);
+    let first = reaper.round().await;
+    assert_eq!(first.streams, 1, "{first:?}");
+    assert_eq!(
+        first.records, 1,
+        "persisted stream was not reaped after restart: {first:?}"
+    );
+    assert_eq!(first.failures, 0);
+
+    let second = reaper.round().await;
+    assert_eq!(second.records, 0, "record survived the reap round");
+}
+
 #[tokio::test]
 async fn coverage_is_per_subscription() {
     let tmp = TempDir::new().unwrap();

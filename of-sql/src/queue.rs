@@ -1289,38 +1289,42 @@ impl SqliteQueueBackend {
     }
 }
 
+/// How often (in 1s sweeper ticks) persisted queues that are not currently
+/// open are reopened, so a queue evicted while idle -- or whose reopen
+/// failed at startup -- returns to the DLQ sweep without waiting for a pull.
+const HTTP_DLQ_REOPEN_INTERVAL_TICKS: u64 = 60;
+
+/// Reopen every persisted queue through the normal fenced registry. The
+/// per-tick sweep enumerates only open engines, so without this a queue
+/// that exists only on disk (restart, idle eviction, failed cold open)
+/// would never be swept. Failures are ignored here: the next reopen round
+/// (or a real operation) retries the cold open.
+fn reopen_persisted_queues(registry: &EngineRegistry) {
+    for id in registry.persisted_ids(crate::paths::ResourceKind::Queue) {
+        let _ = registry.get(crate::paths::ResourceKind::Queue, &id);
+    }
+}
+
 /// Visibility expiry and forwarding recovery continue without another pull.
-/// On startup reopen local queue databases through the normal fenced registry.
-pub fn spawn_http_dlq_sweeper(
-    registry: Arc<EngineRegistry>,
-    db_root: std::path::PathBuf,
-) -> tokio::task::JoinHandle<()> {
+/// On startup reopen local queue databases through the normal fenced
+/// registry, and repeat periodically for queues evicted or failed since.
+pub fn spawn_http_dlq_sweeper(registry: Arc<EngineRegistry>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let root = crate::paths::queue_root_for(&db_root);
         let recovery = registry.clone();
-        let _ = tokio::task::spawn_blocking(move || {
-            for shard in std::fs::read_dir(root).into_iter().flatten().flatten() {
-                if !shard.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    continue;
-                }
-                for entry in std::fs::read_dir(shard.path())
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    if QueueId::parse(&name).is_ok() {
-                        let _ = recovery.get(crate::paths::ResourceKind::Queue, &name);
-                    }
-                }
-            }
-        })
-        .await;
+        let _ = tokio::task::spawn_blocking(move || reopen_persisted_queues(&recovery)).await;
         let backend = SqliteQueueBackend::new(registry.clone());
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(1));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut since_reopen: u64 = 0;
         loop {
             tick.tick().await;
+            since_reopen += 1;
+            if since_reopen >= HTTP_DLQ_REOPEN_INTERVAL_TICKS {
+                since_reopen = 0;
+                let recovery = registry.clone();
+                let _ =
+                    tokio::task::spawn_blocking(move || reopen_persisted_queues(&recovery)).await;
+            }
             for id in registry.queue_ids() {
                 let Ok(queue) = QueueId::parse(&id) else {
                     continue;

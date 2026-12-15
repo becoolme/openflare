@@ -3574,30 +3574,65 @@ impl EngineRegistry {
         state.engines.len()
     }
 
-    /// T36: diagnostics snapshot (read-only, for the auth-protected endpoint).
-    /// Queue engines currently owned by this service, including fsync-only mode.
-    pub fn queue_ids(&self) -> Vec<String> {
+    /// Ids of engines of `kind` currently held in memory. After a restart
+    /// (or idle eviction) this is empty even though the databases persist
+    /// on disk; sweeps that must reach every database use
+    /// [`Self::ids_including_persisted`] instead.
+    fn open_ids(&self, kind: crate::paths::ResourceKind) -> Vec<String> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
             .engines
             .keys()
-            .filter(|(kind, _)| *kind == crate::paths::ResourceKind::Queue)
+            .filter(|(k, _)| *k == kind)
             .map(|(_, id)| id.clone())
             .collect()
     }
 
-    /// Issue #625: K2 stream engines currently owned by this service. The
-    /// periodic TTL reaper reaps exactly these streams; a stream that has not
-    /// been opened since restart is reaped after its next open, and an idle
-    /// stream cannot grow.
+    /// T36: diagnostics snapshot (read-only, for the auth-protected endpoint).
+    /// Queue engines currently owned by this service, including fsync-only mode.
+    pub fn queue_ids(&self) -> Vec<String> {
+        self.open_ids(crate::paths::ResourceKind::Queue)
+    }
+
+    /// Issue #625: K2 stream engines currently owned by this service (open in
+    /// memory only -- persisted-but-not-reopened streams are not listed;
+    /// see [`Self::k2_ids_including_persisted`]).
     pub fn k2_ids(&self) -> Vec<String> {
+        self.open_ids(crate::paths::ResourceKind::K2)
+    }
+
+    /// Ids of `kind` with a persisted leaf under the kind's local root
+    /// ([`crate::paths::scan_persisted_ids`]), minus tombstoned ids. The
+    /// filesystem scan runs without the registry lock held.
+    pub fn persisted_ids(&self, kind: crate::paths::ResourceKind) -> Vec<String> {
+        let mut ids = crate::paths::scan_persisted_ids(self.root_for(kind), kind);
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state
-            .engines
-            .keys()
-            .filter(|(kind, _)| *kind == crate::paths::ResourceKind::K2)
-            .map(|(_, id)| id.clone())
-            .collect()
+        ids.retain(|id| !state.tombstones.contains(&(kind, id.clone())));
+        ids
+    }
+
+    /// Sorted union of open and persisted ids of `kind`, minus tombstoned
+    /// ids. Periodic sweeps (the K2 TTL reaper, HTTP DLQ recovery) use this
+    /// so a database that exists only on disk -- never reopened since a
+    /// restart, or evicted while idle -- is still reached; opening it for
+    /// the sweep is the normal cold-open path.
+    pub fn ids_including_persisted(&self, kind: crate::paths::ResourceKind) -> Vec<String> {
+        let mut ids: std::collections::BTreeSet<String> = self.open_ids(kind).into_iter().collect();
+        ids.extend(self.persisted_ids(kind));
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        ids.retain(|id| !state.tombstones.contains(&(kind, id.clone())));
+        ids.into_iter().collect()
+    }
+
+    /// Issue #625: every K2 stream this service owns, open or persisted.
+    /// The periodic TTL reaper sweeps exactly these ids.
+    pub fn k2_ids_including_persisted(&self) -> Vec<String> {
+        self.ids_including_persisted(crate::paths::ResourceKind::K2)
+    }
+
+    /// Every queue this service owns, open or persisted.
+    pub fn queue_ids_including_persisted(&self) -> Vec<String> {
+        self.ids_including_persisted(crate::paths::ResourceKind::Queue)
     }
 
     pub fn diagnostics(&self) -> Vec<DbDiag> {
