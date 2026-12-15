@@ -535,6 +535,18 @@ mod tests {
     }
 
     #[test]
+    fn runner_marker_advertises_path_canonicalization() {
+        let root = tempfile::tempdir().unwrap();
+        write_marker(root.path()).unwrap();
+        let marker: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir(root.path()).join(RUNNER_MARKER)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(marker["version"], MARKER_VERSION);
+        assert_eq!(marker["canonicalizesPaths"], true);
+    }
+
+    #[test]
     fn filesystem_commands_resolve_before_reading() {
         let read = command(T_READ_FILE);
         assert_eq!(

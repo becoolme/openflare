@@ -6400,6 +6400,18 @@ mod tests {
                 "/app/proc-environ",
                 "/proc/1/environ",
             ),
+            (
+                "op_exec_sys_link",
+                exec::T_LIST_DIRECTORY,
+                "/app/sys",
+                "/sys/kernel",
+            ),
+            (
+                "op_exec_dev_link",
+                exec::T_READ_FILE,
+                "/app/null",
+                "/dev/null",
+            ),
         ] {
             script_exec(
                 &h,
@@ -6416,7 +6428,7 @@ mod tests {
         }
 
         let execs = &h.docker.state().execs;
-        assert_eq!(execs.len(), 2, "{execs:?}");
+        assert_eq!(execs.len(), 4, "{execs:?}");
         assert!(
             execs
                 .iter()
@@ -6426,7 +6438,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exec_follows_legitimate_symlink_to_canonical_allowed_path() {
+    async fn exec_follows_legitimate_symlinks_to_canonical_allowed_paths() {
         let mut h = Harness::new();
         h.runner
             .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
@@ -6456,6 +6468,24 @@ mod tests {
         .unwrap();
         assert_eq!(stdout, b"inside the volume\n");
 
+        script_exec(
+            &h,
+            &["realpath", "/app/data-link"],
+            exec_output(0, b"/data\n"),
+        );
+        script_exec(
+            &h,
+            &["ls", "-la", "--", "/data"],
+            exec_output(0, b"total 0\n"),
+        );
+        let mut list_request = exec_request("op_exec_allowed_list");
+        list_request.command.kind = exec::T_LIST_DIRECTORY.into();
+        list_request.command.path = Some("/app/data-link".into());
+        let dir = drop_exec_request(&h, &list_request);
+        let list_result = settle_exec(&mut h, &dir, "op_exec_allowed_list").await;
+        assert_eq!(list_result.status, "DONE", "{list_result:?}");
+        assert_eq!(list_result.exit_code, Some(0), "{list_result:?}");
+
         let execs = &h.docker.state().execs;
         assert_eq!(
             execs[1].1,
@@ -6465,6 +6495,16 @@ mod tests {
                 "/data/file.txt".to_string()
             ],
             "the final read must use the canonical path, not the lexical symlink: {execs:?}"
+        );
+        assert_eq!(
+            execs[3].1,
+            vec![
+                "ls".to_string(),
+                "-la".to_string(),
+                "--".to_string(),
+                "/data".to_string()
+            ],
+            "the final listing must use the canonical path, not the lexical symlink: {execs:?}"
         );
     }
 
@@ -6483,8 +6523,7 @@ mod tests {
             "--username=postgres",
             "--dbname=app",
         ];
-        script_exec(&h, &argv, exec_output(0, b"CREATE TABLE t;
-"));
+        script_exec(&h, &argv, exec_output(0, b"CREATE TABLE t;\n"));
         let mut request = exec_request("op_exec_pg_dump");
         request.command = exec::ExecCommand {
             kind: exec::T_POSTGRES_DUMP.into(),
