@@ -38,7 +38,7 @@ Records use camelCase on the wire. Core fields are:
 | `message` | bounded human-readable text |
 | `outcome`, `status`, `code` | optional outcome, HTTP status, or stable platform reason |
 | `truncated` | true when the hub cut any part of the record for size |
-| `invocationId` | optional random UUID minted once per runtime invocation; all logs, exceptions, and outcome/cron records for that invocation carry the same value |
+| `invocationId` | optional UUID shared by all logs, exceptions, and outcome/cron records for one runtime invocation; for an ingress-handled fetch it is the host-minted correlation id also exposed as `x-request-id` on a worker 500 response, otherwise the tail worker mints a random UUID |
 | `meta` | optional structured invocation metadata on outcome/cron records |
 | `fields` | optional structured fields extracted from a single-plain-object `console.log` |
 
@@ -113,10 +113,14 @@ only when the runtime event itself carries `event.cron` and a usable
 ### Sampling and correlation
 
 Head sampling is evaluated once per invocation before any record is
-built. A sampled-out invocation contributes nothing; a sampled-in
-invocation gets one random `invocationId`, and every log, exception, and
-outcome/cron record of that invocation carries the same value, so the
-console can group a run without parsing messages.
+built. A sampled-out invocation contributes nothing. For a fetch that
+entered through the host ingress, the invocation id is minted there,
+passed to workerd as the internal `x-of-invocation-id` header, and used
+verbatim by the tail worker; other invocations get one random id from the
+tail worker. Every log, exception, and outcome/cron record of the
+invocation carries the same value, so the console can group a run without
+parsing messages. When workerd turns an uncaught exception into a 500,
+the ingress also exposes that value to the HTTP caller as `x-request-id`.
 
 Query keys remain visible in `url`, but every query value is replaced by
 `[REDACTED]` before the record leaves the tail worker. The legacy
@@ -285,6 +289,9 @@ implementation of the worker-level signal.
   `of tail` pretty shape: `YYYY-MM-DDTHH:MM:SS.mmm+HH:MM LEVEL message`,
   local time with UTC offset); `--json` prints the snapshot document as
   pretty-printed JSON instead.
+
+`of logs --json` preserves `invocationId` verbatim when a record carries
+one. Human log lines omit it, so the `of dev` console format is unchanged.
 
 `of tail <worker>` is the control-plane live tail. It uses the selected
 `of login` profile and connects to:

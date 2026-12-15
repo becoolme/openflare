@@ -124,6 +124,55 @@ const ROUTE_ERROR_REASONS: &[&str] = &[
     "can_fetch_timeout",
 ];
 
+/// Public response header carrying the same invocation id the worker log
+/// records carry. The internal request header name is shared with the
+/// tail worker through `of_config::logs::INVOCATION_ID_HEADER`.
+const PUBLIC_REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Per-invocation correlation id minted by the ingress. The id is not a
+/// secret: it is a UUID-shaped concatenation of a per-process random boot
+/// seed and an atomic sequence, so ids stay unique across process restarts
+/// without one kernel RNG call per request.
+fn new_worker_invocation_id() -> String {
+    static BOOT_SEED: std::sync::OnceLock<[u8; 8]> = std::sync::OnceLock::new();
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let boot = BOOT_SEED.get_or_init(|| {
+        let mut seed = [0u8; 8];
+        let os_random = std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed));
+        if os_random.is_ok() {
+            return seed;
+        }
+        // Correlation ids are observability data, not credentials. If the
+        // kernel RNG is unavailable, fall back to a fine-grained boot time
+        // rather than failing tenant traffic; the sequence half still
+        // makes ids unique within this process.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0);
+        (nanos ^ nanos.rotate_left(29) ^ 0x9E37_79B9_7F4A_7C15).to_be_bytes()
+    });
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(boot);
+    bytes[8..].copy_from_slice(&seq.to_be_bytes());
+    // UUID shape (version 4 / variant bits) because the log contract
+    // documents invocationId as a UUID. The value remains a correlation
+    // identifier, not a random token.
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hexed = hex::encode(bytes);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hexed[..8],
+        &hexed[8..12],
+        &hexed[12..16],
+        &hexed[16..20],
+        &hexed[20..]
+    )
+}
+
 /// MIG-7: how the `x-forwarded-proto` value written to workerd is
 /// derived. workerd's `forwardedProtoHeader` makes `request.url`'s
 /// scheme this header's value, so the value must come from a trusted
@@ -2510,6 +2559,15 @@ async fn handle_routed(
         parts.version,
         is_ws,
     );
+    // Host-authored invocation identity: inbound `x-of-*` was stripped by
+    // the scrub, so tenant input cannot choose the id its own log rows
+    // carry. The tail worker reads the same header from the TraceItem.
+    let invocation_id = new_worker_invocation_id();
+    if let Ok(value) = HeaderValue::from_str(&invocation_id) {
+        upstream_req
+            .headers_mut()
+            .insert(of_config::logs::INVOCATION_ID_HEADER, value);
+    }
     // Container -> Worker (network ingress): the caller identity is
     // host-authored, re-stamped after the scrub stripped every inbound
     // `x-openflare-*` header. Only `serve_internal` attaches it.
@@ -2615,6 +2673,16 @@ async fn handle_routed(
         _guard: guard,
     };
     let status = resp_parts.status;
+    // A workerd uncaught exception surfaces as a worker-generated 500 whose
+    // body is owned by the runtime. Leave the body untouched, but give the
+    // caller the invocation id that the platform tail worker puts on the
+    // exception/outcome log rows. This intentionally overrides any worker
+    // `x-request-id` on a 500 so the correlation value is host-authored.
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        if let Ok(value) = HeaderValue::from_str(&invocation_id) {
+            resp_parts.headers.insert(PUBLIC_REQUEST_ID_HEADER, value);
+        }
+    }
     // 5xx from the worker counts as a surfaced exception (the runtime
     // boundary turns uncaught exceptions/timeouts into 5xx — finer
     // classification needs workerd internals; see the metrics doc).
@@ -3696,6 +3764,30 @@ impl http_body::Body for GuardedBody {
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod invocation_id_tests {
+    use super::*;
+
+    #[test]
+    fn worker_invocation_ids_are_uuid_shaped_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..128 {
+            let id = new_worker_invocation_id();
+            assert_eq!(id.len(), 36, "{id}");
+            for (i, ch) in id.bytes().enumerate() {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    assert_eq!(ch, b'-', "{id}");
+                } else {
+                    assert!(ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase(), "{id}");
+                }
+            }
+            assert_eq!(id.as_bytes()[14], b'4', "{id}");
+            assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "{id}");
+            assert!(seen.insert(id), "duplicate invocation id");
+        }
     }
 }
 

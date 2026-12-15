@@ -28,6 +28,11 @@ pub struct TailRecord {
     /// log | exception | outcome | platform
     pub kind: String,
     pub message: String,
+    /// Per-invocation correlation id, when the record carries one.
+    /// Kept out of the human line so `of dev` output is unchanged; JSON
+    /// output preserves it verbatim for request-id lookups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invocation_id: Option<String>,
     #[serde(default)]
     pub outcome: Option<String>,
     #[serde(default)]
@@ -67,6 +72,8 @@ pub const MAX_TAIL_LEVEL_BYTES: usize = 64;
 pub const MAX_TAIL_KIND_BYTES: usize = 64;
 pub const MAX_TAIL_OUTCOME_BYTES: usize = 64;
 pub const MAX_TAIL_CODE_BYTES: usize = 128;
+/// Hub-truncated invocation ids never exceed 128 bytes.
+pub const MAX_TAIL_INVOCATION_ID_BYTES: usize = 128;
 
 /// Max wire bytes (HTTP head + body) read for one tail response. The
 /// hub's per-worker ring holds 1 MiB of unescaped record cost; JSON
@@ -89,6 +96,9 @@ fn validate_tail_response(resp: &TailResponse, limit: usize) -> Result<(), Local
                 || r.level.len() > MAX_TAIL_LEVEL_BYTES
                 || r.kind.len() > MAX_TAIL_KIND_BYTES
                 || r.message.len() > MAX_TAIL_MESSAGE_BYTES
+                || r.invocation_id
+                    .as_deref()
+                    .is_some_and(|s| s.len() > MAX_TAIL_INVOCATION_ID_BYTES)
                 || r.outcome
                     .as_deref()
                     .is_some_and(|s| s.len() > MAX_TAIL_OUTCOME_BYTES)
@@ -549,6 +559,7 @@ mod tests {
             level: "error".into(),
             kind: "exception".into(),
             message: "boom".into(),
+            invocation_id: Some("123e4567-e89b-42d3-a456-426614174000".into()),
             outcome: Some("exception".into()),
             status: Some(500),
             code: Some("x".into()),
@@ -560,9 +571,18 @@ mod tests {
         assert!(line.contains("[x]"));
         assert!(line.contains("(exception 500)"));
         assert!(line.contains("[truncated]"));
+        assert!(
+            !line.contains("123e4567-e89b-42d3-a456-426614174000"),
+            "human log output must stay unchanged: {line}"
+        );
         assert!(!line.contains('\x1b'));
         let colored = format_record(&r, true);
         assert!(colored.contains("\x1b[31m"));
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            json["invocationId"],
+            "123e4567-e89b-42d3-a456-426614174000"
+        );
     }
 
     #[test]
@@ -746,6 +766,7 @@ mod tests {
             level: "warn".into(),
             kind: "log".into(),
             message: "m".into(),
+            invocation_id: None,
             outcome: None,
             status: None,
             code: None,
@@ -766,6 +787,7 @@ mod tests {
             level: "info".into(),
             kind: "log".into(),
             message,
+            invocation_id: None,
             outcome: None,
             status: None,
             code: None,
@@ -784,6 +806,7 @@ mod tests {
     #[test]
     fn validate_accepts_response_at_the_caps() {
         let mut r = record("x".repeat(MAX_TAIL_MESSAGE_BYTES));
+        r.invocation_id = Some("i".repeat(MAX_TAIL_INVOCATION_ID_BYTES));
         r.outcome = Some("o".repeat(MAX_TAIL_OUTCOME_BYTES));
         r.code = Some("c".repeat(MAX_TAIL_CODE_BYTES));
         assert!(validate_tail_response(&response(vec![r]), 1).is_ok());
@@ -812,6 +835,9 @@ mod tests {
         r.kind = "k".repeat(MAX_TAIL_KIND_BYTES + 1);
         assert!(validate_tail_response(&response(vec![r.clone()]), 10).is_err());
         r.kind = "log".into();
+        r.invocation_id = Some("i".repeat(MAX_TAIL_INVOCATION_ID_BYTES + 1));
+        assert!(validate_tail_response(&response(vec![r.clone()]), 10).is_err());
+        r.invocation_id = None;
         r.outcome = Some("o".repeat(MAX_TAIL_OUTCOME_BYTES + 1));
         assert!(validate_tail_response(&response(vec![r.clone()]), 10).is_err());
         r.outcome = None;

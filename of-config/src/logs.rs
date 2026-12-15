@@ -24,6 +24,12 @@ pub const MAX_MESSAGE_BYTES: usize = 8 * 1024;
 /// Max records the tail worker puts into a single ingest call.
 pub const MAX_BATCH_RECORDS: usize = 100;
 
+/// Internal request header carrying the ingress-minted invocation id.
+/// Inbound copies are stripped by the ingress before this host-authored
+/// value is written, so the tail worker can correlate a fetch invocation
+/// with the `x-request-id` response header shown to the HTTP caller.
+pub const INVOCATION_ID_HEADER: &str = "x-of-invocation-id";
+
 /// Fail-closed sink parameters. Empty `sink_addr` => log collection
 /// disabled and the render is byte-identical to the legacy output.
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -85,6 +91,8 @@ const MAX_FIELD_KEYS = 64;
 const MAX_FIELD_VALUE_BYTES = 256;
 const MAX_META_STRING_BYTES = 1024;
 const HEADER_ALLOWLIST = ["user-agent", "content-type", "referer"];
+const INVOCATION_ID_HEADER = "x-of-invocation-id";
+const INVOCATION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 // Hard capture bound (#478), mirrored from of-config request_body:
 // a captured body is never forwarded longer than this.
 const REQBODY_MAX = 16384;
@@ -196,6 +204,11 @@ function headerValue(headers, name) {
     return null;
   }
   return null;
+}
+function requestInvocationId(info) {
+  const req = info && info.request;
+  const v = req ? headerValue(req.headers, INVOCATION_ID_HEADER) : null;
+  return typeof v === "string" && INVOCATION_ID_RE.test(v) ? v : null;
 }
 function requestGeo(cf) {
   if (!cf || typeof cf !== "object") return null;
@@ -369,9 +382,9 @@ export default {
       const records = [];
       for (const ev of events || []) {
         if (!keep(ev, rate)) continue;
-        const invocationId = uuid();
         const base = ev.eventTimestamp || Date.now();
         const info = ev.event || {};
+        const invocationId = requestInvocationId(info) || uuid();
         const trigger = triggerOf(info);
         // A cron RUN record (the run history line) needs the schedule
         // spec. The pinned runtime reaches the tail as a scheduled RPC
@@ -493,6 +506,13 @@ mod tail_js_tests {
         assert!(!TAIL_WORKER_JS.contains("out.body = cutBytes(v.reason"));
         // A carrier line is consumed, never forwarded as a log record.
         assert!(TAIL_WORKER_JS.contains("if (pendingBody === null)"));
+    }
+
+    #[test]
+    fn tail_js_reads_the_host_invocation_header_fail_closed() {
+        assert!(TAIL_WORKER_JS.contains(INVOCATION_ID_HEADER));
+        assert!(TAIL_WORKER_JS.contains("requestInvocationId(info) || uuid()"));
+        assert!(TAIL_WORKER_JS.contains("INVOCATION_ID_RE.test(v)"));
     }
 
     #[test]
