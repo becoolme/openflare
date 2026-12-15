@@ -93,12 +93,15 @@ only the outcome record. The wire carries the rate as integer ppm
 canonical JSON accepts safe integers only.
 
 A sampled-in invocation also gets one `invocationId` shared by its log,
-exception, and outcome/cron records, and the outcome/cron record carries
-structured `meta` (trigger, request/response facts, CPU and wall time,
-version/entrypoint, cell, injected client IP, sparse geo, allowlisted
-headers). A `console.log` with one plain-object argument yields flattened
-`fields`. See `doc/platform/workers-runtime-logs.md` for the exact
-wire shapes and privacy rules.
+exception, and outcome/cron records. For ingress-handled fetches this is
+the host-minted correlation id exposed as `x-request-id` on a worker 500;
+other invocations use a random id minted by the collector. The
+outcome/cron record carries structured `meta` (trigger, request/response
+facts, CPU and wall time, version/entrypoint, cell, injected client IP,
+sparse geo, allowlisted headers). A `console.log` with one plain-object
+argument yields flattened `fields`. See
+`doc/platform/workers-runtime-logs.md` for the exact wire shapes and
+privacy rules.
 
 ## Known differences from Cloudflare
 

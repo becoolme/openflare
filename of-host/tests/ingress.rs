@@ -154,6 +154,90 @@ async fn platform_errors_negotiate_html_vs_json_and_worker_responses_pass_throug
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_500_carries_the_same_invocation_id_sent_to_the_worker() {
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let handle = spawn(&rt, spec);
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+
+    let state = IngressState::new(
+        registry.clone(),
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    state.set_routes(RouteTable::from_desired(&desired_with_routes()));
+    let ig = start_ingress(&state).await;
+    let addr = ig.addr;
+    let hdr = |hs: &[(String, String)], name: &str| -> Option<String> {
+        hs.iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+
+    // The stub stands in for workerd's uncaught-exception 500. A forged
+    // inbound internal id and a worker-emitted public id must both lose
+    // to the host-authored correlation value.
+    let (status, hs, body) = http_get(
+        addr,
+        "app.example.com",
+        "/",
+        &[
+            ("x-stub-status", "500"),
+            ("x-stub-emit-header", "x-request-id=forged-response-id"),
+            ("x-of-invocation-id", "forged-inbound-id"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 500);
+    let request_id = hdr(&hs, "x-request-id").expect("500 request id header");
+    assert_ne!(request_id, "forged-response-id");
+    assert_eq!(request_id.len(), 36, "{request_id}");
+    assert!(
+        body.contains(&format!("hdr x-of-invocation-id={request_id}")),
+        "worker saw a different invocation id; body: {body}"
+    );
+    assert!(!body.contains("forged-inbound-id"), "body: {body}");
+
+    // Successful responses keep the previous response-header shape, but
+    // still carry a fresh internal invocation id for their log rows.
+    let (status, hs, ok_body) = http_get(addr, "app.example.com", "/", &[]).await;
+    assert_eq!(status, 200);
+    assert!(hdr(&hs, "x-request-id").is_none());
+    let ok_line = ok_body
+        .lines()
+        .find(|line| line.starts_with("hdr x-of-invocation-id="))
+        .expect("success invocation header");
+    assert_ne!(
+        ok_line,
+        format!("hdr x-of-invocation-id={request_id}"),
+        "invocation ids must be per request"
+    );
+
+    // A worker-supplied request id on a successful response is still the
+    // worker's own response metadata and passes through unchanged.
+    let (status, hs, _) = http_get(
+        addr,
+        "app.example.com",
+        "/",
+        &[("x-stub-emit-header", "x-request-id=worker-success-id")],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        hdr(&hs, "x-request-id").as_deref(),
+        Some("worker-success-id")
+    );
+
+    handle.send(SupervisorCmd::Stop).await;
+    wait_state(&rt, TenantState::Stopped, Duration::from_secs(8)).await;
+    handle.join().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forged_internal_headers_are_stripped_and_rewritten() {
     let registry = TenantRegistry::new();
     let rt = TenantRuntime::new("t1");

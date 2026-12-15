@@ -221,6 +221,9 @@ export default {
       const obj = env.OBJ.get(env.OBJ.idFromName("probe"));
       return new Response(await obj.fetch("http://probe.local/"));
     }
+    if (url.pathname === "/throw") {
+      throw new TypeError("real-throw");
+    }
     console.log({ userId: "u1", nested: { depth2: "v", depth3: { x: 1 } } });
     return new Response("ok", { status: 201 });
   },
@@ -432,10 +435,12 @@ fn tail_worker_enriches_real_workerd_trace_items() {
 
     // Top-level fetch: a console.log plain object, a query string with a
     // secret, an injected client IP, and a disallowed header.
+    let host_invocation_id = "123e4567-e89b-42d3-a456-426614174000";
     let (status, body) = http_status(
         producer_port,
         "/hello?token=supersecret&x=1",
         &[
+            ("x-of-invocation-id", host_invocation_id),
             ("cf-connecting-ip", "203.0.113.9"),
             ("user-agent", "probe-agent"),
             (
@@ -509,10 +514,50 @@ fn tail_worker_enriches_real_workerd_trace_items() {
     // Every record of one invocation shares invocationId; the log line
     // and the outcome of this fetch are one invocation.
     let log_record = by_kind(&seen, "log").first().copied().expect("log");
-    assert_eq!(log_record["invocationId"], fetch_record["invocationId"]);
+    assert_eq!(fetch_record["invocationId"], host_invocation_id);
+    assert_eq!(log_record["invocationId"], host_invocation_id);
     assert_eq!(log_record["fields"]["userId"], "u1");
     assert_eq!(log_record["fields"]["nested.depth2"], "v");
     assert_eq!(log_record["fields"]["nested.depth3"], "{\"x\":1}");
+
+    // An uncaught exception is the production case the correlation id is
+    // for: workerd answers 500 itself, while the tail records the exact
+    // host-provided invocation id on both the exception and outcome rows.
+    let throwing_invocation_id = "223e4567-e89b-42d3-a456-426614174000";
+    let (status, body) = http_status(
+        producer_port,
+        "/throw",
+        &[("x-of-invocation-id", throwing_invocation_id)],
+    );
+    assert_eq!(status, 500, "body: {body}\nworkerd log:\n{}", world.output());
+    assert!(
+        body.contains("Internal Server Error"),
+        "workerd exception body changed shape: {body}"
+    );
+    let seen = wait_for(sink_port, "the throwing invocation", |records| {
+        records.iter().any(|r| {
+            r["kind"] == "exception" && r["invocationId"] == throwing_invocation_id
+        })
+    });
+    let exception_record = seen
+        .iter()
+        .find(|r| {
+            r["kind"] == "exception" && r["invocationId"] == throwing_invocation_id
+        })
+        .expect("exception record");
+    assert!(
+        exception_record["message"]
+            .as_str()
+            .unwrap()
+            .contains("TypeError: real-throw"),
+        "{exception_record}"
+    );
+    let outcome_record = seen
+        .iter()
+        .find(|r| r["kind"] == "outcome" && r["invocationId"] == throwing_invocation_id)
+        .expect("exception outcome record");
+    assert_eq!(outcome_record["outcome"], "exception");
+    assert_eq!(outcome_record["status"], Value::Null);
 
     // Cron dispatch: the pinned runtime calls the scheduled handler over
     // a service binding, so the tail sees a JsRpcEventInfo with no cron

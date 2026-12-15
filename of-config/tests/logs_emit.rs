@@ -318,6 +318,46 @@ console.log(JSON.stringify({{ records: body.length }}));
 }
 
 #[test]
+fn tail_worker_uses_a_valid_host_invocation_id() {
+    run_tail_worker(
+        "invocation-id",
+        &format!(
+            r#"{HARNESS_HEAD}
+const env = makeEnv();
+const hostId = "123e4567-e89b-42d3-a456-426614174000";
+function invocation(headerValue) {{
+  return {{
+    eventTimestamp: 1700000000123,
+    outcome: "exception",
+    logs: [{{ level: "log", timestamp: 1700000000100, message: ["line"] }}],
+    exceptions: [{{ name: "TypeError", message: "boom", timestamp: 1700000000110 }}],
+    event: {{
+      request: {{
+        method: "GET",
+        url: "https://example.com/",
+        headers: {{ "x-of-invocation-id": headerValue }},
+      }},
+    }},
+  }};
+}}
+await tailWorker.tail([invocation(hostId)], env);
+let recs = recordsOf(calls[0]);
+if (recs.length !== 3) fail("expected log, exception and outcome");
+if (!recs.every((r) => r.invocationId === hostId)) fail("host invocation id not used verbatim: " + JSON.stringify(recs));
+// A malformed value is not trusted: the invocation still gets one
+// internally minted id shared by all of its records.
+calls.length = 0;
+await tailWorker.tail([invocation("not-a-uuid")], env);
+recs = recordsOf(calls[0]);
+if (recs.some((r) => r.invocationId === "not-a-uuid")) fail("malformed invocation id accepted");
+if (!recs.every((r) => r.invocationId === recs[0].invocationId)) fail("fallback invocation id diverged");
+console.log(JSON.stringify({{ invocationCorrelation: true }}));
+"#
+        ),
+    );
+}
+
+#[test]
 fn tail_worker_meta_never_fabricates_unavailable_values() {
     run_tail_worker(
         "nulls",

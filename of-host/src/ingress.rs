@@ -124,6 +124,18 @@ const ROUTE_ERROR_REASONS: &[&str] = &[
     "can_fetch_timeout",
 ];
 
+/// Public response header carrying the same invocation id the worker log
+/// records carry. The internal request header name is shared with the
+/// tail worker through `of_config::logs::INVOCATION_ID_HEADER`.
+const PUBLIC_REQUEST_ID_HEADER: &str = "x-request-id";
+
+/// Per-invocation correlation id minted by the ingress. The id is not a
+/// secret; it is observability data shared with the HTTP caller and the
+/// worker's own log stream.
+fn new_worker_invocation_id() -> String {
+    uuid::Uuid::new_v4().hyphenated().to_string()
+}
+
 /// MIG-7: how the `x-forwarded-proto` value written to workerd is
 /// derived. workerd's `forwardedProtoHeader` makes `request.url`'s
 /// scheme this header's value, so the value must come from a trusted
@@ -2510,6 +2522,15 @@ async fn handle_routed(
         parts.version,
         is_ws,
     );
+    // Host-authored invocation identity: inbound `x-of-*` was stripped by
+    // the scrub, so tenant input cannot choose the id its own log rows
+    // carry. The tail worker reads the same header from the TraceItem.
+    let invocation_id = new_worker_invocation_id();
+    if let Ok(value) = HeaderValue::from_str(&invocation_id) {
+        upstream_req
+            .headers_mut()
+            .insert(of_config::logs::INVOCATION_ID_HEADER, value);
+    }
     // Container -> Worker (network ingress): the caller identity is
     // host-authored, re-stamped after the scrub stripped every inbound
     // `x-openflare-*` header. Only `serve_internal` attaches it.
@@ -2615,6 +2636,16 @@ async fn handle_routed(
         _guard: guard,
     };
     let status = resp_parts.status;
+    // A workerd uncaught exception surfaces as a worker-generated 500 whose
+    // body is owned by the runtime. Leave the body untouched, but give the
+    // caller the invocation id that the platform tail worker puts on the
+    // exception/outcome log rows. This intentionally overrides any worker
+    // `x-request-id` on a 500 so the correlation value is host-authored.
+    if status == StatusCode::INTERNAL_SERVER_ERROR {
+        if let Ok(value) = HeaderValue::from_str(&invocation_id) {
+            resp_parts.headers.insert(PUBLIC_REQUEST_ID_HEADER, value);
+        }
+    }
     // 5xx from the worker counts as a surfaced exception (the runtime
     // boundary turns uncaught exceptions/timeouts into 5xx — finer
     // classification needs workerd internals; see the metrics doc).
@@ -3696,6 +3727,23 @@ impl http_body::Body for GuardedBody {
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod invocation_id_tests {
+    use super::*;
+
+    #[test]
+    fn worker_invocation_ids_are_uuid_shaped_and_unique() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..128 {
+            let id = new_worker_invocation_id();
+            let parsed = uuid::Uuid::parse_str(&id).unwrap();
+            assert_eq!(parsed.get_version_num(), 4, "{id}");
+            assert_eq!(parsed.hyphenated().to_string(), id, "{id}");
+            assert!(seen.insert(id), "duplicate invocation id");
+        }
     }
 }
 

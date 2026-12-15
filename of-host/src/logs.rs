@@ -197,7 +197,8 @@ pub struct LogRecord {
     /// log | exception | outcome | cron | platform
     pub kind: String,
     pub message: String,
-    /// Per-invocation correlation id minted by the platform tail worker.
+    /// Per-invocation correlation id minted by the ingress for routed
+    /// fetches, or by the platform tail worker for other invocations.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub invocation_id: Option<String>,
     /// Structured invocation metadata (outcome/cron records only).
