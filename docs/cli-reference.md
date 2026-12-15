@@ -334,7 +334,7 @@ Control-plane `delete` deletes the worker through the plane and publishes the ce
 
 Standalone `delete --root <dir> --worker <name>` deletes the worker from the local root: it stops being served and the signed desired document tombstones every Durable Object class key any of its versions ever served, so the host sweep purges exactly those storage directories. This is the purge path after renaming a standalone worker (deploying under a new name mints a new worker id and fresh class keys; the old name's directories are otherwise orphaned forever). It fails closed when the worker does not exist or another worker still references it.
 
-Control-plane `logs` returns the bounded plane log snapshot for one worker; `--follow`, `--since`, and `--level` are not supported yet because the plane exposes query snapshots rather than a streaming tail API.
+Control-plane `logs` returns the bounded plane log snapshot for one worker. By default it prints one compact human-readable line per record — the same shape as `of tail` pretty output (`YYYY-MM-DDTHH:MM:SS.mmm+HH:MM LEVEL message`, local time with a numeric UTC offset, so a copied line stays unambiguous across midnight and timezones) — and `--json` reproduces the snapshot document as pretty-printed JSON, matching the local-mode flag semantics. `--follow`, `--since`, and `--level` are not supported yet because the plane exposes query snapshots rather than a streaming tail API. `of tail --format pretty` uses the same timestamp shape; `--format json` forwards the plane payload unchanged.
 
 Control-plane KV key operations are synchronous CLI views over asynchronous
 plane cell ops. `put` accepts an inline value, `--path <file>`, `--path -`, or

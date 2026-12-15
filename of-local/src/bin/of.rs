@@ -166,9 +166,10 @@ USAGE:
   of artifact verify [--json] <artifact-dir>
   of promote --root <dir> [--worker <name|workerId>] <version_id>
   of logs --root <dir> <worker> [--follow] [--since <dur>] [--level <lvl>] [--json]
-  of logs [--profile <p>] --worker <name> [--limit <n>]   (control plane)
+  of logs [--profile <p>] --worker <name> [--limit <n>] [--json]   (control plane; human lines by default, --json for the snapshot document)
   of tail [--profile <p>] <worker> [--format json|pretty] [--status <status>] [--search <text>]
                               [--level <lvl>]   (control-plane live tail)
+                              (pretty timestamps are local time with UTC offset)
   of doctor [--root <dir>] [--env <name>] [--json] [--strict]
   of rollback --root <dir> <worker> <version_id>
   of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
@@ -8449,7 +8450,24 @@ async fn cmd_logs_plane(args: &[String]) -> Result<(), String> {
             "/api/v1/cells/{cell}/logs?workerId={team}%3A{worker}&limit={limit}"
         ))
         .await?;
-    print_json(&out);
+    if args.iter().any(|a| a == "--json") {
+        // Explicit machine-readable opt-in: today's pretty-printed
+        // snapshot, unchanged. This matches the local-mode `--json`
+        // flag semantics (`of logs --root`).
+        print_json(&out);
+        return Ok(());
+    }
+    // Default: compact one-line-per-record human rows, mirroring
+    // `of tail` pretty output. An unrecognized response shape keeps
+    // the JSON document rather than dropping fields into a guess.
+    match of_local::logtail::format_plane_logs(&out) {
+        Some(text) => {
+            if !text.is_empty() {
+                println!("{text}");
+            }
+        }
+        None => print_json(&out),
+    }
     Ok(())
 }
 
