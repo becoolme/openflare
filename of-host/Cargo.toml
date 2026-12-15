@@ -52,6 +52,7 @@ of-sql = { path = "../of-sql" }
 # in wf_delete — same pinned version as of-sql, no new dependency.
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 svg-hush = "0.9.7"
+uuid = { version = "1", features = ["v4"] }
 
 [[bin]]
 name = "of-host"

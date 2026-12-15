@@ -130,47 +130,10 @@ const ROUTE_ERROR_REASONS: &[&str] = &[
 const PUBLIC_REQUEST_ID_HEADER: &str = "x-request-id";
 
 /// Per-invocation correlation id minted by the ingress. The id is not a
-/// secret: it is a UUID-shaped concatenation of a per-process random boot
-/// seed and an atomic sequence, so ids stay unique across process restarts
-/// without one kernel RNG call per request.
+/// secret; it is observability data shared with the HTTP caller and the
+/// worker's own log stream.
 fn new_worker_invocation_id() -> String {
-    static BOOT_SEED: std::sync::OnceLock<[u8; 8]> = std::sync::OnceLock::new();
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let boot = BOOT_SEED.get_or_init(|| {
-        let mut seed = [0u8; 8];
-        let os_random = std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed));
-        if os_random.is_ok() {
-            return seed;
-        }
-        // Correlation ids are observability data, not credentials. If the
-        // kernel RNG is unavailable, fall back to a fine-grained boot time
-        // rather than failing tenant traffic; the sequence half still
-        // makes ids unique within this process.
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0);
-        (nanos ^ nanos.rotate_left(29) ^ 0x9E37_79B9_7F4A_7C15).to_be_bytes()
-    });
-    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(boot);
-    bytes[8..].copy_from_slice(&seq.to_be_bytes());
-    // UUID shape (version 4 / variant bits) because the log contract
-    // documents invocationId as a UUID. The value remains a correlation
-    // identifier, not a random token.
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    let hexed = hex::encode(bytes);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &hexed[..8],
-        &hexed[8..12],
-        &hexed[12..16],
-        &hexed[16..20],
-        &hexed[20..]
-    )
+    uuid::Uuid::new_v4().hyphenated().to_string()
 }
 
 /// MIG-7: how the `x-forwarded-proto` value written to workerd is
@@ -3776,16 +3739,9 @@ mod invocation_id_tests {
         let mut seen = std::collections::HashSet::new();
         for _ in 0..128 {
             let id = new_worker_invocation_id();
-            assert_eq!(id.len(), 36, "{id}");
-            for (i, ch) in id.bytes().enumerate() {
-                if matches!(i, 8 | 13 | 18 | 23) {
-                    assert_eq!(ch, b'-', "{id}");
-                } else {
-                    assert!(ch.is_ascii_hexdigit() && !ch.is_ascii_uppercase(), "{id}");
-                }
-            }
-            assert_eq!(id.as_bytes()[14], b'4', "{id}");
-            assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'), "{id}");
+            let parsed = uuid::Uuid::parse_str(&id).unwrap();
+            assert_eq!(parsed.get_version_num(), 4, "{id}");
+            assert_eq!(parsed.hyphenated().to_string(), id, "{id}");
             assert!(seen.insert(id), "duplicate invocation id");
         }
     }
