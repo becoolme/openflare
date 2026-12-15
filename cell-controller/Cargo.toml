@@ -22,6 +22,7 @@ libc = "0.2"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rusqlite = { version = "0.40.2", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
+serde_ignored = "0.1.14"
 serde_json = "1"
 sha2 = "0.10"
 snapshot-protocol = { path = "../snapshot-protocol" }

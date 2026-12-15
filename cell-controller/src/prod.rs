@@ -13,11 +13,15 @@ use crate::source::{DesiredSource, HttpDesiredSource};
 use crate::verify::CellVerifier;
 use serde::Deserialize;
 use snapshot_protocol::TrustedKey;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 /// Controller config (TOML at `/etc/openflare/cell-controller.toml`).
+///
+/// Unknown top-level keys are ignored so a plane-first rolling upgrade can
+/// render fields this controller does not know yet. [`load_config`] reports
+/// every ignored top-level key; nested tables keep their existing validation.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ProdConfig {
     pub cell_id: String,
     pub control_plane_url: String,
@@ -402,23 +406,47 @@ fn default_replicas() -> u32 {
     1
 }
 
+/// Deserialize a controller config and collect the top-level keys serde
+/// ignored. Nested tables keep their existing validation, so forward
+/// compatibility is limited to the top-level shape the control plane
+/// grows first during a plane-first upgrade.
+fn parse_config(text: &str) -> Result<(ProdConfig, Vec<String>), toml::de::Error> {
+    let mut ignored = BTreeSet::new();
+    let config = serde_ignored::deserialize(toml::Deserializer::new(text), |path| {
+        if let serde_ignored::Path::Map {
+            parent: serde_ignored::Path::Root,
+            key,
+        } = path
+        {
+            ignored.insert(key);
+        }
+    })?;
+    Ok((config, ignored.into_iter().collect()))
+}
+
 /// Parse + statically validate the config file. A malformed netpolicy
 /// spec fails HERE (load time), not on the first reconcile tick.
 pub fn load_config(path: &str) -> Result<ProdConfig, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?;
-    let mut config: ProdConfig = toml::from_str(&text).map_err(|e| {
-        // RV-R93: `[cron.lease]` is NOT the key — the table is
-        // `[cron_lease]`. Name it explicitly; an unknown `cron` table
-        // must never be tolerated (it would silently degrade to the
-        // single-replica lease).
-        let hint = match text.parse::<toml::Table>() {
-            Ok(t) if t.contains_key("cron") => {
-                " (hint: the distributed lease table is `[cron_lease]`, not `[cron.lease]`)"
-            }
-            _ => "",
-        };
-        format!("parse {path}: {e}{hint}")
-    })?;
+    // RV-R93: `[cron.lease]` is NOT the key - the table is `[cron_lease]`.
+    // This one unknown top-level table must never be ignored: doing so would
+    // silently degrade multi-replica cron to the single-replica lease.
+    if text
+        .parse::<toml::Table>()
+        .is_ok_and(|t| t.contains_key("cron"))
+    {
+        return Err(format!(
+            "parse {path}: unknown field `cron` (hint: the distributed lease table is `[cron_lease]`, not `[cron.lease]`)"
+        ));
+    }
+    let (mut config, ignored_fields) =
+        parse_config(&text).map_err(|e| format!("parse {path}: {e}"))?;
+    if !ignored_fields.is_empty() {
+        tracing::warn!(
+            ignored_fields = %ignored_fields.join(", "),
+            "ignoring unknown top-level cell-controller config fields"
+        );
+    }
     // T28/H2: `OF_CELL_ID` env (k8s shared `of-cell` ConfigMap —
     // the single manifest source) overrides the toml value so every
     // downstream use — desired URL, verifier, metrics `cell_id`
