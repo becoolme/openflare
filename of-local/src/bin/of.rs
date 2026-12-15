@@ -14,8 +14,8 @@ use of_local::cli::k2::cmd_k2;
 use of_local::cli::output::print_json;
 use of_local::cli::pg::cmd_pg;
 use of_local::cli::plane::{
-    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, plane_worker_base,
-    plane_worker_name, resource_list, selected_plane_profile, wait_plane_op,
+    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, plane_unreachable_message,
+    plane_worker_base, plane_worker_name, resource_list, selected_plane_profile, wait_plane_op,
     INVALID_CREDENTIAL_HINT,
 };
 use of_local::cli::secrets_store::cmd_secrets_store;
@@ -233,7 +233,7 @@ USAGE: of <command> [options]
 Develop
   of dev [dir]           run the Worker locally with live reload
   of check [dir]         validate config and bundle without deploying
-  of build [dir]         bundle the Worker
+  of build [dir]         bundle the Worker (in memory by default)
 
 Deploy
   of login               sign in to an OpenFlare control plane
@@ -1743,7 +1743,43 @@ async fn cmd_logs(args: &[String]) -> Result<(), String> {
 /// violation. Unverifiable-offline checks (service-binding targets,
 /// secret values, cell capabilities) stay server-side.
 fn cmd_check(args: &[String]) -> Result<(), String> {
-    cmd_check_as(args, "of check")
+    cmd_check_as(args, OfflineValidationMode::Check)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OfflineValidationMode {
+    Check,
+    Build,
+}
+
+impl OfflineValidationMode {
+    fn command(self) -> &'static str {
+        match self {
+            Self::Check => "of check",
+            Self::Build => "of build",
+        }
+    }
+
+    fn report_mode(self) -> &'static str {
+        match self {
+            Self::Check => "check",
+            Self::Build => "build",
+        }
+    }
+
+    fn success_label(self) -> &'static str {
+        match self {
+            Self::Check => "validation passed",
+            Self::Build => "build passed",
+        }
+    }
+
+    fn artifact_location(self) -> &'static str {
+        match self {
+            Self::Check => "none",
+            Self::Build => "memory",
+        }
+    }
 }
 
 /// vite-plugin projects: run the project build and swap the worker
@@ -1778,10 +1814,10 @@ fn vite_prepare_dir(dir: String, env_name: Option<&str>) -> Result<String, Strin
     }
 }
 
-fn cmd_check_as(args: &[String], cmd: &str) -> Result<(), String> {
+fn cmd_check_as(args: &[String], mode: OfflineValidationMode) -> Result<(), String> {
     use of_local::worker_pkg::DeployOverrides;
     let pos = positional(args);
-    let dir = vite_prepare_dir(worker_dir_arg(&pos, cmd)?, arg(args, "--env"))?;
+    let dir = vite_prepare_dir(worker_dir_arg(&pos, mode.command())?, arg(args, "--env"))?;
     let dir = &dir;
     let overrides = DeployOverrides {
         env_name: arg(args, "--env").map(String::from),
@@ -1793,17 +1829,43 @@ fn cmd_check_as(args: &[String], cmd: &str) -> Result<(), String> {
     let report =
         of_local::check::check_worker(Path::new(dir), &overrides).map_err(|e| e.to_string())?;
     if args.iter().any(|a| a == "--json") {
+        let mut value = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        let object = value
+            .as_object_mut()
+            .ok_or("internal error: check report is not a JSON object")?;
+        object.insert("mode".into(), mode.report_mode().into());
+        object.insert("artifactWritten".into(), false.into());
+        object.insert("artifactLocation".into(), mode.artifact_location().into());
         println!(
             "{}",
-            serde_json::to_string_pretty(&report).unwrap_or_default()
+            serde_json::to_string_pretty(&value).unwrap_or_default()
         );
         return Ok(());
     }
     let files = if report.files == 1 { "file" } else { "files" };
     println!(
-        "✓ {} is ready to deploy ({} {files})",
-        report.name, report.files
+        "✓ {} {} ({} {files})",
+        report.name,
+        mode.success_label(),
+        report.files
     );
+    println!("  checked: configuration, bundle assembly, bindings, and desired-state validation");
+    match mode {
+        OfflineValidationMode::Check => {
+            println!("  artifact: none (validation-only; no artifact file written)")
+        }
+        OfflineValidationMode::Build => {
+            let byte_unit = if report.bundle_bytes == 1 {
+                "byte"
+            } else {
+                "bytes"
+            };
+            println!(
+                "  artifact: bundle digest {} ({} {byte_unit}); in-memory only, no artifact file written",
+                report.bundle_digest, report.bundle_bytes
+            );
+        }
+    }
     if !report.bindings.is_empty() {
         println!("bindings:");
         for b in &report.bindings {
@@ -1814,17 +1876,18 @@ fn cmd_check_as(args: &[String], cmd: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// `of build` keeps its historical meaning as an offline check unless an
-/// explicit artifact format is requested. Artifact publication is limited to
-/// the `openflare-artifact` contract so a typoed format never silently turns
-/// into a different build mode.
+/// `of build` shares the offline validation pipeline with `of check`, but its
+/// report centers on the in-memory bundle it assembled: no artifact file is
+/// written unless an explicit artifact format is requested. Artifact
+/// publication is limited to the `openflare-artifact` contract so a typoed
+/// format never silently turns into a different build mode.
 fn cmd_build(args: &[String]) -> Result<(), String> {
     match arg(args, "--format") {
         None => {
             if arg(args, "--output").is_some() {
                 return Err("--output requires --format openflare-artifact".into());
             }
-            cmd_check_as(args, "of build")
+            cmd_check_as(args, OfflineValidationMode::Build)
         }
         Some(of_local::artifact::ARTIFACT_FORMAT) => cmd_build_openflare_artifact(args),
         Some(other) => Err(format!(
@@ -2527,7 +2590,7 @@ async fn plane_preflight(plane_url: &str) -> Result<(), String> {
         .get(format!("{plane_url}/healthz"))
         .send()
         .await
-        .map_err(|e| format!("cannot reach plane at {plane_url}: {e} (check --url)"))?;
+        .map_err(|e| plane_unreachable_message(plane_url, e))?;
     if resp.status().is_redirection() {
         return Err(format!(
             "plane at {plane_url} returned {}; refusing to follow redirects (check --url)",
@@ -2586,7 +2649,7 @@ fn resolve_login_plane_url(
         .map(str::to_string)
         .or(env_plane)
         .or_else(|| browser_console.map(str::to_string))
-        .unwrap_or_else(|| "http://127.0.0.1:8787".to_string())
+        .unwrap_or_else(|| of_local::plane::LOCAL_ALL_IN_ONE_PLANE_URL.to_string())
 }
 
 async fn cmd_login(args: &[String]) -> Result<(), String> {
@@ -2655,7 +2718,7 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
     // carry the proof.
     let probe = of_local::plane::probe_identity(&client)
         .await
-        .map_err(|e| format!("cannot reach the plane at {}: {e}", profile.url))?;
+        .map_err(|e| plane_unreachable_message(&profile.url, e))?;
     if probe == of_local::plane::IdentityOutcome::Invalid {
         return Err(INVALID_CREDENTIAL_HINT.into());
     }
@@ -2790,6 +2853,10 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
         return Err("of profiles takes no positional arguments".into());
     }
     let cfg = load_plane_config()?;
+    if cfg.profiles.is_empty() {
+        println!("no profiles configured; {}", of_local::plane::sign_in_hint());
+        return Ok(());
+    }
     for (name, profile) in &cfg.profiles {
         let cur = if cfg.current_profile.as_deref() == Some(name) {
             "*"
@@ -2819,12 +2886,15 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
     let client = of_local::plane::PlaneClient::new(&profile)?;
     let probe = probe_identity(&client)
         .await
-        .map_err(|e| format!("cannot reach the plane at {}: {e}", profile.url))?;
+        .map_err(|e| plane_unreachable_message(&profile.url, e))?;
     // Best-effort context: scoped keys and member credentials are
     // authenticated long before authorization decides whether they may
     // enumerate infrastructure, so a refused listing is information,
     // not a failure.
-    let (cells_status, cells_json, _) = client.get_raw("/api/v1/cells").await?;
+    let (cells_status, cells_json, _) = client
+        .get_raw("/api/v1/cells")
+        .await
+        .map_err(|e| plane_unreachable_message(&profile.url, e))?;
     let valid = match &probe {
         IdentityOutcome::Identity(_) | IdentityOutcome::ScopeDenied => Some(true),
         IdentityOutcome::Invalid => Some(false),

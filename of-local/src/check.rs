@@ -54,6 +54,11 @@ pub struct CheckReport {
     /// content would mint — lets CI see whether a change would roll
     /// a new version.
     pub version_id: String,
+    /// sha256 digest of the canonical runtime bundle assembled during
+    /// validation.
+    pub bundle_digest: String,
+    /// Byte length of the canonical stored bundle document.
+    pub bundle_bytes: u64,
 }
 
 /// Run the full offline-deployable validation for `worker_dir`.
@@ -97,6 +102,8 @@ pub fn check_worker(
         bindings,
         files,
         version_id: LocalState::version_id_for_check(&pkg),
+        bundle_digest: pkg.digest.clone(),
+        bundle_bytes: pkg.stored_document.len() as u64,
     })
 }
 

@@ -118,7 +118,7 @@ fn ai_binding_flows_through_check_build_and_deploy() {
 
         let out = of(p, &["check"]);
         assert_ai_deploys(&format!("{file}: of check"), &out);
-        assert!(String::from_utf8_lossy(&out.stdout).contains("ai-app is ready to deploy"));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("ai-app validation passed"));
 
         assert_ai_deploys(
             &format!("{file}: of check --json"),
