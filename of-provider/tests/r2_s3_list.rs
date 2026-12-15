@@ -15,7 +15,7 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use support::*;
 
-const TOKEN: &str = "opaque-token";
+const TOKEN: &str = "opaque-token-one";
 const TOKEN_TWO: &str = "opaque-token-two";
 const ROOT: &str = "of/team-1/bucket-1/";
 
@@ -348,5 +348,13 @@ async fn nonconsecutive_repeated_token_without_key_progress_also_stops() {
         targets.len(),
         3,
         "a token seen earlier in the same scan must not be treated as progress: {targets:?}"
+    );
+    assert!(
+        targets[1].contains(&format!("continuation-token={TOKEN}")),
+        "the second request follows the first token: {targets:?}"
+    );
+    assert!(
+        targets[2].contains(&format!("continuation-token={TOKEN_TWO}")),
+        "the third request follows the replacement token: {targets:?}"
     );
 }
