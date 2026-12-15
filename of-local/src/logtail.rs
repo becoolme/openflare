@@ -301,28 +301,30 @@ pub fn format_record(r: &TailRecord, color: bool) -> String {
     line
 }
 
-/// Integer millisecond timestamp from a JSON value, accepting both
-/// signed and unsigned encodings. Floats and strings are not epoch
-/// milliseconds in the plane's record shapes.
-fn json_epoch_ms(value: &serde_json::Value) -> Option<i64> {
+/// Integer from a JSON value, accepting both signed and unsigned
+/// encodings. Floats and strings are not integers in the plane's
+/// record shapes (epoch-ms timestamps, HTTP status).
+fn json_integer(value: &serde_json::Value) -> Option<i64> {
     value
         .as_i64()
         .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
 }
 
 /// Timestamp segment for one control-plane snapshot record. The
-/// plane's full record shape carries `tsMs`; older or slimmer rows
-/// may carry `timestampMs`/`eventTimestamp`/`ts` (epoch ms) or an
-/// ISO `timestamp` string. Anything else yields no segment rather
-/// than a fabricated time.
+/// plane's full record shape carries `tsMs`; slimmer rows may carry
+/// `timestampMs`/`eventTimestamp` (epoch ms by name), a numeric
+/// `ts` (the hub ingest accepts epoch-ms `ts` on tail-worker
+/// records) or a numeric/ISO-string `timestamp` (the Cloudflare
+/// tail-event shape). Anything else yields no segment rather than a
+/// fabricated time.
 fn plane_record_timestamp(value: &serde_json::Value) -> Option<String> {
     for key in ["tsMs", "timestampMs", "eventTimestamp", "ts"] {
-        if let Some(ms) = value.get(key).and_then(json_epoch_ms) {
+        if let Some(ms) = value.get(key).and_then(json_integer) {
             return Some(format_timestamp_ms(ms));
         }
     }
     match value.get("timestamp") {
-        Some(v) => match json_epoch_ms(v) {
+        Some(v) => match json_integer(v) {
             Some(ms) => Some(format_timestamp_ms(ms)),
             None => v
                 .as_str()
@@ -379,7 +381,7 @@ pub fn format_plane_log_record(value: &serde_json::Value) -> String {
         .filter(|s| !s.is_empty());
     let status = value
         .get("status")
-        .and_then(json_epoch_ms)
+        .and_then(json_integer)
         .and_then(|n| u16::try_from(n).ok());
     match (outcome, status) {
         (Some(outcome), Some(status)) => {
@@ -618,6 +620,12 @@ mod tests {
         assert_eq!(parsed.timestamp_millis(), 1700000000000);
         assert!(token.contains('T'), "{line:?}");
         assert!(line.contains("INFO boom"), "{line:?}");
+
+        // Out-of-range values keep the raw millisecond fallback.
+        let mut r = record("boom".into());
+        r.ts_ms = i64::MAX;
+        let line = format_record(&r, false);
+        assert!(line.starts_with(&i64::MAX.to_string()), "{line:?}");
     }
 
     #[test]
@@ -716,6 +724,17 @@ mod tests {
         // Bare string / number rows render as themselves, escaped.
         let v = serde_json::json!({"logs": ["plain\u{7}row", 42]});
         assert_eq!(format_plane_logs(&v).unwrap(), "plain\\u{7}row\n42");
+
+        // The no-message compact-JSON fallback is escaped too: a
+        // control byte in an unrelated field must not reach the
+        // terminal through the fallback path.
+        let v = serde_json::json!({"logs": [{"workerId": "w\u{7}hostile"}]});
+        let text = format_plane_logs(&v).unwrap();
+        assert!(
+            !text.chars().any(char::is_control),
+            "control bytes reached the terminal: {text:?}"
+        );
+        assert!(text.contains("w\\u0007hostile"), "{text:?}");
     }
 
     #[test]

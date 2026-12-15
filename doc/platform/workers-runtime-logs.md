@@ -297,9 +297,9 @@ Flags:
 
 - `--format pretty|json` (default `pretty`): human lines
   (`YYYY-MM-DDTHH:MM:SS.mmm+HH:MM LEVEL message`, local time with a
-  numeric UTC offset) or the exact SSE JSON payload per line (a safe JSON payload
-  stays byte-exact; ESC/C0/C1 control bytes are escaped so a relayed
-  record cannot drive the terminal);
+  numeric UTC offset) or the exact SSE JSON payload per line (a safe
+  JSON payload stays byte-exact; ESC/C0/C1 control bytes are escaped
+  so a relayed record cannot drive the terminal);
 - `--status <status>`: server-side status filter such as `5xx`;
 - `--search <text>`: server-side text filter (`q`);
 - `--level <level>`: server-side level filter.
