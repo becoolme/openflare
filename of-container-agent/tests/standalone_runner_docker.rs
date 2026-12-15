@@ -373,6 +373,183 @@ async fn runtime_rollout_preserves_volume_marker() {
     drop(cleanup);
 }
 
+/// End-to-end regression for the mediated exec symlink boundary. This is
+/// ignored by default like the other Docker-backed tests; it uses real
+/// in-container symlinks rather than scripting the resolver output.
+#[tokio::test]
+#[ignore = "requires Docker"]
+async fn container_exec_canonicalizes_symlinked_paths() {
+    use base64::Engine as _;
+    use of_container_agent::standalone::exec;
+
+    if !enabled() {
+        eprintln!("skipping: set OF_CONTAINER_RUNNER_DOCKER_TESTS=1");
+        return;
+    }
+    let socket = socket();
+    if !socket.exists()
+        || !docker_output(&socket, &["version", "--format", "{{.Server.Version}}"])
+            .status
+            .success()
+    {
+        eprintln!("skipping: Docker daemon is not reachable");
+        return;
+    }
+    if !docker_runtimes(&socket)
+        .iter()
+        .any(|runtime| runtime == "runc")
+    {
+        eprintln!("skipping: Docker runtimes must include runc");
+        return;
+    }
+
+    let names = names();
+    let root = tempfile::tempdir().unwrap();
+    let config = config(&root, socket.clone(), "runc");
+    for dir in [
+        &config.standalone_dir,
+        &config.render_inputs_dir,
+        &config.runtime_dir,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let authority = serde_json::json!({
+        "version": 1,
+        "prepared": { (IMAGE): [null] },
+    });
+    std::fs::write(
+        config.standalone_dir.join("image-authority.json"),
+        serde_json::to_vec(&authority).unwrap(),
+    )
+    .unwrap();
+    write_assignment(&config, &names);
+    let cleanup = Cleanup {
+        socket: socket.clone(),
+        network: naming::bridge_name(&names.network),
+        volume: naming::volume_name(&names.tenant, &names.volume),
+        container: names.container.clone(),
+    };
+    let control = DockerControl::new(socket.clone(), Duration::from_secs(5));
+    let docker = docker::RealDocker::new(control, Duration::from_secs(300));
+    let mut runner = of_container_agent::standalone::reconcile::Runner::new(
+        config.clone(),
+        docker,
+        NoFirewall,
+        NetProber,
+    )
+    .unwrap();
+
+    let mut instance = None;
+    for _ in 0..240 {
+        runner.tick(std::time::Instant::now()).await;
+        let live = live_instances(&socket, &names);
+        if live.len() == 1 {
+            instance = Some(live[0].clone());
+            break;
+        }
+        sleep(Duration::from_millis(500)).await;
+    }
+    let instance = instance.expect("test instance never came up");
+
+    // One symlink crosses into the forbidden secret mount; one stays inside
+    // the container's allowed data volume. Both are legitimate filesystem
+    // shapes an image or volume can contain.
+    let setup = docker_output(
+        &socket,
+        &[
+            "exec",
+            &instance,
+            "sh",
+            "-c",
+            "mkdir -p /app /run/secrets && printf '%s' secret > /run/secrets/db-password && printf '%s\\n' allowed > /data/file.txt && ln -sfn /run/secrets /app/secrets && ln -sfn /data /app/data-link",
+        ],
+    );
+    assert!(
+        setup.status.success(),
+        "symlink setup failed: {}",
+        String::from_utf8_lossy(&setup.stderr)
+    );
+
+    let exec_dir = exec::dir(&config.standalone_dir);
+    std::fs::create_dir_all(&exec_dir).unwrap();
+    let write_request = |op: &str, kind: &str, path: &str| {
+        let request = exec::ExecRequest {
+            op_id: op.into(),
+            exec_id: format!("cex_{op}"),
+            tenant: names.tenant.clone(),
+            container_id: names.container.clone(),
+            replica: None,
+            command: exec::ExecCommand {
+                kind: kind.into(),
+                path: Some(path.into()),
+                database: None,
+                user: None,
+            },
+            // Keep this well above the fast local path: a cold or busy
+            // daemon can take several seconds to create/start even a trivial
+            // exec, and the regression is about which argv runs, not speed.
+            timeout_ms: 15_000,
+            deadline_unix_ms: exec::unix_ms() + 60_000,
+        };
+        std::fs::write(
+            exec_dir.join(format!("{op}{}", exec::REQUEST_SUFFIX)),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+    };
+
+    write_request(
+        "op_forbidden_link",
+        exec::T_READ_FILE,
+        "/app/secrets/db-password",
+    );
+    let forbidden_path = exec_dir.join(format!("op_forbidden_link{}", exec::RESULT_SUFFIX));
+    for _ in 0..200 {
+        runner.tick_execs(std::time::Instant::now()).await;
+        if forbidden_path.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let forbidden: exec::ExecResult = serde_json::from_slice(
+        &std::fs::read(&forbidden_path).expect("forbidden exec never finished"),
+    )
+    .unwrap();
+    assert_eq!(forbidden.status, "FAILED", "{forbidden:?}");
+    assert_eq!(
+        forbidden.code.as_deref(),
+        Some(exec::E_FORBIDDEN),
+        "{forbidden:?}"
+    );
+    assert_eq!(forbidden.stdout_base64, None, "secret bytes crossed mediation");
+
+    write_request(
+        "op_allowed_link",
+        exec::T_READ_FILE,
+        "/app/data-link/file.txt",
+    );
+    let allowed_path = exec_dir.join(format!("op_allowed_link{}", exec::RESULT_SUFFIX));
+    for _ in 0..200 {
+        runner.tick_execs(std::time::Instant::now()).await;
+        if allowed_path.exists() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let allowed: exec::ExecResult =
+        serde_json::from_slice(&std::fs::read(&allowed_path).expect("allowed exec never finished"))
+            .unwrap();
+    assert_eq!(allowed.status, "DONE", "{allowed:?}");
+    assert_eq!(allowed.exit_code, Some(0), "{allowed:?}");
+    let stdout = base64::engine::general_purpose::STANDARD
+        .decode(allowed.stdout_base64.unwrap())
+        .unwrap();
+    assert_eq!(stdout, b"allowed\n");
+
+    drop(runner);
+    drop(cleanup);
+}
+
 fn started_at(socket: &Path, name: &str) -> String {
     docker_stdout(
         socket,

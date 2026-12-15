@@ -4008,10 +4008,6 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         if let Err((code, message)) = exec::check_assignment(self.assignment.as_ref(), &request) {
             return Self::exec_failed(dir, id, &code, message);
         }
-        let argv = match request.command.argv() {
-            Ok(argv) => argv,
-            Err(error) => return Self::exec_failed(dir, id, exec::E_INVALID, error),
-        };
         let key: Key = (request.tenant.clone(), request.container_id.clone());
         let mut candidates: Vec<Instance> = self
             .containers
@@ -4071,7 +4067,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         let handle = tokio::spawn(exec::run(
             self.docker.clone(),
             instance.clone(),
-            argv,
+            request.command.clone(),
             Duration::from_millis(budget_ms),
         ));
         self.execs.insert(
@@ -6293,6 +6289,25 @@ mod tests {
         panic!("exec {op} never finished");
     }
 
+    fn exec_output(exit_code: i64, stdout: &[u8]) -> crate::standalone::docker::ExecOutput {
+        crate::standalone::docker::ExecOutput {
+            exit_code,
+            stdout: stdout.to_vec(),
+            stderr: Vec::new(),
+            stdout_bytes: stdout.len() as u64,
+            stderr_bytes: 0,
+            stdout_truncated: false,
+            stderr_truncated: false,
+        }
+    }
+
+    fn script_exec(h: &Harness, argv: &[&str], output: crate::standalone::docker::ExecOutput) {
+        h.docker.state().exec_results.insert(
+            argv.iter().map(|part| (*part).to_string()).collect(),
+            output,
+        );
+    }
+
     #[tokio::test]
     async fn exec_runs_fixed_argv_in_owned_running_instance() {
         let mut h = Harness::new();
@@ -6302,15 +6317,16 @@ mod tests {
         let instance = h.runner.containers[&("t1".to_string(), "c1".to_string())].instances[0]
             .name
             .clone();
-        h.docker.state().exec_result = Some(crate::standalone::docker::ExecOutput {
-            exit_code: 0,
-            stdout: b"NAME=postgis\n".to_vec(),
-            stderr: Vec::new(),
-            stdout_bytes: 13,
-            stderr_bytes: 0,
-            stdout_truncated: false,
-            stderr_truncated: false,
-        });
+        script_exec(
+            &h,
+            &["realpath", "/etc/os-release"],
+            exec_output(0, b"/etc/os-release\n"),
+        );
+        script_exec(
+            &h,
+            &["cat", "--", "/etc/os-release"],
+            exec_output(0, b"NAME=postgis\n"),
+        );
         let req = exec_request("op_exec_1");
         let dir = drop_exec_request(&h, &req);
         h.docker.take_calls();
@@ -6324,8 +6340,13 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stdout, b"NAME=postgis\n");
+        let execs = &h.docker.state().execs;
         assert_eq!(
-            h.docker.state().execs[0].1,
+            execs[0].1,
+            vec!["realpath".to_string(), "/etc/os-release".to_string()]
+        );
+        assert_eq!(
+            execs[1].1,
             vec![
                 "cat".to_string(),
                 "--".to_string(),
@@ -6356,6 +6377,95 @@ mod tests {
         assert_eq!(result.status, "FAILED");
         assert_eq!(result.code.as_deref(), Some(exec::E_NOT_FOUND));
         assert!(h.docker.state().execs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn exec_refuses_symlinks_resolving_into_forbidden_mounts() {
+        let mut h = Harness::new();
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.docker.take_calls();
+
+        for (op, kind, input, resolved) in [
+            (
+                "op_exec_secret_link",
+                exec::T_LIST_DIRECTORY,
+                "/app/secrets",
+                "/run/secrets",
+            ),
+            (
+                "op_exec_proc_link",
+                exec::T_READ_FILE,
+                "/app/proc-environ",
+                "/proc/1/environ",
+            ),
+        ] {
+            script_exec(
+                &h,
+                &["realpath", input],
+                exec_output(0, format!("{resolved}\n").as_bytes()),
+            );
+            let mut request = exec_request(op);
+            request.command.kind = kind.into();
+            request.command.path = Some(input.into());
+            let dir = drop_exec_request(&h, &request);
+            let result = settle_exec(&mut h, &dir, op).await;
+            assert_eq!(result.status, "FAILED", "{op}");
+            assert_eq!(result.code.as_deref(), Some(exec::E_FORBIDDEN), "{op}");
+        }
+
+        let execs = &h.docker.state().execs;
+        assert_eq!(execs.len(), 2, "{execs:?}");
+        assert!(
+            execs
+                .iter()
+                .all(|(_, argv)| argv.first().map(String::as_str) == Some("realpath")),
+            "a forbidden canonical path reached the read/list command: {execs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn exec_follows_legitimate_symlink_to_canonical_allowed_path() {
+        let mut h = Harness::new();
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.docker.take_calls();
+
+        script_exec(
+            &h,
+            &["realpath", "/app/data-link/file.txt"],
+            exec_output(0, b"/data/file.txt\n"),
+        );
+        script_exec(
+            &h,
+            &["cat", "--", "/data/file.txt"],
+            exec_output(0, b"inside the volume\n"),
+        );
+        let mut request = exec_request("op_exec_allowed_link");
+        request.command.path = Some("/app/data-link/file.txt".into());
+        let dir = drop_exec_request(&h, &request);
+        let result = settle_exec(&mut h, &dir, "op_exec_allowed_link").await;
+        assert_eq!(result.status, "DONE");
+        assert_eq!(result.exit_code, Some(0));
+        let stdout = base64::Engine::decode(
+            &base64::engine::general_purpose::STANDARD,
+            result.stdout_base64.unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stdout, b"inside the volume\n");
+
+        let execs = &h.docker.state().execs;
+        assert_eq!(
+            execs[1].1,
+            vec![
+                "cat".to_string(),
+                "--".to_string(),
+                "/data/file.txt".to_string()
+            ],
+            "the final read must use the canonical path, not the lexical symlink: {execs:?}"
+        );
     }
 
     #[tokio::test]

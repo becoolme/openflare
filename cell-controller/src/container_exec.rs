@@ -290,11 +290,18 @@ impl ContainerExecExecutor {
     }
 
     pub fn runner_ready(&self) -> bool {
-        std::fs::read(self.dir.join(RUNNER_MARKER))
+        let marker = std::fs::read(self.dir.join(RUNNER_MARKER))
             .ok()
-            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
-            .and_then(|value| value.get("version")?.as_u64())
-            == Some(MARKER_VERSION as u64)
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+        let Some(marker) = marker else {
+            return false;
+        };
+        // Path canonicalization is a security capability, not a cosmetic
+        // runner implementation detail. A controller that understands it
+        // must fail closed with an older runner rather than let the lexical
+        // symlink bypass through.
+        marker.get("version").and_then(|v| v.as_u64()) == Some(MARKER_VERSION as u64)
+            && marker.get("canonicalizesPaths").and_then(|v| v.as_bool()) == Some(true)
     }
 
     fn cleanup(&self, op_id: &str) {
@@ -607,7 +614,10 @@ mod tests {
         std::fs::create_dir_all(root.path().join(DIR)).unwrap();
         std::fs::write(
             root.path().join(DIR).join(RUNNER_MARKER),
-            serde_json::to_vec(&serde_json::json!({"version": MARKER_VERSION})).unwrap(),
+            serde_json::to_vec(
+                &serde_json::json!({"version": MARKER_VERSION, "canonicalizesPaths": true}),
+            )
+            .unwrap(),
         )
         .unwrap();
         assert!(matches!(
@@ -618,6 +628,70 @@ mod tests {
             std::fs::read_to_string(root.path().join(DIR).join("op1.request.json")).unwrap();
         assert!(request.contains("\"opId\":\"op1\""));
         assert!(request.contains("\"deadlineUnixMs\""));
+    }
+
+    #[test]
+    fn runner_marker_must_advertise_path_canonicalization() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = ContainerExecExecutor::new(root.path());
+        let dir = root.path().join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(RUNNER_MARKER);
+
+        for (canonicalizes, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let mut body = serde_json::json!({"version": MARKER_VERSION});
+            if let Some(value) = canonicalizes {
+                body["canonicalizesPaths"] = serde_json::json!(value);
+            }
+            std::fs::write(&marker, serde_json::to_vec(&body).unwrap()).unwrap();
+            assert_eq!(executor.runner_ready(), expected, "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn symlink_shaped_path_waits_for_canonicalizing_runner() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = ContainerExecExecutor::new(root.path());
+        let dir = root.path().join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join(RUNNER_MARKER);
+        std::fs::write(
+            &marker,
+            serde_json::to_vec(&serde_json::json!({"version": MARKER_VERSION})).unwrap(),
+        )
+        .unwrap();
+
+        let mut op = op();
+        // This path is lexically allowed; only the runner can discover that
+        // `/app/secrets` is a symlink. With an older marker the controller
+        // must not hand it off at all, because that runner would execute the
+        // lexical path directly.
+        op.payload["command"]["path"] = serde_json::json!("/app/secrets/db-password");
+        assert!(matches!(
+            executor.execute(&op).await,
+            ContainerExecExecution::Defer
+        ));
+        assert!(
+            !dir.join(format!("op1{REQUEST_SUFFIX}")).exists(),
+            "older runner received a path it cannot canonicalize"
+        );
+
+        std::fs::write(
+            &marker,
+            serde_json::to_vec(
+                &serde_json::json!({"version": MARKER_VERSION, "canonicalizesPaths": true}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            executor.execute(&op).await,
+            ContainerExecExecution::Defer
+        ));
+        assert!(
+            dir.join(format!("op1{REQUEST_SUFFIX}")).exists(),
+            "canonicalizing runner did not receive the handoff"
+        );
     }
 
     #[tokio::test]
@@ -632,6 +706,44 @@ mod tests {
                 assert!(ack.error.unwrap().contains(E_INVALID));
             }
             ContainerExecExecution::Defer => panic!("invalid payload deferred"),
+        }
+    }
+
+    #[tokio::test]
+    async fn propagates_runner_forbidden_result_for_symlinked_path() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = ContainerExecExecutor::new(root.path());
+        let dir = root.path().join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut op = op();
+        // `/app/secrets` is lexically allowed, so the controller must hand it
+        // to the runner. When the runner's in-container canonicalization
+        // refuses it as a symlink into a forbidden mount, the controller must
+        // propagate that refusal unchanged instead of retrying or masking it.
+        op.payload["command"]["path"] = serde_json::json!("/app/secrets/db-password");
+        let result = serde_json::json!({
+            "opId": "op1",
+            "status": "FAILED",
+            "stdoutTruncated": false,
+            "stderrTruncated": false,
+            "durationMs": 1,
+            "code": "E_CONTAINER_EXEC_FORBIDDEN",
+            "message": "resolved path is forbidden"
+        });
+        std::fs::write(
+            dir.join(format!("op1{RESULT_SUFFIX}")),
+            serde_json::to_vec(&result).unwrap(),
+        )
+        .unwrap();
+
+        match executor.execute(&op).await {
+            ContainerExecExecution::Terminal(ack) => {
+                assert_eq!(ack.status, "FAILED");
+                let error = ack.error.unwrap();
+                assert!(error.contains("E_CONTAINER_EXEC_FORBIDDEN"), "{error}");
+                assert!(error.contains("resolved path is forbidden"), "{error}");
+            }
+            ContainerExecExecution::Defer => panic!("runner refusal deferred"),
         }
     }
 

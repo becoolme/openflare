@@ -1131,6 +1131,10 @@ pub mod mock {
         pub execs: Vec<(String, Vec<String>)>,
         /// Response for every exec; absent means success with empty output.
         pub exec_result: Option<ExecOutput>,
+        /// Exact argv → response, checked before the generic `exec_result`.
+        /// Mediated exec tests use this to script canonicalization followed
+        /// by the final read/list command.
+        pub exec_results: BTreeMap<Vec<String>, ExecOutput>,
         /// Error message for every exec.
         pub exec_error: Option<String>,
         /// `(argv substring, exit code)` failures for otherwise emulated
@@ -1691,6 +1695,9 @@ pub mod mock {
                 return Err(io::Error::other(error));
             }
             if let Some(output) = emulate_volume_command(&mut state, name, argv) {
+                return Ok(Some(output));
+            }
+            if let Some(output) = state.exec_results.get(argv).cloned() {
                 return Ok(Some(output));
             }
             Ok(Some(state.exec_result.clone().unwrap_or(ExecOutput {
