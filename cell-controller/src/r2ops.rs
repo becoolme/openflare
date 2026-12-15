@@ -261,6 +261,105 @@ impl R2OpsExecutor {
         }
     }
 
+    /// The probe's conditional write + read-back + cleanup under the
+    /// deterministic key `openflare-connection-test-{op_id}`.
+    ///
+    /// A crash between the put and the cleanup (or a failed delete)
+    /// leaves this probe's own object behind; the op was never
+    /// journaled, so the same op is redelivered and the conditional put
+    /// is rejected by its own leftover on every retry. On rejection,
+    /// GET the key: if the body is exactly this op's bytes it is our
+    /// own leftover — delete it and retry the conditional put once.
+    /// A foreign object still fails the probe.
+    async fn probe_write_test(&self, scope: &R2Scope, op_id: &str) -> Result<(), String> {
+        let key = format!("openflare-connection-test-{op_id}");
+        let bytes = op_id.as_bytes();
+        let options = R2PutOptions {
+            only_if: Some(of_provider::r2::R2Condition {
+                etag_does_not_match: vec![of_provider::r2::R2EtagMatch::Wildcard],
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        macro_rules! conditional_put {
+            () => {
+                self.backend.data_put(
+                    &scope.tenant_id,
+                    &scope.bucket_id,
+                    &key,
+                    bytes,
+                    &options,
+                    R2_OP_BUDGET,
+                )
+            };
+        }
+        match conditional_put!().await {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                let existing = self
+                    .backend
+                    .data_get(&scope.tenant_id, &scope.bucket_id, &key, 1024, R2_OP_BUDGET)
+                    .await;
+                let ours =
+                    matches!(&existing, Ok(R2GetResult::Body(_, body)) if body.as_slice() == bytes);
+                if !ours {
+                    return Err("Remote conditional test write rejected".into());
+                }
+                if let Err(e) = self
+                    .backend
+                    .data_delete(
+                        &scope.tenant_id,
+                        &scope.bucket_id,
+                        std::slice::from_ref(&key),
+                        R2_OP_BUDGET,
+                    )
+                    .await
+                {
+                    return Err(format!("Cleanup failed for {key}: {}", e.op_error_text()));
+                }
+                match conditional_put!().await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Err("Remote conditional test write rejected".into()),
+                    Err(e) => {
+                        return Err(format!(
+                            "Remote conditional test write failed: {}",
+                            e.op_error_text()
+                        ))
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Remote conditional test write failed: {}",
+                    e.op_error_text()
+                ))
+            }
+        }
+        let read = self
+            .backend
+            .data_get(&scope.tenant_id, &scope.bucket_id, &key, 1024, R2_OP_BUDGET)
+            .await;
+        if let Err(e) = self
+            .backend
+            .data_delete(
+                &scope.tenant_id,
+                &scope.bucket_id,
+                std::slice::from_ref(&key),
+                R2_OP_BUDGET,
+            )
+            .await
+        {
+            return Err(format!("Cleanup failed for {key}: {}", e.op_error_text()));
+        }
+        if !matches!(read,Ok(R2GetResult::Body(_,ref body)) if body.as_slice()==bytes) {
+            return Err(match read {
+                Err(e) => format!("Remote read-back failed: {}", e.op_error_text()),
+                _ => "Remote read-back failed".into(),
+            });
+        }
+        Ok(())
+    }
+
     async fn probe_mount(&self, op: &CellOp) -> CellOpAck {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -316,66 +415,8 @@ impl R2OpsExecutor {
         {
             Ok(page) => {
                 if p.write_test {
-                    let key = format!("openflare-connection-test-{}", op.id);
-                    let bytes = op.id.as_bytes();
-                    let options = R2PutOptions {
-                        only_if: Some(of_provider::r2::R2Condition {
-                            etag_does_not_match: vec![of_provider::r2::R2EtagMatch::Wildcard],
-                            ..Default::default()
-                        }),
-                        ..Default::default()
-                    };
-                    match self
-                        .backend
-                        .data_put(
-                            &scope.tenant_id,
-                            &scope.bucket_id,
-                            &key,
-                            bytes,
-                            &options,
-                            R2_OP_BUDGET,
-                        )
-                        .await
-                    {
-                        Ok(Some(_)) => {}
-                        Err(e) => {
-                            return failed(
-                                op,
-                                &format!(
-                                    "Remote conditional test write failed: {}",
-                                    e.op_error_text()
-                                ),
-                            )
-                        }
-                        _ => return failed(op, "Remote conditional test write rejected"),
-                    }
-                    let read = self
-                        .backend
-                        .data_get(&scope.tenant_id, &scope.bucket_id, &key, 1024, R2_OP_BUDGET)
-                        .await;
-                    if let Err(e) = self
-                        .backend
-                        .data_delete(
-                            &scope.tenant_id,
-                            &scope.bucket_id,
-                            std::slice::from_ref(&key),
-                            R2_OP_BUDGET,
-                        )
-                        .await
-                    {
-                        return failed(
-                            op,
-                            &format!("Cleanup failed for {key}: {}", e.op_error_text()),
-                        );
-                    }
-                    if !matches!(read,Ok(R2GetResult::Body(_,ref body)) if body==bytes) {
-                        return match read {
-                            Err(e) => failed(
-                                op,
-                                &format!("Remote read-back failed: {}", e.op_error_text()),
-                            ),
-                            _ => failed(op, "Remote read-back failed"),
-                        };
+                    if let Err(message) = self.probe_write_test(&scope, &op.id).await {
+                        return failed(op, &message);
                     }
                 }
                 done(
@@ -971,6 +1012,80 @@ mod tests {
         assert_eq!(
             a.result.unwrap()["object"]["size"],
             R2_OP_MAX_OBJECT_BYTES + 10
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_write_test_recovers_its_own_leftover() {
+        let e = mem_exec();
+        let bucket = format!("ofp_probe_{}", "a".repeat(26));
+        let scope = R2Scope {
+            tenant_id: TENANT.into(),
+            bucket_id: bucket.clone(),
+        };
+        let key = "openflare-connection-test-op-1";
+
+        // Fresh bucket: conditional put, read-back, cleanup all succeed
+        // and no test object remains.
+        e.probe_write_test(&scope, "op-1").await.unwrap();
+        let got = e
+            .backend
+            .data_get(TENANT, &bucket, key, 1024, R2_OP_BUDGET)
+            .await
+            .unwrap();
+        assert!(
+            matches!(got, R2GetResult::Missing),
+            "leftover behind: {got:?}"
+        );
+
+        // Simulate a crash after a previous attempt's put landed but
+        // before its cleanup: the same op redelivers and must recover
+        // its own leftover instead of failing forever.
+        e.backend
+            .data_put(
+                TENANT,
+                &bucket,
+                key,
+                b"op-1",
+                &R2PutOptions::default(),
+                R2_OP_BUDGET,
+            )
+            .await
+            .unwrap();
+        e.probe_write_test(&scope, "op-1").await.unwrap();
+        let got = e
+            .backend
+            .data_get(TENANT, &bucket, key, 1024, R2_OP_BUDGET)
+            .await
+            .unwrap();
+        assert!(
+            matches!(got, R2GetResult::Missing),
+            "leftover behind: {got:?}"
+        );
+
+        // A foreign object under the probe key is never adopted or
+        // deleted: the probe fails and the object stands.
+        e.backend
+            .data_put(
+                TENANT,
+                &bucket,
+                key,
+                b"not-ours",
+                &R2PutOptions::default(),
+                R2_OP_BUDGET,
+            )
+            .await
+            .unwrap();
+        let err = e.probe_write_test(&scope, "op-1").await.unwrap_err();
+        assert_eq!(err, "Remote conditional test write rejected");
+        let got = e
+            .backend
+            .data_get(TENANT, &bucket, key, 1024, R2_OP_BUDGET)
+            .await
+            .unwrap();
+        assert!(
+            matches!(&got, R2GetResult::Body(_, body) if body == b"not-ours"),
+            "foreign object must stand: {got:?}"
         );
     }
 

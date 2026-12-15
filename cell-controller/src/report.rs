@@ -44,6 +44,9 @@ pub const MAX_REPORT_ERRORS: usize = 500;
 pub const MAX_ERROR_CHARS: usize = 512;
 /// Hard cap on the report body pushed to the control plane.
 pub const MAX_REPORT_BYTES: usize = 8 * 1024 * 1024;
+/// Bounded drain of a push response body (diagnostic only): past this
+/// many bytes the response is dropped unread instead of being buffered.
+const MAX_PUSH_DRAIN_BYTES: usize = 64 * 1024;
 /// How long a host trusts one alarm gate before treating DO sleep as unsafe.
 pub const ALARM_GATE_TTL_MS: u64 = 90_000;
 /// An alarm due inside this window keeps the tenant resident, covering the
@@ -911,7 +914,7 @@ const MAX_LATENCY_BUCKETS: usize = 64;
 
 /// Per-database query counter baselines plus the vrt-sql process identity
 /// they belong to.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct D1QueryState {
     process_started_at_ms: Option<i64>,
     last: BTreeMap<String, OfDbQueryCounters>,
@@ -1024,7 +1027,7 @@ fn diff_query_counters(cur: &OfDbQueryCounters, prev: Option<&OfDbQueryCounters>
 
 /// Per-`{tenant, worker, class}` DO usage baselines plus the host process
 /// identity each worker was last seen in.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct DoUsageState {
     /// One host process per worker: different pods have different process
     /// start instants, so a single cell-wide value would mistake every
@@ -1662,6 +1665,25 @@ impl<T: ReportIo> Reporter<T> {
         now_ms: i64,
     ) -> Result<TickReport, String> {
         let plan = ReportPlan::from_desired(desired);
+        // Snapshot every counter baseline this tick is about to advance
+        // (pod deltas, D1 query counters, DO usage, container usage).
+        // They are committed only by a successful push: any failure
+        // below restores the snapshot, so the next tick re-differences
+        // against the last SUCCESSFULLY REPORTED counters and no window
+        // is lost — `last_tick_ms` alone was never enough, because the
+        // differencing baselines had already moved.
+        let saved_state = self.state.clone();
+        let saved_d1_queries = self.d1_queries.clone();
+        let saved_do_usage = self.do_usage.clone();
+        let saved_container_usage = self.container_usage.clone();
+        macro_rules! restore_baselines {
+            () => {{
+                self.state = saved_state;
+                self.d1_queries = saved_d1_queries;
+                self.do_usage = saved_do_usage;
+                self.container_usage = saved_container_usage;
+            }};
+        }
         if let Some(index) = &self.alarm_index {
             match index.apply_plan(&plan.alarm_classes()) {
                 Ok(0) => {}
@@ -1892,26 +1914,53 @@ impl<T: ReportIo> Reporter<T> {
                 .map(|r| r.read(now_ms))
                 .unwrap_or_default(),
         };
-        let mut bytes =
-            serde_json::to_vec(&report_body).map_err(|e| format!("encode report: {e}"))?;
+        let encode =
+            |body: &CellReport| serde_json::to_vec(body).map_err(|e| format!("encode report: {e}"));
+        let mut bytes = match encode(&report_body) {
+            Ok(b) => b,
+            Err(e) => {
+                restore_baselines!();
+                return Err(e);
+            }
+        };
         if bytes.len() > MAX_REPORT_BYTES {
             tracing::warn!(
                 bytes = bytes.len(),
                 "cell report oversize — dropping point-in-time resource lists"
             );
             report_body = shrink_report(report_body);
-            bytes = serde_json::to_vec(&report_body).map_err(|e| format!("encode report: {e}"))?;
+            bytes = match encode(&report_body) {
+                Ok(b) => b,
+                Err(e) => {
+                    restore_baselines!();
+                    return Err(e);
+                }
+            };
         }
         if bytes.len() > MAX_REPORT_BYTES {
             report_body.resources = None;
-            bytes = serde_json::to_vec(&report_body).map_err(|e| format!("encode report: {e}"))?;
+            bytes = match encode(&report_body) {
+                Ok(b) => b,
+                Err(e) => {
+                    restore_baselines!();
+                    return Err(e);
+                }
+            };
         }
         if bytes.len() > MAX_REPORT_BYTES {
+            restore_baselines!();
             return Err(format!("report too large ({} bytes)", bytes.len()));
         }
-        self.io.push(&report_body).await?;
-        self.last_tick_ms = Some(now_ms);
-        Ok(report)
+        match self.io.push(&report_body).await {
+            Ok(()) => {
+                self.last_tick_ms = Some(now_ms);
+                Ok(report)
+            }
+            Err(e) => {
+                restore_baselines!();
+                Err(e)
+            }
+        }
     }
 }
 
@@ -1998,6 +2047,27 @@ async fn read_pod_body(
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+/// Discard up to `cap` bytes of a response body (plus at most one chunk
+/// past it) so a keep-alive connection can be reused, then drop the
+/// rest unread. Returns how many bytes were drained. The body is
+/// diagnostic only — it is never materialized whole, however large the
+/// peer's chunked error body is.
+async fn drain_response_body(mut resp: reqwest::Response, cap: usize) -> usize {
+    let mut drained = 0usize;
+    while drained < cap {
+        match resp.chunk().await {
+            // An empty chunk is not end-of-body (reqwest signals that
+            // with `None`); keep draining so a peer sending empty
+            // frames first cannot cut the keep-alive reuse short.
+            Ok(Some(chunk)) => {
+                drained = drained.saturating_add(chunk.len());
+            }
+            _ => break,
+        }
+    }
+    drained
 }
 
 #[async_trait::async_trait]
@@ -2134,9 +2204,10 @@ impl ReportIo for HttpReportIo {
         .map_err(|_| "report push timeout".to_string())?
         .map_err(|e| format!("report push transport: {e}"))?;
         let status = resp.status();
-        // Drain a bounded body so the connection is reusable; the body is
-        // diagnostic only.
-        let _ = resp.bytes().await;
+        // Drain a bounded slice of the body so the connection can be
+        // reused; the body is diagnostic only, so a huge chunked error
+        // body must not be buffered whole before the cap stops the drain.
+        drain_response_body(resp, MAX_PUSH_DRAIN_BYTES).await;
         if !status.is_success() {
             return Err(format!("report push status {status}"));
         }
@@ -3628,6 +3699,228 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         };
         assert_eq!(sum(|u| u.rows_read), 50);
         assert_eq!(sum(|u| u.rows_written), 25);
+    }
+
+    /// IO whose cumulative counters the test drives directly and whose
+    /// push can be made to fail on demand.
+    struct FailOnceIo {
+        pushes: std::sync::Arc<std::sync::Mutex<Vec<CellReport>>>,
+        fail_push: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        counters: std::sync::Arc<std::sync::Mutex<[u64; 3]>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ReportIo for FailOnceIo {
+        async fn scrape(&self, _: &str) -> Result<String, String> {
+            let n = self.counters.lock().unwrap()[0];
+            Ok(format!(
+                "process_start_time_seconds 1000\nof_worker_requests_total{{worker_id=\"worker-a\",status_class=\"2xx\"}} {n}"
+            ))
+        }
+        async fn instances(&self, _: &str, _: &InstanceTarget) -> Result<InstancesView, String> {
+            let rows = self.counters.lock().unwrap()[2];
+            Ok(InstancesView {
+                active_instances: None,
+                workflow_states: None,
+                declared: true,
+                instances: Vec::new(),
+                storage_bytes: 0,
+                truncated: false,
+                sampled_at_ms: 1,
+                usage: Some(DoUsageView {
+                    process_started_at_ms: Some(1_000),
+                    workers: BTreeMap::from([(
+                        "worker-a".to_string(),
+                        BTreeMap::from([(
+                            "Counter".to_string(),
+                            OfDoUsageCounters {
+                                sql_rows_read: rows,
+                                ..Default::default()
+                            },
+                        )]),
+                    )]),
+                }),
+            })
+        }
+        async fn stats(
+            &self,
+            d1: &[String],
+            _: &[String],
+            _: &[String],
+        ) -> Result<StatsPayload, String> {
+            let reads = self.counters.lock().unwrap()[1];
+            Ok(StatsPayload {
+                process_started_at_ms: Some(1_000),
+                databases: d1
+                    .iter()
+                    .map(|id| StatsDatabase {
+                        database_id: id.clone(),
+                        stats: Some(OfDbStats {
+                            database_bytes: 4096,
+                            page_count: 1,
+                            page_size: 4096,
+                            table_count: 1,
+                            tables: Vec::new(),
+                            index_count: 0,
+                            user_version: 0,
+                            queries: Some(OfDbQueryCounters {
+                                reads,
+                                ..Default::default()
+                            }),
+                            query_shapes: None,
+                        }),
+                        error: None,
+                    })
+                    .collect(),
+                queues: Vec::new(),
+            })
+        }
+        async fn push(&self, report: &CellReport) -> Result<(), String> {
+            if self
+                .fail_push
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err("control plane unavailable".into());
+            }
+            self.pushes.lock().unwrap().push(report.clone());
+            Ok(())
+        }
+    }
+
+    /// A failed push must not lose the window: pod, D1-query and DO-usage
+    /// baselines all advance during the tick, so on push failure they are
+    /// restored and the next tick re-differences against the last
+    /// successfully reported counters (all three windows asserted here).
+    #[tokio::test]
+    async fn failed_push_keeps_counter_baselines_for_next_tick() {
+        let db = "b".repeat(26);
+        let desired: ComputeDesired = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "cellId": "cell-001",
+            "revision": 1,
+            "tenants": [{
+                "tenantId": "team",
+                "workers": [{
+                    "workerId": "worker-a",
+                    "name": "a",
+                    "activeVersion": {
+                        "versionId": "v", "artifactDigest": "a".repeat(64),
+                        "compatibilityDate": "2024-09-25", "compatibilityFlags": []
+                    },
+                    "bindings": [{"type":"d1","name":"DB","databaseId":db,"epoch":1,"permissions":{"read":true,"write":true}}],
+                    "routes": [], "crons": [], "quotas": {
+                        "cpuMs":50,"memoryMb":128,"outboundConnections":16,"subrequests":50
+                    },
+                    "durableObjectClasses": [
+                        {"className":"Counter","enableSql":true,"uniqueKey":"d".repeat(64)}
+                    ]
+                }]
+            }]
+        }))
+        .unwrap();
+        let assignments = d1_assignments();
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let fail_push = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let counters = std::sync::Arc::new(std::sync::Mutex::new([100u64, 100, 100]));
+        let mut reporter = Reporter::new(
+            FailOnceIo {
+                pushes: pushes.clone(),
+                fail_push,
+                counters: counters.clone(),
+            },
+            "cell-001",
+        );
+
+        // Tick 1: counters at 100, push fails.
+        assert!(reporter.tick(&desired, &assignments, 1_000).await.is_err());
+        assert!(pushes.lock().unwrap().is_empty());
+
+        // Tick 2: counters at 160, push succeeds. Every delta must cover
+        // BOTH windows (160 from the restored no-baseline state), not
+        // just the 60 since the failed tick.
+        *counters.lock().unwrap() = [160, 160, 160];
+        reporter.tick(&desired, &assignments, 2_000).await.unwrap();
+        {
+            let guard = pushes.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            let report = &guard[0];
+            let worker = report.pods[0]
+                .workers
+                .iter()
+                .find(|w| w.worker_id == "worker-a")
+                .expect("worker-a pod report");
+            assert_eq!(
+                worker.requests, 160,
+                "pod delta must cover the failed window"
+            );
+            let resources = report.resources.as_ref().unwrap();
+            assert_eq!(
+                resources.d1[&db].queries.as_ref().unwrap().reads,
+                160,
+                "D1 delta must cover the failed window"
+            );
+            assert_eq!(
+                resources.durable_objects["worker-a"]["Counter"]
+                    .usage
+                    .as_ref()
+                    .unwrap()
+                    .rows_read,
+                160,
+                "DO usage delta must cover the failed window"
+            );
+        }
+
+        // Tick 3: plain window delta again.
+        *counters.lock().unwrap() = [200, 200, 200];
+        reporter.tick(&desired, &assignments, 3_000).await.unwrap();
+        let guard = pushes.lock().unwrap();
+        let report = &guard[1];
+        let worker = report.pods[0]
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "worker-a")
+            .unwrap();
+        assert_eq!(worker.requests, 40);
+        let resources = report.resources.as_ref().unwrap();
+        assert_eq!(resources.d1[&db].queries.as_ref().unwrap().reads, 40);
+        assert_eq!(
+            resources.durable_objects["worker-a"]["Counter"]
+                .usage
+                .as_ref()
+                .unwrap()
+                .rows_read,
+            40
+        );
+    }
+
+    #[tokio::test]
+    async fn push_drain_stops_at_cap_on_huge_chunked_body() {
+        use axum::body::Body;
+        let app = axum::Router::new().route(
+            "/big",
+            axum::routing::get(|| async {
+                // 1 MiB chunked, well past the test drain cap.
+                Body::from_stream(futures::stream::iter((0..256).map(|_| {
+                    Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(vec![b'x'; 4096]))
+                })))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let resp = reqwest::Client::new()
+            .get(format!("http://127.0.0.1:{}/big", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        let drained = drain_response_body(resp, 32 * 1024).await;
+        assert!(drained >= 32 * 1024, "drained {drained} must reach the cap");
+        assert!(
+            drained < 32 * 1024 + 64 * 1024,
+            "drained {drained} must stop near the cap, not buffer the whole 1 MiB body"
+        );
     }
 }
 

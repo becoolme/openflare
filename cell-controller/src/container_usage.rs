@@ -6,8 +6,9 @@
 //! agent crate, so [`UsageFile`] mirrors its JSON shape and the tests lock
 //! both sides to the same fixture text.
 //!
-//! The baseline advances before the report is pushed (same as pod deltas), so a
-//! failed push loses that window's delta.
+//! The baseline advances as the delta is read; the reporter snapshots
+//! this reader before the tick and restores it when the push fails, so a
+//! failed push loses no window (same rule as pod/D1/DO baselines).
 //!
 //! Like `status.json`, `usage.json` is bounded: a file over [`MAX_USAGE_BYTES`]
 //! is ignored (logged, never parsed), so a corrupt or hostile file cannot make
@@ -123,6 +124,7 @@ impl Counters {
     }
 }
 
+#[derive(Clone)]
 pub struct ContainerUsageReader {
     dir: PathBuf,
     last_sampled_at_ms: Option<i64>,

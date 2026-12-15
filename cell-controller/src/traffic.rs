@@ -606,6 +606,32 @@ impl HttpTrafficSource {
     }
 }
 
+/// Stream a collection body under a hard `cap`, aborting as soon as the
+/// cap is crossed instead of buffering the whole body first. A truthful
+/// Content-Length over the cap is refused before any body byte is read;
+/// a missing or lying one is still caught by the streaming bound, so a
+/// wedged pod answering chunked controls at most `cap` plus one chunk
+/// of memory — not gigabytes until the client timeout fires.
+async fn read_collect_body(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|l| l > cap as u64) {
+        return Err("traffic collection too large".into());
+    }
+    // Never reserve more than the cap, even for a declared length.
+    let mut bytes = Vec::with_capacity(resp.content_length().unwrap_or(0).min(cap as u64) as usize);
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("traffic collect body: {e}"))?
+    {
+        let total = bytes.len().saturating_add(chunk.len());
+        if total > cap {
+            return Err("traffic collection too large".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 #[async_trait]
 impl TrafficSource for HttpTrafficSource {
     async fn collect(&self, pod: &str) -> Result<CollectionIn, String> {
@@ -620,19 +646,7 @@ impl TrafficSource for HttpTrafficSource {
         if !resp.status().is_success() {
             return Err(format!("traffic collect status {}", resp.status()));
         }
-        if resp
-            .content_length()
-            .is_some_and(|l| l as usize > MAX_COLLECT_BYTES)
-        {
-            return Err("traffic collection too large".into());
-        }
-        let bytes = resp
-            .bytes()
-            .await
-            .map_err(|e| format!("traffic collect body: {e}"))?;
-        if bytes.len() > MAX_COLLECT_BYTES {
-            return Err("traffic collection too large".into());
-        }
+        let bytes = read_collect_body(resp, MAX_COLLECT_BYTES).await?;
         let collection: CollectionIn =
             serde_json::from_slice(&bytes).map_err(|e| format!("traffic collect decode: {e}"))?;
         if collection.version != 1 {
@@ -1199,5 +1213,47 @@ mod tests {
             &[("pod-a".to_string(), "http://127.0.0.1:9091".to_string())]
         )
         .is_err());
+    }
+
+    #[tokio::test]
+    async fn collect_body_read_aborts_chunked_body_over_cap() {
+        use axum::body::Body;
+        use axum::routing::get;
+        use axum::Router;
+
+        let app = Router::new()
+            .route(
+                "/big",
+                get(|| async {
+                    Body::from_stream(futures::stream::iter((0..64).map(|_| {
+                        Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(vec![b'x'; 4096]))
+                    })))
+                }),
+            )
+            .route("/small", get(|| async { Body::from("hello") }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = reqwest::Client::new();
+
+        // Chunked (no Content-Length to pre-check): the streaming bound
+        // must abort once the accumulated body crosses the cap.
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/big", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert!(resp.content_length().is_none());
+        let err = read_collect_body(resp, 1024).await;
+        assert_eq!(err.unwrap_err(), "traffic collection too large");
+
+        let resp = client
+            .get(format!("http://127.0.0.1:{}/small", addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(read_collect_body(resp, 1024).await.unwrap(), b"hello");
     }
 }

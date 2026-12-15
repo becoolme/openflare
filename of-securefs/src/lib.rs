@@ -870,20 +870,17 @@ pub fn atomic_write_if_changed(path: &Path, bytes: &[u8], mode: u32) -> io::Resu
     atomic_write(path, bytes, mode)
 }
 
-fn write_replace(path: &Path, bytes: &[u8], mode: u32, durable: bool) -> io::Result<()> {
-    use std::io::Write;
-    let dir = path.parent().ok_or_else(|| {
-        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
-    })?;
-    let file_name = path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+/// Create the unique `O_EXCL` temp file [`write_replace`] and
+/// [`stage_write`] share: `.{name}.tmp-{pid}-{seq}-{entropy}` in `dir`,
+/// born owner-only (0600). A name collision retries with a fresh seq
+/// instead of truncating someone else's in-flight temp.
+fn create_tmp_file(
+    dir: &Path,
+    file_name: &std::ffi::OsStr,
+) -> io::Result<(PathBuf, std::fs::File)> {
     let pid = std::process::id();
-    // O_EXCL: a collision (stale file, or impossibly a duplicate name)
-    // retries with a fresh seq instead of truncating someone else's
-    // in-flight temp.
     let mut attempts = 0u8;
-    let (tmp, mut file) = loop {
+    loop {
         attempts += 1;
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!(
@@ -893,18 +890,95 @@ fn write_replace(path: &Path, bytes: &[u8], mode: u32, durable: bool) -> io::Res
         ));
         // RV-R67 (verified 2026-11-15): create owner-only (0600) so the temp is
         // never readable by others under a permissive umask while the
-        // payload is written; the final `mode` is applied by chmod below.
+        // payload is written; the final `mode` is applied by chmod in the
+        // caller before rename.
         match std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&tmp)
         {
-            Ok(file) => break (tmp, file),
+            Ok(file) => return Ok((tmp, file)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists && attempts < 8 => continue,
             Err(e) => return Err(e),
         }
-    };
+    }
+}
+
+/// A fully written, fsynced temp file staged by [`stage_write`], waiting
+/// for its atomic rename into place. Dropping it without [`commit`]
+/// removes the temp file and leaves the target untouched, so a caller
+/// staging several files can prepare ALL of them first and rename only
+/// once every stage succeeded — a stage failure never leaves a mixed
+/// generation behind.
+pub struct StagedWrite {
+    tmp: PathBuf,
+    target: PathBuf,
+    committed: bool,
+}
+
+impl StagedWrite {
+    /// Rename the staged temp over the target and fsync the parent
+    /// directory (the same durability tail as [`atomic_write`]). On a
+    /// rename error the temp file is removed by the drop.
+    pub fn commit(mut self) -> io::Result<()> {
+        std::fs::rename(&self.tmp, &self.target)?;
+        self.committed = true;
+        let dir = self.target.parent().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+        })?;
+        std::fs::File::open(dir)?.sync_all()
+    }
+}
+
+impl Drop for StagedWrite {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = std::fs::remove_file(&self.tmp);
+        }
+    }
+}
+
+/// Write `bytes` to a unique fsynced temp file beside `path` at `mode`
+/// permissions WITHOUT renaming it into place — see [`StagedWrite`].
+/// Every fallible step except the rename happens here, so a caller
+/// staging a set of files learns about disk-full / permission failures
+/// before replacing any of them.
+pub fn stage_write(path: &Path, bytes: &[u8], mode: u32) -> io::Result<StagedWrite> {
+    use std::io::Write;
+    let dir = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let (tmp, mut file) = create_tmp_file(dir, file_name)?;
+    let finish = (|| -> io::Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(mode))
+    })();
+    if let Err(e) = finish {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(StagedWrite {
+        tmp,
+        target: path.to_path_buf(),
+        committed: false,
+    })
+}
+
+fn write_replace(path: &Path, bytes: &[u8], mode: u32, durable: bool) -> io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "path has no parent directory")
+    })?;
+    let file_name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no file name"))?;
+    let (tmp, mut file) = create_tmp_file(dir, file_name)?;
     let write_result = (|| -> io::Result<()> {
         file.write_all(bytes)?;
         if durable {
@@ -1503,6 +1577,40 @@ mod tests {
         assert!(meta.is_file(), "symlink must be replaced by a regular file");
         assert_eq!(std::fs::read(&target).unwrap(), b"two");
         assert_eq!(std::fs::read(&elsewhere).unwrap(), b"two");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn staged_write_commits_and_drop_discards() {
+        let dir = unique_test_dir("stage");
+        ensure_secure_dir(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        atomic_write(&a, b"old-a", 0o600).unwrap();
+        atomic_write(&b, b"old-b", 0o600).unwrap();
+        // Discarding a staged write leaves the target untouched and
+        // removes its temp file.
+        let staged = stage_write(&a, b"new-a", 0o640).unwrap();
+        drop(staged);
+        assert_eq!(std::fs::read(&a).unwrap(), b"old-a");
+        // Staging both, then committing in order, replaces both at their
+        // requested modes.
+        let staged_a = stage_write(&a, b"new-a", 0o640).unwrap();
+        let staged_b = stage_write(&b, b"new-b", 0o600).unwrap();
+        staged_a.commit().unwrap();
+        staged_b.commit().unwrap();
+        assert_eq!(std::fs::read(&a).unwrap(), b"new-a");
+        assert_eq!(std::fs::read(&b).unwrap(), b"new-b");
+        assert_eq!(
+            std::fs::metadata(&a).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
