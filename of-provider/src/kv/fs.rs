@@ -1107,7 +1107,26 @@ mod tests {
             }
         }
 
-        let total = NAMESPACES * ORPHANS_PER_NS;
+        // A namespace small enough to finish in one batch must still
+        // drain on the first pass even though the cap is full by the
+        // time it is visited (its transient stream completes the cycle
+        // and needs no retention slot).
+        let small_ns = tenant.join(of_securefs::segment_encode("small"));
+        of_securefs::ensure_secure_dir(&small_ns).unwrap();
+        drop(open_index(&small_ns, None).unwrap().unwrap());
+        let small_entry = KvEntry {
+            value: b"v".to_vec(),
+            metadata_json: None,
+            expires_at_ms: None,
+        };
+        write_entry_for(
+            &entry_path(&small_ns, b"orphan/small"),
+            b"orphan/small",
+            &small_entry,
+        )
+        .unwrap();
+
+        let total = NAMESPACES * ORPHANS_PER_NS + 1;
         let mut orphans = 0u64;
         for pass in 0..60 {
             orphans += provider.sweep_expired(2).unwrap().orphans;
@@ -1117,9 +1136,13 @@ mod tests {
                 "pass {pass}: retained {retained} orphan scans exceeds the cap of 2"
             );
             if pass == 0 {
-                // Every namespace is larger than one batch, so the first
-                // two visited must occupy both retention slots.
+                // Every large namespace is larger than one batch, so the
+                // first two visited must occupy both retention slots.
                 assert_eq!(retained, 2, "the retention cap must actually be engaged");
+                assert!(
+                    !entry_path(&small_ns, b"orphan/small").exists(),
+                    "a one-batch namespace must drain despite the full cap"
+                );
             }
             if orphans == u64::from(total) && retained == 0 {
                 break;

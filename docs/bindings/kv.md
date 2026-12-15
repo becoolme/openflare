@@ -72,11 +72,13 @@ so each pass consumes only its own share of the directory instead of
 re-enumerating every entry; after a process restart the scan simply
 starts over. At most 32 such streams are retained between passes (one
 open directory descriptor each): a namespace whose scan cannot be
-retained under that bound is restarted from the beginning on a later
-pass once a slot frees — a scan already retained is never evicted
-mid-cycle to admit a new one, so groups of namespaces rotate through
-the slots as their cycles complete instead of repeatedly restarting
-each other. Files whose header cannot be read at all are removed too,
+retained under that bound drops its stream when the batch ends and
+restarts from the beginning on the next pass, resuming instead of
+restarting only once a slot is free — a scan already retained is never
+evicted mid-cycle to admit a new one, so groups of namespaces rotate
+through the slots as their cycles complete instead of repeatedly
+restarting each other. Files whose header cannot be read at all are
+removed too,
 since they can never be served.
 The Kvrocks backend keeps two sorted sets per namespace: a
 lexicographic index for `list` (all members score `0`) and an expiry
