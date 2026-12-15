@@ -11,7 +11,7 @@
 //! ownership, verifies free space for a full target snapshot plus the staged
 //! copy before touching anything, snapshots the target into a labelled
 //! pre-restore volume, swaps the staged bytes in, and rolls back from the
-//! snapshot — contents and volume-root ownership/mode — when the swap fails.
+//! snapshot -- contents and volume-root ownership/mode -- when the swap fails.
 //! The apply journal records the target root metadata captured before the
 //! snapshot and advances from `snapshot` to `swap` before the first target
 //! write, which is what makes same-op-id retries resumable and new-op-id
@@ -1458,8 +1458,8 @@ fn incomplete_stage_owned(
 }
 
 /// Prepare one archive in a fresh staging volume. The target volume is only
-/// inspected, never created or written. Retrying prepare — with the same op
-/// or a replacement op for the same restore and archive digest — first looks
+/// inspected, never created or written. Retrying prepare -- with the same op
+/// or a replacement op for the same restore and archive digest -- first looks
 /// for its stage metadata, so a result-write retry (or an expired first op)
 /// does not duplicate, rewrite, or permanently conflict with an already
 /// validated stage.
@@ -1483,7 +1483,7 @@ pub async fn prepare<D: DockerApi>(
         // archive reuses the validated stage instead of conflicting forever:
         // the stage id is derived from the restore identity, and the metadata
         // proves this exact archive digest was already extracted and checked.
-        // The prepare op id is deliberately not part of the match — pinning it
+        // The prepare op id is deliberately not part of the match -- pinning it
         // stranded every retry after the first op expired. A different digest
         // still conflicts, because the stage holds a different payload.
         if metadata.restore_id == request.restore_id
@@ -1686,7 +1686,7 @@ pub(crate) fn read_apply_state(
 /// swap. The reconcile loop uses it to let an idempotent replay skip the
 /// stopped-desired-state gate: after a successful apply the operator may have
 /// restarted the container, and a replay must return the original result, not
-/// a conflict. This only relaxes that one gate — assignment, volume ownership
+/// a conflict. This only relaxes that one gate -- assignment, volume ownership
 /// and the applied short-circuit in [`apply`] still run in full.
 pub fn applied_replay(dir: &Path, request: &RestoreRequest) -> bool {
     if request.phase != "apply" {
@@ -1763,7 +1763,7 @@ fn blocking_foreign_swap_journal(
             {
                 return Some(format!(
                     "apply op {} is mid-swap; its pre-restore volume {} holds the original bytes, \
-                     so this op refuses to snapshot the target again — retry the original op",
+                     so this op refuses to snapshot the target again -- retry the original op",
                     state.op_id, state.pre_restore_volume
                 ));
             }
@@ -2177,7 +2177,7 @@ pub async fn apply<D: DockerApi>(
         // rollback can restore it: `cp -a /dst/.` carries contents only, and
         // the swap overwrites the root ownership/mode from the archive. On a
         // resumed apply the journaled value (captured by the first attempt)
-        // is the original again — the current root may already be the
+        // is the original again -- the current root may already be the
         // archive's if the crash happened late in the swap.
         let mut original_root = prior_state
             .as_ref()
@@ -2820,6 +2820,23 @@ mod tests {
         .unwrap();
         assert_eq!(stats.archive_bytes, encrypted.len() as u64);
         assert_eq!(stats.archive_sha256, sha256);
+
+        // A payload far larger than the decoder/age chunk buffers still
+        // hashes completely: the drain after the tar entries must pull every
+        // remaining ciphertext chunk through the hashing reader.
+        let big_tar = make_tar(&[("data/blob.bin", &vec![7u8; 1024 * 1024])]);
+        let big_encrypted = encrypt(&big_tar, &identity);
+        let big_sha256 = hex::encode(Sha256::digest(&big_encrypted));
+        let stats = decrypt_sanitize_reader(
+            io::Cursor::new(big_encrypted.clone()),
+            &identity,
+            &tmp.path().join("big.tar"),
+            |_| Ok(u64::MAX),
+            Some((big_encrypted.len() as u64, &big_sha256)),
+        )
+        .unwrap();
+        assert_eq!(stats.archive_bytes, big_encrypted.len() as u64);
+        assert_eq!(stats.archive_sha256, big_sha256);
 
         for (bytes, digest) in [
             (encrypted.len() as u64, "0".repeat(64)),
