@@ -20,7 +20,7 @@ use std::sync::Arc;
 ///
 /// Unknown top-level keys are ignored so a plane-first rolling upgrade can
 /// render fields this controller does not know yet. [`load_config`] reports
-/// every ignored key; nested tables keep their existing validation.
+/// every ignored top-level key; nested tables keep their existing validation.
 #[derive(Debug, Deserialize)]
 pub struct ProdConfig {
     pub cell_id: String,

@@ -120,6 +120,10 @@ fn unknown_top_level_keys_boot_serve_and_are_logged() {
 fn mistyped_known_field_still_fails_fast() {
     let err = load("poll_interval_secs = \"soon\"").expect_err("mistyped key must fail");
     assert!(err.contains("invalid type"), "unexpected error: {err}");
+    assert!(
+        err.contains("poll_interval_secs"),
+        "error does not identify the mistyped key: {err}"
+    );
 }
 
 #[test]
