@@ -6469,6 +6469,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn postgres_dump_does_not_use_path_resolution() {
+        let mut h = Harness::new();
+        h.runner
+            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+        h.tick(Duration::ZERO).await;
+        h.docker.take_calls();
+
+        let argv = [
+            "pg_dump",
+            "--no-password",
+            "--format=plain",
+            "--username=postgres",
+            "--dbname=app",
+        ];
+        script_exec(&h, &argv, exec_output(0, b"CREATE TABLE t;
+"));
+        let mut request = exec_request("op_exec_pg_dump");
+        request.command = exec::ExecCommand {
+            kind: exec::T_POSTGRES_DUMP.into(),
+            path: None,
+            database: Some("app".into()),
+            user: Some("postgres".into()),
+        };
+        let dir = drop_exec_request(&h, &request);
+        let result = settle_exec(&mut h, &dir, "op_exec_pg_dump").await;
+        assert_eq!(result.status, "DONE", "{result:?}");
+        assert_eq!(result.exit_code, Some(0), "{result:?}");
+
+        let execs = &h.docker.state().execs;
+        assert_eq!(execs.len(), 1, "{execs:?}");
+        assert_eq!(
+            execs[0].1,
+            argv.iter().map(|part| (*part).to_string()).collect::<Vec<_>>(),
+            "postgresDump must keep its fixed argv and never invoke realpath"
+        );
+    }
+
+    #[tokio::test]
     async fn exec_reports_no_running_instance() {
         let mut h = Harness::new();
         h.runner

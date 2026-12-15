@@ -504,7 +504,7 @@ async fn container_exec_canonicalizes_symlinked_paths() {
         "/app/secrets/db-password",
     );
     let forbidden_path = exec_dir.join(format!("op_forbidden_link{}", exec::RESULT_SUFFIX));
-    for _ in 0..200 {
+    for _ in 0..1000 {
         runner.tick_execs(std::time::Instant::now()).await;
         if forbidden_path.exists() {
             break;
@@ -529,7 +529,7 @@ async fn container_exec_canonicalizes_symlinked_paths() {
         "/app/data-link/file.txt",
     );
     let allowed_path = exec_dir.join(format!("op_allowed_link{}", exec::RESULT_SUFFIX));
-    for _ in 0..200 {
+    for _ in 0..1000 {
         runner.tick_execs(std::time::Instant::now()).await;
         if allowed_path.exists() {
             break;

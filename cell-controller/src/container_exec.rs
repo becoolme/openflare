@@ -721,6 +721,20 @@ mod tests {
         // refuses it as a symlink into a forbidden mount, the controller must
         // propagate that refusal unchanged instead of retrying or masking it.
         op.payload["command"]["path"] = serde_json::json!("/app/secrets/db-password");
+        std::fs::write(
+            dir.join(RUNNER_MARKER),
+            serde_json::to_vec(
+                &serde_json::json!({"version": MARKER_VERSION, "canonicalizesPaths": true}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            executor.execute(&op).await,
+            ContainerExecExecution::Defer
+        ));
+        assert!(dir.join(format!("op1{REQUEST_SUFFIX}")).exists());
+
         let result = serde_json::json!({
             "opId": "op1",
             "status": "FAILED",
