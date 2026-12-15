@@ -25,6 +25,9 @@
 //! - **fail closed**: malformed payload, unknown storage kind,
 //!   unconfigured backend, or backend error → FAILED with a bounded
 //!   fixed-phrase error (never a fake DONE, never a panic).
+//! - **dispatch deadline**: an op whose `expires_at` has passed acks
+//!   EXPIRED and deletes nothing -- a stale purge must never land on a
+//!   resource recreated under the same storageId after the deadline.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -407,7 +410,20 @@ impl StoragePurgeExecutor {
     /// means "deleted up to the bound, more may remain" — the control
     /// plane redispatches; `{complete:true}` is the backend's own
     /// drained-verified verdict. FAILURES never fake completion.
+    /// An op past its `expires_at` deadline acks EXPIRED before any
+    /// payload or backend work, so a late delivery can never delete a
+    /// resource recreated under the same storageId.
     pub async fn execute(&self, op: &CellOp) -> CellOpAck {
+        if let Some(deadline) = op.expires_at {
+            if crate::execset::now_secs() >= deadline {
+                return CellOpAck {
+                    seq: op.seq,
+                    status: "EXPIRED",
+                    result: None,
+                    error: Some("dispatch deadline passed".into()),
+                };
+            }
+        }
         let payload: PurgePayload = match serde_json::from_value(op.payload.clone()) {
             Ok(p) => p,
             Err(_) => return failed(op, "malformed storage purge payload"),
@@ -598,6 +614,73 @@ mod tests {
             })))
             .await;
         assert_eq!(ack.status, "FAILED");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #854: an expired purge op must ack EXPIRED and delete
+    /// nothing, for every storage kind -- otherwise a late delivery
+    /// lands on a resource recreated under the same storageId after
+    /// the deadline and deletes the new resource's data as DONE.
+    #[tokio::test]
+    async fn expired_op_acks_expired_and_deletes_nothing() {
+        let dir = std::env::temp_dir().join(format!("sp-expired-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let exec = fs_executor(&dir);
+
+        let ns_dir = dir.join("kv").join("t").join("ofkv_t_ns");
+        std::fs::create_dir_all(&ns_dir).unwrap();
+        let kv_file = ns_dir.join("k0");
+        std::fs::write(&kv_file, b"v").unwrap();
+
+        let bucket = dir.join("r2").join("t").join("of-bkt1");
+        std::fs::create_dir_all(&bucket).unwrap();
+        let r2_object = bucket.join("o0");
+        std::fs::write(&r2_object, b"v").unwrap();
+
+        let indexes = dir.join("vectorize").join("t1");
+        of_securefs::ensure_secure_dir(&indexes).unwrap();
+        let vx_id = "abcdefghijklmnopqrstuvwxyz";
+        let vx_file = indexes.join(format!("{vx_id}.vec.db"));
+        std::fs::write(&vx_file, b"x").unwrap();
+
+        let expired = |payload: serde_json::Value| {
+            let mut o = op(payload);
+            o.expires_at = Some(1);
+            o
+        };
+        for payload in [
+            serde_json::json!({"storage": "kv", "storageId": "ofkv_t_ns", "tenantId": "t"}),
+            serde_json::json!({"storage": "r2", "storageId": "of-bkt1", "tenantId": "t"}),
+            serde_json::json!({"storage": "vectorize", "storageId": vx_id, "tenantId": "t1"}),
+        ] {
+            let ack = exec.execute(&expired(payload)).await;
+            assert_eq!(ack.status, "EXPIRED");
+            assert_eq!(ack.seq, 7);
+            assert_eq!(ack.result, None);
+            assert_eq!(ack.error.as_deref(), Some("dispatch deadline passed"));
+        }
+        assert!(kv_file.exists(), "expired kv purge deleted data");
+        assert!(r2_object.exists(), "expired r2 purge deleted data");
+        assert!(vx_file.exists(), "expired vectorize purge deleted data");
+
+        // The deadline is checked before payload parsing (same order
+        // as the KV/R2/queue executors): an expired op acks EXPIRED
+        // even when its payload would not have validated.
+        let ack = exec
+            .execute(&expired(serde_json::json!({"storage": "kv"})))
+            .await;
+        assert_eq!(ack.status, "EXPIRED");
+        assert!(kv_file.exists(), "expired malformed purge deleted data");
+
+        // A deadline in the future does not block the purge.
+        let mut live = op(serde_json::json!({
+            "storage": "kv", "storageId": "ofkv_t_ns", "tenantId": "t"
+        }));
+        live.expires_at = Some(crate::execset::now_secs() + 3600);
+        let ack = exec.execute(&live).await;
+        assert_eq!(ack.status, "DONE");
+        assert!(!kv_file.exists(), "live kv purge did not delete");
+        assert!(r2_object.exists(), "kv purge touched the r2 bucket");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
