@@ -595,6 +595,13 @@ mod tests {
         };
         let line = render_event(&event, TailFormat::Pretty);
         assert!(line.contains("INFO hello"), "{line}");
+        // Pretty timestamps are unambiguous when copied out of
+        // context: date + time + numeric UTC offset (RFC3339), not a
+        // bare time of day.
+        let token = line.split_whitespace().next().unwrap();
+        let parsed = chrono::DateTime::parse_from_rfc3339(token)
+            .unwrap_or_else(|e| panic!("timestamp {token:?} is not RFC3339 ({e}): {line:?}"));
+        assert_eq!(parsed.timestamp_millis(), 1700000000000);
         let dropped = SseEvent {
             event: Some("dropped".into()),
             id: None,

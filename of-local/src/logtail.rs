@@ -262,16 +262,27 @@ pub(crate) fn escape_terminal_text(s: &str) -> String {
     out
 }
 
-/// Human line: `HH:MM:SS.mmm LEVEL message` (local time via chrono —
-/// the only formatter in-tree; no new dep).
-pub fn format_record(r: &TailRecord, color: bool) -> String {
-    let ts = chrono::DateTime::from_timestamp_millis(r.ts_ms)
+/// Unambiguous local timestamp for a millisecond epoch value:
+/// `YYYY-MM-DDTHH:MM:SS.mmm+HH:MM` (local wall clock with its UTC
+/// offset, via chrono - the only formatter in-tree; no new dep). A
+/// bare time-of-day is not enough: a copied excerpt must still make
+/// sense after midnight or in another timezone. Values outside
+/// chrono's representable range fall back to the raw millisecond
+/// count, which names no date in any timezone.
+fn format_timestamp_ms(ts_ms: i64) -> String {
+    chrono::DateTime::from_timestamp_millis(ts_ms)
         .map(|t| {
             t.with_timezone(&chrono::Local)
-                .format("%H:%M:%S%.3f")
+                .format("%Y-%m-%dT%H:%M:%S%.3f%:z")
                 .to_string()
         })
-        .unwrap_or_else(|| r.ts_ms.to_string());
+        .unwrap_or_else(|| ts_ms.to_string())
+}
+
+/// Human line: `YYYY-MM-DDTHH:MM:SS.mmm+HH:MM LEVEL message` (local
+/// time with UTC offset; see [`format_timestamp_ms`]).
+pub fn format_record(r: &TailRecord, color: bool) -> String {
+    let ts = format_timestamp_ms(r.ts_ms);
     let (c, reset) = level_color(&r.level, color);
     let lvl = format!(
         "{c}{}{reset}",
@@ -288,6 +299,138 @@ pub fn format_record(r: &TailRecord, color: bool) -> String {
         line.push_str(" [truncated]");
     }
     line
+}
+
+/// Integer from a JSON value, accepting both signed and unsigned
+/// encodings. Floats and strings are not integers in the plane's
+/// record shapes (epoch-ms timestamps, HTTP status).
+fn json_integer(value: &serde_json::Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_u64().and_then(|n| i64::try_from(n).ok()))
+}
+
+/// Timestamp segment for one control-plane snapshot record. The
+/// plane's full record shape carries `tsMs`; slimmer rows may carry
+/// `timestampMs`/`eventTimestamp` (epoch ms by name), a numeric
+/// `ts` (the hub ingest accepts epoch-ms `ts` on tail-worker
+/// records) or a numeric/ISO-string `timestamp` (the Cloudflare
+/// tail-event shape). Anything else yields no segment rather than a
+/// fabricated time.
+fn plane_record_timestamp(value: &serde_json::Value) -> Option<String> {
+    for key in ["tsMs", "timestampMs", "eventTimestamp", "ts"] {
+        if let Some(ms) = value.get(key).and_then(json_integer) {
+            return Some(format_timestamp_ms(ms));
+        }
+    }
+    match value.get("timestamp") {
+        Some(v) => match json_integer(v) {
+            Some(ms) => Some(format_timestamp_ms(ms)),
+            None => v
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(escape_terminal_text),
+        },
+        None => None,
+    }
+}
+
+/// One compact human line for a control-plane log snapshot record
+/// (`of logs --worker <name>` default output): the same shape
+/// [`format_record`] gives `of tail` pretty output, built tolerantly
+/// from whatever fields the plane row carries. Missing segments are
+/// omitted (never invented): a slim row with only a message and a
+/// status renders as `GET /probe (200)`. A row without a usable
+/// message falls back to its compact JSON form so no field is
+/// silently dropped. All peer-controlled text is terminal-escaped;
+/// ANSI colour is left to the local tail paths.
+pub fn format_plane_log_record(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => return escape_terminal_text(s),
+        serde_json::Value::Object(_) => {}
+        other => return escape_terminal_text(&other.to_string()),
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ts) = plane_record_timestamp(value) {
+        parts.push(ts);
+    }
+    if let Some(level) = value
+        .get("level")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(escape_terminal_text(&level.to_uppercase()));
+    }
+    match value.get("message") {
+        Some(serde_json::Value::String(m)) if !m.is_empty() => {
+            parts.push(escape_terminal_text(m));
+        }
+        Some(other) => parts.push(escape_terminal_text(&other.to_string())),
+        None => parts.push(escape_terminal_text(&value.to_string())),
+    }
+    if let Some(code) = value
+        .get("code")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("[{}]", escape_terminal_text(code)));
+    }
+    let outcome = value
+        .get("outcome")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
+    let status = value
+        .get("status")
+        .and_then(json_integer)
+        .and_then(|n| u16::try_from(n).ok());
+    match (outcome, status) {
+        (Some(outcome), Some(status)) => {
+            parts.push(format!("({} {status})", escape_terminal_text(outcome)));
+        }
+        (Some(outcome), None) => {
+            parts.push(format!("({})", escape_terminal_text(outcome)));
+        }
+        (None, Some(status)) => parts.push(format!("({status})")),
+        (None, None) => {}
+    }
+    if value.get("truncated").and_then(|v| v.as_bool()) == Some(true) {
+        parts.push("[truncated]".to_string());
+    }
+    parts.join(" ")
+}
+
+/// The record array inside a control-plane logs snapshot: a bare
+/// array, `{logs: [...]}`, `{records: [...]}`, or any of those under
+/// a `data` envelope the plane client did not already unwrap.
+fn plane_log_items(value: &serde_json::Value) -> Option<&Vec<serde_json::Value>> {
+    match value {
+        serde_json::Value::Array(items) => Some(items),
+        serde_json::Value::Object(_) => {
+            for key in ["logs", "records"] {
+                if let Some(serde_json::Value::Array(items)) = value.get(key) {
+                    return Some(items);
+                }
+            }
+            value.get("data").and_then(plane_log_items)
+        }
+        _ => None,
+    }
+}
+
+/// Render a whole control-plane logs snapshot as one human line per
+/// record (joined with `\n`, no trailing newline). `None` means the
+/// response carries no recognizable record array; the caller then
+/// keeps today's pretty-JSON output rather than guessing at a shape
+/// and dropping fields. An empty array renders as `Some("")`.
+pub fn format_plane_logs(response: &serde_json::Value) -> Option<String> {
+    let items = plane_log_items(response)?;
+    Some(
+        items
+            .iter()
+            .map(format_plane_log_record)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// Client-side `--level` filter.
@@ -460,6 +603,138 @@ mod tests {
         // Exactly the level's own start + reset sequence.
         assert_eq!(colored.matches('\x1b').count(), 2, "{colored:?}");
         assert!(colored.contains("\x1b[33mWARN\x1b[0m"), "{colored:?}");
+    }
+
+    #[test]
+    fn format_timestamp_carries_date_and_utc_offset() {
+        // The pretty prefix must stay unambiguous when copied out of
+        // context: date + time + offset, parseable back to the exact
+        // millisecond in any local timezone. A bare `HH:MM:SS.mmm`
+        // token fails the RFC3339 parse outright.
+        let mut r = record("boom".into());
+        r.ts_ms = 1700000000000;
+        let line = format_record(&r, false);
+        let token = line.split_whitespace().next().unwrap();
+        let parsed = chrono::DateTime::parse_from_rfc3339(token)
+            .unwrap_or_else(|e| panic!("timestamp {token:?} is not RFC3339 ({e}): {line:?}"));
+        assert_eq!(parsed.timestamp_millis(), 1700000000000);
+        assert!(token.contains('T'), "{line:?}");
+        assert!(line.contains("INFO boom"), "{line:?}");
+
+        // Out-of-range values keep the raw millisecond fallback.
+        let mut r = record("boom".into());
+        r.ts_ms = i64::MAX;
+        let line = format_record(&r, false);
+        assert!(line.starts_with(&i64::MAX.to_string()), "{line:?}");
+    }
+
+    #[test]
+    fn plane_logs_render_full_records_like_tail_pretty() {
+        let v = serde_json::json!({"logs": [{
+            "seq": 7, "workerId": "team:w", "tsMs": 1700000000000i64,
+            "level": "error", "kind": "exception", "message": "boom",
+            "outcome": "exception", "status": 500, "code": "x1",
+            "truncated": true
+        }]});
+        let text = format_plane_logs(&v).unwrap();
+        let token = text.split_whitespace().next().unwrap();
+        let parsed = chrono::DateTime::parse_from_rfc3339(token)
+            .unwrap_or_else(|e| panic!("timestamp {token:?} is not RFC3339 ({e}): {text:?}"));
+        assert_eq!(parsed.timestamp_millis(), 1700000000000);
+        assert!(
+            text.contains("ERROR boom [x1] (exception 500) [truncated]"),
+            "{text:?}"
+        );
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+    }
+
+    #[test]
+    fn plane_logs_render_slim_records_without_inventing_fields() {
+        // The shape the control-plane stub (and slim plane rows)
+        // carry: no timestamp, no level. Nothing is fabricated; the
+        // status is not dropped just because outcome is absent.
+        let v = serde_json::json!({"logs": [
+            {"workerId": "e2e:e2e", "message": "GET /probe", "status": 200}
+        ]});
+        assert_eq!(format_plane_logs(&v).unwrap(), "GET /probe (200)");
+
+        let v = serde_json::json!({"logs": [{"message": "m", "outcome": "ok"}]});
+        assert_eq!(format_plane_logs(&v).unwrap(), "m (ok)");
+
+        let v =
+            serde_json::json!({"logs": [{"timestamp": "2024-01-02T03:04:05Z", "message": "m"}]});
+        assert_eq!(format_plane_logs(&v).unwrap(), "2024-01-02T03:04:05Z m");
+    }
+
+    #[test]
+    fn plane_logs_accept_bare_records_and_data_envelopes() {
+        let bare = serde_json::json!([{"message": "a"}, {"message": "b"}]);
+        assert_eq!(format_plane_logs(&bare).unwrap(), "a\nb");
+        let records = serde_json::json!({"records": [{"message": "a"}]});
+        assert_eq!(format_plane_logs(&records).unwrap(), "a");
+        let enveloped = serde_json::json!({"data": {"logs": [{"message": "a"}]}});
+        assert_eq!(format_plane_logs(&enveloped).unwrap(), "a");
+        let enveloped_array = serde_json::json!({"data": [{"message": "a"}]});
+        assert_eq!(format_plane_logs(&enveloped_array).unwrap(), "a");
+    }
+
+    #[test]
+    fn plane_logs_empty_array_is_some_empty_and_unknown_shapes_are_none() {
+        let empty = serde_json::json!({"logs": []});
+        assert_eq!(format_plane_logs(&empty), Some(String::new()));
+        // No recognizable record array: the caller must fall back to
+        // the JSON output instead of rendering a guess.
+        assert_eq!(format_plane_logs(&serde_json::json!({"total": 3})), None);
+        assert_eq!(
+            format_plane_logs(&serde_json::json!({"logs": {"a": 1}})),
+            None
+        );
+        assert_eq!(format_plane_logs(&serde_json::json!("text")), None);
+        assert_eq!(format_plane_logs(&serde_json::json!(null)), None);
+    }
+
+    #[test]
+    fn plane_logs_escape_control_text_and_keep_odd_messages_visible() {
+        let v = serde_json::json!({"logs": [{
+            "level": "warn\u{1b}[31m",
+            "message": "before\u{1b}]0;title\u{7}\u{9b}2J\rafter\nnext",
+            "outcome": "ok\u{1b}]52;c;ZXZpbA==\u{7}",
+            "status": 200
+        }]});
+        let text = format_plane_logs(&v).unwrap();
+        assert!(
+            !text.chars().any(char::is_control),
+            "terminal control bytes must be escaped: {text:?}"
+        );
+        assert_eq!(text.lines().count(), 1, "{text:?}");
+        assert!(text.contains("WARN\\u{1b}[31M"), "{text:?}");
+        assert!(
+            text.contains("before\\u{1b}]0;title\\u{7}\\u{9b}2J\\rafter\\nnext"),
+            "{text:?}"
+        );
+
+        // Non-string and missing messages stay visible as compact JSON.
+        let v = serde_json::json!({"logs": [{"message": ["a", 1]}]});
+        assert_eq!(format_plane_logs(&v).unwrap(), r#"["a",1]"#);
+        let v = serde_json::json!({"logs": [{"workerId": "team:w", "extra": true}]});
+        let text = format_plane_logs(&v).unwrap();
+        assert!(text.contains(r#""workerId":"team:w""#), "{text:?}");
+        assert!(text.contains(r#""extra":true"#), "{text:?}");
+
+        // Bare string / number rows render as themselves, escaped.
+        let v = serde_json::json!({"logs": ["plain\u{7}row", 42]});
+        assert_eq!(format_plane_logs(&v).unwrap(), "plain\\u{7}row\n42");
+
+        // The no-message compact-JSON fallback is escaped too: a
+        // control byte in an unrelated field must not reach the
+        // terminal through the fallback path.
+        let v = serde_json::json!({"logs": [{"workerId": "w\u{7}hostile"}]});
+        let text = format_plane_logs(&v).unwrap();
+        assert!(
+            !text.chars().any(char::is_control),
+            "control bytes reached the terminal: {text:?}"
+        );
+        assert!(text.contains("w\\u0007hostile"), "{text:?}");
     }
 
     #[test]

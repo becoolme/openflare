@@ -1998,7 +1998,8 @@ new_classes=["KvCounter"]
   await run(['hostnames', 'add', '--profile', 'e2e', '--worker', 'e2e', 'e2e.example.com'])
   assert.equal(JSON.parse(await run(['hostnames', 'ls', '--profile', 'e2e', '--worker', 'e2e'])).hostnames.length, 1)
   await run(['hostnames', 'rm', '--profile', 'e2e', '--worker', 'e2e', 'e2e.example.com'])
-  assert.equal(JSON.parse(await run(['logs', '--profile', 'e2e', '--worker', 'e2e'])).logs[0].workerId, 'e2e:e2e')
+  assert.equal(JSON.parse(await run(['logs', '--profile', 'e2e', '--worker', 'e2e', '--json'])).logs[0].workerId, 'e2e:e2e')
+  assert.equal((await run(['logs', '--profile', 'e2e', '--worker', 'e2e'])).trim(), 'GET /probe (200)')
   assert.equal(JSON.parse(await run(['status', '--profile', 'e2e', '--name', 'e2e'])).worker.activeVersionId, release7.versionId)
   assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'e2e'])).deleted, true)
 

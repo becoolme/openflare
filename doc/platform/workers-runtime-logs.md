@@ -280,7 +280,11 @@ implementation of the worker-level signal.
 `of logs` keeps its existing meanings:
 
 - `of logs --root <dir> <worker>` reads the local standalone host ring.
-- `of logs --worker <name>` reads a bounded control-plane snapshot.
+- `of logs --worker <name>` reads a bounded control-plane snapshot. It
+  prints one compact human-readable line per record by default (the
+  `of tail` pretty shape: `YYYY-MM-DDTHH:MM:SS.mmm+HH:MM LEVEL message`,
+  local time with UTC offset); `--json` prints the snapshot document as
+  pretty-printed JSON instead.
 
 `of tail <worker>` is the control-plane live tail. It uses the selected
 `of login` profile and connects to:
@@ -291,9 +295,11 @@ GET /api/v1/observability/tail?workers=<team:worker>&level=&status=&q=
 
 Flags:
 
-- `--format pretty|json` (default `pretty`): human lines or the exact SSE
-  JSON payload per line (a safe JSON payload stays byte-exact; ESC/C0/C1
-  control bytes are escaped so a relayed record cannot drive the terminal);
+- `--format pretty|json` (default `pretty`): human lines
+  (`YYYY-MM-DDTHH:MM:SS.mmm+HH:MM LEVEL message`, local time with a
+  numeric UTC offset) or the exact SSE JSON payload per line (a safe
+  JSON payload stays byte-exact; ESC/C0/C1 control bytes are escaped
+  so a relayed record cannot drive the terminal);
 - `--status <status>`: server-side status filter such as `5xx`;
 - `--search <text>`: server-side text filter (`q`);
 - `--level <level>`: server-side level filter.

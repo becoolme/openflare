@@ -155,7 +155,7 @@ try {
   assert.equal(status.worker.activeVersionId, deploy.versionId)
   const versions = JSON.parse(await run(['versions', 'list', '--profile', 'runtime-e2e', '--worker', worker]))
   assert.ok((versions.versions ?? []).some((v) => v.versionId === deploy.versionId))
-  const logs = JSON.parse(await run(['logs', '--profile', 'runtime-e2e', '--worker', worker, '--limit', '20']))
+  const logs = JSON.parse(await run(['logs', '--profile', 'runtime-e2e', '--worker', worker, '--limit', '20', '--json']))
   assert.ok(Array.isArray(logs.logs), 'logs response must contain a logs array')
 
   await run(['delete', '--profile', 'runtime-e2e', '--worker', worker])
