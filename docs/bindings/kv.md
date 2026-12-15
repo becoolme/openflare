@@ -70,8 +70,15 @@ at most `sweepBatch` entry files per namespace per pass. For namespaces
 larger than one batch it keeps a resumable in-process directory stream,
 so each pass consumes only its own share of the directory instead of
 re-enumerating every entry; after a process restart the scan simply
-starts over. Files whose header cannot be read at all are removed too,
-since they can never be served.
+starts over. At most 32 such streams are retained between passes (one
+open directory descriptor each): a namespace whose scan cannot be
+retained under that bound drops its stream when the batch ends and
+restarts from the beginning on the next pass, resuming instead of
+restarting only once a slot is free — a scan already retained is never
+evicted mid-cycle to admit a new one, so groups of namespaces rotate
+through the slots as their cycles complete instead of repeatedly
+restarting each other. Files whose header cannot be read at all are
+removed too, since they can never be served.
 The Kvrocks backend keeps two sorted sets per namespace: a
 lexicographic index for `list` (all members score `0`) and an expiry
 index whose score is the key's absolute expiry in milliseconds.
@@ -97,6 +104,10 @@ entries consumed), `of_provider_kv_orphan_scan_headers_read_total`,
 `of_provider_kv_orphan_sweep_duration_ms`, and cursor-wrap observability
 through `of_provider_kv_orphan_scan_cursor_wrap_seconds` plus
 `of_provider_kv_orphan_scan_last_cursor_wrap_time_seconds`.
+`of_provider_kv_orphan_scan_retained_streams` gauges the retained
+directory streams after each pass (bounded as above), and
+`of_provider_kv_orphan_scan_dropped_total` counts scans dropped at that
+bound and restarted on a later pass.
 
 An in-memory provider (`of-provider/src/kv/memory.rs`) exists for unit
 and integration tests only — it is not selectable from the daemon

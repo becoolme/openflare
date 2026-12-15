@@ -91,6 +91,18 @@ pub(crate) fn reg() -> &'static Registry {
             "of_provider_kv_orphan_scan_last_cursor_wrap_time_seconds",
             "Unix time of the most recent filesystem KV orphan scan cursor wrap.",
         );
+        // #841: retained orphan-scan directory streams are bounded by a
+        // constant so the sweep cannot starve puts/gets of descriptors.
+        // The gauge is set at the end of each sweep pass; the counter
+        // records scans dropped at the bound (restarted next pass).
+        r.declare_gauge(
+            "of_provider_kv_orphan_scan_retained_streams",
+            "Filesystem KV orphan directory streams retained between sweep passes.",
+        );
+        r.declare_counter(
+            "of_provider_kv_orphan_scan_dropped_total",
+            "Filesystem KV orphan scans dropped before completing a cycle because the retained-stream bound was reached.",
+        );
         r.declare_counter("process_cpu_seconds_total", "Self process CPU seconds.");
         // MIG-15: pg-wire proxy accounting. Fixed labels only —
         // `reason` is the typed Deny enum, `binding`/`dir` bounded.

@@ -1184,6 +1184,7 @@ async fn kv_orphan_sweep_reports_scan_cost_metrics() {
         "of_provider_kv_orphan_scan_entries_enumerated_total",
         "of_provider_kv_orphan_scan_headers_read_total",
         "of_provider_kv_orphan_scan_last_cursor_wrap_time_seconds",
+        "of_provider_kv_orphan_scan_retained_streams",
     ] {
         assert!(has_series(name), "missing series for {name}\n{rendered}");
     }
