@@ -5,7 +5,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 fn write_config(dir: &Path, extra: &str) -> std::path::PathBuf {
@@ -63,11 +63,15 @@ fn unknown_top_level_keys_boot_serve_and_are_logged() {
             "health_listen = \"127.0.0.1:{port}\"\npoll_interval_secs = 30\nfuture_flag = true\nfuture_limit = 7\n\n[future_section]\nenabled = true\n"
         ),
     );
+    let stdout_path = dir.path().join("stdout.log");
+    let stderr_path = dir.path().join("stderr.log");
+    let stdout = std::fs::File::create(&stdout_path).expect("stdout log");
+    let stderr = std::fs::File::create(&stderr_path).expect("stderr log");
     let mut child = Command::new(env!("CARGO_BIN_EXE_cell-controller"))
         .arg(&path)
         .env("RUST_LOG", "warn")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdout(stdout)
+        .stderr(stderr)
         .spawn()
         .expect("spawn cell-controller");
 
@@ -88,17 +92,17 @@ fn unknown_top_level_keys_boot_serve_and_are_logged() {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
-    let output = child.wait_with_output().expect("child output");
+    let _ = child.wait();
+    let stderr_text = std::fs::read_to_string(&stderr_path).unwrap_or_default();
     assert!(
         served,
-        "cell-controller did not serve /healthz; last={last_response:?}, stderr={}",
-        String::from_utf8_lossy(&output.stderr)
+        "cell-controller did not serve /healthz; last={last_response:?}, stderr={stderr_text}"
     );
 
     let logs = format!(
         "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+        std::fs::read_to_string(&stdout_path).unwrap_or_default(),
+        stderr_text
     );
     assert!(
         logs.contains("ignoring unknown top-level cell-controller config fields"),
