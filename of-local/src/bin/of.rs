@@ -1372,33 +1372,43 @@ fn detect_workerd_kind(workerd: Option<&Path>) -> WorkerdKind {
 
 /// Render prospective configs and diff field NAMES that changed vs
 /// `root/config/*.toml` — secrets never appear (configs hold none).
+/// The prospective configs are rendered in memory: the previous
+/// implementation wrote them to a predictable
+/// `$TMPDIR/of-cfg-diff-<pid>` directory and read them back, so a
+/// local attacker who pre-created (or symlinked) that directory
+/// controlled the diff input and the field names printed to the
+/// operator terminal (#862). Rendering in memory removes the shared
+/// temp directory entirely — there is nothing to squat, symlink or
+/// clean up.
 fn config_diff(
     root: &Path,
     key: &snapshot_protocol::TrustedKey,
     mode: &str,
     args: &[String],
 ) -> Result<Vec<String>, String> {
-    let tmp = std::env::temp_dir().join(format!("of-cfg-diff-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    write_configs(&tmp, root, key, mode, args)?;
+    let rendered = render_configs(root, key, mode, args)?;
     let mut changed = Vec::new();
     // Include of-sql.toml: a dev-only exemption change
     // (--dev-allow-same-device-durability) is a config change too, so
     // an upgraded root gets a clear --reconfigure hint instead of a
     // silent no-op that leaves of-sql refusing to boot.
-    for name in ["of-host.toml", "of-provider.toml", "of-sql.toml"] {
-        let new = std::fs::read_to_string(tmp.join(name)).unwrap_or_default();
+    for (name, new) in &rendered {
         let old = std::fs::read_to_string(of_local::layout::config_dir(root).join(name))
             .unwrap_or_default();
-        if new != old {
-            // Report the differing top-level keys (names only).
+        if new != &old {
+            // Report the differing top-level keys (names only). Only
+            // bare TOML-key characters are reported: anything else in
+            // an on-disk config (control characters, quotes, spaces)
+            // must never reach the terminal unsanitized.
             for line in new.lines().chain(old.lines()) {
                 if let Some((k, _)) = line.split_once('=') {
                     let k = k.trim();
                     if !k.is_empty()
+                        && k.bytes().all(|b| {
+                            b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
+                        })
                         && !changed.iter().any(|c| c == k)
-                        && field_changed(&new, &old, k)
+                        && field_changed(new, &old, k)
                     {
                         changed.push(k.to_string());
                     }
@@ -1411,7 +1421,6 @@ fn config_diff(
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&tmp);
     Ok(changed)
 }
 
@@ -1428,20 +1437,21 @@ fn field_changed(new: &str, old: &str, key: &str) -> bool {
     get(new) != get(old)
 }
 
-/// Render `root/config/{of-host,of-provider}.toml` from the SAME
-/// templates as examples/standalone-*.toml (T16) — `include_str!`
-/// makes the examples and generated configs a single source of truth;
-/// placeholders `__OF_*__` are substituted here.
-/// Render the two service configs into `out_dir`, substituting paths
-/// for `root` — `out_dir` differs from root's config dir only when
-/// diffing prospective config (D7 --reconfigure).
-fn write_configs(
-    out_dir: &Path,
+/// Render the three service configs from the SAME templates as
+/// examples/standalone-*.toml (T16) — `include_str!` makes the
+/// examples and generated configs a single source of truth;
+/// placeholders `__OF_*__` are substituted here. Returns the
+/// rendered documents in file order without writing them anywhere;
+/// [`write_configs`] persists them and [`config_diff`] compares
+/// them in memory. As before, rendering also performs the socket
+/// tree preparation the children rely on (`SockTree::resolve` plus
+/// the secure socket directories below).
+fn render_configs(
     root: &Path,
     key: &snapshot_protocol::TrustedKey,
     mode: &str,
     args: &[String],
-) -> Result<(), String> {
+) -> Result<Vec<(&'static str, String)>, String> {
     const HOST_T: &str = include_str!("../../../examples/standalone-of-host.toml");
     const PROVIDER_T: &str = include_str!("../../../examples/standalone-of-provider.toml");
     const SQL_T: &str = include_str!("../../../examples/standalone-of-sql.toml");
@@ -1579,7 +1589,6 @@ fn write_configs(
             "__OF_SQL_ADDR__",
             arg(args, "--of-sql-addr").unwrap_or("http://of-sql:8090"),
         );
-    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let sql = SQL_T
         .replace("__OF_ROOT__", &root_s)
         .replace(
@@ -1598,13 +1607,26 @@ fn write_configs(
     } else {
         sql
     };
-    let cfg = out_dir;
-    for (name, doc) in [
+    Ok(vec![
         ("of-host.toml", host),
         ("of-provider.toml", provider),
         ("of-sql.toml", sql),
-    ] {
-        of_securefs::atomic_write(&cfg.join(name), doc.as_bytes(), 0o600)
+    ])
+}
+
+/// Render the service configs (see [`render_configs`]) and write
+/// them into `out_dir`.
+fn write_configs(
+    out_dir: &Path,
+    root: &Path,
+    key: &snapshot_protocol::TrustedKey,
+    mode: &str,
+    args: &[String],
+) -> Result<(), String> {
+    let rendered = render_configs(root, key, mode, args)?;
+    std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
+    for (name, doc) in rendered {
+        of_securefs::atomic_write(&out_dir.join(name), doc.as_bytes(), 0o600)
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -10132,6 +10154,101 @@ mod tests {
         assert!(host.contains(&format!("containerEgressInterceptorImage = \"{image}\"")));
         if let Some(base) = tree.runtime_base() {
             let _ = std::fs::remove_dir_all(base);
+        }
+    }
+
+    /// #862 regression (attack): another local user pre-creates the
+    /// old predictable config-diff directory
+    /// (`$TMPDIR/of-cfg-diff-<pid>`) as a symlink to a directory they
+    /// control, with forged rendered configs inside. `config_diff`
+    /// must not write through that symlink, read the forged files
+    /// back, or remove the planted link: prospective configs are
+    /// rendered in memory, so an unchanged root reports no diff and
+    /// the attacker's directory is left byte-for-byte untouched.
+    #[cfg(unix)]
+    #[test]
+    fn config_diff_ignores_squatted_predictable_tmp_dir() {
+        let root = of_securefs::ShortRoot::new("of862diff").unwrap();
+        let args = vec!["of".to_string()];
+        write_configs(
+            &of_local::layout::config_dir(root.path()),
+            root.path(),
+            &test_key(),
+            "capnp",
+            &args,
+        )
+        .unwrap();
+        let attacker = of_securefs::ShortRoot::new("of862atk").unwrap();
+        let forged = "forgedField = \"attacker-controlled\"\n";
+        for name in ["of-host.toml", "of-provider.toml", "of-sql.toml"] {
+            std::fs::write(attacker.path().join(name), forged).unwrap();
+        }
+        let predictable = std::env::temp_dir().join(format!("of-cfg-diff-{}", std::process::id()));
+        // Clear any leftover from a previous run of this pid, then
+        // plant the squat exactly as a local attacker would.
+        if let Ok(meta) = std::fs::symlink_metadata(&predictable) {
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                let _ = std::fs::remove_dir_all(&predictable);
+            } else {
+                let _ = std::fs::remove_file(&predictable);
+            }
+        }
+        std::os::unix::fs::symlink(attacker.path(), &predictable).unwrap();
+        // Collect results first, clean up the plant, then assert --
+        // a failed assert must not leave the symlink behind.
+        let diff = config_diff(root.path(), &test_key(), "capnp", &args).unwrap();
+        let still_link = std::fs::symlink_metadata(&predictable)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let attacker_after: Vec<String> = ["of-host.toml", "of-provider.toml", "of-sql.toml"]
+            .iter()
+            .map(|name| std::fs::read_to_string(attacker.path().join(name)).unwrap_or_default())
+            .collect();
+        let _ = std::fs::remove_file(&predictable);
+        if let Some(base) = of_local::sockroot::SockTree::paths(root.path()).runtime_base() {
+            let _ = std::fs::remove_dir_all(base);
+        }
+        assert!(
+            diff.is_empty(),
+            "unchanged root must report no diff: {diff:?}"
+        );
+        assert!(still_link, "planted symlink must be left alone");
+        assert!(
+            attacker_after.iter().all(|c| c == forged),
+            "config_diff must not write through the squatted symlink: {attacker_after:?}"
+        );
+    }
+
+    /// #862 regression (in-memory diff): a changed value on disk is
+    /// reported by bare field name, but field-like text carrying
+    /// terminal escape characters is never echoed into the diff the
+    /// operator sees.
+    #[test]
+    fn config_diff_reports_changed_fields_without_unsafe_names() {
+        let root = of_securefs::ShortRoot::new("of862chg").unwrap();
+        let args = vec!["of".to_string()];
+        let cfg_dir = of_local::layout::config_dir(root.path());
+        write_configs(&cfg_dir, root.path(), &test_key(), "capnp", &args).unwrap();
+        let host_path = cfg_dir.join("of-host.toml");
+        let mut old = std::fs::read_to_string(&host_path).unwrap();
+        old = old.replace(
+            "listenAddr = \"127.0.0.1:8080\"",
+            "listenAddr = \"127.0.0.1:9999\"",
+        );
+        old.push_str("\u{1b}[31mevil\u{1b}[0m = \"x\"\n");
+        std::fs::write(&host_path, &old).unwrap();
+        let diff = config_diff(root.path(), &test_key(), "capnp", &args).unwrap();
+        if let Some(base) = of_local::sockroot::SockTree::paths(root.path()).runtime_base() {
+            let _ = std::fs::remove_dir_all(base);
+        }
+        assert!(diff.iter().any(|c| c == "listenAddr"), "{diff:?}");
+        assert!(diff.iter().any(|c| c == "of-host.toml"), "{diff:?}");
+        for entry in &diff {
+            assert!(!entry.contains('\u{1b}'), "escape in diff entry: {entry:?}");
+            assert!(
+                !entry.contains("evil"),
+                "forged field in diff entry: {entry:?}"
+            );
         }
     }
 
