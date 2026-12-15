@@ -521,6 +521,11 @@ fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
         names
     };
     let before = entries();
+    let direct = of_local::check::check_worker(
+        &worker,
+        &of_local::worker_pkg::DeployOverrides::default(),
+    )
+    .expect("direct check report");
 
     let check = run_with_isolated_plane_env(
         &sandbox,
@@ -569,6 +574,11 @@ fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
         "bundle digest is not lowercase hex sha256: {digest}"
     );
+    assert_eq!(digest, direct.bundle_digest.as_str(), "{build_stdout}");
+    assert!(
+        build_stdout.contains(&format!("({} bytes)", direct.bundle_bytes)),
+        "{build_stdout}"
+    );
     assert_ne!(check_stdout, build_stdout);
     assert_eq!(before, entries(), "plain build wrote into the project tree");
 
@@ -586,8 +596,11 @@ fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
         assert_eq!(json["mode"], mode);
         assert_eq!(json["artifactWritten"], false);
         assert_eq!(json["artifactLocation"], location);
-        assert_eq!(json["bundleDigest"].as_str().unwrap().len(), 64);
-        assert!(json["bundleBytes"].as_u64().unwrap() > 0);
+        assert_eq!(
+            json["bundleDigest"].as_str(),
+            Some(direct.bundle_digest.as_str())
+        );
+        assert_eq!(json["bundleBytes"].as_u64(), Some(direct.bundle_bytes));
     }
 }
 

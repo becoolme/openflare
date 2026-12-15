@@ -31,7 +31,12 @@ pub fn plane_unreachable_message(
         "DNS lookup failed"
     } else if raw.contains("connection refused") {
         "connection refused"
-    } else if raw.contains("connect") || raw.contains("connection") {
+    } else if raw.contains("client error (connect)")
+        || raw.contains("tcp connect error")
+        || raw.contains("connect error")
+        || raw.contains("connection reset")
+        || raw.contains("connection closed")
+    {
         "connection failed"
     } else {
         "transport error"
@@ -223,6 +228,13 @@ mod tests {
         assert!(err.contains("connection refused"), "{err}");
         assert!(!err.contains("TLS"), "{err}");
         assert!(!err.contains("DNS"), "{err}");
+
+        let err = plane_unreachable_message(
+            "https://connect.example.com",
+            "plane request failed: error sending request for url (https://connect.example.com/api/v1/identity): builder error",
+        );
+        assert!(err.contains("transport error"), "{err}");
+        assert!(!err.contains("connection failed"), "{err}");
     }
 
     #[tokio::test]
