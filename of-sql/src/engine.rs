@@ -3577,7 +3577,7 @@ impl EngineRegistry {
     /// Ids of engines of `kind` currently held in memory. After a restart
     /// (or idle eviction) this is empty even though the databases persist
     /// on disk; sweeps that must reach every database use
-    /// [`Self::ids_including_persisted`] instead.
+    /// `ids_including_persisted` / `persisted_ids` instead.
     fn open_ids(&self, kind: crate::paths::ResourceKind) -> Vec<String> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state
@@ -3612,11 +3612,13 @@ impl EngineRegistry {
     }
 
     /// Sorted union of open and persisted ids of `kind`, minus tombstoned
-    /// ids. Periodic sweeps (the K2 TTL reaper, HTTP DLQ recovery) use this
-    /// so a database that exists only on disk -- never reopened since a
-    /// restart, or evicted while idle -- is still reached; opening it for
-    /// the sweep is the normal cold-open path.
-    pub fn ids_including_persisted(&self, kind: crate::paths::ResourceKind) -> Vec<String> {
+    /// ids. The K2 TTL reaper uses this so a stream that exists only on
+    /// disk -- never reopened since a restart, or evicted while idle -- is
+    /// still reached; opening it for the sweep is the normal cold-open
+    /// path. (The HTTP DLQ sweeper instead reopens persisted queues via
+    /// `persisted_ids` and then sweeps the open set, keeping its per-tick
+    /// work bounded by the open-engine cap.)
+    fn ids_including_persisted(&self, kind: crate::paths::ResourceKind) -> Vec<String> {
         let mut ids: std::collections::BTreeSet<String> = self.open_ids(kind).into_iter().collect();
         ids.extend(self.persisted_ids(kind));
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -3628,11 +3630,6 @@ impl EngineRegistry {
     /// The periodic TTL reaper sweeps exactly these ids.
     pub fn k2_ids_including_persisted(&self) -> Vec<String> {
         self.ids_including_persisted(crate::paths::ResourceKind::K2)
-    }
-
-    /// Every queue this service owns, open or persisted.
-    pub fn queue_ids_including_persisted(&self) -> Vec<String> {
-        self.ids_including_persisted(crate::paths::ResourceKind::Queue)
     }
 
     pub fn diagnostics(&self) -> Vec<DbDiag> {

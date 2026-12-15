@@ -2098,10 +2098,6 @@ async fn persisted_queue_ids_survive_restart_without_reopen() {
         reg.persisted_ids(ResourceKind::Queue),
         vec![q.as_str().to_string()]
     );
-    assert_eq!(
-        reg.queue_ids_including_persisted(),
-        vec![q.as_str().to_string()]
-    );
 }
 
 #[tokio::test]

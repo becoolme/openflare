@@ -465,14 +465,20 @@ mod tests {
         // per-kind shape is the API layer's job); K2 accepts hex streams only.
         assert_eq!(
             scan_persisted_ids(&root, ResourceKind::Queue),
-            vec![ulid.to_string(), stream, other],
+            vec![ulid.to_string(), stream.clone(), other.clone()],
         );
         assert_eq!(
             scan_persisted_ids(&missing_leaf_root(&tmp), ResourceKind::K2),
             Vec::<String>::new(),
             "a missing root scans as empty, not an error"
         );
-        let _ = other_leaf;
+        // Once the in-flight leaf gets its db file, a later scan picks it up.
+        let missing_leaf = derive_db_file(&root, &missing).unwrap();
+        std::fs::write(&missing_leaf, b"sqlite").unwrap();
+        assert_eq!(
+            scan_persisted_ids(&root, ResourceKind::K2),
+            vec![stream, other, missing],
+        );
     }
 
     fn missing_leaf_root(tmp: &tempfile::TempDir) -> std::path::PathBuf {
