@@ -4,8 +4,7 @@
 use of_objstore::{FsStore, MemoryStore, ObjectStore, StoreError};
 use of_sql::clock::{Clock, SystemClock, TestClock};
 use of_sql::engine::{
-    EngineError, EngineRegistry, ResultsFormat, SqlStmt, TxnCtx,
-    ORPHAN_GC_MAX_DATABASES_PER_ROUND,
+    EngineError, EngineRegistry, ResultsFormat, SqlStmt, TxnCtx, ORPHAN_GC_MAX_DATABASES_PER_ROUND,
 };
 use of_sql::paths::queue_root_for;
 use of_sql::paths::ResourceKind::{self, D1};
