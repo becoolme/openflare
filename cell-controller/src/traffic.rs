@@ -613,7 +613,7 @@ impl HttpTrafficSource {
 /// wedged pod answering chunked controls at most `cap` plus one chunk
 /// of memory — not gigabytes until the client timeout fires.
 async fn read_collect_body(mut resp: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
-    if resp.content_length().is_some_and(|l| l as usize > cap) {
+    if resp.content_length().is_some_and(|l| l > cap as u64) {
         return Err("traffic collection too large".into());
     }
     // Never reserve more than the cap, even for a declared length.
