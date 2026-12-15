@@ -16,6 +16,17 @@ use std::time::Duration;
 pub const CONFIG_SCHEMA_VERSION: u32 = 1;
 pub const PROFILE_ENV: &str = "OF_PROFILE";
 pub const CONFIG_HOME_ENV: &str = "OF_CONFIG_HOME";
+/// Plane API address of the local all-in-one stack. Login uses this as its
+/// default; first-run errors name it explicitly so the target is never a
+/// surprise.
+pub const LOCAL_ALL_IN_ONE_PLANE_URL: &str = "http://127.0.0.1:8787";
+
+/// Sign-in guidance for a machine with no usable control-plane profile.
+pub fn sign_in_hint() -> String {
+    format!(
+        "run `of login --site {LOCAL_ALL_IN_ONE_PLANE_URL}` for the local all-in-one plane, or `of login --site <plane-api>` for another plane"
+    )
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -276,7 +287,14 @@ pub fn resolve_profile_with<'a>(
         .or_else(|| non_empty(env))
         .map(str::to_string)
         .or_else(|| cfg.current_profile.clone())
-        .ok_or_else(|| "no profile selected; run `of login` or pass --profile".to_string())?;
+        .ok_or_else(|| {
+            if cfg.profiles.is_empty() {
+                format!("not signed in; {}", sign_in_hint())
+            } else {
+                "no profile selected; pass --profile <name>, set OF_PROFILE, or run `of login`"
+                    .to_string()
+            }
+        })?;
     let profile = cfg
         .profiles
         .get(&name)
@@ -323,8 +341,15 @@ fn missing_deploy_target_error(overrides: &PlaneDeployOverrides) -> String {
     }
     let flags = missing.join(", ");
     let verb = if missing.len() == 1 { "flag" } else { "flags" };
+    let login_hint = if missing.len() == 4 {
+        format!(
+            "run `of login` first (for the local all-in-one plane, `of login --site {LOCAL_ALL_IN_ONE_PLANE_URL}`)"
+        )
+    } else {
+        "run `of login` first".to_string()
+    };
     format!(
-        "control-plane deploy target is incomplete (missing {verb} {flags}); run `of login` first, select a profile with --profile/OF_PROFILE, or pass the missing {verb}"
+        "control-plane deploy target is incomplete (missing {verb} {flags}); {login_hint}, select a profile with --profile/OF_PROFILE, or pass the missing {verb}"
     )
 }
 
@@ -4688,10 +4713,16 @@ mod tests {
         assert_eq!(name, "beta");
         let (name, _) = resolve_profile_with(&cfg, None, Some("")).unwrap();
         assert_eq!(name, "alpha");
-        // Unknown names and an empty store fail closed.
+        // Unknown names and an empty store fail closed. An empty store is a
+        // first-run sign-in problem, not an implicit network probe target.
         assert!(resolve_profile_with(&cfg, Some("gamma"), None).is_err());
         cfg.current_profile = None;
-        assert!(resolve_profile_with(&PlaneConfig::default(), None, None).is_err());
+        let unselected = resolve_profile_with(&cfg, None, None).unwrap_err();
+        assert!(unselected.contains("no profile selected"), "{unselected}");
+        let empty = resolve_profile_with(&PlaneConfig::default(), None, None).unwrap_err();
+        assert!(empty.contains("not signed in"), "{empty}");
+        assert!(empty.contains("of login --site http://127.0.0.1:8787"), "{empty}");
+        assert!(!empty.contains("error sending request"), "{empty}");
     }
 
     #[test]
@@ -4757,6 +4788,10 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("run `of login` first"), "{err}");
+        assert!(
+            err.contains("of login --site http://127.0.0.1:8787"),
+            "{err}"
+        );
         for flag in ["--site", "--token-file", "--cell", "--team"] {
             assert!(err.contains(flag), "{err} missing {flag}");
         }

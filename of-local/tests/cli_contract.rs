@@ -79,6 +79,17 @@ fn run_with_config(sandbox: &Sandbox, args: &[String], stdin: &[u8]) -> Output {
     child.wait_with_output().expect("wait of")
 }
 
+fn run_with_isolated_plane_env(sandbox: &Sandbox, args: &[String]) -> Output {
+    Command::new(of())
+        .args(args)
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run of")
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -413,6 +424,155 @@ fn verification_commands_exit_non_zero_on_failure() {
             "verification command `of {}` unexpectedly succeeded",
             args.join(" ")
         );
+    }
+}
+
+#[test]
+fn unconfigured_plane_commands_print_sign_in_guidance_without_network_probe() {
+    let sandbox = Sandbox::new();
+    for args in [
+        vec!["whoami".into()],
+        vec!["kv".into(), "namespace".into(), "list".into()],
+        vec!["status".into(), "--worker".into(), "w".into()],
+    ] {
+        let out = run_with_isolated_plane_env(&sandbox, &args);
+        assert!(
+            !out.status.success(),
+            "of {} unexpectedly succeeded",
+            args.join(" ")
+        );
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains("not signed in"),
+            "of {} did not recognize the unconfigured state: {stderr}",
+            args.join(" ")
+        );
+        assert!(
+            stderr.contains("of login --site http://127.0.0.1:8787"),
+            "of {} did not print an actionable sign-in hint: {stderr}",
+            args.join(" ")
+        );
+        for noisy in ["error sending request", "cannot reach the plane", "127.0.0.1:9871"] {
+            assert!(
+                !stderr.contains(noisy),
+                "of {} leaked a transport probe detail ({noisy}): {stderr}",
+                args.join(" ")
+            );
+        }
+    }
+}
+
+#[test]
+fn whoami_transport_error_is_short_and_does_not_echo_reqwest_internals() {
+    let sandbox = Sandbox::new();
+    let path = sandbox.config_home().join("config.json");
+    let mut config = PlaneConfig {
+        current_profile: Some("default".into()),
+        ..PlaneConfig::default()
+    };
+    config.profiles.insert(
+        "default".into(),
+        PlaneProfile {
+            url: "http://127.0.0.1:1".into(),
+            token: "a".repeat(64),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        },
+    );
+    save_config(&path, &config).expect("save profile config");
+
+    let out = run_with_isolated_plane_env(&sandbox, &["whoami".into()]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("cannot reach the plane at http://127.0.0.1:1"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("error sending request"), "{stderr}");
+    assert!(!stderr.contains("/api/v1/identity"), "{stderr}");
+    assert!(
+        stderr.lines().all(|line| line.len() <= 180),
+        "transport error should stay one short human line: {stderr:?}"
+    );
+}
+
+#[test]
+fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
+    let sandbox = Sandbox::new();
+    let worker = sandbox.worker("clarity", "main.js", "export default {}\n");
+    let entries = || {
+        let mut names = std::fs::read_dir(&worker)
+            .expect("read worker dir")
+            .map(|entry| entry.expect("entry").file_name())
+            .collect::<Vec<_>>();
+        names.sort();
+        names
+    };
+    let before = entries();
+
+    let check = run_with_isolated_plane_env(
+        &sandbox,
+        &["check".into(), worker.display().to_string()],
+    );
+    assert!(check.status.success(), "{}", text(&check.stderr));
+    let check_stdout = text(&check.stdout);
+    assert!(
+        check_stdout.contains("clarity validation passed (1 file)"),
+        "{check_stdout}"
+    );
+    assert!(
+        check_stdout.contains("artifact: none (validation-only; nothing written or deployed)"),
+        "{check_stdout}"
+    );
+    assert!(!check_stdout.contains("in-memory bundle"), "{check_stdout}");
+
+    let build = run_with_isolated_plane_env(
+        &sandbox,
+        &["build".into(), worker.display().to_string()],
+    );
+    assert!(build.status.success(), "{}", text(&build.stderr));
+    let build_stdout = text(&build.stdout);
+    assert!(
+        build_stdout.contains("clarity build passed (1 file)"),
+        "{build_stdout}"
+    );
+    assert!(
+        build_stdout.contains("bundle digest"),
+        "{build_stdout}"
+    );
+    assert!(build_stdout.contains("in-memory only"), "{build_stdout}");
+    assert!(build_stdout.contains("nothing written"), "{build_stdout}");
+    let marker = "artifact: bundle digest ";
+    let digest_start = build_stdout
+        .find(marker)
+        .map(|index| index + marker.len())
+        .expect("bundle digest marker");
+    let digest = &build_stdout[digest_start..digest_start + 64];
+    assert!(
+        digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "bundle digest is not lowercase hex sha256: {digest}"
+    );
+    assert_ne!(check_stdout, build_stdout);
+    assert_eq!(before, entries(), "plain build wrote into the project tree");
+
+    for (command, mode, location) in [("check", "check", "none"), ("build", "build", "memory")] {
+        let out = run_with_isolated_plane_env(
+            &sandbox,
+            &[
+                command.into(),
+                "--json".into(),
+                worker.display().to_string(),
+            ],
+        );
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON report");
+        assert_eq!(json["mode"], mode);
+        assert_eq!(json["artifactWritten"], false);
+        assert_eq!(json["artifactLocation"], location);
+        assert_eq!(json["bundleDigest"].as_str().unwrap().len(), 64);
+        assert!(json["bundleBytes"].as_u64().unwrap() > 0);
     }
 }
 

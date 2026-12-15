@@ -8,6 +8,41 @@ use crate::terminal_text::sanitize_terminal_text;
 
 use super::args::{arg, num_flag};
 
+/// Render a plane reachability failure without the HTTP client's nested
+/// request representation. The URL is already the operator-facing target;
+/// repeating reqwest's `error sending request for url (...)` chain adds noise
+/// and can make a default loopback target look like an application bug.
+pub fn plane_unreachable_message(
+    url: &str,
+    transport_error: impl std::fmt::Display,
+) -> String {
+    let raw = transport_error.to_string().to_ascii_lowercase();
+    let reason = if raw.contains("certificate") || raw.contains("tls") {
+        "TLS verification failed"
+    } else if raw.contains("timed out") || raw.contains("timeout") {
+        "the request timed out"
+    } else if raw.contains("dns")
+        || raw.contains("failed to lookup")
+        || raw.contains("name or service not known")
+    {
+        "DNS lookup failed"
+    } else if raw.contains("connection refused") {
+        "connection refused"
+    } else if raw.contains("connect") || raw.contains("connection") {
+        "connection failed"
+    } else {
+        "transport error"
+    };
+    let target = if url == crate::plane::LOCAL_ALL_IN_ONE_PLANE_URL {
+        format!("{url} (the default local all-in-one plane address)")
+    } else {
+        url.to_string()
+    };
+    format!(
+        "cannot reach the plane at {target}: {reason}; check that the plane is running and the URL is correct"
+    )
+}
+
 pub fn plane_config_path() -> Result<PathBuf, String> {
     crate::plane::config_path()
 }
@@ -144,6 +179,33 @@ pub async fn wait_plane_op(
 mod tests {
     use super::*;
     use crate::plane::{PlaneClient, PlaneProfile};
+
+    #[test]
+    fn unreachable_message_names_the_default_plane_without_reqwest_wording() {
+        let err = plane_unreachable_message(
+            crate::plane::LOCAL_ALL_IN_ONE_PLANE_URL,
+            "plane request failed: error sending request for url (http://127.0.0.1:8787/api/v1/identity): client error (Connect): tcp connect error: Connection refused (os error 61)",
+        );
+        assert!(err.contains("http://127.0.0.1:8787"), "{err}");
+        assert!(err.contains("default local all-in-one plane address"), "{err}");
+        assert!(err.contains("connection refused"), "{err}");
+        assert!(!err.contains("error sending request"), "{err}");
+        assert!(!err.contains("/api/v1/identity"), "{err}");
+    }
+
+    #[test]
+    fn unreachable_message_classifies_without_copying_transport_details() {
+        for (raw, reason) in [
+            ("plane request failed: operation timed out", "timed out"),
+            ("plane request failed: dns error: failed to lookup address", "DNS lookup failed"),
+            ("plane request failed: tls certificate verify failed", "TLS verification failed"),
+        ] {
+            let err = plane_unreachable_message("https://plane.example.com", raw);
+            assert!(err.contains(reason), "{err}");
+            assert!(err.contains("https://plane.example.com"), "{err}");
+            assert!(!err.contains("plane request failed:"), "{err}");
+        }
+    }
 
     #[tokio::test]
     async fn failed_op_detail_cannot_emit_terminal_escapes() {
