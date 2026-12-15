@@ -2029,6 +2029,30 @@ impl FsR2Inner {
         key: &str,
         upload_id: &str,
     ) -> Result<(), ProviderError> {
+        // Issue #593: hold the shared cross-process flock across
+        // the staging removal when the bucket directory exists, so
+        // an abort cannot race a purge pass deleting the same
+        // staging subtree in another process (and a purge that
+        // completed since the snapshot refuses the abort instead
+        // of letting it act on a fresh incarnation). An absent
+        // bucket needs no guard: the upload is already gone.
+        let _fs_guard = if bdir.is_dir() {
+            let lock_paths = crate::purge::purge_lock_paths(bdir);
+            let snapshot = crate::purge::snapshot_purge_generation(&lock_paths)
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            Some(
+                crate::purge::acquire_shared_purge_guard(&lock_paths, snapshot).map_err(
+                    |e| match e {
+                        crate::purge::PurgeLockError::Blocked => ProviderError::R2Overloaded,
+                        crate::purge::PurgeLockError::Io => {
+                            ProviderError::R2ProviderUnavailable(None)
+                        }
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
         let dir = upload_dir(bdir, upload_id);
         self.with_staged_upload_lock(
             bdir,
@@ -2862,7 +2886,7 @@ mod tests {
     }
 
     /// Child-process half of
-    /// [`tests::delete_is_refused_while_purge_lock_held_in_another_process`]:
+    /// [`tests::delete_and_abort_are_refused_while_purge_lock_held_in_another_process`]:
     /// when `OF593_R2X_DIR` is set, this process holds the
     /// cross-process exclusive purge lock for the bucket, signals
     /// readiness, and drops it when the release file appears.
@@ -2893,10 +2917,11 @@ mod tests {
     }
 
     /// Issue #593: while a purge pass in another process holds the
-    /// exclusive lock, a tenant `delete` from this process is
-    /// refused instead of unlinking objects under the purge.
+    /// exclusive lock, tenant `delete` and multipart `abort` from
+    /// this process are refused instead of unlinking objects and
+    /// staging under the purge.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn delete_is_refused_while_purge_lock_held_in_another_process() {
+    async fn delete_and_abort_are_refused_while_purge_lock_held_in_another_process() {
         use crate::r2::R2Provider as _;
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../target/tmp-issue593-xproc-delete")
@@ -2931,6 +2956,12 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        let tdir = root.join(of_securefs::segment_encode("t1"));
+        let upload_id = provider
+            .inner
+            .create_multipart_block(&tdir, &bdir, "mk", &Default::default())
+            .unwrap()
+            .upload_id;
 
         let ready = base.join("ready");
         let release = base.join("release");
@@ -2963,13 +2994,23 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
 
-        let denied = provider.delete(&ctx, &["k".to_string()]).await.unwrap_err();
+        let denied_delete = provider.delete(&ctx, &["k".to_string()]).await.unwrap_err();
+        let denied_abort = provider
+            .abort_multipart(&ctx, "mk", &upload_id)
+            .await
+            .unwrap_err();
+        let staging_exists = upload_dir(&bdir, &upload_id).exists();
         // Release the helper before asserting (see the writer test).
         std::fs::write(&release, b"release").unwrap();
         assert!(
-            matches!(denied, ProviderError::R2Overloaded),
-            "delete during a purge must be refused, got {denied:?}"
+            matches!(denied_delete, ProviderError::R2Overloaded),
+            "delete during a purge must be refused, got {denied_delete:?}"
         );
+        assert!(
+            matches!(denied_abort, ProviderError::R2Overloaded),
+            "abort during a purge must be refused, got {denied_abort:?}"
+        );
+        assert!(staging_exists, "refused abort must keep the staging dir");
         assert!(
             provider.head(&ctx, "k").await.unwrap().is_some(),
             "refused delete must not unlink the object"
@@ -2990,6 +3031,11 @@ mod tests {
 
         provider.delete(&ctx, &["k".to_string()]).await.unwrap();
         assert!(provider.head(&ctx, "k").await.unwrap().is_none());
+        provider
+            .abort_multipart(&ctx, "mk", &upload_id)
+            .await
+            .unwrap();
+        assert!(!upload_dir(&bdir, &upload_id).exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
