@@ -20,7 +20,7 @@ fn reg() -> &'static Registry {
         r.declare_counter("of_cell_snapshot_verify_failures_total", "Envelope verification rejections by reason.");
         r.declare_gauge("of_cell_lease_held", "Cron lease currently held (1/0).");
         r.declare_gauge("of_cell_lease_epoch", "Cron lease fencing epoch.");
-        r.declare_counter("of_cell_cron_dispatch_total", "Cron dispatch outcomes (delivered|failed|retried_switching|skipped_lease_lost|skipped_config_expired|skipped_no_lease|blackout|missed_deadline).");
+        r.declare_counter("of_cell_cron_dispatch_total", "Cron dispatch outcomes (delivered|failed|retried_switching|skipped_lease_lost|skipped_config_expired|skipped_claim_persist|skipped_no_lease|blackout|missed_deadline).");
         r.declare_counter("of_cell_logs_total", "Worker log shipping events by outcome (shipped records|drain_failed|push_failed).");
         r.declare_counter("of_cell_meter_push_total", "Usage meter pushes by outcome (pushed|scrape_failed|push_failed).");
         r.declare_counter("of_cell_meter_entries_total", "Worker usage entries accepted by the control plane.");
@@ -29,6 +29,7 @@ fn reg() -> &'static Registry {
         r.declare_counter("of_cell_traffic_windows_total", "Traffic analytics host-minute windows by outcome (pushed|dropped).");
         r.declare_counter("of_cell_traffic_skipped_total", "Traffic analytics windows skipped before push (invalid hostname or stale minute).");
         r.declare_counter("of_cell_poll_errors_total", "Pull/fetch errors by source (desired|render_inputs).");
+        r.declare_counter("of_cell_container_usage_parse_errors_total", "Standalone usage.json contents that failed to parse (one per failed read).");
         r.declare_counter("of_cell_d1_promote_total", "D1 promotion outcomes (ok|failed).");
         r.declare_counter("of_cell_d1_auto_total", "D1 automatic-failover outcomes (probe_failed|promoted|promote_failed|cooling).");
         r.declare_counter("of_cell_do_alarm_due_total", "Durable Object alarms due during a wake tick.");
@@ -115,6 +116,7 @@ pub fn cron_tick(outcome: &crate::cron::CronTickOutcome) {
         ),
         ("missed_deadline", outcome.skipped_deadline),
         ("skipped_config_expired", outcome.skipped_config_expired),
+        ("skipped_claim_persist", outcome.skipped_claim_persist),
         // MIG-11: confirmed-undelivered switching retries (attempts).
         ("retried_switching", outcome.retried_switching),
     ] {
@@ -154,6 +156,11 @@ pub fn volume_backup_slots(oldest_slot_age_seconds: f64, running: usize, awaitin
         &[],
         awaiting_ack as f64,
     );
+}
+
+/// One `usage.json` read whose contents failed to parse.
+pub fn container_usage_parse_error() {
+    reg().inc("of_cell_container_usage_parse_errors_total", &[], 1.0);
 }
 
 /// D1 manual PROMOTE outcome.

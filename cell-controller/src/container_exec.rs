@@ -29,6 +29,29 @@ pub const MAX_TIMEOUT_MS: u64 = 120_000;
 pub const E_INVALID: &str = "E_CONTAINER_EXEC_INVALID";
 pub const E_RUNNER: &str = "E_CONTAINER_EXEC_RUNNER";
 
+/// How often `execute` sweeps the exec dir for abandoned ops. The
+/// sweep is a `read_dir` over the whole directory, so it runs at most
+/// once per interval no matter how many ops a reconcile tick carries.
+pub const SWEEP_INTERVAL_MS: u64 = 60_000;
+/// Age past which an UNPARSABLE request file, or a result file with no
+/// paired request, counts as an orphan: far beyond the longest
+/// legitimate op lifetime (`MAX_TIMEOUT_MS` plus redelivery slack),
+/// mirroring the volume-backup `ORPHAN_TTL` sweep. Parsable requests
+/// instead expire at their own `deadline_unix_ms`, plus
+/// [`DEADLINE_GRACE_MS`].
+pub const ORPHAN_TTL_MS: u64 = (2 * 3600 + MAX_TIMEOUT_MS / 1000) * 1000;
+/// Grace after a parsable request's deadline before its files are
+/// swept. The sweep runs inside `execute` of the CURRENT op and can
+/// only exempt that op, so an op still pending later in the same tick
+/// must not lose its (unconsumed) result the instant its deadline
+/// passes: the tick that delivers it runs within this window and its
+/// own `execute` consumes the result first. Abandoned pairs are still
+/// reclaimed, one interval late.
+pub const DEADLINE_GRACE_MS: u64 = SWEEP_INTERVAL_MS;
+/// Requests this controller writes are a few hundred bytes; a larger
+/// file in the dir is not trusted enough to parse for a deadline.
+const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
+
 pub fn is_container_exec_kind(kind: &str) -> bool {
     kind == CONTAINER_EXEC_KIND
 }
@@ -108,6 +131,9 @@ pub enum ContainerExecExecution {
 
 pub struct ContainerExecExecutor {
     dir: PathBuf,
+    /// Wall-clock ms of the last orphan sweep (0 = never; the first
+    /// `execute` always sweeps).
+    last_sweep_ms: std::sync::Mutex<u64>,
 }
 
 fn now_ms() -> u64 {
@@ -255,6 +281,7 @@ impl ContainerExecExecutor {
     pub fn new(standalone_dir: &Path) -> Self {
         Self {
             dir: standalone_dir.join(DIR),
+            last_sweep_ms: std::sync::Mutex::new(0),
         }
     }
 
@@ -286,7 +313,130 @@ impl ContainerExecExecutor {
         ContainerExecExecution::Terminal(ack)
     }
 
+    /// Throttled orphan sweep, run from `execute`: at most once per
+    /// [`SWEEP_INTERVAL_MS`], always on the first call.
+    fn maybe_sweep(&self, current_op_id: &str, now: u64) {
+        {
+            let mut last = self.last_sweep_ms.lock().unwrap_or_else(|e| e.into_inner());
+            if *last != 0 && now.saturating_sub(*last) < SWEEP_INTERVAL_MS {
+                return;
+            }
+            *last = now;
+        }
+        let removed = self.sweep_stale(current_op_id, now);
+        if removed > 0 {
+            tracing::debug!(removed, "swept abandoned container exec files");
+        }
+    }
+
+    /// Delete request/result pairs whose deadline has passed, plus
+    /// unparsable requests and unpaired results older than
+    /// [`ORPHAN_TTL_MS`] (by mtime). `current_op_id` is exempt: the
+    /// in-flight op's own terminal path (expiry/result) owns its files.
+    /// Without this sweep an op the plane abandons after `Defer` leaks
+    /// its pair forever, and the runner's per-tick `read_dir` over the
+    /// directory grows without bound. Returns files removed.
+    fn sweep_stale(&self, current_op_id: &str, now_ms: u64) -> usize {
+        #[derive(Default)]
+        struct Stem {
+            has_request: bool,
+            has_result: bool,
+            /// `Some(deadline)` for a parsable request, `None` for an
+            /// unparsable one.
+            deadline_ms: Option<u64>,
+            oldest_mtime_ms: Option<u64>,
+        }
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return 0;
+        };
+        let mut stems: std::collections::BTreeMap<String, Stem> = std::collections::BTreeMap::new();
+        for entry in entries.flatten() {
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let (stem, is_request) = if let Some(stem) = name.strip_suffix(REQUEST_SUFFIX) {
+                (stem, true)
+            } else if let Some(stem) = name.strip_suffix(RESULT_SUFFIX) {
+                (stem, false)
+            } else {
+                continue;
+            };
+            if !safe_id(stem) || stem == current_op_id {
+                continue;
+            }
+            let mtime_ms = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64);
+            let slot = stems.entry(stem.to_string()).or_default();
+            slot.oldest_mtime_ms = slot
+                .oldest_mtime_ms
+                .map_or(mtime_ms, |old| Some(old.min(mtime_ms.unwrap_or(old))));
+            if is_request {
+                slot.has_request = true;
+                if meta.len() <= MAX_REQUEST_BYTES {
+                    if let Ok(bytes) = std::fs::read(entry.path()) {
+                        if let Ok(request) = serde_json::from_slice::<RunnerRequest>(&bytes) {
+                            slot.deadline_ms = Some(request.deadline_unix_ms);
+                        }
+                    }
+                }
+            } else {
+                slot.has_result = true;
+            }
+        }
+        let orphan_past_ttl = |stem: &Stem| {
+            stem.oldest_mtime_ms
+                .is_some_and(|mtime| now_ms.saturating_sub(mtime) >= ORPHAN_TTL_MS)
+        };
+        let mut removed = 0;
+        for (stem, slot) in &stems {
+            let stale = match slot.deadline_ms {
+                // Parsable request: expire at its deadline plus the
+                // grace above. The runner stops at `timeoutMs`,
+                // strictly inside this deadline (which adds a
+                // poll/readback margin).
+                Some(deadline) => now_ms >= deadline.saturating_add(DEADLINE_GRACE_MS),
+                None if slot.has_request => orphan_past_ttl(slot),
+                None => orphan_past_ttl(slot),
+            };
+            if !stale {
+                continue;
+            }
+            for suffix in [REQUEST_SUFFIX, RESULT_SUFFIX] {
+                let present = if suffix == REQUEST_SUFFIX {
+                    slot.has_request
+                } else {
+                    slot.has_result
+                };
+                if !present {
+                    continue;
+                }
+                match std::fs::remove_file(self.file(stem, suffix)) {
+                    Ok(()) => removed += 1,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => {
+                        tracing::warn!(%error, op_id = %stem, "container exec orphan sweep failed");
+                    }
+                }
+            }
+        }
+        removed
+    }
+
     pub async fn execute(&self, op: &CellOp) -> ContainerExecExecution {
+        // Reclaim ops the plane abandoned after a Defer (their
+        // terminal path will never run again), throttled to once per
+        // interval and exempting the op being executed.
+        self.maybe_sweep(&op.id, now_ms());
         let payload: ExecPayload = match serde_json::from_value(op.payload.clone()) {
             Ok(payload) => payload,
             Err(error) => {
@@ -483,6 +633,83 @@ mod tests {
             }
             ContainerExecExecution::Defer => panic!("invalid payload deferred"),
         }
+    }
+
+    fn write_request(dir: &Path, op_id: &str, deadline_unix_ms: u64) {
+        let request = serde_json::json!({
+            "opId": op_id,
+            "execId": "cex_1",
+            "tenant": "tm_1",
+            "containerId": "ctr_1",
+            "command": {"type": "readFile", "path": "/etc/os-release"},
+            "timeoutMs": 5000,
+            "deadlineUnixMs": deadline_unix_ms,
+        });
+        std::fs::write(
+            dir.join(format!("{op_id}{REQUEST_SUFFIX}")),
+            serde_json::to_vec(&request).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn execute_sweeps_abandoned_expired_pairs_but_keeps_live_and_current() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = ContainerExecExecutor::new(root.path());
+        let dir = root.path().join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        let now = now_ms();
+        // Abandoned pair past its deadline plus the grace: swept.
+        write_request(&dir, "op-old", now - DEADLINE_GRACE_MS - 1);
+        std::fs::write(dir.join(format!("op-old{RESULT_SUFFIX}")), b"{}").unwrap();
+        // Deadline just passed, inside the grace: kept, so an op
+        // still pending later in this tick can consume its result.
+        write_request(&dir, "op-grace", now - 1);
+        std::fs::write(dir.join(format!("op-grace{RESULT_SUFFIX}")), b"{}").unwrap();
+        // Fresh pair with a future deadline: runner may still take it.
+        write_request(&dir, "op-fresh", now + 3_600_000);
+        std::fs::write(dir.join(format!("op-fresh{RESULT_SUFFIX}")), b"{}").unwrap();
+        // The current op's own expired-deadline request: exempt — its
+        // terminal path owns the files (execute returns Defer here
+        // because the request file merely exists).
+        write_request(&dir, "op1", now - 1);
+        // Fresh unpaired result + fresh unparsable request: kept.
+        std::fs::write(dir.join(format!("op-res{RESULT_SUFFIX}")), b"{}").unwrap();
+        std::fs::write(dir.join(format!("op-junk{REQUEST_SUFFIX}")), b"junk").unwrap();
+
+        assert!(matches!(
+            executor.execute(&op()).await,
+            ContainerExecExecution::Defer
+        ));
+        assert!(
+            !dir.join(format!("op-old{REQUEST_SUFFIX}")).exists(),
+            "expired abandoned request swept"
+        );
+        assert!(!dir.join(format!("op-old{RESULT_SUFFIX}")).exists());
+        assert!(dir.join(format!("op-fresh{REQUEST_SUFFIX}")).exists());
+        assert!(dir.join(format!("op-fresh{RESULT_SUFFIX}")).exists());
+        assert!(
+            dir.join(format!("op-grace{RESULT_SUFFIX}")).exists(),
+            "result inside the deadline grace is not swept under a pending op"
+        );
+        assert!(
+            dir.join(format!("op1{REQUEST_SUFFIX}")).exists(),
+            "current op is exempt from the sweep"
+        );
+        assert!(dir.join(format!("op-res{RESULT_SUFFIX}")).exists());
+        assert!(dir.join(format!("op-junk{REQUEST_SUFFIX}")).exists());
+
+        // Throttled: a second execute inside the interval does not
+        // re-sweep, even for a newly abandoned expired pair.
+        write_request(&dir, "op-old2", now - DEADLINE_GRACE_MS - 1);
+        assert!(matches!(
+            executor.execute(&op()).await,
+            ContainerExecExecution::Defer
+        ));
+        assert!(
+            dir.join(format!("op-old2{REQUEST_SUFFIX}")).exists(),
+            "sweep is throttled to once per interval"
+        );
     }
 
     #[test]

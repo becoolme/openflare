@@ -23,6 +23,10 @@ use thiserror::Error;
 pub const DEFAULT_WAKE_COOLDOWN: Duration = Duration::from_secs(30);
 /// Default maximum entries processed in one tick.
 pub const DEFAULT_MAX_PER_TICK: usize = 64;
+/// Default number of wake requests in flight at once. Bounded so one
+/// pod that accepts TCP but never answers cannot stall healthy pods
+/// queued behind it for a full transport timeout per entry.
+pub const DEFAULT_CONCURRENCY: usize = 8;
 
 /// Wake failure. `UnknownClass` is terminal: the serving generation does not
 /// declare the class, so retaining the index entry would retry forever.
@@ -161,6 +165,7 @@ pub struct AlarmWaker {
     index: Arc<AlarmIndex>,
     cooldown: Duration,
     max_per_tick: usize,
+    concurrency: usize,
     retry: Mutex<BTreeMap<Key, Retry>>,
 }
 
@@ -170,6 +175,7 @@ impl AlarmWaker {
             index,
             cooldown: DEFAULT_WAKE_COOLDOWN,
             max_per_tick: DEFAULT_MAX_PER_TICK,
+            concurrency: DEFAULT_CONCURRENCY,
             retry: Mutex::new(BTreeMap::new()),
         }
     }
@@ -181,6 +187,12 @@ impl AlarmWaker {
 
     pub fn with_max_per_tick(mut self, max: usize) -> Self {
         self.max_per_tick = max.max(1);
+        self
+    }
+
+    /// Bound on simultaneous wake requests (tests).
+    pub fn with_concurrency(mut self, concurrency: usize) -> Self {
+        self.concurrency = concurrency.max(1);
         self
     }
 
@@ -201,9 +213,16 @@ impl AlarmWaker {
         if due.is_empty() {
             return summary;
         }
-        let mut processed = 0usize;
+        // Phase 1 (sequential): classify due entries into cooling /
+        // unassigned / sendable, capped at `max_per_tick` sends.
+        struct WorkItem {
+            key: Key,
+            pod: String,
+            entry: AlarmEntry,
+        }
+        let mut work: Vec<WorkItem> = Vec::new();
         for entry in due {
-            if processed >= self.max_per_tick {
+            if work.len() >= self.max_per_tick {
                 break;
             }
             let key: Key = (
@@ -234,9 +253,28 @@ impl AlarmWaker {
                 );
                 continue;
             };
-            processed += 1;
-            summary.sent += 1;
-            let result = transport.wake(&pod, &entry).await;
+            work.push(WorkItem { key, pod, entry });
+        }
+        summary.sent = work.len();
+        // Phase 2 (bounded concurrency): dispatch with at most
+        // `concurrency` requests in flight, so a pod that accepts TCP
+        // but never answers burns one timeout slot — not a full
+        // timeout per queued entry while healthy pods wait behind it.
+        // The futures borrow `transport` and run to completion inside
+        // this tick; nothing is spawned detached.
+        use futures::stream::{self, StreamExt};
+        let results: Vec<(WorkItem, Result<(), AlarmWakeError>)> = stream::iter(work)
+            .map(|item: WorkItem| async move {
+                let result = transport.wake(&item.pod, &item.entry).await;
+                (item, result)
+            })
+            .buffer_unordered(self.concurrency)
+            .collect()
+            .await;
+        // Phase 3 (sequential): fold results into the retry ledger and
+        // summary in completion order.
+        for (item, result) in results {
+            let WorkItem { key, entry, .. } = item;
             let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
             let failures = retry.get(&key).map_or(0, |r| r.failures);
             match result {
@@ -421,6 +459,57 @@ mod tests {
         seed(&index, Some(10_000));
         let s = waker.tick(&assignments(), &t, now, 200).await;
         assert_eq!(s.due, 0);
+    }
+
+    #[tokio::test]
+    async fn wakes_dispatch_concurrently_not_serially_behind_a_slow_pod() {
+        // Two due entries whose transport calls rendezvous on a barrier:
+        // dispatched serially, the first call would wait out the
+        // barrier timeout and fail; dispatched concurrently both
+        // arrive and succeed.
+        let index = Arc::new(AlarmIndex::open(None));
+        index
+            .observe_class(
+                &class(),
+                &[
+                    AlarmObservation {
+                        object_id: "a".repeat(64),
+                        at_ms: Some(100),
+                        known: true,
+                    },
+                    AlarmObservation {
+                        object_id: "b".repeat(64),
+                        at_ms: Some(100),
+                        known: true,
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+        struct Rendezvous {
+            barrier: tokio::sync::Barrier,
+            calls: AtomicUsize,
+        }
+        #[async_trait]
+        impl AlarmWakeTransport for Rendezvous {
+            async fn wake(&self, _pod: &str, _entry: &AlarmEntry) -> Result<(), AlarmWakeError> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                match tokio::time::timeout(Duration::from_secs(3), self.barrier.wait()).await {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(AlarmWakeError::other(
+                        "barrier timeout: wakes were not concurrent",
+                    )),
+                }
+            }
+        }
+        let t = Rendezvous {
+            barrier: tokio::sync::Barrier::new(2),
+            calls: AtomicUsize::new(0),
+        };
+        let waker = AlarmWaker::new(index.clone());
+        let s = waker.tick(&assignments(), &t, Instant::now(), 100).await;
+        assert_eq!((s.due, s.sent, s.ok, s.failed), (2, 2, 2, 0));
+        assert_eq!(t.calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
