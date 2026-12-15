@@ -3,12 +3,13 @@
 
 use of_objstore::{FsStore, MemoryStore, ObjectStore, StoreError};
 use of_sql::clock::{Clock, SystemClock, TestClock};
-use of_sql::engine::{EngineError, EngineRegistry, ResultsFormat, SqlStmt, TxnCtx};
+use of_sql::engine::{
+    EngineError, EngineRegistry, ResultsFormat, SqlStmt, TxnCtx,
+    ORPHAN_GC_MAX_DATABASES_PER_ROUND,
+};
 use of_sql::paths::queue_root_for;
 use of_sql::paths::ResourceKind::{self, D1};
-use of_sql::persist::{
-    EpochSpan, Manifest, PersistConfig, Persister, ORPHAN_GC_MAX_DATABASES_PER_ROUND,
-};
+use of_sql::persist::{EpochSpan, Manifest, PersistConfig, Persister};
 use of_sql::seg;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -2506,37 +2507,72 @@ fn queued_orphan_gc_database_cap_preserves_fifo_order() {
     let tmp = tempfile::tempdir().unwrap();
     let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
     let p = orphan_gc_test_persister(store.clone(), tmp.path().join("db"), D1);
-    let first = orphan_gc_db_id(1);
-    let failing = orphan_gc_db_id(2);
-    let deferred = orphan_gc_db_id(3);
-    for id in [&first, &failing, &deferred] {
+    let retrying = orphan_gc_db_id(1);
+    let waiting_a = orphan_gc_db_id(2);
+    let waiting_b = orphan_gc_db_id(3);
+    for id in [&retrying, &waiting_a, &waiting_b] {
         put_orphan_gc_manifest(&store, D1, id);
     }
-    let orphan_key = seg::seg_key(D1, &failing, 9, 1);
+    let orphan_key = seg::seg_key(D1, &retrying, 9, 1);
     of_objstore::block_on_store(store.put(&orphan_key, b"x")).unwrap();
 
-    for id in [&first, &failing, &deferred] {
+    for id in [&retrying, &waiting_a, &waiting_b] {
         p.schedule_orphan_gc(id);
     }
     store.inject_delete_failures(vec![StoreError::unavailable(true, "injected")]);
-    let rep = p.gc_pending_orphans(2);
-    assert_eq!(rep.databases, 2);
+    let rep = p.gc_pending_orphans(1);
+    assert_eq!(rep.databases, 1);
     assert_eq!(rep.deleted, 0);
     assert_eq!(rep.failed, 1);
-    assert_eq!(rep.requeued, 2);
+    assert_eq!(rep.requeued, 3);
 
     let rep2 = p.gc_pending_orphans(1);
     assert_eq!(rep2.databases, 1);
     assert_eq!(rep2.deleted, 0);
     assert_eq!(rep2.failed, 0);
-    assert_eq!(rep2.requeued, 1);
+    assert_eq!(rep2.requeued, 2);
     assert!(store.keys().iter().any(|k| *k == orphan_key));
 
     let rep3 = p.gc_pending_orphans(1);
     assert_eq!(rep3.databases, 1);
-    assert_eq!(rep3.deleted, 1);
+    assert_eq!(rep3.deleted, 0);
     assert_eq!(rep3.failed, 0);
-    assert_eq!(rep3.requeued, 0);
+    assert_eq!(rep3.requeued, 1);
+    assert!(store.keys().iter().any(|k| *k == orphan_key));
+
+    let rep4 = p.gc_pending_orphans(1);
+    assert_eq!(rep4.databases, 1);
+    assert_eq!(rep4.deleted, 1);
+    assert_eq!(rep4.failed, 0);
+    assert_eq!(rep4.requeued, 0);
+    assert!(!store.keys().iter().any(|k| *k == orphan_key));
+}
+
+#[test]
+fn queued_orphan_gc_manifest_reads_consume_the_database_cap() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store: Arc<MemoryStore> = Arc::new(MemoryStore::new());
+    let p = orphan_gc_test_persister(store.clone(), tmp.path().join("db"), D1);
+    let missing: Vec<String> = (20..23).map(orphan_gc_db_id).collect();
+    let valid = orphan_gc_db_id(23);
+    put_orphan_gc_manifest(&store, D1, &valid);
+    let orphan_key = seg::seg_key(D1, &valid, 9, 1);
+    of_objstore::block_on_store(store.put(&orphan_key, b"x")).unwrap();
+
+    for id in &missing {
+        p.schedule_orphan_gc(id);
+    }
+    p.schedule_orphan_gc(&valid);
+    let rep = p.gc_pending_orphans(3);
+    assert_eq!(rep.databases, 3);
+    assert_eq!(rep.deleted, 0);
+    assert_eq!(rep.requeued, 1);
+    assert!(store.keys().iter().any(|k| *k == orphan_key));
+
+    let rep2 = p.gc_pending_orphans(1);
+    assert_eq!(rep2.databases, 1);
+    assert_eq!(rep2.deleted, 1);
+    assert_eq!(rep2.requeued, 0);
     assert!(!store.keys().iter().any(|k| *k == orphan_key));
 }
 

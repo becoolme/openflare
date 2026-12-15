@@ -304,11 +304,6 @@ pub const MAX_GC_PASSES_PER_ROUND: usize = 64;
 /// not saturate the object store with listing/deleting calls.
 pub const GC_PASS_PAUSE: std::time::Duration = std::time::Duration::from_millis(25);
 
-/// Issue #848: maximum number of queued databases examined in one orphan-GC
-/// round across every resource kind. Per-database passes are already bounded
-/// by [`MAX_GC_PASSES_PER_ROUND`], so this cap bounds the whole round.
-pub const ORPHAN_GC_MAX_DATABASES_PER_ROUND: usize = 32;
-
 /// How many baseline snapshots GC keeps (the newest N). More than one lets a reader/follower that
 /// is one checkpoint behind continue with the segment chain instead of a full re-bootstrap.
 /// This is bounded retention, not PITR: GC still deletes everything older than the window.

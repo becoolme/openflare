@@ -3394,6 +3394,11 @@ pub const GC_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 /// are reclaimed continuously instead of accumulating for the process lifetime.
 pub const ORPHAN_GC_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Issue #848: maximum number of queued databases examined in one orphan-GC
+/// round across every resource kind. Per-database passes are already bounded
+/// by [`crate::persist::MAX_GC_PASSES_PER_ROUND`], so this cap bounds the whole round.
+pub const ORPHAN_GC_MAX_DATABASES_PER_ROUND: usize = 32;
+
 /// RV-R53.3: counters from one bounded GC pass.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct TombstoneGcReport {
@@ -4166,8 +4171,8 @@ impl EngineRegistry {
     ///
     /// Checkpoints only queue database ids; this round reads each current manifest
     /// and runs the bounded, rate-limited pass loop off the writer lock. At most
-    /// [`crate::persist::ORPHAN_GC_MAX_DATABASES_PER_ROUND`] queued databases are
-    /// examined across all kinds; the rest stay queued for later rounds. The
+    /// [`ORPHAN_GC_MAX_DATABASES_PER_ROUND`] queued databases are examined
+    /// across all kinds; the rest stay queued for later rounds. The
     /// starting kind rotates so a busy kind cannot starve the other kinds of the
     /// shared budget.
     pub fn gc_orphans_round(&self) -> crate::persist::OrphanGcRoundReport {
@@ -4181,7 +4186,7 @@ impl EngineRegistry {
             crate::paths::ResourceKind::K2,
         ];
         let start = self.orphan_gc_cursor.fetch_add(1, Ordering::Relaxed) % KINDS.len();
-        let mut remaining = crate::persist::ORPHAN_GC_MAX_DATABASES_PER_ROUND;
+        let mut remaining = ORPHAN_GC_MAX_DATABASES_PER_ROUND;
         for offset in 0..KINDS.len() {
             let kind = KINDS[(start + offset) % KINDS.len()];
             let rep = pair.for_kind(kind).gc_pending_orphans(remaining);
