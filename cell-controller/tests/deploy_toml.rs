@@ -1,7 +1,7 @@
 //! H1-r1: deployment TOMLs must load through `prod::load_config` —
-//! the exact entry the binary uses (snake_case, deny_unknown_fields,
-//! semantic checks: absolute dirs, loopback readyz, 0700 pod dirs,
-//! trusted-key decode).
+//! the exact entry the binary uses (snake_case, forward-compatible
+//! top-level keys, existing nested-table validation, semantic checks:
+//! absolute dirs, loopback readyz, 0700 pod dirs, trusted-key decode).
 #[path = "../../test-support/deploy_tomls.rs"]
 mod deploy_tomls;
 #[path = "../../test-support/example_trusted_keys.rs"]
