@@ -23,6 +23,11 @@
 //!   name an arbitrary prefix.
 
 use crate::error::ProviderError;
+use std::io::Read;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// One bounded purge pass's outcome.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,6 +79,258 @@ pub fn valid_purge_tenant(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// Sidecar paths coordinating writers and purge passes for one
+/// purged directory across processes. Tenant writes run in the
+/// provider process while `STORAGE_PURGE` runs in the
+/// cell-controller process, so an in-process gate alone cannot fence
+/// a writer in the other process from recreating a directory a
+/// purge has just removed (issue #593, residual gap). The sidecars
+/// are siblings of the purged directory — never inside it — so a
+/// purge removing the directory cannot delete the very state that
+/// fences late writers.
+///
+/// - The lock file is flocked: writers hold a shared lock for the
+///   whole write, a purge pass holds the exclusive lock while it
+///   deletes. The lock file is never unlinked or renamed, so its
+///   inode — and therefore the flock domain — stays stable. (flock
+///   does not exclude separate opens within one process on
+///   macOS/BSD, which is why the fs backends keep their in-process
+///   gates layered on top; across processes flock excludes on both
+///   Linux and BSD.)
+/// - The generation file holds a decimal counter bumped atomically
+///   (tmp + rename, via `atomic_write`) only by a purge pass that
+///   completed, while it holds the exclusive lock. A writer
+///   snapshots the counter before taking the shared lock and
+///   re-checks it under the lock: a writer descheduled across a
+///   whole completed purge sees a newer counter and is refused
+///   instead of landing after `complete` was reported. Lockless
+///   snapshots only ever observe a whole old or whole new counter
+///   because the update is a rename, never an in-place rewrite.
+#[derive(Debug, Clone)]
+pub(crate) struct PurgeLockPaths {
+    lock: PathBuf,
+    generation: PathBuf,
+}
+
+/// `.` + segment + suffix, hash-rendered when a long segment would
+/// overflow a file name (same contract as the socket-file naming in
+/// `of-securefs`): the mapping stays deterministic across processes
+/// and versions, so every participant derives the same sidecars.
+fn purge_sidecar_name(segment: &std::ffi::OsStr, suffix: &str) -> String {
+    let segment = segment.to_string_lossy();
+    if segment.len() + suffix.len() < 255 {
+        format!(".{segment}{suffix}")
+    } else {
+        use sha2::Digest;
+        let digest = sha2::Sha256::digest(segment.as_bytes());
+        format!(".h{}{suffix}", hex::encode(&digest[..16]))
+    }
+}
+
+/// Sidecar paths for `dir` (a bucket or namespace directory): both
+/// live in `dir`'s parent, keyed by `dir`'s final segment.
+pub(crate) fn purge_lock_paths(dir: &Path) -> PurgeLockPaths {
+    let parent = dir
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let segment = dir.file_name().unwrap_or_default();
+    PurgeLockPaths {
+        lock: parent.join(purge_sidecar_name(segment, ".purge-lock")),
+        generation: parent.join(purge_sidecar_name(segment, ".purge-gen")),
+    }
+}
+
+/// Read the purge generation counter without taking any lock.
+/// A missing file means no purge pass has completed yet (`0`).
+/// Corrupt content fails closed instead of reading as some
+/// generation a stale writer could match by accident.
+fn read_generation_at(path: &Path) -> std::io::Result<u64> {
+    let mut file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.by_ref().take(65).read_to_end(&mut bytes)?;
+    if bytes.len() > 64 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "purge generation file is oversized",
+        ));
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    text.trim()
+        .parse::<u64>()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
+/// Lockless generation snapshot a writer takes before trying to
+/// register as an active writer (see [`PurgeLockPaths`]).
+pub(crate) fn snapshot_purge_generation(paths: &PurgeLockPaths) -> std::io::Result<u64> {
+    read_generation_at(&paths.generation)
+}
+
+/// Why a shared writer guard could not be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PurgeLockError {
+    /// A purge pass owns the directory (exclusive lock held), or a
+    /// purge completed since the caller's generation snapshot — the
+    /// caller is a stale writer and must be refused, retryable once
+    /// it re-snapshots against the new incarnation.
+    Blocked,
+    /// Lock-file or generation IO failed; details stay local like
+    /// the backends' other unavailable-error mappings.
+    Io,
+}
+
+impl From<std::io::Error> for PurgeLockError {
+    fn from(_error: std::io::Error) -> Self {
+        PurgeLockError::Io
+    }
+}
+
+fn ensure_lock_parent(parent: &Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(parent) {
+        Ok(meta) if meta.is_dir() => Ok(()),
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "purge lock parent is not a directory",
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Created only when missing: an existing parent keeps
+            // whatever mode its creator chose (the fs backends
+            // validate/create the data directories themselves),
+            // while a fresh parent chain is owner-only from birth.
+            of_securefs::ensure_secure_dir(parent)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        ensure_lock_parent(parent)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "purge lock path is not a regular file",
+        ));
+    }
+    if meta.permissions().mode() & 0o777 != 0o600 {
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+/// One non-blocking flock attempt. `Ok(false)` means a peer process
+/// holds a conflicting lock.
+fn try_flock(file: &std::fs::File, operation: libc::c_int) -> std::io::Result<bool> {
+    loop {
+        // SAFETY: flock(2) only requires an fd open on the lock file;
+        // `file` is a live owned descriptor for this call.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), operation) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(code) if code == libc::EINTR => continue,
+            Some(code) if code == libc::EWOULDBLOCK => return Ok(false),
+            _ => return Err(error),
+        }
+    }
+}
+
+/// A registered cross-process writer: holds the shared flock on the
+/// lock file until dropped (the kernel releases it if the process
+/// dies, so a crashed writer cannot wedge a later purge).
+#[derive(Debug)]
+pub(crate) struct SharedPurgeGuard {
+    _lock_file: std::fs::File,
+}
+
+/// Take the shared writer lock for `paths`, refusing when a purge
+/// pass owns the directory or when `snapshot` predates a completed
+/// purge (the caller was descheduled across the whole pass).
+pub(crate) fn acquire_shared_purge_guard(
+    paths: &PurgeLockPaths,
+    snapshot: u64,
+) -> Result<SharedPurgeGuard, PurgeLockError> {
+    let lock_file = open_lock_file(&paths.lock)?;
+    if !try_flock(&lock_file, libc::LOCK_SH | libc::LOCK_NB)? {
+        return Err(PurgeLockError::Blocked);
+    }
+    // Re-check under the lock: no purge pass can be completing now
+    // (it needs the exclusive lock), so the counter is stable.
+    if read_generation_at(&paths.generation)? != snapshot {
+        return Err(PurgeLockError::Blocked);
+    }
+    Ok(SharedPurgeGuard {
+        _lock_file: lock_file,
+    })
+}
+
+/// A purge pass's exclusive lock for `paths`, held while it deletes
+/// and — on completion — bumps the generation so stale writers
+/// snapshot-fenced by [`snapshot_purge_generation`] stay refused.
+#[derive(Debug)]
+pub(crate) struct ExclusivePurgeGuard {
+    _lock_file: std::fs::File,
+    generation_path: PathBuf,
+}
+
+impl ExclusivePurgeGuard {
+    /// Atomically advance the generation counter. Runs while the
+    /// exclusive lock is held; rename-based, so lockless snapshots
+    /// see the whole old or whole new value.
+    pub(crate) fn bump_generation(&self) -> std::io::Result<u64> {
+        let next = read_generation_at(&self.generation_path)?.wrapping_add(1);
+        of_securefs::atomic_write(&self.generation_path, format!("{next}\n").as_bytes(), 0o600)?;
+        Ok(next)
+    }
+}
+
+/// Poll for the exclusive lock until `deadline`. `Ok(None)` means
+/// writers in other processes were still active when the budget
+/// ran out: the caller reports an incomplete pass (never a false
+/// `complete`) and a later pass can claim the lock instead.
+pub(crate) fn acquire_exclusive_purge_guard(
+    paths: &PurgeLockPaths,
+    deadline: Instant,
+) -> std::io::Result<Option<ExclusivePurgeGuard>> {
+    let lock_file = open_lock_file(&paths.lock)?;
+    let mut poll = Duration::from_millis(5);
+    loop {
+        if try_flock(&lock_file, libc::LOCK_EX | libc::LOCK_NB)? {
+            return Ok(Some(ExclusivePurgeGuard {
+                _lock_file: lock_file,
+                generation_path: paths.generation.clone(),
+            }));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(poll.min(deadline - now));
+        poll = (poll * 2).min(Duration::from_millis(50));
+    }
 }
 
 /// Bounded filesystem-directory purge — the shared pass behind the
@@ -245,6 +502,82 @@ mod tests {
         assert!(out.complete);
         assert!(keep.exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The cross-process generation fence (issue #593): a writer
+    /// whose snapshot predates a completed purge pass must be
+    /// refused when it finally takes the shared lock, while a
+    /// writer snapshotting after the pass proceeds. Sequential
+    /// here (no concurrent flock contention, which the provider
+    /// child-process tests exercise): release the exclusive lock
+    /// first, then prove the stale snapshot alone fences.
+    #[test]
+    fn purge_generation_fences_stale_writer_snapshots() {
+        let base = std::env::temp_dir().join(format!(
+            "purge-gen-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7().simple()
+        ));
+        let dir = base.join("bucket");
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = purge_lock_paths(&dir);
+        // Sidecars are siblings of the purged directory, never
+        // inside it: deleting `dir` must not delete the fence.
+        assert_eq!(paths.lock.parent(), Some(base.as_path()));
+        assert_eq!(paths.generation.parent(), Some(base.as_path()));
+        assert!(!paths.lock.starts_with(&dir));
+
+        assert_eq!(snapshot_purge_generation(&paths).unwrap(), 0);
+        let stale = snapshot_purge_generation(&paths).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let exclusive = acquire_exclusive_purge_guard(&paths, deadline)
+            .unwrap()
+            .expect("uncontended exclusive lock");
+        assert_eq!(exclusive.bump_generation().unwrap(), 1);
+        drop(exclusive);
+
+        let denied = acquire_shared_purge_guard(&paths, stale).unwrap_err();
+        assert!(
+            matches!(denied, PurgeLockError::Blocked),
+            "stale snapshot must be refused, got {denied:?}"
+        );
+        let fresh = snapshot_purge_generation(&paths).unwrap();
+        assert_eq!(fresh, 1);
+        drop(acquire_shared_purge_guard(&paths, fresh).unwrap());
+
+        // A second completed pass advances the counter again.
+        let exclusive = acquire_exclusive_purge_guard(&paths, deadline)
+            .unwrap()
+            .expect("uncontended exclusive lock");
+        assert_eq!(exclusive.bump_generation().unwrap(), 2);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn purge_sidecar_names_stay_within_name_limits() {
+        let long = "b".repeat(300);
+        let dir = Path::new("/root/tenant").join(&long);
+        let paths = purge_lock_paths(&dir);
+        for sidecar in [&paths.lock, &paths.generation] {
+            let name = sidecar.file_name().unwrap().to_string_lossy();
+            assert!(name.len() <= 255, "sidecar name too long: {name}");
+            assert!(name.starts_with('.'), "sidecar must be hidden: {name}");
+        }
+        // Deterministic across calls: every process derives the
+        // same hash-rendered names for the same segment.
+        let again = purge_lock_paths(&dir);
+        assert_eq!(paths.lock, again.lock);
+        assert_eq!(paths.generation, again.generation);
+        // Short segments keep the readable rendering.
+        let short = purge_lock_paths(Path::new("/root/tenant/bucket"));
+        assert_eq!(
+            short.lock.file_name().unwrap().to_string_lossy(),
+            ".bucket.purge-lock"
+        );
+        assert_eq!(
+            short.generation.file_name().unwrap().to_string_lossy(),
+            ".bucket.purge-gen"
+        );
     }
 
     #[test]

@@ -205,6 +205,66 @@ fn open_entry_head(
     Ok(Some((f, key, metadata, expires, declared)))
 }
 
+/// Per-namespace in-process writer/purge gate (issue #593): the
+/// fs KV backend had no gate at all, so a namespace purge could
+/// report complete while a concurrent `put` recreated the
+/// namespace directory. Writers register before their first
+/// filesystem write under the namespace directory and hold the
+/// registration until the write commits; a purge claims the gate,
+/// waits for registrations to drain, then deletes. Layered under
+/// the cross-process flock + generation guard in
+/// [`crate::purge`], which fences writers in the provider process
+/// from a purge running in the cell-controller process (and vice
+/// versa): flock merges per process on macOS/BSD, so neither layer
+/// alone covers both same-process and cross-process racing.
+#[derive(Debug)]
+struct NsWriteGate {
+    state: std::sync::Mutex<NsGateState>,
+    drained: std::sync::Condvar,
+}
+
+#[derive(Debug)]
+struct NsGateState {
+    active_writers: usize,
+    purging: bool,
+}
+
+impl NsWriteGate {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(NsGateState {
+                active_writers: 0,
+                purging: false,
+            }),
+            drained: std::sync::Condvar::new(),
+        }
+    }
+}
+
+/// One registered namespace writer. Holds no lock while alive —
+/// only the registration — so it can move into the write's
+/// `spawn_blocking` closure without blocking the purge drain.
+struct NsWriteGuard {
+    gate: std::sync::Arc<NsWriteGate>,
+}
+
+impl Drop for NsWriteGuard {
+    fn drop(&mut self) {
+        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_writers = state.active_writers.saturating_sub(1);
+        if state.active_writers == 0 {
+            self.gate.drained.notify_all();
+        }
+    }
+}
+
+/// How long a bounded purge pass waits for in-flight writers
+/// (in-process drain, then the cross-process exclusive flock)
+/// before reporting incomplete. A `put` is one entry write plus
+/// one index transaction, so writers that are merely busy drain
+/// far inside this budget; a later pass retries after a timeout.
+const PURGE_WRITER_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Local-filesystem KV backend (standalone mode).
 #[derive(Debug)]
 pub struct FsKvProvider {
@@ -213,6 +273,11 @@ pub struct FsKvProvider {
     /// only while a large directory scan is mid-cycle; completed and
     /// deleted namespaces are dropped by `sweep_expired`.
     orphan_scans: std::sync::Mutex<std::collections::HashMap<PathBuf, OrphanScan>>,
+    /// Per-namespace writer/purge gates (issue #593), keyed by
+    /// namespace directory. Entries are dropped by
+    /// `purge_namespace` once idle so the map does not grow per
+    /// namespace ever seen.
+    ns_gates: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<NsWriteGate>>>,
 }
 
 impl FsKvProvider {
@@ -222,7 +287,48 @@ impl FsKvProvider {
         Ok(Self {
             root,
             orphan_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ns_gates: std::sync::Mutex::new(std::collections::HashMap::new()),
         })
+    }
+
+    fn ns_gate(&self, dir: &Path) -> std::sync::Arc<NsWriteGate> {
+        let mut map = self.ns_gates.lock().unwrap_or_else(|e| e.into_inner());
+        map.entry(dir.to_path_buf())
+            .or_insert_with(|| std::sync::Arc::new(NsWriteGate::new()))
+            .clone()
+    }
+
+    /// Register one writer for `dir` — call before the first
+    /// filesystem write under the namespace directory. Refused
+    /// with `KvBusy` while a purge pass owns the namespace.
+    fn begin_ns_write(&self, dir: &Path) -> Result<NsWriteGuard, ProviderError> {
+        let gate = self.ns_gate(dir);
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.purging {
+            return Err(ProviderError::KvBusy);
+        }
+        state.active_writers = state.active_writers.saturating_add(1);
+        drop(state);
+        Ok(NsWriteGuard { gate })
+    }
+
+    /// Drop the namespace-gate map entry iff it is idle (same
+    /// discipline as the R2 bucket gates): removing an idle entry
+    /// can never split mutual exclusion, because a later writer
+    /// re-creates a fresh gate and no holder exists in between.
+    fn drop_ns_gate_if_idle(&self, dir: &Path) {
+        let mut map = self.ns_gates.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(gate) = map.get(dir) else {
+            return;
+        };
+        if std::sync::Arc::strong_count(gate) != 1 {
+            return;
+        }
+        let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.active_writers == 0 && !state.purging {
+            drop(state);
+            map.remove(dir);
+        }
     }
 }
 
@@ -275,10 +381,18 @@ impl KvProvider for FsKvProvider {
             return Err(ProviderError::KvBusy);
         }
         let dir = ns_dir(&self.root, ctx);
+        // Issue #593: register before the directory is (re)created —
+        // a purge that starts after this waits for this put to
+        // drain; a put arriving during a purge is refused here.
+        let write_guard = self.begin_ns_write(&dir)?;
         let key = key.to_vec();
         let value = value.to_vec();
         let options = options.clone();
-        blocking(move || put_blocking(&dir, &key, &value, &options, Some(deadline))).await
+        blocking(move || {
+            let _write_guard = write_guard;
+            put_blocking(&dir, &key, &value, &options, Some(deadline))
+        })
+        .await
     }
 
     async fn delete(&self, ctx: &BindingContext, key: &[u8]) -> Result<(), ProviderError> {
@@ -378,6 +492,20 @@ fn put_blocking(
     if deadline.is_some_and(|deadline| deadline <= tokio::time::Instant::now()) {
         return Err(ProviderError::KvBusy);
     }
+    // Issue #593: cross-process writer registration. A purge in
+    // another process (the cell-controller) holds the exclusive
+    // flock while it deletes; this put takes the shared flock for
+    // the whole write and refuses — before recreating the
+    // namespace directory — when a purge owns the namespace or
+    // completed since the generation snapshot.
+    let lock_paths = crate::purge::purge_lock_paths(dir);
+    let snapshot = crate::purge::snapshot_purge_generation(&lock_paths)
+        .map_err(|_| ProviderError::KvUnavailable)?;
+    let _fs_guard =
+        crate::purge::acquire_shared_purge_guard(&lock_paths, snapshot).map_err(|e| match e {
+            crate::purge::PurgeLockError::Blocked => ProviderError::KvBusy,
+            crate::purge::PurgeLockError::Io => ProviderError::KvUnavailable,
+        })?;
     of_securefs::ensure_secure_dir(dir).map_err(|_| ProviderError::KvUnavailable)?;
     let path = entry_path(dir, key);
     let entry = KvEntry {
@@ -824,10 +952,15 @@ impl super::KvDataBackend for FsKvProvider {
         options: &KvPutOptions,
     ) -> Result<(), ProviderError> {
         let dir = ns_dir_for(&self.root, tenant_id, namespace_id);
+        let write_guard = self.begin_ns_write(&dir)?;
         let key = key.to_vec();
         let value = value.to_vec();
         let options = options.clone();
-        blocking(move || put_blocking(&dir, &key, &value, &options, None)).await
+        blocking(move || {
+            let _write_guard = write_guard;
+            put_blocking(&dir, &key, &value, &options, None)
+        })
+        .await
     }
 
     async fn data_delete(
@@ -859,12 +992,123 @@ impl super::KvDataBackend for FsKvProvider {
     }
 }
 
+/// Release a purge claim on `gate` and wake any queued pass.
+fn release_ns_purge(gate: &NsWriteGate) {
+    let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.purging = false;
+    gate.drained.notify_all();
+}
+
+/// One bounded purge pass for `dir` under the namespace gate
+/// (issue #593): wait for writers registered in this process to
+/// drain, then take the cross-process exclusive flock (writers in
+/// the other process finish first), delete under both claims, and
+/// bump the on-disk generation iff the pass completes. A pass
+/// that cannot drain or lock within [`PURGE_WRITER_WAIT`] reports
+/// incomplete with nothing deleted, like the R2 purge.
+fn purge_namespace_block(
+    dir: &Path,
+    gate: &NsWriteGate,
+    max_files: usize,
+) -> Result<crate::purge::PurgeOutcome, ProviderError> {
+    let incomplete = || {
+        Ok(crate::purge::PurgeOutcome {
+            deleted: 0,
+            complete: false,
+        })
+    };
+    let deadline = std::time::Instant::now() + PURGE_WRITER_WAIT;
+    {
+        let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+        let queue_expired = loop {
+            if !state.purging {
+                break false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break true;
+            }
+            let (next, waited) = gate
+                .drained
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if waited.timed_out() && state.purging {
+                break true;
+            }
+        };
+        if queue_expired {
+            return incomplete();
+        }
+        state.purging = true;
+        let drain_expired = loop {
+            if state.active_writers == 0 {
+                break false;
+            }
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                break true;
+            }
+            let (next, waited) = gate
+                .drained
+                .wait_timeout(state, deadline - now)
+                .unwrap_or_else(|e| e.into_inner());
+            state = next;
+            if waited.timed_out() && state.active_writers > 0 {
+                break true;
+            }
+        };
+        if drain_expired {
+            state.purging = false;
+            gate.drained.notify_all();
+            return incomplete();
+        }
+    }
+    let lock_paths = crate::purge::purge_lock_paths(dir);
+    let fs_guard = match crate::purge::acquire_exclusive_purge_guard(&lock_paths, deadline) {
+        Ok(Some(guard)) => guard,
+        Ok(None) => {
+            release_ns_purge(gate);
+            return incomplete();
+        }
+        Err(_) => {
+            release_ns_purge(gate);
+            return Err(ProviderError::KvUnavailable);
+        }
+    };
+    let mut outcome = crate::purge::purge_dir_bounded_block(dir, max_files);
+    if matches!(
+        outcome,
+        Ok(crate::purge::PurgeOutcome { complete: true, .. })
+    ) && fs_guard.bump_generation().is_err()
+    {
+        // The on-disk fence could not be advanced: downgrade to
+        // incomplete so the next pass re-confirms and retries the
+        // bump instead of letting a stale writer land afterwards.
+        if let Ok(done) = outcome {
+            outcome = Ok(crate::purge::PurgeOutcome {
+                deleted: done.deleted,
+                complete: false,
+            });
+        }
+    }
+    release_ns_purge(gate);
+    drop(fs_guard);
+    outcome
+}
+
 impl FsKvProvider {
     /// RV-R70: bounded purge of the namespace directory
     /// `<root>/<enc(t)>/<enc(ns)>/` — entries are removed in
     /// `max_files`-bounded passes; the directory itself is removed on
     /// the clean pass. `complete` means the directory is GONE —
     /// never a budget cut.
+    ///
+    /// Issue #593: the pass runs under the namespace write gate
+    /// plus the cross-process flock and generation fence, so a
+    /// concurrent `put` in this or another process either drains
+    /// before the deletions (and is removed by them) or is refused
+    /// before it can recreate the directory.
     pub async fn purge_namespace(
         &self,
         tenant_id: &str,
@@ -881,7 +1125,11 @@ impl FsKvProvider {
             .root
             .join(of_securefs::segment_encode(tenant_id))
             .join(of_securefs::segment_encode(namespace_id));
-        crate::purge::purge_dir_bounded(&dir, max_files).await
+        let gate = self.ns_gate(&dir);
+        let purge_dir = dir.clone();
+        let outcome = blocking(move || purge_namespace_block(&purge_dir, &gate, max_files)).await;
+        self.drop_ns_gate_if_idle(&dir);
+        outcome
     }
 }
 
@@ -1183,5 +1431,172 @@ mod tests {
             "the still-expired entry file must be unlinked"
         );
         assert!(list_keys(&dir, b"").is_empty());
+    }
+
+    /// Issue #593: a namespace purge must not report complete while
+    /// a writer registered before the purge is still in flight,
+    /// and writers arriving during the purge are refused before
+    /// they recreate the namespace directory.
+    #[test]
+    fn purge_waits_for_registered_writer_and_refuses_new_writers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kv");
+        let provider = FsKvProvider::new(root.clone()).unwrap();
+        let dir = root
+            .join(of_securefs::segment_encode("t1"))
+            .join(of_securefs::segment_encode("ofkv_t_ns"));
+        of_securefs::ensure_secure_dir(&dir).unwrap();
+        std::fs::write(entry_path(&dir, b"kept"), b"v").unwrap();
+
+        let held = provider.begin_ns_write(&dir).unwrap();
+        let gate = provider.ns_gate(&dir);
+        let purge_gate = gate.clone();
+        let purge_dir = dir.clone();
+        let purge = std::thread::spawn(move || purge_namespace_block(&purge_dir, &purge_gate, 100));
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if gate.state.lock().unwrap_or_else(|e| e.into_inner()).purging {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "purge never claimed the namespace gate"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!purge.is_finished(), "purge must wait for the writer");
+        assert!(matches!(
+            provider.begin_ns_write(&dir),
+            Err(ProviderError::KvBusy)
+        ));
+
+        drop(held);
+        let outcome = purge.join().unwrap().unwrap();
+        assert!(outcome.complete);
+        assert!(
+            !dir.exists(),
+            "purge complete must mean the namespace is gone"
+        );
+
+        // A put starting after the purge is a fresh incarnation.
+        put_blocking(&dir, b"after", b"v", &KvPutOptions::default(), None).unwrap();
+        assert_eq!(get_blocking(&dir, b"after").unwrap().unwrap().value, b"v");
+    }
+
+    /// Child-process half of
+    /// [`tests::purge_waits_for_writer_in_another_process`]: when
+    /// `OF593_KV_NS` is set, this process holds a shared
+    /// cross-process writer guard for the namespace directory,
+    /// signals readiness, and drops it when the release file
+    /// appears. Without the env vars it returns immediately.
+    #[test]
+    fn cross_process_writer_helper() {
+        let Ok(ns_dir) = std::env::var("OF593_KV_NS") else {
+            return;
+        };
+        let ready = std::env::var("OF593_KV_READY").unwrap();
+        let release = std::env::var("OF593_KV_RELEASE").unwrap();
+        let paths = crate::purge::purge_lock_paths(std::path::Path::new(&ns_dir));
+        let snapshot = crate::purge::snapshot_purge_generation(&paths).unwrap();
+        let held = crate::purge::acquire_shared_purge_guard(&paths, snapshot)
+            .unwrap_or_else(|e| panic!("helper writer guard refused: {e:?}"));
+        std::fs::write(&ready, b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !std::path::Path::new(&release).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper release timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(held);
+    }
+
+    /// Issue #593, cross-process: tenant writes run in the
+    /// provider process while namespace purge passes run in the
+    /// cell-controller process, each with its own provider
+    /// instance over the same root. A purge must wait for a
+    /// writer holding the shared flock in a real child process
+    /// instead of deleting the namespace under it; without the
+    /// cross-process guard it completes immediately.
+    #[test]
+    fn purge_waits_for_writer_in_another_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("kv");
+        let provider = FsKvProvider::new(root.clone()).unwrap();
+        let dir = root
+            .join(of_securefs::segment_encode("t1"))
+            .join(of_securefs::segment_encode("ofkv_t_ns"));
+        of_securefs::ensure_secure_dir(&dir).unwrap();
+        std::fs::write(entry_path(&dir, b"kept"), b"v").unwrap();
+        let ready = tmp.path().join("ready");
+        let release = tmp.path().join("release");
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "kv::fs::tests::cross_process_writer_helper",
+                "--nocapture",
+            ])
+            .env("OF593_KV_NS", &dir)
+            .env("OF593_KV_READY", &ready)
+            .env("OF593_KV_RELEASE", &release)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if ready.exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("writer helper exited early with {status}");
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer helper never signalled readiness"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let gate = provider.ns_gate(&dir);
+        let purge_dir = dir.clone();
+        let purge = std::thread::spawn(move || purge_namespace_block(&purge_dir, &gate, 100));
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        // Release the helper before asserting so a failure here
+        // cannot strand it waiting for the release file.
+        let purge_finished = purge.is_finished();
+        let dir_exists = dir.exists();
+        std::fs::write(&release, b"release").unwrap();
+        assert!(
+            !purge_finished,
+            "purge must wait for the other-process writer"
+        );
+        assert!(
+            dir_exists,
+            "purge must not delete the namespace under a live writer"
+        );
+        let outcome = purge.join().unwrap().unwrap();
+        assert!(outcome.complete);
+        assert!(
+            !dir.exists(),
+            "purge complete must mean the namespace is gone"
+        );
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "writer helper failed: {status}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "writer helper never exited"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
     }
 }
