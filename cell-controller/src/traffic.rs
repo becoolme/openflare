@@ -36,7 +36,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -836,15 +836,15 @@ impl TrafficStateStore {
     /// Replace the durable rows for `rows` in one transaction. Encoding is
     /// completed before the transaction starts; SQLite then makes the batch
     /// all-or-nothing even across a process crash.
+    #[cfg(test)]
     fn upsert_rows(&mut self, rows: &[(u64, &str, &Bucket)]) -> Result<(), String> {
-        if rows.is_empty() {
+        let encoded = encode_rows(rows)?;
+        self.upsert_encoded(&encoded)
+    }
+
+    fn upsert_encoded(&mut self, encoded: &[EncodedBucketRow]) -> Result<(), String> {
+        if encoded.is_empty() {
             return Ok(());
-        }
-        let mut encoded = Vec::with_capacity(rows.len());
-        for (minute_ms, hostname, bucket) in rows {
-            let minute = i64::try_from(*minute_ms)
-                .map_err(|_| "traffic bucket minute does not fit SQLite INTEGER".to_string())?;
-            encoded.push((minute, *hostname, encode_bucket(bucket)?));
         }
         let tx = self
             .conn
@@ -857,8 +857,8 @@ impl TrafficStateStore {
                      VALUES (?, ?, ?)",
                 )
                 .map_err(|e| format!("traffic state write prepare: {e}"))?;
-            for (minute, hostname, payload) in &encoded {
-                stmt.execute(params![minute, hostname, payload.as_slice()])
+            for (minute, hostname, payload) in encoded {
+                stmt.execute(params![minute, hostname.as_str(), payload.as_slice()])
                     .map_err(|e| format!("traffic state write: {e}"))?;
             }
         }
@@ -888,6 +888,18 @@ impl TrafficStateStore {
         tx.commit()
             .map_err(|e| format!("traffic state delete commit: {e}"))
     }
+}
+
+type EncodedBucketRow = (i64, String, Vec<u8>);
+
+fn encode_rows(rows: &[(u64, &str, &Bucket)]) -> Result<Vec<EncodedBucketRow>, String> {
+    let mut encoded = Vec::with_capacity(rows.len());
+    for (minute_ms, hostname, bucket) in rows {
+        let minute = i64::try_from(*minute_ms)
+            .map_err(|_| "traffic bucket minute does not fit SQLite INTEGER".to_string())?;
+        encoded.push((minute, (*hostname).to_string(), encode_bucket(bucket)?));
+    }
+    Ok(encoded)
 }
 
 fn ensure_traffic_db_file(path: &Path) -> Result<(), String> {
@@ -1110,7 +1122,7 @@ pub struct TrafficShipper<S: TrafficSource, K: TrafficSink> {
     pods: Vec<String>,
     cell_id: String,
     acc: TrafficAccumulator,
-    state: Option<TrafficStateStore>,
+    state: Option<Arc<Mutex<TrafficStateStore>>>,
 }
 
 impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
@@ -1145,7 +1157,7 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
             pods,
             cell_id,
             acc,
-            state: Some(state),
+            state: Some(Arc::new(Mutex::new(state))),
         })
     }
 
@@ -1153,7 +1165,7 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
         self.acc.dirty()
     }
 
-    fn persist_keys(&mut self, keys: &[BucketKey]) -> Result<(), String> {
+    async fn persist_keys(&mut self, keys: &[BucketKey]) -> Result<(), String> {
         let missing = keys.iter().any(|key| !self.acc.buckets.contains_key(key));
         if missing {
             return Err("traffic merge state is missing a dirty bucket".to_string());
@@ -1170,11 +1182,20 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
             .iter()
             .map(|(minute_ms, hostname, _)| (*minute_ms, (*hostname).to_string()))
             .collect();
-        let write = match self.state.as_mut() {
-            Some(store) => store.upsert_rows(&stale),
-            None => Ok(()),
-        };
-        write?;
+        let encoded = encode_rows(&stale)?;
+        if let Some(state) = self.state.as_ref() {
+            // synchronous=FULL means every commit fsyncs. Keep that blocking
+            // work off the tokio worker, as with the other cell state files.
+            let state = Arc::clone(state);
+            tokio::task::spawn_blocking(move || {
+                let mut store = state
+                    .lock()
+                    .map_err(|_| "traffic state lock poisoned".to_string())?;
+                store.upsert_encoded(&encoded)
+            })
+            .await
+            .map_err(|e| format!("traffic state write task: {e}"))??;
+        }
         self.acc.mark_persisted(&written);
         Ok(())
     }
@@ -1189,14 +1210,25 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
     /// normal path. If that delete fails, the stale rows are reported loudly
     /// and are rejected by the retention pass again if a restart reloads them.
     /// Returns `(dirty rows dropped, persistence failure)`.
-    fn evict_expired(&mut self, now_ms: u64) -> (usize, bool) {
+    async fn evict_expired(&mut self, now_ms: u64) -> (usize, bool) {
         let keys = self.acc.eviction_keys(now_ms);
         if keys.is_empty() {
             return (0, false);
         }
         let mut persist_failed = false;
-        if let Some(store) = self.state.as_mut() {
-            if let Err(e) = store.remove_keys(&keys) {
+        if let Some(state) = self.state.as_ref() {
+            let state = Arc::clone(state);
+            let delete_keys = keys.clone();
+            let delete = tokio::task::spawn_blocking(move || {
+                let mut store = state
+                    .lock()
+                    .map_err(|_| "traffic state lock poisoned".to_string())?;
+                store.remove_keys(&delete_keys)
+            })
+            .await
+            .map_err(|e| format!("traffic state delete task: {e}"))
+            .and_then(|result| result);
+            if let Err(e) = delete {
                 persist_failed = true;
                 self.note_persist_failure(&e);
             }
@@ -1206,7 +1238,7 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
 
     pub async fn tick(&mut self, now_ms: u64) -> TickResult {
         let mut result = TickResult::default();
-        let (dropped, persist_failed) = self.evict_expired(now_ms);
+        let (dropped, persist_failed) = self.evict_expired(now_ms).await;
         result.dropped += dropped;
         result.persist_failed += usize::from(persist_failed);
         for pod in self.pods.clone() {
@@ -1237,7 +1269,7 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
             // the plane accepts), a restart still has every contribution the
             // plane may have stored and re-pushes a snapshot that cannot go
             // backwards.
-            if let Err(e) = self.persist_keys(&keys) {
+            if let Err(e) = self.persist_keys(&keys).await {
                 result.persist_failed += 1;
                 self.note_persist_failure(&e);
                 break;
@@ -1255,7 +1287,7 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
                     // must be added to this same total after a restart. If
                     // this write fails the older dirty row remains instead,
                     // which only causes an idempotent re-push after restart.
-                    if let Err(e) = self.persist_keys(&keys) {
+                    if let Err(e) = self.persist_keys(&keys).await {
                         result.persist_failed += 1;
                         self.note_persist_failure(&e);
                     }
@@ -1273,7 +1305,7 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
                 }
             }
         }
-        let (dropped, persist_failed) = self.evict_expired(now_ms);
+        let (dropped, persist_failed) = self.evict_expired(now_ms).await;
         result.dropped += dropped;
         result.persist_failed += usize::from(persist_failed);
         if result.dropped > 0 {
