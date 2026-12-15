@@ -32,7 +32,7 @@ use of_objstore::xml::from_str_bounded as xml_from_str;
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -1354,7 +1354,10 @@ impl R2Provider for S3R2Provider {
             key: String,
         }
         let mut selected: Vec<(R2ListEntry, String)> = Vec::with_capacity(limit.into());
-        let mut fetch_after = physical_after.clone();
+        let mut start_after = physical_after.clone();
+        let mut continuation_token: Option<String> = None;
+        let mut seen_tokens = BTreeSet::new();
+        let mut furthest_key: Option<String> = None;
         let mut fetches = 0usize;
         let mut scanned = 0usize;
         let mut truncated = false;
@@ -1366,7 +1369,9 @@ impl R2Provider for S3R2Provider {
                 ("prefix".to_string(), physical_prefix.clone()),
                 ("max-keys".to_string(), "1000".to_string()),
             ];
-            if let Some(after_key) = &fetch_after {
+            if let Some(token) = &continuation_token {
+                query.push(("continuation-token".to_string(), token.clone()));
+            } else if let Some(after_key) = &start_after {
                 query.push(("start-after".to_string(), after_key.clone()));
             }
             let req = SignedRequest {
@@ -1439,12 +1444,38 @@ impl R2Provider for S3R2Provider {
                 }
                 selected.push((entry, logical.to_string()));
             }
-            fetch_after = page
-                .next_token
-                .or_else(|| page.contents.last().map(|c| c.key.clone()));
-            if !page.truncated || fetch_after.is_none() {
+            if !page.truncated {
                 complete = true;
                 break;
+            }
+            // A continuation token is opaque, not an object key: echo it
+            // in `continuation-token`. When the endpoint repeats a token,
+            // only real key progress can move the scan forward; otherwise
+            // the next request would repeat this page. Ending here leaves
+            // the scan truncated instead of spinning until the fetch bound.
+            let returned_token = page.next_token;
+            let page_last_key = page.contents.last().map(|c| c.key.clone());
+            let token_progress = returned_token
+                .as_ref()
+                .is_some_and(|token| !seen_tokens.contains(token));
+            let key_progress = page_last_key
+                .as_ref()
+                .is_some_and(|key| furthest_key.as_ref().is_none_or(|furthest| key > furthest));
+            if !token_progress && !key_progress {
+                break;
+            }
+            if key_progress {
+                furthest_key = page_last_key.clone();
+            }
+            if token_progress {
+                continuation_token = returned_token.clone();
+                start_after = None;
+            } else {
+                continuation_token = None;
+                start_after = page_last_key;
+            }
+            if let Some(token) = returned_token {
+                seen_tokens.insert(token);
             }
         }
         let truncated = truncated || !complete;
