@@ -3587,11 +3587,30 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             if request.phase == "prepare" {
                 self.discard_prepare_stage(dir, request).await;
             }
-            volume_restore::remove_file_quietly(&dir.join(format!(
-                "{}{}",
-                request.op_id,
-                volume_restore::APPLY_STATE_SUFFIX
-            )));
+            // A journal in `swap` status is the only pointer to the
+            // pre-restore volume holding the original bytes after a mid-swap
+            // failure; abandoning the op must not delete that evidence. A
+            // `snapshot` journal proves the target was never written, so it
+            // is removed as before.
+            let swap_started = match volume_restore::read_apply_state(dir, &request.op_id) {
+                Ok(Some(state)) => state.status == "swap",
+                // An unreadable journal cannot be proven to predate the swap;
+                // retain it rather than deleting the recovery pointer.
+                Ok(None) => false,
+                Err(_) => true,
+            };
+            if swap_started {
+                tracing::warn!(
+                    op_id = %request.op_id,
+                    "volume restore abandoned mid-swap; apply journal retained for recovery"
+                );
+            } else {
+                volume_restore::remove_file_quietly(&dir.join(format!(
+                    "{}{}",
+                    request.op_id,
+                    volume_restore::APPLY_STATE_SUFFIX
+                )));
+            }
             tracing::debug!(op_id = %request.op_id, "volume restore abandoned by the controller");
             return;
         }
@@ -3771,13 +3790,21 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             );
         }
         let is_apply = request.phase == "apply";
-        let spec =
-            match volume_restore::check_assignment(self.assignment.as_ref(), &request, is_apply) {
-                Ok(spec) => spec.clone(),
-                Err((code, message)) => {
-                    return Self::restore_failed(dir, id, code, message, Some(&request));
-                }
-            };
+        // An idempotent replay of a completed apply must not be refused for a
+        // since-restarted container: applied metadata is checked before the
+        // stopped gate inside apply, so the gate is relaxed for that replay
+        // only. Assignment and volume ownership are still enforced here.
+        let applied_replay = is_apply && volume_restore::applied_replay(dir, &request);
+        let spec = match volume_restore::check_assignment(
+            self.assignment.as_ref(),
+            &request,
+            is_apply && !applied_replay,
+        ) {
+            Ok(spec) => spec.clone(),
+            Err((code, message)) => {
+                return Self::restore_failed(dir, id, code, message, Some(&request));
+            }
+        };
         let key: Key = (request.tenant.clone(), request.container_id.clone());
         if self.restores.values().any(|job| job.key == key) {
             // One restore operation per container at a time; this one waits.
@@ -3865,6 +3892,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     &task_spec,
                     &task_dir,
                     &helper_config,
+                    free_space,
                 )
                 .await
             })
@@ -8172,6 +8200,7 @@ mod tests {
             target_volume: target.clone(),
             pre_restore_volume: pre.clone(),
             status: "snapshot".into(),
+            target_root: None,
         };
         std::fs::write(
             prepared.dir.join(format!(
@@ -8241,6 +8270,465 @@ mod tests {
             Some(&prepared.stage_tar),
             "idempotent apply changed the completed target"
         );
+    }
+
+    /// The swap applies the archive's root ownership/mode to the target
+    /// before some failures can surface (here the chmod fails after the chown
+    /// succeeded). Rollback must restore the original root metadata captured
+    /// before the snapshot, not just the contents.
+    #[tokio::test]
+    async fn failed_root_metadata_apply_rolls_back_target_root_metadata() {
+        let mut prepared = prepare_restore("op_prepare_root_rollback").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_root_rollback.request.json")).unwrap(),
+        )
+        .unwrap();
+        let original = b"original bytes behind root rollback".to_vec();
+        let target = seed_target(
+            &prepared.harness,
+            &prepared.spec,
+            &prepare_request,
+            &original,
+        );
+        prepared
+            .harness
+            .docker
+            .state()
+            .volume_roots
+            .insert(target.clone(), (555, 666, 0o700));
+        prepared
+            .harness
+            .docker
+            .state()
+            .exec_exit_failures
+            .push(("chmod 750 /dst".into(), 1));
+        let mut request =
+            apply_request(&prepared, "op_apply_root_rollback", &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(
+            &mut prepared.harness,
+            &prepared.dir,
+            "op_apply_root_rollback",
+        )
+        .await;
+        assert_eq!(result.status, "FAILED", "{result:?}");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_APPLY));
+        let state = prepared.harness.docker.state();
+        assert_eq!(
+            state.volume_data.get(&target),
+            Some(&original),
+            "rollback did not restore the original target bytes"
+        );
+        assert_eq!(
+            state.volume_roots.get(&target),
+            Some(&(555, 666, 0o700)),
+            "rollback left the archive root metadata on the target"
+        );
+        let execs: Vec<String> = state
+            .execs
+            .iter()
+            .filter(|(name, _)| name == &volume_restore::helper_name("op_apply_root_rollback"))
+            .map(|(_, argv)| argv.join(" "))
+            .collect();
+        assert!(
+            execs
+                .iter()
+                .any(|argv| argv == "timeout 25 stat -c %u %g %a /dst"),
+            "target root was not captured before the snapshot: {execs:?}"
+        );
+        assert!(
+            execs
+                .iter()
+                .any(|argv| argv == "timeout 25 chown 555:666 /dst"),
+            "rollback did not restore root ownership: {execs:?}"
+        );
+        assert!(
+            execs.iter().any(|argv| argv == "timeout 25 chmod 700 /dst"),
+            "rollback did not restore root mode: {execs:?}"
+        );
+    }
+
+    /// After a failed swap rolls the target back to the original bytes, the
+    /// journal returns to `snapshot` status and a retry under a new op id may
+    /// proceed against the restored target.
+    #[tokio::test]
+    async fn new_op_may_retry_after_rolled_back_swap() {
+        let mut prepared = prepare_restore("op_prepare_retry_after_rollback").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(
+                prepared
+                    .dir
+                    .join("op_prepare_retry_after_rollback.request.json"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let original = b"bytes restored by rollback".to_vec();
+        let target = seed_target(
+            &prepared.harness,
+            &prepared.spec,
+            &prepare_request,
+            &original,
+        );
+        prepared
+            .harness
+            .docker
+            .state()
+            .exec_exit_failures
+            .push(("cp -a /src/. /dst/".into(), 1));
+        let mut first = apply_request(
+            &prepared,
+            "op_apply_first_attempt",
+            &prepare_request.sha256,
+        );
+        first.bytes = prepare_request.bytes;
+        drop_restore_request(&prepared.harness, &first);
+        let failed = settle_restore(
+            &mut prepared.harness,
+            &prepared.dir,
+            "op_apply_first_attempt",
+        )
+        .await;
+        assert_eq!(failed.status, "FAILED", "{failed:?}");
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&original)
+        );
+        let journal: volume_restore::ApplyState = serde_json::from_slice(
+            &std::fs::read(
+                prepared
+                    .dir
+                    .join(format!(
+                        "op_apply_first_attempt{}",
+                        volume_restore::APPLY_STATE_SUFFIX
+                    )),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            journal.status, "snapshot",
+            "rolled-back journal must not stay in swap status"
+        );
+
+        prepared
+            .harness
+            .docker
+            .state()
+            .exec_exit_failures
+            .clear();
+        let mut retry = apply_request(&prepared, "op_apply_second_attempt", &prepare_request.sha256);
+        retry.bytes = prepare_request.bytes;
+        let retry_pre = volume_restore::pre_restore_volume_name(&retry);
+        drop_restore_request(&prepared.harness, &retry);
+        let applied = settle_restore(
+            &mut prepared.harness,
+            &prepared.dir,
+            "op_apply_second_attempt",
+        )
+        .await;
+        assert_eq!(applied.status, "DONE", "{applied:?}");
+        assert_eq!(applied.pre_restore_volume.as_deref(), Some(retry_pre.as_str()));
+        let state = prepared.harness.docker.state();
+        assert_eq!(state.volume_data.get(&target), Some(&prepared.stage_tar));
+        assert_eq!(
+            state.volume_data.get(&retry_pre),
+            Some(&original),
+            "retry snapshotted something other than the rolled-back target"
+        );
+    }
+
+    /// Apply must refuse before the snapshot when free space cannot cover the
+    /// target snapshot plus the staged copy, leaving the target untouched and
+    /// creating no pre-restore volume.
+    #[tokio::test]
+    async fn apply_refuses_without_space_for_snapshot_and_stage_before_writing() {
+        fn limited(_: &std::path::Path) -> std::io::Result<u64> {
+            Ok(2 * 1024 * 1024 * 1024)
+        }
+        let mut prepared = prepare_restore("op_prepare_space").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_space.request.json")).unwrap(),
+        )
+        .unwrap();
+        let original = b"target that must not be cleared".to_vec();
+        let target = seed_target(
+            &prepared.harness,
+            &prepared.spec,
+            &prepare_request,
+            &original,
+        );
+        prepared.harness.runner.free_space = limited;
+        {
+            let mut state = prepared.harness.docker.state();
+            state
+                .volume_sizes
+                .insert(target.clone(), 3 * 1024 * 1024 * 1024);
+            state
+                .volume_sizes
+                .insert(prepared.stage.clone(), 1024 * 1024 * 1024);
+        }
+        let mut request = apply_request(&prepared, "op_apply_space", &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        let pre = volume_restore::pre_restore_volume_name(&request);
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(&mut prepared.harness, &prepared.dir, "op_apply_space").await;
+        assert_eq!(result.status, "FAILED", "{result:?}");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_NO_SPACE));
+        assert!(
+            result
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains("before snapshot"),
+            "{}",
+            result.message.as_deref().unwrap_or_default()
+        );
+        let state = prepared.harness.docker.state();
+        assert_eq!(
+            state.volume_data.get(&target),
+            Some(&original),
+            "space refusal modified the target"
+        );
+        assert!(
+            !state.volumes.contains_key(&pre),
+            "space refusal created a pre-restore volume"
+        );
+    }
+
+    /// A new apply op must not snapshot a target a crashed prior op left
+    /// half-written mid-swap; it refuses and names the older pre-restore
+    /// volume that still holds the original bytes.
+    #[tokio::test]
+    async fn new_apply_op_is_refused_while_prior_op_is_mid_swap() {
+        let mut prepared = prepare_restore("op_prepare_mid_swap").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_mid_swap.request.json")).unwrap(),
+        )
+        .unwrap();
+        let mut crashed = apply_request(&prepared, "op_apply_crashed", &prepare_request.sha256);
+        crashed.bytes = prepare_request.bytes;
+        let old_pre = volume_restore::pre_restore_volume_name(&crashed);
+        let original = b"original bytes in the older snapshot".to_vec();
+        let partial = b"half-written target".to_vec();
+        let target = seed_target(&prepared.harness, &prepared.spec, &crashed, &partial);
+        prepared.harness.docker.state().volumes.insert(
+            old_pre.clone(),
+            volume_restore::pre_restore_labels(&crashed, volume_restore::unix_ms() + 86_400_000),
+        );
+        prepared
+            .harness
+            .docker
+            .state()
+            .volume_data
+            .insert(old_pre.clone(), original.clone());
+        let state = volume_restore::ApplyState {
+            op_id: crashed.op_id.clone(),
+            restore_id: crashed.restore_id.clone(),
+            stage_id: prepared.stage.clone(),
+            target_volume: target.clone(),
+            pre_restore_volume: old_pre.clone(),
+            status: "swap".into(),
+            target_root: None,
+        };
+        std::fs::write(
+            prepared.dir.join(format!(
+                "op_apply_crashed{}",
+                volume_restore::APPLY_STATE_SUFFIX
+            )),
+            serde_json::to_vec(&state).unwrap(),
+        )
+        .unwrap();
+
+        let mut request = apply_request(&prepared, "op_apply_new_op", &prepare_request.sha256);
+        request.bytes = prepare_request.bytes;
+        let new_pre = volume_restore::pre_restore_volume_name(&request);
+        drop_restore_request(&prepared.harness, &request);
+        let result = settle_restore(&mut prepared.harness, &prepared.dir, "op_apply_new_op").await;
+        assert_eq!(result.status, "FAILED", "{result:?}");
+        assert_eq!(result.code.as_deref(), Some(volume_restore::E_CONFLICT));
+        assert!(
+            result
+                .message
+                .as_deref()
+                .unwrap_or_default()
+                .contains(&old_pre),
+            "refusal must surface the older pre-restore volume: {}",
+            result.message.as_deref().unwrap_or_default()
+        );
+        let docker_state = prepared.harness.docker.state();
+        assert_eq!(
+            docker_state.volume_data.get(&target),
+            Some(&partial),
+            "refused new op modified the half-written target"
+        );
+        assert_eq!(
+            docker_state.volume_data.get(&old_pre),
+            Some(&original),
+            "older pre-restore snapshot was overwritten"
+        );
+        assert!(
+            !docker_state.volumes.contains_key(&new_pre),
+            "refused new op created its own pre-restore volume"
+        );
+    }
+
+    /// A replacement prepare op for the same restore and archive digest
+    /// reuses the validated stage instead of conflicting forever on the first
+    /// op's pinned op id (its spool is not even re-read).
+    #[tokio::test]
+    async fn prepare_retry_with_new_op_reuses_validated_stage() {
+        let mut prepared = prepare_restore("op_prepare_first").await;
+        let prepare_request: RestoreRequest = serde_json::from_slice(
+            &std::fs::read(prepared.dir.join("op_prepare_first.request.json")).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            prepared.dir.join("op_prepare_retry_new.tar.zst.age"),
+            b"not the archive",
+        )
+        .unwrap();
+        let request = restore_request(
+            "op_prepare_retry_new",
+            "prepare",
+            &prepared.identity,
+            prepare_request.bytes,
+            &prepare_request.sha256,
+            None,
+        );
+        drop_restore_request(&prepared.harness, &request);
+        let result =
+            settle_restore(&mut prepared.harness, &prepared.dir, "op_prepare_retry_new").await;
+        assert_eq!(result.status, "DONE", "{result:?}");
+        assert_eq!(result.stage_id.as_deref(), Some(prepared.stage.as_str()));
+        assert_eq!(result.bytes, prepared.result.bytes);
+        assert_eq!(result.file_count, prepared.result.file_count);
+        assert_eq!(
+            prepared
+                .harness
+                .docker
+                .state()
+                .volume_data
+                .get(&prepared.stage),
+            Some(&prepared.stage_tar),
+            "stage contents changed on a new-op prepare retry"
+        );
+    }
+
+    /// Once apply succeeded and the container was restarted, replaying the
+    /// same apply op returns the original result instead of conflicting on
+    /// the now-running desired state.
+    #[tokio::test]
+    async fn repeated_apply_after_container_restart_returns_original_result() {
+        let (mut prepared, first, target, _, _) = prepare_then_apply("op_apply_replay").await;
+        assert_eq!(first.status, "DONE", "{first:?}");
+        let result_path = prepared
+            .dir
+            .join(format!("op_apply_replay{}", volume_restore::RESULT_SUFFIX));
+        std::fs::remove_file(&result_path).unwrap();
+        let mut running_spec = prepared.spec.clone();
+        running_spec.stopped = false;
+        prepared
+            .harness
+            .runner
+            .set_assignment(assignment(vec![running_spec]), Inputs::default());
+        let second = settle_restore(&mut prepared.harness, &prepared.dir, "op_apply_replay").await;
+        assert_eq!(second.status, "DONE", "{second:?}");
+        assert_eq!(second.pre_restore_volume, first.pre_restore_volume);
+        assert_eq!(
+            prepared.harness.docker.state().volume_data.get(&target),
+            Some(&prepared.stage_tar),
+            "replay after restart changed the completed target"
+        );
+    }
+
+    /// Abandoning an apply that failed mid-swap keeps its journal (the only
+    /// pointer to the pre-restore volume with the original bytes); abandoning
+    /// one that never started the swap drops it.
+    #[tokio::test]
+    async fn abandoned_apply_keeps_swap_journal_but_drops_snapshot_journal() {
+        for (status, retained) in [("swap", true), ("snapshot", false)] {
+            let mut h = restore_harness();
+            let spec = restore_spec();
+            h.runner
+                .set_assignment(assignment(vec![spec]), Inputs::default());
+            let identity = age::x25519::Identity::generate();
+            let request = restore_request(
+                "op_apply_abandon",
+                "apply",
+                &identity,
+                1,
+                &"0".repeat(64),
+                Some("ofrestore-stage".into()),
+            );
+            let dir = drop_restore_request(&h, &request);
+            let state = volume_restore::ApplyState {
+                op_id: request.op_id.clone(),
+                restore_id: request.restore_id.clone(),
+                stage_id: "ofrestore-stage".into(),
+                target_volume: volume_restore::target_volume_name(&request),
+                pre_restore_volume: volume_restore::pre_restore_volume_name(&request),
+                status: status.into(),
+                target_root: None,
+            };
+            let journal = dir.join(format!(
+                "op_apply_abandon{}",
+                volume_restore::APPLY_STATE_SUFFIX
+            ));
+            std::fs::write(&journal, serde_json::to_vec(&state).unwrap()).unwrap();
+            std::fs::remove_file(dir.join("op_apply_abandon.request.json")).unwrap();
+            h.runner
+                .finish_restore(
+                    &dir,
+                    &request,
+                    volume_restore::helper_name(&request.op_id),
+                    h.now,
+                    Err((volume_restore::E_APPLY.into(), "swap failed".into())),
+                    h.now,
+                )
+                .await;
+            assert_eq!(
+                journal.exists(),
+                retained,
+                "{status} journal retention after abandon"
+            );
+            assert!(
+                !dir.join("op_apply_abandon.result.json").exists(),
+                "abandoned apply wrote a result"
+            );
+        }
+
+        // A corrupt journal cannot be proven to predate the swap, so abandon
+        // retains it too.
+        let mut h = restore_harness();
+        let identity = age::x25519::Identity::generate();
+        let request = restore_request(
+            "op_apply_abandon",
+            "apply",
+            &identity,
+            1,
+            &"0".repeat(64),
+            Some("ofrestore-stage".into()),
+        );
+        let dir = drop_restore_request(&h, &request);
+        let journal = dir.join(format!(
+            "op_apply_abandon{}",
+            volume_restore::APPLY_STATE_SUFFIX
+        ));
+        std::fs::write(&journal, b"not json").unwrap();
+        std::fs::remove_file(dir.join("op_apply_abandon.request.json")).unwrap();
+        h.runner
+            .finish_restore(
+                &dir,
+                &request,
+                volume_restore::helper_name(&request.op_id),
+                h.now,
+                Err((volume_restore::E_APPLY.into(), "swap failed".into())),
+                h.now,
+            )
+            .await;
+        assert!(journal.exists(), "corrupt abandon journal was deleted");
     }
 
     #[tokio::test]
