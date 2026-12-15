@@ -3592,10 +3592,13 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             // failure; abandoning the op must not delete that evidence. A
             // `snapshot` journal proves the target was never written, so it
             // is removed as before.
-            let swap_started = volume_restore::read_apply_state(dir, &request.op_id)
-                .ok()
-                .flatten()
-                .is_some_and(|state| state.status == "swap");
+            let swap_started = match volume_restore::read_apply_state(dir, &request.op_id) {
+                Ok(Some(state)) => state.status == "swap",
+                // An unreadable journal cannot be proven to predate the swap;
+                // retain it rather than deleting the recovery pointer.
+                Ok(None) => false,
+                Err(_) => true,
+            };
             if swap_started {
                 tracing::warn!(
                     op_id = %request.op_id,
@@ -8695,6 +8698,37 @@ mod tests {
                 "abandoned apply wrote a result"
             );
         }
+
+        // A corrupt journal cannot be proven to predate the swap, so abandon
+        // retains it too.
+        let mut h = restore_harness();
+        let identity = age::x25519::Identity::generate();
+        let request = restore_request(
+            "op_apply_abandon",
+            "apply",
+            &identity,
+            1,
+            &"0".repeat(64),
+            Some("ofrestore-stage".into()),
+        );
+        let dir = drop_restore_request(&h, &request);
+        let journal = dir.join(format!(
+            "op_apply_abandon{}",
+            volume_restore::APPLY_STATE_SUFFIX
+        ));
+        std::fs::write(&journal, b"not json").unwrap();
+        std::fs::remove_file(dir.join("op_apply_abandon.request.json")).unwrap();
+        h.runner
+            .finish_restore(
+                &dir,
+                &request,
+                volume_restore::helper_name(&request.op_id),
+                h.now,
+                Err((volume_restore::E_APPLY.into(), "swap failed".into())),
+                h.now,
+            )
+            .await;
+        assert!(journal.exists(), "corrupt abandon journal was deleted");
     }
 
     #[tokio::test]
