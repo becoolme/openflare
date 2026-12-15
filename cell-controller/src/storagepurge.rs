@@ -26,7 +26,7 @@
 //!   unconfigured backend, or backend error → FAILED with a bounded
 //!   fixed-phrase error (never a fake DONE, never a panic).
 //! - **dispatch deadline**: an op whose `expires_at` has passed acks
-//!   EXPIRED and deletes nothing — a stale purge must never land on a
+//!   EXPIRED and deletes nothing -- a stale purge must never land on a
 //!   resource recreated under the same storageId after the deadline.
 
 use std::path::PathBuf;
@@ -618,7 +618,7 @@ mod tests {
     }
 
     /// Issue #854: an expired purge op must ack EXPIRED and delete
-    /// nothing, for every storage kind — otherwise a late delivery
+    /// nothing, for every storage kind -- otherwise a late delivery
     /// lands on a resource recreated under the same storageId after
     /// the deadline and deletes the new resource's data as DONE.
     #[tokio::test]
@@ -662,6 +662,13 @@ mod tests {
         assert!(kv_file.exists(), "expired kv purge deleted data");
         assert!(r2_object.exists(), "expired r2 purge deleted data");
         assert!(vx_file.exists(), "expired vectorize purge deleted data");
+
+        // The deadline is checked before payload parsing (same order
+        // as the KV/R2/queue executors): an expired op acks EXPIRED
+        // even when its payload would not have validated.
+        let ack = exec.execute(&expired(serde_json::json!({"storage": "kv"}))).await;
+        assert_eq!(ack.status, "EXPIRED");
+        assert!(kv_file.exists(), "expired malformed purge deleted data");
 
         // A deadline in the future does not block the purge.
         let mut live = op(serde_json::json!({
