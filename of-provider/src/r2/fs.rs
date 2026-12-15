@@ -426,6 +426,17 @@ fn parts_bytes(dir: &std::path::Path) -> u64 {
 /// snapshots the new generation and starts a fresh incarnation —
 /// the registry layer stops routing data ops to a purged bucket, so
 /// at this layer such a write is simply later than the purge.
+///
+/// This gate is per-process state: tenant writes (this provider)
+/// and purge passes (the cell-controller's own provider instance)
+/// run in different processes, so the gate is layered over the
+/// cross-process flock + generation guard in
+/// [`crate::purge`] — writers also hold a shared flock and re-check
+/// the on-disk generation under it, and a purge pass takes the
+/// exclusive flock (bumping the on-disk generation when it
+/// completes) before deleting. The in-process gate remains the
+/// same-process exclusion (macOS/BSD flock does not exclude
+/// separate opens within one process).
 #[derive(Debug)]
 struct BucketGate {
     state: Mutex<BucketGateState>,
@@ -465,7 +476,10 @@ impl BucketGate {
         }
         state.active_writers = state.active_writers.saturating_add(1);
         drop(state);
-        Ok(BucketWriteGuard { gate: self.clone() })
+        Ok(BucketWriteGuard {
+            gate: self.clone(),
+            fs_guard: None,
+        })
     }
 }
 
@@ -477,6 +491,11 @@ impl BucketGate {
 /// re-acquires it briefly on drop to unregister.
 struct BucketWriteGuard {
     gate: Arc<BucketGate>,
+    /// Cross-process shared flock guard (issue #593), taken by
+    /// [`FsR2Inner::begin_bucket_write`] after the in-process
+    /// registration. Guards built directly via
+    /// [`BucketGate::register_writer`] (tests) carry none.
+    fs_guard: Option<crate::purge::SharedPurgeGuard>,
 }
 
 impl Drop for BucketWriteGuard {
@@ -762,8 +781,28 @@ impl FsR2Inner {
         &self,
         bdir: &std::path::Path,
     ) -> Result<BucketWriteGuard, ProviderError> {
+        // Cross-process snapshot first (issue #593): writers and
+        // purge passes live in different processes, so the
+        // in-process gate below cannot see a purge in the other
+        // process. Each snapshot is re-checked under its own lock
+        // (in-process generation at registration, on-disk
+        // generation under the shared flock), so a writer
+        // descheduled across a completed purge in either process
+        // is fenced by whichever re-check runs after it.
+        let lock_paths = crate::purge::purge_lock_paths(bdir);
+        let fs_snapshot = crate::purge::snapshot_purge_generation(&lock_paths)
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         let (gate, generation) = self.bucket_gate_snapshot(bdir);
-        gate.register_writer(generation)
+        let mut guard = gate.register_writer(generation)?;
+        guard.fs_guard = Some(
+            crate::purge::acquire_shared_purge_guard(&lock_paths, fs_snapshot).map_err(
+                |e| match e {
+                    crate::purge::PurgeLockError::Blocked => ProviderError::R2Overloaded,
+                    crate::purge::PurgeLockError::Io => ProviderError::R2ProviderUnavailable(None),
+                },
+            )?,
+        );
+        Ok(guard)
     }
 
     /// Drop the bucket-gate map entry iff it is idle: the map's
@@ -799,6 +838,19 @@ impl FsR2Inner {
     /// register afterwards. Concurrent purge passes serialize on
     /// the same flag. Runs on the blocking threadpool: the drain
     /// wait is a condvar wait and the deletions are synchronous IO.
+    ///
+    /// Writer processes are other processes (the cell-controller
+    /// purge runs its own provider instance), so after the
+    /// in-process drain the pass also takes the cross-process
+    /// exclusive flock ([`crate::purge`]) and holds it across the
+    /// deletions: writers that registered in their own process
+    /// before the claim finish first (their objects are deleted
+    /// here), writers arriving meanwhile are refused at their
+    /// shared-flock attempt, and a completed pass bumps the
+    /// on-disk generation so a writer descheduled across the
+    /// whole pass is fenced by its re-check. A pass that cannot
+    /// take the exclusive lock within the deadline reports
+    /// incomplete with nothing deleted, like a drain timeout.
     fn purge_prefix_block(
         &self,
         dir: &std::path::Path,
@@ -869,7 +921,50 @@ impl FsR2Inner {
                 return incomplete();
             }
         }
-        let outcome = crate::purge::purge_dir_bounded_block(dir, max_files);
+        // Cross-process claim (issue #593): poll for the exclusive
+        // flock until the same deadline. Writers in other
+        // processes holding the shared lock finish their writes
+        // first; their objects then precede the deletions below.
+        let lock_paths = crate::purge::purge_lock_paths(dir);
+        let fs_guard = match crate::purge::acquire_exclusive_purge_guard(&lock_paths, deadline) {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.purging = false;
+                gate.drained.notify_all();
+                drop(state);
+                drop(gate);
+                self.drop_bucket_gate_if_idle(dir);
+                return incomplete();
+            }
+            Err(_) => {
+                let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.purging = false;
+                gate.drained.notify_all();
+                drop(state);
+                drop(gate);
+                self.drop_bucket_gate_if_idle(dir);
+                return Err(ProviderError::R2ProviderUnavailable(None));
+            }
+        };
+        let mut outcome = crate::purge::purge_dir_bounded_block(dir, max_files);
+        if matches!(
+            outcome,
+            Ok(crate::purge::PurgeOutcome { complete: true, .. })
+        ) && fs_guard.bump_generation().is_err()
+        {
+            // The on-disk fence could not be advanced: reporting
+            // complete would let a writer descheduled across this
+            // pass land afterwards, so downgrade to incomplete —
+            // the next pass re-confirms (the directory is already
+            // gone) and retries the bump.
+            if let Ok(done) = outcome {
+                outcome = Ok(crate::purge::PurgeOutcome {
+                    deleted: done.deleted,
+                    complete: false,
+                });
+            }
+        }
         {
             let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
             if matches!(
@@ -881,6 +976,7 @@ impl FsR2Inner {
             state.purging = false;
             gate.drained.notify_all();
         }
+        drop(fs_guard);
         drop(gate);
         self.drop_bucket_gate_if_idle(dir);
         outcome
@@ -1467,11 +1563,39 @@ impl R2Provider for FsR2Provider {
 
     async fn delete(&self, ctx: &BindingContext, keys: &[String]) -> Result<(), ProviderError> {
         let dir = bucket_dir(&self.inner.root, ctx);
+        // Issue #593: snapshot the cross-process purge generation
+        // at entry (before any await), so the blocking closure can
+        // fence this delete against a purge that completes while
+        // it is queued (see the closure body).
+        let lock_paths = crate::purge::purge_lock_paths(&dir);
+        let fs_snapshot = crate::purge::snapshot_purge_generation(&lock_paths)
+            .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
         let keys = keys.to_vec();
         let inner = self.inner.clone();
         // One locked index transaction per key: keep the whole loop on
         // the blocking threadpool, off the tokio workers.
         tokio::task::spawn_blocking(move || {
+            // Hold the shared cross-process flock across the whole
+            // delete when the bucket directory exists: a purge pass
+            // in another process then either precedes this delete
+            // (the generation re-check refuses a stale delete
+            // instead of unlinking a fresh incarnation's object)
+            // or waits for it. An absent directory needs no guard:
+            // every unlink below is a no-op there.
+            let _fs_guard = if dir.is_dir() {
+                Some(
+                    crate::purge::acquire_shared_purge_guard(&lock_paths, fs_snapshot).map_err(
+                        |e| match e {
+                            crate::purge::PurgeLockError::Blocked => ProviderError::R2Overloaded,
+                            crate::purge::PurgeLockError::Io => {
+                                ProviderError::R2ProviderUnavailable(None)
+                            }
+                        },
+                    )?,
+                )
+            } else {
+                None
+            };
             let mut index = Index::open_existing(&dir)
                 .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
             for key in &keys {
@@ -1905,6 +2029,30 @@ impl FsR2Inner {
         key: &str,
         upload_id: &str,
     ) -> Result<(), ProviderError> {
+        // Issue #593: hold the shared cross-process flock across
+        // the staging removal when the bucket directory exists, so
+        // an abort cannot race a purge pass deleting the same
+        // staging subtree in another process (and a purge that
+        // completed since the snapshot refuses the abort instead
+        // of letting it act on a fresh incarnation). An absent
+        // bucket needs no guard: the upload is already gone.
+        let _fs_guard = if bdir.is_dir() {
+            let lock_paths = crate::purge::purge_lock_paths(bdir);
+            let snapshot = crate::purge::snapshot_purge_generation(&lock_paths)
+                .map_err(|_| ProviderError::R2ProviderUnavailable(None))?;
+            Some(
+                crate::purge::acquire_shared_purge_guard(&lock_paths, snapshot).map_err(
+                    |e| match e {
+                        crate::purge::PurgeLockError::Blocked => ProviderError::R2Overloaded,
+                        crate::purge::PurgeLockError::Io => {
+                            ProviderError::R2ProviderUnavailable(None)
+                        }
+                    },
+                )?,
+            )
+        } else {
+            None
+        };
         let dir = upload_dir(bdir, upload_id);
         self.with_staged_upload_lock(
             bdir,
@@ -2572,6 +2720,322 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(provider.head(&ctx, "after").await.unwrap().is_some());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Child-process half of
+    /// [`tests::purge_waits_for_writer_in_another_process`]: when
+    /// `OF593_R2_ROOT` is set, this process acts as the tenant-write
+    /// process — it writes one object, holds a registered bucket
+    /// writer, signals readiness, and drops the registration when
+    /// the release file appears. Without the env vars (normal test
+    /// runs) it returns immediately.
+    #[test]
+    fn cross_process_writer_helper() {
+        let Ok(root) = std::env::var("OF593_R2_ROOT") else {
+            return;
+        };
+        let ready = std::env::var("OF593_R2_READY").unwrap();
+        let release = std::env::var("OF593_R2_RELEASE").unwrap();
+        let root = std::path::PathBuf::from(root);
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let bucket = "of-0123456789abcdef";
+        let bdir = root
+            .join(of_securefs::segment_encode("t1"))
+            .join(of_securefs::segment_encode(bucket));
+        let ctx = crate::context::BindingContext::grant(
+            "t1".to_string(),
+            "w1".to_string(),
+            "v1".to_string(),
+            "w1~B".to_string(),
+            "B".to_string(),
+            crate::context::BindingResource::R2Bucket {
+                name: bucket.to_string(),
+            },
+            crate::context::Permissions {
+                read: true,
+                write: true,
+            },
+            0,
+            0,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        use crate::r2::R2Provider as _;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime
+            .block_on(provider.put(&ctx, "before", b"v", &R2PutOptions::default()))
+            .unwrap()
+            .unwrap();
+        let held = provider.inner.begin_bucket_write(&bdir).unwrap();
+        std::fs::write(&ready, b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !std::path::Path::new(&release).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper release timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(held);
+    }
+
+    /// Issue #593, cross-process: the in-process bucket gate cannot
+    /// see writers in another process, and tenant writes and purge
+    /// passes run in different processes (provider vs
+    /// cell-controller, each with its own provider instance over
+    /// the same root). A purge from a second instance must wait
+    /// for a writer held by a real child process, then delete its
+    /// object; without the cross-process flock the purge completes
+    /// immediately and deletes the bucket under the live writer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn purge_waits_for_writer_in_another_process() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue593-xproc")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let bucket = "of-0123456789abcdef";
+        let bdir = root
+            .join(of_securefs::segment_encode("t1"))
+            .join(of_securefs::segment_encode(bucket));
+        let ready = base.join("ready");
+        let release = base.join("release");
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "r2::fs::tests::cross_process_writer_helper",
+                "--nocapture",
+            ])
+            .env("OF593_R2_ROOT", &root)
+            .env("OF593_R2_READY", &ready)
+            .env("OF593_R2_RELEASE", &release)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let wait_child = |child: &mut std::process::Child, done: &std::path::Path| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                if done.exists() {
+                    return;
+                }
+                if let Some(status) = child.try_wait().unwrap() {
+                    panic!("writer helper exited early with {status}");
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "writer helper never signalled readiness"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+        wait_child(&mut child, &ready);
+        assert!(
+            bdir.exists(),
+            "helper writer must have created the bucket before signalling"
+        );
+
+        // Second provider instance over the same root: its
+        // in-process gate knows nothing about the child writer.
+        let purger_provider =
+            std::sync::Arc::new(FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap());
+        let purger = tokio::spawn(async move {
+            purger_provider
+                .purge_prefix("t1", bucket, 100, std::time::Duration::from_secs(10))
+                .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // Release the helper before asserting so a failure here
+        // cannot strand it waiting for the release file.
+        let purge_finished = purger.is_finished();
+        let bucket_exists = bdir.exists();
+        std::fs::write(&release, b"release").unwrap();
+        assert!(
+            !purge_finished,
+            "purge must wait for the other-process writer"
+        );
+        assert!(
+            bucket_exists,
+            "purge must not delete the bucket under a live writer"
+        );
+        let outcome = purger.await.unwrap().unwrap();
+        assert!(outcome.complete);
+        assert!(
+            !bdir.exists(),
+            "purge complete must mean the bucket is gone"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "writer helper failed: {status}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "writer helper never exited"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Child-process half of
+    /// [`tests::delete_and_abort_are_refused_while_purge_lock_held_in_another_process`]:
+    /// when `OF593_R2X_DIR` is set, this process holds the
+    /// cross-process exclusive purge lock for the bucket, signals
+    /// readiness, and drops it when the release file appears.
+    #[test]
+    fn cross_process_exclusive_lock_helper() {
+        let Ok(bdir) = std::env::var("OF593_R2X_DIR") else {
+            return;
+        };
+        let ready = std::env::var("OF593_R2X_READY").unwrap();
+        let release = std::env::var("OF593_R2X_RELEASE").unwrap();
+        let paths = crate::purge::purge_lock_paths(std::path::Path::new(&bdir));
+        let held = crate::purge::acquire_exclusive_purge_guard(
+            &paths,
+            std::time::Instant::now() + std::time::Duration::from_secs(60),
+        )
+        .unwrap()
+        .expect("helper must take the exclusive lock");
+        std::fs::write(&ready, b"ready").unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !std::path::Path::new(&release).exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "helper release timed out"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        drop(held);
+    }
+
+    /// Issue #593: while a purge pass in another process holds the
+    /// exclusive lock, tenant `delete` and multipart `abort` from
+    /// this process are refused instead of unlinking objects and
+    /// staging under the purge.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delete_and_abort_are_refused_while_purge_lock_held_in_another_process() {
+        use crate::r2::R2Provider as _;
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../target/tmp-issue593-xproc-delete")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let bucket = "of-0123456789abcdef";
+        let bdir = root
+            .join(of_securefs::segment_encode("t1"))
+            .join(of_securefs::segment_encode(bucket));
+        let provider =
+            std::sync::Arc::new(FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap());
+        let ctx = crate::context::BindingContext::grant(
+            "t1".to_string(),
+            "w1".to_string(),
+            "v1".to_string(),
+            "w1~B".to_string(),
+            "B".to_string(),
+            crate::context::BindingResource::R2Bucket {
+                name: bucket.to_string(),
+            },
+            crate::context::Permissions {
+                read: true,
+                write: true,
+            },
+            0,
+            0,
+            tokio::time::Instant::now() + std::time::Duration::from_secs(30),
+        );
+        provider
+            .put(&ctx, "k", b"v", &R2PutOptions::default())
+            .await
+            .unwrap()
+            .unwrap();
+        let tdir = root.join(of_securefs::segment_encode("t1"));
+        let upload_id = provider
+            .inner
+            .create_multipart_block(&tdir, &bdir, "mk", &Default::default())
+            .unwrap()
+            .upload_id;
+
+        let ready = base.join("ready");
+        let release = base.join("release");
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "r2::fs::tests::cross_process_exclusive_lock_helper",
+                "--nocapture",
+            ])
+            .env("OF593_R2X_DIR", &bdir)
+            .env("OF593_R2X_READY", &ready)
+            .env("OF593_R2X_RELEASE", &release)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::inherit())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if ready.exists() {
+                break;
+            }
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("exclusive-lock helper exited early with {status}");
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "exclusive-lock helper never signalled readiness"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let denied_delete = provider.delete(&ctx, &["k".to_string()]).await.unwrap_err();
+        let denied_abort = provider
+            .abort_multipart(&ctx, "mk", &upload_id)
+            .await
+            .unwrap_err();
+        let staging_exists = upload_dir(&bdir, &upload_id).exists();
+        // Release the helper before asserting (see the writer test).
+        std::fs::write(&release, b"release").unwrap();
+        assert!(
+            matches!(denied_delete, ProviderError::R2Overloaded),
+            "delete during a purge must be refused, got {denied_delete:?}"
+        );
+        assert!(
+            matches!(denied_abort, ProviderError::R2Overloaded),
+            "abort during a purge must be refused, got {denied_abort:?}"
+        );
+        assert!(staging_exists, "refused abort must keep the staging dir");
+        assert!(
+            provider.head(&ctx, "k").await.unwrap().is_some(),
+            "refused delete must not unlink the object"
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                assert!(status.success(), "exclusive-lock helper failed: {status}");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "exclusive-lock helper never exited"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        provider.delete(&ctx, &["k".to_string()]).await.unwrap();
+        assert!(provider.head(&ctx, "k").await.unwrap().is_none());
+        provider
+            .abort_multipart(&ctx, "mk", &upload_id)
+            .await
+            .unwrap();
+        assert!(!upload_dir(&bdir, &upload_id).exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 
