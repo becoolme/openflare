@@ -19,6 +19,11 @@
 //! - **Retry until accepted.** A bucket stays dirty until a push containing
 //!   it succeeds; pod data already drained is never lost to a push failure
 //!   unless the bucket outlives [`MAX_DIRTY_MINUTES`].
+//! - **Restart-safe merge state.** Before a dirty snapshot is pushed it is
+//!   written to the cell state dir, and clean buckets stay there for the merge
+//!   horizon. A controller restart therefore reloads the last complete merge
+//!   and adds late pod data to it instead of replacing the plane's stored
+//!   minute with only the late pod's partial counts.
 //! - **Bounded.** Buckets are capped at [`MAX_BUCKETS`] (oldest evicted
 //!   first), every window is clamped to the plane's cardinality limits before
 //!   it leaves the process, and pushes are chunked below the plane body cap.
@@ -30,10 +35,12 @@
 //!   failures only move counters.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use rusqlite::{params, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 /// Header the of-host collection endpoint authenticates.
@@ -249,6 +256,9 @@ struct Bucket {
     countries: BTreeMap<String, u64>,
     visitors: BTreeSet<String>,
     dirty: bool,
+    /// True when SQLite holds exactly this in-memory row. Not persisted:
+    /// a row loaded from SQLite is by definition current there.
+    persisted: bool,
 }
 
 impl Bucket {
@@ -303,6 +313,7 @@ impl Bucket {
             }
         }
         self.dirty = true;
+        self.persisted = false;
     }
 
     fn to_window(&self, hostname: &str, minute_ms: u64) -> WindowOut {
@@ -391,6 +402,121 @@ impl Bucket {
     }
 }
 
+/// JSON payload stored inside the SQLite state row. Counts stay inside the
+/// payload (rather than columns) so unsigned values never pass through
+/// SQLite's signed integer conversion.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StoredBucket {
+    version: u32,
+    requests: u64,
+    bytes_in: u64,
+    bytes_out: u64,
+    approximate: bool,
+    status: BTreeMap<String, u64>,
+    methods: BTreeMap<String, u64>,
+    paths: BTreeMap<String, (u64, u64)>,
+    countries: BTreeMap<String, u64>,
+    visitors: BTreeSet<String>,
+    dirty: bool,
+}
+
+impl StoredBucket {
+    fn from_bucket(bucket: &Bucket) -> Self {
+        Self {
+            version: 1,
+            requests: bucket.requests,
+            bytes_in: bucket.bytes_in,
+            bytes_out: bucket.bytes_out,
+            approximate: bucket.approximate,
+            status: bucket
+                .status
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), *value))
+                .collect(),
+            methods: bucket
+                .methods
+                .iter()
+                .map(|(key, value)| ((*key).to_string(), *value))
+                .collect(),
+            paths: bucket.paths.clone(),
+            countries: bucket.countries.clone(),
+            visitors: bucket.visitors.clone(),
+            dirty: bucket.dirty,
+        }
+    }
+
+    fn into_bucket(self) -> Result<Bucket, String> {
+        if self.version != 1 {
+            return Err(format!(
+                "unsupported traffic bucket version {}",
+                self.version
+            ));
+        }
+        let status_key = |key: &String| -> Option<&'static str> {
+            STATUS_KEYS.iter().copied().find(|known| *known == key)
+        };
+        let method_key = |key: &String| -> Option<&'static str> {
+            METHOD_KEYS.iter().copied().find(|known| *known == key)
+        };
+        let mut status = BTreeMap::new();
+        for (key, value) in self.status {
+            let Some(key) = status_key(&key) else {
+                return Err("traffic bucket has an unknown status key".to_string());
+            };
+            status.insert(key, value);
+        }
+        let mut methods = BTreeMap::new();
+        for (key, value) in self.methods {
+            let Some(key) = method_key(&key) else {
+                return Err("traffic bucket has an unknown method key".to_string());
+            };
+            methods.insert(key, value);
+        }
+        for path in self.paths.keys() {
+            if path != OVERFLOW_PATH && !valid_path(path) {
+                return Err("traffic bucket has an invalid path".to_string());
+            }
+        }
+        for country in self.countries.keys() {
+            if country != "unknown"
+                && !(country.len() == 2 && country.bytes().all(|b| b.is_ascii_uppercase()))
+            {
+                return Err("traffic bucket has an invalid country".to_string());
+            }
+        }
+        for visitor in &self.visitors {
+            if !valid_visitor(visitor) {
+                return Err("traffic bucket has an invalid visitor hash".to_string());
+            }
+        }
+        Ok(Bucket {
+            requests: self.requests,
+            bytes_in: self.bytes_in,
+            bytes_out: self.bytes_out,
+            approximate: self.approximate,
+            status,
+            methods,
+            paths: self.paths,
+            countries: self.countries,
+            visitors: self.visitors,
+            dirty: self.dirty,
+            persisted: true,
+        })
+    }
+}
+
+fn encode_bucket(bucket: &Bucket) -> Result<Vec<u8>, String> {
+    serde_json::to_vec(&StoredBucket::from_bucket(bucket))
+        .map_err(|e| format!("traffic bucket encode: {e}"))
+}
+
+fn decode_bucket(bytes: &[u8]) -> Result<Bucket, String> {
+    serde_json::from_slice::<StoredBucket>(bytes)
+        .map_err(|e| format!("traffic bucket decode: {e}"))?
+        .into_bucket()
+}
+
 /// Bucket key: (minute start ms, hostname).
 pub type BucketKey = (u64, String);
 /// One push: the bucket keys it covers and their snapshots.
@@ -425,6 +551,31 @@ impl TrafficAccumulator {
 
     pub fn dirty(&self) -> usize {
         self.buckets.values().filter(|b| b.dirty).count()
+    }
+
+    fn rows_for_keys<'a>(&'a self, keys: &'a [BucketKey]) -> Vec<(u64, &'a str, &'a Bucket)> {
+        keys.iter()
+            .filter_map(|key| {
+                self.buckets
+                    .get(key)
+                    .map(|bucket| (key.0, key.1.as_str(), bucket))
+            })
+            .collect()
+    }
+
+    fn restore_bucket(
+        &mut self,
+        minute_ms: u64,
+        hostname: String,
+        bucket: Bucket,
+    ) -> Result<(), String> {
+        if self.buckets.len() >= MAX_BUCKETS {
+            return Err("traffic state exceeds the bucket cap".to_string());
+        }
+        if self.buckets.insert((minute_ms, hostname), bucket).is_some() {
+            return Err("traffic state contains a duplicate bucket".to_string());
+        }
+        Ok(())
     }
 
     /// Merge one pod's collection. Windows older than [`RETAIN_MINUTES`]
@@ -496,7 +647,18 @@ impl TrafficAccumulator {
     pub fn mark_clean(&mut self, keys: &[(u64, String)]) {
         for key in keys {
             if let Some(bucket) = self.buckets.get_mut(key) {
-                bucket.dirty = false;
+                if bucket.dirty {
+                    bucket.dirty = false;
+                    bucket.persisted = false;
+                }
+            }
+        }
+    }
+
+    fn mark_persisted(&mut self, keys: &[BucketKey]) {
+        for key in keys {
+            if let Some(bucket) = self.buckets.get_mut(key) {
+                bucket.persisted = true;
             }
         }
     }
@@ -505,25 +667,48 @@ impl TrafficAccumulator {
     /// retry horizon, then enforce [`MAX_BUCKETS`] oldest first. Returns the
     /// number of dirty buckets dropped (data that never reached the plane).
     pub fn evict(&mut self, now_ms: u64) -> usize {
+        self.evict_with_keys(now_ms).0
+    }
+
+    fn eviction_keys(&self, now_ms: u64) -> Vec<BucketKey> {
         let clean_horizon = now_ms.saturating_sub(RETAIN_MINUTES * 60_000);
         let dirty_horizon = now_ms.saturating_sub(MAX_DIRTY_MINUTES * 60_000);
-        let mut lost = 0usize;
-        self.buckets.retain(|(minute_ms, _), bucket| {
-            if bucket.dirty {
-                if *minute_ms < dirty_horizon {
-                    lost += 1;
-                    return false;
-                }
-                true
+        let mut expired = BTreeSet::new();
+        for (key, bucket) in &self.buckets {
+            let expired_key = if bucket.dirty {
+                key.0 < dirty_horizon
             } else {
-                *minute_ms >= clean_horizon
-            }
-        });
-        while self.buckets.len() > MAX_BUCKETS {
-            let Some(key) = self.buckets.keys().next().cloned() else {
-                break;
+                key.0 < clean_horizon
             };
-            if let Some(bucket) = self.buckets.remove(&key) {
+            if expired_key {
+                expired.insert(key.clone());
+            }
+        }
+        let mut removed: Vec<BucketKey> = expired.iter().cloned().collect();
+        let over_cap = self
+            .buckets
+            .len()
+            .saturating_sub(expired.len())
+            .saturating_sub(MAX_BUCKETS);
+        if over_cap > 0 {
+            let mut extra = 0usize;
+            for key in self.buckets.keys() {
+                if extra >= over_cap {
+                    break;
+                }
+                if !expired.contains(key) {
+                    removed.push(key.clone());
+                    extra += 1;
+                }
+            }
+        }
+        removed
+    }
+
+    fn remove_evicted(&mut self, keys: &[BucketKey]) -> usize {
+        let mut lost = 0usize;
+        for key in keys {
+            if let Some(bucket) = self.buckets.remove(key) {
                 if bucket.dirty {
                     lost += 1;
                 }
@@ -531,6 +716,215 @@ impl TrafficAccumulator {
         }
         lost
     }
+
+    fn evict_with_keys(&mut self, now_ms: u64) -> (usize, Vec<BucketKey>) {
+        let keys = self.eviction_keys(now_ms);
+        let lost = self.remove_evicted(&keys);
+        (lost, keys)
+    }
+}
+
+// ---- restart-safe accumulator state ----
+
+/// SQLite-backed durable copy of the merge accumulator. The in-memory
+/// accumulator remains the merge authority; this store is written before a
+/// dirty snapshot may be pushed, so the control plane can never be ahead of
+/// the state a restarted controller would need to keep that snapshot
+/// monotonic. One collector task owns the connection.
+pub struct TrafficStateStore {
+    conn: rusqlite::Connection,
+}
+
+impl TrafficStateStore {
+    /// Open `<dir>/traffic-buckets.sqlite3` and load every retained bucket.
+    /// The directory is private (0700): visitor hashes are pseudonymous, but
+    /// they are still tenant traffic data. Corrupt or unknown-shape state
+    /// fails closed because silently dropping it can recreate the partial
+    /// overwrite this store exists to prevent.
+    pub fn open(dir: &Path) -> Result<(Self, TrafficAccumulator), String> {
+        of_securefs::ensure_secure_dir(dir).map_err(|e| format!("traffic state dir: {e}"))?;
+        let path = dir.join("traffic-buckets.sqlite3");
+        ensure_traffic_db_file(&path)?;
+        let mut conn =
+            rusqlite::Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+                .map_err(|e| format!("traffic state open: {e}"))?;
+        conn.busy_timeout(Duration::from_secs(5))
+            .map_err(|e| format!("traffic state busy timeout: {e}"))?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(|e| format!("traffic state synchronous pragma: {e}"))?;
+        let tables: BTreeSet<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+            .map_err(|e| format!("traffic state schema read: {e}"))?
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("traffic state schema read: {e}"))?
+            .collect::<rusqlite::Result<BTreeSet<_>>>()
+            .map_err(|e| format!("traffic state schema read: {e}"))?;
+        if tables.is_empty() {
+            // SQLite DDL is transactional too: a crash here cannot leave a
+            // half-initialized database that every later start rejects.
+            let tx = conn
+                .transaction()
+                .map_err(|e| format!("traffic state schema transaction: {e}"))?;
+            tx.execute_batch(
+                "CREATE TABLE meta (
+                   key TEXT PRIMARY KEY,
+                   value TEXT NOT NULL
+                 );
+                 CREATE TABLE buckets (
+                   minute_ms INTEGER NOT NULL,
+                   hostname TEXT NOT NULL,
+                   payload BLOB NOT NULL,
+                   PRIMARY KEY (minute_ms, hostname)
+                 );
+                 INSERT INTO meta (key, value) VALUES ('schema_version', '1')",
+            )
+            .map_err(|e| format!("traffic state schema create: {e}"))?;
+            tx.commit()
+                .map_err(|e| format!("traffic state schema commit: {e}"))?;
+        } else {
+            let expected = BTreeSet::from(["buckets".to_string(), "meta".to_string()]);
+            if tables != expected {
+                return Err("traffic state schema has unknown or missing tables".to_string());
+            }
+            let version: String = conn
+                .query_row(
+                    "SELECT value FROM meta WHERE key = 'schema_version'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("traffic state version read: {e}"))?;
+            if version != "1" {
+                return Err(format!(
+                    "traffic state schema version {version} unsupported"
+                ));
+            }
+        }
+        conn.pragma_update(None, "secure_delete", "ON")
+            .map_err(|e| format!("traffic state secure-delete pragma: {e}"))?;
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT minute_ms, hostname, payload FROM buckets ORDER BY minute_ms, hostname",
+            )
+            .map_err(|e| format!("traffic state load prepare: {e}"))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(|e| format!("traffic state load: {e}"))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(|e| format!("traffic state load: {e}"))?;
+        drop(stmt);
+
+        let mut acc = TrafficAccumulator::new();
+        for (minute_i64, hostname, payload) in rows {
+            let minute_ms = u64::try_from(minute_i64)
+                .map_err(|_| "traffic state has a negative minute".to_string())?;
+            if minute_ms % 60_000 != 0 || !valid_hostname(&hostname) {
+                return Err("traffic state has an invalid bucket key".to_string());
+            }
+            let bucket = decode_bucket(&payload)?;
+            acc.restore_bucket(minute_ms, hostname, bucket)?;
+        }
+        Ok((Self { conn }, acc))
+    }
+
+    /// Replace the durable rows for `rows` in one transaction. Encoding is
+    /// completed before the transaction starts; SQLite then makes the batch
+    /// all-or-nothing even across a process crash.
+    #[cfg(test)]
+    fn upsert_rows(&mut self, rows: &[(u64, &str, &Bucket)]) -> Result<(), String> {
+        let encoded = encode_rows(rows)?;
+        self.upsert_encoded(&encoded)
+    }
+
+    fn upsert_encoded(&mut self, encoded: &[EncodedBucketRow]) -> Result<(), String> {
+        if encoded.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("traffic state write transaction: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO buckets (minute_ms, hostname, payload)
+                     VALUES (?, ?, ?)",
+                )
+                .map_err(|e| format!("traffic state write prepare: {e}"))?;
+            for (minute, hostname, payload) in encoded {
+                stmt.execute(params![minute, hostname.as_str(), payload.as_slice()])
+                    .map_err(|e| format!("traffic state write: {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("traffic state write commit: {e}"))
+    }
+
+    fn remove_keys(&mut self, keys: &[BucketKey]) -> Result<(), String> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| format!("traffic state delete transaction: {e}"))?;
+        {
+            let mut stmt = tx
+                .prepare("DELETE FROM buckets WHERE minute_ms = ? AND hostname = ?")
+                .map_err(|e| format!("traffic state delete prepare: {e}"))?;
+            for (minute_ms, hostname) in keys {
+                let minute = i64::try_from(*minute_ms)
+                    .map_err(|_| "traffic bucket minute does not fit SQLite INTEGER".to_string())?;
+                stmt.execute(params![minute, hostname])
+                    .map_err(|e| format!("traffic state delete: {e}"))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| format!("traffic state delete commit: {e}"))
+    }
+}
+
+type EncodedBucketRow = (i64, String, Vec<u8>);
+
+fn encode_rows(rows: &[(u64, &str, &Bucket)]) -> Result<Vec<EncodedBucketRow>, String> {
+    let mut encoded = Vec::with_capacity(rows.len());
+    for (minute_ms, hostname, bucket) in rows {
+        let minute = i64::try_from(*minute_ms)
+            .map_err(|_| "traffic bucket minute does not fit SQLite INTEGER".to_string())?;
+        encoded.push((minute, (*hostname).to_string(), encode_bucket(bucket)?));
+    }
+    Ok(encoded)
+}
+
+fn ensure_traffic_db_file(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() {
+                return Err("traffic state path is not a regular file".to_string());
+            }
+            if meta.permissions().mode() & 0o7777 != 0o600 || meta.nlink() != 1 {
+                return Err("traffic state file has unsafe permissions or links".to_string());
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("traffic state create: {e}"))?;
+        }
+        Err(e) => return Err(format!("traffic state metadata: {e}")),
+    }
+    Ok(())
 }
 
 // ---- IO ----
@@ -716,6 +1110,8 @@ pub struct TickResult {
     pub collect_failed: usize,
     pub windows_pushed: usize,
     pub push_failed: usize,
+    /// Chunks or delete batches whose durable merge-state update failed.
+    pub persist_failed: usize,
     pub dropped: usize,
 }
 
@@ -726,9 +1122,13 @@ pub struct TrafficShipper<S: TrafficSource, K: TrafficSink> {
     pods: Vec<String>,
     cell_id: String,
     acc: TrafficAccumulator,
+    state: Option<Arc<Mutex<TrafficStateStore>>>,
 }
 
 impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
+    /// In-memory constructor used by legacy accumulator tests. Production
+    /// wiring must use [`Self::new_with_state`].
+    #[cfg(test)]
     pub fn new(source: S, sink: K, pods: Vec<String>, cell_id: String) -> Self {
         Self {
             source,
@@ -736,15 +1136,111 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
             pods,
             cell_id,
             acc: TrafficAccumulator::new(),
+            state: None,
         }
+    }
+
+    /// Construct a shipper whose accumulator survives process restarts.
+    /// Opening or loading the state must succeed: running without it would
+    /// silently reintroduce the partial-overwrite failure.
+    pub fn new_with_state(
+        source: S,
+        sink: K,
+        pods: Vec<String>,
+        cell_id: String,
+        state_dir: &Path,
+    ) -> Result<Self, String> {
+        let (state, acc) = TrafficStateStore::open(state_dir)?;
+        Ok(Self {
+            source,
+            sink,
+            pods,
+            cell_id,
+            acc,
+            state: Some(Arc::new(Mutex::new(state))),
+        })
     }
 
     pub fn pending(&self) -> usize {
         self.acc.dirty()
     }
 
+    async fn persist_keys(&mut self, keys: &[BucketKey]) -> Result<(), String> {
+        let missing = keys.iter().any(|key| !self.acc.buckets.contains_key(key));
+        if missing {
+            return Err("traffic merge state is missing a dirty bucket".to_string());
+        }
+        let rows = self.acc.rows_for_keys(keys);
+        let stale: Vec<_> = rows
+            .into_iter()
+            .filter(|(_, _, bucket)| !bucket.persisted)
+            .collect();
+        if stale.is_empty() {
+            return Ok(());
+        }
+        let written: Vec<BucketKey> = stale
+            .iter()
+            .map(|(minute_ms, hostname, _)| (*minute_ms, (*hostname).to_string()))
+            .collect();
+        let encoded = encode_rows(&stale)?;
+        if let Some(state) = self.state.as_ref() {
+            // synchronous=FULL means every commit fsyncs. Keep that blocking
+            // work off the tokio worker, as with the other cell state files.
+            let state = Arc::clone(state);
+            tokio::task::spawn_blocking(move || {
+                let mut store = state
+                    .lock()
+                    .map_err(|_| "traffic state lock poisoned".to_string())?;
+                store.upsert_encoded(&encoded)
+            })
+            .await
+            .map_err(|e| format!("traffic state write task: {e}"))??;
+        }
+        self.acc.mark_persisted(&written);
+        Ok(())
+    }
+
+    fn note_persist_failure(&self, error: &str) {
+        tracing::warn!(error = %error, "traffic merge-state persistence failed");
+        crate::metrics::traffic_event("persist_failed", 0);
+    }
+
+    /// Evict expired rows. Memory is always evicted so a disk failure cannot
+    /// defeat [`MAX_BUCKETS`]; the durable delete is attempted first in the
+    /// normal path. If that delete fails, the stale rows are reported loudly
+    /// and are rejected by the retention pass again if a restart reloads them.
+    /// Returns `(dirty rows dropped, persistence failure)`.
+    async fn evict_expired(&mut self, now_ms: u64) -> (usize, bool) {
+        let keys = self.acc.eviction_keys(now_ms);
+        if keys.is_empty() {
+            return (0, false);
+        }
+        let mut persist_failed = false;
+        if let Some(state) = self.state.as_ref() {
+            let state = Arc::clone(state);
+            let delete_keys = keys.clone();
+            let delete = tokio::task::spawn_blocking(move || {
+                let mut store = state
+                    .lock()
+                    .map_err(|_| "traffic state lock poisoned".to_string())?;
+                store.remove_keys(&delete_keys)
+            })
+            .await
+            .map_err(|e| format!("traffic state delete task: {e}"))
+            .and_then(|result| result);
+            if let Err(e) = delete {
+                persist_failed = true;
+                self.note_persist_failure(&e);
+            }
+        }
+        (self.acc.remove_evicted(&keys), persist_failed)
+    }
+
     pub async fn tick(&mut self, now_ms: u64) -> TickResult {
         let mut result = TickResult::default();
+        let (dropped, persist_failed) = self.evict_expired(now_ms).await;
+        result.dropped += dropped;
+        result.persist_failed += usize::from(persist_failed);
         for pod in self.pods.clone() {
             match self.source.collect(&pod).await {
                 Ok(collection) => {
@@ -768,6 +1264,16 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
             }
         }
         for (keys, windows) in self.acc.dirty_chunks() {
+            // Persist the merged rows before exposing them to the plane. If
+            // the push outcome is ambiguous (or the process dies right after
+            // the plane accepts), a restart still has every contribution the
+            // plane may have stored and re-pushes a snapshot that cannot go
+            // backwards.
+            if let Err(e) = self.persist_keys(&keys).await {
+                result.persist_failed += 1;
+                self.note_persist_failure(&e);
+                break;
+            }
             let report = TrafficReport {
                 schema_version: 1,
                 cell_id: self.cell_id.clone(),
@@ -777,6 +1283,14 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
             match self.sink.push(&report).await {
                 Ok(()) => {
                     self.acc.mark_clean(&keys);
+                    // Keep the clean row for the merge horizon: late pod data
+                    // must be added to this same total after a restart. If
+                    // this write fails the older dirty row remains instead,
+                    // which only causes an idempotent re-push after restart.
+                    if let Err(e) = self.persist_keys(&keys).await {
+                        result.persist_failed += 1;
+                        self.note_persist_failure(&e);
+                    }
                     result.windows_pushed += report.windows.len();
                     crate::metrics::traffic_event("pushed", report.windows.len());
                 }
@@ -791,7 +1305,9 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
                 }
             }
         }
-        result.dropped = self.acc.evict(now_ms);
+        let (dropped, persist_failed) = self.evict_expired(now_ms).await;
+        result.dropped += dropped;
+        result.persist_failed += usize::from(persist_failed);
         if result.dropped > 0 {
             tracing::warn!(
                 dropped = result.dropped,
@@ -1144,6 +1660,205 @@ mod tests {
         assert_eq!(reports[0].cell_id, "cell-1");
         assert_eq!(reports[0].schema_version, 1);
         assert_eq!(reports[0].windows[0].requests, 5);
+    }
+
+    #[test]
+    fn sqlite_state_roundtrips_a_merged_bucket() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let minute = NOW - 2 * MINUTE;
+        let mut acc = TrafficAccumulator::new();
+        acc.merge(&collection(minute, vec![host("app.example.com", 2)]), NOW);
+        acc.merge(&collection(minute, vec![host("app.example.com", 3)]), NOW);
+        let keys: Vec<BucketKey> = acc.buckets.keys().cloned().collect();
+        let rows = acc.rows_for_keys(&keys);
+        {
+            let (mut store, empty) = TrafficStateStore::open(&state_dir).expect("open state");
+            assert!(empty.is_empty());
+            store.upsert_rows(&rows).expect("write state");
+        }
+
+        let (_store, restored) = TrafficStateStore::open(&state_dir).expect("reload state");
+        assert_eq!(restored.len(), 1);
+        assert_eq!(restored.dirty(), 1);
+        let (_, windows) = restored.dirty_chunks().remove(0);
+        let w = &windows[0];
+        assert_eq!(w.requests, 5);
+        assert_eq!(w.bytes_in, 5);
+        assert_eq!(w.bytes_out, 50);
+        assert_eq!(w.status["2xx"], 5);
+        assert_eq!(w.methods["GET"], 5);
+        assert_eq!(w.paths[0].requests, 5);
+        assert_eq!(w.countries[0].requests, 5);
+        assert_eq!(w.visitors.len(), 2);
+    }
+
+    #[test]
+    fn corrupt_state_payload_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let minute = NOW - 2 * MINUTE;
+        let mut acc = TrafficAccumulator::new();
+        acc.merge(&collection(minute, vec![host("app.example.com", 2)]), NOW);
+        let keys: Vec<BucketKey> = acc.buckets.keys().cloned().collect();
+        let rows = acc.rows_for_keys(&keys);
+        {
+            let (mut store, _) = TrafficStateStore::open(&state_dir).expect("open state");
+            store.upsert_rows(&rows).expect("write state");
+        }
+        let conn = rusqlite::Connection::open(state_dir.join("traffic-buckets.sqlite3"))
+            .expect("open corruption connection");
+        conn.execute(
+            "UPDATE buckets SET payload = ?",
+            params![b"not-json".as_slice()],
+        )
+        .expect("corrupt payload");
+        drop(conn);
+
+        assert!(
+            TrafficStateStore::open(&state_dir).is_err(),
+            "corrupt state must not be silently discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn restart_merges_late_pod_data_into_the_reloaded_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let minute = NOW - 2 * MINUTE;
+        let sink = Arc::new(FakeSink {
+            fail: Mutex::new(false),
+            reports: Mutex::new(vec![]),
+        });
+        let mut first_data = BTreeMap::new();
+        first_data.insert(
+            "pod-a".to_string(),
+            vec![collection(minute, vec![host("app.example.com", 2)])],
+        );
+        let mut first = TrafficShipper::new_with_state(
+            FakeSource {
+                data: Mutex::new(first_data),
+            },
+            sink.clone(),
+            vec!["pod-a".to_string(), "pod-b".to_string()],
+            "cell-1".to_string(),
+            &state_dir,
+        )
+        .expect("first shipper");
+        let r = first.tick(NOW).await;
+        assert_eq!(r.windows_pushed, 1);
+        assert_eq!(r.persist_failed, 0);
+        drop(first);
+
+        // A new controller process starts empty in memory but reopens the
+        // same cell state dir. Only pod-b has new data for the same minute.
+        let mut second_data = BTreeMap::new();
+        second_data.insert(
+            "pod-b".to_string(),
+            vec![collection(minute, vec![host("app.example.com", 3)])],
+        );
+        let mut second = TrafficShipper::new_with_state(
+            FakeSource {
+                data: Mutex::new(second_data),
+            },
+            sink.clone(),
+            vec!["pod-a".to_string(), "pod-b".to_string()],
+            "cell-1".to_string(),
+            &state_dir,
+        )
+        .expect("second shipper");
+        let r = second.tick(NOW + 30_000).await;
+        assert_eq!(r.windows_pushed, 1);
+        assert_eq!(r.persist_failed, 0);
+
+        let reports = sink.reports.lock().unwrap();
+        let pushed: Vec<u64> = reports.iter().map(|r| r.windows[0].requests).collect();
+        assert_eq!(
+            pushed,
+            vec![2, 5],
+            "the post-restart snapshot must add pod-b to the stored total, not replace it"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_state_rows_are_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let minute = NOW - 2 * MINUTE;
+        let sink = Arc::new(FakeSink {
+            fail: Mutex::new(false),
+            reports: Mutex::new(vec![]),
+        });
+        let mut data = BTreeMap::new();
+        data.insert(
+            "pod-a".to_string(),
+            vec![collection(minute, vec![host("app.example.com", 2)])],
+        );
+        let mut shipper = TrafficShipper::new_with_state(
+            FakeSource {
+                data: Mutex::new(data),
+            },
+            sink,
+            vec!["pod-a".to_string()],
+            "cell-1".to_string(),
+            &state_dir,
+        )
+        .expect("shipper");
+        let r = shipper.tick(NOW).await;
+        assert_eq!(r.windows_pushed, 1);
+        let r = shipper.tick(NOW + (RETAIN_MINUTES + 3) * MINUTE).await;
+        assert_eq!(r.persist_failed, 0);
+        drop(shipper);
+
+        let (_store, restored) = TrafficStateStore::open(&state_dir).expect("reload state");
+        assert!(restored.is_empty());
+    }
+
+    #[tokio::test]
+    async fn unpushed_dirty_snapshot_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let state_dir = dir.path().join("state");
+        let minute = NOW - 2 * MINUTE;
+        let sink = Arc::new(FakeSink {
+            fail: Mutex::new(true),
+            reports: Mutex::new(vec![]),
+        });
+        let mut first_data = BTreeMap::new();
+        first_data.insert(
+            "pod-a".to_string(),
+            vec![collection(minute, vec![host("app.example.com", 2)])],
+        );
+        let mut first = TrafficShipper::new_with_state(
+            FakeSource {
+                data: Mutex::new(first_data),
+            },
+            sink.clone(),
+            vec!["pod-a".to_string()],
+            "cell-1".to_string(),
+            &state_dir,
+        )
+        .expect("first shipper");
+        let r = first.tick(NOW).await;
+        assert_eq!(r.push_failed, 1);
+        drop(first);
+
+        let mut second = TrafficShipper::new_with_state(
+            FakeSource {
+                data: Mutex::new(BTreeMap::new()),
+            },
+            sink.clone(),
+            vec!["pod-a".to_string()],
+            "cell-1".to_string(),
+            &state_dir,
+        )
+        .expect("second shipper");
+        assert_eq!(second.pending(), 1);
+        *sink.fail.lock().unwrap() = false;
+        let r = second.tick(NOW + 30_000).await;
+        assert_eq!(r.windows_pushed, 1);
+        let reports = sink.reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(reports[0].windows[0].requests, 2);
     }
 
     #[test]

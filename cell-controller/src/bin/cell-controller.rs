@@ -1059,9 +1059,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     // Per-hostname traffic analytics: drain every pod's completed minutes
     // (read-and-delete), merge them per host-minute, push snapshots to the
-    // control plane. Exactly one collector per cell must run — a second
-    // replica would split the drained minutes between two partial
-    // snapshots that overwrite each other upstream.
+    // control plane. The merged accumulator is persisted before every push
+    // and reloaded after a restart, so late pod data extends the stored
+    // minute instead of overwriting it with a partial snapshot. Exactly one
+    // collector per cell must still run — a second live replica would split
+    // the drained minutes between two partial snapshots that overwrite each
+    // other upstream.
     if let Some(traffic_cfg) = config.traffic_analytics.as_ref() {
         let pod_bases: Vec<(String, String)> = config
             .pods
@@ -1086,25 +1089,39 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             (Ok(src), Ok(sink)) => {
                 let ids = src.pod_ids();
                 let cell = config.cell_id.clone();
-                tokio::spawn(async move {
-                    let mut shipper =
-                        cell_controller::traffic::TrafficShipper::new(src, sink, ids, cell);
-                    let mut tick = tokio::time::interval(tick_every);
-                    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-                    loop {
-                        tick.tick().await;
-                        let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
-                        let r = shipper.tick(now).await;
-                        if r.windows_pushed > 0 {
-                            tracing::debug!(
-                                windows = r.windows_pushed,
-                                pending = shipper.pending(),
-                                "traffic analytics pushed"
-                            );
-                        }
+                let state_dir = config
+                    .fence_file
+                    .as_ref()
+                    .and_then(|f| std::path::Path::new(f).parent().map(|d| d.to_path_buf()))
+                    .or_else(|| config.cron_state_dir.clone())
+                    .unwrap_or_else(|| std::path::PathBuf::from("."))
+                    .join("traffic");
+                match cell_controller::traffic::TrafficShipper::new_with_state(
+                    src, sink, ids, cell, &state_dir,
+                ) {
+                    Ok(mut shipper) => {
+                        tokio::spawn(async move {
+                            let mut tick = tokio::time::interval(tick_every);
+                            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            loop {
+                                tick.tick().await;
+                                let now = chrono::Utc::now().timestamp_millis().max(0) as u64;
+                                let r = shipper.tick(now).await;
+                                if r.windows_pushed > 0 {
+                                    tracing::debug!(
+                                        windows = r.windows_pushed,
+                                        pending = shipper.pending(),
+                                        "traffic analytics pushed"
+                                    );
+                                }
+                            }
+                        });
+                        tracing::info!("traffic analytics collector enabled");
                     }
-                });
-                tracing::info!("traffic analytics collector enabled");
+                    Err(e) => {
+                        tracing::error!(%e, "traffic merge-state init failed — analytics off");
+                    }
+                }
             }
             (Err(e), _) | (_, Err(e)) => {
                 tracing::error!(%e, "traffic analytics collector init failed — analytics off");

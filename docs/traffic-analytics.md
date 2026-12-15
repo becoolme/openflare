@@ -37,6 +37,20 @@ Both containers must read the token from the same secret.
   collector always pushes the merged total, never a delta. Buckets are
   kept for 15 minutes; if a pod hands out a minute in a later tick, the
   collector re-pushes the larger snapshot.
+- Before a dirty snapshot may be pushed, the collector writes the merged
+  bucket to a SQLite state file in the cell state directory
+  (`<state dir>/traffic/traffic-buckets.sqlite3`, inside a private 0700
+  directory). The state dir is the fence file's parent, then
+  `cron_state_dir`, then the controller working directory as the local-dev
+  fallback. Clean buckets stay there for the merge horizon. A controller
+  restart reloads them, so late pod data is added to the same total instead
+  of replacing the stored minute with only that pod's partial counts. This
+  guarantee requires one collector at a time and a state directory that
+  itself survives the restart (normally the durable volume used for the
+  revision fence). If that state cannot be opened or written, the collector
+  stays off or skips the push rather than risking a partial overwrite. A
+  crash after a pod drain but before the pre-push write can still lose the
+  newly drained data; it cannot make an already stored count go down.
 - A bucket stays pending until a push that contains it succeeds. Pending
   buckets are kept for up to 60 minutes while the control plane is
   unreachable, then dropped (`of_cell_traffic_push_total{outcome="dropped"}`).
@@ -64,9 +78,10 @@ Both containers must read the token from the same secret.
 ## Limitations
 
 - **One collector per cell.** The pod endpoint is read-and-delete, so two
-  cell-controller replicas would each push a partial snapshot for the same
-  minute and overwrite each other upstream. Run a single replica (the
-  default) for cells with analytics enabled.
+  live cell-controller replicas would still split the minute and overwrite
+  each other upstream; restart persistence does not coordinate simultaneous
+  writers. Run a single replica (the default) for cells with analytics
+  enabled.
 - **Unique visitors across pods are approximate.** Each of-host process
   salts visitor hashes with its own random key, so one visitor reaching
   two pods in the same minute is counted twice.
@@ -74,7 +89,7 @@ Both containers must read the token from the same secret.
 ## Observability
 
 - `of_cell_traffic_push_total{outcome}`: `pushed`, `push_failed`,
-  `collect_failed`, `dropped`.
+  `persist_failed`, `collect_failed`, `dropped`.
 - `of_cell_traffic_windows_total{outcome}`: host-minute windows pushed or
   dropped.
 - `of_cell_traffic_skipped_total`: windows skipped before merge (invalid
