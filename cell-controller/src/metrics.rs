@@ -25,7 +25,7 @@ fn reg() -> &'static Registry {
         r.declare_counter("of_cell_meter_push_total", "Usage meter pushes by outcome (pushed|scrape_failed|push_failed).");
         r.declare_counter("of_cell_meter_entries_total", "Worker usage entries accepted by the control plane.");
         r.declare_counter("of_cell_meter_overflow_dropped_total", "Meter samples skipped because of-metrics folded their worker id to _overflow.");
-        r.declare_counter("of_cell_traffic_push_total", "Traffic analytics collector events by outcome (pushed|push_failed|collect_failed|dropped).");
+        r.declare_counter("of_cell_traffic_push_total", "Traffic analytics collector events by outcome (pushed|push_failed|persist_failed|collect_failed|dropped).");
         r.declare_counter("of_cell_traffic_windows_total", "Traffic analytics host-minute windows by outcome (pushed|dropped).");
         r.declare_counter("of_cell_traffic_skipped_total", "Traffic analytics windows skipped before push (invalid hostname or stale minute).");
         r.declare_counter("of_cell_poll_errors_total", "Pull/fetch errors by source (desired|render_inputs).");

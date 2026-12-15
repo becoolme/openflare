@@ -857,6 +857,7 @@ dependencies = [
  "of-sql",
  "parquet 59.3.3",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",
