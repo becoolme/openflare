@@ -21,6 +21,16 @@
 //! - **identity, not prefix**: the executor passes `(tenant, storageId)`
 //!   and the backend derives the physical prefix — a payload can never
 //!   name an arbitrary prefix.
+//! - **cross-process writer fence**: tenant writes run in the
+//!   provider process while purge passes run in the
+//!   cell-controller process, so each fs backend also coordinates
+//!   through an on-disk flock + generation guard
+//!   ([`PurgeLockPaths`]): writers hold a shared flock and are
+//!   refused if a purge completed since their generation snapshot;
+//!   purge passes hold the exclusive flock while deleting and
+//!   bump the generation on completion. Without it a writer in
+//!   one process could recreate a directory another process had
+//!   just reported purged (issue #593).
 
 use crate::error::ProviderError;
 use std::io::Read;
@@ -350,10 +360,11 @@ pub async fn purge_dir_bounded(
         .map_err(|_| ProviderError::KvUnavailable)?
 }
 
-/// Synchronous core of [`purge_dir_bounded`] — the fs R2 purge runs
-/// it inside `spawn_blocking` while holding the bucket write gate
-/// (issue #593), so the gate's drain wait and the deletions share
-/// one blocking thread.
+/// Synchronous core of [`purge_dir_bounded`] — the fs R2 and fs KV
+/// purges run it inside `spawn_blocking` while holding their
+/// writer/purge gates plus the cross-process exclusive flock
+/// (issue #593), so the drain waits and the deletions share one
+/// blocking thread.
 pub(crate) fn purge_dir_bounded_block(
     dir: &std::path::Path,
     max_files: usize,

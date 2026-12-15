@@ -397,8 +397,11 @@ impl KvProvider for FsKvProvider {
 
     async fn delete(&self, ctx: &BindingContext, key: &[u8]) -> Result<(), ProviderError> {
         let dir = ns_dir(&self.root, ctx);
+        let snapshot =
+            crate::purge::snapshot_purge_generation(&crate::purge::purge_lock_paths(&dir))
+                .map_err(|_| ProviderError::KvUnavailable)?;
         let key = key.to_vec();
-        blocking(move || delete_blocking(&dir, &key)).await
+        blocking(move || delete_blocking(&dir, &key, snapshot)).await
     }
 
     async fn list(
@@ -528,7 +531,26 @@ fn put_blocking(
         .map_err(|_| ProviderError::KvUnavailable)
 }
 
-fn delete_blocking(dir: &Path, key: &[u8]) -> Result<(), ProviderError> {
+fn delete_blocking(dir: &Path, key: &[u8], snapshot: u64) -> Result<(), ProviderError> {
+    // Issue #593: hold the shared cross-process flock across the
+    // delete when the namespace directory exists, re-checking the
+    // generation snapshotted at the caller's entry. A stale delete
+    // descheduled across a completed purge is refused instead of
+    // unlinking a fresh incarnation's entry; an absent directory
+    // needs no guard (every unlink below is a no-op there).
+    let _fs_guard = if dir.is_dir() {
+        let lock_paths = crate::purge::purge_lock_paths(dir);
+        Some(
+            crate::purge::acquire_shared_purge_guard(&lock_paths, snapshot).map_err(
+                |e| match e {
+                    crate::purge::PurgeLockError::Blocked => ProviderError::KvBusy,
+                    crate::purge::PurgeLockError::Io => ProviderError::KvUnavailable,
+                },
+            )?,
+        )
+    } else {
+        None
+    };
     let path = entry_path(dir, key);
     let unlink = || match std::fs::remove_file(&path) {
         Ok(()) => Ok(()),
@@ -970,8 +992,11 @@ impl super::KvDataBackend for FsKvProvider {
         key: &[u8],
     ) -> Result<(), ProviderError> {
         let dir = ns_dir_for(&self.root, tenant_id, namespace_id);
+        let snapshot =
+            crate::purge::snapshot_purge_generation(&crate::purge::purge_lock_paths(&dir))
+                .map_err(|_| ProviderError::KvUnavailable)?;
         let key = key.to_vec();
-        blocking(move || delete_blocking(&dir, &key)).await
+        blocking(move || delete_blocking(&dir, &key, snapshot)).await
     }
 
     async fn data_list(
@@ -1482,6 +1507,44 @@ mod tests {
         // A put starting after the purge is a fresh incarnation.
         put_blocking(&dir, b"after", b"v", &KvPutOptions::default(), None).unwrap();
         assert_eq!(get_blocking(&dir, b"after").unwrap().unwrap().value, b"v");
+    }
+
+    /// Issue #593: a delete whose generation snapshot predates a
+    /// completed purge must be refused instead of unlinking an
+    /// entry of the fresh incarnation.
+    #[test]
+    fn stale_delete_is_refused_after_completed_purge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("ns");
+        let persistent = KvPutOptions::default();
+        put_blocking(&dir, b"old", b"v", &persistent, None).unwrap();
+
+        // A completed purge pass in another process bumps the
+        // on-disk generation; the namespace is then rewritten by a
+        // fresh incarnation writer.
+        let paths = crate::purge::purge_lock_paths(&dir);
+        let exclusive = crate::purge::acquire_exclusive_purge_guard(
+            &paths,
+            std::time::Instant::now() + std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+        .unwrap();
+        exclusive.bump_generation().unwrap();
+        drop(exclusive);
+        put_blocking(&dir, b"fresh", b"v", &persistent, None).unwrap();
+
+        let denied = delete_blocking(&dir, b"fresh", 0).unwrap_err();
+        assert!(matches!(denied, ProviderError::KvBusy), "{denied:?}");
+        assert_eq!(
+            get_blocking(&dir, b"fresh").unwrap().unwrap().value,
+            b"v",
+            "stale delete must not unlink the fresh entry"
+        );
+
+        // A delete snapshotting the current generation proceeds.
+        let snapshot = crate::purge::snapshot_purge_generation(&paths).unwrap();
+        delete_blocking(&dir, b"fresh", snapshot).unwrap();
+        assert!(get_blocking(&dir, b"fresh").unwrap().is_none());
     }
 
     /// Child-process half of
