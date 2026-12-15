@@ -1378,7 +1378,7 @@ fn detect_workerd_kind(workerd: Option<&Path>) -> WorkerdKind {
 /// local attacker who pre-created (or symlinked) that directory
 /// controlled the diff input and the field names printed to the
 /// operator terminal (#862). Rendering in memory removes the shared
-/// temp directory entirely — there is nothing to squat, symlink or
+/// temp directory entirely: there is nothing to squat, symlink or
 /// clean up.
 fn config_diff(
     root: &Path,
