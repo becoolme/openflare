@@ -7266,6 +7266,7 @@ mod tests {
             scoped_generated_resource_name("api", "BUCKET", "local", "team-b")
         );
         assert_ne!(team_a, team_b);
+        assert_eq!(plane.post_count("/api/v1/cells/local/r2/buckets"), 2);
         let state = plane.state.lock().unwrap();
         assert_eq!(state.buckets.len(), 2, "{:?}", state.buckets);
         assert!(state
@@ -7300,6 +7301,7 @@ mod tests {
         );
         assert_ne!(team_b, unscoped);
         assert_ne!(team_b, team_a_scoped);
+        assert_eq!(plane.post_count("/api/v1/cells/local/r2/buckets"), 1);
         let state = plane.state.lock().unwrap();
         assert_eq!(state.buckets.len(), 3, "{:?}", state.buckets);
         assert!(state
