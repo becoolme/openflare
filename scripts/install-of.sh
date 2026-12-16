@@ -1,6 +1,12 @@
 #!/bin/sh
 # Install a released `of` binary with checksum verification.
 #
+# The checksum is an integrity check, not a supply-chain signature, and this
+# installer script is itself only a convenience download protected by transport
+# security. Releases also publish keyless sigstore bundles;
+# docs/release-verification.md gives the manual cosign verification flow to use
+# before executing anything downloaded.
+#
 #   scripts/install-of.sh [of-vX.Y.Z]
 #
 # Env overrides: OF_VERSION, OF_PREFIX (default /usr/local/bin), OF_REPO.

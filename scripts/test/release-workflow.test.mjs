@@ -3,11 +3,22 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 
 const workflow = readFileSync(new URL("../../.github/workflows/release.yml", import.meta.url), "utf8");
+const cosignPin = readFileSync(new URL("../release/cosign-pin.env", import.meta.url), "utf8");
+const syftPin = readFileSync(new URL("../release/syft-pin.env", import.meta.url), "utf8");
+const installCosign = readFileSync(new URL("../release/install-cosign.sh", import.meta.url), "utf8");
+const installSyft = readFileSync(new URL("../release/install-syft.sh", import.meta.url), "utf8");
+const releaseNotes = readFileSync(new URL("../release/write-release-notes.py", import.meta.url), "utf8");
 
 function linuxRunner(target) {
   const pattern = new RegExp(`\\{ os: ([^,]+), target: ${target}, name: linux-[^ }]+ \\}`);
   const match = workflow.match(pattern);
   assert.ok(match, `release matrix is missing the ${target} linux leg`);
+  return match[1];
+}
+
+function pinValue(source, key) {
+  const match = source.match(new RegExp(`^${key}='([^']+)'$`, "m"));
+  assert.ok(match, `${key} is missing from the supply-chain pin`);
   return match[1];
 }
 
@@ -19,6 +30,36 @@ function jobBlock(name) {
   const afterMarker = bodyStart + marker.length;
   const next = workflow.slice(afterMarker).search(/\n  [a-zA-Z0-9_-]+:\n/);
   return next === -1 ? workflow.slice(bodyStart) : workflow.slice(bodyStart, afterMarker + next);
+}
+
+// Every `run:` script body in the workflow (block scalars and one-liners).
+function runBlocks() {
+  const lines = workflow.split("\n");
+  const blocks = [];
+  for (let i = 0; i < lines.length; i += 1) {
+    const match = lines[i].match(/^(\s*)(?:- )?run:(.*)$/);
+    if (!match) continue;
+    const inline = match[2].trim();
+    if (inline && !/^[|>][-+]?$/.test(inline)) {
+      blocks.push(inline);
+      continue;
+    }
+    const indent = match[1].length;
+    const body = [];
+    for (let j = i + 1; j < lines.length; j += 1) {
+      const line = lines[j];
+      if (line.trim() !== "" && line.match(/^\s*/)[0].length <= indent) break;
+      body.push(line);
+    }
+    blocks.push(body.join("\n"));
+  }
+  return blocks;
+}
+
+function stepIndex(name) {
+  const index = workflow.indexOf(`- name: ${name}\n`);
+  assert.notEqual(index, -1, `release workflow is missing the "${name}" step`);
+  return index;
 }
 
 test("linux release legs keep the glibc-compatible Ubuntu baseline", () => {
@@ -77,8 +118,8 @@ test("release gates on a recent green conformance run before building", () => {
   const release = jobBlock("release");
 
   assert.match(workflow, /workflow_dispatch:[\s\S]*conformance_override_reason:/);
-  assert.match(build, /\n    needs: conformance-gate\n/);
-  assert.match(release, /\n    needs: \[build, conformance-gate\]\n/);
+  assert.match(build, /\n    needs: \[release-inputs, conformance-gate\]\n/);
+  assert.match(release, /\n    needs: \[release-inputs, build, conformance-gate\]\n/);
   assert.match(gate, /\n      contents: read\n/);
   assert.match(gate, /\n      actions: read\n/);
   assert.match(gate, /node scripts\/check-conformance-gate\.mjs/);
@@ -121,7 +162,206 @@ test("release manifest and notes cite the conformance gate result", () => {
     /CONFORMANCE_OVERRIDE_REASON: \$\{\{ needs\.conformance-gate\.outputs\.override_reason \}\}/,
   );
   assert.match(release, /conformance,/);
-  assert.match(release, /Conformance: green run/);
-  assert.match(release, /Conformance: recent green default-branch run/);
-  assert.match(release, /Conformance gate: OVERRIDDEN/);
+  assert.match(releaseNotes, /Conformance: green run/);
+  assert.match(releaseNotes, /Conformance: recent green default-branch run/);
+  assert.match(releaseNotes, /Conformance gate: OVERRIDDEN/);
+});
+
+test("release permissions are read-only by default and signing is scoped to the release job", () => {
+  assert.match(workflow, /^permissions:\n  contents: read\n/m);
+  const releaseJob = workflow.slice(workflow.indexOf("\n  release:\n"));
+  for (const permission of ["contents: write", "id-token: write", "attestations: write"]) {
+    assert.match(releaseJob, new RegExp(`^      ${permission.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`, "m"));
+  }
+});
+
+test("primary artifact inventory exactly matches the release matrix", () => {
+  const names = [...workflow.matchAll(/name: (linux-x64|linux-arm64|macos-x64|macos-arm64) \}/g)].map(
+    (match) => match[1],
+  );
+  assert.deepEqual(names.sort(), ["linux-arm64", "linux-x64", "macos-arm64", "macos-x64"]);
+  for (const name of names) {
+    assert.match(workflow, new RegExp(`^            of-${name} \\\\$`, "m"), `missing of-${name} inventory entry`);
+    assert.match(
+      workflow,
+      new RegExp(`^            of-runtime-${name}\\.tar\\.gz \\\\$`, "m"),
+      `missing of-runtime-${name}.tar.gz inventory entry`,
+    );
+  }
+  assert.match(workflow, /printf 'manifest\.json\\n' >> \/tmp\/release-artifacts/);
+  assert.match(workflow, /expected 9 primary release artifacts/);
+});
+
+test("supply-chain tools are pinned by strict version and sha256", () => {
+  for (const [source, prefix] of [
+    [cosignPin, "OPENFLARE_COSIGN"],
+    [syftPin, "OPENFLARE_SYFT"],
+  ]) {
+    assert.match(pinValue(source, `${prefix}_VERSION`), /^v\d+\.\d+\.\d+$/);
+    for (const arch of ["AMD64", "ARM64"]) {
+      assert.match(pinValue(source, `${prefix}_LINUX_${arch}_SHA256`), /^[0-9a-f]{64}$/);
+    }
+  }
+  for (const script of [installCosign, installSyft]) {
+    assert.match(script, /sha256 mismatch/);
+    assert.match(script, /exceeded the .*byte bound/);
+    assert.match(script, /reports an unexpected version/);
+  }
+  assert.match(workflow, /bash scripts\/release\/install-cosign\.sh \/tmp\/cosign/);
+  assert.match(workflow, /bash scripts\/release\/install-syft\.sh \/tmp\/syft/);
+});
+
+test("release generates an SPDX SBOM for every primary artifact", () => {
+  assert.match(workflow, /\/tmp\/syft scan "file:dist\/\$artifact"/);
+  assert.match(workflow, /--source-name "\$artifact"/);
+  assert.match(workflow, /--source-version "\$tag"/);
+  assert.match(workflow, /spdx-json=dist\/sboms\/\$artifact\.spdx\.json/);
+  assert.match(workflow, /done < \/tmp\/release-artifacts/);
+  assert.match(workflow, /sboms\.manifest\.txt/);
+});
+
+test("every primary artifact and SBOM is keyless-signed and verified before publication", () => {
+  const signStep = workflow.indexOf("- name: Keyless-sign and verify the release artifacts");
+  const attestStep = workflow.indexOf("- name: Attest release artifact provenance");
+  const uploadStep = stepIndex("Upload release assets to a draft release");
+  assert.ok(signStep !== -1 && attestStep !== -1);
+  assert.ok(signStep < attestStep, "signatures must exist before provenance attestation");
+  assert.ok(attestStep < uploadStep, "all supply-chain evidence must be created before upload");
+
+  const signing = workflow.slice(signStep, attestStep);
+  assert.match(signing, /cosign sign-blob --yes/);
+  assert.match(signing, /cosign verify-blob/);
+  assert.match(signing, /--certificate-identity-regexp "\$certificate_identity_regexp"/);
+  assert.match(signing, /--certificate-oidc-issuer https:\/\/token\.actions\.githubusercontent\.com/);
+  assert.match(signing, /refs\/\(heads\/main\|tags\/of-v\[\^\/\]\+\)/);
+  assert.equal((signing.match(/sign-blob --yes/g) ?? []).length, 2, "primary and SBOM signing loops must both sign");
+  assert.equal((signing.match(/verify-blob/g) ?? []).length, 2, "primary and SBOM verification loops must both verify");
+});
+
+test("release publishes sigstore bundles, SBOMs and provenance evidence", () => {
+  assert.match(
+    workflow,
+    /uses: actions\/attest-build-provenance@[0-9a-f]{40} # v\d+\.\d+\.\d+/,
+  );
+  assert.match(workflow, /subject-path: \|\n            dist\/of-\*\n            dist\/manifest\.json\*\n            dist\/sboms\/\*/);
+  assert.match(workflow, /gh release upload "\$tag"/);
+  assert.match(workflow, /dist\/of-\* dist\/manifest\.json\* dist\/sboms\/\*/);
+  assert.match(workflow, /python3 scripts\/release\/write-release-notes\.py/);
+  assert.match(workflow, /gh release edit "\$tag"/);
+});
+
+test("uploaded assets, downloaded bundles and provenance are verified after upload", () => {
+  const uploadStep = stepIndex("Upload release assets to a draft release");
+  const verifyStep = stepIndex("Verify the uploaded release assets");
+  const publishStep = stepIndex("Publish the verified release");
+  assert.ok(uploadStep < verifyStep && verifyStep < publishStep);
+  const verification = workflow.slice(verifyStep, publishStep);
+  // The tags endpoint does not return drafts; the release is fetched by id.
+  assert.match(verification, /gh api "repos\/\$GITHUB_REPOSITORY\/releases\/\$RELEASE_ID"/);
+  assert.doesNotMatch(verification, /releases\/tags\//);
+  assert.match(verification, /python3 scripts\/release\/check-published-release\.py/);
+  assert.match(verification, /select\(\.name \| endswith\("\.sigstore\.json"\)\)/);
+  assert.match(verification, /-H 'Accept: application\/octet-stream'/);
+  assert.match(verification, /releases\/assets\/\$asset_id/);
+  assert.match(verification, /verify_published_bundle "dist\/\$artifact"/);
+  assert.match(verification, /verify_published_bundle "dist\/sboms\/\$sbom"/);
+  assert.match(verification, /verify_published_bundle dist\/sboms\/sboms\.manifest\.txt/);
+  assert.match(verification, /gh attestation verify "\$artifact"/);
+  assert.match(verification, /--cert-identity-regex "\$certificate_identity_regexp"/);
+  assert.match(verification, /--cert-oidc-issuer https:\/\/token\.actions\.githubusercontent\.com/);
+});
+
+test("release validates the tag and binds it to the built commit before upload", () => {
+  assert.match(workflow, /invalid release tag: \$tag/);
+  assert.match(workflow, /tagged_sha=\$\(gh api "repos\/\$GITHUB_REPOSITORY\/commits\/\$tag" --jq '\.sha'\)/);
+  assert.match(workflow, /not this build commit \$GITHUB_SHA/);
+});
+
+test("release artifact checksums are verified before signing", () => {
+  const inventoryStep = workflow.indexOf("- name: Inventory the primary release artifacts");
+  const signStep = workflow.indexOf("- name: Keyless-sign and verify the release artifacts");
+  assert.ok(inventoryStep !== -1 && signStep !== -1 && inventoryStep < signStep);
+  const inventory = workflow.slice(inventoryStep, signStep);
+  assert.match(inventory, /sha256sum -c "\$artifact\.sha256"/);
+  assert.match(inventory, /missing checksum for \$artifact/);
+  assert.match(inventory, /checksum mismatch for \$artifact/);
+});
+
+test("GitHub existence checks fail closed on lookup errors", () => {
+  assert.equal((workflow.match(/unable to check whether tag \$tag exists/g) ?? []).length, 2);
+  assert.match(workflow, /grep -q 'HTTP 404'/);
+  assert.match(workflow, /unable to check whether release \$tag exists/);
+  assert.match(workflow, /grep -Eq 'HTTP 404\|release not found'/);
+});
+
+test("release coordinates are validated before the build matrix starts", () => {
+  const inputsJob = workflow.indexOf("\n  release-inputs:\n");
+  const buildJob = workflow.indexOf("\n  build:\n");
+  assert.ok(inputsJob !== -1 && buildJob !== -1 && inputsJob < buildJob);
+  assert.match(workflow, /workflow_dispatch\/refs\/heads\/main/);
+  assert.match(workflow, /push\/refs\/tags\/\$tag/);
+  assert.match(workflow, /needs: \[release-inputs, conformance-gate\]/);
+  assert.match(workflow, /needs: \[release-inputs, build, conformance-gate\]/);
+  assert.match(workflow, /OF_RELEASE_TAG: \$\{\{ needs\.release-inputs\.outputs\.tag \}\}/);
+});
+
+test("releases are staged as drafts and published only after verification", () => {
+  const uploadStep = stepIndex("Upload release assets to a draft release");
+  const verifyStep = stepIndex("Verify the uploaded release assets");
+  const publishStep = stepIndex("Publish the verified release");
+  const staging = workflow.slice(uploadStep, verifyStep);
+  const verification = workflow.slice(verifyStep, publishStep);
+  const publish = workflow.slice(publishStep);
+
+  // A new release is created as a draft so installers and `of upgrade` never
+  // see it before every asset is uploaded and verified.
+  assert.match(staging, /gh release create "\$tag" \\\n\s+--draft \\/);
+  assert.match(staging, /echo "release_id=\$release_id" >> "\$GITHUB_OUTPUT"/);
+  assert.match(staging, /echo "draft=\$release_draft" >> "\$GITHUB_OUTPUT"/);
+  assert.match(staging, /expected exactly one release for \$tag/);
+  assert.doesNotMatch(staging, /--draft=false/);
+  assert.doesNotMatch(verification, /--draft=false/);
+  // `--draft=false` appears only in the final step, after the verify step
+  // has run check-published-release.py.
+  assert.equal((workflow.match(/--draft=false/g) ?? []).length, 1);
+  assert.ok(
+    workflow.indexOf("check-published-release.py") < workflow.indexOf("--draft=false"),
+    "the release must be published only after the uploaded assets are verified",
+  );
+  assert.match(publish, /if \[ "\$RELEASE_DRAFT" = true \]; then\n\s+gh release edit "\$tag" --draft=false/);
+  assert.match(publish, /RELEASE_ID: \$\{\{ steps\.stage\.outputs\.release_id \}\}/);
+  assert.match(publish, /RELEASE_DRAFT: \$\{\{ steps\.stage\.outputs\.draft \}\}/);
+  // Same "latest" semantics as `gh release create <tag> <assets>` on main.
+  for (const block of runBlocks()) {
+    assert.doesNotMatch(block, /--latest|make_latest/);
+  }
+  // The publish step must be unconditional on success, never always().
+  assert.doesNotMatch(publish.split("\n      - name:")[0], /\n        if:/);
+});
+
+test("untrusted expressions reach run scripts only through env", () => {
+  const blocks = runBlocks();
+  assert.ok(blocks.length > 10, "expected to find the workflow run scripts");
+  for (const block of blocks) {
+    assert.ok(!block.includes("${{ inputs."), `run script interpolates a dispatch input:\n${block}`);
+    assert.ok(!block.includes("${{ github.event."), `run script interpolates event data:\n${block}`);
+    assert.ok(
+      !block.includes("${{ needs.release-inputs.outputs.tag }}"),
+      `run script interpolates the release tag:\n${block}`,
+    );
+    assert.ok(!block.includes("github.ref_name"), `run script interpolates the ref name:\n${block}`);
+  }
+  assert.match(
+    workflow,
+    /\n          TAG_INPUT: \$\{\{ startsWith\(github\.ref, 'refs\/tags\/'\) && github\.ref_name \|\| inputs\.release_tag \}\}\n/,
+  );
+  assert.match(workflow, /\n      RELEASE_TAG: \$\{\{ needs\.release-inputs\.outputs\.tag \}\}\n/);
+  // Whole-string validation: [[ =~ ]] plus an explicit newline rejection,
+  // never a line-based grep that a multi-line value could slip through.
+  const inputs = jobBlock("release-inputs");
+  assert.match(
+    inputs,
+    /if \[\[ "\$tag" == \*\$'\\n'\* \|\| ! "\$tag" =~ \^of-v\[A-Za-z0-9\]\[A-Za-z0-9\._-\]\*\$ \]\]; then/,
+  );
+  assert.doesNotMatch(workflow, /printf '%s' "\$tag" \| grep -Eq/);
 });
