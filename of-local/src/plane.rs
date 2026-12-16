@@ -2695,12 +2695,24 @@ struct TeamResourceUse {
     resource_id: String,
 }
 
+fn worker_detail_resource_evidence_bindings(detail: &serde_json::Value) -> Vec<&serde_json::Value> {
+    let mut rows = worker_detail_active_bindings(detail);
+    if let Some(versions) = detail.get("versions").and_then(|v| v.as_array()) {
+        for version in versions {
+            if let Some(bindings) = version.get("bindings").and_then(|v| v.as_array()) {
+                rows.extend(bindings.iter());
+            }
+        }
+    }
+    rows
+}
+
 fn collect_resource_uses(
     users: &mut std::collections::BTreeSet<TeamResourceUse>,
     worker_name: &str,
     detail: &serde_json::Value,
 ) {
-    for binding in worker_detail_active_bindings(detail) {
+    for binding in worker_detail_resource_evidence_bindings(detail) {
         let Some(resource_type) = binding.get("type").and_then(|v| v.as_str()) else {
             continue;
         };
@@ -2722,12 +2734,14 @@ fn collect_resource_uses(
     }
 }
 
-/// Return every KV/R2/D1 worker/binding/resource reference in the team's
-/// active versions. Old automatic names carried no ownership metadata, so
-/// these bindings are the only fleet-wide ownership evidence an older plane
-/// exposes. Version history is deliberately not treated as ownership: the
-/// detail endpoint caps that history, while a suspended worker still exposes
-/// its selected version here.
+/// Return every KV/R2/D1 worker/binding/resource reference the plane exposes
+/// through the team's worker list and detail endpoints. Old automatic names
+/// carried no ownership metadata, so these bindings are the only fleet-wide
+/// ownership evidence an older plane exposes.
+/// Active bindings are the primary evidence; returned inactive versions are
+/// included too because they remain rollback or activation candidates. That
+/// history is capped and can be pruned, so absence of a collision is not proof,
+/// but a collision visible there must still fail closed.
 async fn team_resource_uses(
     client: &PlaneClient,
     cell: &str,
@@ -2782,7 +2796,7 @@ fn inherited_auto_name(
 
 fn foreign_inherited_auto_error(family: &str, binding_name: &str, resource_kind: &str) -> String {
     format!(
-        "{family} binding {binding_name} is bound to a {resource_kind} that matches neither the legacy nor current automatic resource name; set an explicit target in the configuration to keep that {resource_kind}, or restore the automatic target before deploying"
+        "{family} binding {binding_name} is bound to a {resource_kind} that matches neither the legacy nor current automatic resource name; set an explicit target in the configuration to keep that {resource_kind} before deploying"
     )
 }
 
@@ -5125,6 +5139,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn translate_bindings_auto_reuses_existing_collision_resistant_resources() {
+        for (family, binding, resource_type, resource_id, list_path, list_body) in [
+            (
+                "kv",
+                "CACHE",
+                "KV",
+                "ns-stable".to_string(),
+                "/api/v1/cells/local/kv/namespaces",
+                serde_json::json!({"data":{"namespaces":[{"namespace_id":"ns-stable","title":generated_resource_name("hello", "CACHE")}]}}).to_string(),
+            ),
+            (
+                "r2",
+                "BUCKET",
+                "R2",
+                generated_resource_name("hello", "BUCKET"),
+                "/api/v1/cells/local/r2/buckets",
+                serde_json::json!({"data":{"buckets":[{"bucket_name":generated_resource_name("hello", "BUCKET")}]}}).to_string(),
+            ),
+            (
+                "d1",
+                "DB",
+                "D1",
+                "db-stable".to_string(),
+                "/api/v1/cells/local/d1/databases",
+                serde_json::json!({"data":{"databases":[{"database_id":"db-stable","name":generated_resource_name("hello", "DB")}]}}).to_string(),
+            ),
+        ] {
+            let (url, server) = scripted_plane(
+                vec![
+                    (
+                        "GET".into(),
+                        "/api/v1/cells/local/teams/local/workers/hello".into(),
+                        404,
+                        r#"{"error":{"code":"OF_WORKER_NOT_FOUND","message":"Worker not found"}}"#
+                            .into(),
+                    ),
+                    ("GET".into(), list_path.into(), 200, list_body),
+                ],
+                2,
+            )
+            .await;
+            let client = plane_client(url);
+            let out = translate_plane_bindings(
+                &client,
+                "local",
+                "local",
+                "hello",
+                &serde_json::json!({family: {binding: {"autoProvision": true}}}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.len(), 1, "{family}");
+            assert_eq!(out[0]["type"], serde_json::json!(resource_type), "{family}");
+            assert_eq!(out[0]["resourceId"], serde_json::json!(resource_id), "{family}");
+            let seen = server.await.unwrap();
+            assert_eq!(seen.len(), 2, "{family}: {seen:?}");
+            assert!(
+                seen.iter().all(|path| path.starts_with("GET ")),
+                "existing generated resource must be reused without a create: {seen:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn translate_bindings_auto_rejects_malformed_resource_lists_before_creating() {
         for (family, binding, list_path, list_key) in [
             (
@@ -5316,13 +5394,33 @@ mod tests {
     #[tokio::test]
     async fn translate_bindings_auto_inherits_collision_resistant_resource_without_scan() {
         let generated = generated_resource_name("hello", "CACHE");
+        let detail = serde_json::json!({
+            "data": {
+                "worker": {"activeVersionId": "v2"},
+                "bindings": [{
+                    "name": "CACHE",
+                    "type": "KV",
+                    "resourceId": "ns-current",
+                }],
+                "versions": [{
+                    "versionId": "v1",
+                    "isActive": false,
+                    "bindings": [{
+                        "name": "CACHE",
+                        "type": "KV",
+                        "resourceId": "ns-legacy",
+                    }],
+                }],
+            }
+        })
+        .to_string();
         let (url, server) = scripted_plane(
             vec![
                 (
                     "GET".into(),
                     "/api/v1/cells/local/teams/local/workers/hello".into(),
                     200,
-                    detail_with_active_binding("KV", "CACHE", "ns-current"),
+                    detail,
                 ),
                 (
                     "GET".into(),
@@ -5404,6 +5502,74 @@ mod tests {
             "{err}"
         );
         assert!(err.contains("Set an explicit target"), "{err}");
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen.iter().all(|path| path.starts_with("GET ")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_rejects_inactive_shared_legacy_version() {
+        let inactive_detail = serde_json::json!({
+            "data": {
+                "worker": {"activeVersionId": "v2"},
+                "bindings": [],
+                "versions": [{
+                    "versionId": "v1",
+                    "isActive": false,
+                    "bindings": [{
+                        "name": "API_DATA",
+                        "type": "KV",
+                        "resourceId": "ns-legacy",
+                    }],
+                }],
+            }
+        })
+        .to_string();
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/shop-api".into(),
+                    200,
+                    detail_with_active_binding("KV", "DATA", "ns-legacy"),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    200,
+                    serde_json::json!({"data":{"namespaces":[{"namespace_id":"ns-legacy","title":"shop-api-data"}]}}).to_string(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/workers?teamId=local".into(),
+                    200,
+                    r#"{"data":{"workers":[{"name":"shop-api","status":"ACTIVE"},{"name":"shop","status":"ACTIVE"}]}}"#.into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/shop".into(),
+                    200,
+                    inactive_detail,
+                ),
+            ],
+            4,
+        )
+        .await;
+        let client = plane_client(url);
+        let err = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "shop-api",
+            &serde_json::json!({"kv": {"DATA": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("shop/API_DATA"), "{err}");
+        assert!(
+            err.contains("cannot prove which legacy binding owns it"),
+            "{err}"
+        );
         let seen = server.await.unwrap();
         assert_eq!(seen.len(), 4, "{seen:?}");
         assert!(seen.iter().all(|path| path.starts_with("GET ")), "{seen:?}");
