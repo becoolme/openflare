@@ -2518,6 +2518,19 @@ fn plane_resource_target(
     }
 }
 
+fn plane_resource_targets<'a>(
+    family: &str,
+    entries: &[(&'a str, &'a serde_json::Value)],
+    shape: &str,
+) -> Result<Vec<(&'a str, PlaneResourceTarget)>, String> {
+    entries
+        .iter()
+        .map(|(name, target)| {
+            plane_resource_target(family, target, shape).map(|parsed| (*name, parsed))
+        })
+        .collect()
+}
+
 /// Translate the user-facing resource names in `[bindings]` into the
 /// plane's server-minted ids. KV/D1/queue accepts either the display name
 /// or the id (ids win), while R2's wire resource id is the bucket name.
@@ -2607,6 +2620,10 @@ pub async fn translate_plane_bindings(
         }
         _ => return Err("[bindings].pg must be a binding-to-resource object".into()),
     };
+
+    let kv_targets = plane_resource_targets("kv", &kv_cfg, "namespace titles or ids")?;
+    let r2_targets = plane_resource_targets("r2", &r2_cfg, "bucket names")?;
+    let d1_targets = plane_resource_targets("d1", &d1_cfg, "database names or ids")?;
 
     let kv_list = if kv_cfg.is_empty() {
         None
@@ -2707,8 +2724,7 @@ pub async fn translate_plane_bindings(
         Ok(())
     };
 
-    for (name, target) in kv_cfg {
-        let target = plane_resource_target("kv", target, "namespace titles or ids")?;
+    for (name, target) in kv_targets {
         let list = kv_list
             .as_ref()
             .expect("kv list loaded when kv bindings exist");
@@ -2754,8 +2770,7 @@ pub async fn translate_plane_bindings(
         };
         push(serde_json::json!({"name": name, "type": "KV", "resourceId": id}))?;
     }
-    for (name, target) in r2_cfg {
-        let target = plane_resource_target("r2", target, "bucket names")?;
+    for (name, target) in r2_targets {
         let list = r2_list
             .as_ref()
             .expect("r2 list loaded when r2 bindings exist");
@@ -2800,8 +2815,7 @@ pub async fn translate_plane_bindings(
         };
         push(serde_json::json!({"name": name, "type": "R2", "resourceId": bucket_owned}))?;
     }
-    for (name, target) in d1_cfg {
-        let target = plane_resource_target("d1", target, "database names or ids")?;
+    for (name, target) in d1_targets {
         let list = d1_list
             .as_ref()
             .expect("d1 list loaded when d1 bindings exist");
@@ -5151,6 +5165,25 @@ mod tests {
                     .await
                     .is_err(),
                 "{value}"
+            );
+        }
+        for (value, family) in [
+            (
+                serde_json::json!({"kv": {"CACHE": {"autoProvision": false}}}),
+                "kv",
+            ),
+            (
+                serde_json::json!({"r2": {"media": {"autoProvision": true, "target": "other"}}}),
+                "r2",
+            ),
+            (serde_json::json!({"d1": {"DB": 42}}), "d1"),
+        ] {
+            let err = translate_plane_bindings(&client, "local", "local", "hello", &value)
+                .await
+                .unwrap_err();
+            assert!(
+                err.contains(&format!("[bindings.{family}] values must be")),
+                "{family}: {err}"
             );
         }
     }

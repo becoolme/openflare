@@ -6348,8 +6348,8 @@ console.log("after the payload");
              [[kv_namespaces]]\nbinding=\"EXPLICIT_CACHE\"\nid=\"EXPLICIT_CACHE\"\n\
              [[r2_buckets]]\nbinding=\"media\"\n\
              [[r2_buckets]]\nbinding=\"media_explicit\"\nbucket_name=\"media_explicit\"\n\
-             [[d1_databases]]\nbinding=\"DB\"\n\
-             [[d1_databases]]\nbinding=\"EXPLICIT_DB\"\ndatabase_id=\"EXPLICIT_DB\"\n",
+             [[d1_databases]]\nbinding=\"DB\"\ndatabase_name=\"primary-db\"\n\
+             [[d1_databases]]\nbinding=\"EXPLICIT_DB\"\ndatabase_name=\"explicit-db\"\ndatabase_id=\"EXPLICIT_DB\"\n",
         )
         .unwrap();
         let bind = meta.bindings.unwrap();
