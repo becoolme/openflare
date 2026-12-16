@@ -109,12 +109,16 @@ test("rejects a stale default-branch run and green runs on other branches", () =
   assert.equal(featureBranch.ok, false);
 });
 
-test("rejects failed, cancelled, unfinished or untimestamped runs", () => {
+test("rejects failed, cancelled, unfinished, untimestamped or future runs", () => {
   for (const bad of [
     workflowRun({ conclusion: "failure" }),
     workflowRun({ conclusion: "cancelled" }),
     workflowRun({ conclusion: null, status: "in_progress" }),
     workflowRun({ completed_at: undefined, updated_at: undefined, created_at: undefined }),
+    workflowRun({
+      head_sha: OTHER_SHA,
+      completed_at: new Date(NOW + 2 * 24 * 60 * 60 * 1000).toISOString(),
+    }),
   ]) {
     const result = evaluate([bad]);
     assert.equal(result.ok, false, JSON.stringify(bad));

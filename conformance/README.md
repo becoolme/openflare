@@ -143,8 +143,8 @@ per-PR `ci` job only runs the runner's unit tests, which never touch a
 stack.
 
 `.github/workflows/release.yml` enforces this before its build matrix
-starts with `scripts/check-conformance-gate.mjs` (one workflow-runs API
-read, no extra CI on routine development):
+starts with `scripts/check-conformance-gate.mjs` (repository metadata
+plus one workflow-runs API read, no extra CI on routine development):
 
 - A green run for the exact release commit qualifies (it proves the
   commit being released).
@@ -156,8 +156,10 @@ read, no extra CI on routine development):
 - A `workflow_dispatch` release may pass `conformance_override_reason`
   to bypass the gate deliberately. A tag push has no override input.
   The non-empty reason is recorded in `dist/manifest.json` and in the
-  release notes; a passed gate records the cited run URL, commit, branch
-  and completion time in both places instead of publishing silently.
+  release notes. A passed gate records the cited run URL, commit, branch
+  and completion time in `dist/manifest.json` and cites the run URL,
+  commit and completion time in the release notes instead of publishing
+  silently.
 
 ### When the stack will not come up
 

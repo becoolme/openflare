@@ -21,6 +21,7 @@ export const DEFAULT_MAX_AGE_DAYS = 14;
 export const MAX_OVERRIDE_REASON_LENGTH = 500;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const FUTURE_SKEW_MS = 5 * 60 * 1000;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SHA_RE = /^[0-9a-fA-F]{40}$/;
 
@@ -113,7 +114,7 @@ export function evaluateConformanceGate({
     if (run.conclusion !== "success") continue;
     const completedMs = completionTime(run);
     if (!Number.isFinite(completedMs)) continue;
-    if (completedMs > now + DAY_MS) continue;
+    if (completedMs > now + FUTURE_SKEW_MS) continue;
     const headSha = typeof run.head_sha === "string" ? run.head_sha.toLowerCase() : "";
     const entry = { run, completedMs };
     if (headSha === sha) {
