@@ -7,7 +7,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+static PTY_OPEN_LOCK: Mutex<()> = Mutex::new(());
 
 fn of() -> &'static str {
     env!("CARGO_BIN_EXE_of")
@@ -36,13 +39,17 @@ struct Pty {
 
 impl Pty {
     fn new() -> Self {
+        // `ptsname` returns a pointer to a static buffer, so this process-wide
+        // lock keeps parallel PTY tests from racing over the slave path.
+        let _lock = PTY_OPEN_LOCK.lock().unwrap();
         // SAFETY: `posix_openpt` takes plain flags and returns a new fd or -1.
-        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
+        let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
         assert!(
             master >= 0,
             "posix_openpt: {}",
             std::io::Error::last_os_error()
         );
+        set_cloexec(master);
         // SAFETY: `master` is a valid pty master descriptor.
         assert_eq!(unsafe { libc::grantpt(master) }, 0, "grantpt failed");
         // SAFETY: `master` is a valid pty master descriptor.
@@ -51,7 +58,7 @@ impl Pty {
         let name = unsafe { libc::ptsname(master) };
         assert!(!name.is_null(), "ptsname failed");
         // SAFETY: `name` is the NUL-terminated slave path returned by ptsname
-        // for `master` and is valid until the next ptsname call.
+        // for `master`; the lock above keeps it valid until copied here.
         let name = unsafe { CStr::from_ptr(name) };
         // SAFETY: `name` is a valid NUL-terminated path and flags are plain.
         let slave = unsafe { libc::open(name.as_ptr(), libc::O_RDWR | libc::O_NOCTTY) };
