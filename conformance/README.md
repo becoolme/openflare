@@ -138,8 +138,28 @@ Exit code: `0` when nothing failed (skips are fine unless
 `workflow_dispatch`: it builds the standalone compose stack with the
 workerd binary pinned in `deploy/docker/workerd.lock`, deploys every
 case, and runs with `--fail-on-skip`. A release must cite a green run of
-that workflow (attach the `conformance-report` artifact); the per-PR
-`ci` job only runs the runner's unit tests, which never touch a stack.
+that workflow (the run carries the `conformance-report` artifact); the
+per-PR `ci` job only runs the runner's unit tests, which never touch a
+stack.
+
+`.github/workflows/release.yml` enforces this before its build matrix
+starts with `scripts/check-conformance-gate.mjs` (repository metadata
+plus one workflow-runs API read, no extra CI on routine development):
+
+- A green run for the exact release commit qualifies (it proves the
+  commit being released).
+- Otherwise a green run on the default branch completed within the last
+  14 days qualifies, so a release cut shortly after a weekly run is not
+  blocked just because the run predates the release commit.
+- With neither, the release fails before building and prints how to
+  dispatch `conformance.yml` for the release commit and wait for green.
+- A `workflow_dispatch` release may pass `conformance_override_reason`
+  to bypass the gate deliberately. A tag push has no override input.
+  The non-empty reason is recorded in `dist/manifest.json` and in the
+  release notes. A passed gate records the cited run URL, commit, branch
+  and completion time in `dist/manifest.json` and cites the run URL,
+  commit and completion time in the release notes instead of publishing
+  silently.
 
 ### When the stack will not come up
 
@@ -356,6 +376,10 @@ stack), not that it passed.
 
 ## Changelog
 
+- 2026-12-16: `release.yml` now gates every release on a green Binding
+  conformance run (exact release commit or default-branch run completed
+  within 14 days), with a recorded dispatch override reason; see
+  [Release gate](#release-gate).
 - 2026-12-08: Added `conformance/security/`: a resource-limited suite that
   replays published workerd/V8/Brotli vulnerability reproductions against
   the pinned runtime, with a parity test against the production sandbox

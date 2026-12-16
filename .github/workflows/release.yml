@@ -4,6 +4,12 @@ name: Release of CLI
 # `of-runtime-*` pack `of dev` downloads on first use) for
 # linux-x64/arm64 + macOS x64/arm64. Manual dispatch with `release_tag`
 # does the same on an arbitrary commit.
+#
+# Every release first passes the conformance gate
+# (scripts/check-conformance-gate.mjs): it requires a green Binding
+# conformance run for the release commit, or a recent default-branch run.
+# A dispatch-only override reason bypasses the gate and is recorded in the
+# release manifest and notes.
 on:
   push:
     tags: ["of-v*"]
@@ -13,12 +19,54 @@ on:
         description: "Release tag to publish (e.g. of-v0.1.0); created on the dispatched ref"
         required: false
         type: string
+      conformance_override_reason:
+        description: "Bypass the recent-green conformance gate; the reason is recorded in the release"
+        required: false
+        type: string
 
 permissions:
   contents: write
 
 jobs:
+  conformance-gate:
+    name: Recent green conformance run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      status: ${{ steps.gate.outputs.status }}
+      run_url: ${{ steps.gate.outputs.run_url }}
+      run_id: ${{ steps.gate.outputs.run_id }}
+      run_sha: ${{ steps.gate.outputs.run_sha }}
+      run_branch: ${{ steps.gate.outputs.run_branch }}
+      run_completed_at: ${{ steps.gate.outputs.run_completed_at }}
+      override_reason: ${{ steps.gate.outputs.override_reason }}
+    steps:
+      # This job only reads workflow runs, so actions stay pinned to full
+      # commit SHAs to match the rest of the release workflow.
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24.22.1"
+      - name: Check conformance gate
+        id: gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CONFORMANCE_MAX_AGE_DAYS: "14"
+          CONFORMANCE_OVERRIDE_REASON: ${{ inputs.conformance_override_reason }}
+        run: |
+          set -euo pipefail
+          node scripts/check-conformance-gate.mjs \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" \
+            --workflow conformance.yml \
+            --max-age-days "$CONFORMANCE_MAX_AGE_DAYS" \
+            --override-reason "$CONFORMANCE_OVERRIDE_REASON"
+
   build:
+    needs: conformance-gate
     strategy:
       fail-fast: false
       matrix:
@@ -106,12 +154,15 @@ jobs:
           path: dist/
 
   release:
-    needs: build
+    needs: [build, conformance-gate]
     runs-on: ubuntu-latest
     steps:
       # gh resolves the repo via .git — without checkout every gh
       # call fails "not a git repository".
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24.22.1"
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: dist-*
@@ -119,30 +170,102 @@ jobs:
           merge-multiple: true
 
       - name: Write manifest
+        env:
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          CONFORMANCE_STATUS: ${{ needs.conformance-gate.outputs.status }}
+          CONFORMANCE_RUN_URL: ${{ needs.conformance-gate.outputs.run_url }}
+          CONFORMANCE_RUN_ID: ${{ needs.conformance-gate.outputs.run_id }}
+          CONFORMANCE_RUN_SHA: ${{ needs.conformance-gate.outputs.run_sha }}
+          CONFORMANCE_RUN_BRANCH: ${{ needs.conformance-gate.outputs.run_branch }}
+          CONFORMANCE_RUN_COMPLETED_AT: ${{ needs.conformance-gate.outputs.run_completed_at }}
+          CONFORMANCE_OVERRIDE_REASON: ${{ needs.conformance-gate.outputs.override_reason }}
         run: |
-          tag="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}"
-          {
-            printf '{\n'
-            printf '  "tag": "%s",\n' "$tag"
-            printf '  "commit": "%s",\n' "$GITHUB_SHA"
-            printf '  "binaries": {\n'
-            first=1
-            for f in dist/*.sha256; do
-              asset="$(basename "$f" .sha256)"
-              sha="$(cut -d' ' -f1 "$f")"
-              [ "$first" -eq 0 ] && printf ',\n'
-              first=0
-              printf '    "%s": "%s"' "$asset" "$sha"
-            done
-            printf '\n  }\n}\n'
-          } > dist/manifest.json
-          cat dist/manifest.json
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const tag = process.env.RELEASE_TAG || "";
+          if (!tag) {
+            console.error("release tag is empty");
+            process.exit(1);
+          }
+          const binaries = {};
+          for (const name of fs.readdirSync("dist").filter((file) => file.endsWith(".sha256")).sort()) {
+            const sha = fs.readFileSync(path.join("dist", name), "utf8").trim().split(/\s+/)[0];
+            if (!/^[0-9a-f]{64}$/.test(sha)) {
+              console.error(`invalid sha256 in ${name}`);
+              process.exit(1);
+            }
+            binaries[name.slice(0, -".sha256".length)] = sha;
+          }
+          const status = process.env.CONFORMANCE_STATUS || "";
+          const conformance = { status };
+          if (status === "override") {
+            const reason = process.env.CONFORMANCE_OVERRIDE_REASON || "";
+            if (!reason) {
+              console.error("override gate result has no override_reason");
+              process.exit(1);
+            }
+            conformance.overrideReason = reason;
+          } else if (status === "exact" || status === "recent") {
+            const id = Number(process.env.CONFORMANCE_RUN_ID);
+            const run = {
+              url: process.env.CONFORMANCE_RUN_URL || "",
+              id,
+              sha: process.env.CONFORMANCE_RUN_SHA || "",
+              branch: process.env.CONFORMANCE_RUN_BRANCH || "",
+              completedAt: process.env.CONFORMANCE_RUN_COMPLETED_AT || "",
+            };
+            if (!run.url || !Number.isInteger(id) || id <= 0 || !run.sha || !run.completedAt) {
+              console.error("green gate result is missing conformance run details");
+              process.exit(1);
+            }
+            conformance.run = run;
+          } else {
+            console.error(`unexpected conformance gate status: ${JSON.stringify(status)}`);
+            process.exit(1);
+          }
+          const manifest = {
+            tag,
+            commit: process.env.GITHUB_SHA,
+            binaries,
+            conformance,
+          };
+          fs.writeFileSync("dist/manifest.json", `${JSON.stringify(manifest, null, 2)}\n`);
+          console.log(fs.readFileSync("dist/manifest.json", "utf8"));
+          NODE
 
       - name: Publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+          CONFORMANCE_STATUS: ${{ needs.conformance-gate.outputs.status }}
+          CONFORMANCE_RUN_URL: ${{ needs.conformance-gate.outputs.run_url }}
+          CONFORMANCE_RUN_SHA: ${{ needs.conformance-gate.outputs.run_sha }}
+          CONFORMANCE_RUN_COMPLETED_AT: ${{ needs.conformance-gate.outputs.run_completed_at }}
+          CONFORMANCE_OVERRIDE_REASON: ${{ needs.conformance-gate.outputs.override_reason }}
         run: |
-          tag="${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}"
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [ -z "$tag" ]; then
+            echo "release tag is empty" >&2
+            exit 1
+          fi
+          case "$CONFORMANCE_STATUS" in
+            exact)
+              conformance="Conformance: green run $CONFORMANCE_RUN_URL for this commit ($CONFORMANCE_RUN_SHA, completed $CONFORMANCE_RUN_COMPLETED_AT)."
+              ;;
+            recent)
+              conformance="Conformance: recent green default-branch run $CONFORMANCE_RUN_URL ($CONFORMANCE_RUN_SHA, completed $CONFORMANCE_RUN_COMPLETED_AT)."
+              ;;
+            override)
+              conformance="Conformance gate: OVERRIDDEN. Reason: $CONFORMANCE_OVERRIDE_REASON. No recent green run was cited."
+              ;;
+            *)
+              echo "unexpected conformance gate status: $CONFORMANCE_STATUS" >&2
+              exit 1
+              ;;
+          esac
           # Dispatch without an existing tag: create it on the
           # dispatched ref via the API (no checkout needed here).
           if ! gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
@@ -151,4 +274,4 @@ jobs:
           fi
           gh release create "$tag" dist/* \
             --title "$tag" \
-            --notes "of CLI build from ${GITHUB_SHA}. Install: curl -fsSL https://raw.githubusercontent.com/becoolme/openflare/main/scripts/install-of.sh | sh (or \`of upgrade\`). of-runtime-* packs are fetched automatically by \`of dev\`. Per-file sha256 in manifest.json."
+            --notes "of CLI build from ${GITHUB_SHA}. ${conformance} Install: curl -fsSL https://raw.githubusercontent.com/becoolme/openflare/main/scripts/install-of.sh | sh (or \`of upgrade\`). of-runtime-* packs are fetched automatically by \`of dev\`. Per-file sha256 in manifest.json."
