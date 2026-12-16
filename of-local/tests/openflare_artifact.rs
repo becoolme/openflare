@@ -181,6 +181,78 @@ consumers = [{ queue = "jobs", max_batch_size = 10, max_batch_timeout = 2 }]
 }
 
 #[test]
+fn wrangler_auto_provision_markers_survive_the_artifact_schema() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    fs::create_dir_all(&worker).unwrap();
+    fs::write(
+        worker.join("wrangler.toml"),
+        r#"name = "auto-artifact"
+main = "index.js"
+compatibility_date = "2026-01-01"
+no_bundle = true
+kv_namespaces = [{ binding = "CACHE" }]
+r2_buckets = [{ binding = "media" }]
+d1_databases = [{ binding = "DB", database_name = "artifact-db" }]
+"#,
+    )
+    .unwrap();
+    fs::write(worker.join("index.js"), "export default {}\n").unwrap();
+    let out = tmp.path().join("artifact");
+    build(&worker, &out);
+    verify_openflare_artifact(&out).unwrap();
+
+    let m = manifest(&out);
+    for (family, binding) in [("kv", "CACHE"), ("r2", "media"), ("d1", "DB")] {
+        assert_eq!(
+            m["deployment"]["bindings"][family][binding],
+            serde_json::json!({"autoProvision": true}),
+            "{family}.{binding}"
+        );
+    }
+}
+
+#[test]
+fn resealed_malformed_auto_provision_markers_fail_verification() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    fs::create_dir_all(&worker).unwrap();
+    fs::write(
+        worker.join("wrangler.toml"),
+        r#"name = "bad-auto-artifact"
+main = "index.js"
+compatibility_date = "2026-01-01"
+no_bundle = true
+kv_namespaces = [{ binding = "CACHE" }]
+"#,
+    )
+    .unwrap();
+    fs::write(worker.join("index.js"), "export default {}\n").unwrap();
+    let out = tmp.path().join("artifact");
+    build(&worker, &out);
+
+    for (label, target) in [
+        ("false-marker", serde_json::json!({"autoProvision": false})),
+        (
+            "extra-field",
+            serde_json::json!({"autoProvision": true, "target": "other"}),
+        ),
+    ] {
+        let invalid = tmp.path().join(label);
+        copy_dir(&out, &invalid);
+        let mut manifest: ArtifactManifest =
+            serde_json::from_slice(&fs::read(invalid.join("manifest.json")).unwrap()).unwrap();
+        manifest.deployment.bindings["kv"]["CACHE"] = target;
+        reseal_manifest(&invalid, &mut manifest);
+        let err = verify_openflare_artifact(&invalid).unwrap_err();
+        assert!(
+            err.contains("does not match the normalized binding schema"),
+            "{label}: {err}"
+        );
+    }
+}
+
+#[test]
 fn logical_service_and_tail_references_verify_without_emitting_synthetic_ids() {
     let tmp = tempfile::tempdir().unwrap();
     let worker = tmp.path().join("worker");

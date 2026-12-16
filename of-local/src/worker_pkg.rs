@@ -306,16 +306,73 @@ pub(crate) struct SendEmailToml {
     pub(crate) allowed_sender_addresses: Vec<String>,
 }
 
+/// Deserialize the exact boolean `true` in the automatic-provisioning wire
+/// shape. Rejecting `false` keeps it from becoming a third, meaningless state
+/// in signed deployment input.
+fn auto_provision_marker<'de, D>(deserializer: D) -> Result<bool, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = bool::deserialize(deserializer)?;
+    if value {
+        Ok(true)
+    } else {
+        Err(serde::de::Error::custom("autoProvision must be true"))
+    }
+}
+
+/// `[bindings.kv|r2|d1]` target. Existing explicit targets keep the legacy
+/// plain-string wire shape; a wrangler entry that omitted the resource
+/// identifier instead carries the explicit automatic-provisioning marker.
+/// The distinction matters because an explicit target equal to the binding
+/// name must never be rewritten to the generated resource.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub(crate) enum ResourceTargetToml {
+    Explicit(String),
+    AutoProvision(AutoProvisionTargetToml),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(crate) struct AutoProvisionTargetToml {
+    #[serde(deserialize_with = "auto_provision_marker")]
+    auto_provision: bool,
+}
+
+impl ResourceTargetToml {
+    pub(crate) fn auto_provision() -> Self {
+        Self::AutoProvision(AutoProvisionTargetToml {
+            auto_provision: true,
+        })
+    }
+
+    pub(crate) fn explicit(&self) -> Option<&str> {
+        match self {
+            Self::Explicit(target) => Some(target),
+            Self::AutoProvision(_) => None,
+        }
+    }
+
+    /// Standalone has no resource manager to provision through. It keeps the
+    /// historical local fallback for an omitted wrangler identifier: derive
+    /// the local resource from the binding name itself.
+    pub(crate) fn local_target<'a>(&'a self, binding: &'a str) -> &'a str {
+        self.explicit().unwrap_or(binding)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct BindingsToml {
     #[serde(default)]
-    pub(crate) kv: BTreeMap<String, String>,
+    pub(crate) kv: BTreeMap<String, ResourceTargetToml>,
     #[serde(default)]
-    pub(crate) r2: BTreeMap<String, String>,
-    /// `name -> user-side database_id` (the server derives the real id at pack time).
+    pub(crate) r2: BTreeMap<String, ResourceTargetToml>,
+    /// `name -> user-side database_id` (the server derives the real id at
+    /// pack time), or the omission marker for automatic provisioning.
     #[serde(default)]
-    pub(crate) d1: BTreeMap<String, String>,
+    pub(crate) d1: BTreeMap<String, ResourceTargetToml>,
     /// T37: queue producer bindings. The value is the user-side queue
     /// name (queueId is derived at pack time from
     /// `of-q:{tenant}:{name}` -- standalone has no control-plane
@@ -1689,14 +1746,14 @@ pub fn assemble(
         for (binding, ns) in &b.kv {
             bindings.push(BindingDesired::Kv(KvBinding {
                 name: binding.clone(),
-                namespace_id: ns.clone(),
+                namespace_id: ns.local_target(binding).to_string(),
                 permissions: read_write.clone(),
             }));
         }
         for (binding, bucket) in &b.r2 {
             bindings.push(BindingDesired::R2(R2Binding {
                 name: binding.clone(),
-                bucket: bucket.clone(),
+                bucket: bucket.local_target(binding).to_string(),
                 permissions: read_write.clone(),
             }));
         }
@@ -1706,6 +1763,7 @@ pub fn assemble(
             // it is equivalent to CF account-level database_id semantics). Multiple Workers in the same instance with the same
             // databaseId share the same database (D1 semantics);
             // a Worker never gets an arbitrary id -- the signed snapshot covers the derived value.
+            let user_id = user_id.local_target(binding);
             if user_id.is_empty()
                 || user_id.len() > 64
                 || !user_id
@@ -3438,6 +3496,40 @@ fn upload_assets_verified(a: &UploadAssets) -> Result<PendingAssets, LocalError>
         manifest_digest,
         objects,
     })
+}
+
+#[cfg(test)]
+mod resource_target_tests {
+    use super::*;
+
+    #[test]
+    fn resource_target_wire_shape_is_exact() {
+        let auto: ResourceTargetToml =
+            serde_json::from_value(serde_json::json!({"autoProvision": true})).unwrap();
+        assert_eq!(auto, ResourceTargetToml::auto_provision());
+        assert_eq!(auto.explicit(), None);
+        assert_eq!(
+            serde_json::to_value(ResourceTargetToml::auto_provision()).unwrap(),
+            serde_json::json!({"autoProvision": true})
+        );
+
+        let explicit: ResourceTargetToml =
+            serde_json::from_value(serde_json::json!("media")).unwrap();
+        assert_eq!(explicit.explicit(), Some("media"));
+
+        for bad in [
+            serde_json::json!({"autoProvision": false}),
+            serde_json::json!({"autoProvision": null}),
+            serde_json::json!({"autoProvision": true, "target": "other"}),
+            serde_json::json!({}),
+            serde_json::json!(42),
+        ] {
+            assert!(
+                serde_json::from_value::<ResourceTargetToml>(bad.clone()).is_err(),
+                "{bad}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

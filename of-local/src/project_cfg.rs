@@ -17,8 +17,9 @@
 //!     evaluated by `scripts/load-wrangler-config.mjs` in the same restricted
 //!     Node child process and then normalized by the exact same path as a
 //!     wrangler file;
-//!   * a wrangler `service` entrypoint is validated and missing KV/R2 ids are
-//!     derived at the WorkerToml conversion boundary (documented).
+//!   * a wrangler `service` entrypoint is validated and omitted KV/R2/D1
+//!     resource identifiers keep an explicit auto-provisioning marker at the
+//!     WorkerToml conversion boundary (documented).
 
 #[cfg(test)]
 use serde::Deserialize;
@@ -2229,9 +2230,9 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     );
                     // `bucket_name` is optional: without it the deploy
                     // provisions a `<worker>-<binding>` bucket (Wrangler
-                    // automatic provisioning). The pack layer defaults a
-                    // missing name to the binding name, which is the
-                    // signal the plane translator keys provisioning on.
+                    // automatic provisioning). The pack layer carries that
+                    // omission explicitly so the plane translator never
+                    // confuses it with a bucket named after the binding.
                     if let Some(bucket) = opt_str(
                         e.get("bucket_name"),
                         &format!("r2_buckets[{i}].bucket_name"),
@@ -4811,8 +4812,10 @@ fn load_wrangler_project_config_inner(
 
 /// Normalized config → `of.toml` wire shape for the packer.
 /// Standalone derivations (documented in workers-runtime-project-config.md):
-///   * missing KV id / R2 bucket → the binding name (the local store
-///     treats declaration as creation);
+///   * omitted KV/R2/D1 resource identifiers carry `{"autoProvision": true}`;
+///     standalone assembly still derives the local resource from the binding
+///     name (the local store treats declaration as creation), while the
+///     control-plane translator provisions a deterministic resource;
 ///   * service `entrypoint`/`props` → `{ service, entrypoint, props }`
 ///     table (validated);
 ///   * crons get deterministic `scheduleId`s (`cfg:{name}:{i}`);
@@ -5021,23 +5024,38 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         let mut secrets_store = Map::new();
         let mut version_metadata: Option<String> = None;
         let mut vectorize = Map::new();
+        let auto_provision_wire = || {
+            serde_json::to_value(crate::worker_pkg::ResourceTargetToml::auto_provision())
+                .expect("auto-provision marker serializes")
+        };
         for b in bindings {
             let ty = b.get("type").and_then(|t| t.as_str()).unwrap_or("");
             let name = b.get("name").and_then(|n| n.as_str()).unwrap_or("");
             match ty {
                 "kv" => {
-                    let id = b.get("id").and_then(|i| i.as_str()).unwrap_or(name);
-                    kv.insert(name.into(), Value::from(id));
+                    let target = match b.get("id").and_then(|i| i.as_str()) {
+                        Some(id) => Value::from(id),
+                        None => auto_provision_wire(),
+                    };
+                    kv.insert(name.into(), target);
                 }
                 "r2" => {
-                    let bucket = b.get("bucketName").and_then(|i| i.as_str()).unwrap_or(name);
-                    r2.insert(name.into(), Value::from(bucket));
+                    let target = match b.get("bucketName").and_then(|i| i.as_str()) {
+                        Some(bucket) => Value::from(bucket),
+                        None => auto_provision_wire(),
+                    };
+                    r2.insert(name.into(), target);
                 }
                 "d1" => {
-                    // User-side identifier (database_id or binding name); the real
-                    // databaseId is derived server-side at pack time.
-                    let id = b.get("databaseId").and_then(|i| i.as_str()).unwrap_or(name);
-                    d1.insert(name.into(), Value::from(id));
+                    // User-side identifier; the real databaseId is derived
+                    // server-side at pack time. An omitted identifier keeps
+                    // an explicit automatic-provisioning marker instead of
+                    // masquerading as an explicit target named after the binding.
+                    let target = match b.get("databaseId").and_then(|i| i.as_str()) {
+                        Some(id) => Value::from(id),
+                        None => auto_provision_wire(),
+                    };
+                    d1.insert(name.into(), target);
                 }
                 "service" => {
                     let target = b
@@ -6314,9 +6332,64 @@ console.log("after the payload");
         assert!(meta.custom_domains.is_empty());
         assert_eq!(meta.crons[0].expression, "*/5 * * * *");
         assert_eq!(meta.crons[0].schedule_id, "cfg:w:0");
-        // missing kv id → binding name derivation
+        // A missing kv id keeps the automatic-provisioning marker; the
+        // standalone fallback still derives its local resource from the binding.
         let bind = meta.bindings.unwrap();
-        assert_eq!(bind.kv.get("K").map(|s| s.as_str()), Some("K"));
+        let target = bind.kv.get("K").unwrap();
+        assert_eq!(target.explicit(), None);
+        assert_eq!(target.local_target("K"), "K");
+    }
+
+    #[test]
+    fn wrangler_resource_bindings_carry_the_omission_signal() {
+        let meta = wrangler_meta(
+            "name=\"w\"\nmain=\"m.js\"\ncompatibility_date=\"2025-01-01\"\n\
+             [[kv_namespaces]]\nbinding=\"CACHE\"\n\
+             [[kv_namespaces]]\nbinding=\"EXPLICIT_CACHE\"\nid=\"EXPLICIT_CACHE\"\n\
+             [[r2_buckets]]\nbinding=\"media\"\n\
+             [[r2_buckets]]\nbinding=\"media_explicit\"\nbucket_name=\"media_explicit\"\n\
+             [[d1_databases]]\nbinding=\"DB\"\ndatabase_name=\"primary-db\"\n\
+             [[d1_databases]]\nbinding=\"EXPLICIT_DB\"\ndatabase_name=\"explicit-db\"\ndatabase_id=\"EXPLICIT_DB\"\n",
+        )
+        .unwrap();
+        let bind = meta.bindings.unwrap();
+        for (family, binding) in [(&bind.kv, "CACHE"), (&bind.r2, "media"), (&bind.d1, "DB")] {
+            assert_eq!(family.get(binding).unwrap().explicit(), None, "{binding}");
+        }
+        for (family, binding) in [
+            (&bind.kv, "EXPLICIT_CACHE"),
+            (&bind.r2, "media_explicit"),
+            (&bind.d1, "EXPLICIT_DB"),
+        ] {
+            assert_eq!(
+                family.get(binding).unwrap().explicit(),
+                Some(binding),
+                "{binding}"
+            );
+        }
+
+        let wire = serde_json::to_value(&bind).unwrap();
+        assert_eq!(
+            wire["kv"],
+            serde_json::json!({
+                "CACHE": {"autoProvision": true},
+                "EXPLICIT_CACHE": "EXPLICIT_CACHE"
+            })
+        );
+        assert_eq!(
+            wire["r2"],
+            serde_json::json!({
+                "media": {"autoProvision": true},
+                "media_explicit": "media_explicit"
+            })
+        );
+        assert_eq!(
+            wire["d1"],
+            serde_json::json!({
+                "DB": {"autoProvision": true},
+                "EXPLICIT_DB": "EXPLICIT_DB"
+            })
+        );
     }
 
     fn wrangler_meta(toml: &str) -> Result<WorkerToml, LocalError> {

@@ -813,6 +813,55 @@ fn t21_assets_rejects_traversal_outside_dir() {
     assert!(local.deploy(&dir, &DeployOverrides::default()).is_err());
 }
 
+#[test]
+fn pack_wrangler_omitted_resource_ids_keep_standalone_binding_fallback() {
+    let root = root();
+    let dir = root.join("worker-auto-standalone");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("wrangler.toml"),
+        "name = \"auto-standalone\"\nmain = \"main.js\"\n\
+         compatibility_date = \"2025-01-01\"\n\
+         [[kv_namespaces]]\nbinding = \"CACHE\"\n\
+         [[r2_buckets]]\nbinding = \"media\"\n\
+         [[d1_databases]]\nbinding = \"DB\"\ndatabase_name = \"primary-db\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.js"), "export default {}\n").unwrap();
+
+    let pkg = of_local::pack_with_resolver(&dir, &DeployOverrides::default(), "local", &|_| None)
+        .unwrap();
+    let kv = pkg
+        .bindings
+        .iter()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::Kv(kv) => Some(kv),
+            _ => None,
+        })
+        .expect("kv binding");
+    assert_eq!(kv.namespace_id, "CACHE");
+    let r2 = pkg
+        .bindings
+        .iter()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::R2(r2) => Some(r2),
+            _ => None,
+        })
+        .expect("r2 binding");
+    assert_eq!(r2.bucket, "media");
+    let d1 = pkg
+        .bindings
+        .iter()
+        .find_map(|b| match b {
+            snapshot_protocol::compute_desired::BindingDesired::D1(d1) => Some(d1),
+            _ => None,
+        })
+        .expect("d1 binding");
+    use sha2::Digest;
+    let expected = hex::encode(sha2::Sha256::digest(b"of-d1:local:DB"));
+    assert_eq!(d1.database_id, expected[..26]);
+}
+
 /// T34c/F2: databaseId derivation includes tenant; an invalid user_id fails closed.
 #[test]
 fn pack_d1_derivation_is_tenant_scoped_and_validated() {

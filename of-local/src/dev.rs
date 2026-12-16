@@ -990,13 +990,13 @@ fn binding_table(meta: &crate::WorkerToml) -> Vec<String> {
     }
     if let Some(b) = &meta.bindings {
         for (name, ns) in &b.kv {
-            out.push(format!("kv       {name} -> {ns}"));
+            out.push(format!("kv       {name} -> {}", ns.local_target(name)));
         }
         for (name, bucket) in &b.r2 {
-            out.push(format!("r2       {name} -> {bucket}"));
+            out.push(format!("r2       {name} -> {}", bucket.local_target(name)));
         }
         for (name, db) in &b.d1 {
-            out.push(format!("d1       {name} -> {db}"));
+            out.push(format!("d1       {name} -> {}", db.local_target(name)));
         }
         for (name, q) in &b.queue {
             out.push(format!("queue    {name} -> {}", q.queue()));
