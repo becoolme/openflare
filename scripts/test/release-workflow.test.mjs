@@ -31,6 +31,8 @@ test("release smoke tests programmatic and static configs with the installed art
     "wrangler.config.js",
     "wrangler.toml",
     "checkout-loader.mjs",
+    "test ! -e scripts/load-wrangler-config.mjs",
+    "unset OF_WRANGLER_CONFIG_LOADER OF_NODE_BIN",
     "upgrade \"$OF_RELEASE_TAG\" --force",
     "$smoke/upgrade-prefix/of",
     "Node.js >= 22.6",

@@ -217,8 +217,8 @@ All deploy-time rejections are typed (`of-local/src/project_cfg.rs`):
   rejection, or printed an unusable document. In worker-sandbox mode this
   also covers bundling, workerd startup, evaluation and payload-size
   failures.
-- `OF_CONFIG_LOADER_TIMEOUT` — evaluating a `cloudflare.config.*`
-  exceeded the child-process deadline (`OF_CF_CONFIG_LOADER_TIMEOUT_MS`,
+- `OF_CONFIG_LOADER_TIMEOUT` — evaluating an executable config exceeded
+  the child-process deadline (`OF_CF_CONFIG_LOADER_TIMEOUT_MS`,
   default 60 s) or the sandbox's wall-clock deadline
   (`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, default 5 s).
 - `OF_CONFIG_IO`, `OF_CONFIG_PARSE`, `OF_CONFIG_ENV` — file and

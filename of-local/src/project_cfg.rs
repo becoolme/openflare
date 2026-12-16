@@ -749,9 +749,7 @@ fn node_at_least(version: (u32, u32), minimum: (u32, u32)) -> bool {
 }
 
 fn node_type_stripping_default(version: (u32, u32)) -> bool {
-    version.0 >= 24
-        || (version.0 == 23 && version.1 >= 6)
-        || (version.0 == 22 && version.1 >= 18)
+    version.0 >= 24 || (version.0 == 23 && version.1 >= 6) || (version.0 == 22 && version.1 >= 18)
 }
 
 /// Probe the exact Node binary before evaluating a programmatic wrangler
@@ -766,8 +764,7 @@ fn ensure_wrangler_node_runtime(
     config_file: &str,
 ) -> Result<(u32, u32), ProjectConfigError> {
     const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
-    let action =
-        format!("install Node.js 24+ or set {CF_NODE_ENV} to a supported Node.js runtime");
+    let action = format!("install Node.js 24+ or set {CF_NODE_ENV} to a supported Node.js runtime");
     let mut cmd = std::process::Command::new(node);
     cmd.arg("--version").current_dir(project_dir);
     let probe = run_cf_loader_child(cmd, config_file, PROBE_TIMEOUT).map_err(|e| {
@@ -5853,6 +5850,17 @@ mod tests {
         }
     }
 
+    fn system_node_version() -> Option<(u32, u32)> {
+        let out = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        parse_node_version(&out.stdout)
+    }
+
     /// A directory that looks like a `cf`-format project plus a stub helper
     /// standing in for `scripts/load-cloudflare-config.mjs`.
     fn cf_stub_project(body: &str) -> (tempfile::TempDir, EnvVarGuard) {
@@ -6436,7 +6444,7 @@ console.log("after the payload");
     }
 
     #[cfg(unix)]
-    fn fake_node_project(version: &str) -> (tempfile::TempDir, EnvVarGuard) {
+    fn fake_node_project(version: &str) -> (tempfile::TempDir, EnvVarGuard, EnvVarGuard) {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("src.js"), "export default {}").unwrap();
@@ -6456,8 +6464,9 @@ console.log("after the payload");
         let mut perms = fs::metadata(&node).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&node, perms).unwrap();
+        let loader_guard = EnvVarGuard::remove(WRANGLER_CONFIG_LOADER_ENV);
         let guard = EnvVarGuard::set(CF_NODE_ENV, node.to_str().unwrap());
-        (dir, guard)
+        (dir, loader_guard, guard)
     }
 
     #[test]
@@ -6471,6 +6480,7 @@ console.log("after the payload");
         )
         .unwrap();
         let missing = dir.path().join("missing-node");
+        let _loader = EnvVarGuard::remove(WRANGLER_CONFIG_LOADER_ENV);
         let _node = EnvVarGuard::set(CF_NODE_ENV, missing.to_str().unwrap());
         let err = load_worker_meta(dir.path()).expect_err("missing node must fail closed");
         let msg = format!("{err}");
@@ -6486,7 +6496,7 @@ console.log("after the payload");
     #[test]
     fn wrangler_config_unsupported_node_error_is_actionable() {
         let _lock = cf_env_lock();
-        let (dir, _node) = fake_node_project("v20.11.0");
+        let (dir, _loader, _node) = fake_node_project("v20.11.0");
         let err = load_worker_meta(dir.path()).expect_err("old node must fail closed");
         let msg = format!("{err}");
         assert!(
@@ -6500,6 +6510,10 @@ console.log("after the payload");
             "unexpected error: {msg}"
         );
         assert!(msg.contains(CF_NODE_ENV), "unexpected error: {msg}");
+        assert!(
+            !dir.path().join("node-args").exists(),
+            "unsupported Node must fail before config evaluation"
+        );
     }
 
     #[cfg(unix)]
@@ -6536,6 +6550,7 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
         let mut perms = fs::metadata(&node).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&node, perms).unwrap();
+        let _loader = EnvVarGuard::remove(WRANGLER_CONFIG_LOADER_ENV);
         let _node = EnvVarGuard::set(CF_NODE_ENV, node.to_str().unwrap());
 
         let (meta, _) = load_worker_meta(dir.path()).unwrap();
@@ -6546,52 +6561,38 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
     #[test]
     fn wrangler_config_node_probe_selects_the_type_strip_flag() {
         let _lock = cf_env_lock();
-        let (dir, _node) = fake_node_project("v22.6.0");
-        let (meta, _) = load_worker_meta(dir.path()).unwrap();
-        assert_eq!(meta.name, "fake");
-        let args = fs::read_to_string(dir.path().join("node-args")).unwrap();
-        assert!(
-            args.lines().next() == Some("--experimental-strip-types"),
-            "Node 22.6 must receive the type-stripping flag; args: {args:?}"
-        );
+        {
+            let (dir, _loader, _node) = fake_node_project("v22.6.0");
+            let (meta, _) = load_worker_meta(dir.path()).unwrap();
+            assert_eq!(meta.name, "fake");
+            let args = fs::read_to_string(dir.path().join("node-args")).unwrap();
+            assert!(
+                args.lines().next() == Some("--experimental-strip-types"),
+                "Node 22.6 must receive the type-stripping flag; args: {args:?}"
+            );
+        }
 
-        let (dir, _node) = fake_node_project("v22.18.0");
-        let (meta, _) = load_worker_meta(dir.path()).unwrap();
-        assert_eq!(meta.name, "fake");
-        let args = fs::read_to_string(dir.path().join("node-args")).unwrap();
-        assert!(
-            !args
-                .lines()
-                .any(|line| line == "--experimental-strip-types"),
-            "Node 22.18+ strips types by default; args: {args:?}"
-        );
+        {
+            let (dir, _loader, _node) = fake_node_project("v22.18.0");
+            let (meta, _) = load_worker_meta(dir.path()).unwrap();
+            assert_eq!(meta.name, "fake");
+            let args = fs::read_to_string(dir.path().join("node-args")).unwrap();
+            assert!(
+                !args
+                    .lines()
+                    .any(|line| line == "--experimental-strip-types"),
+                "Node 22.18+ strips types by default; args: {args:?}"
+            );
+        }
     }
 
     #[test]
     fn wrangler_config_ts_loads_via_node_loader() {
         let _lock = cf_env_lock();
-        let node_version = std::process::Command::new("node")
-            .arg("--version")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .and_then(|o| String::from_utf8(o.stdout).ok());
-        let node_ok = node_version
-            .as_deref()
-            .map(|v| {
-                let mut parts = v.trim().trim_start_matches('v').split('.');
-                let major = parts
-                    .next()
-                    .and_then(|p| p.parse::<u32>().ok())
-                    .unwrap_or(0);
-                let minor = parts
-                    .next()
-                    .and_then(|p| p.parse::<u32>().ok())
-                    .unwrap_or(0);
-                major > 22 || (major == 22 && minor >= 6)
-            })
-            .unwrap_or(false);
-        if !node_ok {
+        let _loader = EnvVarGuard::remove(WRANGLER_CONFIG_LOADER_ENV);
+        let _node = EnvVarGuard::remove(CF_NODE_ENV);
+        let node_version = system_node_version();
+        if !node_version.is_some_and(|v| node_at_least(v, WRANGLER_MIN_NODE)) {
             eprintln!("skipping wrangler_config_ts_loads_via_node_loader: node={node_version:?}");
             return;
         }
@@ -6625,6 +6626,13 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
     #[test]
     fn wrangler_config_ts_function_form_loads() {
         let _lock = cf_env_lock();
+        let _loader = EnvVarGuard::remove(WRANGLER_CONFIG_LOADER_ENV);
+        let _node = EnvVarGuard::remove(CF_NODE_ENV);
+        let node_version = system_node_version();
+        if !node_version.is_some_and(|v| node_at_least(v, WRANGLER_MIN_NODE)) {
+            eprintln!("skipping wrangler_config_ts_function_form_loads: node={node_version:?}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("src.js"), "export default {}").unwrap();
         fs::write(
@@ -6632,21 +6640,9 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
             "export default async () => ({ name: \"fn-worker\", main: \"./src.js\", compatibility_date: \"2025-01-01\" });\n",
         )
         .unwrap();
-        // Node may be absent in minimal CI images; the loader then fails
-        // closed with a typed error instead of silently misreading config.
-        match load_worker_meta(dir.path()) {
-            Ok((meta, src)) => {
-                assert_eq!(src, MetaSource::Wrangler("wrangler.config.js".into()));
-                assert_eq!(meta.name, "fn-worker");
-            }
-            Err(e) => {
-                let msg = format!("{e}");
-                assert!(
-                    msg.contains("OF_CONFIG_LOADER_FAILED"),
-                    "unexpected error: {msg}"
-                );
-            }
-        }
+        let (meta, src) = load_worker_meta(dir.path()).unwrap();
+        assert_eq!(src, MetaSource::Wrangler("wrangler.config.js".into()));
+        assert_eq!(meta.name, "fn-worker");
     }
 
     #[test]

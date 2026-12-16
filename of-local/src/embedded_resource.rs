@@ -93,6 +93,25 @@ mod tests {
         assert!(materialize("of-test", b"x", 0o600, "bad/ext").is_err());
     }
 
+    #[test]
+    fn content_bytes_select_the_cache_path() {
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let name = format!("of-test-versioned-resource-{}", std::process::id());
+        let v1 = materialize(&name, b"version-one", 0o600, "").unwrap();
+        let v2 = materialize(&name, b"version-two", 0o600, "").unwrap();
+        let _cleanup1 = RemoveOnDrop(v1.clone());
+        let _cleanup2 = RemoveOnDrop(v2.clone());
+        assert_ne!(v1, v2);
+        assert_eq!(std::fs::read(&v1).unwrap(), b"version-one");
+        assert_eq!(std::fs::read(&v2).unwrap(), b"version-two");
+    }
+
     #[cfg(unix)]
     #[test]
     fn tampered_cache_is_rewritten_and_mode_is_exact() {
