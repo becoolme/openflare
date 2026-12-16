@@ -18,3 +18,25 @@ test("linux release legs keep the glibc-compatible Ubuntu baseline", () => {
   assert.equal(linuxRunner("x86_64-unknown-linux-gnu"), "ubuntu-22.04");
   assert.equal(linuxRunner("aarch64-unknown-linux-gnu"), "ubuntu-22.04-arm");
 });
+
+test("release smoke tests programmatic and static configs with the installed artifact", () => {
+  const smoke = workflow.match(
+    /- name: Smoke test installed artifact\n        run: \|(?<body>[\s\S]*?)\n      - name: Checksums/,
+  )?.groups?.body;
+  assert.ok(smoke, "release workflow is missing the installed-artifact smoke step");
+  for (const required of [
+    "scripts/install-of.sh",
+    "wrangler.config.ts",
+    "wrangler.config.js",
+    "wrangler.toml",
+    "checkout-loader.mjs",
+    "Node.js >= 22.6",
+    "OF_NODE_BIN",
+  ]) {
+    assert.ok(smoke.includes(required), `smoke step is missing ${required}`);
+  }
+  assert.match(smoke, /"\$smoke\/prefix\/of" check \./);
+  assert.match(smoke, /"\$smoke\/prefix\/of" build \./);
+  assert.match(workflow, /actions\/setup-node@[0-9a-f]{40} # v5\.0\.0/);
+  assert.match(workflow, /node-version: "24\.22\.1"/);
+});

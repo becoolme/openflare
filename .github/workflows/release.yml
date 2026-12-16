@@ -92,6 +92,143 @@ jobs:
             cargo build --release --locked -p of-local --bin of --target ${{ matrix.target }}
           cp "target/${{ matrix.target }}/release/of" "dist/of-${{ matrix.name }}"
 
+      # Programmatic wrangler configs are evaluated by Node. Pin the same
+      # runtime line the repository tests with so the smoke below exercises
+      # the supported dependency rather than whichever runner image happens
+      # to be current.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24.22.1"
+
+      # The x64 macOS leg cross-compiles on an Apple Silicon runner. Rosetta
+      # is not preinstalled there, and the smoke below deliberately executes
+      # the artifact rather than only inspecting it.
+      - name: Install Rosetta for the macOS x64 smoke
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          /usr/bin/arch -x86_64 /usr/bin/true
+
+      # Exercise the artifact through the same installer a fresh install
+      # uses. The checkout's helper script is then moved away and no loader
+      # override is set. TypeScript and JavaScript programmatic configs must
+      # both check and build; TOML is the static control and must not depend
+      # on Node at all.
+      - name: Smoke test installed artifact
+        run: |
+          set -euo pipefail
+          smoke="$RUNNER_TEMP/of-artifact-smoke"
+          rm -rf "$smoke"
+          mkdir -p "$smoke/prefix"
+          (
+            cd dist
+            shasum -a 256 "of-${{ matrix.name }}" > "of-${{ matrix.name }}.sha256"
+          )
+          OF_PLATFORM="${{ matrix.name }}" \
+            OF_RELEASE_BASE="file://$PWD/dist" \
+            OF_PREFIX="$smoke/prefix" \
+            sh scripts/install-of.sh of-v0.0.0-smoke >/dev/null
+          test -x "$smoke/prefix/of"
+          mv scripts/load-wrangler-config.mjs "$smoke/checkout-loader.mjs"
+          restore_loader() {
+            if [ -f "$smoke/checkout-loader.mjs" ]; then
+              mv "$smoke/checkout-loader.mjs" scripts/load-wrangler-config.mjs
+            fi
+          }
+          trap restore_loader EXIT
+          test ! -e scripts/load-wrangler-config.mjs
+          unset OF_WRANGLER_CONFIG_LOADER OF_NODE_BIN
+
+          write_entry() {
+            cat > "$1/src.js" <<'EOF'
+          export default {
+            fetch() {
+              return new Response("ok");
+            }
+          };
+          EOF
+          }
+
+          mkdir -p "$smoke/project-ts"
+          write_entry "$smoke/project-ts"
+          cat > "$smoke/project-ts/wrangler.config.ts" <<'EOF'
+          const cfg: Record<string, unknown> = {
+            name: "release-smoke-ts",
+            main: "./src.js",
+            compatibility_date: "2025-01-01",
+            no_bundle: true,
+          };
+          export default cfg;
+          EOF
+
+          mkdir -p "$smoke/project-js"
+          write_entry "$smoke/project-js"
+          cat > "$smoke/project-js/wrangler.config.js" <<'EOF'
+          export default async () => ({
+            name: "release-smoke-js",
+            main: "./src.js",
+            compatibility_date: "2025-01-01",
+            no_bundle: true,
+          });
+          EOF
+
+          mkdir -p "$smoke/project-toml"
+          write_entry "$smoke/project-toml"
+          cat > "$smoke/project-toml/wrangler.toml" <<'EOF'
+          name = "release-smoke-toml"
+          main = "./src.js"
+          compatibility_date = "2025-01-01"
+          no_bundle = true
+          EOF
+
+          for project in ts js toml; do
+            (
+              cd "$smoke/project-$project" || exit 1
+              "$smoke/prefix/of" check . >/dev/null
+              "$smoke/prefix/of" build . >/dev/null
+            )
+          done
+
+          fake_node="$smoke/fake-node"
+          cat > "$fake_node" <<'EOF'
+          #!/bin/sh
+          if [ "$1" = "--version" ]; then
+            echo v20.11.0
+            exit 0
+          fi
+          exit 9
+          EOF
+          chmod 0755 "$fake_node"
+          if (
+            cd "$smoke/project-ts" || exit 1
+            OF_NODE_BIN="$fake_node" "$smoke/prefix/of" check . >"$smoke/old-node.out" 2>&1
+          ); then
+            echo "unsupported Node unexpectedly accepted" >&2
+            exit 1
+          fi
+          grep -q "Node.js >= 22.6" "$smoke/old-node.out"
+          grep -q "OF_NODE_BIN" "$smoke/old-node.out"
+
+          if (
+            cd "$smoke/project-ts" || exit 1
+            OF_NODE_BIN="$smoke/missing-node" "$smoke/prefix/of" check . >"$smoke/missing-node.out" 2>&1
+          ); then
+            echo "missing Node unexpectedly accepted" >&2
+            exit 1
+          fi
+          grep -q "OF_NODE_BIN" "$smoke/missing-node.out"
+
+          # Static configuration is the control: it never starts the Node
+          # loader, so even a bad OF_NODE_BIN must not affect it.
+          (
+            cd "$smoke/project-toml" || exit 1
+            OF_NODE_BIN="$smoke/missing-node" "$smoke/prefix/of" check . >/dev/null
+            OF_NODE_BIN="$smoke/missing-node" "$smoke/prefix/of" build . >/dev/null
+          )
+          restore_loader
+
       - name: Checksums
         run: |
           cd dist

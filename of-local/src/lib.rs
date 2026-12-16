@@ -47,6 +47,7 @@ mod desired;
 pub mod dev;
 pub mod devvars;
 pub mod doctor;
+mod embedded_resource;
 pub mod glob;
 pub mod hidden_input;
 pub mod keys;

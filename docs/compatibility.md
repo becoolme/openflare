@@ -22,6 +22,7 @@ in [`docs/wrangler-config.md`](wrangler-config.md).
 | `node:fs` virtual filesystem | Drop-in | workerd's in-memory VFS (`/bundle` read-only, per-request `/tmp`, `/dev`) under `nodejs_compat` — enablement rules, the module-top-level `/tmp` trap and verification evidence in [node-fs.md](node-fs.md) |
 | Dynamic code (`eval` / runtime loading) | Partial | explicit capability bindings only: `unsafe_eval` → [bindings/unsafe.md](bindings/unsafe.md), `worker_loaders` → [bindings/worker-loaders.md](bindings/worker-loaders.md); global `eval`/`new Function` stay blocked in request handlers, non-literal `import()`/`require()` fail the deploy |
 | Programmatic `cloudflare.config.ts` / `.js` | Partial | evaluated by Node via `@cloudflare/config`, then normalized like a wrangler file — [wrangler-config.md](wrangler-config.md) |
+| Programmatic `wrangler.config.ts` / `.js` | Partial | evaluated by Node through the helper embedded in `of`, then normalized like a static wrangler file; see [wrangler-config.md](wrangler-config.md) |
 | KV | Drop-in | [bindings/kv.md](bindings/kv.md) |
 | R2 | Partial | [bindings/r2.md](bindings/r2.md) |
 | D1 | Partial | [bindings/d1.md](bindings/d1.md) |
@@ -173,8 +174,10 @@ These are not tied to one binding.
   filesystem and network access. `cf-worker` entrypoints are never
   executed by the loader, but `of` still ships projects unbundled, so a
   TypeScript worker entrypoint must be pre-built to JS. Wrangler's own
-  `wrangler.config.ts` / `.js` format is evaluated by a restricted Node
-  child in the default `node` mode. `--config-sandbox=worker`
+  `wrangler.config.ts` / `.js` format is evaluated through the
+  version-matched helper embedded in `of` by a restricted Node child in
+  the default `node` mode; Node >= 22.6 is required and no companion
+  script is installed. `--config-sandbox=worker`
   optionally moves `cloudflare.config.*` evaluation into a workerd dynamic
   worker (no host FS, no network, 5 s wall-clock deadline) with the same
   `RawConfig`; `node` remains the default. Worker mode cannot evaluate
@@ -229,6 +232,9 @@ Runtime failures visible at ingress carry platform codes documented in
 - 2026-12-16: `--config-sandbox=worker` rejects `wrangler.config.ts` /
   `.js` with `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation
   instead of silently using the default Node loader.
+- 2026-12-16: the `wrangler.config.ts` / `.js` helper is embedded in
+  `of` and checked at runtime, so fresh installs and upgrades evaluate
+  programmatic wrangler configs without a checkout or companion script.
 - 2026-11-28: `node:fs` documented and verified end-to-end
   ([node-fs.md](node-fs.md)). The runtime support was already present
   but undocumented and untested — and NOT on by default in practice:
