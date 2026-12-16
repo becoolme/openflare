@@ -600,8 +600,7 @@ mod tests {
         let mut desired = preview_desired();
         desired.tenants[0].edge_security = Some(valid);
         let previous = RouteTable::from_desired(&desired);
-        let target = previous.lookup("api.example.com").unwrap();
-        assert!(previous.security_for(target).is_some());
+        let applied = previous.security.get("t1").cloned().unwrap();
 
         let mut desired = preview_desired();
         desired.tenants[0].edge_security = Some(invalid);
@@ -610,9 +609,7 @@ mod tests {
             .security_for(next.lookup("api.example.com").unwrap())
             .is_none());
         let published = RouteTable::publish_when_ready(&previous, next, |_| false);
-        assert!(published
-            .security_for(published.lookup("api.example.com").unwrap())
-            .is_some());
+        assert_eq!(published.security.get("t1"), Some(&applied));
     }
 
     fn preview_desired() -> ComputeDesired {
