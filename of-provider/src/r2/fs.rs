@@ -2596,8 +2596,22 @@ mod tests {
             "descheduled pre-purge writer must stay fenced"
         );
         // ...while a writer starting after the purge is a fresh
-        // incarnation and may register anew.
-        drop(inner.begin_bucket_write(&bdir).unwrap());
+        // incarnation and may register anew. Other tests in this
+        // binary spawn child processes concurrently; a child forked
+        // while the purge held its exclusive flock shares that open
+        // file description until it execs, so the shared lock can
+        // briefly report busy. Production writers see that as the
+        // retryable R2_OVERLOADED, so retry the same way here.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let fresh = loop {
+            match inner.begin_bucket_write(&bdir) {
+                Err(ProviderError::R2Overloaded) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                other => break other,
+            }
+        };
+        drop(fresh.unwrap());
         let _ = std::fs::remove_dir_all(&base);
     }
 
