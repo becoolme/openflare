@@ -1718,9 +1718,10 @@ impl<T: ReportIo> Reporter<T> {
     }
 
     /// Atomically persist the current baselines and pending report (if any).
-    /// No-op when the reporter has no state file.
-    fn persist_state(&self) -> Result<(), String> {
-        let Some(path) = &self.state_path else {
+    /// No-op when the reporter has no state file. The fsync runs on a blocking
+    /// thread so the report tick does not stall a tokio worker.
+    async fn persist_state(&self) -> Result<(), String> {
+        let Some(path) = self.state_path.clone() else {
             return Ok(());
         };
         let doc = ReportStateDoc {
@@ -1729,13 +1730,20 @@ impl<T: ReportIo> Reporter<T> {
             baselines: self.capture_baselines(),
             pending_report: self.pending_report.clone(),
         };
-        let bytes = serde_json::to_vec(&doc).map_err(|e| format!("encode report state: {e}"))?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir)
-                .map_err(|e| format!("report state dir {}: {e}", dir.display()))?;
-        }
-        of_securefs::atomic_write(path, &bytes, 0o600)
-            .map_err(|e| format!("write report state: {e}"))
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let bytes =
+                serde_json::to_vec(&doc).map_err(|e| format!("encode report state: {e}"))?;
+            if let Some(dir) = path.parent() {
+                if !dir.as_os_str().is_empty() {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| format!("report state dir {}: {e}", dir.display()))?;
+                }
+            }
+            of_securefs::atomic_write(&path, &bytes, 0o600)
+                .map_err(|e| format!("write report state: {e}"))
+        })
+        .await
+        .map_err(|e| format!("report state persist task: {e}"))?
     }
 
     /// Attach a whole-host sampler; each tick's report carries its sample.
@@ -1916,7 +1924,7 @@ impl<T: ReportIo> Reporter<T> {
             match self.io.push(&pending).await {
                 Ok(()) => {
                     self.pending_report = None;
-                    if let Err(e) = self.persist_state() {
+                    if let Err(e) = self.persist_state().await {
                         tracing::warn!(
                             error = %e,
                             "report state: pending clear persist failed; replay is idempotent"
@@ -2219,14 +2227,14 @@ impl<T: ReportIo> Reporter<T> {
         // accepted counters into a new window.
         self.last_tick_ms = Some(now_ms);
         self.pending_report = Some(report_body.clone());
-        if let Err(e) = self.persist_state() {
+        if let Err(e) = self.persist_state().await {
             restore_baselines!();
             return Err(e);
         }
         match self.io.push(&report_body).await {
             Ok(()) => {
                 self.pending_report = None;
-                if let Err(e) = self.persist_state() {
+                if let Err(e) = self.persist_state().await {
                     tracing::warn!(
                         error = %e,
                         "report state: acknowledged baseline persist failed; next checkpoint retries"
@@ -4394,6 +4402,12 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             16.0,
             "restart matches uninterrupted 10 + 6 reporting"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "report checkpoint must stay private");
+        }
     }
 
     #[tokio::test]
@@ -4448,6 +4462,78 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         assert_eq!(report.pods[0].tenants[0].cpu_seconds, 5.0);
         assert_eq!(plane.tenant_cpu_seconds("team"), 18.0);
         assert_eq!(plane.duplicates, 0);
+    }
+
+    #[tokio::test]
+    async fn controller_restart_continues_d1_and_do_usage_deltas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = report_state_path(tmp.path());
+        let db = "b".repeat(26);
+        let desired = d1_do_desired(&db);
+        let assignments = d1_assignments();
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let counters = std::sync::Arc::new(std::sync::Mutex::new([100u64, 100, 100]));
+        let io = || FailOnceIo {
+            pushes: pushes.clone(),
+            fail_push: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            counters: counters.clone(),
+        };
+        let mut first = Reporter::new(io(), "cell-001").with_state_file(&state_path);
+        first.tick(&desired, &assignments, 1_000).await.unwrap();
+        *counters.lock().unwrap() = [160, 160, 160];
+        drop(first);
+
+        let mut restarted = Reporter::new(io(), "cell-001").with_state_file(&state_path);
+        restarted.tick(&desired, &assignments, 2_000).await.unwrap();
+        let guard = pushes.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        let report = &guard[1];
+        let worker = report.pods[0]
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "worker-a")
+            .unwrap();
+        assert_eq!(
+            worker.requests, 60,
+            "pod delta since the persisted baseline"
+        );
+        let resources = report.resources.as_ref().unwrap();
+        assert_eq!(
+            resources.d1[&db].queries.as_ref().unwrap().reads,
+            60,
+            "D1 delta since the persisted baseline"
+        );
+        assert_eq!(
+            resources.durable_objects["worker-a"]["Counter"]
+                .usage
+                .as_ref()
+                .unwrap()
+                .rows_read,
+            60,
+            "DO delta since the persisted baseline"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupted_report_checkpoint_starts_fresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = report_state_path(tmp.path());
+        std::fs::write(&state_path, b"{not json").unwrap();
+        let desired = team_desired(&["worker-a"]);
+        let assignments = team_assignments(&[("pod-0", "worker-a")]);
+        let (io, _counters, plane, _) = CounterIo::new(&[("pod-0", 1000.0, 10.0)]);
+        let mut reporter = Reporter::new(io, "cell-001").with_state_file(&state_path);
+        reporter
+            .tick(&desired, &assignments, 1_060_000)
+            .await
+            .unwrap();
+        let plane = plane.lock().unwrap();
+        let report = plane
+            .reports
+            .get(&("cell-001".to_string(), 1_060_000))
+            .unwrap();
+        assert!(report.pods[0].first_sample);
+        assert_eq!(report.pods[0].tenants[0].cpu_seconds, 10.0);
     }
 
     #[tokio::test]

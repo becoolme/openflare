@@ -6,9 +6,9 @@
 //! agent crate, so [`UsageFile`] mirrors its JSON shape and the tests lock
 //! both sides to the same fixture text.
 //!
-//! The baseline advances as the delta is read; the reporter snapshots
-//! this reader before the tick and restores it when the push fails, so a
-//! failed push loses no window (same rule as pod/D1/DO baselines).
+//! The reader's baseline is checkpointed with the reporter's report state so a
+//! controller-only restart continues from the last sample. A pre-push failure
+//! restores the snapshot, and an ambiguous push replays the pending report.
 //!
 //! Like `status.json`, `usage.json` is bounded: a file over [`MAX_USAGE_BYTES`]
 //! is ignored (logged, never parsed), so a corrupt or hostile file cannot make
@@ -447,6 +447,23 @@ mod tests {
         assert!(out[0].cpu_seconds.is_none());
         put(&dir, &file(3000, "d1", 2_000_000_000, 100));
         assert_eq!(reader.read(3000)[0].cpu_seconds, Some(1.0));
+    }
+
+    #[test]
+    fn baseline_state_round_trips_through_json() {
+        let (dir, mut reader) = setup();
+        put(&dir, &file(1000, "d1", 5_000_000_000, 100));
+        assert_eq!(reader.read(1000).len(), 1);
+        let state = reader.snapshot_state();
+        let json = serde_json::to_vec(&state).unwrap();
+        let restored: ContainerUsageState = serde_json::from_slice(&json).unwrap();
+        let mut restarted = ContainerUsageReader::new(dir.path().to_path_buf());
+        restarted.restore_state(restored);
+        put(&dir, &file(2000, "d1", 7_000_000_000, 160));
+        let out = restarted.read(2000);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].cpu_seconds, Some(2.0));
+        assert_eq!(out[0].net_rx_bytes, Some(60));
     }
 
     #[test]
