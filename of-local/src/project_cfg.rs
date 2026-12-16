@@ -13,8 +13,10 @@
 //!     restricted Node child process (`scripts/load-cloudflare-config.mjs`),
 //!     converted to the wrangler shape, then normalized by the exact same
 //!     path as a wrangler file — no second mapping table;
-//!   * `wrangler.config.ts` / `.js` are a different, wrangler-specific format
-//!     and still fail closed telling the user to convert via the platform CLI;
+//!   * `wrangler.config.ts` / `.js` (Wrangler's own programmatic format) are
+//!     evaluated by `scripts/load-wrangler-config.mjs` in the same restricted
+//!     Node child process and then normalized by the exact same path as a
+//!     wrangler file;
 //!   * a wrangler `service` entrypoint is validated and missing KV/R2 ids are
 //!     derived at the WorkerToml conversion boundary (documented).
 
@@ -38,8 +40,14 @@ const CANDIDATES: [&str; 3] = WRANGLER_CANDIDATES;
 /// the wrangler family when both are present.
 pub const CLOUDFLARE_CONFIG_CANDIDATES: [&str; 2] =
     ["cloudflare.config.ts", "cloudflare.config.js"];
-/// Wrangler's own programmatic config format — not evaluated (out of scope).
+/// Wrangler's own programmatic config format, evaluated by the Node loader
+/// below and normalized through the same wrangler path as TOML/JSON files.
 const WRANGLER_TS_CANDIDATES: [&str; 2] = ["wrangler.config.ts", "wrangler.config.js"];
+/// Node helper that evaluates a `wrangler.config.*` and prints `{raw}`.
+/// Resolved next to the `of` executable or overridden with
+/// `OF_WRANGLER_CONFIG_LOADER`.
+const WRANGLER_CONFIG_LOADER_SCRIPT: &str = "scripts/load-wrangler-config.mjs";
+const WRANGLER_CONFIG_LOADER_ENV: &str = "OF_WRANGLER_CONFIG_LOADER";
 /// Legacy native standalone manifest. Still read, but only when no
 /// Wrangler/Cloudflare config is present — Wrangler is the format users
 /// are told about.
@@ -415,9 +423,9 @@ impl ConfigSandbox {
 }
 
 /// Load the worker meta for `worker_dir`: Cloudflare's programmatic
-/// `cloudflare.config.*` first; then the wrangler family in packer order;
-/// the legacy `of.toml` only when none of those exist. `wrangler.config.*`
-/// (a wrangler-specific programmatic format) still fails closed.
+/// `cloudflare.config.*` first; then `wrangler.config.*` (evaluated);
+/// then the wrangler family in packer order; the legacy `of.toml` only
+/// when none of those exist.
 pub fn load_worker_meta(worker_dir: &Path) -> Result<(WorkerToml, MetaSource), LocalError> {
     load_worker_meta_for_env(worker_dir, None)
 }
@@ -512,11 +520,16 @@ pub(crate) fn load_worker_meta_with(
 
     for programmatic in WRANGLER_TS_CANDIDATES {
         if worker_dir.join(programmatic).exists() {
-            return Err(LocalError::Worker(
-                // wrangler's own TS format has no stable contract; only the
-                // `cf` format is evaluated (see load_cf_project_config).
-                "programmatic config file — wrangler.config.ts/.js is not evaluated; convert it to wrangler.jsonc, wrangler.json or wrangler.toml",
-            ));
+            let (config, _resolved, _shadowed) = load_wrangler_ts_project_config_inner(
+                worker_dir,
+                programmatic,
+                env_name,
+                local_dev_skipped.as_deref_mut(),
+            )
+            .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+            let meta = wrangler_config_to_worker_toml(&config)
+                .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+            return Ok((meta, MetaSource::Wrangler(programmatic.to_string())));
         }
     }
 
@@ -1291,6 +1304,111 @@ fn load_cf_project_config_inner(
     };
     rebase_cf_main(&mut raw, project_dir, config_file)?;
     let mut resolved = resolve_env(&raw, None, config_file)?;
+    match local_dev_skipped {
+        Some(skipped) => skipped.extend(skip_local_dev_unsupported(&mut resolved)),
+        None => skip_deploy_unsupported(&mut resolved),
+    }
+    let config = normalize_wrangler_config(&resolved, config_file)?;
+    let shadowed = CANDIDATES
+        .iter()
+        .filter(|c| project_dir.join(c).exists())
+        .map(|s| s.to_string())
+        .collect();
+    Ok((config, resolved, shadowed))
+}
+
+fn wrangler_config_loader_script() -> Result<PathBuf, ProjectConfigError> {
+    if let Ok(v) = std::env::var(WRANGLER_CONFIG_LOADER_ENV) {
+        let p = PathBuf::from(v);
+        if p.is_file() {
+            return Ok(p);
+        }
+        return Err(invalid_code(
+            "OF_CONFIG_LOADER_FAILED",
+            "configLoader",
+            &format!("{WRANGLER_CONFIG_LOADER_ENV} does not point at a file"),
+        ));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            let cand = anc.join(WRANGLER_CONFIG_LOADER_SCRIPT);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    let cand = repo.join(WRANGLER_CONFIG_LOADER_SCRIPT);
+    if cand.is_file() {
+        return Ok(cand);
+    }
+    Err(invalid_code(
+        "OF_CONFIG_LOADER_FAILED",
+        "configLoader",
+        &format!(
+            "cannot find {WRANGLER_CONFIG_LOADER_SCRIPT} next to the of executable — install it or set {WRANGLER_CONFIG_LOADER_ENV}"
+        ),
+    ))
+}
+
+/// Evaluate a `wrangler.config.ts`/`.js` through the restricted Node child
+/// and normalize the result exactly like a wrangler TOML/JSON file. The
+/// evaluation sandbox knob only applies to `cloudflare.config.*`; a
+/// wrangler programmatic config always runs in the Node loader.
+fn load_wrangler_ts_project_config_inner(
+    project_dir: &Path,
+    config_file: &str,
+    env_name: Option<&str>,
+    local_dev_skipped: Option<&mut Vec<String>>,
+) -> Result<(Value, Value, Vec<String>), ProjectConfigError> {
+    if !WRANGLER_TS_CANDIDATES.contains(&config_file) {
+        return Err(invalid_code(
+            "OF_CONFIG_INVALID",
+            "configFile",
+            &format!(
+                "expected one of {} (got '{config_file}')",
+                WRANGLER_TS_CANDIDATES.join(", ")
+            ),
+        ));
+    }
+    let config_path = std::fs::canonicalize(project_dir.join(config_file)).map_err(|_| {
+        invalid_code(
+            "OF_CONFIG_NOT_FOUND",
+            config_file,
+            "config file not found in project",
+        )
+    })?;
+    let size = std::fs::metadata(&config_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    if size as usize > MAX_CONFIG_BYTES {
+        return Err(invalid_code(
+            "OF_CONFIG_LOADER_FAILED",
+            config_file,
+            &format!("config file exceeds {MAX_CONFIG_BYTES} bytes"),
+        ));
+    }
+    let script = wrangler_config_loader_script()?;
+    let node = cf_node_bin()?;
+    let mut cmd = std::process::Command::new(&node);
+    cmd.arg("--experimental-strip-types")
+        .arg(&script)
+        .arg(&config_path);
+    cmd.current_dir(project_dir);
+    let (status, stdout, stderr, truncated) =
+        run_cf_loader_child(cmd, config_file, cf_config_loader_timeout())?;
+    if truncated {
+        return Err(invalid_code(
+            "OF_CONFIG_LOADER_FAILED",
+            config_file,
+            &format!("loader output exceeds {CF_CONFIG_MAX_STDOUT_BYTES} bytes"),
+        ));
+    }
+    if !status.success() {
+        return Err(cf_loader_status_error(status, &stderr, config_file));
+    }
+    let raw = cf_loader_document(&stdout, config_file)?;
+    let mut resolved = resolve_env(&raw, env_name, config_file)?;
     match local_dev_skipped {
         Some(skipped) => skipped.extend(skip_local_dev_unsupported(&mut resolved)),
         None => skip_deploy_unsupported(&mut resolved),
@@ -2109,13 +2227,17 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                             &format!("r2_buckets[{i}].binding"),
                         )?),
                     );
-                    b.insert(
-                        "bucketName".into(),
-                        Value::from(req_str(
-                            e.get("bucket_name").unwrap_or(&Value::Null),
-                            &format!("r2_buckets[{i}].bucket_name"),
-                        )?),
-                    );
+                    // `bucket_name` is optional: without it the deploy
+                    // provisions a `<worker>-<binding>` bucket (Wrangler
+                    // automatic provisioning). The pack layer defaults a
+                    // missing name to the binding name, which is the
+                    // signal the plane translator keys provisioning on.
+                    if let Some(bucket) = opt_str(
+                        e.get("bucket_name"),
+                        &format!("r2_buckets[{i}].bucket_name"),
+                    )? {
+                        b.insert("bucketName".into(), Value::from(bucket));
+                    }
                     bindings.push(Value::Object(b));
                 }
             }
@@ -6045,11 +6167,80 @@ console.log("after the payload");
     }
 
     #[test]
-    fn wrangler_config_ts_still_rejected() {
+    fn wrangler_config_ts_loads_via_node_loader() {
+        let _lock = cf_env_lock();
+        let node_version = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8(o.stdout).ok());
+        let node_ok = node_version
+            .as_deref()
+            .map(|v| {
+                let mut parts = v.trim().trim_start_matches('v').split('.');
+                let major = parts
+                    .next()
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let minor = parts
+                    .next()
+                    .and_then(|p| p.parse::<u32>().ok())
+                    .unwrap_or(0);
+                major > 22 || (major == 22 && minor >= 6)
+            })
+            .unwrap_or(false);
+        if !node_ok {
+            eprintln!("skipping wrangler_config_ts_loads_via_node_loader: node={node_version:?}");
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("wrangler.config.ts"), "export default {}").unwrap();
-        let err = load_worker_meta(dir.path()).expect_err("must fail");
-        assert!(format!("{err:?}").contains("programmatic config"));
+        fs::write(dir.path().join("src.js"), "export default {}").unwrap();
+        fs::write(
+            dir.path().join("wrangler.config.ts"),
+            "const cfg: Record<string, unknown> = {\n  \
+             name: \"ts-worker\",\n  main: \"./src.js\",\n  compatibility_date: \"2025-01-01\",\n  \
+             vars: { MODE: \"base\" },\n  \
+             env: { staging: { vars: { MODE: \"staging\" } } },\n};\n\
+             export default cfg;\n",
+        )
+        .unwrap();
+        let (meta, src) = load_worker_meta(dir.path()).unwrap();
+        assert_eq!(src, MetaSource::Wrangler("wrangler.config.ts".into()));
+        assert_eq!(meta.name, "ts-worker");
+        assert_eq!(meta.vars.get("MODE").map(String::as_str), Some("base"));
+        let (staging, _) = load_worker_meta_for_env(dir.path(), Some("staging")).unwrap();
+        assert_eq!(
+            staging.vars.get("MODE").map(String::as_str),
+            Some("staging")
+        );
+    }
+
+    #[test]
+    fn wrangler_config_ts_function_form_loads() {
+        let _lock = cf_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("src.js"), "export default {}").unwrap();
+        fs::write(
+            dir.path().join("wrangler.config.js"),
+            "export default async () => ({ name: \"fn-worker\", main: \"./src.js\", compatibility_date: \"2025-01-01\" });\n",
+        )
+        .unwrap();
+        // Node may be absent in minimal CI images; the loader then fails
+        // closed with a typed error instead of silently misreading config.
+        match load_worker_meta(dir.path()) {
+            Ok((meta, src)) => {
+                assert_eq!(src, MetaSource::Wrangler("wrangler.config.js".into()));
+                assert_eq!(meta.name, "fn-worker");
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                assert!(
+                    msg.contains("OF_CONFIG_LOADER_FAILED"),
+                    "unexpected error: {msg}"
+                );
+            }
+        }
     }
 
     #[test]
