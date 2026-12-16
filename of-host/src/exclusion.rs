@@ -276,6 +276,7 @@ mod tests {
     fn tenant(ids: &[&str]) -> TenantDesired {
         TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "team-a".to_string(),
             workers: ids.iter().map(|id| w(id)).collect(),

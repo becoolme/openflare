@@ -79,6 +79,7 @@ fn desired(revision: u64, routes: &[(&str, &str)]) -> ComputeDesired {
         revision,
         tenants: vec![TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "t1".into(),
             workers: routes

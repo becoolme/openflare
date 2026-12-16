@@ -17413,6 +17413,7 @@ sleep 10
         worker.durable_object_classes[0].unique_key = k2.clone();
         let tenant = snapshot_protocol::compute_desired::TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "t".into(),
             workers: vec![worker],
@@ -17502,6 +17503,7 @@ sleep 10
         let defining = taint_worker("wdef", vec![], false);
         let tenant = snapshot_protocol::compute_desired::TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "t".into(),
             workers: vec![declarer, defining],
@@ -18543,6 +18545,7 @@ sleep 10
     ) -> std::collections::BTreeSet<String> {
         do_tainted_workers(&snapshot_protocol::compute_desired::TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "t".into(),
             workers,
@@ -18865,6 +18868,7 @@ sleep 10
         desired.relaunch = Some(crate::spec::RelaunchCtx {
             tenant: snapshot_protocol::compute_desired::TenantDesired {
                 networks: Vec::new(),
+                edge_security: None,
                 standalone_containers: Vec::new(),
                 tenant_id: "t".into(),
                 workers: vec![taint_worker("w0", vec![], true)],
@@ -19408,6 +19412,7 @@ sleep 10
         desired.relaunch = Some(crate::spec::RelaunchCtx {
             tenant: snapshot_protocol::compute_desired::TenantDesired {
                 networks: Vec::new(),
+                edge_security: None,
                 standalone_containers: Vec::new(),
                 tenant_id: "t".into(),
                 workers: vec![taint_worker("w0", vec![], true)],

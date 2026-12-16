@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "5e969a3ceb681e85985c8f18d310edb17bc137c04ed8cdc5f6572ceac539ce08",
+  "sourceSha256": "55452bc351ea73bc174a598332a9a6d4e70ae6aceaf346d5b08b776cabdb3606",
   "structs": [
     {
       "name": "AiBinding",
@@ -2602,6 +2602,21 @@
       "name": "TenantDesired",
       "fields": [
         {
+          "name": "edge_security",
+          "wireName": "edgeSecurity",
+          "type": "Option<crate::edge::Policy>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
           "name": "tenant_id",
           "wireName": "tenantId",
           "type": "String",
@@ -3577,6 +3592,7 @@
         "skipSerializingIf": [
           "Vec::is_empty",
           "Vec::is_empty",
+          "Option::is_none",
           "Vec::is_empty",
           "Vec::is_empty",
           "Vec::is_empty",
