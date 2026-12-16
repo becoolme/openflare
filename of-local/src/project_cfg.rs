@@ -135,7 +135,7 @@ pub fn missing_config_message(dir: &Path, cmd: Option<&str>) -> String {
     };
     let mut m = format!(
         "no Worker config found in {shown}\n\n\
-         of looks for wrangler.jsonc, wrangler.json or wrangler.toml (or cloudflare.config.ts).\n"
+         of looks for cloudflare.config.ts/js, wrangler.config.ts/js, wrangler.json, wrangler.jsonc or wrangler.toml.\n"
     );
     let nested = find_nested_worker_configs(dir, 3, 5);
     if !nested.is_empty() {
@@ -716,7 +716,7 @@ fn cf_node_bin() -> Result<std::ffi::OsString, ProjectConfigError> {
                 "OF_CONFIG_LOADER_FAILED",
                 "nodeBin",
                 &format!(
-                    "{CF_NODE_ENV} does not point at a file — install Node.js or correct {CF_NODE_ENV}"
+                    "{CF_NODE_ENV} does not point at a file - install Node.js or correct {CF_NODE_ENV}"
                 ),
             ));
         }
@@ -770,7 +770,7 @@ fn ensure_wrangler_node_runtime(
         return Err(invalid_code(
             "OF_CONFIG_LOADER_FAILED",
             config_file,
-            &format!("cannot run Node.js to evaluate {config_file} — {action}"),
+            &format!("cannot run Node.js to evaluate {config_file} - {action}"),
         ));
     }
     let Some(version) = parse_node_version(&stdout) else {
@@ -778,7 +778,7 @@ fn ensure_wrangler_node_runtime(
             "OF_CONFIG_LOADER_FAILED",
             config_file,
             &format!(
-                "cannot determine the Node.js version needed to evaluate {config_file} — {action}"
+                "cannot determine the Node.js version needed to evaluate {config_file} - {action}"
             ),
         ));
     };
@@ -787,7 +787,7 @@ fn ensure_wrangler_node_runtime(
             "OF_CONFIG_LOADER_FAILED",
             config_file,
             &format!(
-                "wrangler config evaluation requires Node.js >= {}.{} (found v{}.{}) — {}",
+                "wrangler config evaluation requires Node.js >= {}.{} (found v{}.{}) - {}",
                 WRANGLER_MIN_NODE.0, WRANGLER_MIN_NODE.1, version.0, version.1, action
             ),
         ));
@@ -5773,7 +5773,9 @@ mod tests {
         let msg = missing_config_message(dir.path(), Some("of check"));
         assert!(msg.starts_with("no Worker config found in "), "{msg}");
         assert!(
-            msg.contains("wrangler.jsonc, wrangler.json or wrangler.toml"),
+            msg.contains(
+                "cloudflare.config.ts/js, wrangler.config.ts/js, wrangler.json, wrangler.jsonc or wrangler.toml"
+            ),
             "{msg}"
         );
         assert!(
@@ -6347,6 +6349,70 @@ console.log("after the payload");
         assert_eq!(
             wrangler_config_loader_script().unwrap(),
             std::path::absolute(&stub).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn loader_override_symlink_path_is_preserved() {
+        let _lock = cf_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target-loader.mjs");
+        let link = dir.path().join("linked-loader.mjs");
+        fs::write(&target, "// test override\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let _loader = EnvVarGuard::set(WRANGLER_CONFIG_LOADER_ENV, link.to_str().unwrap());
+        assert_eq!(
+            wrangler_config_loader_script().unwrap(),
+            std::path::absolute(&link).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn relative_loader_and_node_overrides_are_absolutized() {
+        fn relative_from_cwd(target: &Path) -> PathBuf {
+            let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+            let target = target.canonicalize().unwrap();
+            let cwd_parts: Vec<_> = cwd.components().collect();
+            let target_parts: Vec<_> = target.components().collect();
+            let shared = cwd_parts
+                .iter()
+                .zip(target_parts.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            let mut rel = PathBuf::new();
+            for _ in shared..cwd_parts.len() {
+                rel.push("..");
+            }
+            for part in &target_parts[shared..] {
+                rel.push(part.as_os_str());
+            }
+            rel
+        }
+
+        let _lock = cf_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("override-loader.mjs");
+        fs::write(&target, "// test override\n").unwrap();
+        let stub = relative_from_cwd(&target);
+        assert!(
+            stub.is_relative(),
+            "test override must be relative: {stub:?}"
+        );
+        assert!(stub.is_file(), "test override path must resolve: {stub:?}");
+        let stub = stub.to_str().unwrap();
+
+        let _loader = EnvVarGuard::set(WRANGLER_CONFIG_LOADER_ENV, stub);
+        assert_eq!(
+            wrangler_config_loader_script().unwrap(),
+            std::path::absolute(stub).unwrap()
+        );
+
+        let _node = EnvVarGuard::set(CF_NODE_ENV, stub);
+        assert_eq!(
+            cf_node_bin().unwrap(),
+            std::path::absolute(stub).unwrap().into_os_string()
         );
     }
 

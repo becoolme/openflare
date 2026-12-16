@@ -4,7 +4,7 @@
 //! Embedded helpers are write-once, versioned by their own bytes, and never
 //! trusted from the cache by name alone: every hit is checked for type,
 //! ownership, permissions and exact content before it is handed to a child
-//! process. This is the same trust boundary as the embedded bundler — the
+//! process. This is the same trust boundary as the embedded bundler: the
 //! cache only avoids a rewrite, it is never authority.
 
 use sha2::Digest;
@@ -99,13 +99,31 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         const BYTES: &[u8] = b"embedded-resource-test-v1";
         let path = materialize("of-test-resource", BYTES, 0o600, "").unwrap();
+
         std::fs::write(&path, b"tampered").unwrap();
         let again = materialize("of-test-resource", BYTES, 0o600, "").unwrap();
         assert_eq!(again, path);
         assert_eq!(std::fs::read(&path).unwrap(), BYTES);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let again = materialize("of-test-resource", BYTES, 0o600, "").unwrap();
+        assert_eq!(again, path);
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
             0o600
         );
+
+        let victim_dir = tempfile::tempdir().unwrap();
+        let victim = victim_dir.path().join("victim");
+        std::fs::write(&victim, b"not the embedded resource").unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::os::unix::fs::symlink(&victim, &path).unwrap();
+        let again = materialize("of-test-resource", BYTES, 0o600, "").unwrap();
+        assert_eq!(again, path);
+        assert!(!std::fs::symlink_metadata(&path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(std::fs::read(&path).unwrap(), BYTES);
     }
 }

@@ -34,6 +34,8 @@ test("release smoke tests programmatic and static configs with the installed art
     "upgrade \"$OF_RELEASE_TAG\" --force",
     "$smoke/upgrade-prefix/of",
     "Node.js >= 22.6",
+    "install Node.js 24+",
+    "failing-node-bin",
     "OF_NODE_BIN",
   ]) {
     assert.ok(smoke.includes(required), `smoke step is missing ${required}`);
@@ -41,6 +43,12 @@ test("release smoke tests programmatic and static configs with the installed art
   assert.match(smoke, /for ofbin in "\$smoke\/prefix\/of" "\$smoke\/upgrade-prefix\/of"/);
   assert.match(smoke, /"\$ofbin" check \./);
   assert.match(smoke, /"\$ofbin" build \./);
+  const staticControl = /PATH="\$smoke\/failing-node-bin:\$PATH" OF_NODE_BIN="\$smoke\/missing-node" \\\n\s+"\$smoke\/prefix\/of" (check|build) \./g;
+  assert.equal(
+    smoke.match(staticControl)?.length,
+    2,
+    "static-config control must keep the bad PATH/OF_NODE_BIN assignments on the check and build commands",
+  );
   assert.match(workflow, /actions\/setup-node@[0-9a-f]{40} # v5\.0\.0/);
   assert.match(workflow, /node-version: "24\.22\.1"/);
 });

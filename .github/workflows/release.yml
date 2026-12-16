@@ -288,6 +288,7 @@ jobs:
             exit 1
           fi
           grep -q "Node.js >= 22.6" "$smoke/old-node.out"
+          grep -q "install Node.js 24+" "$smoke/old-node.out"
           grep -q "OF_NODE_BIN" "$smoke/old-node.out"
 
           if (
@@ -297,14 +298,24 @@ jobs:
             echo "missing Node unexpectedly accepted" >&2
             exit 1
           fi
+          grep -q "install Node.js" "$smoke/missing-node.out"
           grep -q "OF_NODE_BIN" "$smoke/missing-node.out"
 
           # Static configuration is the control: it never starts the Node
-          # loader, so even a bad OF_NODE_BIN must not affect it.
+          # loader. Neither a bad override nor a failing `node` first in PATH
+          # may affect it.
+          mkdir -p "$smoke/failing-node-bin"
+          cat > "$smoke/failing-node-bin/node" <<'EOF'
+          #!/bin/sh
+          exit 9
+          EOF
+          chmod 0755 "$smoke/failing-node-bin/node"
           (
             cd "$smoke/project-toml" || exit 1
-            OF_NODE_BIN="$smoke/missing-node" "$smoke/prefix/of" check . >/dev/null
-            OF_NODE_BIN="$smoke/missing-node" "$smoke/prefix/of" build . >/dev/null
+            PATH="$smoke/failing-node-bin:$PATH" OF_NODE_BIN="$smoke/missing-node" \
+              "$smoke/prefix/of" check . >/dev/null
+            PATH="$smoke/failing-node-bin:$PATH" OF_NODE_BIN="$smoke/missing-node" \
+              "$smoke/prefix/of" build . >/dev/null
           )
           restore_loader
 
