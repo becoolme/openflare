@@ -540,6 +540,10 @@ fn doctor_plane(identity_status: u16) -> (String, std::sync::Arc<std::sync::Mute
                     "401 Unauthorized",
                     r#"{"error":{"code":"UNAUTHORIZED","message":"invalid token"}}"#.to_string(),
                 ),
+                ("GET", "/api/v1/identity") if identity_status == 404 => (
+                    "404 Not Found",
+                    r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.to_string(),
+                ),
                 ("GET", "/api/v1/identity") => (
                     "200 OK",
                     r#"{"login":"admin","authType":"master"}"#.to_string(),
@@ -630,6 +634,47 @@ fn doctor_checks_control_plane_profile_reachability_and_credential() {
         .collect();
     assert_eq!(ids, vec!["profile", "plane", "credential"]);
     assert!(checks.iter().all(|c| c["status"] == "ok"), "{checks:?}");
+}
+
+#[test]
+fn doctor_falls_back_to_cells_on_a_plane_without_introspection() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path().join("old-plane-work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    let (plane, hits) = doctor_plane(404);
+    save_doctor_profile(&sandbox, &plane);
+
+    let out = run_doctor(&sandbox, &work, &[]);
+    let stdout = text(&out.stdout);
+    assert!(
+        out.status.success(),
+        "stdout={stdout}\nstderr={}",
+        text(&out.stderr)
+    );
+    assert!(stdout.contains("[ok] credential"), "{stdout}");
+    assert!(stdout.contains("no introspection endpoint"), "{stdout}");
+    assert!(stdout.contains("opaque"), "{stdout}");
+    let seen = hits.lock().unwrap().clone();
+    assert!(seen.iter().any(|r| r == "GET /api/v1/cells"), "{seen:?}");
+}
+
+#[test]
+fn doctor_reports_unreachable_plane_without_failing_non_strict_run() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path().join("unreachable-plane-work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    save_doctor_profile(&sandbox, "http://127.0.0.1:1");
+
+    let out = run_doctor(&sandbox, &work, &[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("[action] plane"), "{stdout}");
+    assert!(
+        stdout.contains("cannot reach the plane at http://127.0.0.1:1"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[action] credential"), "{stdout}");
+    assert!(!stdout.contains(".of does not exist"), "{stdout}");
 }
 
 #[test]

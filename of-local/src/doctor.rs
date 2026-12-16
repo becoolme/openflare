@@ -788,7 +788,7 @@ fn classify_project_err(msg: &str) -> Check {
 /// `root` names the profile config file whose selected profile was checked.
 pub async fn run_control_plane(config_path: &Path, explicit_profile: Option<&str>) -> Report {
     let (profile_check, profile) = match check_plane_profile(config_path, explicit_profile) {
-        Ok((check, _name, profile)) => (check, profile),
+        Ok((check, profile)) => (check, profile),
         Err(check) => {
             return Report {
                 root: config_path.display().to_string(),
@@ -809,7 +809,7 @@ pub async fn run_control_plane(config_path: &Path, explicit_profile: Option<&str
 fn check_plane_profile(
     config_path: &Path,
     explicit_profile: Option<&str>,
-) -> Result<(Check, String, crate::plane::PlaneProfile), Check> {
+) -> Result<(Check, crate::plane::PlaneProfile), Check> {
     let id = "profile";
     if !config_path.exists() {
         return Err(Check::action(
@@ -848,7 +848,6 @@ fn check_plane_profile(
                 config_path.display()
             ),
         ),
-        name,
         profile.clone(),
     ))
 }
