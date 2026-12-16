@@ -940,10 +940,11 @@ list`, preview URLs, and the current MVP limits) are in
 `tokenSecretFile` in `root/config/of-host.toml` (previews are
 token-gated by default; `of versions share` mints a fresh link).
 
-`--config-sandbox=worker` evaluates a `cloudflare.config.*` in a workerd
-dynamic worker instead of the default Node loader; it needs
-`OF_WORKERD_BIN` and fails closed without one. The worker sandbox does not
-yet evaluate `wrangler.config.ts` or `wrangler.config.js`: those projects
-fail with `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation. Static
-wrangler files and `of.toml` are read as before. See
-[config-sandbox-spike.md](config-sandbox-spike.md).
+`--config-sandbox=worker` evaluates `cloudflare.config.*` and
+`wrangler.config.ts` / `.js` in a workerd dynamic worker instead of the
+default Node loader; it needs `OF_WORKERD_BIN` and fails closed without
+one. In Node mode `of` prints a stderr warning before evaluating an
+executable config because project code can access files and the network
+with the invoking user's privileges; never run `of check` on untrusted pull
+requests in Node mode. Static wrangler files and `of.toml` are read as
+before. See [config-sandbox-spike.md](config-sandbox-spike.md).

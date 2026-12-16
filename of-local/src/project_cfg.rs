@@ -15,9 +15,9 @@
 //!     path as a wrangler file — no second mapping table;
 //!   * `wrangler.config.ts` / `.js` (Wrangler's own programmatic format) are
 //!     evaluated by an embedded copy of `scripts/load-wrangler-config.mjs`
-//!     in the same restricted Node child process and then normalized by the
-//!     exact same path as a wrangler file. `--config-sandbox=worker` cannot
-//!     evaluate this format yet and rejects it before the Node child is started;
+//!     in the same restricted Node child process (or in the workerd worker
+//!     sandbox when `--config-sandbox=worker` is selected) and then
+//!     normalized by the exact same path as a wrangler file;
 //!   * a wrangler `service` entrypoint is validated and omitted KV/R2/D1
 //!     resource identifiers keep an explicit auto-provisioning marker at the
 //!     WorkerToml conversion boundary (documented).
@@ -388,16 +388,29 @@ fn invalid_code(code: &'static str, field: &str, what: &str) -> ProjectConfigErr
     }
 }
 
-/// `wrangler.config.*` is executable configuration. The worker sandbox only
-/// implements the `cloudflare.config.*` evaluation contract today, so this
-/// format must be rejected before the Node evaluator is even resolved.
-fn unsupported_wrangler_programmatic_format(config_file: &str) -> ProjectConfigError {
-    ProjectConfigError {
-        code: "OF_CONFIG_UNSUPPORTED_FORMAT",
-        message: format!(
-            "{config_file} cannot be evaluated in --config-sandbox=worker yet; use --config-sandbox=node or replace it with a static wrangler.toml/json/jsonc"
-        ),
-        field: Some("configFile".into()),
+/// Emit an unmistakable stderr warning before an executable config is
+/// evaluated by the unsandboxed Node child. The child is a restricted
+/// process, not a security boundary: the config still runs with the
+/// invoking user's filesystem and network rights.
+fn warn_node_config_evaluation(config_file: &str) {
+    eprintln!(
+        "of: warning: {config_file} is executable configuration; evaluating it with Node runs project code under the invoking user's privileges, and project code can access files and network. Use --config-sandbox=worker to evaluate it in the workerd sandbox, and never run `of check` or `of deploy` on untrusted projects or pull requests in Node mode."
+    );
+}
+
+/// Which executable config format the worker sandbox driver evaluates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxConfigFormat {
+    Cloudflare,
+    Wrangler,
+}
+
+impl SandboxConfigFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare",
+            Self::Wrangler => "wrangler",
+        }
     }
 }
 
@@ -480,10 +493,10 @@ pub fn load_worker_meta_for_env_preview(
 }
 
 /// [`load_worker_meta_for_env_preview`] with an explicit config-evaluation
-/// sandbox. `Worker` evaluation currently supports only `cloudflare.config.*`;
-/// a programmatic `wrangler.config.*` is rejected before any Node evaluation,
-/// while static wrangler files and `of.toml` are still read rather than
-/// evaluated.
+/// sandbox. Both `cloudflare.config.*` and programmatic `wrangler.config.*`
+/// are evaluated in the selected sandbox; static wrangler files and `of.toml`
+/// are read rather than evaluated, so the sandbox choice does not affect
+/// them.
 pub fn load_worker_meta_for_env_preview_sandbox(
     worker_dir: &Path,
     env_name: Option<&str>,
@@ -1128,6 +1141,7 @@ fn run_cf_config_loader(
     })?;
     let script = cf_config_loader_script()?;
     let node = cf_node_bin()?;
+    warn_node_config_evaluation(config_file);
 
     let mut cmd = std::process::Command::new(&node);
     cmd.arg(&script).arg(&config_path);
@@ -1161,11 +1175,12 @@ fn run_cf_config_loader(
 /// workerd dynamic worker, and returns the same `{raw, dependencies}`
 /// document the Node helper prints; validation and conversion happen in the
 /// helper's trusted process, never inside the dynamic worker.
-fn run_cf_config_sandbox(
+fn run_config_sandbox(
     project_dir: &Path,
     config_file: &str,
     env_name: Option<&str>,
     is_preview: bool,
+    format: SandboxConfigFormat,
 ) -> Result<Value, ProjectConfigError> {
     let config_path = std::fs::canonicalize(project_dir.join(config_file)).map_err(|_| {
         invalid_code(
@@ -1198,6 +1213,9 @@ fn run_cf_config_sandbox(
 
     let mut cmd = std::process::Command::new(&node);
     cmd.arg(&script).arg(&config_path);
+    if format != SandboxConfigFormat::Cloudflare {
+        cmd.arg("--format").arg(format.as_str());
+    }
     if let Some(name) = env_name {
         cmd.arg("--mode").arg(name);
     }
@@ -1410,9 +1428,13 @@ fn load_cf_project_config_inner(
         ConfigSandbox::Node => {
             run_cf_config_loader(project_dir, config_file, env_name, is_preview)?
         }
-        ConfigSandbox::Worker => {
-            run_cf_config_sandbox(project_dir, config_file, env_name, is_preview)?
-        }
+        ConfigSandbox::Worker => run_config_sandbox(
+            project_dir,
+            config_file,
+            env_name,
+            is_preview,
+            SandboxConfigFormat::Cloudflare,
+        )?,
     };
     rebase_cf_main(&mut raw, project_dir, config_file)?;
     let mut resolved = resolve_env(&raw, None, config_file)?;
@@ -1466,11 +1488,11 @@ fn wrangler_config_loader_script() -> Result<PathBuf, ProjectConfigError> {
     })
 }
 
-/// Evaluate a `wrangler.config.ts`/`.js` through the restricted Node child
-/// and normalize the result exactly like a wrangler TOML/JSON file. The
-/// worker-sandbox selection fails closed before the loader helper or Node
-/// binary is resolved; this function is the only programmatic-wrangler
-/// evaluation path.
+/// Evaluate a `wrangler.config.ts`/`.js` in the selected sandbox and
+/// normalize the result exactly like a wrangler TOML/JSON file. Node mode
+/// uses the embedded restricted child loader (with an explicit warning);
+/// worker mode runs the workerd sandbox driver without invoking the Node
+/// config loader.
 fn load_wrangler_ts_project_config_inner(
     project_dir: &Path,
     config_file: &str,
@@ -1478,9 +1500,6 @@ fn load_wrangler_ts_project_config_inner(
     sandbox: ConfigSandbox,
     local_dev_skipped: Option<&mut Vec<String>>,
 ) -> Result<(Value, Value, Vec<String>), ProjectConfigError> {
-    if sandbox == ConfigSandbox::Worker {
-        return Err(unsupported_wrangler_programmatic_format(config_file));
-    }
     if !WRANGLER_TS_CANDIDATES.contains(&config_file) {
         return Err(invalid_code(
             "OF_CONFIG_INVALID",
@@ -1491,45 +1510,58 @@ fn load_wrangler_ts_project_config_inner(
             ),
         ));
     }
-    let config_path = std::fs::canonicalize(project_dir.join(config_file)).map_err(|_| {
-        invalid_code(
-            "OF_CONFIG_NOT_FOUND",
+    let raw = match sandbox {
+        ConfigSandbox::Worker => run_config_sandbox(
+            project_dir,
             config_file,
-            "config file not found in project",
-        )
-    })?;
-    let size = std::fs::metadata(&config_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if size as usize > MAX_CONFIG_BYTES {
-        return Err(invalid_code(
-            "OF_CONFIG_LOADER_FAILED",
-            config_file,
-            &format!("config file exceeds {MAX_CONFIG_BYTES} bytes"),
-        ));
-    }
-    let script = wrangler_config_loader_script()?;
-    let node = cf_node_bin()?;
-    let node_version = ensure_wrangler_node_runtime(&node, project_dir, config_file)?;
-    let mut cmd = std::process::Command::new(&node);
-    if !node_type_stripping_default(node_version) {
-        cmd.arg("--experimental-strip-types");
-    }
-    cmd.arg(&script).arg(&config_path);
-    cmd.current_dir(project_dir);
-    let (status, stdout, stderr, truncated) =
-        run_cf_loader_child(cmd, config_file, cf_config_loader_timeout())?;
-    if truncated {
-        return Err(invalid_code(
-            "OF_CONFIG_LOADER_FAILED",
-            config_file,
-            &format!("loader output exceeds {CF_CONFIG_MAX_STDOUT_BYTES} bytes"),
-        ));
-    }
-    if !status.success() {
-        return Err(cf_loader_status_error(status, &stderr, config_file));
-    }
-    let raw = cf_loader_document(&stdout, config_file)?;
+            None,
+            false,
+            SandboxConfigFormat::Wrangler,
+        )?,
+        ConfigSandbox::Node => {
+            let config_path =
+                std::fs::canonicalize(project_dir.join(config_file)).map_err(|_| {
+                    invalid_code(
+                        "OF_CONFIG_NOT_FOUND",
+                        config_file,
+                        "config file not found in project",
+                    )
+                })?;
+            let size = std::fs::metadata(&config_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if size as usize > MAX_CONFIG_BYTES {
+                return Err(invalid_code(
+                    "OF_CONFIG_LOADER_FAILED",
+                    config_file,
+                    &format!("config file exceeds {MAX_CONFIG_BYTES} bytes"),
+                ));
+            }
+            let script = wrangler_config_loader_script()?;
+            let node = cf_node_bin()?;
+            let node_version = ensure_wrangler_node_runtime(&node, project_dir, config_file)?;
+            warn_node_config_evaluation(config_file);
+            let mut cmd = std::process::Command::new(&node);
+            if !node_type_stripping_default(node_version) {
+                cmd.arg("--experimental-strip-types");
+            }
+            cmd.arg(&script).arg(&config_path);
+            cmd.current_dir(project_dir);
+            let (status, stdout, stderr, truncated) =
+                run_cf_loader_child(cmd, config_file, cf_config_loader_timeout())?;
+            if truncated {
+                return Err(invalid_code(
+                    "OF_CONFIG_LOADER_FAILED",
+                    config_file,
+                    &format!("loader output exceeds {CF_CONFIG_MAX_STDOUT_BYTES} bytes"),
+                ));
+            }
+            if !status.success() {
+                return Err(cf_loader_status_error(status, &stderr, config_file));
+            }
+            cf_loader_document(&stdout, config_file)?
+        }
+    };
     let mut resolved = resolve_env(&raw, env_name, config_file)?;
     match local_dev_skipped {
         Some(skipped) => skipped.extend(skip_local_dev_unsupported(&mut resolved)),
@@ -6643,35 +6675,6 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
         let (meta, src) = load_worker_meta(dir.path()).unwrap();
         assert_eq!(src, MetaSource::Wrangler("wrangler.config.js".into()));
         assert_eq!(meta.name, "fn-worker");
-    }
-
-    #[test]
-    fn wrangler_programmatic_config_is_rejected_before_node_in_worker_sandbox() {
-        let _lock = cf_env_lock();
-        for file in ["wrangler.config.ts", "wrangler.config.js"] {
-            let dir = tempfile::tempdir().unwrap();
-            fs::write(dir.path().join("src.js"), "export default {}\n").unwrap();
-            fs::write(
-                dir.path().join(file),
-                "export default { name: \"w\", main: \"./src.js\", compatibility_date: \"2025-01-01\" };\n",
-            )
-            .unwrap();
-            let missing_loader = dir.path().join("missing-loader.mjs");
-            let _guard =
-                EnvVarGuard::set(WRANGLER_CONFIG_LOADER_ENV, missing_loader.to_str().unwrap());
-
-            let err = load_worker_meta_for_env_preview_sandbox(
-                dir.path(),
-                None,
-                false,
-                ConfigSandbox::Worker,
-            )
-            .expect_err("worker sandbox must reject this executable format before Node");
-            let msg = format!("{err}");
-            assert!(msg.contains("OF_CONFIG_UNSUPPORTED_FORMAT"), "{msg}");
-            assert!(msg.contains(file), "{msg}");
-            assert!(msg.contains("--config-sandbox=node"), "{msg}");
-        }
     }
 
     #[test]
