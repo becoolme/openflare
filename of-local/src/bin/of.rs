@@ -2434,6 +2434,18 @@ code {{
     )
 }
 
+fn new_pkce_verifier_challenge() -> Result<(String, String), String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let rand = ring::rand::SystemRandom::new();
+    let mut raw = [0u8; 48];
+    ring::rand::SecureRandom::fill(&rand, &mut raw).map_err(|_| "no randomness")?;
+    let verifier = b64.encode(raw); // 64 chars, within PKCE 43..128
+    let challenge = b64.encode(Sha256::digest(verifier.as_bytes()));
+    Ok((verifier, challenge))
+}
+
 /// Browser-login implementation with the opener seam separated so tests
 /// can drive the loopback callback without starting a desktop browser.
 async fn browser_login_with_opener<F>(
@@ -2445,7 +2457,6 @@ where
     F: FnOnce(&reqwest::Url),
 {
     use base64::Engine;
-    use sha2::{Digest, Sha256};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let console_raw = login_console_url(args)
         .ok_or("--browser needs --console-url <console origin> (or OF_CONSOLE_URL)")?;
@@ -2458,12 +2469,9 @@ where
         })
         .unwrap_or_else(|| console.clone());
     let profile_name = arg(args, "--profile").unwrap_or("default");
+    let (mut verifier, mut challenge) = new_pkce_verifier_challenge()?;
     let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
     let rand = ring::rand::SystemRandom::new();
-    let mut raw = [0u8; 48];
-    ring::rand::SecureRandom::fill(&rand, &mut raw).map_err(|_| "no randomness")?;
-    let verifier = b64.encode(raw); // 64 chars, within PKCE 43..128
-    let challenge = b64.encode(Sha256::digest(verifier.as_bytes()));
     let mut st = [0u8; 24];
     ring::rand::SecureRandom::fill(&rand, &mut st).map_err(|_| "no randomness")?;
     let state = b64.encode(st);
@@ -2476,20 +2484,57 @@ where
         .or_else(|_| std::env::var("HOST"))
         .unwrap_or_else(|_| "this computer".into());
     let label: String = format!("of on {host}").chars().take(80).collect();
+    let mut duplicate_retries = 0u8;
+    let mut rate_limit_retries = 0u8;
+    let registration = loop {
+        match cli_auth_register(plane_url, &challenge, port, &label).await {
+            Ok(registration) => break registration,
+            Err(CliAuthRegisterError::Duplicate) => {
+                if duplicate_retries >= CLI_AUTH_REGISTER_MAX_DUPLICATE_RETRIES {
+                    return Err(
+                        "plane repeatedly reported duplicate login registrations; run `of login` again"
+                            .into(),
+                    );
+                }
+                duplicate_retries += 1;
+                (verifier, challenge) = new_pkce_verifier_challenge()?;
+            }
+            Err(CliAuthRegisterError::RateLimited { retry_after }) => {
+                if retry_after > CLI_AUTH_REGISTER_MAX_RETRY_AFTER_SECONDS {
+                    return Err(format!(
+                        "plane rate limited login registration for {retry_after} seconds; run `of login` again later"
+                    ));
+                }
+                if rate_limit_retries >= CLI_AUTH_REGISTER_MAX_RATE_LIMIT_RETRIES {
+                    return Err(
+                        "plane repeatedly rate limited login registration; run `of login` again later"
+                            .into(),
+                    );
+                }
+                rate_limit_retries += 1;
+                if retry_after > 0 {
+                    eprintln!(
+                        "Plane rate limited login registration; retrying in {retry_after} seconds."
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(retry_after)).await;
+                }
+            }
+            Err(CliAuthRegisterError::Failure(err)) => return Err(err),
+        }
+    };
+    let approval_wait_seconds = registration.expires_in_seconds;
     let mut auth_url =
         reqwest::Url::parse(&format!("{console}/cli-auth")).map_err(|e| e.to_string())?;
     auth_url
         .query_pairs_mut()
-        .append_pair("challenge", &challenge)
-        .append_pair("port", &port.to_string())
-        .append_pair("state", &state)
-        .append_pair("label", &label);
+        .append_pair("id", &registration.id)
+        .append_pair("state", &state);
     eprintln!(
         "Opening your browser to authorize the CLI.\nIf it does not open, visit:\n  {auth_url}\n"
     );
     open_auth_url(&auth_url);
 
-    let code = tokio::time::timeout(std::time::Duration::from_secs(300), async {
+    let code = tokio::time::timeout(std::time::Duration::from_secs(approval_wait_seconds), async {
         loop {
             let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
             let mut buf = vec![0u8; 8192];
@@ -2524,7 +2569,11 @@ where
         }
     })
     .await
-    .map_err(|_| "timed out waiting for browser approval (5 minutes)".to_string())??;
+    .map_err(|_| {
+        format!(
+            "timed out waiting for browser approval; the login request expires after {approval_wait_seconds} seconds, so run `of login` again"
+        )
+    })??;
 
     let body = cli_auth_exchange(plane_url, &code, &verifier).await?;
     let token = body["data"]["token"]
@@ -2537,6 +2586,108 @@ where
         sanitize_terminal_text(body["data"]["expiresAt"].as_str().unwrap_or("?"))
     );
     Ok(token)
+}
+
+const CLI_AUTH_REGISTER_MAX_DUPLICATE_RETRIES: u8 = 3;
+const CLI_AUTH_REGISTER_MAX_RATE_LIMIT_RETRIES: u8 = 3;
+const CLI_AUTH_REGISTER_MAX_RETRY_AFTER_SECONDS: u64 = 60;
+const CLI_AUTH_REGISTER_MAX_EXPIRY_SECONDS: u64 = 300;
+
+#[derive(Debug)]
+struct CliAuthRegistration {
+    id: String,
+    expires_in_seconds: u64,
+}
+
+#[derive(Debug)]
+enum CliAuthRegisterError {
+    Duplicate,
+    RateLimited { retry_after: u64 },
+    Failure(String),
+}
+
+fn valid_cli_auth_request_id(id: &str) -> bool {
+    id.len() == 22
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+/// Register the pending browser login with the plane. Registration is
+/// unauthenticated: the approval page, not this request, is the privileged
+/// step. Redirects are never followed, matching the exchange client below.
+async fn cli_auth_register(
+    plane_url: &str,
+    challenge: &str,
+    port: u16,
+    label: &str,
+) -> Result<CliAuthRegistration, CliAuthRegisterError> {
+    let http = plane_one_off_client(plane_url, std::time::Duration::from_secs(30))
+        .map_err(CliAuthRegisterError::Failure)?;
+    let resp = http
+        .post(format!("{plane_url}/api/v1/cli-auth/requests"))
+        .json(&serde_json::json!({
+            "challenge": challenge,
+            "port": port,
+            "label": label,
+        }))
+        .send()
+        .await
+        .map_err(|e| CliAuthRegisterError::Failure(format!("registration request: {e}")))?;
+    let status = resp.status();
+    if status.is_redirection() {
+        return Err(CliAuthRegisterError::Failure(format!(
+            "registration endpoint returned {status}; refusing to follow redirects"
+        )));
+    }
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        let retry_after = resp
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        return Err(match retry_after {
+            Some(retry_after) => CliAuthRegisterError::RateLimited { retry_after },
+            None => CliAuthRegisterError::Failure(
+                "registration rate limited (429) without a valid Retry-After header".into(),
+            ),
+        });
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| CliAuthRegisterError::Failure(format!("registration response: {e}")))?;
+    if status == reqwest::StatusCode::CONFLICT
+        && body["error"]["code"].as_str() == Some("OF_CLI_AUTH_REQUEST_EXISTS")
+    {
+        return Err(CliAuthRegisterError::Duplicate);
+    }
+    if !status.is_success() {
+        return Err(CliAuthRegisterError::Failure(format!(
+            "registration failed ({status}): {}",
+            body["error"]["message"].as_str().unwrap_or("unknown error")
+        )));
+    }
+    let id = body["data"]["id"]
+        .as_str()
+        .ok_or_else(|| CliAuthRegisterError::Failure("registration returned no id".into()))?;
+    if !valid_cli_auth_request_id(id) {
+        return Err(CliAuthRegisterError::Failure(
+            "registration returned a malformed id".into(),
+        ));
+    }
+    let expires_in_seconds = body["data"]["expiresInSeconds"]
+        .as_u64()
+        .filter(|seconds| (1..=CLI_AUTH_REGISTER_MAX_EXPIRY_SECONDS).contains(seconds))
+        .ok_or_else(|| {
+            CliAuthRegisterError::Failure(
+                "registration returned an invalid expiresInSeconds".into(),
+            )
+        })?;
+    Ok(CliAuthRegistration {
+        id: id.to_string(),
+        expires_in_seconds,
+    })
 }
 
 /// One-off client for a validated plane URL. Loopback targets bypass
@@ -9515,61 +9666,380 @@ mod tests {
         );
     }
 
-    struct RedirectRig {
-        plane_url: String,
-        target_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    const MOCK_CLI_AUTH_REQUEST_ID: &str = "ABCDEFGHIJKLMNOPQRSTUV";
+    const MOCK_CLI_AUTH_TOKEN: &str = "ofk_test_token_0123456789abcdef0123456789";
+
+    #[derive(Clone)]
+    struct MockPlaneResponse {
+        status: axum::http::StatusCode,
+        body: serde_json::Value,
+        headers: Vec<(axum::http::HeaderName, String)>,
     }
 
-    /// One origin that always redirects and one redirect target that
-    /// counts requests. The raw loopback servers keep this test focused
-    /// on reqwest's redirect behavior rather than on another framework.
-    async fn redirect_rig(status: &str) -> RedirectRig {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        async fn read_request(socket: &mut tokio::net::TcpStream) {
-            let mut buf = [0u8; 8192];
-            let mut used = 0;
-            let mut header_end = None;
-            let mut content_length = 0usize;
-            while used < buf.len() {
-                let read = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    socket.read(&mut buf[used..]),
-                )
-                .await;
-                let n = match read {
-                    Ok(Ok(n)) => n,
-                    _ => break,
-                };
-                if n == 0 {
-                    break;
-                }
-                used += n;
-                if header_end.is_none() {
-                    if let Some(pos) = buf[..used].windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&buf[..pos]).to_ascii_lowercase();
-                        content_length = head
-                            .lines()
-                            .find_map(|line| line.strip_prefix("content-length:"))
-                            .and_then(|value| value.trim().parse().ok())
-                            .unwrap_or(0);
-                        header_end = Some(pos + 4);
-                    }
-                }
-                if header_end.is_some_and(|end| used >= end + content_length) {
-                    break;
-                }
-            }
+    impl MockPlaneResponse {
+        fn with_header(mut self, name: axum::http::HeaderName, value: &str) -> Self {
+            self.headers.push((name, value.to_string()));
+            self
         }
 
-        let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let target_addr = target_listener.local_addr().unwrap();
-        let target_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let hits = target_hits.clone();
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = target_listener.accept().await {
-                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                read_request(&mut socket).await;
+        fn into_axum_response(self) -> axum::response::Response {
+            use axum::response::IntoResponse;
+            let mut response = (self.status, axum::Json(self.body)).into_response();
+            for (name, value) in self.headers {
+                response
+                    .headers_mut()
+                    .insert(name, axum::http::HeaderValue::from_str(&value).unwrap());
+            }
+            response
+        }
+    }
+
+    fn mock_json_response(
+        status: axum::http::StatusCode,
+        body: serde_json::Value,
+    ) -> MockPlaneResponse {
+        MockPlaneResponse {
+            status,
+            body,
+            headers: Vec::new(),
+        }
+    }
+
+    fn mock_registration_success(expires_in_seconds: u64) -> MockPlaneResponse {
+        mock_json_response(
+            axum::http::StatusCode::OK,
+            serde_json::json!({
+                "data": {
+                    "id": MOCK_CLI_AUTH_REQUEST_ID,
+                    "expiresInSeconds": expires_in_seconds,
+                }
+            }),
+        )
+    }
+
+    fn mock_exchange_success() -> MockPlaneResponse {
+        mock_json_response(
+            axum::http::StatusCode::OK,
+            serde_json::json!({
+                "data": {
+                    "token": MOCK_CLI_AUTH_TOKEN,
+                    "expiresAt": "2027-01-01T00:00:00Z",
+                }
+            }),
+        )
+    }
+
+    #[derive(Clone)]
+    struct MockBrowserPlaneState {
+        registration_attempts: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        completed_registrations: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        exchanges: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        registration_responses:
+            std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<MockPlaneResponse>>>,
+        exchange_response: MockPlaneResponse,
+    }
+
+    struct MockBrowserPlane {
+        plane_url: String,
+        state: MockBrowserPlaneState,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockBrowserPlane {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn mock_browser_plane_register(
+        axum::extract::State(state): axum::extract::State<MockBrowserPlaneState>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        state
+            .registration_attempts
+            .lock()
+            .unwrap()
+            .push(body.clone());
+        let response = state
+            .registration_responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| mock_registration_success(300));
+        if response.status.is_success() {
+            state.completed_registrations.lock().unwrap().push(body);
+        }
+        response.into_axum_response()
+    }
+
+    async fn mock_browser_plane_exchange(
+        axum::extract::State(state): axum::extract::State<MockBrowserPlaneState>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::response::Response {
+        state.exchanges.lock().unwrap().push(body);
+        state.exchange_response.clone().into_axum_response()
+    }
+
+    async fn mock_browser_plane(
+        registration_responses: Vec<MockPlaneResponse>,
+        exchange_response: MockPlaneResponse,
+    ) -> MockBrowserPlane {
+        let state = MockBrowserPlaneState {
+            registration_attempts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            completed_registrations: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            exchanges: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            registration_responses: std::sync::Arc::new(std::sync::Mutex::new(
+                registration_responses.into_iter().collect(),
+            )),
+            exchange_response,
+        };
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/cli-auth/requests",
+                axum::routing::post(mock_browser_plane_register),
+            )
+            .route(
+                "/api/v1/cli-auth/exchange",
+                axum::routing::post(mock_browser_plane_exchange),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        MockBrowserPlane {
+            plane_url: format!("http://{addr}"),
+            state,
+            server,
+        }
+    }
+
+    fn assert_base64url(value: &str, len: usize) {
+        assert_eq!(value.len(), len);
+        assert!(
+            value
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')),
+            "not base64url: {value}"
+        );
+    }
+
+    fn assert_mock_auth_url(auth_url: &reqwest::Url) -> String {
+        let mut keys: Vec<String> = auth_url
+            .query_pairs()
+            .map(|(key, _)| key.into_owned())
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["id", "state"]);
+        let query: std::collections::HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
+        assert_eq!(query["id"], MOCK_CLI_AUTH_REQUEST_ID);
+        query["state"].clone()
+    }
+
+    /// Drive the real browser-login state machine: capture the console URL
+    /// instead of opening a browser, then complete the loopback callback on
+    /// the port present in the successful registration body.
+    async fn complete_mock_browser_login(
+        plane_url: &str,
+        state: MockBrowserPlaneState,
+    ) -> (Result<String, String>, reqwest::Url) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let args = argv(&["--console-url", plane_url]);
+        let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel();
+        let completed = state.completed_registrations.clone();
+        let opener_completed = completed.clone();
+        let login = browser_login_with_opener(&args, plane_url, move |url| {
+            assert_eq!(
+                opener_completed.lock().unwrap().len(),
+                1,
+                "opener ran before the registration completed"
+            );
+            auth_tx.send(url.clone()).unwrap();
+        });
+        let callback = async move {
+            let auth_url = auth_rx.recv().await.unwrap();
+            let callback_state = assert_mock_auth_url(&auth_url);
+            let port = {
+                let registrations = completed.lock().unwrap();
+                registrations.last().unwrap()["port"].as_u64().unwrap() as u16
+            };
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                .await
+                .unwrap();
+            let request = format!(
+                "GET /callback?state={callback_state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n"
+            );
+            socket.write_all(request.as_bytes()).await.unwrap();
+            let mut response = Vec::new();
+            socket.read_to_end(&mut response).await.unwrap();
+            assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+            auth_url
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(login, callback)
+        })
+        .await
+        .expect("browser-login mock plane test timed out")
+    }
+
+    fn assert_exchange_matches_registration(
+        registration: &serde_json::Value,
+        exchange: &serde_json::Value,
+    ) {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+
+        assert_eq!(exchange["code"].as_str(), Some("one-time-code"));
+        let verifier = exchange["verifier"].as_str().unwrap();
+        assert_base64url(verifier, 64);
+        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(Sha256::digest(verifier.as_bytes()));
+        assert_eq!(registration["challenge"].as_str(), Some(challenge.as_str()));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_registers_request_before_opening_console() {
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, auth_url) =
+            complete_mock_browser_login(&plane.plane_url, state.clone()).await;
+        let token = login_result.unwrap();
+        assert_eq!(token, MOCK_CLI_AUTH_TOKEN);
+        assert_mock_auth_url(&auth_url);
+
+        let registrations = state.completed_registrations.lock().unwrap();
+        assert_eq!(registrations.len(), 1);
+        let registration = &registrations[0];
+        let mut keys: Vec<&str> = registration
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort();
+        assert_eq!(keys, ["challenge", "label", "port"]);
+        assert_base64url(registration["challenge"].as_str().unwrap(), 43);
+        let port = registration["port"].as_u64().unwrap();
+        assert!((1024..=65535).contains(&port), "registered port {port}");
+        let label = registration["label"].as_str().unwrap();
+        assert!(label.starts_with("of on "), "{label}");
+        assert!(label.chars().count() <= 80);
+
+        let exchanges = state.exchanges.lock().unwrap();
+        assert_eq!(exchanges.len(), 1);
+        assert_exchange_matches_registration(registration, &exchanges[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_retries_duplicate_registration_with_fresh_challenge() {
+        let duplicate = mock_json_response(
+            axum::http::StatusCode::CONFLICT,
+            serde_json::json!({
+                "data": null,
+                "error": {
+                    "code": "OF_CLI_AUTH_REQUEST_EXISTS",
+                    "message": "This login request was already registered.",
+                }
+            }),
+        );
+        let plane = mock_browser_plane(vec![duplicate], mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _) = complete_mock_browser_login(&plane.plane_url, state.clone()).await;
+        login_result.unwrap();
+
+        let attempts = state.registration_attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_ne!(
+            attempts[0]["challenge"].as_str(),
+            attempts[1]["challenge"].as_str(),
+            "a duplicate registration must be retried with a fresh PKCE challenge"
+        );
+        assert_eq!(
+            attempts[0]["port"].as_u64(),
+            attempts[1]["port"].as_u64(),
+            "the retry keeps the same loopback listener"
+        );
+        let exchanges = state.exchanges.lock().unwrap();
+        assert_eq!(exchanges.len(), 1);
+        assert_exchange_matches_registration(&attempts[1], &exchanges[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_honors_registration_retry_after() {
+        let limited = mock_json_response(
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            serde_json::json!({
+                "data": null,
+                "error": {
+                    "code": "OF_CLI_AUTH_RATE_LIMITED",
+                    "message": "Too many login requests; try again later",
+                }
+            }),
+        )
+        .with_header(axum::http::header::RETRY_AFTER, "1");
+        let plane = mock_browser_plane(vec![limited], mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let started = std::time::Instant::now();
+        let (login_result, _) = complete_mock_browser_login(&plane.plane_url, state.clone()).await;
+        login_result.unwrap();
+        assert!(
+            started.elapsed() >= std::time::Duration::from_secs(1),
+            "Retry-After was not honored"
+        );
+
+        let attempts = state.registration_attempts.lock().unwrap();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(
+            attempts[0]["challenge"].as_str(),
+            attempts[1]["challenge"].as_str(),
+            "a rate-limited registration is retried, not replaced"
+        );
+        let exchanges = state.exchanges.lock().unwrap();
+        assert_eq!(exchanges.len(), 1);
+        assert_exchange_matches_registration(&attempts[1], &exchanges[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_stops_when_registered_request_expires() {
+        let plane =
+            mock_browser_plane(vec![mock_registration_success(1)], mock_exchange_success()).await;
+        let args = argv(&["--console-url", &plane.plane_url]);
+        let login = browser_login_with_opener(&args, &plane.plane_url, |_| {});
+        let err = tokio::time::timeout(std::time::Duration::from_secs(4), login)
+            .await
+            .expect("browser-login expiry test timed out")
+            .unwrap_err();
+        assert!(err.contains("login request expires"), "{err}");
+        assert!(err.contains("run `of login` again"), "{err}");
+        assert!(plane.state.exchanges.lock().unwrap().is_empty());
+    }
+
+    struct RedirectTarget {
+        location: String,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for RedirectTarget {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn redirect_target() -> RedirectTarget {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_hits = hits.clone();
+        let server = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                server_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut buf = [0u8; 8192];
+                let _ = socket.read(&mut buf).await;
                 let _ = socket
                     .write_all(
                         b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}",
@@ -9577,65 +10047,77 @@ mod tests {
                     .await;
             }
         });
-
-        let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin_addr = origin_listener.local_addr().unwrap();
-        let location = format!("http://{target_addr}/redirected");
-        let response = format!(
-            "HTTP/1.1 {status}\r\nlocation: {location}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-        );
-        tokio::spawn(async move {
-            if let Ok((mut socket, _)) = origin_listener.accept().await {
-                read_request(&mut socket).await;
-                let _ = socket.write_all(response.as_bytes()).await;
-            }
-        });
-        RedirectRig {
-            plane_url: format!("http://{origin_addr}"),
-            target_hits,
+        RedirectTarget {
+            location: format!("http://{addr}/redirected"),
+            hits,
+            server,
         }
     }
 
-    /// Drive the real browser-login state machine: capture the console
-    /// URL instead of opening a browser, then complete the loopback
-    /// callback. The plane exchange answers 307 elsewhere; login must
-    /// fail and the credential-bearing POST must never be replayed.
+    struct RedirectRig {
+        plane_url: String,
+        target_hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        _target: RedirectTarget,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for RedirectRig {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn redirect_any(
+        axum::extract::State((status, location)): axum::extract::State<(
+            axum::http::StatusCode,
+            String,
+        )>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        let mut response = status.into_response();
+        response.headers_mut().insert(
+            axum::http::header::LOCATION,
+            axum::http::HeaderValue::from_str(&location).unwrap(),
+        );
+        response
+    }
+
+    async fn redirect_rig(status: axum::http::StatusCode) -> RedirectRig {
+        let target = redirect_target().await;
+        let app = axum::Router::new()
+            .fallback(redirect_any)
+            .with_state((status, target.location.clone()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        RedirectRig {
+            plane_url: format!("http://{addr}"),
+            target_hits: target.hits.clone(),
+            _target: target,
+            server,
+        }
+    }
+
+    /// The plane exchange answers 307 elsewhere; login must fail and the
+    /// credential-bearing POST must never be replayed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn browser_login_rejects_exchange_redirect_without_replaying_body() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let rig = redirect_rig("307 Temporary Redirect").await;
-        let args = argv(&["--console-url", "http://127.0.0.1:9"]);
-        let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel();
-        let login = browser_login_with_opener(&args, &rig.plane_url, move |url| {
-            auth_tx.send(url.clone()).unwrap();
-        });
-        let callback = async move {
-            let auth_url = auth_rx.recv().await.unwrap();
-            let query: std::collections::HashMap<_, _> =
-                auth_url.query_pairs().into_owned().collect();
-            let port = query["port"].parse::<u16>().unwrap();
-            let state = &query["state"];
-            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .unwrap();
-            let request = format!(
-                "GET /callback?state={state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n"
-            );
-            socket.write_all(request.as_bytes()).await.unwrap();
-            let mut response = Vec::new();
-            socket.read_to_end(&mut response).await.unwrap();
-            assert!(String::from_utf8_lossy(&response).contains("200 OK"));
-        };
-        let (login_result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(login, callback)
-        })
-        .await
-        .expect("browser-login redirect test timed out");
+        let target = redirect_target().await;
+        let redirect = mock_json_response(
+            axum::http::StatusCode::TEMPORARY_REDIRECT,
+            serde_json::json!({"data": null}),
+        )
+        .with_header(axum::http::header::LOCATION, &target.location);
+        let plane = mock_browser_plane(Vec::new(), redirect).await;
+        let state = plane.state.clone();
+        let (login_result, _) = complete_mock_browser_login(&plane.plane_url, state.clone()).await;
         let err = login_result.unwrap_err();
         assert!(err.contains("refusing to follow redirects"), "{err}");
+        assert_eq!(state.exchanges.lock().unwrap().len(), 1);
         assert_eq!(
-            rig.target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            target.hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "redirect target received the credential-bearing exchange"
         );
@@ -9701,7 +10183,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn plane_preflight_rejects_redirect_without_following_it() {
-        let rig = redirect_rig("308 Permanent Redirect").await;
+        let rig = redirect_rig(axum::http::StatusCode::PERMANENT_REDIRECT).await;
         let err = plane_preflight(&rig.plane_url).await.unwrap_err();
         assert!(err.contains("refusing to follow redirects"), "{err}");
         assert_eq!(
