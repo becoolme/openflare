@@ -8043,7 +8043,17 @@ async fn cmd_deploy_plane_inner(
     // Every validation and read-only lookup above has passed. Provision only
     // the missing resources planned from the fetched metadata, then build the
     // version body with the resolved ids.
-    of_local::plane::execute_plane_resource_plan(&client, cell, team, &mut resource_plan).await?;
+    let provisioning =
+        of_local::plane::execute_plane_resource_plan(&client, cell, team, &mut resource_plan)
+            .await?;
+    macro_rules! deploy_step {
+        ($expr:expr) => {
+            match $expr {
+                Ok(value) => value,
+                Err(err) => return Err(provisioning.append_error_context(err)),
+            }
+        };
+    }
     let mut bindings = resource_plan.bindings();
     bindings.extend(durable_objects.bindings.clone());
     if let Some(assets) = &assets_config {
@@ -8113,7 +8123,7 @@ async fn cmd_deploy_plane_inner(
     // create a worker the lookup above did not find; a redeploy goes straight
     // to deploy-source, which uploads and activates a new version.
     if !worker_exists {
-        client
+        deploy_step!(client
             .post(
                 &format!("/api/v1/cells/{cell}/workers"),
                 serde_json::json!({
@@ -8123,7 +8133,7 @@ async fn cmd_deploy_plane_inner(
                     "compatibilityDate": body["compatibilityDate"],
                 }),
             )
-            .await?;
+            .await);
     }
     let mut hostnames_attached = 0usize;
     let mut hostnames_pending: Vec<&String> = hostnames_to_claim.iter().collect();
@@ -8132,20 +8142,21 @@ async fn cmd_deploy_plane_inner(
     // hostname conflict fails before the new version becomes live.
     if !worker_has_active_version {
         for hostname in hostnames_pending.drain(..) {
-            client
+            deploy_step!(client
                 .post(
                     &format!("{worker_path}/hostnames"),
                     serde_json::json!({"hostname": hostname}),
                 )
-                .await?;
+                .await);
             hostnames_attached += 1;
         }
     }
-    let workflows_synced =
+    let workflows_synced = deploy_step!(
         of_local::plane::upsert_plane_workflows(&client, cell, team, &name, &workflow_declarations)
-            .await?;
+            .await
+    );
     let flagship_apps_synced = if let Some(apps) = &g.flagship_apps {
-        of_local::plane::upsert_plane_flagship_apps(&client, cell, team, apps).await?
+        deploy_step!(of_local::plane::upsert_plane_flagship_apps(&client, cell, team, apps).await)
     } else {
         0
     };
@@ -8163,15 +8174,15 @@ async fn cmd_deploy_plane_inner(
             objects.insert(digest.clone(), bytes);
         }
         for (digest, bytes) in objects {
-            client
+            deploy_step!(client
                 .put_bytes(
                     &format!("/api/v1/cells/{cell}/teams/{team}/assets/objects/{digest}"),
                     bytes,
                     "application/octet-stream",
                 )
-                .await?;
+                .await);
         }
-        client
+        deploy_step!(client
             .put_bytes(
                 &format!(
                     "/api/v1/cells/{cell}/teams/{team}/assets/manifests/{}",
@@ -8180,38 +8191,38 @@ async fn cmd_deploy_plane_inner(
                 &pending.manifest_bytes,
                 "application/json",
             )
-            .await?;
+            .await);
     }
     if !secret_uploads.is_empty() {
         let secret_base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/secrets");
         for (key, value) in &secret_uploads {
-            let segment = of_local::plane::id_segment(key)?;
-            client
+            let segment = deploy_step!(of_local::plane::id_segment(key));
+            deploy_step!(client
                 .put(
                     &format!("{secret_base}/{segment}"),
                     serde_json::json!({"value": value}),
                 )
-                .await?;
+                .await);
         }
     }
-    let deployed = client
+    let deployed = deploy_step!(client
         .post(
             &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
             body,
         )
-        .await?;
+        .await);
     let urls: Vec<String> = hostname_plan
         .desired
         .iter()
         .map(|h| format!("https://{h}"))
         .collect();
     for hostname in hostnames_pending {
-        client
+        deploy_step!(client
             .post(
                 &format!("{worker_path}/hostnames"),
                 serde_json::json!({"hostname": hostname}),
             )
-            .await?;
+            .await);
         hostnames_attached += 1;
     }
     if !args.iter().any(|a| a == "--json") {

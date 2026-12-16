@@ -1376,6 +1376,38 @@ fn plane_deploy_validates_before_provisioning_and_dry_run_is_read_only() {
         "later reference validation failure created a KV namespace: {requests:?}"
     );
 
+    std::fs::write(
+        dir.join("of.toml"),
+        "name = \"cli-order\"\nmainModule = \"index.js\"\ncompatibilityDate = \"2024-09-25\"\n\n[bindings.kv]\nCACHE = { autoProvision = true }\n",
+    )
+    .expect("kv config");
+    let out = Command::new(of())
+        .args(base_args(&dir, false))
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .output()
+        .expect("run of deploy");
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("created this deploy: KV namespace 'cli-order-cache'"),
+        "later write failure did not identify created resources: {stderr}"
+    );
+    assert!(stderr.contains("retry the deploy to reuse"), "{stderr}");
+    let requests = hits.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request == "POST /api/v1/cells/local/kv/namespaces"),
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|request| request.starts_with("DELETE ")),
+        "{requests:?}"
+    );
+
     let before_dry_run = hits.lock().unwrap().len();
     let out = Command::new(of())
         .args(base_args(&dir, true))

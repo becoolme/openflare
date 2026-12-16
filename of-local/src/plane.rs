@@ -2841,13 +2841,7 @@ async fn execute_planned_resource_create(
     })
 }
 
-fn provisioning_error(
-    action: &str,
-    err: &str,
-    created: &[String],
-    reused: &[String],
-) -> String {
-    let mut message = format!("plane resource provisioning failed while {action}: {err}");
+fn provisioning_details(created: &[String], reused: &[String]) -> Option<String> {
     let mut details = Vec::new();
     if !created.is_empty() {
         details.push(format!("created this deploy: {}", created.join(", ")));
@@ -2855,9 +2849,39 @@ fn provisioning_error(
     if !reused.is_empty() {
         details.push(format!("reused existing: {}", reused.join(", ")));
     }
-    if !details.is_empty() {
+    (!details.is_empty()).then(|| details.join("; "))
+}
+
+/// Provisioned resources from a deploy plan, reported on later deploy errors
+/// so operators know what already exists before retrying.
+#[derive(Debug, Clone, Default)]
+pub struct PlaneProvisioningReport {
+    created: Vec<String>,
+    reused: Vec<String>,
+}
+
+impl PlaneProvisioningReport {
+    /// Append the preserved-resource context to a later deploy failure.
+    pub fn append_error_context(&self, err: String) -> String {
+        match provisioning_details(&self.created, &self.reused) {
+            Some(details) => format!(
+                "{err}; {details}; existing resources were kept, retry the deploy to reuse them"
+            ),
+            None => err,
+        }
+    }
+}
+
+fn provisioning_error(
+    action: &str,
+    err: &str,
+    created: &[String],
+    reused: &[String],
+) -> String {
+    let mut message = format!("plane resource provisioning failed while {action}: {err}");
+    if let Some(details) = provisioning_details(created, reused) {
         message.push_str("; ");
-        message.push_str(&details.join("; "));
+        message.push_str(&details);
         message.push_str("; existing resources were kept, retry the deploy to reuse them");
     }
     message
@@ -2870,7 +2894,7 @@ pub async fn execute_plane_resource_plan(
     cell: &str,
     team: &str,
     plan: &mut PlaneResourcePlan,
-) -> Result<(), String> {
+) -> Result<PlaneProvisioningReport, String> {
     let mut ids = Vec::with_capacity(plan.creates.len());
     let mut created = Vec::new();
     let mut reused = plan.reused.clone();
@@ -2913,7 +2937,7 @@ pub async fn execute_plane_resource_plan(
         ids.push(outcome.id);
     }
     materialize_resource_plan(plan, &ids);
-    Ok(())
+    Ok(PlaneProvisioningReport { created, reused })
 }
 
 /// Plan the user-facing resource names in `[bindings]` into the plane's
