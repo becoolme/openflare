@@ -9666,7 +9666,6 @@ mod tests {
         );
     }
 
-    const MOCK_CLI_AUTH_REQUEST_ID: &str = "ABCDEFGHIJKLMNOPQRSTUV";
     const MOCK_CLI_AUTH_TOKEN: &str = "ofk_test_token_0123456789abcdef0123456789";
 
     #[derive(Clone)]
@@ -9706,11 +9705,16 @@ mod tests {
     }
 
     fn mock_registration_success(expires_in_seconds: u64) -> MockPlaneResponse {
+        use base64::Engine;
+        let rand = ring::rand::SystemRandom::new();
+        let mut raw = [0u8; 16];
+        ring::rand::SecureRandom::fill(&rand, &mut raw).unwrap();
+        let id = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
         mock_json_response(
             axum::http::StatusCode::OK,
             serde_json::json!({
                 "data": {
-                    "id": MOCK_CLI_AUTH_REQUEST_ID,
+                    "id": id,
                     "expiresInSeconds": expires_in_seconds,
                 }
             }),
@@ -9730,9 +9734,18 @@ mod tests {
     }
 
     #[derive(Clone)]
+    struct CompletedRegistration {
+        body: serde_json::Value,
+        id: String,
+    }
+
+    #[derive(Clone)]
     struct MockBrowserPlaneState {
         registration_attempts: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-        completed_registrations: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+        registration_attempt_times:
+            std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+        completed_registrations:
+            std::sync::Arc<std::sync::Mutex<Vec<CompletedRegistration>>>,
         exchanges: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         registration_responses:
             std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<MockPlaneResponse>>>,
@@ -9760,6 +9773,11 @@ mod tests {
             .lock()
             .unwrap()
             .push(body.clone());
+        state
+            .registration_attempt_times
+            .lock()
+            .unwrap()
+            .push(std::time::Instant::now());
         let response = state
             .registration_responses
             .lock()
@@ -9767,7 +9785,12 @@ mod tests {
             .pop_front()
             .unwrap_or_else(|| mock_registration_success(300));
         if response.status.is_success() {
-            state.completed_registrations.lock().unwrap().push(body);
+            let id = response.body["data"]["id"].as_str().unwrap().to_string();
+            state
+                .completed_registrations
+                .lock()
+                .unwrap()
+                .push(CompletedRegistration { body, id });
         }
         response.into_axum_response()
     }
@@ -9786,6 +9809,7 @@ mod tests {
     ) -> MockBrowserPlane {
         let state = MockBrowserPlaneState {
             registration_attempts: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            registration_attempt_times: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             completed_registrations: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             exchanges: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             registration_responses: std::sync::Arc::new(std::sync::Mutex::new(
@@ -9825,7 +9849,7 @@ mod tests {
         );
     }
 
-    fn assert_mock_auth_url(auth_url: &reqwest::Url) -> String {
+    fn assert_mock_auth_url(auth_url: &reqwest::Url, expected_id: &str) -> String {
         let mut keys: Vec<String> = auth_url
             .query_pairs()
             .map(|(key, _)| key.into_owned())
@@ -9833,7 +9857,7 @@ mod tests {
         keys.sort();
         assert_eq!(keys, ["id", "state"]);
         let query: std::collections::HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
-        assert_eq!(query["id"], MOCK_CLI_AUTH_REQUEST_ID);
+        assert_eq!(query["id"], expected_id);
         query["state"].clone()
     }
 
@@ -9860,11 +9884,15 @@ mod tests {
         });
         let callback = async move {
             let auth_url = auth_rx.recv().await.unwrap();
-            let callback_state = assert_mock_auth_url(&auth_url);
-            let port = {
+            let (port, expected_id) = {
                 let registrations = completed.lock().unwrap();
-                registrations.last().unwrap()["port"].as_u64().unwrap() as u16
+                let registration = registrations.last().unwrap();
+                (
+                    registration.body["port"].as_u64().unwrap() as u16,
+                    registration.id.clone(),
+                )
             };
+            let callback_state = assert_mock_auth_url(&auth_url, &expected_id);
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
                 .await
                 .unwrap();
@@ -9907,11 +9935,10 @@ mod tests {
             complete_mock_browser_login(&plane.plane_url, state.clone()).await;
         let token = login_result.unwrap();
         assert_eq!(token, MOCK_CLI_AUTH_TOKEN);
-        assert_mock_auth_url(&auth_url);
-
         let registrations = state.completed_registrations.lock().unwrap();
         assert_eq!(registrations.len(), 1);
-        let registration = &registrations[0];
+        assert_mock_auth_url(&auth_url, &registrations[0].id);
+        let registration = &registrations[0].body;
         let mut keys: Vec<&str> = registration
             .as_object()
             .unwrap()
@@ -9981,13 +10008,16 @@ mod tests {
         .with_header(axum::http::header::RETRY_AFTER, "1");
         let plane = mock_browser_plane(vec![limited], mock_exchange_success()).await;
         let state = plane.state.clone();
-        let started = std::time::Instant::now();
         let (login_result, _) = complete_mock_browser_login(&plane.plane_url, state.clone()).await;
         login_result.unwrap();
+        let attempt_times = state.registration_attempt_times.lock().unwrap();
+        assert_eq!(attempt_times.len(), 2);
         assert!(
-            started.elapsed() >= std::time::Duration::from_secs(1),
+            attempt_times[1].duration_since(attempt_times[0])
+                >= std::time::Duration::from_secs(1),
             "Retry-After was not honored"
         );
+        drop(attempt_times);
 
         let attempts = state.registration_attempts.lock().unwrap();
         assert_eq!(attempts.len(), 2);
@@ -10120,6 +10150,24 @@ mod tests {
             target.hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
             "redirect target received the credential-bearing exchange"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_registration_rejects_redirect_without_replaying_body() {
+        let rig = redirect_rig(axum::http::StatusCode::TEMPORARY_REDIRECT).await;
+        let challenge = "A".repeat(43);
+        let err = cli_auth_register(&rig.plane_url, &challenge, 49152, "of on test")
+            .await
+            .unwrap_err();
+        let CliAuthRegisterError::Failure(message) = err else {
+            panic!("registration redirect did not fail as a plain error: {err:?}");
+        };
+        assert!(message.contains("refusing to follow redirects"), "{message}");
+        assert_eq!(
+            rig.target_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "redirect target received the registration"
         );
     }
 
