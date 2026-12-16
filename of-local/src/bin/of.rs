@@ -10733,6 +10733,31 @@ mod tests {
 
     type SharedMockDeployPlane = std::sync::Arc<std::sync::Mutex<MockDeployPlaneState>>;
 
+    const MOCK_K2_STREAM_NAME: &str = "verify-events";
+    const MOCK_K2_STREAM_ID: &str = "dddddddddddddddddddddddddddddddd";
+    const MOCK_DEPLOY_TOKEN: &str = "test-plane-token-0123456789abcdef012345";
+
+    fn write_mock_k2_worker(worker_dir: &Path) {
+        std::fs::create_dir_all(worker_dir).unwrap();
+        std::fs::write(
+            worker_dir.join("wrangler.toml"),
+            format!(
+                "name = \"k2-update\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\nno_bundle = true\n\n[[k2]]\nbinding = \"EVENTS\"\nstream = \"{MOCK_K2_STREAM_NAME}\"\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(worker_dir.join("main.js"), "export default {}\n").unwrap();
+    }
+
+    fn mock_deploy_profile(url: &str) -> of_local::plane::PlaneProfile {
+        of_local::plane::PlaneProfile {
+            url: url.into(),
+            token: MOCK_DEPLOY_TOKEN.into(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        }
+    }
+
     struct MockDeployPlane {
         url: String,
         state: SharedMockDeployPlane,
@@ -10749,24 +10774,37 @@ mod tests {
         axum::Json(serde_json::json!({
             "data": {
                 "streams": [{
-                    "stream_id": "dddddddddddddddddddddddddddddddd",
-                    "name": "verify-events",
+                    "stream_id": MOCK_K2_STREAM_ID,
+                    "name": MOCK_K2_STREAM_NAME,
                 }],
             }
         }))
     }
 
-    async fn mock_deploy_plane_k2_binding() -> axum::Json<serde_json::Value> {
-        axum::Json(serde_json::json!({
-            "data": {
-                "binding": {
-                    "type": "K2",
-                    "resourceId": "dddddddddddddddddddddddddddddddd",
-                    "permissionRead": true,
-                    "permissionWrite": true,
-                },
-            }
-        }))
+    async fn mock_deploy_plane_k2_binding(
+        axum::extract::Path(stream): axum::extract::Path<String>,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        if stream != MOCK_K2_STREAM_ID {
+            return (
+                axum::http::StatusCode::NOT_FOUND,
+                axum::Json(serde_json::json!({
+                    "error": {"code": "NOT_FOUND", "message": "stream not found"}
+                })),
+            );
+        }
+        (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "data": {
+                    "binding": {
+                        "type": "K2",
+                        "resourceId": MOCK_K2_STREAM_ID,
+                        "permissionRead": true,
+                        "permissionWrite": true,
+                    },
+                }
+            })),
+        )
     }
 
     async fn mock_deploy_plane_get_worker(
@@ -10892,20 +10930,9 @@ mod tests {
     async fn control_plane_second_deploy_keeps_k2_binding() {
         let temp = tempfile::tempdir().unwrap();
         let worker_dir = temp.path().join("worker");
-        std::fs::create_dir_all(&worker_dir).unwrap();
-        std::fs::write(
-            worker_dir.join("wrangler.toml"),
-            "name = \"k2-update\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\nno_bundle = true\n\n[[k2]]\nbinding = \"EVENTS\"\nstream = \"verify-events\"\n",
-        )
-        .unwrap();
-        std::fs::write(worker_dir.join("main.js"), "export default {}\n").unwrap();
+        write_mock_k2_worker(&worker_dir);
         let plane = mock_deploy_plane().await;
-        let profile = of_local::plane::PlaneProfile {
-            url: plane.url.clone(),
-            token: "test-plane-token-0123456789abcdef012345".into(),
-            cell_id: Some("local".into()),
-            team_id: Some("local".into()),
-        };
+        let profile = mock_deploy_profile(&plane.url);
         let args = vec!["--json".to_string()];
         let secrets = std::collections::BTreeMap::new();
         let overrides = of_local::worker_pkg::DeployOverrides::default();
@@ -10940,7 +10967,7 @@ mod tests {
         let expected_binding = serde_json::json!({
             "name": "EVENTS",
             "type": "K2",
-            "resourceId": "dddddddddddddddddddddddddddddddd",
+            "resourceId": MOCK_K2_STREAM_ID,
             "permissionRead": true,
             "permissionWrite": true,
         });
@@ -10968,20 +10995,9 @@ mod tests {
     async fn control_plane_redeploy_still_refuses_irreproducible_features() {
         let temp = tempfile::tempdir().unwrap();
         let worker_dir = temp.path().join("worker");
-        std::fs::create_dir_all(&worker_dir).unwrap();
-        std::fs::write(
-            worker_dir.join("wrangler.toml"),
-            "name = \"k2-update\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\nno_bundle = true\n\n[[k2]]\nbinding = \"EVENTS\"\nstream = \"verify-events\"\n",
-        )
-        .unwrap();
-        std::fs::write(worker_dir.join("main.js"), "export default {}\n").unwrap();
+        write_mock_k2_worker(&worker_dir);
         let plane = mock_deploy_plane().await;
-        let profile = of_local::plane::PlaneProfile {
-            url: plane.url.clone(),
-            token: "test-plane-token-0123456789abcdef012345".into(),
-            cell_id: Some("local".into()),
-            team_id: Some("local".into()),
-        };
+        let profile = mock_deploy_profile(&plane.url);
         let args = vec!["--json".to_string()];
         let secrets = std::collections::BTreeMap::new();
         let overrides = of_local::worker_pkg::DeployOverrides::default();
