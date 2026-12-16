@@ -1546,6 +1546,7 @@ pub const REPORT_STATE_VERSION: u32 = 1;
 /// Default checkpoint file name inside the cell state directory.
 pub const REPORT_STATE_FILE: &str = "report-state.json";
 
+/// Default checkpoint path inside a cell state directory.
 pub fn report_state_path(state_dir: &Path) -> PathBuf {
     state_dir.join(REPORT_STATE_FILE)
 }
@@ -4379,7 +4380,7 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         counters
             .lock()
             .unwrap()
-            .insert("pod-0".into(), (1000.055, 16.0));
+            .insert("pod-0".into(), (1000.0, 16.0));
         drop(first);
         let mut restarted =
             Reporter::new(io.for_restart(), "cell-001").with_state_file(&state_path);
@@ -4534,6 +4535,10 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
             .unwrap();
         assert!(report.pods[0].first_sample);
         assert_eq!(report.pods[0].tenants[0].cpu_seconds, 10.0);
+        drop(plane);
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(rewritten["v"], REPORT_STATE_VERSION);
     }
 
     #[tokio::test]

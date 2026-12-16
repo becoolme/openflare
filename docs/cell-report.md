@@ -25,8 +25,10 @@ Each tick:
    baseline), never its lifetime value; a process restart sets `reset`.
    Pod/boot, D1, DO-usage and container baselines are persisted in the cell
    state directory (`report-state.json`, mode 0600, atomic write) so a
-   controller-only restart continues from the last acknowledged counters
-   instead of resending cumulative values as a new first sample.
+   controller-only restart continues from the pending report's candidate
+   baselines or the last acknowledged counters instead of resending cumulative
+   values as a new first sample. Without a cell state directory (no fence file
+   parent and no `cron_state_dir`) the checkpoint is memory-only.
 3. Queries `of-sql` `POST /internal/stats` (signed service auth) for the D1
    databases and queues declared by the signed desired.
 4. Calls each pod's `POST /v1/introspect/instances` for the declared
