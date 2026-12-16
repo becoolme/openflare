@@ -845,6 +845,12 @@ export default async () => ({{
         ),
     )
     .unwrap();
+    // Control: the same config is valid and reads the marker in Node mode,
+    // so the sandbox failure below is real isolation rather than a broken
+    // fixture.
+    let (node_meta, _) = load_wrangler(&project_dir, ConfigSandbox::Node)
+        .expect("fixture must be readable in the unsandboxed Node control");
+    assert_eq!(node_meta["vars"]["LEAK"], marker_secret);
     let err = load_wrangler(&project_dir, ConfigSandbox::Worker)
         .expect_err("sandbox must not read host files");
     assert!(err.contains("OF_CONFIG_LOADER_FAILED"), "{err}");
@@ -944,6 +950,35 @@ fn wrangler_programmatic_config_works_through_the_worker_cli() {
             "of deploy --dry-run {config_file} worker mode failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+
+        let artifact = tempfile::tempdir().unwrap();
+        let out_dir = artifact.path().join("artifact");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+            .args([
+                "build",
+                "--format",
+                "openflare-artifact",
+                "--output",
+                out_dir.to_str().unwrap(),
+                "--config-sandbox=worker",
+                dir.path().to_str().unwrap(),
+            ])
+            .current_dir(repo_root())
+            .env("TMPDIR", tmp.path())
+            .env("TMP", tmp.path())
+            .env("TEMP", tmp.path())
+            .env("OF_WORKERD_BIN", workerd().expect("workerd"))
+            .env("OF_BUNDLER", bundler().expect("of-bundler"))
+            .env("OF_CF_CONFIG_SANDBOX_TIMEOUT_MS", "5000")
+            .output()
+            .expect("spawn of build --format openflare-artifact");
+        assert!(
+            out.status.success(),
+            "of build --format openflare-artifact {config_file} worker mode failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out_dir.is_dir(), "artifact output was not written");
+        assert_no_sandbox_residue(tmp.path(), "after worker wrangler deploy/build");
     }
 }
 
