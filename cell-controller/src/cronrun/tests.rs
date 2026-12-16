@@ -156,19 +156,15 @@ impl ManualClock {
 struct BlockingLease {
     entered: tokio::sync::Notify,
     release: tokio::sync::Notify,
-    claim: LeaseClaim,
+    claim: Mutex<Option<LeaseClaim>>,
 }
 
 impl BlockingLease {
-    fn new(until: DateTime<Utc>) -> Arc<Self> {
+    fn new() -> Arc<Self> {
         Arc::new(Self {
             entered: tokio::sync::Notify::new(),
             release: tokio::sync::Notify::new(),
-            claim: LeaseClaim {
-                holder: "ctrl-0".into(),
-                until,
-                epoch: 7,
-            },
+            claim: Mutex::new(None),
         })
     }
 
@@ -185,19 +181,25 @@ impl BlockingLease {
 impl LeaseStore for BlockingLease {
     async fn claim(
         &self,
-        _holder: &str,
-        _ttl: ChronoDuration,
-        _now: DateTime<Utc>,
+        holder: &str,
+        ttl: ChronoDuration,
+        now: DateTime<Utc>,
     ) -> Result<LeaseOutcome, LeaseError> {
         self.entered.notify_one();
         self.release.notified().await;
-        Ok(LeaseOutcome::Held(self.claim.clone()))
+        let claim = LeaseClaim {
+            holder: holder.into(),
+            until: now + ttl,
+            epoch: 7,
+        };
+        *self.claim.lock().unwrap() = Some(claim.clone());
+        Ok(LeaseOutcome::Held(claim))
     }
 
     fn held(&self, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
-        claim.holder == self.claim.holder
-            && claim.epoch == self.claim.epoch
-            && now < self.claim.until
+        self.claim.lock().unwrap().as_ref().is_some_and(|current| {
+            current.holder == claim.holder && current.epoch == claim.epoch && now < current.until
+        })
     }
 }
 
@@ -207,7 +209,7 @@ async fn execute_after_claim_time_jump(
     op_valid_for_secs: i64,
     desired_valid_for_secs: i64,
     advance_by_secs: i64,
-    lease_valid_for_ms: i64,
+    lease_ttl_ms: i64,
 ) -> (
     CronRunExecution,
     Arc<Mutex<Vec<(serde_json::Value, String)>>>,
@@ -219,14 +221,14 @@ async fn execute_after_claim_time_jump(
     .await;
     let start = DateTime::from_timestamp(BLOCKED_CLAIM_TEST_START_SECS, 0).unwrap();
     let clock = ManualClock::new(start);
-    let lease = BlockingLease::new(start + ChronoDuration::milliseconds(lease_valid_for_ms));
+    let lease = BlockingLease::new();
     let lease_dyn: Arc<dyn LeaseStore> = lease.clone();
     let mut exec = CronRunExecutor::new(
         &[("pod-0".into(), host)],
         Duration::from_secs(3),
         lease_dyn,
         "ctrl-0",
-        ChronoDuration::minutes(3),
+        ChronoDuration::milliseconds(lease_ttl_ms),
     )
     .unwrap();
     let exec_clock = clock.clone();
