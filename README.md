@@ -143,7 +143,9 @@ control plane — is documented in [`docs/metering.md`](docs/metering.md).
 
 Prebuilt binaries for linux-x64/arm64 and macOS x64/arm64 are on the
 [releases page](https://github.com/becoolme/openflare/releases)
-(`of-v*` tags; per-binary sha256 in `manifest.json`):
+(`of-v*` tags). New releases carry per-binary sha256 digests in
+`manifest.json`, plus keyless sigstore bundles, SPDX SBOMs and
+build-provenance attestations:
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/becoolme/openflare/main/scripts/install-of.sh -o install-of.sh
@@ -157,6 +159,13 @@ binaries, and installs to `/usr/local/bin/of` (override with `OF_PREFIX`).
 Manual install is also possible: download the platform asset from a specific
 `of-v*` release, compare it with the asset's `.sha256` or `manifest.json`, then
 `install -m0755 <asset> /usr/local/bin/of`.
+
+The installer and `of upgrade` do not run cosign themselves. The installer
+script is a convenience download protected only by transport security, and a
+sha256 is an integrity check, not a signature. To authenticate the release
+workflow before executing anything downloaded, follow the exact cosign and
+provenance verification steps in
+[`docs/release-verification.md`](docs/release-verification.md).
 
 Once installed, `of upgrade` (alias `of update`) replaces the binary in place
 with the latest release, or a given tag (`of upgrade of-vX.Y.Z`), after the same
