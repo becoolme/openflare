@@ -3043,6 +3043,14 @@ new_classes=["KvCounter"]
   assert.equal(consumed.records[0].content, 'aGVsbG8=')
   assert.deepEqual(consumed.records[0].headers, { kind: 'e2e' })
 
+  const extendArgs = ['k2', 'extend', 'events_01', subscription.id, consumed.batchId, '--worker', 'cli-worker', '--profile', 'e2e']
+  k2Return202 = false
+  const extendInline = await run(extendArgs)
+  k2Return202 = true
+  const extendAsync = await run(extendArgs)
+  assert.equal(extendAsync, extendInline)
+  assert.deepEqual(JSON.parse(extendInline), { leasedUntilMs: 1766000300000 })
+
   const ackArgs = ['k2', 'ack', 'events_01', subscription.id, consumed.batchId, '--profile', 'e2e']
   const ackPath = `/api/v1/cells/local/k2/streams/${createdK2.stream_id}/subscriptions/${subscription.id}/batches/${consumed.batchId}/ack`
   const ackRequestsBefore = requests.length
@@ -3068,14 +3076,6 @@ new_classes=["KvCounter"]
   const nackAsync = await run(nackArgs)
   assert.equal(nackAsync, nackInline)
   assert.deepEqual(JSON.parse(nackInline), { batchId: releasedBatch, released: true })
-
-  const extendArgs = ['k2', 'extend', 'events_01', subscription.id, releasedBatch, '--worker', 'cli-worker', '--profile', 'e2e']
-  k2Return202 = false
-  const extendInline = await run(extendArgs)
-  k2Return202 = true
-  const extendAsync = await run(extendArgs)
-  assert.equal(extendAsync, extendInline)
-  assert.deepEqual(JSON.parse(extendInline), { leasedUntilMs: 1766000300000 })
 
   const configureByName = ['k2', 'configure', 'events_01', '--retention-seconds', '7200', '--profile', 'e2e']
   const configureById = ['k2', 'configure', createdK2.stream_id, '--retention-seconds', '7200', '--profile', 'e2e']

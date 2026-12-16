@@ -248,6 +248,7 @@ fn normalize_completed_k2_result(
         "subscriptions" => Ok(serde_json::json!({
             "subscriptions": obj
                 .get("subscriptions")
+                .filter(|v| !v.is_null())
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!([]))
         })),
@@ -666,6 +667,15 @@ mod tests {
             serde_json::json!({
                 "subscription": {"id": "sub", "name": "events", "startAt": "earliest", "createdMs": 1}
             })
+        );
+        let null_subscriptions = serde_json::json!({"success": true, "subscriptions": null});
+        assert_eq!(
+            normalize_completed_k2_result(
+                &null_subscriptions,
+                K2ResultContext::new("subscriptions")
+            )
+            .unwrap(),
+            serde_json::json!({"subscriptions": []})
         );
         let extend = serde_json::json!({"success": true, "leasedUntilMs": 99});
         assert_eq!(
