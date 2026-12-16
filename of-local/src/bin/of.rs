@@ -259,7 +259,7 @@ Resources
 
 More
   of whoami | logout | profiles   account and profiles
-  of doctor                       diagnose the local setup
+  of doctor                       diagnose local setup (standalone root or control plane)
   of upgrade                      update of to the latest release
   of --version
 
@@ -420,7 +420,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         "artifact" => cmd_artifact(&args[1..]),
         "logs" => cmd_logs(&args[1..]).await,
         "tail" => cmd_tail(&args[1..]).await,
-        "doctor" => cmd_doctor(&args[1..]),
+        "doctor" => cmd_doctor(&args[1..]).await,
         "rollback" => {
             if arg(&args[1..], "--root").is_none() {
                 return cmd_rollback_plane(&args[1..]).await;
@@ -1665,17 +1665,18 @@ fn mgmt_tcp(args: &[String]) -> Result<Option<of_local::serve::MgmtTcpOptions>, 
 /// check (`[status] id — detail` + hint); `--json` emits the stable
 /// `{root, ok, checks[]}` report. Exit non-zero on any fail, and on
 /// any action under --strict.
-fn cmd_doctor(args: &[String]) -> Result<(), String> {
-    let root_s = arg(args, "--root").unwrap_or_else(|| {
-        if !std::path::Path::new(".of").exists() && std::path::Path::new(".of").is_dir() {
-            ".of"
-        } else {
-            ".of"
-        }
-    });
-    let root = std::path::Path::new(root_s);
-    let project_dir = std::env::current_dir().map_err(|e| e.to_string())?;
-    let report = of_local::doctor::run_with_env(root, &project_dir, arg(args, "--env"));
+async fn cmd_doctor(args: &[String]) -> Result<(), String> {
+    let explicit_root = arg(args, "--root");
+    let default_root = std::path::Path::new(".of");
+    let standalone = explicit_root.is_some() || default_root.exists();
+    let report = if standalone {
+        let root = std::path::Path::new(explicit_root.unwrap_or(".of"));
+        let project_dir = std::env::current_dir().map_err(|e| e.to_string())?;
+        of_local::doctor::run_with_env(root, &project_dir, arg(args, "--env"))
+    } else {
+        let config_path = plane_config_path()?;
+        of_local::doctor::run_control_plane(&config_path, None).await
+    };
     let strict = args.iter().any(|a| a == "--strict");
     let ok = report.passing(strict);
     if args.iter().any(|a| a == "--json") {
@@ -3018,7 +3019,7 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
 /// without the endpoint fall back to the cells listing as the validity
 /// witness. A rejected credential exits non-zero.
 async fn cmd_whoami(args: &[String]) -> Result<(), String> {
-    use of_local::plane::{credential_shape, probe_identity, IdentityOutcome};
+    use of_local::plane::{probe_identity, IdentityOutcome};
     let (name, profile) = selected_plane_profile(args)?;
     let client = of_local::plane::PlaneClient::new(&profile)?;
     let probe = probe_identity(&client)
@@ -3047,19 +3048,8 @@ async fn cmd_whoami(args: &[String]) -> Result<(), String> {
     };
     // The plane's own credential-kind verdict wins when it is offered;
     // the login-based heuristic is the fallback for planes that predate
-    // authType. Member logins can never contain a colon, so the composite
-    // key identity is unambiguous even when the heuristic has to decide.
-    let kind = match &probe {
-        IdentityOutcome::Identity(report) => match report.auth_type.as_deref() {
-            Some("master") => "master-token",
-            Some("member") => "member",
-            Some("api-key") => "api-key",
-            _ if report.login == "admin" => "master-token",
-            _ if report.login.starts_with("api-key:") => "api-key",
-            _ => "member",
-        },
-        _ => credential_shape(&profile.token).as_str(),
-    };
+    // authType.
+    let kind = of_local::plane::credential_kind(&probe, &profile.token);
     let introspection = match &probe {
         IdentityOutcome::Identity(_) => Some("full"),
         IdentityOutcome::ScopeDenied => Some("denied"),

@@ -11,6 +11,14 @@ live; with serve down they open the root directly (the writer lock
 serializes against a running serve). Secret values come from stdin only
 — never argv.
 
+`of doctor` is mode-aware. With `--root <dir>` or an existing `.of/`
+directory it runs the standalone checks (workerd pin, root/key permissions,
+disk, ports, facade, services, project config). Otherwise it checks the
+selected control-plane profile's config file permissions, plane reachability,
+and credential introspection (the same probe as `of whoami`), and prints
+sign-in guidance when no profile is configured; a missing `.of/` root is not
+reported as a failure in that mode.
+
 ## Socket relocation (deep project paths)
 
 AF_UNIX socket paths are capped at 104 bytes on macOS/BSD and 108 on

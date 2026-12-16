@@ -782,6 +782,207 @@ fn classify_project_err(msg: &str) -> Check {
     }
 }
 
+/// Control-plane diagnostics: inspect the selected profile, the plane's
+/// reachability, and the credential (the same identity probe `of whoami`
+/// uses). The report keeps the stable `{root, checks[]}` wire shape; here
+/// `root` names the profile config file whose selected profile was checked.
+pub async fn run_control_plane(config_path: &Path, explicit_profile: Option<&str>) -> Report {
+    let (profile_check, profile) = match check_plane_profile(config_path, explicit_profile) {
+        Ok((check, _name, profile)) => (check, profile),
+        Err(check) => {
+            return Report {
+                root: config_path.display().to_string(),
+                ok: true,
+                checks: vec![check],
+            };
+        }
+    };
+    let mut checks = vec![profile_check];
+    checks.extend(check_plane_and_credential(&profile).await);
+    Report {
+        root: config_path.display().to_string(),
+        ok: true,
+        checks,
+    }
+}
+
+fn check_plane_profile(
+    config_path: &Path,
+    explicit_profile: Option<&str>,
+) -> Result<(Check, String, crate::plane::PlaneProfile), Check> {
+    let id = "profile";
+    if !config_path.exists() {
+        return Err(Check::action(
+            id,
+            "not signed in — no control-plane profile configured",
+            &crate::plane::sign_in_hint(),
+        ));
+    }
+    let cfg = crate::plane::load_config(config_path).map_err(|e| {
+        Check::fail(
+            id,
+            crate::terminal_text::sanitize_terminal_text(&e),
+            "fix the profile config file permissions or contents, or re-run `of login`",
+        )
+    })?;
+    if cfg.profiles.is_empty() {
+        return Err(Check::action(
+            id,
+            "not signed in — no control-plane profile configured",
+            &crate::plane::sign_in_hint(),
+        ));
+    }
+    let (name, profile) = crate::plane::resolve_profile(&cfg, explicit_profile).map_err(|e| {
+        Check::fail(
+            id,
+            crate::terminal_text::sanitize_terminal_text(&e),
+            "choose an existing profile with `of profiles`, or run `of login`",
+        )
+    })?;
+    Ok((
+        Check::ok(
+            id,
+            format!(
+                "profile '{name}' ({}); credential file {} mode 0600",
+                profile.url,
+                config_path.display()
+            ),
+        ),
+        name,
+        profile.clone(),
+    ))
+}
+
+async fn check_plane_and_credential(profile: &crate::plane::PlaneProfile) -> Vec<Check> {
+    use crate::plane::PlaneClient;
+    let client = match PlaneClient::new(profile) {
+        Ok(client) => client,
+        Err(e) => {
+            return vec![
+                Check::fail(
+                    "plane",
+                    format!(
+                        "cannot initialize the plane client: {}",
+                        crate::terminal_text::sanitize_terminal_text(&e)
+                    ),
+                    "fix the profile URL/token or run `of login` again",
+                ),
+                Check::action(
+                    "credential",
+                    "profile invalid — credential not checked",
+                    "fix the profile or run `of login` again",
+                ),
+            ];
+        }
+    };
+    let reachability = client.get_raw("/healthz").await;
+    let plane_check = match reachability {
+        Err(e) => {
+            let detail = crate::terminal_text::sanitize_terminal_text(
+                &crate::cli::plane::plane_unreachable_message(&profile.url, e),
+            );
+            let credential_check = Check::action(
+                "credential",
+                "plane unreachable — credential not checked",
+                "start the plane and re-run `of doctor`",
+            );
+            return vec![
+                Check::action(
+                    "plane",
+                    detail,
+                    "start the plane or fix the profile URL with `of login`",
+                ),
+                credential_check,
+            ];
+        }
+        Ok((200, _, _)) => Check::ok("plane", format!("{} healthy (HTTP 200)", profile.url)),
+        Ok((status, _, _)) => Check::fail(
+            "plane",
+            format!("{} answered HTTP {status}", profile.url),
+            "the plane is reachable but unhealthy — check its logs",
+        ),
+    };
+    let credential_check = check_plane_credential(&client, profile).await;
+    vec![plane_check, credential_check]
+}
+
+async fn check_plane_credential(
+    client: &crate::plane::PlaneClient,
+    profile: &crate::plane::PlaneProfile,
+) -> Check {
+    use crate::plane::{credential_kind, probe_identity, IdentityOutcome};
+    let id = "credential";
+    let probe = match probe_identity(client).await {
+        Ok(outcome) => outcome,
+        Err(e) => {
+            let detail = crate::cli::plane::plane_unreachable_message(&profile.url, e);
+            return Check::action(
+                id,
+                format!(
+                    "could not verify the credential: {}",
+                    crate::terminal_text::sanitize_terminal_text(&detail)
+                ),
+                "check connectivity and re-run `of doctor` or `of whoami`",
+            );
+        }
+    };
+    let kind = credential_kind(&probe, &profile.token);
+    match &probe {
+        IdentityOutcome::Identity(report) => Check::ok(
+            id,
+            format!(
+                "credential valid — identity '{}' (kind {kind})",
+                crate::terminal_text::sanitize_terminal_text(&report.login)
+            ),
+        ),
+        IdentityOutcome::ScopeDenied => Check::ok(
+            id,
+            format!(
+                "credential valid — introspection denied for this credential scope (kind {kind})"
+            ),
+        ),
+        IdentityOutcome::Invalid => Check::fail(
+            id,
+            format!("credential rejected by plane {} (HTTP 401)", profile.url),
+            crate::cli::plane::INVALID_CREDENTIAL_HINT,
+        ),
+        IdentityOutcome::Unavailable => {
+            // Match `of whoami`: older planes without introspection fall
+            // back to the cells listing as the validity witness.
+            let cells = client.get_raw("/api/v1/cells").await;
+            match cells {
+                Ok((200, _, _)) => Check::ok(
+                    id,
+                    format!("credential valid — plane has no introspection endpoint (kind {kind})"),
+                ),
+                Ok((401, _, _)) => Check::fail(
+                    id,
+                    format!("credential rejected by plane {} (HTTP 401)", profile.url),
+                    crate::cli::plane::INVALID_CREDENTIAL_HINT,
+                ),
+                Ok((status, _, _)) => Check::action(
+                    id,
+                    format!(
+                        "could not verify the credential: no introspection endpoint and the cells listing answered HTTP {status}"
+                    ),
+                    "run `of whoami` to inspect the plane response",
+                ),
+                Err(e) => {
+                    let detail = crate::cli::plane::plane_unreachable_message(&profile.url, e);
+                    Check::action(
+                        id,
+                        format!(
+                            "could not verify the credential: {}",
+                            crate::terminal_text::sanitize_terminal_text(&detail)
+                        ),
+                        "check connectivity and re-run `of doctor` or `of whoami`",
+                    )
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
