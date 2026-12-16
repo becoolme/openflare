@@ -2831,6 +2831,14 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
         console.as_deref(),
     );
     let url = of_local::plane::validate_plane_url(&raw_url)?;
+    let config_path = plane_config_path()?;
+    if browser {
+        // The browser exchange mints a real API key before the profile is
+        // written. Reject an insecure credential store before registration
+        // or the browser prompt, so approval is never spent on a login that
+        // cannot be saved locally.
+        of_local::plane::prepare_config_store(&config_path)?;
+    }
     let token = if browser {
         eprintln!("Plane API: {url} (from {url_source})");
         // Fail fast on a wrong --url before the user approves anything;
@@ -2885,12 +2893,11 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
         if browser {
             // The browser flow already minted a key. Keep it: save the
             // profile without a cell so the approval is not thrown away.
-            let path = plane_config_path()?;
-            let _lock = of_local::plane::lock_config(&path)?;
+            let _lock = of_local::plane::lock_config(&config_path)?;
             let mut cfg = load_plane_config()?;
             of_local::plane::upsert_profile(&mut cfg, profile_name, profile.clone())?;
             cfg.current_profile = Some(profile_name.to_string());
-            of_local::plane::save_config(&path, &cfg)?;
+            of_local::plane::save_config(&config_path, &cfg)?;
             return Err(format!(
                 "{msg}. Signed in and saved profile '{profile_name}' without a cell; \
                  create a cell on the plane, then run `of login --browser --cell <id>` again"
@@ -2947,12 +2954,11 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
     };
     profile.team_id = Some(team.clone());
 
-    let path = plane_config_path()?;
-    let _lock = of_local::plane::lock_config(&path)?;
+    let _lock = of_local::plane::lock_config(&config_path)?;
     let mut cfg = load_plane_config()?;
     of_local::plane::upsert_profile(&mut cfg, profile_name, profile.clone())?;
     cfg.current_profile = Some(profile_name.to_string());
-    of_local::plane::save_config(&path, &cfg)?;
+    of_local::plane::save_config(&config_path, &cfg)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -2966,7 +2972,7 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
                 _ => None,
             },
             "credentialShape": of_local::plane::credential_shape(&profile.token).as_str(),
-            "config": path,
+            "config": config_path,
         }))
         .unwrap_or_default()
     );

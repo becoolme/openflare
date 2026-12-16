@@ -150,16 +150,71 @@ pub fn config_path() -> Result<PathBuf, String> {
         .join("config.json"))
 }
 
+fn shell_quote_path(path: &Path) -> String {
+    let raw = path.display().to_string();
+    if !raw.is_empty()
+        && raw.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@' | b'=' | b',' | b'%')
+        })
+    {
+        return raw;
+    }
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
 fn check_private_file(path: &Path) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
     let meta = std::fs::metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
     let mode = meta.permissions().mode() & 0o777;
     if mode != 0o600 {
         return Err(format!(
-            "credential file {} has mode {:03o}; chmod 600 it before use",
+            "credential file {} has mode {:04o}; run `chmod 600 {}` and retry",
             path.display(),
-            mode
+            mode,
+            shell_quote_path(path)
         ));
+    }
+    Ok(())
+}
+
+fn config_dir_error(dir: &Path, err: std::io::Error) -> String {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_dir() {
+            let mode = meta.permissions().mode() & 0o777;
+            // SAFETY: geteuid(2) has no preconditions and cannot fail.
+            let owned = meta.uid() == unsafe { libc::geteuid() };
+            if owned && mode != 0o700 {
+                return format!(
+                    "config directory {} has mode {:04o}; run `chmod 700 {}` and retry",
+                    dir.display(),
+                    mode,
+                    shell_quote_path(dir)
+                );
+            }
+        }
+    }
+    format!("prepare {}: {err}", dir.display())
+}
+
+fn ensure_config_dir(dir: &Path) -> Result<(), String> {
+    of_securefs::ensure_secure_dir(dir).map_err(|err| config_dir_error(dir, err))
+}
+
+/// Prepare the credential store before an interactive login starts. The
+/// browser flow mints a real API key before it writes the profile, so a
+/// local permissions problem must be reported before registration instead
+/// of after approval.
+pub fn prepare_config_store(path: &Path) -> Result<(), String> {
+    let dir = path
+        .parent()
+        .ok_or_else(|| "config path has no parent".to_string())?;
+    ensure_config_dir(dir)?;
+    match std::fs::metadata(path) {
+        Ok(_) => check_private_file(path)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("stat {}: {err}", path.display())),
     }
     Ok(())
 }
@@ -177,7 +232,7 @@ pub fn lock_config(path: &Path) -> Result<PlaneConfigLock, String> {
     let dir = path
         .parent()
         .ok_or_else(|| "config path has no parent".to_string())?;
-    of_securefs::ensure_secure_dir(dir).map_err(|e| format!("prepare {}: {e}", dir.display()))?;
+    ensure_config_dir(dir)?;
     let lock_path = dir.join(".config.lock");
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -242,7 +297,7 @@ pub fn save_config(path: &Path, cfg: &PlaneConfig) -> Result<(), String> {
     let dir = path
         .parent()
         .ok_or_else(|| "config path has no parent".to_string())?;
-    of_securefs::ensure_secure_dir(dir).map_err(|e| format!("prepare {}: {e}", dir.display()))?;
+    ensure_config_dir(dir)?;
     let bytes = serde_json::to_vec_pretty(cfg).map_err(|e| e.to_string())?;
     of_securefs::atomic_write(path, &bytes, 0o600)
         .map_err(|e| format!("write {}: {e}", path.display()))
@@ -7586,6 +7641,59 @@ mod tests {
         let (name, profile) = resolve_profile(&loaded, None).unwrap();
         assert_eq!(name, "local");
         assert_eq!(profile.cell_id.as_deref(), Some("local"));
+    }
+
+    #[test]
+    fn prepare_config_store_creates_missing_dirs_and_accepts_private_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = of_securefs::ShortRoot::new("of-plane-prepare").unwrap();
+
+        for (name, precreate) in [("missing", false), ("private", true)] {
+            let dir = root.join(name);
+            if precreate {
+                std::fs::create_dir(&dir).unwrap();
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            prepare_config_store(&dir.join("config.json")).unwrap();
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{name}");
+        }
+    }
+
+    #[test]
+    fn insecure_config_store_errors_name_mode_and_chmod_remediation() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = of_securefs::ShortRoot::new("of-plane-insecure").unwrap();
+        let dir = root.join("loose");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = dir.join("config.json");
+
+        for err in [
+            prepare_config_store(&path).unwrap_err(),
+            lock_config(&path).err().unwrap(),
+            save_config(&path, &PlaneConfig::default()).unwrap_err(),
+        ] {
+            assert!(err.contains(&dir.display().to_string()), "{err}");
+            assert!(err.contains("mode 0755"), "{err}");
+            assert!(
+                err.contains(&format!("chmod 700 {}", dir.display())),
+                "{err}"
+            );
+        }
+
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = prepare_config_store(&path).unwrap_err();
+        assert!(err.contains(&path.display().to_string()), "{err}");
+        assert!(err.contains("mode 0644"), "{err}");
+        assert!(
+            err.contains(&format!("chmod 600 {}", path.display())),
+            "{err}"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        prepare_config_store(&path).unwrap();
     }
 
     fn two_profile_config() -> PlaneConfig {
