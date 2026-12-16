@@ -216,6 +216,8 @@ pub struct ComputeDesired {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct TenantDesired {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edge_security: Option<crate::edge::Policy>,
     /// Platform team/tenant identifier. Identifier charset
     /// (`[A-Za-z0-9_.:-]`), at most [`MAX_IDENTIFIER_LEN`].
     pub tenant_id: String,
@@ -2253,6 +2255,9 @@ impl ComputeDesired {
         // tenant's containers on the cell). Reject the snapshot here.
         let mut network_owners: HashMap<&str, &str> = HashMap::new();
         for tenant in &self.tenants {
+            if tenant.edge_security.as_ref().is_some_and(|p| !p.valid()) {
+                return Err(DesiredError::Identifier("edgeSecurity"));
+            }
             if !tenant_ids.insert(&tenant.tenant_id) {
                 return Err(DesiredError::Duplicate("tenantId"));
             }

@@ -445,6 +445,7 @@ pub fn worker(worker_id: &str, hostname: &str, digest: &str) -> WorkerDesired {
 pub fn tenant(tenant_id: &str, workers: Vec<WorkerDesired>) -> TenantDesired {
     TenantDesired {
         networks: Vec::new(),
+        edge_security: None,
         standalone_containers: Vec::new(),
         tenant_id: tenant_id.to_string(),
         workers,

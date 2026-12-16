@@ -2373,3 +2373,58 @@ async fn workers_cache_hit_then_purge_then_miss() {
     wait_state(&rt1, TenantState::Stopped, Duration::from_secs(8)).await;
     handle.join().await;
 }
+
+/// The control repository's e2e-edge-security script supplies fresh signed
+/// snapshots from the browser test. Build the binary before minting them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the control console and PostgreSQL publication fixture"]
+async fn edge_security_signed_console_publications() {
+    use snapshot_protocol::{compute_desired::verify_compute_desired, RevisionGuard, TrustedKey};
+    let path = std::env::var("OF_EDGE_FIXTURE").unwrap();
+    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let keys = [TrustedKey::from_public_key(fixture["publicKey"].as_str().unwrap()).unwrap()];
+    let cell = fixture["cell"].as_str().unwrap();
+    let team = fixture["team"].as_str().unwrap();
+    let worker_id = fixture["worker"].as_str().unwrap();
+    let host = fixture["host"].as_str().unwrap();
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new(team);
+    registry.insert(team.into(), rt.clone());
+    let mut fx = Fixture::new();
+    let handle = spawn(&rt, fx.stub_spec(team, &[worker_id], &[]));
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+    let state = IngressState::new(
+        registry,
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    let ingress = start_ingress(&state).await;
+    let mut guard = RevisionGuard::new();
+    let samples = fixture["snapshots"].as_array().unwrap();
+    assert_eq!(samples.len(), 4);
+    for (envelope, expected) in samples
+        .iter()
+        .zip([[200, 200], [403, 403], [200, 429], [200, 200]])
+    {
+        let raw = serde_json::to_vec(envelope).unwrap();
+        let desired = verify_compute_desired(&raw, cell, &keys, &mut guard, chrono::Utc::now())
+            .unwrap()
+            .payload;
+        state.set_routes(RouteTable::from_desired(&desired));
+        for status in expected {
+            let (actual, _, body) = http_get(ingress.addr, host, "/.env", &[]).await;
+            assert_eq!(actual, status, "{body}");
+            if actual == 200 {
+                assert!(body.contains("stub ok"));
+            }
+        }
+        assert_eq!(http_get(ingress.addr, host, "/public", &[]).await.0, 200);
+    }
+    let events = state.traffic().collect().await.security_events;
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0]["simulate"], true);
+    assert_eq!(events[4]["action"], "limit");
+    handle.send(SupervisorCmd::Stop).await;
+    handle.join().await;
+}

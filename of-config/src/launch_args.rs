@@ -149,6 +149,7 @@ mod tests {
     fn tenant(workers: Vec<WorkerDesired>) -> TenantDesired {
         TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "t1".into(),
             workers,

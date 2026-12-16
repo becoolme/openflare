@@ -87,6 +87,8 @@ pub struct AckReport {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AckCapabilities {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_security: bool,
     /// Cron delivery wired (pods + single-replica lease).
     pub cron: bool,
     /// ASSETS materialization available (host asset sync + provider).
