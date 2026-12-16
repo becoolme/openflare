@@ -559,6 +559,10 @@ impl TenantAssembler for Assembler {
         Assembler::sync_desired_tenants(self, tenant_ids)
     }
 
+    fn isolation_required(&self) -> bool {
+        self.uid_registry.is_some()
+    }
+
     fn params_fingerprint(&self) -> Result<String, AssembleError> {
         self.fingerprint(None)
     }

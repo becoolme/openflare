@@ -50,7 +50,16 @@
 //! requires a code-1 exit — a path that does not exist without a
 //! diagnostic. Top-level module code still runs (loading IS module
 //! evaluation) but cannot do I/O, dial out, or touch storage.
+//!
+//! - **Same process isolation as the live launch.** Because module
+//!   top levels are evaluated, the child gets the launcher's
+//!   isolation via [`crate::isolation`] ([`CheckIsolation`]): cleared
+//!   environment plus the launch allowlist, the tenant uid/gid drop,
+//!   `RLIMIT_CORE = 0`, `no_new_privs` and `dumpable = 0`. A host that
+//!   requires isolation but supplies no identity is rejected before
+//!   any spawn (fail closed).
 
+use crate::isolation::ProcessIdentity;
 use crate::ExternalAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -67,6 +76,26 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 /// inside the caller's `timeout` budget, then fail closed.
 const MAX_CONCURRENT_CHECKS: usize = 4;
 static CHECKS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Process isolation for one check child — the launcher's isolation
+/// (see [`crate::isolation`]) applied to `workerd test`.
+///
+/// `Default` is the deploy-time/dev shape: no identity change, the
+/// caller's environment inherited (core dumps, `no_new_privs` and
+/// `dumpable` are still locked down). of-host's apply-time preflight
+/// passes the tenant's live-launch identity and environment.
+#[derive(Clone, Debug, Default)]
+pub struct CheckIsolation {
+    /// The host runs with per-tenant isolation: a missing `identity`
+    /// rejects the check before any spawn (fail closed).
+    pub required: bool,
+    /// uid/gid the child drops to — the same identity the live launch
+    /// uses. `Some` on a non-root host rejects (cannot be applied).
+    pub identity: Option<ProcessIdentity>,
+    /// `Some`: the child environment is cleared and set to exactly
+    /// these pairs (the live launch allowlist). `None`: inherit.
+    pub env: Option<Vec<(String, String)>>,
+}
 
 /// Typed failure classification — `detail` is the bounded sanitized
 /// diagnostic (already redacted); `kind` is the stable outcome label
@@ -466,6 +495,7 @@ pub fn check_workerd_loads(
         external_addrs,
         extra_args,
         needles,
+        &CheckIsolation::default(),
         CHECK_TIMEOUT,
     )
     .map_err(|f| f.detail)
@@ -482,6 +512,7 @@ pub fn check_workerd_loads_bounded(
     external_addrs: &[ExternalAddr],
     extra_args: &[String],
     needles: &[String],
+    isolation: &CheckIsolation,
     timeout: Duration,
 ) -> Result<(), CheckFailure> {
     run_check(
@@ -490,6 +521,7 @@ pub fn check_workerd_loads_bounded(
         external_addrs,
         extra_args,
         needles,
+        isolation,
         timeout,
         None,
     )
@@ -503,12 +535,14 @@ pub fn check_workerd_loads_bounded(
 /// leaves a `workerd test` orphan running to the natural deadline.
 /// The check still owns the child end-to-end inside this call: a
 /// detached caller may forget the result without leaking a process.
+#[allow(clippy::too_many_arguments)]
 pub fn check_workerd_loads_cancellable(
     binary: &Path,
     config: &Path,
     external_addrs: &[ExternalAddr],
     extra_args: &[String],
     needles: &[String],
+    isolation: &CheckIsolation,
     timeout: Duration,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(), CheckFailure> {
@@ -518,17 +552,20 @@ pub fn check_workerd_loads_cancellable(
         external_addrs,
         extra_args,
         needles,
+        isolation,
         timeout,
         Some(cancel),
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_check(
     binary: &Path,
     config: &Path,
     external_addrs: &[ExternalAddr],
     extra_args: &[String],
     needles: &[String],
+    isolation: &CheckIsolation,
     timeout: Duration,
     cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<(), CheckFailure> {
@@ -536,6 +573,18 @@ fn run_check(
     #[cfg(unix)]
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+
+    // Fail closed BEFORE admission/spawn: an isolating host that lost
+    // the tenant identity, or an identity this host cannot apply,
+    // never runs the check with host credentials.
+    if isolation.required && isolation.identity.is_none() {
+        return Err(CheckFailure::rejected(
+            "preflight isolation required but no tenant identity supplied",
+        ));
+    }
+    if let Err(e) = crate::isolation::ensure_can_apply(isolation.identity) {
+        return Err(CheckFailure::rejected(format!("preflight isolation: {e}")));
+    }
 
     // MIG-8: ONE deadline covers admission + execution — queueing can
     // never extend the bound past the caller's timeout.
@@ -565,6 +614,14 @@ fn run_check(
     // deadline and strand the launch path.
     #[cfg(unix)]
     cmd.process_group(0);
+    // The launcher's isolation (shared helper — cannot drift from
+    // of-host's live launch): env allowlist + uid/gid drop,
+    // RLIMIT_CORE=0, no_new_privs, dumpable=0.
+    if let Some(env) = &isolation.env {
+        crate::isolation::apply_env(&mut cmd, env.iter().map(|(k, v)| (k, v)));
+    }
+    #[cfg(unix)]
+    crate::isolation::apply_pre_exec(&mut cmd, isolation.identity);
     let mut child = cmd
         .spawn()
         .map_err(|e| CheckFailure::rejected(format!("spawn: {e}")))?;
@@ -1053,6 +1110,7 @@ echo 'No tests found!' >&2",
             &[],
             &[],
             &[],
+            &CheckIsolation::default(),
             // MIG-9: 3 s, not 300 ms — the deadline must comfortably
             // exceed cold-spawn latency (fork + script parse + pidfile
             // write) under parallel test load, while staying far below
@@ -1145,6 +1203,7 @@ echo 'No tests found!' >&2",
                         &[],
                         &[],
                         &[],
+                        &CheckIsolation::default(),
                         Duration::from_secs(30),
                     );
                     match &r {
@@ -1166,9 +1225,16 @@ echo 'No tests found!' >&2",
             std::thread::sleep(Duration::from_millis(10));
         }
         let bin5 = fake_workerd(&dir, "sleep 5", 0);
-        let err =
-            check_workerd_loads_bounded(&bin5, &cfgp, &[], &[], &[], Duration::from_millis(400))
-                .expect_err("saturated bound must refuse admission");
+        let err = check_workerd_loads_bounded(
+            &bin5,
+            &cfgp,
+            &[],
+            &[],
+            &[],
+            &CheckIsolation::default(),
+            Duration::from_millis(400),
+        )
+        .expect_err("saturated bound must refuse admission");
         assert_eq!(err.kind, CheckKind::AdmissionTimeout, "{err:?}");
         std::fs::write(&release, b"go").unwrap();
         for g in guards {
@@ -1201,6 +1267,7 @@ echo 'No tests found!' >&2",
                 &[],
                 &[],
                 &[],
+                &CheckIsolation::default(),
                 Duration::from_secs(30),
                 cancel2,
             )
@@ -1243,5 +1310,179 @@ echo 'No tests found!' >&2",
             false
         });
         assert!(gone, "cancelled preflight child pid {pid} must be dead");
+    }
+
+    /// Script body for the isolation probes: records the child's
+    /// credentials, environment, no_new_privs bit and core rlimit,
+    /// then reports a loadable config.
+    fn isolation_probe_script(out: &Path) -> String {
+        let out = out.display();
+        format!(
+            "{{ echo \"uid=$(id -u)\"; echo \"groups=$(id -G)\"; env; \
+             grep NoNewPrivs /proc/self/status 2>/dev/null; \
+             echo \"core=$(ulimit -c)\"; }} > {out}\necho 'No tests found!'"
+        )
+    }
+
+    fn launch_env() -> Vec<(String, String)> {
+        vec![
+            ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+            ("OF_PREFLIGHT_ALLOWED".to_string(), "yes".to_string()),
+        ]
+    }
+
+    /// The check child gets the launcher's environment allowlist (and
+    /// nothing inherited from the host), core dumps off and — on
+    /// Linux — no_new_privs. None of this needs root.
+    #[test]
+    fn check_child_gets_launch_env_and_limits() {
+        let dir = tmpdir("iso-env");
+        let out = dir.join("probe.out");
+        let bin = fake_workerd(&dir, &isolation_probe_script(&out), 1);
+        let iso = CheckIsolation {
+            required: false,
+            identity: None,
+            env: Some(launch_env()),
+        };
+        check_workerd_loads_bounded(
+            &bin,
+            &cfg(&dir),
+            &[],
+            &[],
+            &[],
+            &iso,
+            Duration::from_secs(10),
+        )
+        .expect("probe reports a loadable config");
+        let probe = std::fs::read_to_string(&out).expect("probe output");
+        assert!(probe.contains("OF_PREFLIGHT_ALLOWED=yes"), "{probe}");
+        assert!(
+            !probe.contains("CARGO_"),
+            "host environment must not reach the check child: {probe}"
+        );
+        assert!(probe.contains("core=0"), "{probe}");
+        #[cfg(target_os = "linux")]
+        assert!(
+            probe
+                .lines()
+                .any(|l| l.starts_with("NoNewPrivs:") && l.trim_end().ends_with('1')),
+            "{probe}"
+        );
+    }
+
+    /// Fail closed: an isolating host that supplies no tenant identity
+    /// is rejected before anything is spawned.
+    #[test]
+    fn required_isolation_without_identity_rejects_before_spawn() {
+        let dir = tmpdir("iso-req");
+        let marker = dir.join("ran");
+        let bin = fake_workerd(
+            &dir,
+            &format!("touch {}\necho 'No tests found!'", marker.display()),
+            1,
+        );
+        let iso = CheckIsolation {
+            required: true,
+            identity: None,
+            env: Some(launch_env()),
+        };
+        let err = check_workerd_loads_bounded(
+            &bin,
+            &cfg(&dir),
+            &[],
+            &[],
+            &[],
+            &iso,
+            Duration::from_secs(10),
+        )
+        .expect_err("missing identity must reject");
+        assert_eq!(err.kind, CheckKind::Rejected, "{err:?}");
+        assert!(err.detail.contains("no tenant identity"), "{err:?}");
+        assert!(!marker.exists(), "the check child must never run");
+    }
+
+    /// An identity this host cannot apply (euid != 0) rejects instead
+    /// of running the check with host credentials — same contract as
+    /// the launcher.
+    #[test]
+    fn identity_on_non_root_host_rejects() {
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            eprintln!("skipping: running as root, the drop would succeed");
+            return;
+        }
+        let dir = tmpdir("iso-nonroot");
+        let marker = dir.join("ran");
+        let bin = fake_workerd(
+            &dir,
+            &format!("touch {}\necho 'No tests found!'", marker.display()),
+            1,
+        );
+        let iso = CheckIsolation {
+            required: true,
+            identity: Some(ProcessIdentity {
+                uid: 65_534,
+                gid: 65_534,
+            }),
+            env: Some(launch_env()),
+        };
+        let err = check_workerd_loads_bounded(
+            &bin,
+            &cfg(&dir),
+            &[],
+            &[],
+            &[],
+            &iso,
+            Duration::from_secs(10),
+        )
+        .expect_err("non-root host cannot apply the identity");
+        assert_eq!(err.kind, CheckKind::Rejected, "{err:?}");
+        assert!(err.detail.contains("euid 0"), "{err:?}");
+        assert!(!marker.exists(), "the check child must never run");
+    }
+
+    /// As root, the check child runs as the tenant identity: uid/gid
+    /// dropped, supplementary groups cleared, launch env only,
+    /// no_new_privs set, core dumps off. Skipped on non-root hosts.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn check_child_drops_to_tenant_identity_as_root() {
+        // SAFETY: geteuid(2) has no preconditions and cannot fail.
+        if unsafe { libc::geteuid() } != 0 {
+            eprintln!("skipping: uid/gid drop needs euid 0");
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmpdir("iso-root");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let outdir = dir.join("out");
+        std::fs::create_dir_all(&outdir).unwrap();
+        std::fs::set_permissions(&outdir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let out = outdir.join("probe.out");
+        let bin = fake_workerd(&dir, &isolation_probe_script(&out), 1);
+        let config = cfg(&dir);
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let iso = CheckIsolation {
+            required: true,
+            identity: Some(ProcessIdentity {
+                uid: 65_534,
+                gid: 65_534,
+            }),
+            env: Some(launch_env()),
+        };
+        check_workerd_loads_bounded(&bin, &config, &[], &[], &[], &iso, Duration::from_secs(10))
+            .expect("isolated probe reports a loadable config");
+        let probe = std::fs::read_to_string(&out).expect("probe output");
+        assert!(probe.lines().any(|l| l == "uid=65534"), "{probe}");
+        assert!(probe.lines().any(|l| l == "groups=65534"), "{probe}");
+        assert!(probe.contains("OF_PREFLIGHT_ALLOWED=yes"), "{probe}");
+        assert!(!probe.contains("CARGO_"), "{probe}");
+        assert!(probe.contains("core=0"), "{probe}");
+        assert!(
+            probe
+                .lines()
+                .any(|l| l.starts_with("NoNewPrivs:") && l.trim_end().ends_with('1')),
+            "{probe}"
+        );
     }
 }
