@@ -684,9 +684,15 @@ failure; repeating the delete command is the recovery path.
 Control-plane deploy resolves explicit KV namespace titles or ids, R2 bucket
 names, and D1 database names or ids literally. When wrangler omits a KV `id`,
 an R2 `bucket_name`, or a D1 `database_id`, packing carries the omission
-explicitly and deploy provisions or reuses the deterministic
-`<worker>-<binding>` resource; a resource that merely has the binding's name
-is never used as a substitute. An explicit target that does not exist fails
+explicitly and deploy provisions or reuses a deterministic collision-resistant
+resource: its normalized `<worker>-<binding>` prefix carries a stable digest of
+the exact worker/binding pair, so case, separator, boundary, and truncation
+differences do not share storage. A resource that merely has the binding's
+name is never used as a substitute. Redeploys keep a resource already bound by
+the worker when it is the legacy or current automatic target. If an ambiguous
+legacy target is shared by another colliding automatic binding, deploy fails
+before binding and requires an explicit target. Explicitly naming the same
+resource remains supported. An explicit target that does not exist fails
 before worker/version creation, even when it equals the binding name.
 
 Control-plane deploy translates `queues.consumers` / `[[queueConsumers]]` by

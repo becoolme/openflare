@@ -2251,9 +2251,9 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                         )?),
                     );
                     // `bucket_name` is optional: without it the deploy
-                    // provisions a `<worker>-<binding>` bucket (Wrangler
-                    // automatic provisioning). The pack layer carries that
-                    // omission explicitly so the plane translator never
+                    // provisions a collision-resistant automatic bucket
+                    // (Wrangler automatic provisioning). The pack layer carries
+                    // that omission explicitly so the plane translator never
                     // confuses it with a bucket named after the binding.
                     if let Some(bucket) = opt_str(
                         e.get("bucket_name"),

@@ -2460,11 +2460,14 @@ pub async fn upsert_plane_flagship_apps(
     Ok(apps.len())
 }
 
-/// Deterministic name for an auto-provisioned resource: `<worker>-<binding>`
-/// folded to the plane's id charset (lowercase alphanumerics and hyphens,
-/// at most 63 chars). Binding names are JS identifiers, so case folds and
-/// `_`/`$` become hyphens.
-fn generated_resource_name(worker: &str, binding: &str) -> String {
+/// Legacy deterministic name for an auto-provisioned resource:
+/// `<worker>-<binding>` folded to the plane's id charset (lowercase
+/// alphanumerics and hyphens, at most 63 chars). Binding names are JS
+/// identifiers, so case folds and `_`/`$` become hyphens. This normalization
+/// is not injective: different worker/binding pairs can fold to the same
+/// name. Keep it only as the migration key for deployments created before
+/// collision-resistant names existed.
+fn legacy_generated_resource_name(worker: &str, binding: &str) -> String {
     let mut out = String::new();
     for c in format!("{worker}-{binding}").to_lowercase().chars() {
         let c = if c.is_ascii_lowercase() || c.is_ascii_digit() {
@@ -2490,6 +2493,34 @@ fn generated_resource_name(worker: &str, binding: &str) -> String {
         }
     }
     out
+}
+
+/// Collision-resistant deterministic name for an auto-provisioned resource.
+/// The readable prefix uses the legacy normalization, while the suffix is a
+/// stable digest of the exact worker and binding strings with their boundary
+/// preserved. Retries of one logical binding therefore converge on the same
+/// resource, but case, separator, boundary and truncation differences in the
+/// original inputs do not.
+fn generated_resource_name(worker: &str, binding: &str) -> String {
+    use sha2::Digest;
+
+    const MAX_LEN: usize = 63;
+    const SUFFIX_LEN: usize = 16;
+    let mut base = legacy_generated_resource_name(worker, binding);
+    let mut hasher = sha2::Sha256::new();
+    hasher.update((worker.len() as u64).to_be_bytes());
+    hasher.update(worker.as_bytes());
+    hasher.update(binding.as_bytes());
+    let digest = hex::encode(hasher.finalize());
+    let suffix = &digest[..SUFFIX_LEN];
+    let max_base_len = MAX_LEN - SUFFIX_LEN - 1;
+    if base.len() > max_base_len {
+        base.truncate(max_base_len);
+        while base.ends_with('-') {
+            base.pop();
+        }
+    }
+    format!("{base}-{suffix}")
 }
 
 enum PlaneResourceTarget {
@@ -2531,17 +2562,371 @@ fn plane_resource_targets<'a>(
         .collect()
 }
 
+fn worker_detail_active_bindings(detail: &serde_json::Value) -> Vec<&serde_json::Value> {
+    if let Some(rows) = detail.get("bindings").and_then(|v| v.as_array()) {
+        return rows.iter().collect();
+    }
+    let Some(versions) = detail.get("versions").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let active_id = detail
+        .get("worker")
+        .and_then(|worker| row_string(worker, "active_version_id", "activeVersionId"));
+    if let Some(active_id) = active_id {
+        if let Some(version) = versions
+            .iter()
+            .find(|version| row_string(version, "version_id", "versionId") == Some(active_id))
+        {
+            return version
+                .get("bindings")
+                .and_then(|v| v.as_array())
+                .map(|rows| rows.iter().collect())
+                .unwrap_or_default();
+        }
+    }
+    versions
+        .iter()
+        .find(|version| {
+            version
+                .get("isActive")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
+        .and_then(|version| version.get("bindings"))
+        .and_then(|v| v.as_array())
+        .map(|rows| rows.iter().collect())
+        .unwrap_or_default()
+}
+
+fn binding_resource_id(binding: &serde_json::Value) -> Option<&str> {
+    binding
+        .get("resourceId")
+        .or_else(|| binding.get("resource_id"))
+        .and_then(|v| v.as_str())
+}
+
+fn active_resource_id<'a>(
+    detail: &'a serde_json::Value,
+    resource_type: &str,
+    binding_name: &str,
+) -> Option<&'a str> {
+    worker_detail_active_bindings(detail)
+        .into_iter()
+        .find(|binding| {
+            binding.get("type").and_then(|v| v.as_str()) == Some(resource_type)
+                && binding.get("name").and_then(|v| v.as_str()) == Some(binding_name)
+        })
+        .and_then(binding_resource_id)
+}
+
+fn resource_id_exists(
+    list: &serde_json::Value,
+    list_key: &str,
+    id_key: &str,
+    wanted: &str,
+) -> Result<bool, String> {
+    let rows = list
+        .get(list_key)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("plane response has no {list_key} list"))?;
+    let camel_id = snake_to_camel(id_key);
+    Ok(rows
+        .iter()
+        .any(|row| row_string(row, id_key, &camel_id) == Some(wanted)))
+}
+
+fn resource_name_for_id<'a>(
+    list: &'a serde_json::Value,
+    list_key: &str,
+    id_key: &str,
+    name_key: &str,
+    wanted: &str,
+) -> Result<Option<&'a str>, String> {
+    let rows = list
+        .get(list_key)
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("plane response has no {list_key} list"))?;
+    let camel_id = snake_to_camel(id_key);
+    let camel_name = snake_to_camel(name_key);
+    Ok(rows
+        .iter()
+        .find(|row| row_string(row, id_key, &camel_id) == Some(wanted))
+        .and_then(|row| row_string(row, name_key, &camel_name)))
+}
+
+async fn plane_worker_detail_if_exists(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    worker_name: &str,
+) -> Result<Option<serde_json::Value>, String> {
+    match client
+        .get(&format!(
+            "/api/v1/cells/{cell}/teams/{team}/workers/{worker_name}"
+        ))
+        .await
+    {
+        Ok(detail) => Ok(Some(detail)),
+        Err(err) if err.contains("HTTP 404") => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TeamResourceUse {
+    worker_name: String,
+    binding_name: String,
+    resource_type: String,
+    resource_id: String,
+}
+
+fn collect_resource_uses(
+    users: &mut std::collections::BTreeSet<TeamResourceUse>,
+    worker_name: &str,
+    detail: &serde_json::Value,
+) {
+    for binding in worker_detail_active_bindings(detail) {
+        let Some(resource_type) = binding.get("type").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if !matches!(resource_type, "KV" | "R2" | "D1") {
+            continue;
+        }
+        let (Some(name), Some(resource_id)) = (
+            binding.get("name").and_then(|v| v.as_str()),
+            binding_resource_id(binding),
+        ) else {
+            continue;
+        };
+        users.insert(TeamResourceUse {
+            worker_name: worker_name.to_string(),
+            binding_name: name.to_string(),
+            resource_type: resource_type.to_string(),
+            resource_id: resource_id.to_string(),
+        });
+    }
+}
+
+/// Return every KV/R2/D1 worker/binding/resource reference in the team's
+/// active versions. Old automatic names carried no ownership metadata, so
+/// these bindings are the only fleet-wide ownership evidence an older plane
+/// exposes. Version history is deliberately not treated as ownership: the
+/// detail endpoint caps that history, while a suspended worker still exposes
+/// its selected version here.
+async fn team_resource_uses(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    worker_name: &str,
+    current_detail: &serde_json::Value,
+) -> Result<std::collections::BTreeSet<TeamResourceUse>, String> {
+    let mut users = std::collections::BTreeSet::new();
+    collect_resource_uses(&mut users, worker_name, current_detail);
+    let list = client
+        .get(&format!("/api/v1/cells/{cell}/workers?teamId={team}"))
+        .await?;
+    let rows = list
+        .get("workers")
+        .and_then(|v| v.as_array())
+        .ok_or("plane workers list response has no workers list")?;
+    for row in rows {
+        let name = row
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or("plane workers list response has an invalid worker name")?;
+        if name == worker_name || row.get("status").and_then(|v| v.as_str()) == Some("DELETED") {
+            continue;
+        }
+        let detail = match plane_worker_detail_if_exists(client, cell, team, name).await? {
+            Some(detail) => detail,
+            None => continue,
+        };
+        collect_resource_uses(&mut users, name, &detail);
+    }
+    Ok(users)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InheritedAutoName {
+    Stable,
+    Legacy,
+    Foreign,
+}
+
+fn inherited_auto_name(
+    display: Option<&str>,
+    generated: &str,
+    legacy_generated: &str,
+) -> InheritedAutoName {
+    match display {
+        Some(display) if display == generated => InheritedAutoName::Stable,
+        Some(display) if display == legacy_generated => InheritedAutoName::Legacy,
+        _ => InheritedAutoName::Foreign,
+    }
+}
+
+fn foreign_inherited_auto_error(family: &str, binding_name: &str, resource_kind: &str) -> String {
+    format!(
+        "{family} binding {binding_name} is bound to a {resource_kind} that matches neither the legacy nor current automatic resource name; set an explicit target in the configuration to keep that {resource_kind}, or restore the automatic target before deploying"
+    )
+}
+
+fn validate_inherited_auto_resource(
+    users: &std::collections::BTreeSet<TeamResourceUse>,
+    worker_name: &str,
+    family: &str,
+    resource_type: &str,
+    binding_name: &str,
+    resource_kind: &str,
+    resource_id: &str,
+) -> Result<(), String> {
+    let legacy_name = legacy_generated_resource_name(worker_name, binding_name);
+    let conflicts: Vec<String> = users
+        .iter()
+        .filter(|use_| {
+            use_.resource_type == resource_type
+                && use_.resource_id == resource_id
+                && (use_.worker_name != worker_name || use_.binding_name != binding_name)
+                && legacy_generated_resource_name(&use_.worker_name, &use_.binding_name)
+                    == legacy_name
+        })
+        .map(|use_| format!("{}/{}", use_.worker_name, use_.binding_name))
+        .collect();
+    if conflicts.is_empty() {
+        return Ok(());
+    }
+    let mut shown: Vec<String> = conflicts.iter().take(3).cloned().collect();
+    if conflicts.len() > shown.len() {
+        shown.push(format!("and {} more", conflicts.len() - shown.len()));
+    }
+    Err(format!(
+        "{family} binding {binding_name} is bound to a {resource_kind} also used by {}; automatic provisioning cannot prove which legacy binding owns it. Set an explicit target in the configuration to keep sharing it, or choose another {resource_kind} before deploying",
+        shown.join(", ")
+    ))
+}
+
+struct AutoResourcePlan {
+    generated: String,
+    inherited_id: Option<String>,
+    ownership: Option<InheritedAutoName>,
+}
+
+#[derive(Clone, Copy)]
+struct AutoResourceFamily {
+    family: &'static str,
+    resource_type: &'static str,
+    resource_kind: &'static str,
+    inherited_label: &'static str,
+    explicit_target: &'static str,
+    list_key: &'static str,
+    id_key: &'static str,
+    name_key: &'static str,
+}
+
+const KV_AUTO_FAMILY: AutoResourceFamily = AutoResourceFamily {
+    family: "KV",
+    resource_type: "KV",
+    resource_kind: "namespace",
+    inherited_label: "namespace id",
+    explicit_target: "namespace title or id",
+    list_key: "namespaces",
+    id_key: "namespace_id",
+    name_key: "title",
+};
+const R2_AUTO_FAMILY: AutoResourceFamily = AutoResourceFamily {
+    family: "R2",
+    resource_type: "R2",
+    resource_kind: "bucket",
+    inherited_label: "bucket",
+    explicit_target: "bucket name",
+    list_key: "buckets",
+    id_key: "bucket_name",
+    name_key: "bucket_name",
+};
+const D1_AUTO_FAMILY: AutoResourceFamily = AutoResourceFamily {
+    family: "D1",
+    resource_type: "D1",
+    resource_kind: "database",
+    inherited_label: "database id",
+    explicit_target: "database name or id",
+    list_key: "databases",
+    id_key: "database_id",
+    name_key: "name",
+};
+
+fn plan_auto_resources(
+    worker_name: &str,
+    current_detail: Option<&serde_json::Value>,
+    targets: &[(&str, PlaneResourceTarget)],
+    list: &serde_json::Value,
+    family: AutoResourceFamily,
+) -> Result<std::collections::BTreeMap<String, AutoResourcePlan>, String> {
+    let mut plans = std::collections::BTreeMap::new();
+    for (name, target) in targets {
+        if !matches!(target, PlaneResourceTarget::AutoProvision) {
+            continue;
+        }
+        let generated = generated_resource_name(worker_name, name);
+        let inherited = current_detail
+            .and_then(|detail| active_resource_id(detail, family.resource_type, name))
+            .map(str::to_string);
+        let mut inherited_id = None;
+        let mut ownership = None;
+        if let Some(bound) = inherited {
+            if !resource_id_exists(list, family.list_key, family.id_key, &bound)? {
+                return Err(format!(
+                    "{} binding {name} is bound to {} '{bound}', but the plane no longer lists it; set an explicit {} before deploying",
+                    family.family, family.inherited_label, family.explicit_target
+                ));
+            }
+            let display = resource_name_for_id(
+                list,
+                family.list_key,
+                family.id_key,
+                family.name_key,
+                &bound,
+            )?;
+            let own = inherited_auto_name(
+                display,
+                &generated,
+                &legacy_generated_resource_name(worker_name, name),
+            );
+            if own == InheritedAutoName::Foreign {
+                return Err(foreign_inherited_auto_error(
+                    family.family,
+                    name,
+                    family.resource_kind,
+                ));
+            }
+            inherited_id = Some(bound);
+            ownership = Some(own);
+        }
+        plans.insert(
+            (*name).to_string(),
+            AutoResourcePlan {
+                generated,
+                inherited_id,
+                ownership,
+            },
+        );
+    }
+    Ok(plans)
+}
+
 /// Translate the user-facing resource names in `[bindings]` into the
 /// plane's server-minted ids. KV/D1/queue accepts either the display name
 /// or the id (ids win), while R2's wire resource id is the bucket name.
 ///
 /// Automatic provisioning mirrors Wrangler: when a binding carries the
 /// packed `{"autoProvision": true}` omission marker, a missing KV/R2/D1
-/// resource is created on the spot under a deterministic `<worker>-<binding>`
-/// name — re-deploys resolve that generated name directly instead of first
-/// trying a same-named unrelated resource. An explicitly declared id/name
-/// that does not exist stays an error, even when it equals the binding name,
-/// so typos still fail fast.
+/// resource is created on the spot under a deterministic collision-resistant
+/// name derived from the exact worker/binding pair. Re-deploys resolve that
+/// generated name directly instead of first trying a same-named unrelated
+/// resource. A worker that already has an automatic binding keeps its existing
+/// resource when ownership is unambiguous; collision-prone legacy names shared
+/// by another automatic binding fail closed for an explicit target. An
+/// explicitly declared id/name that does not exist stays an error, even when
+/// it equals the binding name, so typos still fail fast.
 /// Queues are the exception: their wrangler `queue` name is the identity,
 /// so a missing queue name is always created under that exact name.
 pub async fn translate_plane_bindings(
@@ -2624,6 +3009,17 @@ pub async fn translate_plane_bindings(
     let kv_targets = plane_resource_targets("kv", &kv_cfg, "namespace titles or ids")?;
     let r2_targets = plane_resource_targets("r2", &r2_cfg, "bucket names")?;
     let d1_targets = plane_resource_targets("d1", &d1_cfg, "database names or ids")?;
+
+    let has_auto_targets = kv_targets
+        .iter()
+        .chain(r2_targets.iter())
+        .chain(d1_targets.iter())
+        .any(|(_, target)| matches!(target, PlaneResourceTarget::AutoProvision));
+    let current_worker_detail = if has_auto_targets {
+        plane_worker_detail_if_exists(client, cell, team, worker_name).await?
+    } else {
+        None
+    };
 
     let kv_list = if kv_cfg.is_empty() {
         None
@@ -2709,6 +3105,77 @@ pub async fn translate_plane_bindings(
         )
     };
 
+    let kv_auto_plans = match kv_list.as_ref() {
+        Some(list) => plan_auto_resources(
+            worker_name,
+            current_worker_detail.as_ref(),
+            &kv_targets,
+            list,
+            KV_AUTO_FAMILY,
+        )?,
+        None => std::collections::BTreeMap::new(),
+    };
+    let r2_auto_plans = match r2_list.as_ref() {
+        Some(list) => plan_auto_resources(
+            worker_name,
+            current_worker_detail.as_ref(),
+            &r2_targets,
+            list,
+            R2_AUTO_FAMILY,
+        )?,
+        None => std::collections::BTreeMap::new(),
+    };
+    let d1_auto_plans = match d1_list.as_ref() {
+        Some(list) => plan_auto_resources(
+            worker_name,
+            current_worker_detail.as_ref(),
+            &d1_targets,
+            list,
+            D1_AUTO_FAMILY,
+        )?,
+        None => std::collections::BTreeMap::new(),
+    };
+
+    let all_auto_plans = [
+        (&kv_auto_plans, KV_AUTO_FAMILY),
+        (&r2_auto_plans, R2_AUTO_FAMILY),
+        (&d1_auto_plans, D1_AUTO_FAMILY),
+    ];
+    let needs_team_scan = all_auto_plans
+        .iter()
+        .flat_map(|(plans, _)| plans.values())
+        .any(|plan| plan.ownership == Some(InheritedAutoName::Legacy));
+    if needs_team_scan {
+        let users = team_resource_uses(
+            client,
+            cell,
+            team,
+            worker_name,
+            current_worker_detail
+                .as_ref()
+                .expect("legacy inherited binding implies worker detail"),
+        )
+        .await?;
+        for (plans, family) in all_auto_plans {
+            for (binding_name, plan) in plans {
+                if plan.ownership != Some(InheritedAutoName::Legacy) {
+                    continue;
+                }
+                validate_inherited_auto_resource(
+                    &users,
+                    worker_name,
+                    family.family,
+                    family.resource_type,
+                    binding_name,
+                    family.resource_kind,
+                    plan.inherited_id
+                        .as_deref()
+                        .expect("legacy ownership implies inherited resource"),
+                )?;
+            }
+        }
+    }
+
     let mut out = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut push = |binding: serde_json::Value| -> Result<(), String> {
@@ -2740,27 +3207,33 @@ pub async fn translate_plane_bindings(
                 }
             }
             PlaneResourceTarget::AutoProvision => {
-                // No explicit id in config: provision (or reuse) only the
-                // deterministic `<worker>-<binding>` namespace.
-                let generated = generated_resource_name(worker_name, name);
-                match resolve_named_resource(
-                    list,
-                    "namespaces",
-                    "namespace_id",
-                    "title",
-                    &generated,
-                ) {
-                    Ok(id) => id,
-                    Err(_) => {
-                        let created = client
-                            .post(
-                                &format!("/api/v1/cells/{cell}/kv/namespaces"),
-                                serde_json::json!({"teamId": team, "title": generated}),
-                            )
-                            .await?;
-                        created_kv_namespace_id(&created)
-                            .map(str::to_string)
-                            .ok_or("plane kv create response has no namespace id")?
+                // The pre-pass validates inherited ownership before any
+                // resource is created.
+                let plan = kv_auto_plans
+                    .get(name)
+                    .expect("automatic KV binding has a resource plan");
+                if let Some(bound) = &plan.inherited_id {
+                    bound.clone()
+                } else {
+                    match resolve_named_resource(
+                        list,
+                        "namespaces",
+                        "namespace_id",
+                        "title",
+                        &plan.generated,
+                    ) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            let created = client
+                                .post(
+                                    &format!("/api/v1/cells/{cell}/kv/namespaces"),
+                                    serde_json::json!({"teamId": team, "title": plan.generated.as_str()}),
+                                )
+                                .await?;
+                            created_kv_namespace_id(&created)
+                                .map(str::to_string)
+                                .ok_or("plane kv create response has no namespace id")?
+                        }
                     }
                 }
             }
@@ -2771,21 +3244,9 @@ pub async fn translate_plane_bindings(
         let list = r2_list
             .as_ref()
             .expect("r2 list loaded when r2 bindings exist");
-        let rows = list
-            .get("buckets")
-            .and_then(|v| v.as_array())
-            .ok_or("plane response has no buckets list")?;
-        let bucket_exists = |want: &str| {
-            rows.iter().any(|row| {
-                row.get("bucket_name")
-                    .or_else(|| row.get("bucketName"))
-                    .and_then(|v| v.as_str())
-                    == Some(want)
-            })
-        };
         let bucket_owned: String = match target {
             PlaneResourceTarget::Explicit(bucket) => {
-                if bucket_exists(&bucket) {
+                if resource_id_exists(list, "buckets", "bucket_name", &bucket)? {
                     bucket
                 } else {
                     return Err(format!(
@@ -2794,19 +3255,23 @@ pub async fn translate_plane_bindings(
                 }
             }
             PlaneResourceTarget::AutoProvision => {
-                // No explicit bucket_name in config: provision (or reuse)
-                // only the deterministic `<worker>-<binding>` bucket.
-                let generated = generated_resource_name(worker_name, name);
-                if bucket_exists(&generated) {
-                    generated
+                // The pre-pass validates inherited ownership before any
+                // resource is created.
+                let plan = r2_auto_plans
+                    .get(name)
+                    .expect("automatic R2 binding has a resource plan");
+                if let Some(bound) = &plan.inherited_id {
+                    bound.clone()
+                } else if resource_id_exists(list, "buckets", "bucket_name", &plan.generated)? {
+                    plan.generated.clone()
                 } else {
                     client
                         .post(
                             &format!("/api/v1/cells/{cell}/r2/buckets"),
-                            serde_json::json!({"teamId": team, "bucketName": generated}),
+                            serde_json::json!({"teamId": team, "bucketName": plan.generated.as_str()}),
                         )
                         .await?;
-                    generated
+                    plan.generated.clone()
                 }
             }
         };
@@ -2828,22 +3293,36 @@ pub async fn translate_plane_bindings(
                 }
             }
             PlaneResourceTarget::AutoProvision => {
-                let generated = generated_resource_name(worker_name, name);
-                match resolve_named_resource(list, "databases", "database_id", "name", &generated) {
-                    Ok(id) => id,
-                    Err(_) => {
-                        let created = client
-                            .post(
-                                &format!("/api/v1/cells/{cell}/d1/databases"),
-                                serde_json::json!({"teamId": team, "name": generated}),
-                            )
-                            .await?;
-                        created
-                            .get("database")
-                            .and_then(|d| d.get("database_id"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .ok_or("plane d1 create response has no database_id")?
+                // The pre-pass validates inherited ownership before any
+                // resource is created.
+                let plan = d1_auto_plans
+                    .get(name)
+                    .expect("automatic D1 binding has a resource plan");
+                if let Some(bound) = &plan.inherited_id {
+                    bound.clone()
+                } else {
+                    match resolve_named_resource(
+                        list,
+                        "databases",
+                        "database_id",
+                        "name",
+                        &plan.generated,
+                    ) {
+                        Ok(id) => id,
+                        Err(_) => {
+                            let created = client
+                                .post(
+                                    &format!("/api/v1/cells/{cell}/d1/databases"),
+                                    serde_json::json!({"teamId": team, "name": plan.generated.as_str()}),
+                                )
+                                .await?;
+                            created
+                                .get("database")
+                                .and_then(|d| d.get("database_id"))
+                                .and_then(|v| v.as_str())
+                                .map(str::to_string)
+                                .ok_or("plane d1 create response has no database_id")?
+                        }
                     }
                 }
             }
@@ -4183,6 +4662,58 @@ mod tests {
         (format!("http://{addr}"), server)
     }
 
+    async fn scripted_plane(
+        routes: Vec<(String, String, u16, String)>,
+        expected_requests: usize,
+    ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut seen = Vec::new();
+            for _ in 0..expected_requests {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                loop {
+                    let n = socket.read(&mut chunk).await.unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                seen.push(format!("{method} {path}"));
+                let (status, body) = routes
+                    .iter()
+                    .find(|(route_method, route_path, _, _)| {
+                        route_method == &method && path.starts_with(route_path)
+                    })
+                    .map(|(_, _, status, body)| (*status, body.clone()))
+                    .unwrap_or_else(|| {
+                        (
+                            404,
+                            r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.to_string(),
+                        )
+                    });
+                let response = format!(
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (format!("http://{addr}"), server)
+    }
+
     async fn read_http_request(socket: &mut tokio::net::TcpStream) {
         use tokio::io::AsyncReadExt;
         let mut buf = Vec::new();
@@ -4542,22 +5073,41 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                serde_json::json!({"name":"BUCKET","type":"R2","resourceId":"hello-bucket"}),
+                serde_json::json!({"name":"BUCKET","type":"R2","resourceId":generated_resource_name("hello", "BUCKET")}),
                 serde_json::json!({"name":"CACHE","type":"KV","resourceId":"eeeeeeeeeeeeeeeeeeeeeeeeee"}),
                 serde_json::json!({"name":"DB","type":"D1","resourceId":"ffffffffffffffffffffffffff"}),
                 serde_json::json!({"name":"JOBS","type":"QUEUE","resourceId":"11111111111111111111111111"}),
             ]
         );
         let seen = server.await.unwrap();
-        // Four list reads, then one create per missing resource.
-        assert_eq!(seen.len(), 8, "{seen:?}");
-        assert!(seen[4..].iter().all(|p| p.starts_with("POST ")), "{seen:?}");
+        // One worker-detail read, four resource list reads, then one create
+        // per missing resource.
+        assert_eq!(seen.len(), 9, "{seen:?}");
+        assert!(seen[1..5].iter().all(|p| p.starts_with("GET ")), "{seen:?}");
+        assert!(seen[5..].iter().all(|p| p.starts_with("POST ")), "{seen:?}");
     }
 
     #[tokio::test]
     async fn translate_bindings_auto_r2_stays_on_the_generated_bucket() {
-        let (url, server) = one_shot_plane(
-            r#"{"data":{"buckets":[{"bucket_name":"hello-media"},{"bucket_name":"media"}]}}"#,
+        let generated = generated_resource_name("hello", "media");
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/hello".into(),
+                    404,
+                    r#"{"error":{"code":"OF_WORKER_NOT_FOUND","message":"Worker not found"}}"#.into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/r2/buckets".into(),
+                    200,
+                    format!(
+                        r#"{{"data":{{"buckets":[{{"bucket_name":"{generated}"}},{{"bucket_name":"media"}}]}}}}"#
+                    ),
+                ),
+            ],
+            2,
         )
         .await;
         let profile = PlaneProfile {
@@ -4578,14 +5128,440 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            vec![serde_json::json!({"name":"media","type":"R2","resourceId":"hello-media"})]
+            vec![serde_json::json!({"name":"media","type":"R2","resourceId":generated})]
         );
         let seen = server.await.unwrap();
-        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen.len(), 2, "{seen:?}");
         assert!(
-            seen[0].starts_with("GET /api/v1/cells/local/r2/buckets"),
+            seen[0].starts_with("GET /api/v1/cells/local/teams/local/workers/hello"),
             "{seen:?}"
         );
+        assert!(
+            seen[1].starts_with("GET /api/v1/cells/local/r2/buckets"),
+            "{seen:?}"
+        );
+    }
+
+    fn detail_with_active_binding(resource_type: &str, binding: &str, resource_id: &str) -> String {
+        serde_json::json!({
+            "data": {
+                "worker": {"activeVersionId": "v1"},
+                "bindings": [{
+                    "name": binding,
+                    "type": resource_type,
+                    "resourceId": resource_id,
+                }],
+                "versions": [],
+            }
+        })
+        .to_string()
+    }
+
+    fn plane_client(url: String) -> PlaneClient {
+        PlaneClient::new(&PlaneProfile {
+            url,
+            token: token(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_inherits_unshared_legacy_resources() {
+        for (family, binding, resource_type, resource_id, list_path, list_body) in [
+            (
+                "kv",
+                "CACHE",
+                "KV",
+                "ns-legacy",
+                "/api/v1/cells/local/kv/namespaces",
+                serde_json::json!({"data":{"namespaces":[{"namespace_id":"ns-legacy","title":"hello-cache"}]}}).to_string(),
+            ),
+            (
+                "r2",
+                "BUCKET",
+                "R2",
+                "hello-bucket",
+                "/api/v1/cells/local/r2/buckets",
+                serde_json::json!({"data":{"buckets":[{"bucket_name":"hello-bucket"}]}}).to_string(),
+            ),
+            (
+                "d1",
+                "DB",
+                "D1",
+                "db-legacy",
+                "/api/v1/cells/local/d1/databases",
+                serde_json::json!({"data":{"databases":[{"database_id":"db-legacy","name":"hello-db"}]}}).to_string(),
+            ),
+        ] {
+            let (url, server) = scripted_plane(
+                vec![
+                    (
+                        "GET".into(),
+                        "/api/v1/cells/local/teams/local/workers/hello".into(),
+                        200,
+                        detail_with_active_binding(resource_type, binding, resource_id),
+                    ),
+                    ("GET".into(), list_path.into(), 200, list_body),
+                    (
+                        "GET".into(),
+                        "/api/v1/cells/local/workers?teamId=local".into(),
+                        200,
+                        r#"{"data":{"workers":[{"name":"hello","status":"ACTIVE"}]}}"#.into(),
+                    ),
+                ],
+                3,
+            )
+            .await;
+            let client = plane_client(url);
+            let bindings = serde_json::json!({family: {binding: {"autoProvision": true}}});
+            let out = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+                .await
+                .unwrap();
+            assert_eq!(out.len(), 1, "{family}");
+            assert_eq!(out[0]["resourceId"], serde_json::json!(resource_id), "{family}");
+            let seen = server.await.unwrap();
+            assert_eq!(seen.len(), 3, "{family}: {seen:?}");
+            assert!(seen.iter().all(|path| path.starts_with("GET ")), "{family}: {seen:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_inherits_collision_resistant_resource_without_scan() {
+        let generated = generated_resource_name("hello", "CACHE");
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/hello".into(),
+                    200,
+                    detail_with_active_binding("KV", "CACHE", "ns-current"),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    200,
+                    serde_json::json!({"data":{"namespaces":[{"namespace_id":"ns-current","title":generated}]}}).to_string(),
+                ),
+            ],
+            2,
+        )
+        .await;
+        let client = plane_client(url);
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "hello",
+            &serde_json::json!({"kv": {"CACHE": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({"name":"CACHE","type":"KV","resourceId":"ns-current"})]
+        );
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(
+            !seen.iter().any(|path| path.contains("/workers?teamId=")),
+            "collision-resistant ownership must not scan the team: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_rejects_shared_legacy_resource() {
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/shop-api".into(),
+                    200,
+                    detail_with_active_binding("KV", "DATA", "ns-legacy"),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    200,
+                    serde_json::json!({"data":{"namespaces":[{"namespace_id":"ns-legacy","title":"shop-api-data"}]}}).to_string(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/workers?teamId=local".into(),
+                    200,
+                    r#"{"data":{"workers":[{"name":"shop-api","status":"ACTIVE"},{"name":"shop","status":"ACTIVE"}]}}"#.into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/shop".into(),
+                    200,
+                    detail_with_active_binding("KV", "API_DATA", "ns-legacy"),
+                ),
+            ],
+            4,
+        )
+        .await;
+        let client = plane_client(url);
+        let err = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "shop-api",
+            &serde_json::json!({"kv": {"DATA": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("shop/API_DATA"), "{err}");
+        assert!(
+            err.contains("cannot prove which legacy binding owns it"),
+            "{err}"
+        );
+        assert!(err.contains("Set an explicit target"), "{err}");
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+        assert!(seen.iter().all(|path| path.starts_with("GET ")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_rejects_case_colliding_legacy_binding_in_same_worker() {
+        let detail = serde_json::json!({
+            "data": {
+                "worker": {"activeVersionId": "v1"},
+                "bindings": [
+                    {"name":"CACHE","type":"KV","resourceId":"ns-legacy"},
+                    {"name":"cache","type":"KV","resourceId":"ns-legacy"}
+                ],
+                "versions": [],
+            }
+        })
+        .to_string();
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/hello".into(),
+                    200,
+                    detail,
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    200,
+                    serde_json::json!({"data":{"namespaces":[{"namespace_id":"ns-legacy","title":"hello-cache"}]}}).to_string(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/workers?teamId=local".into(),
+                    200,
+                    r#"{"data":{"workers":[{"name":"hello","status":"ACTIVE"}]}}"#.into(),
+                ),
+            ],
+            3,
+        )
+        .await;
+        let client = plane_client(url);
+        let err = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "hello",
+            &serde_json::json!({"kv": {"CACHE": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("hello/cache"), "{err}");
+        assert!(
+            err.contains("cannot prove which legacy binding owns it"),
+            "{err}"
+        );
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_checks_legacy_conflicts_before_creating_resources() {
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/shop-api".into(),
+                    200,
+                    detail_with_active_binding("D1", "DB", "db-legacy"),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    200,
+                    r#"{"data":{"namespaces":[]}}"#.into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/d1/databases".into(),
+                    200,
+                    serde_json::json!({"data":{"databases":[{"database_id":"db-legacy","name":"shop-api-db"}]}}).to_string(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/workers?teamId=local".into(),
+                    200,
+                    r#"{"data":{"workers":[{"name":"shop-api","status":"ACTIVE"},{"name":"shop","status":"ACTIVE"}]}}"#.into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/shop".into(),
+                    200,
+                    detail_with_active_binding("D1", "API_DB", "db-legacy"),
+                ),
+            ],
+            5,
+        )
+        .await;
+        let client = plane_client(url);
+        let err = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "shop-api",
+            &serde_json::json!({
+                "kv": {"CACHE": {"autoProvision": true}},
+                "d1": {"DB": {"autoProvision": true}}
+            }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("shop/API_DB"), "{err}");
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        assert!(
+            seen.iter().all(|path| path.starts_with("GET ")),
+            "conflict must be detected before resource creation: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_allows_explicit_sharing_of_legacy_resource() {
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/shop-api".into(),
+                    200,
+                    detail_with_active_binding("KV", "DATA", "ns-legacy"),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    200,
+                    serde_json::json!({"data":{"namespaces":[{"namespace_id":"ns-legacy","title":"shop-api-data"}]}}).to_string(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/workers?teamId=local".into(),
+                    200,
+                    r#"{"data":{"workers":[{"name":"shop-api","status":"ACTIVE"},{"name":"reports","status":"ACTIVE"}]}}"#.into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/reports".into(),
+                    200,
+                    detail_with_active_binding("KV", "SHARED", "ns-legacy"),
+                ),
+            ],
+            4,
+        )
+        .await;
+        let client = plane_client(url);
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "shop-api",
+            &serde_json::json!({"kv": {"DATA": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({"name":"DATA","type":"KV","resourceId":"ns-legacy"})]
+        );
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 4, "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_rejects_foreign_inherited_resource() {
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/hello".into(),
+                    200,
+                    detail_with_active_binding("KV", "CACHE", "ns-custom"),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    200,
+                    serde_json::json!({"data":{"namespaces":[{"namespace_id":"ns-custom","title":"custom"}]}}).to_string(),
+                ),
+            ],
+            2,
+        )
+        .await;
+        let client = plane_client(url);
+        let err = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "hello",
+            &serde_json::json!({"kv": {"CACHE": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("matches neither the legacy nor current automatic resource name"),
+            "{err}"
+        );
+        assert!(err.contains("explicit target"), "{err}");
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_rejects_missing_inherited_resource() {
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/hello".into(),
+                    200,
+                    detail_with_active_binding("KV", "CACHE", "ns-missing"),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    200,
+                    r#"{"data":{"namespaces":[]}}"#.into(),
+                ),
+            ],
+            2,
+        )
+        .await;
+        let client = plane_client(url);
+        let err = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "hello",
+            &serde_json::json!({"kv": {"CACHE": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("no longer lists it"), "{err}");
+        assert!(err.contains("explicit namespace"), "{err}");
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
     }
 
     #[tokio::test]
@@ -4697,15 +5673,53 @@ mod tests {
     }
 
     #[test]
-    fn generated_resource_name_folds_to_plane_id_charset() {
-        assert_eq!(generated_resource_name("hello", "CACHE"), "hello-cache");
+    fn generated_resource_name_is_stable_distinct_and_bounded() {
+        assert_eq!(
+            generated_resource_name("hello", "CACHE"),
+            "hello-cache-ada24349864c8a18"
+        );
         assert_eq!(
             generated_resource_name("my_app", "my_bucket"),
-            "my-app-my-bucket"
+            "my-app-my-bucket-1e3c0f67d2189160"
         );
-        assert_eq!(generated_resource_name("w", "_x"), "w-x");
-        let long = generated_resource_name(&"a".repeat(40), &"B".repeat(40));
-        assert!(long.len() <= 63 && !long.ends_with('-'), "{long}");
+        assert_eq!(generated_resource_name("w", "_x"), "w-x-1c71a17e86ab65ab");
+        assert_eq!(
+            generated_resource_name("hello", "CACHE"),
+            generated_resource_name("hello", "CACHE")
+        );
+
+        for ((worker_a, binding_a), (worker_b, binding_b)) in [
+            (("shop-api", "DATA"), ("shop", "API_DATA")),
+            (("shop", "CACHE"), ("shop", "cache")),
+            (("shop", "CACHE"), ("shop", "_CACHE")),
+        ] {
+            assert_eq!(
+                legacy_generated_resource_name(worker_a, binding_a),
+                legacy_generated_resource_name(worker_b, binding_b)
+            );
+            assert_ne!(
+                generated_resource_name(worker_a, binding_a),
+                generated_resource_name(worker_b, binding_b),
+                "{worker_a}/{binding_a} vs {worker_b}/{binding_b}"
+            );
+        }
+
+        let long_worker = "a".repeat(63);
+        let long_upper = "B".repeat(64);
+        let long_lower = "b".repeat(64);
+        assert_eq!(
+            legacy_generated_resource_name(&long_worker, &long_upper),
+            legacy_generated_resource_name(&long_worker, &long_lower)
+        );
+        let long_a = generated_resource_name(&long_worker, &long_upper);
+        let long_b = generated_resource_name(&long_worker, &long_lower);
+        assert_eq!(long_a.len(), 63, "{long_a}");
+        assert_eq!(long_b.len(), 63, "{long_b}");
+        assert!(long_a
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+        assert!(!long_a.ends_with('-'));
+        assert_ne!(long_a, long_b);
     }
 
     #[tokio::test]
