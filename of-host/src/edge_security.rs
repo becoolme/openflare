@@ -453,8 +453,22 @@ mod tests {
                 "list compiled {bad}"
             );
             assert!(
+                Compiled::new(&ip_policy(&["192.0.2.0/24", bad], None)).is_err(),
+                "mixed list compiled {bad}"
+            );
+            assert!(
                 Compiled::new(&ip_policy(&[], Some(bad))).is_err(),
                 "inline compiled {bad}"
+            );
+            let mut mixed = ip_policy(&[], Some("192.0.2.0/24"));
+            let extra: Condition = serde_json::from_value(serde_json::json!({
+                "field": "ip", "name": "", "op": "is", "value": bad
+            }))
+            .unwrap();
+            mixed.rules[0].groups[0].push(extra);
+            assert!(
+                Compiled::new(&mixed).is_err(),
+                "mixed inline compiled {bad}"
             );
         }
         let missing: Policy = serde_json::from_value(serde_json::json!({
