@@ -39,12 +39,22 @@ const MAX_SRC_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TRANSFORM_INPUT_BYTES: usize = MAX_SRC_BYTES * 2;
 /// Host-wide bound on transforms holding buffered image inputs. Two
 /// concurrent worst-case requests can therefore buffer at most twice
-/// the aggregate input budget in this process; additional requests wait
-/// inside the ordinary upstream timeout before opening any socket.
+/// the aggregate input budget in this process. A request must hold its
+/// tenant permit and this host permit before opening any socket, so the
+/// buffered-input bound still applies.
 const MAX_CONCURRENT_TRANSFORMS: usize = 2;
+/// Per-tenant share of [`MAX_CONCURRENT_TRANSFORMS`] (#1127): one tenant
+/// can never hold both host permits while its own source is stalled.
+pub(crate) const MAX_CONCURRENT_TRANSFORMS_PER_TENANT: usize = 1;
 static TRANSFORM_PERMITS: std::sync::LazyLock<Semaphore> =
     std::sync::LazyLock::new(|| Semaphore::new(MAX_CONCURRENT_TRANSFORMS));
 const UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Combined budget for waiting on the per-tenant and host-wide transform
+/// permits. Queueing past this is rejected with a fast 503 instead of
+/// waiting out the full upstream timeout.
+const TRANSFORM_PERMIT_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+/// Reserved `94xx` error code for `/cdn-cgi/image/` capacity rejections.
+const ERROR_TRANSFORM_BUSY: u16 = 9491;
 
 fn error_body(code: u32, status: StatusCode) -> Response<Body> {
     Response::builder()
@@ -1344,8 +1354,26 @@ fn multipart_stream_body(
 
 struct TransformLimits<'a> {
     permits: &'a Semaphore,
+    tenant_permits: &'a Semaphore,
+    permit_wait: std::time::Duration,
     per_input_bytes: usize,
     total_input_bytes: usize,
+}
+
+fn record_permit_wait(tenant: &str, waited: std::time::Duration) {
+    crate::metrics::registry().observe(
+        "of_host_image_transform_permit_wait_seconds",
+        &[("tenant", tenant)],
+        waited.as_secs_f64(),
+    );
+}
+
+fn record_transform_rejection(tenant: &str, reason: &'static str) {
+    crate::metrics::registry().inc(
+        "of_host_image_transform_rejected_total",
+        &[("tenant", tenant), ("reason", reason)],
+        1.0,
+    );
 }
 
 /// Sibling of the tenant-ingress socket: `<workerId>.sock` →
@@ -1381,6 +1409,8 @@ async fn run_transform(
         host,
         TransformLimits {
             permits: &TRANSFORM_PERMITS,
+            tenant_permits: runtime.image_transform_permits(),
+            permit_wait: TRANSFORM_PERMIT_WAIT_TIMEOUT,
             per_input_bytes: MAX_SRC_BYTES,
             total_input_bytes: MAX_TRANSFORM_INPUT_BYTES,
         },
@@ -1407,6 +1437,8 @@ async fn run_transform_with_cap(
         host,
         TransformLimits {
             permits: &TRANSFORM_PERMITS,
+            tenant_permits: runtime.image_transform_permits(),
+            permit_wait: TRANSFORM_PERMIT_WAIT_TIMEOUT,
             per_input_bytes: max_src_bytes,
             total_input_bytes: max_src_bytes.saturating_mul(2),
         },
@@ -1433,12 +1465,44 @@ async fn run_transform_with_limits(
         .unwrap_or_else(|| header::HeaderValue::from_static("*/*"));
 
     // Errors surface as u16 codes: 4xx/5xx upstream statuses pass
-    // through, transport/build failures collapse to 9411.
+    // through, transport/build failures collapse to 9411, and a permit
+    // wait timeout carries the reserved capacity code 9491.
     let upstream: Result<Response<Body>, u16> = tokio::time::timeout(UPSTREAM_TIMEOUT, async {
-        // Gate before opening either upstream socket. Waiting consumes no
-        // tenant connection or image buffer, and the outer timeout bounds
-        // the queueing time as well as the transform itself.
-        let _permit = limits.permits.acquire().await.map_err(|_| 9411u16)?;
+        // Gate before opening either upstream socket. The per-tenant
+        // permit is acquired first so a single tenant can never occupy
+        // the whole host-wide pool; both waits share one short deadline
+        // instead of the full upstream timeout. Waiting consumes no
+        // tenant connection or image buffer.
+        let tenant = runtime.tenant_id();
+        let permit_wait = std::time::Instant::now();
+        let permit_deadline = tokio::time::Instant::now() + limits.permit_wait;
+        let _tenant_permit =
+            match tokio::time::timeout_at(permit_deadline, limits.tenant_permits.acquire()).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) => {
+                    record_permit_wait(tenant, permit_wait.elapsed());
+                    return Err(9411u16);
+                }
+                Err(_) => {
+                    record_permit_wait(tenant, permit_wait.elapsed());
+                    record_transform_rejection(tenant, "tenant_busy");
+                    return Err(ERROR_TRANSFORM_BUSY);
+                }
+            };
+        let _permit = match tokio::time::timeout_at(permit_deadline, limits.permits.acquire()).await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                record_permit_wait(tenant, permit_wait.elapsed());
+                return Err(9411u16);
+            }
+            Err(_) => {
+                record_permit_wait(tenant, permit_wait.elapsed());
+                record_transform_rejection(tenant, "host_busy");
+                return Err(ERROR_TRANSFORM_BUSY);
+            }
+        };
+        record_permit_wait(tenant, permit_wait.elapsed());
 
         // 1. Fetch the source through the tenant's own worker socket —
         //    this is the same-origin semantic (worker, assets, or the
@@ -1628,6 +1692,12 @@ async fn run_transform_with_limits(
             if parsed.onerror_redirect {
                 return Ok(redirect());
             }
+            if status == ERROR_TRANSFORM_BUSY {
+                return Ok(error_body(
+                    u32::from(ERROR_TRANSFORM_BUSY),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                ));
+            }
             Ok(error_body(
                 if status == 9424 { 9424 } else { 9411 },
                 StatusCode::from_u16(status.clamp(400, 599)).unwrap_or(StatusCode::BAD_GATEWAY),
@@ -1767,13 +1837,98 @@ mod tests {
         captured
     }
 
-    fn install_test_runtime(socket_dir: &std::path::Path) -> Arc<TenantRuntime> {
-        let runtime = TenantRuntime::new("t-sec");
+    fn install_test_runtime_named(
+        socket_dir: &std::path::Path,
+        tenant_id: &str,
+    ) -> Arc<TenantRuntime> {
+        let runtime = TenantRuntime::new(tenant_id);
         runtime.test_install(BTreeMap::from([(
             "w1".to_string(),
             WorkerEndpoint::Unix(socket_dir.join("w1.sock")),
         )]));
         runtime
+    }
+
+    fn install_test_runtime(socket_dir: &std::path::Path) -> Arc<TenantRuntime> {
+        install_test_runtime_named(socket_dir, "t-sec")
+    }
+
+    struct StalledServer {
+        hits: Arc<AtomicUsize>,
+        started: tokio::sync::watch::Receiver<bool>,
+        release: tokio::sync::watch::Sender<bool>,
+    }
+
+    fn spawn_stalled_tenant_server(socket: PathBuf, body: &'static [u8]) -> StalledServer {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = tokio::sync::watch::channel(false);
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+        let server_hits = hits.clone();
+        let app = Router::new().fallback(any(move |_req: AxumRequest| {
+            let hits = server_hits.clone();
+            let started_tx = started_tx.clone();
+            let mut release_rx = release_rx.clone();
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                let _ = started_tx.send(true);
+                while !*release_rx.borrow() {
+                    if release_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+                (StatusCode::OK, Body::from(body))
+            }
+        }));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        StalledServer {
+            hits,
+            started: started_rx,
+            release: release_tx,
+        }
+    }
+
+    async fn wait_stalled_started(server: &mut StalledServer) {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !*server.started.borrow() {
+                if server.started.changed().await.is_err() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("stalled tenant source was not fetched");
+    }
+
+    fn spawn_transform(
+        runtime: Arc<TenantRuntime>,
+        src_path: &'static str,
+        host_permits: Arc<Semaphore>,
+        permit_wait: Duration,
+    ) -> tokio::task::JoinHandle<Result<Response<Body>, IngressError>> {
+        tokio::spawn(async move {
+            let headers = HeaderMap::new();
+            let parsed = parse_options("width=100", &headers, "example.com").unwrap();
+            let route = images_route();
+            run_transform_with_limits(
+                &headers,
+                src_path,
+                parsed,
+                &route,
+                &runtime,
+                "example.com",
+                TransformLimits {
+                    permits: &host_permits,
+                    tenant_permits: runtime.image_transform_permits(),
+                    permit_wait,
+                    per_input_bytes: 1024,
+                    total_input_bytes: 1024,
+                },
+            )
+            .await
+        })
     }
 
     async fn run_capped(
@@ -2051,6 +2206,8 @@ mod tests {
         let permits = Arc::new(Semaphore::new(1));
         let held = permits.clone().acquire_owned().await.unwrap();
         let transform_permits = permits.clone();
+        let tenant_permits = Arc::new(Semaphore::new(1));
+        let transform_tenant_permits = tenant_permits.clone();
         let transform_runtime = runtime.clone();
         let task = tokio::spawn(async move {
             let headers = HeaderMap::new();
@@ -2065,6 +2222,8 @@ mod tests {
                 "example.com",
                 TransformLimits {
                     permits: &transform_permits,
+                    tenant_permits: &transform_tenant_permits,
+                    permit_wait: Duration::from_secs(5),
                     per_input_bytes: 1024,
                     total_input_bytes: 1024,
                 },
@@ -2084,6 +2243,268 @@ mod tests {
             .expect("transform failed at the ingress layer");
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(tenant_hits.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_tenant_does_not_starve_another_tenant() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let mut stalled_a = spawn_stalled_tenant_server(dir_a.path().join("w1.sock"), b"base");
+        let hits_a = stalled_a.hits.clone();
+        spawn_images_server(
+            dir_a.path().join("w1-images.sock"),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let runtime_a = install_test_runtime_named(dir_a.path(), "t-stalled-a");
+
+        let dir_b = tempfile::tempdir().unwrap();
+        let hits_b = spawn_tenant_server(
+            dir_b.path().join("w1.sock"),
+            None,
+            vec![("/base.png", b"base".to_vec())],
+        );
+        let image_hits_b = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir_b.path().join("w1-images.sock"), image_hits_b.clone());
+        let runtime_b = install_test_runtime_named(dir_b.path(), "t-stalled-b");
+
+        let host_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFORMS));
+        let a1 = spawn_transform(
+            runtime_a.clone(),
+            "/base.png",
+            host_permits.clone(),
+            Duration::from_secs(5),
+        );
+        wait_stalled_started(&mut stalled_a).await;
+        let a2 = spawn_transform(
+            runtime_a.clone(),
+            "/base.png",
+            host_permits.clone(),
+            Duration::from_secs(5),
+        );
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            hits_a.load(Ordering::Relaxed),
+            1,
+            "tenant A's second transform must wait for its own permit"
+        );
+        assert!(!a2.is_finished());
+
+        let b = spawn_transform(
+            runtime_b.clone(),
+            "/base.png",
+            host_permits.clone(),
+            Duration::from_secs(5),
+        );
+        let resp_b = tokio::time::timeout(Duration::from_millis(500), b)
+            .await
+            .expect("tenant B transform was starved by tenant A")
+            .expect("tenant B task panicked")
+            .expect("tenant B transform failed at the ingress layer");
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        assert_eq!(hits_b.load(Ordering::Relaxed), 1);
+        assert_eq!(image_hits_b.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            host_permits.available_permits(),
+            MAX_CONCURRENT_TRANSFORMS - 1
+        );
+
+        stalled_a.release.send(true).unwrap();
+        let resp_a1 = tokio::time::timeout(Duration::from_secs(2), a1)
+            .await
+            .expect("tenant A's first transform did not finish")
+            .expect("tenant A task panicked")
+            .expect("tenant A transform failed at the ingress layer");
+        assert_eq!(resp_a1.status(), StatusCode::OK);
+        let resp_a2 = tokio::time::timeout(Duration::from_secs(2), a2)
+            .await
+            .expect("tenant A's second transform did not finish")
+            .expect("tenant A task panicked")
+            .expect("tenant A transform failed at the ingress layer");
+        assert_eq!(resp_a2.status(), StatusCode::OK);
+        assert_eq!(host_permits.available_permits(), MAX_CONCURRENT_TRANSFORMS);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn exhausted_transform_permit_returns_fast_503_and_records_metrics() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_hits = spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            None,
+            vec![("/base.png", b"base".to_vec())],
+        );
+        let image_hits = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir.path().join("w1-images.sock"), image_hits.clone());
+        let runtime = install_test_runtime_named(dir.path(), "t-1127-busy");
+        let held = runtime.image_transform_permits().acquire().await.unwrap();
+
+        let headers = HeaderMap::new();
+        let route = images_route();
+        let started = std::time::Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            maybe_handle(
+                &axum::http::Method::GET,
+                "/cdn-cgi/image/width=100/base.png",
+                &headers,
+                "example.com",
+                &route,
+                &runtime,
+            ),
+        )
+        .await
+        .expect("rejected transform must not hang")
+        .expect("cdn-cgi path is owned by the host")
+        .expect("a capacity rejection is not an ingress error");
+        let elapsed = started.elapsed();
+        assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(result.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ERROR 9491\n");
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "permit rejection waited for the upstream timeout: {elapsed:?}"
+        );
+        assert_eq!(tenant_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(image_hits.load(Ordering::Relaxed), 0);
+        drop(held);
+
+        let metrics = crate::metrics::registry().render();
+        assert!(
+            metrics.contains(
+                "of_host_image_transform_permit_wait_seconds_count{tenant=\"t-1127-busy\"}"
+            ),
+            "permit wait histogram not labelled by tenant: {metrics}"
+        );
+        assert!(
+            metrics.contains(
+                "of_host_image_transform_rejected_total{reason=\"tenant_busy\",tenant=\"t-1127-busy\"} 1"
+            ),
+            "tenant permit rejection not counted: {metrics}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_permit_timeout_rejects_with_host_busy_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_hits = spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            None,
+            vec![("/base.png", b"base".to_vec())],
+        );
+        let image_hits = Arc::new(AtomicUsize::new(0));
+        spawn_images_server(dir.path().join("w1-images.sock"), image_hits.clone());
+        let runtime = install_test_runtime_named(dir.path(), "t-1127-host-busy");
+
+        let host_permits = Arc::new(Semaphore::new(1));
+        let held = host_permits.clone().acquire_owned().await.unwrap();
+        let task = spawn_transform(
+            runtime.clone(),
+            "/base.png",
+            host_permits.clone(),
+            Duration::from_millis(100),
+        );
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("host permit timeout hung")
+            .expect("transform task panicked")
+            .expect("transform failed at the ingress layer");
+        assert_eq!(result.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(result.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ERROR 9491\n");
+        assert_eq!(tenant_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(image_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(runtime.image_transform_permits().available_permits(), 1);
+        drop(held);
+        assert_eq!(host_permits.available_permits(), 1);
+
+        let metrics = crate::metrics::registry().render();
+        assert!(
+            metrics.contains(
+                "of_host_image_transform_rejected_total{reason=\"host_busy\",tenant=\"t-1127-host-busy\"} 1"
+            ),
+            "host permit rejection not counted: {metrics}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn host_cap_limits_concurrent_buffered_transforms() {
+        let dir_1 = tempfile::tempdir().unwrap();
+        let mut stalled_1 = spawn_stalled_tenant_server(dir_1.path().join("w1.sock"), b"base");
+        spawn_images_server(
+            dir_1.path().join("w1-images.sock"),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let runtime_1 = install_test_runtime_named(dir_1.path(), "t-1127-cap-1");
+
+        let dir_2 = tempfile::tempdir().unwrap();
+        let mut stalled_2 = spawn_stalled_tenant_server(dir_2.path().join("w1.sock"), b"base");
+        spawn_images_server(
+            dir_2.path().join("w1-images.sock"),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let runtime_2 = install_test_runtime_named(dir_2.path(), "t-1127-cap-2");
+
+        let dir_3 = tempfile::tempdir().unwrap();
+        let stalled_3 = spawn_stalled_tenant_server(dir_3.path().join("w1.sock"), b"base");
+        let hits_3 = stalled_3.hits.clone();
+        spawn_images_server(
+            dir_3.path().join("w1-images.sock"),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let runtime_3 = install_test_runtime_named(dir_3.path(), "t-1127-cap-3");
+
+        let host_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_TRANSFORMS));
+        let t1 = spawn_transform(
+            runtime_1.clone(),
+            "/base.png",
+            host_permits.clone(),
+            Duration::from_secs(5),
+        );
+        wait_stalled_started(&mut stalled_1).await;
+        let t2 = spawn_transform(
+            runtime_2.clone(),
+            "/base.png",
+            host_permits.clone(),
+            Duration::from_secs(5),
+        );
+        wait_stalled_started(&mut stalled_2).await;
+        assert_eq!(host_permits.available_permits(), 0);
+
+        let t3 = spawn_transform(
+            runtime_3.clone(),
+            "/base.png",
+            host_permits.clone(),
+            Duration::from_millis(100),
+        );
+        let result_3 = tokio::time::timeout(Duration::from_secs(2), t3)
+            .await
+            .expect("overflow transform hung")
+            .expect("transform task panicked")
+            .expect("transform failed at the ingress layer");
+        assert_eq!(result_3.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(result_3.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"ERROR 9491\n");
+        assert_eq!(
+            hits_3.load(Ordering::Relaxed),
+            0,
+            "a transform beyond the host cap must not fetch its source"
+        );
+
+        stalled_1.release.send(true).unwrap();
+        stalled_2.release.send(true).unwrap();
+        for task in [t1, t2] {
+            let resp = tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .expect("buffered transform did not finish")
+                .expect("transform task panicked")
+                .expect("transform failed at the ingress layer");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert_eq!(host_permits.available_permits(), MAX_CONCURRENT_TRANSFORMS);
     }
 
     #[test]

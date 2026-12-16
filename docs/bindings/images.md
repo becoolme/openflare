@@ -167,6 +167,17 @@ GET /cdn-cgi/image/width=300,fit=cover,format=auto/uploads/cat.png
   same-origin path: scheme-relative `//host` (or `/\host`) forms fail
   closed with `ERROR 9423`, so the redirect can never leave the site.
   Upstream fetch failures collapse to `ERROR 9411`.
+- Transform concurrency is bounded at two layers: each tenant may hold
+  one transform permit, and the host as a whole may hold two transforms
+  with buffered image inputs. A request acquires its tenant permit and
+  then the host permit before opening any upstream socket, and the two
+  waits share a one-second budget. A permit timeout returns
+  `HTTP 503` with `ERROR 9491` instead of waiting out the 30-second
+  upstream timeout, so one tenant's stalled source cannot starve other
+  tenants. Wait time is exported as
+  `of_host_image_transform_permit_wait_seconds{tenant}` and rejections
+  as `of_host_image_transform_rejected_total{tenant,reason}` (`reason`
+  is `tenant_busy` or `host_busy`).
 
 ## Subrequest transforms (`cf.image`)
 
@@ -322,7 +333,7 @@ resource-identifying keys besides `binding`.
   numbering where a documented equivalent exists (9401 unsupported
   content/format, 9420 corrupt/undecodable, 9423 malformed request,
   9424 output too large) and reserved `94xx` values where it does not
-  (9490 engine-internal).
+  (9490 engine-internal, 9491 transform capacity).
 - **`cf.image` / `/cdn-cgi/` nuances**: `cf.image` transforms any
   policy-allowed upstream (the fetch already reached it), while
   `/cdn-cgi/` stays same-origin only. `metadata` is wired on both
