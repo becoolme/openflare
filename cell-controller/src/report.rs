@@ -20,6 +20,7 @@ use crate::assign::PodAssignment;
 use serde::{Deserialize, Serialize};
 use snapshot_protocol::compute_desired::{BindingDesired, ComputeDesired};
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -612,10 +613,14 @@ impl ReportPlan {
 
 // ======================= delta builder =======================
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PodDelta {
+    #[serde(default)]
     sampled_at_ms: i64,
+    #[serde(default)]
     process_start_s: Option<f64>,
+    #[serde(default)]
     last: BTreeMap<String, f64>,
 }
 
@@ -914,9 +919,12 @@ const MAX_LATENCY_BUCKETS: usize = 64;
 
 /// Per-database query counter baselines plus the vrt-sql process identity
 /// they belong to.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct D1QueryState {
+    #[serde(default)]
     process_started_at_ms: Option<i64>,
+    #[serde(default)]
     last: BTreeMap<String, OfDbQueryCounters>,
 }
 
@@ -1087,6 +1095,82 @@ impl DoUsageState {
     }
 }
 
+/// Serializable form of [`DoUsageState`] (JSON object keys must be strings,
+/// so the tuple-keyed in-memory maps become bounded entry lists on disk).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DoUsageStateDoc {
+    #[serde(default)]
+    processes: Vec<DoProcessBaseline>,
+    #[serde(default)]
+    last: Vec<DoUsageBaseline>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DoProcessBaseline {
+    tenant_id: String,
+    worker_id: String,
+    #[serde(default)]
+    process_started_at_ms: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DoUsageBaseline {
+    tenant_id: String,
+    worker_id: String,
+    class_name: String,
+    counters: OfDoUsageCounters,
+}
+
+impl From<&DoUsageState> for DoUsageStateDoc {
+    fn from(state: &DoUsageState) -> Self {
+        Self {
+            processes: state
+                .processes
+                .iter()
+                .map(
+                    |((tenant_id, worker_id), process_started_at_ms)| DoProcessBaseline {
+                        tenant_id: tenant_id.clone(),
+                        worker_id: worker_id.clone(),
+                        process_started_at_ms: *process_started_at_ms,
+                    },
+                )
+                .collect(),
+            last: state
+                .last
+                .iter()
+                .map(
+                    |((tenant_id, worker_id, class_name), counters)| DoUsageBaseline {
+                        tenant_id: tenant_id.clone(),
+                        worker_id: worker_id.clone(),
+                        class_name: class_name.clone(),
+                        counters: counters.clone(),
+                    },
+                )
+                .collect(),
+        }
+    }
+}
+
+impl From<DoUsageStateDoc> for DoUsageState {
+    fn from(doc: DoUsageStateDoc) -> Self {
+        let mut state = Self::default();
+        for p in doc.processes {
+            state
+                .processes
+                .insert((p.tenant_id, p.worker_id), p.process_started_at_ms);
+        }
+        for b in doc.last {
+            state
+                .last
+                .insert((b.tenant_id, b.worker_id, b.class_name), b.counters);
+        }
+        state
+    }
+}
+
 /// Window delta between two cumulative DO usage snapshots. No usable
 /// baseline (first sighting, host restart) contributes the current value:
 /// the host starts every class counter at zero, so that value is the honest
@@ -1185,7 +1269,7 @@ pub struct OfDbStats {
 /// `/internal/stats`. Every field defaults so a partial document still
 /// diffs; the latency bucket list is trusted to be ascending cumulative
 /// `le` counts (the differencing lifts each delta to monotonic regardless).
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfDbQueryCounters {
     #[serde(default)]
@@ -1248,7 +1332,7 @@ pub struct DoUsageView {
     pub workers: BTreeMap<String, BTreeMap<String, OfDoUsageCounters>>,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfDoRequestCounters {
     #[serde(default)]
@@ -1273,7 +1357,7 @@ fn do_usage_complete() -> bool {
 /// `/v1/introspect/instances`. Every field defaults so a partial document
 /// still diffs; `complete` defaults to `true` because an absent flag means
 /// the host did not report an overflow.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OfDoUsageCounters {
     #[serde(default)]
@@ -1457,6 +1541,53 @@ fn shrink_report(mut report: CellReport) -> CellReport {
 
 // ======================= reporter =======================
 
+/// On-disk report checkpoint format version.
+pub const REPORT_STATE_VERSION: u32 = 1;
+/// Default checkpoint file name inside the cell state directory.
+pub const REPORT_STATE_FILE: &str = "report-state.json";
+
+/// Default checkpoint path inside a cell state directory.
+pub fn report_state_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(REPORT_STATE_FILE)
+}
+
+/// Counter baselines committed to the control plane by the last accepted
+/// report (or the candidate baselines belonging to `pending_report` while a
+/// push is awaiting acknowledgement). Persisting all of them together keeps
+/// a controller-only restart from re-sending process-lifetime counters as a
+/// fresh first sample.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportBaselines {
+    #[serde(default)]
+    pods: BTreeMap<String, PodDelta>,
+    #[serde(default)]
+    d1_queries: D1QueryState,
+    #[serde(default)]
+    do_usage: DoUsageStateDoc,
+    #[serde(default)]
+    container_usage: Option<crate::container_usage::ContainerUsageState>,
+    #[serde(default)]
+    last_tick_ms: Option<i64>,
+}
+
+/// Durable report checkpoint: the baselines plus, when a push was attempted
+/// and not yet acknowledged (including a crash between the control plane
+/// storing the report and this file being committed), the exact report body
+/// to replay first. The control plane dedupes per `(cell, sampledAtMs)`, so
+/// replaying the same report cannot double-count its window.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReportStateDoc {
+    v: u32,
+    #[serde(default)]
+    cell_id: String,
+    #[serde(default)]
+    baselines: ReportBaselines,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_report: Option<CellReport>,
+}
+
 #[derive(Debug, Default)]
 pub struct TickReport {
     pub pods: usize,
@@ -1474,6 +1605,13 @@ pub struct Reporter<T: ReportIo> {
     d1_queries: D1QueryState,
     do_usage: DoUsageState,
     last_tick_ms: Option<i64>,
+    /// Durable checkpoint path; `None` keeps baselines and any pending
+    /// report in memory only (tests/state-dir-less cells).
+    state_path: Option<PathBuf>,
+    /// Report built for a push whose acknowledgement has not been committed
+    /// yet. Replayed byte-for-byte (same `sampledAtMs`) before any newer
+    /// collection so an ambiguous push never double-counts.
+    pending_report: Option<CellReport>,
     /// Optional Durable Object alarm index fed by the same pod scans.
     alarm_index: Option<Arc<AlarmIndex>>,
     /// Per-tenant DO takeover status fed by the controller probe tick.
@@ -1482,6 +1620,9 @@ pub struct Reporter<T: ReportIo> {
     host_sampler: Option<crate::host_metrics::HostSampler<crate::host_metrics::LinuxProc>>,
     /// Optional standalone container usage reader (`usage.json` deltas).
     container_usage: Option<crate::container_usage::ContainerUsageReader>,
+    /// Persisted container baseline awaiting a reader attached after
+    /// `with_state_file`.
+    container_usage_baseline: Option<crate::container_usage::ContainerUsageState>,
 }
 
 impl<T: ReportIo> Reporter<T> {
@@ -1493,11 +1634,117 @@ impl<T: ReportIo> Reporter<T> {
             d1_queries: D1QueryState::default(),
             do_usage: DoUsageState::default(),
             last_tick_ms: None,
+            state_path: None,
+            pending_report: None,
             alarm_index: None,
             takeover: None,
             host_sampler: None,
             container_usage: None,
+            container_usage_baseline: None,
         }
+    }
+
+    /// Load the durable report checkpoint at `path` and commit baselines and
+    /// any pending report there on subsequent pushes. A missing file starts
+    /// fresh (new cell). An unreadable or unknown-version file is logged and
+    /// left unapplied; the next successful push rewrites it. Call before
+    /// ticking.
+    pub fn with_state_file(mut self, path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
+        match std::fs::read(&path) {
+            Ok(raw) => match serde_json::from_slice::<ReportStateDoc>(&raw) {
+                Ok(doc) if doc.v == REPORT_STATE_VERSION && doc.cell_id == self.cell_id => {
+                    self.apply_baselines(doc.baselines);
+                    self.pending_report = doc.pending_report.filter(|report| {
+                        report.schema_version == REPORT_SCHEMA_VERSION
+                            && report.cell_id == self.cell_id
+                    });
+                    if let Some(report) = &self.pending_report {
+                        self.last_tick_ms = self.last_tick_ms.max(Some(report.sampled_at_ms));
+                    }
+                }
+                Ok(doc) if doc.v == REPORT_STATE_VERSION => tracing::warn!(
+                    path = %path.display(),
+                    cell = %doc.cell_id,
+                    "report state: belongs to another cell; starting without baselines"
+                ),
+                Ok(doc) => tracing::warn!(
+                    path = %path.display(),
+                    version = doc.v,
+                    "report state: unsupported version; starting without baselines"
+                ),
+                Err(e) => tracing::warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "report state: unreadable; starting without baselines"
+                ),
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "report state: read failed; starting without baselines"
+            ),
+        }
+        self.state_path = Some(path);
+        self
+    }
+
+    fn capture_baselines(&self) -> ReportBaselines {
+        ReportBaselines {
+            pods: self.state.clone(),
+            d1_queries: self.d1_queries.clone(),
+            do_usage: DoUsageStateDoc::from(&self.do_usage),
+            container_usage: self
+                .container_usage
+                .as_ref()
+                .map(|reader| reader.snapshot_state())
+                .or_else(|| self.container_usage_baseline.clone()),
+            last_tick_ms: self.last_tick_ms,
+        }
+    }
+
+    fn apply_baselines(&mut self, baselines: ReportBaselines) {
+        self.state = baselines.pods;
+        self.d1_queries = baselines.d1_queries;
+        self.do_usage = baselines.do_usage.into();
+        match &mut self.container_usage {
+            Some(reader) => {
+                reader.restore_state(baselines.container_usage.unwrap_or_default());
+                self.container_usage_baseline = None;
+            }
+            None => self.container_usage_baseline = baselines.container_usage,
+        }
+        self.last_tick_ms = baselines.last_tick_ms;
+    }
+
+    /// Atomically persist the current baselines and pending report (if any).
+    /// No-op when the reporter has no state file. The fsync runs on a blocking
+    /// thread so the report tick does not stall a tokio worker.
+    async fn persist_state(&self) -> Result<(), String> {
+        let Some(path) = self.state_path.clone() else {
+            return Ok(());
+        };
+        let doc = ReportStateDoc {
+            v: REPORT_STATE_VERSION,
+            cell_id: self.cell_id.clone(),
+            baselines: self.capture_baselines(),
+            pending_report: self.pending_report.clone(),
+        };
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let bytes =
+                serde_json::to_vec(&doc).map_err(|e| format!("encode report state: {e}"))?;
+            if let Some(dir) = path.parent() {
+                if !dir.as_os_str().is_empty() {
+                    std::fs::create_dir_all(dir)
+                        .map_err(|e| format!("report state dir {}: {e}", dir.display()))?;
+                }
+            }
+            of_securefs::atomic_write(&path, &bytes, 0o600)
+                .map_err(|e| format!("write report state: {e}"))
+        })
+        .await
+        .map_err(|e| format!("report state persist task: {e}"))?
     }
 
     /// Attach a whole-host sampler; each tick's report carries its sample.
@@ -1512,8 +1759,11 @@ impl<T: ReportIo> Reporter<T> {
     /// Attach the standalone container usage reader.
     pub fn with_container_usage(
         mut self,
-        reader: crate::container_usage::ContainerUsageReader,
+        mut reader: crate::container_usage::ContainerUsageReader,
     ) -> Self {
+        if let Some(state) = self.container_usage_baseline.take() {
+            reader.restore_state(state);
+        }
         self.container_usage = Some(reader);
         self
     }
@@ -1656,32 +1906,53 @@ impl<T: ReportIo> Reporter<T> {
     }
 
     /// Collect one report for the pod assignments the controller currently
-    /// holds, then push it. A failed push keeps counter state, so the next
-    /// successful push covers the lost window (eventual, not lost metrics).
+    /// holds, then push it. A push whose acknowledgement is lost leaves the
+    /// report pending and replays it unchanged (same `sampledAtMs`) before
+    /// the next collection; the control plane stores reports idempotently
+    /// per `(cell, sampledAtMs)`, so no window is doubled. When a state file
+    /// is configured the baselines and pending report are persisted, so a
+    /// controller-only restart continues from the last acknowledged counters.
     pub async fn tick(
         &mut self,
         desired: &ComputeDesired,
         assignments: &BTreeMap<String, PodAssignment>,
         now_ms: i64,
     ) -> Result<TickReport, String> {
+        // Land an earlier push whose response was lost before collecting
+        // anything newer. The replayed body and timestamp are identical to
+        // the first attempt, so a plane that already stored it dedupes it.
+        if let Some(pending) = self.pending_report.clone() {
+            match self.io.push(&pending).await {
+                Ok(()) => {
+                    self.pending_report = None;
+                    if let Err(e) = self.persist_state().await {
+                        tracing::warn!(
+                            error = %e,
+                            "report state: pending clear persist failed; replay is idempotent"
+                        );
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        // The plane dedupes a cell's reports by sampledAtMs. Never reuse a
+        // timestamp after a restart or clock step backwards, or a fresh
+        // report would be dropped as a duplicate of an earlier window.
+        let now_ms = match self.last_tick_ms {
+            Some(previous) if now_ms <= previous => previous.saturating_add(1),
+            _ => now_ms,
+        };
         let plan = ReportPlan::from_desired(desired);
         // Snapshot every counter baseline this tick is about to advance
-        // (pod deltas, D1 query counters, DO usage, container usage).
-        // They are committed only by a successful push: any failure
-        // below restores the snapshot, so the next tick re-differences
-        // against the last SUCCESSFULLY REPORTED counters and no window
-        // is lost — `last_tick_ms` alone was never enough, because the
-        // differencing baselines had already moved.
-        let saved_state = self.state.clone();
-        let saved_d1_queries = self.d1_queries.clone();
-        let saved_do_usage = self.do_usage.clone();
-        let saved_container_usage = self.container_usage.clone();
+        // (pod deltas, D1 query counters, DO usage, container usage). The
+        // snapshot is persisted TOGETHER with the built report before the
+        // push: a failure before that checkpoint restores it, while an
+        // ambiguous push keeps the checkpoint so the exact report replays.
+        let saved_baselines = self.capture_baselines();
         macro_rules! restore_baselines {
             () => {{
-                self.state = saved_state;
-                self.d1_queries = saved_d1_queries;
-                self.do_usage = saved_do_usage;
-                self.container_usage = saved_container_usage;
+                self.pending_report = None;
+                self.apply_baselines(saved_baselines.clone());
             }};
         }
         if let Some(index) = &self.alarm_index {
@@ -1951,15 +2222,28 @@ impl<T: ReportIo> Reporter<T> {
             restore_baselines!();
             return Err(format!("report too large ({} bytes)", bytes.len()));
         }
+        // Persist the candidate baselines and the exact report before the
+        // push so a crash after delivery (or a dropped acknowledgement)
+        // replays the same report instead of re-differencing already
+        // accepted counters into a new window.
+        self.last_tick_ms = Some(now_ms);
+        self.pending_report = Some(report_body.clone());
+        if let Err(e) = self.persist_state().await {
+            restore_baselines!();
+            return Err(e);
+        }
         match self.io.push(&report_body).await {
             Ok(()) => {
-                self.last_tick_ms = Some(now_ms);
+                self.pending_report = None;
+                if let Err(e) = self.persist_state().await {
+                    tracing::warn!(
+                        error = %e,
+                        "report state: acknowledged baseline persist failed; next checkpoint retries"
+                    );
+                }
                 Ok(report)
             }
-            Err(e) => {
-                restore_baselines!();
-                Err(e)
-            }
+            Err(e) => Err(e),
         }
     }
 }
@@ -3787,14 +4071,8 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         }
     }
 
-    /// A failed push must not lose the window: pod, D1-query and DO-usage
-    /// baselines all advance during the tick, so on push failure they are
-    /// restored and the next tick re-differences against the last
-    /// successfully reported counters (all three windows asserted here).
-    #[tokio::test]
-    async fn failed_push_keeps_counter_baselines_for_next_tick() {
-        let db = "b".repeat(26);
-        let desired: ComputeDesired = serde_json::from_value(serde_json::json!({
+    fn d1_do_desired(db: &str) -> ComputeDesired {
+        serde_json::from_value(serde_json::json!({
             "schemaVersion": 1,
             "cellId": "cell-001",
             "revision": 1,
@@ -3817,7 +4095,17 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                 }]
             }]
         }))
-        .unwrap();
+        .unwrap()
+    }
+
+    /// A failed push must not lose or duplicate the window: the report built
+    /// for tick 1 stays pending and is replayed unchanged on tick 2 before a
+    /// fresh report carries the next interval's deltas. Pod, D1-query and
+    /// DO-usage windows all add up once across the retry.
+    #[tokio::test]
+    async fn failed_push_replays_pending_report_then_continues() {
+        let db = "b".repeat(26);
+        let desired = d1_do_desired(&db);
         let assignments = d1_assignments();
         let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let fail_push = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
@@ -3835,29 +4123,39 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         assert!(reporter.tick(&desired, &assignments, 1_000).await.is_err());
         assert!(pushes.lock().unwrap().is_empty());
 
-        // Tick 2: counters at 160, push succeeds. Every delta must cover
-        // BOTH windows (160 from the restored no-baseline state), not
-        // just the 60 since the failed tick.
+        // Tick 2: counters at 160. The pending tick-1 report replays first
+        // (still at sampledAtMs=1_000 with value 100), then the fresh report
+        // carries the 60 counted since that baseline.
         *counters.lock().unwrap() = [160, 160, 160];
         reporter.tick(&desired, &assignments, 2_000).await.unwrap();
         {
             let guard = pushes.lock().unwrap();
-            assert_eq!(guard.len(), 1);
-            let report = &guard[0];
-            let worker = report.pods[0]
+            assert_eq!(guard.len(), 2);
+            let first = &guard[0];
+            assert_eq!(first.sampled_at_ms, 1_000);
+            assert_eq!(
+                first.pods[0]
+                    .workers
+                    .iter()
+                    .find(|w| w.worker_id == "worker-a")
+                    .unwrap()
+                    .requests,
+                100,
+                "replayed report keeps the original window value"
+            );
+            let second = &guard[1];
+            assert_eq!(second.sampled_at_ms, 2_000);
+            let worker = second.pods[0]
                 .workers
                 .iter()
                 .find(|w| w.worker_id == "worker-a")
                 .expect("worker-a pod report");
-            assert_eq!(
-                worker.requests, 160,
-                "pod delta must cover the failed window"
-            );
-            let resources = report.resources.as_ref().unwrap();
+            assert_eq!(worker.requests, 60, "fresh delta since the pending report");
+            let resources = second.resources.as_ref().unwrap();
             assert_eq!(
                 resources.d1[&db].queries.as_ref().unwrap().reads,
-                160,
-                "D1 delta must cover the failed window"
+                60,
+                "D1 delta since the pending report"
             );
             assert_eq!(
                 resources.durable_objects["worker-a"]["Counter"]
@@ -3865,8 +4163,8 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                     .as_ref()
                     .unwrap()
                     .rows_read,
-                160,
-                "DO usage delta must cover the failed window"
+                60,
+                "DO usage delta since the pending report"
             );
         }
 
@@ -3874,7 +4172,8 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
         *counters.lock().unwrap() = [200, 200, 200];
         reporter.tick(&desired, &assignments, 3_000).await.unwrap();
         let guard = pushes.lock().unwrap();
-        let report = &guard[1];
+        assert_eq!(guard.len(), 3);
+        let report = &guard[2];
         let worker = report.pods[0]
             .workers
             .iter()
@@ -3891,6 +4190,509 @@ of_tenant_memory_rss_bytes{{tenant_id="team"}} 1024
                 .rows_read,
             40
         );
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum PlaneOutcome {
+        Store,
+        StoreThenDropAck,
+    }
+
+    #[derive(Default)]
+    struct FakePlane {
+        reports: BTreeMap<(String, i64), CellReport>,
+        pushes: usize,
+        duplicates: usize,
+    }
+
+    impl FakePlane {
+        fn tenant_cpu_seconds(&self, tenant_id: &str) -> f64 {
+            self.reports
+                .values()
+                .flat_map(|report| report.pods.iter())
+                .flat_map(|pod| pod.tenants.iter())
+                .filter(|tenant| tenant.tenant_id == tenant_id)
+                .map(|tenant| tenant.cpu_seconds)
+                .sum()
+        }
+    }
+
+    /// One pod's cumulative tenant CPU counter and process start time.
+    #[derive(Clone)]
+    struct CounterIo {
+        counters: std::sync::Arc<std::sync::Mutex<BTreeMap<String, (f64, f64)>>>,
+        plane: std::sync::Arc<std::sync::Mutex<FakePlane>>,
+        script: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<PlaneOutcome>>>,
+    }
+
+    impl CounterIo {
+        fn new(
+            initial: &[(&str, f64, f64)],
+        ) -> (
+            Self,
+            std::sync::Arc<std::sync::Mutex<BTreeMap<String, (f64, f64)>>>,
+            std::sync::Arc<std::sync::Mutex<FakePlane>>,
+            std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<PlaneOutcome>>>,
+        ) {
+            let counters = std::sync::Arc::new(std::sync::Mutex::new(
+                initial
+                    .iter()
+                    .map(|(pod, start, cpu)| ((*pod).to_string(), (*start, *cpu)))
+                    .collect(),
+            ));
+            let plane = std::sync::Arc::new(std::sync::Mutex::new(FakePlane::default()));
+            let script =
+                std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new()));
+            (
+                Self {
+                    counters: counters.clone(),
+                    plane: plane.clone(),
+                    script: script.clone(),
+                },
+                counters,
+                plane,
+                script,
+            )
+        }
+
+        fn for_restart(&self) -> Self {
+            Self {
+                counters: self.counters.clone(),
+                plane: self.plane.clone(),
+                script: self.script.clone(),
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ReportIo for CounterIo {
+        async fn scrape(&self, pod_id: &str) -> Result<String, String> {
+            let counters = self.counters.lock().unwrap();
+            let (start, cpu) = counters.get(pod_id).copied().unwrap_or((1000.0, 0.05));
+            Ok(format!(
+                "process_start_time_seconds {start}\n\
+                 of_tenant_cpu_seconds_total{{tenant_id=\"team\"}} {cpu}\n"
+            ))
+        }
+        async fn instances(&self, _: &str, _: &InstanceTarget) -> Result<InstancesView, String> {
+            Err("unused".into())
+        }
+        async fn stats(
+            &self,
+            _: &[String],
+            _: &[String],
+            _: &[String],
+        ) -> Result<StatsPayload, String> {
+            Err("unused".into())
+        }
+        async fn push(&self, report: &CellReport) -> Result<(), String> {
+            let outcome = self
+                .script
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(PlaneOutcome::Store);
+            let mut plane = self.plane.lock().unwrap();
+            plane.pushes += 1;
+            let key = (report.cell_id.clone(), report.sampled_at_ms);
+            if plane.reports.contains_key(&key) {
+                plane.duplicates += 1;
+            } else {
+                plane.reports.insert(key, report.clone());
+            }
+            if matches!(outcome, PlaneOutcome::StoreThenDropAck) {
+                return Err("acknowledgement lost".into());
+            }
+            Ok(())
+        }
+    }
+
+    fn team_desired(worker_ids: &[&str]) -> ComputeDesired {
+        let workers: Vec<serde_json::Value> = worker_ids
+            .iter()
+            .map(|id| {
+                serde_json::json!({
+                    "workerId": id,
+                    "name": id,
+                    "activeVersion": {
+                        "versionId": "v", "artifactDigest": "a".repeat(64),
+                        "compatibilityDate": "2024-09-25", "compatibilityFlags": []
+                    },
+                    "bindings": [],
+                    "routes": [], "crons": [], "quotas": {
+                        "cpuMs":50,"memoryMb":128,"outboundConnections":16,"subrequests":50
+                    }
+                })
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "cellId": "cell-001",
+            "revision": 1,
+            "tenants": [{"tenantId": "team", "workers": workers}]
+        }))
+        .unwrap()
+    }
+
+    fn team_assignments(pods: &[(&str, &str)]) -> BTreeMap<String, PodAssignment> {
+        pods.iter()
+            .map(|(pod_id, worker_id)| {
+                (
+                    (*pod_id).to_string(),
+                    PodAssignment {
+                        pod_id: (*pod_id).into(),
+                        revision: 1,
+                        payload_digest: "a".repeat(64),
+                        envelope_digest: String::new(),
+                        generated_at: String::new(),
+                        workers: vec![crate::assign::AssignedWorker {
+                            tenant_id: "team".into(),
+                            worker_id: (*worker_id).into(),
+                        }],
+                    },
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn controller_restart_preserves_pod_baseline_and_team_total() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = report_state_path(tmp.path());
+        let desired = team_desired(&["worker-a"]);
+        let assignments = team_assignments(&[("pod-0", "worker-a")]);
+        let (io, counters, plane, _) = CounterIo::new(&[("pod-0", 1000.0, 10.0)]);
+
+        let mut first = Reporter::new(io.clone(), "cell-001").with_state_file(&state_path);
+        first.tick(&desired, &assignments, 1_060_000).await.unwrap();
+        {
+            let plane = plane.lock().unwrap();
+            assert_eq!(plane.tenant_cpu_seconds("team"), 10.0);
+            let report = plane.reports.values().next().unwrap();
+            let pod = &report.pods[0];
+            assert_eq!(pod.boot_id, "1000:pod-0");
+            assert!(pod.first_sample);
+            assert_eq!(pod.tenants[0].cpu_seconds, 10.0);
+        }
+
+        // Controller-only restart while the host keeps running: the same
+        // boot returns the next delta (6), not its cumulative lifetime (16).
+        counters
+            .lock()
+            .unwrap()
+            .insert("pod-0".into(), (1000.0, 16.0));
+        drop(first);
+        let mut restarted =
+            Reporter::new(io.for_restart(), "cell-001").with_state_file(&state_path);
+        restarted
+            .tick(&desired, &assignments, 1_090_000)
+            .await
+            .unwrap();
+        let plane = plane.lock().unwrap();
+        let report = plane
+            .reports
+            .get(&("cell-001".to_string(), 1_090_000))
+            .unwrap();
+        let pod = &report.pods[0];
+        assert_eq!(pod.boot_id, "1000:pod-0");
+        assert!(!pod.first_sample);
+        assert!(!pod.reset);
+        assert_eq!(pod.tenants[0].cpu_seconds, 6.0);
+        assert_eq!(
+            plane.tenant_cpu_seconds("team"),
+            16.0,
+            "restart matches uninterrupted 10 + 6 reporting"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "report checkpoint must stay private");
+        }
+    }
+
+    #[tokio::test]
+    async fn host_restart_with_new_boot_counts_fresh_cpu_once_across_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = report_state_path(tmp.path());
+        let desired = team_desired(&["worker-a"]);
+        let assignments = team_assignments(&[("pod-0", "worker-a")]);
+        let (io, counters, plane, _) = CounterIo::new(&[("pod-0", 1000.0, 10.0)]);
+        let mut first = Reporter::new(io.clone(), "cell-001").with_state_file(&state_path);
+        first.tick(&desired, &assignments, 1_060_000).await.unwrap();
+
+        // Real host restart: new process start/boot id, fresh counters.
+        counters
+            .lock()
+            .unwrap()
+            .insert("pod-0".into(), (2000.0, 3.0));
+        let mut restarted =
+            Reporter::new(io.for_restart(), "cell-001").with_state_file(&state_path);
+        restarted
+            .tick(&desired, &assignments, 1_090_000)
+            .await
+            .unwrap();
+        {
+            let plane = plane.lock().unwrap();
+            let report = plane
+                .reports
+                .get(&("cell-001".to_string(), 1_090_000))
+                .unwrap();
+            let pod = &report.pods[0];
+            assert_eq!(pod.boot_id, "2000:pod-0");
+            assert!(pod.reset);
+            assert!(!pod.first_sample);
+            assert_eq!(pod.tenants[0].cpu_seconds, 3.0);
+            assert_eq!(plane.tenant_cpu_seconds("team"), 13.0);
+        }
+
+        // Another controller restart on the new boot continues with deltas.
+        counters
+            .lock()
+            .unwrap()
+            .insert("pod-0".into(), (2000.0, 8.0));
+        drop(restarted);
+        let mut third = Reporter::new(io.for_restart(), "cell-001").with_state_file(&state_path);
+        third.tick(&desired, &assignments, 1_120_000).await.unwrap();
+        let plane = plane.lock().unwrap();
+        let report = plane
+            .reports
+            .get(&("cell-001".to_string(), 1_120_000))
+            .unwrap();
+        assert_eq!(report.pods[0].boot_id, "2000:pod-0");
+        assert_eq!(report.pods[0].tenants[0].cpu_seconds, 5.0);
+        assert_eq!(plane.tenant_cpu_seconds("team"), 18.0);
+        assert_eq!(plane.duplicates, 0);
+    }
+
+    #[tokio::test]
+    async fn controller_restart_continues_d1_and_do_usage_deltas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = report_state_path(tmp.path());
+        let db = "b".repeat(26);
+        let desired = d1_do_desired(&db);
+        let assignments = d1_assignments();
+        let pushes = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let counters = std::sync::Arc::new(std::sync::Mutex::new([100u64, 100, 100]));
+        let io = || FailOnceIo {
+            pushes: pushes.clone(),
+            fail_push: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            counters: counters.clone(),
+        };
+        let mut first = Reporter::new(io(), "cell-001").with_state_file(&state_path);
+        first.tick(&desired, &assignments, 1_000).await.unwrap();
+        *counters.lock().unwrap() = [160, 160, 160];
+        drop(first);
+
+        let mut restarted = Reporter::new(io(), "cell-001").with_state_file(&state_path);
+        restarted.tick(&desired, &assignments, 2_000).await.unwrap();
+        let guard = pushes.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        let report = &guard[1];
+        let worker = report.pods[0]
+            .workers
+            .iter()
+            .find(|w| w.worker_id == "worker-a")
+            .unwrap();
+        assert_eq!(
+            worker.requests, 60,
+            "pod delta since the persisted baseline"
+        );
+        let resources = report.resources.as_ref().unwrap();
+        assert_eq!(
+            resources.d1[&db].queries.as_ref().unwrap().reads,
+            60,
+            "D1 delta since the persisted baseline"
+        );
+        assert_eq!(
+            resources.durable_objects["worker-a"]["Counter"]
+                .usage
+                .as_ref()
+                .unwrap()
+                .rows_read,
+            60,
+            "DO delta since the persisted baseline"
+        );
+    }
+
+    #[tokio::test]
+    async fn corrupted_report_checkpoint_starts_fresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = report_state_path(tmp.path());
+        std::fs::write(&state_path, b"{not json").unwrap();
+        let desired = team_desired(&["worker-a"]);
+        let assignments = team_assignments(&[("pod-0", "worker-a")]);
+        let (io, _counters, plane, _) = CounterIo::new(&[("pod-0", 1000.0, 10.0)]);
+        let mut reporter = Reporter::new(io, "cell-001").with_state_file(&state_path);
+        reporter
+            .tick(&desired, &assignments, 1_060_000)
+            .await
+            .unwrap();
+        let plane = plane.lock().unwrap();
+        let report = plane
+            .reports
+            .get(&("cell-001".to_string(), 1_060_000))
+            .unwrap();
+        assert!(report.pods[0].first_sample);
+        assert_eq!(report.pods[0].tenants[0].cpu_seconds, 10.0);
+        drop(plane);
+        let rewritten: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(rewritten["v"], REPORT_STATE_VERSION);
+    }
+
+    #[tokio::test]
+    async fn dropped_acknowledgement_replays_same_report_without_double_count() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = report_state_path(tmp.path());
+        let desired = team_desired(&["worker-a"]);
+        let assignments = team_assignments(&[("pod-0", "worker-a")]);
+        let (io, counters, plane, script) = CounterIo::new(&[("pod-0", 1000.0, 10.0)]);
+        script
+            .lock()
+            .unwrap()
+            .push_back(PlaneOutcome::StoreThenDropAck);
+        let mut reporter = Reporter::new(io, "cell-001").with_state_file(&state_path);
+
+        // Tick 1: the plane stores the 10-second report but the response is
+        // lost, so the controller keeps it pending.
+        assert!(reporter
+            .tick(&desired, &assignments, 1_060_000)
+            .await
+            .is_err());
+        assert_eq!(plane.lock().unwrap().tenant_cpu_seconds("team"), 10.0);
+        assert_eq!(plane.lock().unwrap().reports.len(), 1);
+
+        // Tick 2: the identical report (same sampledAtMs) is replayed and
+        // deduplicated, then the fresh 6-second window is stored.
+        counters
+            .lock()
+            .unwrap()
+            .insert("pod-0".into(), (1000.0, 16.0));
+        reporter
+            .tick(&desired, &assignments, 1_090_000)
+            .await
+            .unwrap();
+        let plane = plane.lock().unwrap();
+        assert_eq!(plane.reports.len(), 2, "pending + fresh report");
+        assert_eq!(plane.pushes, 3, "original + replay + fresh");
+        assert_eq!(plane.duplicates, 1, "replay deduplicated by timestamp");
+        assert_eq!(plane.tenant_cpu_seconds("team"), 16.0);
+    }
+
+    #[tokio::test]
+    async fn crash_after_delivery_replays_pending_report_after_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = report_state_path(tmp.path());
+        let desired = team_desired(&["worker-a"]);
+        let assignments = team_assignments(&[("pod-10", "worker-a")]);
+        let (io, counters, plane, script) = CounterIo::new(&[("pod-10", 1000.0, 10.0)]);
+        script
+            .lock()
+            .unwrap()
+            .push_back(PlaneOutcome::StoreThenDropAck);
+        let mut first = Reporter::new(io.clone(), "cell-001").with_state_file(&state_path);
+        assert!(first.tick(&desired, &assignments, 1_060_000).await.is_err());
+
+        // Simulate a process crash right after delivery: the checkpoint on
+        // disk still holds the pending report and candidate baseline.
+        drop(first);
+        counters
+            .lock()
+            .unwrap()
+            .insert("pod-10".into(), (1000.0, 16.0));
+        script.lock().unwrap().clear();
+        let mut restarted =
+            Reporter::new(io.for_restart(), "cell-001").with_state_file(&state_path);
+        restarted
+            .tick(&desired, &assignments, 1_090_000)
+            .await
+            .unwrap();
+        let plane = plane.lock().unwrap();
+        assert_eq!(plane.pushes, 3, "original + duplicate replay + fresh");
+        assert_eq!(plane.duplicates, 1, "redelivered report deduplicated");
+        assert_eq!(plane.reports.len(), 2);
+        assert_eq!(plane.tenant_cpu_seconds("team"), 16.0);
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+        assert!(
+            !state.as_object().unwrap().contains_key("pendingReport"),
+            "committed state has no pending report: {state}"
+        );
+    }
+
+    #[tokio::test]
+    async fn independent_pods_with_same_tenant_keep_separate_baselines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_path = report_state_path(tmp.path());
+        let desired = team_desired(&["worker-a", "worker-b"]);
+        let assignments = team_assignments(&[("pod-0", "worker-a"), ("pod-1", "worker-b")]);
+        let (io, counters, plane, _) =
+            CounterIo::new(&[("pod-0", 1000.0, 10.0), ("pod-1", 5000.0, 20.0)]);
+        let mut first = Reporter::new(io.clone(), "cell-001").with_state_file(&state_path);
+        first.tick(&desired, &assignments, 1_060_000).await.unwrap();
+        assert_eq!(plane.lock().unwrap().tenant_cpu_seconds("team"), 30.0);
+
+        counters
+            .lock()
+            .unwrap()
+            .insert("pod-0".into(), (1000.0, 16.0));
+        counters
+            .lock()
+            .unwrap()
+            .insert("pod-1".into(), (5000.0, 25.0));
+        drop(first);
+        let mut restarted =
+            Reporter::new(io.for_restart(), "cell-001").with_state_file(&state_path);
+        restarted
+            .tick(&desired, &assignments, 1_090_000)
+            .await
+            .unwrap();
+        {
+            let plane = plane.lock().unwrap();
+            let report = plane
+                .reports
+                .get(&("cell-001".to_string(), 1_090_000))
+                .unwrap();
+            let by_pod: BTreeMap<&str, &PodReport> = report
+                .pods
+                .iter()
+                .map(|pod| (pod.pod_id.as_str(), pod))
+                .collect();
+            assert_eq!(by_pod["pod-0"].tenants[0].cpu_seconds, 6.0);
+            assert_eq!(by_pod["pod-1"].tenants[0].cpu_seconds, 5.0);
+            assert_eq!(by_pod["pod-0"].boot_id, "1000:pod-0");
+            assert_eq!(by_pod["pod-1"].boot_id, "5000:pod-1");
+            assert_eq!(plane.tenant_cpu_seconds("team"), 41.0);
+        }
+
+        // One host restarts while its sibling pod keeps its own baseline.
+        counters
+            .lock()
+            .unwrap()
+            .insert("pod-0".into(), (2000.0, 2.0));
+        counters
+            .lock()
+            .unwrap()
+            .insert("pod-1".into(), (5000.0, 30.0));
+        drop(restarted);
+        let mut third = Reporter::new(io.for_restart(), "cell-001").with_state_file(&state_path);
+        third.tick(&desired, &assignments, 1_120_000).await.unwrap();
+        let plane = plane.lock().unwrap();
+        let report = plane
+            .reports
+            .get(&("cell-001".to_string(), 1_120_000))
+            .unwrap();
+        let by_pod: BTreeMap<&str, &PodReport> = report
+            .pods
+            .iter()
+            .map(|pod| (pod.pod_id.as_str(), pod))
+            .collect();
+        assert!(by_pod["pod-0"].reset);
+        assert_eq!(by_pod["pod-0"].tenants[0].cpu_seconds, 2.0);
+        assert!(!by_pod["pod-1"].reset);
+        assert_eq!(by_pod["pod-1"].tenants[0].cpu_seconds, 5.0);
+        assert_eq!(plane.tenant_cpu_seconds("team"), 48.0);
     }
 
     #[tokio::test]

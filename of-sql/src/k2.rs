@@ -63,6 +63,13 @@ pub const RETENTION_MAX_MS: i64 = 2_592_000_000;
 pub const RETENTION_DEFAULT_MS: i64 = 604_800_000;
 /// Internal transaction budget (same as queue ops).
 pub const OP_BUDGET_MS: u64 = 5_000;
+/// Serialized consume-response budget of the generic cell-op transport.
+/// Record content crosses that channel hex-encoded; 2 MiB is large enough
+/// for every record accepted by `produce` (content + raw headers is capped
+/// at `RECORD_MAX_BYTES`, so the worst legal hex expansion is 2,000,000
+/// bytes) while staying well inside the control plane's 16 MiB ack body
+/// limit. Keep this aligned with the K2 read cap in cell-controller.
+pub const CONSUME_RESPONSE_MAX_BYTES: usize = 2 * 1024 * 1024;
 
 /// streamId shape = CF `^[0-9a-f]{32}$`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -117,6 +124,46 @@ pub struct ConsumeBatch {
     pub records: Vec<ConsumedRecord>,
 }
 
+/// Serialize one consume batch in the internal wire shape. Record content
+/// is hex on this channel; the control plane translates it to the public
+/// base64 shape after the op completes.
+pub(crate) fn consume_response_json(batch: &ConsumeBatch) -> serde_json::Value {
+    let records: Vec<_> = batch
+        .records
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "seq": r.seq,
+                "timestampMs": r.timestamp_ms,
+                "content": hex::encode(&r.content),
+                "headers": serde_json::from_str::<serde_json::Value>(&r.headers)
+                    .unwrap_or_else(|_| serde_json::json!({})),
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "success": true,
+        "batch": {
+            "batchId": batch.batch_id,
+            "leasedUntilMs": batch.leased_until_ms,
+            "records": records,
+        }
+    })
+}
+
+/// Private consume result: an oversized first record is still leased so its
+/// batch id can be returned for explicit ack/nack recovery, but the lease
+/// itself commits as data rather than being rolled back with the error.
+enum ConsumeSelection {
+    Batch(ConsumeBatch),
+    Oversized {
+        batch_id: String,
+        leased_until_ms: i64,
+        seq: i64,
+        encoded_bytes: usize,
+    },
+}
+
 #[derive(Debug, Error)]
 pub enum K2Error {
     /// 10204-class invalid request (400).
@@ -137,6 +184,19 @@ pub enum K2Error {
     /// Batch > 5MB, > 10k records, or record > 1MB (413).
     #[error("k2 payload too large")]
     TooLarge,
+    /// One leased record cannot fit the serialized consume-response budget.
+    /// The batch id is deliberately part of the error: acking skips the
+    /// unreadable record, while nacking returns it to the pending set.
+    #[error(
+        "k2 record seq {seq} is too large for the consume response transport ({encoded_bytes} encoded bytes > {limit}); batch {batch_id} is leased until {leased_until_ms}; ack the batch to skip the record, or nack it to leave it pending"
+    )]
+    ConsumeTooLarge {
+        seq: i64,
+        batch_id: String,
+        leased_until_ms: i64,
+        encoded_bytes: usize,
+        limit: usize,
+    },
     #[error("k2 backend unavailable: {reason}")]
     Unavailable { retryable: bool, reason: String },
     /// Writer fenced (lease lost at the persistence layer).
@@ -156,7 +216,7 @@ impl K2Error {
             Self::Conflict(_) => "OF_K2_CONFLICT",
             Self::SlotsFull => "OF_K2_SLOTS_FULL",
             Self::LeaseLost => "OF_K2_LEASE_LOST",
-            Self::TooLarge => "OF_K2_TOO_LARGE",
+            Self::TooLarge | Self::ConsumeTooLarge { .. } => "OF_K2_TOO_LARGE",
             Self::Unavailable { .. } => "OF_UNAVAILABLE",
             Self::Fenced(_) => "OF_FENCED",
             Self::Dropped => "OF_K2_DROPPED",
@@ -170,7 +230,7 @@ impl K2Error {
             Self::Conflict(_) => S::UNPROCESSABLE_ENTITY,
             Self::SlotsFull => S::TOO_MANY_REQUESTS,
             Self::LeaseLost => S::CONFLICT,
-            Self::TooLarge => S::PAYLOAD_TOO_LARGE,
+            Self::TooLarge | Self::ConsumeTooLarge { .. } => S::PAYLOAD_TOO_LARGE,
             Self::Unavailable { .. } | Self::Fenced(_) => S::SERVICE_UNAVAILABLE,
             Self::Dropped => S::GONE,
         }
@@ -380,6 +440,52 @@ fn gen_id() -> String {
         .as_nanos() as u64;
     let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("{nanos:016x}{:04x}{seq:012x}", std::process::id() & 0xffff)
+}
+
+/// Exact serialized length of one record in [`consume_response_json`]. The
+/// hex alphabet never needs JSON escaping; headers are already JSON but are
+/// canonicalized because the output parser drops whitespace and falls back
+/// to `{}` for malformed legacy rows.
+fn consume_record_wire_len(r: &ConsumedRecord) -> usize {
+    let headers_len = serde_json::from_str::<serde_json::Value>(&r.headers)
+        .map(|v| v.to_string().len())
+        .unwrap_or(2);
+    "{\"seq\":"
+        .len()
+        .saturating_add(r.seq.to_string().len())
+        .saturating_add(",\"timestampMs\":".len())
+        .saturating_add(r.timestamp_ms.to_string().len())
+        .saturating_add(",\"content\":".len())
+        .saturating_add(2)
+        .saturating_add(r.content.len().saturating_mul(2))
+        .saturating_add(",\"headers\":".len())
+        .saturating_add(headers_len)
+        .saturating_add("}".len())
+}
+
+/// Length of the successful consume envelope with an empty records array.
+fn consume_envelope_wire_len(batch_id_len: usize, leased_until_ms: i64) -> usize {
+    "{\"success\":true,\"batch\":{\"batchId\":\""
+        .len()
+        .saturating_add(batch_id_len)
+        .saturating_add("\",\"leasedUntilMs\":".len())
+        .saturating_add(leased_until_ms.to_string().len())
+        .saturating_add(",\"records\":[]}}".len())
+}
+
+fn consume_response_wire_len(
+    batch_id_len: usize,
+    leased_until_ms: i64,
+    records: &[ConsumedRecord],
+) -> usize {
+    let mut len = consume_envelope_wire_len(batch_id_len, leased_until_ms);
+    for (i, r) in records.iter().enumerate() {
+        len = len.saturating_add(consume_record_wire_len(r));
+        if i > 0 {
+            len = len.saturating_add(1);
+        }
+    }
+    len
 }
 
 /// Run one `exec_internal` transaction on a blocking thread (same contract as
@@ -726,7 +832,10 @@ impl SqliteK2Backend {
     }
 
     /// CF `/consume`: lease a batch to `worker_id`. Holder re-consume replays
-    /// the same batch and refreshes the lease (CF recovery semantics).
+    /// the same batch and refreshes the lease (CF recovery semantics). Fresh
+    /// batches are trimmed to the serialized cell-op response budget before
+    /// the lease is written, so a multi-record batch can never become an
+    /// acknowledgeable-in-name-only empty result upstream.
     pub async fn consume(
         &self,
         stream: &StreamId,
@@ -746,7 +855,7 @@ impl SqliteK2Backend {
         let engine = self.engine(stream).await?;
         let ctx = self.ctx(&engine);
         let now = self.clock.now_ms() as i64;
-        run_internal(engine, ctx, move |tx| {
+        let selection = run_internal(engine, ctx, move |tx| {
             ensure_k2_db(tx)?;
             let start_seq: i64 = tx
                 .query_row(
@@ -772,7 +881,12 @@ impl SqliteK2Backend {
             )
             .map_err(EngineError::Sqlite)?;
 
-            // Holder replay: same batch, refreshed lease (CF).
+            // Holder replay: same batch, refreshed lease (CF). A legacy or
+            // otherwise unreadable batch is different: renewing it would
+            // hide the recovery path forever. A one-record batch stays
+            // leased at its existing deadline so the error can name a valid
+            // batch id; an oversized multi-record batch is released whole
+            // and re-selected below at a size the transport can carry.
             let held: Option<(String, i64)> = tx
                 .query_row(
                     "SELECT batch_id, leased_until_ms FROM _of_k2_leases WHERE sub_id=?1 AND worker_id=?2",
@@ -781,28 +895,41 @@ impl SqliteK2Backend {
                 )
                 .optional()
                 .map_err(EngineError::Sqlite)?;
-            if let Some((batch_id, _)) = held {
+            if let Some((batch_id, leased_until)) = held {
                 let records = read_batch(tx, &sub, &batch_id)?;
                 if !records.is_empty() {
-                    let until = now + lease_ms;
-                    tx.execute(
-                        "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE sub_id=?2 AND batch_id=?3",
-                        params![until, sub, batch_id],
-                    )
-                    .map_err(EngineError::Sqlite)?;
-                    return Ok(ConsumeBatch {
-                        batch_id: Some(batch_id),
-                        leased_until_ms: Some(until),
-                        records,
-                    });
+                    let renewed_until = now + lease_ms;
+                    let encoded_bytes =
+                        consume_response_wire_len(batch_id.len(), renewed_until, &records);
+                    if encoded_bytes <= CONSUME_RESPONSE_MAX_BYTES {
+                        tx.execute(
+                            "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE sub_id=?2 AND batch_id=?3",
+                            params![renewed_until, sub, batch_id],
+                        )
+                        .map_err(EngineError::Sqlite)?;
+                        return Ok(ConsumeSelection::Batch(ConsumeBatch {
+                            batch_id: Some(batch_id),
+                            leased_until_ms: Some(renewed_until),
+                            records,
+                        }));
+                    }
+                    if records.len() == 1 {
+                        return Ok(ConsumeSelection::Oversized {
+                            batch_id,
+                            leased_until_ms: leased_until,
+                            seq: records[0].seq,
+                            encoded_bytes,
+                        });
+                    }
                 }
 
-                // read_batch joins coverage to records, so an empty replay means
-                // no coverage row in this batch has a surviving record. A TTL
-                // sweep can remove those records while the lease is still live;
-                // renewing the lease here would pin the holder to an empty batch
-                // and hide newer records. Release the dead coverage and lease in
-                // this transaction, then fall through to ordinary selection.
+                // Release the held batch whole and fall through to ordinary
+                // selection. Either it is an oversized multi-record batch, or
+                // the replay is empty: read_batch joins coverage to records, so
+                // an empty replay means no coverage row in this batch has a
+                // surviving record. A TTL sweep can remove those records while
+                // the lease is still live; renewing the lease here would pin
+                // the holder to an empty batch and hide newer records.
                 tx.execute(
                     "DELETE FROM _of_k2_dlv WHERE sub_id=?1 AND batch_id=?2",
                     params![sub, batch_id],
@@ -841,57 +968,96 @@ impl SqliteK2Backend {
 
             // Earliest records at/after the subscription start with no
             // coverage row FOR THIS SUBSCRIPTION (another subscription's
-            // lease/ack of the same seq does not hide it here).
-            let mut st = tx
-                .prepare(
-                    "SELECT r.seq, r.ts_ms, r.content, r.headers FROM _of_k2_records r \
+            // lease/ack of the same seq does not hide it here). Rows are
+            // accumulated only while their exact serialized response fits;
+            // iteration stops at the first row that crosses the budget, so
+            // the raw bytes of a huge tail are never materialized.
+            let until = now + lease_ms;
+            // Generate the id before sizing so the exact id length is the
+            // length being budgeted; an empty result merely leaves the id
+            // unused, which is harmless because ids do not need to be dense.
+            let batch_id = gen_id();
+            let mut encoded_len = consume_envelope_wire_len(batch_id.len(), until);
+            let (pending, oversized_first) = {
+                let mut st = tx
+                    .prepare(
+                        "SELECT r.seq, r.ts_ms, r.content, r.headers FROM _of_k2_records r \
                      WHERE r.seq >= ?1 AND r.ts_ms >= ?3 \
                      AND NOT EXISTS(SELECT 1 FROM _of_k2_dlv d WHERE d.sub_id = ?4 AND d.seq = r.seq) \
                      ORDER BY r.seq LIMIT ?2",
-                )
-                .map_err(EngineError::Sqlite)?;
-            let pending: Vec<ConsumedRecord> = st
-                .query_map(params![start_seq, max_records as i64, cutoff, sub], |r| {
-                    Ok(ConsumedRecord {
-                        seq: r.get(0)?,
-                        timestamp_ms: r.get(1)?,
-                        content: r.get(2)?,
-                        headers: r.get(3)?,
+                    )
+                    .map_err(EngineError::Sqlite)?;
+                let rows = st
+                    .query_map(params![start_seq, max_records as i64, cutoff, sub], |r| {
+                        Ok(ConsumedRecord {
+                            seq: r.get(0)?,
+                            timestamp_ms: r.get(1)?,
+                            content: r.get(2)?,
+                            headers: r.get(3)?,
+                        })
                     })
-                })
-                .map_err(EngineError::Sqlite)?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(EngineError::Sqlite)?;
+                    .map_err(EngineError::Sqlite)?;
+                let mut pending = Vec::new();
+                let mut oversized_first = None;
+                for row in rows {
+                    let record = row.map_err(EngineError::Sqlite)?;
+                    let comma = usize::from(!pending.is_empty());
+                    let next_len = encoded_len
+                        .saturating_add(consume_record_wire_len(&record))
+                        .saturating_add(comma);
+                    if next_len > CONSUME_RESPONSE_MAX_BYTES {
+                        if pending.is_empty() {
+                            oversized_first = Some((record, next_len));
+                        }
+                        break;
+                    }
+                    encoded_len = next_len;
+                    pending.push(record);
+                }
+                (pending, oversized_first)
+            };
+
+            if let Some((first, encoded_bytes)) = oversized_first {
+                let seq = first.seq;
+                let batch_id = gen_id();
+                insert_lease(tx, &sub, &worker, &batch_id, until, &[first])?;
+                return Ok(ConsumeSelection::Oversized {
+                    batch_id,
+                    leased_until_ms: until,
+                    seq,
+                    encoded_bytes,
+                });
+            }
             if pending.is_empty() {
-                return Ok(ConsumeBatch {
+                return Ok(ConsumeSelection::Batch(ConsumeBatch {
                     batch_id: None,
                     leased_until_ms: None,
                     records: Vec::new(),
-                });
+                }));
             }
-            let batch_id = gen_id();
-            let until = now + lease_ms;
-            tx.execute(
-                "INSERT INTO _of_k2_leases(batch_id,sub_id,worker_id,leased_until_ms) VALUES(?1,?2,?3,?4)",
-                params![batch_id, sub, worker, until],
-            )
-            .map_err(EngineError::Sqlite)?;
-            {
-                let mut ins = tx
-                    .prepare("INSERT INTO _of_k2_dlv(sub_id,seq,batch_id) VALUES(?1,?2,?3)")
-                    .map_err(EngineError::Sqlite)?;
-                for r in &pending {
-                    ins.execute(params![sub, r.seq, batch_id])
-                        .map_err(EngineError::Sqlite)?;
-                }
-            }
-            Ok(ConsumeBatch {
+            insert_lease(tx, &sub, &worker, &batch_id, until, &pending)?;
+            Ok(ConsumeSelection::Batch(ConsumeBatch {
                 batch_id: Some(batch_id),
                 leased_until_ms: Some(until),
                 records: pending,
-            })
+            }))
         })
-        .await
+        .await?;
+        match selection {
+            ConsumeSelection::Batch(batch) => Ok(batch),
+            ConsumeSelection::Oversized {
+                batch_id,
+                leased_until_ms,
+                seq,
+                encoded_bytes,
+            } => Err(K2Error::ConsumeTooLarge {
+                seq,
+                batch_id,
+                leased_until_ms,
+                encoded_bytes,
+                limit: CONSUME_RESPONSE_MAX_BYTES,
+            }),
+        }
     }
 
     /// CF `/ack`: mark coverage acked + release the lease. Idempotent —
@@ -1256,6 +1422,31 @@ pub fn spawn_k2_reaper(registry: Arc<EngineRegistry>) -> tokio::task::JoinHandle
     K2Reaper::new(SqliteK2Backend::new(registry.clone()), registry).spawn()
 }
 
+/// Insert one lease and its per-subscription coverage rows atomically (the
+/// caller's transaction is what makes the pair atomic).
+fn insert_lease(
+    tx: &rusqlite::Transaction<'_>,
+    sub_id: &str,
+    worker_id: &str,
+    batch_id: &str,
+    leased_until_ms: i64,
+    records: &[ConsumedRecord],
+) -> Result<(), EngineError> {
+    tx.execute(
+        "INSERT INTO _of_k2_leases(batch_id,sub_id,worker_id,leased_until_ms) VALUES(?1,?2,?3,?4)",
+        params![batch_id, sub_id, worker_id, leased_until_ms],
+    )
+    .map_err(EngineError::Sqlite)?;
+    let mut ins = tx
+        .prepare("INSERT INTO _of_k2_dlv(sub_id,seq,batch_id) VALUES(?1,?2,?3)")
+        .map_err(EngineError::Sqlite)?;
+    for r in records {
+        ins.execute(params![sub_id, r.seq, batch_id])
+            .map_err(EngineError::Sqlite)?;
+    }
+    Ok(())
+}
+
 /// Read the records pinned by a live batch of one subscription (join
 /// coverage → record, scoped by subscription).
 fn read_batch(
@@ -1308,6 +1499,344 @@ mod tests {
             content: b.to_vec(),
             headers: "{}".into(),
         }
+    }
+
+    fn json_object_headers_of_len(len: usize) -> String {
+        if len == 2 {
+            return "{}".into();
+        }
+        assert!(len >= 8);
+        format!("{{\"k\":\"{}\"}}", "x".repeat(len - 8))
+    }
+
+    fn boundary_record(target_wire_len: usize, seq: i64) -> ConsumedRecord {
+        let leased_until_ms = 1_700_000_300_000;
+        for headers_len in std::iter::once(2).chain(8..256) {
+            let headers = json_object_headers_of_len(headers_len);
+            let mut record = ConsumedRecord {
+                seq,
+                timestamp_ms: 1_700_000_000_000,
+                content: Vec::new(),
+                headers,
+            };
+            let fixed = consume_envelope_wire_len(32, leased_until_ms)
+                .saturating_add(consume_record_wire_len(&record));
+            if target_wire_len >= fixed && (target_wire_len - fixed) % 2 == 0 {
+                record.content = vec![b'x'; (target_wire_len - fixed) / 2];
+                assert_eq!(
+                    consume_response_wire_len(32, leased_until_ms, std::slice::from_ref(&record)),
+                    target_wire_len
+                );
+                return record;
+            }
+        }
+        panic!("no exact boundary record shape for {target_wire_len}");
+    }
+
+    fn inject_record(tmp: &TempDir, stream: &StreamId, record: &ConsumedRecord) {
+        let db_root = crate::paths::k2_root_for(&tmp.path().join("dbs"));
+        let db_file = crate::paths::derive_db_file(&db_root, stream.as_str()).unwrap();
+        let conn = rusqlite::Connection::open(db_file).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        assert_eq!(now.to_string().len(), 13);
+        conn.execute(
+            "INSERT INTO _of_k2_records(ts_ms,content,headers) VALUES(?1,?2,?3)",
+            params![now, record.content.clone(), record.headers],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn consume_wire_len_matches_serialized_json() {
+        let batch_id = "b".repeat(32);
+        let leased_until_ms = 1_700_000_300_000;
+        for headers in ["{}", r#"{ "a" : "b" }"#, "not-json"] {
+            let records = vec![
+                ConsumedRecord {
+                    seq: 1,
+                    timestamp_ms: 1_700_000_000_000,
+                    content: b"abc".to_vec(),
+                    headers: headers.to_string(),
+                },
+                ConsumedRecord {
+                    seq: 20,
+                    timestamp_ms: 1_700_000_000_001,
+                    content: Vec::new(),
+                    headers: "{}".into(),
+                },
+            ];
+            let batch = ConsumeBatch {
+                batch_id: Some(batch_id.clone()),
+                leased_until_ms: Some(leased_until_ms),
+                records: records.clone(),
+            };
+            let actual = consume_response_json(&batch).to_string().len();
+            assert_eq!(
+                actual,
+                consume_response_wire_len(batch_id.len(), leased_until_ms, &records),
+                "headers {headers:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn consume_trims_multi_record_batch_to_wire_budget() {
+        let (_t, b) = backend();
+        let s = sid();
+        let content = vec![b'x'; 600_000];
+        b.produce(&s, &[rec(&content), rec(&content), rec(&content)])
+            .await
+            .unwrap();
+        let sub = b.create_subscription(&s, "c", "earliest").await.unwrap();
+
+        let first = b.consume(&s, &sub.id, "w", 3).await.unwrap();
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].seq, 1);
+        let first_len = consume_response_wire_len(
+            first.batch_id.as_deref().unwrap().len(),
+            first.leased_until_ms.unwrap(),
+            &first.records,
+        );
+        assert!(first_len <= CONSUME_RESPONSE_MAX_BYTES);
+
+        b.ack(&s, &sub.id, first.batch_id.as_deref().unwrap())
+            .await
+            .unwrap();
+        let second = b.consume(&s, &sub.id, "w", 3).await.unwrap();
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].seq, 2);
+    }
+
+    #[tokio::test]
+    async fn consume_delivers_maximum_legal_single_record_within_wire_budget() {
+        let (_t, b) = backend();
+        let s = sid();
+        let content = vec![b'x'; RECORD_MAX_BYTES - 2];
+        b.produce(&s, &[rec(&content)]).await.unwrap();
+        let sub = b.create_subscription(&s, "c", "earliest").await.unwrap();
+        let batch = b.consume(&s, &sub.id, "w", 1).await.unwrap();
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.records[0].content.len(), RECORD_MAX_BYTES - 2);
+        let encoded = consume_response_wire_len(
+            batch.batch_id.as_deref().unwrap().len(),
+            batch.leased_until_ms.unwrap(),
+            &batch.records,
+        );
+        assert!(
+            encoded <= CONSUME_RESPONSE_MAX_BYTES,
+            "maximum legal record must fit the cell transport: {encoded}"
+        );
+    }
+
+    #[tokio::test]
+    async fn consume_response_boundary_exact_fit_then_one_byte_over() {
+        let tmp = TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let b = SqliteK2Backend::new(reg);
+        let s = sid();
+        b.configure(&s, "orders", RETENTION_DEFAULT_MS)
+            .await
+            .unwrap();
+        let exact = boundary_record(CONSUME_RESPONSE_MAX_BYTES, 1);
+        let over = boundary_record(CONSUME_RESPONSE_MAX_BYTES + 1, 2);
+        inject_record(&tmp, &s, &exact);
+        inject_record(&tmp, &s, &over);
+        let sub = b.create_subscription(&s, "c", "earliest").await.unwrap();
+
+        let batch = b.consume(&s, &sub.id, "w", 2).await.unwrap();
+        assert_eq!(batch.records.len(), 1);
+        assert_eq!(batch.records[0].seq, 1);
+        assert_eq!(
+            consume_response_json(&batch).to_string().len(),
+            CONSUME_RESPONSE_MAX_BYTES,
+            "an exact-fit encoded response must be delivered"
+        );
+        b.ack(&s, &sub.id, batch.batch_id.as_deref().unwrap())
+            .await
+            .unwrap();
+
+        let err = b.consume(&s, &sub.id, "w", 1).await.unwrap_err();
+        match err {
+            K2Error::ConsumeTooLarge {
+                seq,
+                encoded_bytes,
+                limit,
+                ..
+            } => {
+                assert_eq!(seq, 2);
+                assert_eq!(encoded_bytes, limit + 1);
+            }
+            other => panic!("expected ConsumeTooLarge, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_legacy_multi_record_batch_is_released_and_trimmed() {
+        let tmp = TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let b = SqliteK2Backend::new(reg);
+        let s = sid();
+        b.configure(&s, "orders", RETENTION_DEFAULT_MS)
+            .await
+            .unwrap();
+        let content = vec![b'x'; 600_000];
+        for seq in [1, 2] {
+            inject_record(
+                &tmp,
+                &s,
+                &ConsumedRecord {
+                    seq,
+                    timestamp_ms: 0,
+                    content: content.clone(),
+                    headers: "{}".into(),
+                },
+            );
+        }
+        let sub = b.create_subscription(&s, "c", "earliest").await.unwrap();
+
+        // Pre-fix cells could lease one batch larger than the transport can
+        // return. Replaying it must not renew that unreadable lease; the
+        // batch is released and the same records are leased again in a
+        // transport-sized prefix.
+        let legacy_batch = "1".repeat(32);
+        let db_root = crate::paths::k2_root_for(&tmp.path().join("dbs"));
+        let db_file = crate::paths::derive_db_file(&db_root, s.as_str()).unwrap();
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        conn.execute(
+            "INSERT INTO _of_k2_leases(batch_id,sub_id,worker_id,leased_until_ms) VALUES(?1,?2,'w',?3)",
+            params![legacy_batch, sub.id, now + LEASE_MS],
+        )
+        .unwrap();
+        for seq in [1, 2] {
+            conn.execute(
+                "INSERT INTO _of_k2_dlv(sub_id,seq,batch_id) VALUES(?1,?2,?3)",
+                params![sub.id, seq, legacy_batch],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let first = b.consume(&s, &sub.id, "w", 2).await.unwrap();
+        let first_id = first.batch_id.as_deref().unwrap();
+        assert_ne!(first_id, legacy_batch);
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].seq, 1);
+        assert!(
+            consume_response_wire_len(
+                first_id.len(),
+                first.leased_until_ms.unwrap(),
+                &first.records,
+            ) <= CONSUME_RESPONSE_MAX_BYTES
+        );
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        let legacy_rows: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM _of_k2_leases WHERE batch_id=?1) + (SELECT COUNT(*) FROM _of_k2_dlv WHERE batch_id=?1)",
+                params![legacy_batch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy_rows, 0,
+            "the unreadable legacy lease must be released"
+        );
+        drop(conn);
+
+        let replay = b.consume(&s, &sub.id, "w", 2).await.unwrap();
+        assert_eq!(replay.batch_id.as_deref(), Some(first_id));
+        assert_eq!(replay.records.len(), 1);
+        b.ack(&s, &sub.id, first_id).await.unwrap();
+        let second = b.consume(&s, &sub.id, "w", 2).await.unwrap();
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].seq, 2);
+    }
+
+    #[tokio::test]
+    async fn oversized_single_record_error_preserves_ack_nack_recovery() {
+        let tmp = TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let start_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let clock = Arc::new(crate::clock::TestClock::new(start_ms));
+        let b = SqliteK2Backend::new(reg).with_clock(clock.clone());
+        let s = sid();
+        b.configure(&s, "orders", RETENTION_DEFAULT_MS)
+            .await
+            .unwrap();
+        // Corrupt/legacy rows can exceed the produce invariant. Inject one
+        // directly so the defensive single-record recovery path is exercised
+        // even though current produce validation cannot create it.
+        let db_root = crate::paths::k2_root_for(&tmp.path().join("dbs"));
+        let db_file = crate::paths::derive_db_file(&db_root, s.as_str()).unwrap();
+        let conn = rusqlite::Connection::open(db_file).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        conn.execute(
+            "INSERT INTO _of_k2_records(ts_ms,content,headers) VALUES(?1,?2,'{}')",
+            params![now, vec![b'x'; RECORD_MAX_BYTES + 100_000]],
+        )
+        .unwrap();
+        drop(conn);
+        let sub = b.create_subscription(&s, "c", "earliest").await.unwrap();
+
+        let first = b.consume(&s, &sub.id, "w", 1).await.unwrap_err();
+        let (first_batch, first_until) = match &first {
+            K2Error::ConsumeTooLarge {
+                batch_id,
+                leased_until_ms,
+                encoded_bytes,
+                limit,
+                ..
+            } => {
+                assert_eq!(batch_id.len(), 32);
+                assert!(*encoded_bytes > *limit);
+                assert!(first.to_string().contains("ack the batch"));
+                assert!(first.to_string().contains("nack it"));
+                (batch_id.clone(), *leased_until_ms)
+            }
+            other => panic!("expected ConsumeTooLarge, got {other:?}"),
+        };
+        clock.advance(1_000);
+        let retry = b.consume(&s, &sub.id, "w", 1).await.unwrap_err();
+        match &retry {
+            K2Error::ConsumeTooLarge {
+                batch_id,
+                leased_until_ms,
+                ..
+            } => {
+                assert_eq!(batch_id, &first_batch);
+                assert_eq!(
+                    *leased_until_ms, first_until,
+                    "retry renewed an unreadable lease"
+                );
+            }
+            other => panic!("expected ConsumeTooLarge retry, got {other:?}"),
+        }
+
+        // NACK re-pends the record; the next consume leases it again with a
+        // fresh batch id. ACK of that explicitly named batch is the operator's
+        // recovery path when skipping the unreadable record is intended.
+        b.nack(&s, &sub.id, &first_batch).await.unwrap();
+        let reloaded = b.consume(&s, &sub.id, "w", 1).await.unwrap_err();
+        let reloaded_batch = match &reloaded {
+            K2Error::ConsumeTooLarge { batch_id, .. } => batch_id.clone(),
+            other => panic!("expected ConsumeTooLarge after nack, got {other:?}"),
+        };
+        assert_ne!(reloaded_batch, first_batch);
+        b.ack(&s, &sub.id, &reloaded_batch).await.unwrap();
+        let empty = b.consume(&s, &sub.id, "w", 1).await.unwrap();
+        assert!(empty.batch_id.is_none() && empty.records.is_empty());
     }
 
     #[test]
