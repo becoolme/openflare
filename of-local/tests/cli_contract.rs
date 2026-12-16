@@ -1392,7 +1392,8 @@ fn plane_deploy_validates_before_provisioning_and_dry_run_is_read_only() {
     let stderr = text(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
     assert!(
-        stderr.contains("created this deploy: KV namespace 'cli-order-cache'"),
+        // Auto-provisioned names carry a `--<16 hex>` digest of worker+binding.
+        stderr.contains("created this deploy: KV namespace 'cli-order-cache--"),
         "later write failure did not identify created resources: {stderr}"
     );
     assert!(stderr.contains("retry the deploy to reuse"), "{stderr}");
