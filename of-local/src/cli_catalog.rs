@@ -62,6 +62,7 @@ const DESTRUCTIVE: &[&str] = &[
     "hostnames rm",
     "hyperdrive delete",
     "k2 delete",
+    "k2 unsubscribe",
     "kv bulk delete",
     "kv key delete",
     "kv namespace delete",
