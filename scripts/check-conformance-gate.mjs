@@ -58,8 +58,11 @@ function validateMaxAgeDays(value) {
   return days;
 }
 
+// The workflow-runs API has no completion timestamp. For a completed run,
+// updated_at is the last state change (its completion); a re-run refreshes
+// it, but a re-run that ends green is itself fresh evidence for that commit.
 function completionTime(run) {
-  for (const field of ["completed_at", "updated_at", "created_at"]) {
+  for (const field of ["updated_at", "run_started_at", "created_at"]) {
     const value = run?.[field];
     if (typeof value === "string" && value) {
       const ms = Date.parse(value);
@@ -214,12 +217,23 @@ export async function checkConformanceGate({
   if (typeof defaultBranch !== "string" || !defaultBranch) {
     fail("repository response did not include default_branch");
   }
-  const runsUrl =
-    `${base}/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/runs` +
-    "?status=completed&per_page=100";
-  const listing = await apiGet(runsUrl, token, fetchImpl);
+  // Query each qualifying set directly, filtered to green runs, so neither
+  // depends on falling inside one page of every completed (including failed)
+  // run: the exact release commit, then the newest default-branch runs.
+  const runsBase = `${base}/repos/${repo}/actions/workflows/${encodeURIComponent(workflow)}/runs`;
+  const runs = [];
+  for (const query of [
+    `head_sha=${sha}`,
+    `branch=${encodeURIComponent(defaultBranch)}`,
+  ]) {
+    const listing = await apiGet(`${runsBase}?${query}&status=success&per_page=100`, token, fetchImpl);
+    if (!Array.isArray(listing?.workflow_runs)) {
+      fail("workflow runs response did not contain a runs array");
+    }
+    runs.push(...listing.workflow_runs);
+  }
   const result = evaluateConformanceGate({
-    runs: listing?.workflow_runs,
+    runs,
     releaseSha: sha,
     defaultBranch,
     now,

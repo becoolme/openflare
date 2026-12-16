@@ -26,7 +26,7 @@ function workflowRun(overrides = {}) {
     conclusion: "success",
     head_sha: RELEASE_SHA,
     head_branch: "main",
-    completed_at: "2026-12-15T03:02:00Z",
+    updated_at: "2026-12-15T03:02:00Z",
     html_url: "https://github.com/becoolme/openflare/actions/runs/1001",
     ...overrides,
   };
@@ -65,7 +65,7 @@ function runScript(args, env) {
 }
 
 test("accepts a green run for the exact release commit regardless of age", () => {
-  const old = workflowRun({ completed_at: "2026-01-02T00:00:00Z" });
+  const old = workflowRun({ updated_at: "2026-01-02T00:00:00Z" });
   const result = evaluate([old]);
   assert.equal(result.ok, true);
   assert.equal(result.status, "exact");
@@ -79,7 +79,7 @@ test("accepts a recent green default-branch run as the fallback", () => {
       id: 2002,
       head_sha: OTHER_SHA,
       head_branch: "main",
-      completed_at: "2026-12-10T04:00:00Z",
+      updated_at: "2026-12-10T04:00:00Z",
       html_url: "https://github.com/becoolme/openflare/actions/runs/2002",
     }),
   ]);
@@ -89,8 +89,8 @@ test("accepts a recent green default-branch run as the fallback", () => {
 });
 
 test("prefers a matching release-commit run over a newer fallback run", () => {
-  const exact = workflowRun({ id: 1001, completed_at: "2026-12-01T00:00:00Z" });
-  const recent = workflowRun({ id: 3003, head_sha: OTHER_SHA, completed_at: "2026-12-16T00:00:00Z" });
+  const exact = workflowRun({ id: 1001, updated_at: "2026-12-01T00:00:00Z" });
+  const recent = workflowRun({ id: 3003, head_sha: OTHER_SHA, updated_at: "2026-12-16T00:00:00Z" });
   const result = evaluate([recent, exact]);
   assert.equal(result.status, "exact");
   assert.equal(result.run.id, 1001);
@@ -98,13 +98,13 @@ test("prefers a matching release-commit run over a newer fallback run", () => {
 
 test("rejects a stale default-branch run and green runs on other branches", () => {
   const stale = evaluate([
-    workflowRun({ head_sha: OTHER_SHA, completed_at: "2026-12-01T00:00:00Z" }),
+    workflowRun({ head_sha: OTHER_SHA, updated_at: "2026-12-01T00:00:00Z" }),
   ]);
   assert.equal(stale.ok, false);
   assert.match(stale.reason, /within the last 14 days/);
 
   const featureBranch = evaluate([
-    workflowRun({ head_sha: OTHER_SHA, head_branch: "feature/conformance", completed_at: "2026-12-15T00:00:00Z" }),
+    workflowRun({ head_sha: OTHER_SHA, head_branch: "feature/conformance", updated_at: "2026-12-15T00:00:00Z" }),
   ]);
   assert.equal(featureBranch.ok, false);
 });
@@ -114,10 +114,17 @@ test("rejects failed, cancelled, unfinished, untimestamped or future runs", () =
     workflowRun({ conclusion: "failure" }),
     workflowRun({ conclusion: "cancelled" }),
     workflowRun({ conclusion: null, status: "in_progress" }),
-    workflowRun({ completed_at: undefined, updated_at: undefined, created_at: undefined }),
+    workflowRun({ updated_at: undefined, run_started_at: undefined, created_at: undefined }),
+    // completed_at is a job field, not a workflow-run field; it must not count.
+    workflowRun({
+      updated_at: undefined,
+      run_started_at: undefined,
+      created_at: undefined,
+      completed_at: "2026-12-15T03:02:00Z",
+    }),
     workflowRun({
       head_sha: OTHER_SHA,
-      completed_at: new Date(NOW + 2 * 24 * 60 * 60 * 1000).toISOString(),
+      updated_at: new Date(NOW + 2 * 24 * 60 * 60 * 1000).toISOString(),
     }),
   ]) {
     const result = evaluate([bad]);
@@ -127,7 +134,7 @@ test("rejects failed, cancelled, unfinished, untimestamped or future runs", () =
 
 test("accepts a run completed exactly at the cutoff boundary", () => {
   const atCutoff = new Date(NOW - 14 * 24 * 60 * 60 * 1000).toISOString();
-  const result = evaluate([workflowRun({ head_sha: OTHER_SHA, completed_at: atCutoff })]);
+  const result = evaluate([workflowRun({ head_sha: OTHER_SHA, updated_at: atCutoff })]);
   assert.equal(result.ok, true);
   assert.equal(result.status, "recent");
 });
@@ -180,7 +187,7 @@ test("queries the workflow runs API with the release commit's default branch", a
       workflowRun({
         id: 4004,
         head_sha: OTHER_SHA,
-        completed_at: new Date(NOW - 60_000).toISOString(),
+        updated_at: new Date(NOW - 60_000).toISOString(),
         html_url: "https://github.com/becoolme/openflare/actions/runs/4004",
       }),
     ],
@@ -198,17 +205,24 @@ test("queries the workflow runs API with the release commit's default branch", a
       if (url === "https://api.example.test/repos/becoolme/openflare") {
         return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
       }
+      if (url.includes("head_sha=")) {
+        return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+      }
       return new Response(JSON.stringify(listing), { status: 200 });
     },
   });
   assert.equal(result.ok, true);
   assert.equal(result.status, "recent");
   assert.equal(result.defaultBranch, "main");
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
   assert.equal(calls[0].url, "https://api.example.test/repos/becoolme/openflare");
   assert.equal(
     calls[1].url,
-    "https://api.example.test/repos/becoolme/openflare/actions/workflows/conformance.yml/runs?status=completed&per_page=100",
+    `https://api.example.test/repos/becoolme/openflare/actions/workflows/conformance.yml/runs?head_sha=${RELEASE_SHA}&status=success&per_page=100`,
+  );
+  assert.equal(
+    calls[2].url,
+    "https://api.example.test/repos/becoolme/openflare/actions/workflows/conformance.yml/runs?branch=main&status=success&per_page=100",
   );
   for (const call of calls) {
     assert.equal(call.headers.Authorization, "Bearer ghs_token_value");
@@ -243,6 +257,40 @@ test("API failures fail closed without leaking the token", async () => {
   );
 });
 
+test("finds the exact release run even when the branch listing would not contain it", async () => {
+  const branchRuns = Array.from({ length: 100 }, (_, i) =>
+    workflowRun({
+      id: 9000 + i,
+      head_sha: OTHER_SHA,
+      updated_at: "2026-10-01T00:00:00Z",
+    }),
+  );
+  const result = await checkConformanceGate({
+    repo: "becoolme/openflare",
+    sha: RELEASE_SHA,
+    workflow: "conformance.yml",
+    maxAgeDays: 14,
+    token: "ghs_token_value",
+    apiUrl: "https://api.example.test",
+    now: NOW,
+    fetchImpl: async (url) => {
+      if (url === "https://api.example.test/repos/becoolme/openflare") {
+        return new Response(JSON.stringify({ default_branch: "main" }), { status: 200 });
+      }
+      if (url.includes(`head_sha=${RELEASE_SHA}`)) {
+        return new Response(
+          JSON.stringify({ workflow_runs: [workflowRun({ id: 1001, updated_at: "2026-09-01T00:00:00Z" })] }),
+          { status: 200 },
+        );
+      }
+      return new Response(JSON.stringify({ workflow_runs: branchRuns }), { status: 200 });
+    },
+  });
+  assert.equal(result.ok, true);
+  assert.equal(result.status, "exact");
+  assert.equal(result.run.id, 1001);
+});
+
 test("CLI writes GitHub outputs and a citation summary", async () => {
   const requests = [];
   const recentIso = new Date(Date.now() - 60_000).toISOString();
@@ -253,7 +301,10 @@ test("CLI writes GitHub outputs and a citation summary", async () => {
       res.end(JSON.stringify({ default_branch: "main" }));
       return;
     }
-    if (req.url === "/repos/becoolme/openflare/actions/workflows/conformance.yml/runs?status=completed&per_page=100") {
+    if (
+      req.url ===
+      `/repos/becoolme/openflare/actions/workflows/conformance.yml/runs?head_sha=${RELEASE_SHA}&status=success&per_page=100`
+    ) {
       res.end(
         JSON.stringify({
           workflow_runs: [
@@ -263,12 +314,19 @@ test("CLI writes GitHub outputs and a citation summary", async () => {
               conclusion: "success",
               head_sha: RELEASE_SHA,
               head_branch: "main",
-              completed_at: recentIso,
+              updated_at: recentIso,
               html_url: "https://github.com/becoolme/openflare/actions/runs/5005",
             },
           ],
         }),
       );
+      return;
+    }
+    if (
+      req.url ===
+      "/repos/becoolme/openflare/actions/workflows/conformance.yml/runs?branch=main&status=success&per_page=100"
+    ) {
+      res.end(JSON.stringify({ workflow_runs: [] }));
       return;
     }
     res.statusCode = 404;
@@ -314,7 +372,7 @@ test("CLI writes GitHub outputs and a citation summary", async () => {
     assert.match(summary, /Release conformance gate: passed/);
     assert.match(summary, /actions\/runs\/5005/);
     assert.ok(!summary.includes(token));
-    assert.equal(requests.length, 2);
+    assert.equal(requests.length, 3);
     assert.ok(requests.every((request) => request.auth === `Bearer ${token}`));
   } finally {
     await new Promise((resolve) => server.close(resolve));
