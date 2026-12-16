@@ -25,7 +25,7 @@ use crate::policy::{
     container_state_counts_toward_quota, create_body_image_digest, enforce_create_policy,
     quota_key_for_container_name, PolicyConfig, PolicyError,
 };
-use crate::reaper::{valid_activity_base, OwnershipGuard, OwnershipTracker};
+use crate::reaper::{valid_activity_base, valid_object_name, OwnershipGuard, OwnershipTracker};
 
 const MAX_HEAD_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 4 * 1024;
@@ -167,43 +167,34 @@ async fn serve_request(
     ownership: &OwnershipTracker,
     upstream: &mut Upstream,
 ) -> io::Result<Served> {
-    let bridge_probe = head.method == "GET" && head.path == "/networks/bridge";
-    let head = if bridge_probe {
-        match &policy.tenant_network {
-            Some(network) => rewrite_request_target(head, &format!("/networks/{network}"))?,
-            None => head,
+    // The request target is validated before anything routes on it. Docker's
+    // router decodes the path once; restricting the target to plain
+    // origin-form with no escaped separators, dot segments or empty segments
+    // makes the decoded segments below the exact route Docker will dispatch.
+    if let Err(reason) = validate_request_target(&head.path) {
+        write_simple_error(&mut client.stream, 400, reason).await?;
+        return Ok(Served::closed());
+    }
+
+    // Only the Docker calls workerd's container client actually makes are
+    // forwarded; everything else is refused without contacting Docker.
+    let route = match allowed_route(&head.method, &head.path, policy) {
+        Ok(route) => route,
+        Err(reason) => {
+            write_simple_error(&mut client.stream, 403, reason).await?;
+            return Ok(Served::closed());
         }
-    } else {
-        head
     };
 
-    // workerd needs only its hard-coded bridge inspect probe, which was
-    // rewritten above. Network mutation is never tenant business: ownership
-    // labels are predictable and therefore cannot be the authority that keeps
-    // one tenant from pre-creating or altering another tenant's bridge.
-    if network_api_path(&head.path) && !bridge_probe {
-        write_simple_error(
-            &mut client.stream,
-            403,
-            "Docker network management is not allowed",
-        )
-        .await?;
-        return Ok(Served::closed());
-    }
-
-    // Images are node-local shared state prepared by the supervisor before the
-    // tenant socket exists. Tenant-initiated pull/load/build/tag/push/delete or
-    // prune would bypass credential authority, cross-tenant availability, and
-    // disk accounting, so the entire mutation surface is outside the tenant API.
-    if image_mutation_api_path(&head.method, &head.path) {
-        write_simple_error(
-            &mut client.stream,
-            403,
-            "Docker image mutation is not allowed",
-        )
-        .await?;
-        return Ok(Served::closed());
-    }
+    // workerd's hard-coded default-bridge probe is answered from the
+    // agent-owned tenant network so the sidecar joins that network instead.
+    let head = match (&route, &policy.tenant_network) {
+        (Route::BridgeProbe, Some(network)) => {
+            let target = bridge_probe_target(&head.path, network);
+            rewrite_request_target(head, &target)?
+        }
+        _ => head,
+    };
 
     let framing = match request_body_framing(&head) {
         Ok(framing) => framing,
@@ -213,8 +204,8 @@ async fn serve_request(
         }
     };
 
-    if let Some(create_name) = create_name_from_path(&head.path) {
-        return serve_create(client, head, framing, create_name, policy, upstream).await;
+    if let Route::Create(create_name) = route {
+        return serve_create(client, head, framing, Some(create_name), policy, upstream).await;
     }
 
     if is_upgrade_request(&head) {
@@ -1219,22 +1210,157 @@ fn is_upgrade_request(head: &RequestHead) -> bool {
         .any(|(name, value)| name.eq_ignore_ascii_case("upgrade") && !value.trim().is_empty())
 }
 
-fn create_name_from_path(path: &str) -> Option<Option<String>> {
-    let (_path_only, query) = path.split_once('?').unwrap_or((path, ""));
-    let segments = versionless_api_decoded_segments(path);
-    let is_create = segments.len() == 2 && segments[0] == "containers" && segments[1] == "create";
-    if !is_create {
-        return None;
+/// Reject any request target that is not a plain origin-form path whose
+/// segments mean the same thing before and after one round of
+/// percent-decoding. workerd sends unversioned, already-canonical paths, so
+/// none of these forms are needed by a legitimate client.
+fn validate_request_target(target: &str) -> Result<(), &'static str> {
+    if !target.starts_with('/') {
+        return Err("request target must be an origin-form path");
     }
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        if key == "name" {
-            return Some(Some(percent_decode_once(value)));
+    if target
+        .bytes()
+        .any(|byte| !(0x21..=0x7e).contains(&byte) || matches!(byte, b'\\' | b'#'))
+    {
+        return Err("request target contains a forbidden character");
+    }
+    let (path, _query) = target.split_once('?').unwrap_or((target, ""));
+    for segment in path[1..].split('/') {
+        if segment.is_empty() {
+            return Err("request target contains an empty path segment");
+        }
+        if segment == "." || segment == ".." {
+            return Err("request target contains a dot path segment");
+        }
+        let bytes = segment.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' {
+                let decoded = match (
+                    bytes.get(i + 1).copied().and_then(hex_value),
+                    bytes.get(i + 2).copied().and_then(hex_value),
+                ) {
+                    (Some(hi), Some(lo)) => (hi << 4) | lo,
+                    _ => return Err("request target contains a malformed percent escape"),
+                };
+                if matches!(decoded, b'/' | b'\\' | b'%' | b'.')
+                    || !(0x21..=0x7e).contains(&decoded)
+                {
+                    return Err("request target contains a forbidden percent escape");
+                }
+                i += 3;
+            } else {
+                i += 1;
+            }
         }
     }
-    Some(None)
+    Ok(())
+}
+
+/// A request the agent forwards. Anything not representable here is refused.
+#[derive(Debug, PartialEq, Eq)]
+enum Route {
+    /// `GET /_ping`, `GET /version`.
+    Info,
+    /// workerd's `GET /networks/bridge` probe.
+    BridgeProbe,
+    /// `POST /containers/create?name=<session container>`.
+    Create(String),
+    /// A lifecycle call on a container owned by this session.
+    Container,
+}
+
+/// Map a validated request target to the explicit allowlist of Docker calls
+/// workerd's container client makes. Every per-container call (and every
+/// named create) must name a container in this agent's workerd session.
+fn allowed_route(method: &str, target: &str, policy: &PolicyConfig) -> Result<Route, &'static str> {
+    const NOT_ALLOWED: &str = "Docker API request is not allowed";
+    let segments = versionless_api_decoded_segments(target);
+    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
+    match (method, segments.as_slice()) {
+        ("GET", ["_ping"]) | ("GET", ["version"]) => Ok(Route::Info),
+        ("GET", ["networks", "bridge"]) => Ok(Route::BridgeProbe),
+        ("POST", ["containers", "create"]) => {
+            let name = create_name_from_query(target)?;
+            // Unnamed creates are only used by workerd's snapshot/volume
+            // helpers, which depend on endpoints that are not forwarded. A
+            // container this proxy cannot address afterwards would only leak.
+            let Some(name) = name else {
+                return Err("container create requires a session container name");
+            };
+            if !session_owns_container(&name, policy) {
+                return Err("container name does not belong to this session");
+            }
+            Ok(Route::Create(name))
+        }
+        ("GET", ["containers", name, "json"])
+        | ("POST", ["containers", name, "start" | "stop" | "kill" | "wait"])
+        | ("PUT", ["containers", name, "archive"])
+        | ("DELETE", ["containers", name]) => {
+            if session_owns_container(name, policy) {
+                Ok(Route::Container)
+            } else {
+                Err("container does not belong to this session")
+            }
+        }
+        _ => Err(NOT_ALLOWED),
+    }
+}
+
+/// Whether `name` is a workerd container (application or `-proxy` sidecar)
+/// of this agent's session. Without a configured session nothing is owned.
+/// Supervisor session ids are `of-<64 hex>`, all the same length, so one
+/// session's `workerd-<session>-` prefix can never match another session.
+fn session_owns_container(name: &str, policy: &PolicyConfig) -> bool {
+    let Some(session_id) = policy.container_quota_session_id.as_deref() else {
+        return false;
+    };
+    if session_id.is_empty() || !valid_object_name(name) {
+        return false;
+    }
+    name.strip_prefix("workerd-")
+        .and_then(|rest| rest.strip_prefix(session_id))
+        .and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|rest| !rest.is_empty() && rest != "proxy")
+}
+
+/// The `name` query parameter of a create request, decoded the way Docker
+/// decodes form values. Keys are decoded too and a repeated `name` is
+/// refused, so the name checked here is the only name Docker can see.
+fn create_name_from_query(target: &str) -> Result<Option<String>, &'static str> {
+    let query = target.split_once('?').map_or("", |(_, query)| query);
+    let mut name = None;
+    for pair in query.split('&').filter(|pair| !pair.is_empty()) {
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if form_decode(key) != "name" {
+            continue;
+        }
+        if name.is_some() {
+            return Err("container create has a repeated name parameter");
+        }
+        name = Some(form_decode(value));
+    }
+    Ok(name)
+}
+
+fn form_decode(input: &str) -> String {
+    percent_decode_once(&input.replace('+', " "))
+}
+
+/// The rewritten bridge probe target, keeping any API version prefix.
+fn bridge_probe_target(target: &str, network: &str) -> String {
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    };
+    let prefix = path
+        .strip_suffix("/networks/bridge")
+        .unwrap_or_default()
+        .to_string();
+    match query {
+        Some(query) => format!("{prefix}/networks/{network}?{query}"),
+        None => format!("{prefix}/networks/{network}"),
+    }
 }
 
 fn versionless_api_segments(path: &str) -> Vec<&str> {
@@ -1243,13 +1369,10 @@ fn versionless_api_segments(path: &str) -> Vec<&str> {
         .split('/')
         .filter(|part| !part.is_empty())
         .collect();
-    if segments.first().is_some_and(|first| {
-        first.starts_with('v')
-            && first.len() > 1
-            && first[1..]
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    }) {
+    if segments
+        .first()
+        .is_some_and(|first| api_version_segment(first))
+    {
         segments.remove(0);
     }
     segments
@@ -1262,41 +1385,21 @@ fn versionless_api_decoded_segments(path: &str) -> Vec<String> {
         .filter(|part| !part.is_empty())
         .map(percent_decode_once)
         .collect();
-    if segments.first().is_some_and(|first| {
-        first.starts_with('v')
-            && first.len() > 1
-            && first[1..]
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    }) {
+    if segments
+        .first()
+        .is_some_and(|first| api_version_segment(first))
+    {
         segments.remove(0);
     }
     segments
 }
 
-fn network_api_path(path: &str) -> bool {
-    versionless_api_decoded_segments(path)
-        .first()
-        .is_some_and(|first| first == "networks")
-}
-
-fn image_mutation_api_path(method: &str, path: &str) -> bool {
-    let segments = versionless_api_decoded_segments(path);
-    let segments: Vec<&str> = segments.iter().map(String::as_str).collect();
-    match method {
-        "POST" => {
-            segments == ["images", "create"]
-                || segments == ["images", "load"]
-                || segments == ["images", "prune"]
-                || segments == ["build"]
-                || segments == ["commit"]
-                || (segments.len() == 3
-                    && segments[0] == "images"
-                    && matches!(segments[2], "push" | "tag"))
-        }
-        "DELETE" => segments.len() >= 2 && segments[0] == "images",
-        _ => false,
-    }
+fn api_version_segment(segment: &str) -> bool {
+    segment.starts_with('v')
+        && segment.len() > 1
+        && segment[1..]
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
 }
 
 fn monitor_wait_name(path: &str) -> Option<String> {
@@ -1410,6 +1513,8 @@ mod tests {
     use crate::reaper::OwnershipTracker;
     use std::collections::BTreeSet;
 
+    const SESSION: &str = "of-session";
+
     fn policy() -> PolicyConfig {
         PolicyConfig::new(
             "runsc".to_string(),
@@ -1417,47 +1522,153 @@ mod tests {
             1_000_000_000,
             256 * 1024 * 1024,
         )
+        .with_container_instance_quotas(std::collections::BTreeMap::new(), SESSION.to_string())
+    }
+
+    /// A canonical workerd application container name in [`SESSION`].
+    fn app() -> String {
+        format!("workerd-{SESSION}-key-{}", "b".repeat(64))
     }
 
     #[test]
-    fn network_api_path_recognizes_versioned_network_endpoints() {
-        assert!(network_api_path("/networks/create"));
-        assert!(network_api_path("/%6eetworks/create"));
-        assert!(network_api_path("/v%31.43/networks/create"));
-        assert!(network_api_path("/v1.43/networks/br-0123456789ab/connect"));
-        assert!(network_api_path("/networks/bridge"));
-        assert!(!network_api_path("/containers/create"));
-        assert!(!network_api_path("/volumes/create"));
+    fn request_target_validation_rejects_non_canonical_forms() {
+        for target in [
+            "/_ping",
+            "/v1.45/containers/create?name=x",
+            "/containers/%63reate",
+            "/containers/x/archive?path=%2Fetc",
+            "/containers/x/kill?signal=SIGKILL",
+        ] {
+            assert_eq!(validate_request_target(target), Ok(()), "{target}");
+        }
+        for target in [
+            "",
+            "*",
+            "containers/create",
+            "http://x/containers/create",
+            "//containers/create",
+            "/containers//create",
+            "/containers/create/",
+            "/./containers/create",
+            "/a/../containers/create",
+            "/containers/.",
+            "/containers%2Fcreate",
+            "/containers%2fcreate",
+            "/containers%5Ccreate",
+            "/containers/x%00",
+            "/containers/x%0a",
+            "/containers/x%7f",
+            "/containers/%2E%2E/create",
+            "/containers/x%25",
+            "/containers/x%",
+            "/containers/x%4",
+            "/containers/x%zz",
+            "/containers/x%E2%80%8B",
+            "/containers\\create",
+            "/containers/x\u{7f}",
+            "/containers/x#frag",
+            "/containers/\u{e9}",
+        ] {
+            assert!(validate_request_target(target).is_err(), "{target:?}");
+        }
     }
 
     #[test]
-    fn image_mutation_path_recognizes_shared_image_store_writes() {
-        for (method, path) in [
-            ("POST", "/images/create?fromImage=registry.example/app"),
-            ("POST", "/%69mages/create?fromImage=registry.example/app"),
+    fn allowlist_matches_only_workerd_calls_on_session_containers() {
+        let policy = policy();
+        let app = app();
+        let proxy = format!("{app}-proxy");
+        for (method, target) in [
+            ("GET", "/_ping".to_string()),
+            ("GET", "/v1.45/_ping".to_string()),
+            ("GET", "/version".to_string()),
+            ("GET", "/networks/bridge".to_string()),
+            ("GET", "/v1.45/networks/bridge".to_string()),
+            ("POST", format!("/containers/create?name={app}")),
+            ("POST", format!("/v1.45/containers/create?name={proxy}")),
+            ("GET", format!("/containers/{app}/json")),
+            ("POST", format!("/containers/{app}/start")),
+            ("POST", format!("/containers/{app}/stop")),
+            ("POST", format!("/containers/{app}/kill?signal=SIGTERM")),
+            ("POST", format!("/containers/{app}/wait?condition=removed")),
+            ("PUT", format!("/containers/{app}/archive?path=%2Fetc")),
+            ("DELETE", format!("/containers/{proxy}?force=true")),
+            ("DELETE", format!("/v1.45/containers/{app}")),
+        ] {
+            assert!(
+                allowed_route(method, &target, &policy).is_ok(),
+                "{method} {target}"
+            );
+        }
+        let foreign = format!("workerd-of-other-key-{}", "b".repeat(64));
+        for (method, target) in [
+            ("GET", "/info".to_string()),
+            ("HEAD", "/_ping".to_string()),
+            ("POST", "/_ping".to_string()),
+            ("GET", "/containers/json".to_string()),
+            ("POST", "/containers/create".to_string()),
+            ("POST", "/containers/create?name=app".to_string()),
+            ("POST", format!("/containers/create?name={foreign}")),
+            ("POST", format!("/containers/create?name={app}&name={app}")),
+            ("POST", format!("/containers/create?na%6De=x&name={app}")),
             (
                 "POST",
-                "/v%31.43/images/create?fromImage=registry.example/app",
+                format!("/containers/create?name=workerd-{SESSION}-"),
             ),
-            ("POST", "/v1.43/images/load"),
-            ("POST", "/images/prune"),
-            ("POST", "/v1.43/build?t=x"),
-            ("POST", "/commit?container=app"),
-            ("POST", "/images/registry.example%2Fapp/push"),
-            ("POST", "/v1.43/images/registry.example%2Fapp/tag"),
-            ("DELETE", "/images/registry.example%2Fapp"),
-            ("DELETE", "/v1.43/images/sha256:abc?force=true"),
+            (
+                "POST",
+                format!("/containers/create?name=workerd-{SESSION}-proxy"),
+            ),
+            ("PUT", format!("/containers/create?name={app}")),
+            ("POST", format!("/containers/{foreign}/start")),
+            ("POST", "/containers/app/start".to_string()),
+            ("POST", format!("/containers/{app}/exec")),
+            ("POST", format!("/containers/{app}/update")),
+            ("POST", format!("/containers/{app}/attach")),
+            ("GET", format!("/containers/{app}/logs")),
+            ("GET", format!("/containers/{app}/archive?path=%2F")),
+            ("POST", format!("/containers/{app}/rename?name=x")),
+            ("GET", format!("/containers/{app}/json/extra")),
+            ("POST", "/exec/abc/start".to_string()),
+            ("POST", "/networks/create".to_string()),
+            ("GET", "/networks/host".to_string()),
+            ("POST", "/networks/bridge/connect".to_string()),
+            ("POST", "/images/create?fromImage=x".to_string()),
+            ("DELETE", "/images/x".to_string()),
+            ("POST", "/volumes/create".to_string()),
+            ("POST", "/plugins/pull".to_string()),
+            ("POST", "/swarm/init".to_string()),
+            ("POST", "/system/prune".to_string()),
+            ("POST", "/commit?container=x".to_string()),
+            ("POST", "/build".to_string()),
         ] {
-            assert!(image_mutation_api_path(method, path), "{method} {path}");
+            assert!(
+                allowed_route(method, &target, &policy).is_err(),
+                "{method} {target}"
+            );
         }
-        for (method, path) in [
-            ("GET", "/images/json"),
-            ("GET", "/v1.43/images/registry.example%2Fapp/json"),
-            ("POST", "/containers/create"),
-            ("DELETE", "/containers/app"),
-        ] {
-            assert!(!image_mutation_api_path(method, path), "{method} {path}");
-        }
+        // Without a configured session no container is addressable.
+        let unscoped = PolicyConfig::new(
+            "runsc".to_string(),
+            BTreeSet::from(["sha256:".to_string() + &"a".repeat(64)]),
+            1_000_000_000,
+            256 * 1024 * 1024,
+        );
+        assert!(allowed_route("POST", &format!("/containers/{app}/start"), &unscoped).is_err());
+        assert!(allowed_route("GET", "/_ping", &unscoped).is_ok());
+    }
+
+    #[test]
+    fn bridge_probe_target_keeps_version_prefix_and_query() {
+        let network = format!("of-{}", "a".repeat(64));
+        assert_eq!(
+            bridge_probe_target("/networks/bridge", &network),
+            format!("/networks/{network}")
+        );
+        assert_eq!(
+            bridge_probe_target("/v1.45/networks/bridge?verbose=true", &network),
+            format!("/v1.45/networks/{network}?verbose=true")
+        );
     }
 
     #[test]
@@ -1755,8 +1966,15 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn image_mutation_is_rejected_before_reaching_upstream() {
+    /// Send one request through the policy proxy. Returns the client-visible
+    /// response and every byte that reached the upstream Docker socket. When
+    /// `upstream_response` is set the fake Docker answers with it after the
+    /// request head (and body, if any) arrived.
+    async fn proxy_once(
+        policy: PolicyConfig,
+        request: Vec<u8>,
+        upstream_response: Option<&'static [u8]>,
+    ) -> (String, Vec<u8>) {
         let ownership = OwnershipTracker::default();
         let (agent_client, mut client) = UnixStream::pair().unwrap();
         let (agent_upstream, mut upstream) = UnixStream::pair().unwrap();
@@ -1764,70 +1982,214 @@ mod tests {
             proxy_with_policy(
                 agent_client,
                 agent_upstream,
-                &policy(),
+                &policy,
                 &ownership,
                 PathBuf::from("/nonexistent-docker.sock"),
                 Duration::from_millis(10),
             )
             .await
         });
-        client
-            .write_all(
-                b"POST /v1.43/images/create?fromImage=registry.example/private HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
-            )
-            .await
-            .unwrap();
+        client.write_all(&request).await.unwrap();
+        let mut forwarded = Vec::new();
+        if let Some(response) = upstream_response {
+            loop {
+                let mut chunk = [0u8; 4096];
+                match tokio::time::timeout(Duration::from_millis(250), upstream.read(&mut chunk))
+                    .await
+                {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(read)) => forwarded.extend_from_slice(&chunk[..read]),
+                    Ok(Err(error)) => panic!("upstream read failed: {error}"),
+                    Err(_) if !forwarded.is_empty() => break,
+                    Err(_) => panic!("request was not forwarded upstream"),
+                }
+            }
+            upstream.write_all(response).await.unwrap();
+            drop(upstream);
+        } else {
+            let mut byte = [0u8; 1];
+            match tokio::time::timeout(Duration::from_millis(30), upstream.read(&mut byte)).await {
+                Err(_) | Ok(Ok(0)) => {}
+                Ok(Ok(read)) => forwarded.extend_from_slice(&byte[..read]),
+                Ok(Err(error)) => panic!("upstream probe failed: {error}"),
+            }
+        }
+        client.shutdown().await.unwrap();
         let mut response = Vec::new();
         while client.read_buf(&mut response).await.unwrap() > 0 {}
-        let response = String::from_utf8(response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"));
-        assert!(response.contains("Docker image mutation is not allowed"));
-        let mut byte = [0u8; 1];
-        match tokio::time::timeout(Duration::from_millis(30), upstream.read(&mut byte)).await {
-            Err(_) => {}
-            Ok(Ok(0)) => {}
-            Ok(Ok(read)) => panic!("image mutation forwarded {read} byte(s) upstream"),
-            Ok(Err(error)) => panic!("upstream probe failed: {error}"),
-        }
         tokio::time::timeout(Duration::from_secs(1), task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
+        (String::from_utf8(response).unwrap(), forwarded)
+    }
+
+    fn request(method: &str, target: &str, body: &str) -> Vec<u8> {
+        format!(
+            "{method} {target} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
     }
 
     #[tokio::test]
-    async fn network_mutation_is_rejected_before_reaching_upstream() {
-        let ownership = OwnershipTracker::default();
-        let (agent_client, mut client) = UnixStream::pair().unwrap();
-        let (agent_upstream, _upstream) = UnixStream::pair().unwrap();
-        let task = tokio::spawn(async move {
-            proxy_with_policy(
-                agent_client,
-                agent_upstream,
-                &policy(),
-                &ownership,
-                PathBuf::from("/nonexistent-docker.sock"),
-                Duration::from_millis(10),
+    async fn disallowed_or_non_canonical_requests_never_reach_upstream() {
+        let app = app();
+        let foreign = format!("workerd-of-other-key-{}", "b".repeat(64));
+        let create_body = format!(
+            "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{}}}}",
+            "a".repeat(64)
+        );
+        let cases: Vec<(&str, String, &str, u16)> = vec![
+            ("POST", "/containers%2Fcreate".into(), &create_body, 400),
+            (
+                "POST",
+                "/v1.45/containers%2fcreate".into(),
+                &create_body,
+                400,
+            ),
+            (
+                "POST",
+                "http://x/containers/create".into(),
+                &create_body,
+                400,
+            ),
+            ("POST", "//containers/create".into(), &create_body, 400),
+            ("POST", "/./containers/create".into(), &create_body, 400),
+            ("POST", "/a/../containers/create".into(), &create_body, 400),
+            ("POST", "/networks%2Fcreate".into(), "{}", 400),
+            ("DELETE", "/images%2Fx".into(), "", 400),
+            ("POST", format!("/containers/{app}%00/start"), "", 400),
+            ("POST", "/containers/x/update".into(), "{}", 403),
+            ("POST", format!("/containers/{app}/update"), "{}", 403),
+            ("POST", "/containers/x/exec".into(), "{}", 403),
+            ("POST", format!("/containers/{app}/exec"), "{}", 403),
+            ("PUT", "/containers/x/archive?path=%2Fetc".into(), "", 403),
+            (
+                "GET",
+                format!("/containers/{app}/archive?path=%2F"),
+                "",
+                403,
+            ),
+            ("GET", "/containers/json".into(), "", 403),
+            ("POST", "/volumes/create".into(), "{}", 403),
+            ("POST", "/plugins/pull".into(), "[]", 403),
+            ("POST", "/swarm/init".into(), "{}", 403),
+            ("POST", "/system/prune".into(), "", 403),
+            ("POST", "/networks/create".into(), "{}", 403),
+            (
+                "POST",
+                "/v1.43/images/create?fromImage=registry.example/private".into(),
+                "",
+                403,
+            ),
+            ("POST", "/containers/create".into(), &create_body, 403),
+            (
+                "POST",
+                format!("/containers/create?name={foreign}"),
+                &create_body,
+                403,
+            ),
+            ("POST", format!("/containers/{foreign}/start"), "", 403),
+            (
+                "DELETE",
+                format!("/containers/{foreign}?force=true"),
+                "",
+                403,
+            ),
+            ("GET", format!("/containers/{foreign}/json"), "", 403),
+        ];
+        for (method, target, body, status) in cases {
+            let (response, forwarded) =
+                proxy_once(policy(), request(method, &target, body), None).await;
+            assert!(
+                response.starts_with(&format!("HTTP/1.1 {status} ")),
+                "{method} {target}: {response}"
+            );
+            assert!(
+                forwarded.is_empty(),
+                "{method} {target} forwarded {} byte(s) upstream",
+                forwarded.len()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workerd_container_calls_are_forwarded() {
+        let app = app();
+        let proxy = format!("{app}-proxy");
+        let create_body = format!(
+            "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"NetworkMode\":\"container:{proxy}\"}}}}",
+            "a".repeat(64)
+        );
+        let cases: Vec<(&str, String, String)> = vec![
+            ("GET", "/_ping".into(), String::new()),
+            ("GET", "/v1.45/version".into(), String::new()),
+            ("GET", "/networks/bridge".into(), String::new()),
+            (
+                "POST",
+                format!("/containers/create?name={app}"),
+                create_body,
+            ),
+            ("GET", format!("/containers/{app}/json"), String::new()),
+            ("POST", format!("/containers/{app}/start"), String::new()),
+            ("POST", format!("/containers/{app}/stop"), String::new()),
+            (
+                "POST",
+                format!("/containers/{app}/kill?signal=SIGKILL"),
+                String::new(),
+            ),
+            (
+                "POST",
+                format!("/containers/{app}/wait?condition=not-running"),
+                String::new(),
+            ),
+            (
+                "PUT",
+                format!("/containers/{app}/archive?path=%2Fetc"),
+                "tar".into(),
+            ),
+            (
+                "DELETE",
+                format!("/containers/{proxy}?force=true"),
+                String::new(),
+            ),
+        ];
+        for (method, target, body) in cases {
+            let (response, forwarded) = proxy_once(
+                policy(),
+                request(method, &target, &body),
+                Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),
             )
-            .await
-        });
-        client
-            .write_all(
-                b"POST /networks/create HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}",
-            )
-            .await
-            .unwrap();
-        let mut response = Vec::new();
-        while client.read_buf(&mut response).await.unwrap() > 0 {}
-        let response = String::from_utf8(response).unwrap();
-        assert!(response.starts_with("HTTP/1.1 403 Forbidden\r\n"));
-        assert!(response.contains("Docker network management is not allowed"));
-        tokio::time::timeout(Duration::from_secs(1), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
+            .await;
+            assert!(
+                response.starts_with("HTTP/1.1 200 OK\r\n"),
+                "{method} {target}: {response}"
+            );
+            let forwarded = String::from_utf8(forwarded).unwrap();
+            assert!(
+                forwarded.starts_with(&format!("{method} {target} HTTP/1.1\r\n")),
+                "{method} {target} forwarded as: {forwarded}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn versioned_bridge_probe_is_scoped_to_the_tenant_network() {
+        let network = format!("of-{}", "a".repeat(64));
+        let (response, forwarded) = proxy_once(
+            policy().with_tenant_network(network.clone()),
+            request("GET", "/v1.45/networks/bridge", ""),
+            Some(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}"),
+        )
+        .await;
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+        let forwarded = String::from_utf8(forwarded).unwrap();
+        assert!(
+            forwarded.starts_with(&format!("GET /v1.45/networks/{network} HTTP/1.1\r\n")),
+            "{forwarded}"
+        );
     }
 
     #[tokio::test]
@@ -1851,7 +2213,11 @@ mod tests {
         });
         client
             .write_all(
-                b"POST /containers/app/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                format!(
+                    "POST /containers/{}/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                    app()
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();
@@ -1860,12 +2226,12 @@ mod tests {
             assert!(upstream.read_buf(&mut head).await.unwrap() > 0);
         }
         for _ in 0..100 {
-            if ownership.is_owned("app") {
+            if ownership.is_owned(&app()) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(ownership.is_owned("app"));
+        assert!(ownership.is_owned(&app()));
 
         client.shutdown().await.unwrap();
         drop(upstream);
@@ -1874,7 +2240,7 @@ mod tests {
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(!ownership.is_owned("app"));
+        assert!(!ownership.is_owned(&app()));
     }
 
     #[tokio::test]
@@ -1898,7 +2264,11 @@ mod tests {
         });
         client
             .write_all(
-                b"POST /containers/app/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                format!(
+                    "POST /containers/{}/wait HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                    app()
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();
@@ -1907,22 +2277,22 @@ mod tests {
             assert!(upstream.read_buf(&mut head).await.unwrap() > 0);
         }
         for _ in 0..100 {
-            if ownership.is_owned("app") {
+            if ownership.is_owned(&app()) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert!(ownership.is_owned("app"));
+        assert!(ownership.is_owned(&app()));
 
         client.shutdown().await.unwrap();
         for _ in 0..100 {
-            if !ownership.is_owned("app") {
+            if !ownership.is_owned(&app()) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert!(
-            !ownership.is_owned("app"),
+            !ownership.is_owned(&app()),
             "ownership must follow client EOF even while upstream Docker wait remains open"
         );
 
@@ -1955,7 +2325,11 @@ mod tests {
         });
         client
             .write_all(
-                b"GET /containers/app/logs?follow=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                format!(
+                    "POST /containers/{}/wait?condition=not-running HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                    app()
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();
@@ -2001,7 +2375,11 @@ mod tests {
         });
         client
             .write_all(
-                b"GET /containers/app/logs?follow=1 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                format!(
+                    "POST /containers/{}/wait?condition=not-running HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+                    app()
+                )
+                .as_bytes(),
             )
             .await
             .unwrap();
