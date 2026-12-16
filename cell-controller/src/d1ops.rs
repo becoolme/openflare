@@ -796,7 +796,7 @@ impl D1OpsExecutor {
                         .map(|b| format!(" ({b} bytes)"))
                         .unwrap_or_default();
                     return fail_with(&format!(
-                        "OF_K2_TOO_LARGE: k2 consume response exceeded the cell transport budget{bytes}; retry with a smaller maxRecords and a fresh workerId, or ack/nack the leased batch named by the backend error"
+                        "OF_K2_TOO_LARGE: k2 consume response exceeded the cell transport budget{bytes}; the batch id could not be decoded. Do not retry in a loop: wait for the current lease to expire, then retry with a smaller maxRecords when possible; a backend OF_K2_TOO_LARGE error names the batch to ack or nack"
                     ));
                 }
                 D1OpAck {

@@ -127,7 +127,7 @@ pub struct ConsumeBatch {
 /// Serialize one consume batch in the internal wire shape. Record content
 /// is hex on this channel; the control plane translates it to the public
 /// base64 shape after the op completes.
-pub fn consume_response_json(batch: &ConsumeBatch) -> serde_json::Value {
+pub(crate) fn consume_response_json(batch: &ConsumeBatch) -> serde_json::Value {
     let records: Vec<_> = batch
         .records
         .iter()

@@ -5,6 +5,7 @@
 use of_sql::engine::EngineRegistry;
 use of_sql::k2::{
     K2Error, K2Reaper, K2Record, SqliteK2Backend, StreamId, BATCH_MAX_RECORDS, LEASE_MS,
+    RECORD_MAX_BYTES,
 };
 use of_sql::wire::{self, AppState};
 use std::sync::Arc;
@@ -257,7 +258,7 @@ async fn wire_consume_delivers_100kib_record_with_batch_id() {
 async fn wire_consume_trims_multi_record_response_before_leasing() {
     let tmp = TempDir::new().unwrap();
     let app = wire::app(
-        AppState::new(tmp.path().join("dbs"), [7u8; 32]).with_body_max(16 * 1024 * 1024),
+        AppState::new(tmp.path().join("dbs"), [7u8; 32]).with_body_max(12 * 1024 * 1024),
     );
     let s = "ef".repeat(16);
 
@@ -358,7 +359,7 @@ async fn wire_oversized_legacy_record_returns_actionable_error_details() {
         .as_millis() as i64;
     conn.execute(
         "INSERT INTO _of_k2_records(ts_ms,content,headers) VALUES(?1,?2,'{}')",
-        rusqlite::params![now, vec![b'x'; 1_100_000]],
+        rusqlite::params![now, vec![b'x'; RECORD_MAX_BYTES + 100_000]],
     )
     .unwrap();
     drop(conn);
