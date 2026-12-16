@@ -232,8 +232,9 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         std_cmd.stderr(Stdio::piped());
         // Map the socketpair's child end onto fd 3. `dup2` is
         // async-signal-safe and clears CLOEXEC on the target, so fd 3
-        // survives exec; the source fd is dropped by the Command right
-        // after spawn. Registered FIRST: pre_exec hooks run in order.
+        // survives exec; the source fd is owned by the spawn request
+        // and dropped on the spawner thread after spawn returns.
+        // Registered FIRST: pre_exec hooks run in order.
         let child_raw = child_end.as_raw_fd();
         // SAFETY: the hook runs only async-signal-safe libc calls (fcntl/dup2) on a captured fd number, allocates nothing, and returns io::Error on failure.
         unsafe {
@@ -308,8 +309,9 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         let mut cmd = Command::from(std_cmd);
         cmd.process_group(0);
         cmd.kill_on_drop(true);
-        // Keep the child fd alive across spawn: wrap in an OwnedFd held
-        // until after `cmd.spawn` returns.
+        // Keep the child fd alive across spawn: wrap it in an OwnedFd
+        // moved into the spawn request, so cancellation of this async
+        // frame cannot close it while the spawn is still queued.
         // SAFETY: the fd is a freshly created socketpair end that has not been wrapped or closed; from_raw_fd takes sole ownership, so it closes exactly once.
         let child_owned = unsafe { OwnedFd::from_raw_fd(child_end.into_raw_fd()) };
         // T13/M2 fail closed: applying a uid/gid identity requires
@@ -323,10 +325,10 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         // must be one that never retires). The caller's runtime
         // Handle is entered inside the thread so tokio's SIGCHLD/
         // orphan plumbing still registers on the real driver.
-        let mut child = spawn_on_resident_thread(cmd, tokio::runtime::Handle::current())
-            .await
-            .map_err(LaunchError::Io)?;
-        drop(child_owned);
+        let mut child =
+            spawn_on_resident_thread(cmd, child_owned, tokio::runtime::Handle::current())
+                .await
+                .map_err(LaunchError::Io)?;
 
         let pid = child.id().ok_or(LaunchError::Spec("pid"))?;
         // T34f: pidfile `<workerd_pid> <host_pid>` — the STARTUP
@@ -525,9 +527,11 @@ async fn drain_pipe_tailed<R: tokio::io::AsyncRead + Unpin>(
 /// fire when the process is actually gone. The caller's runtime
 /// Handle travels with the request and is `enter()`ed inside the
 /// thread so `tokio::process` registers SIGCHLD/orphan plumbing on
-/// the real driver; the thread itself holds no child handles.
+/// the real driver; the thread itself holds no child handles beyond
+/// the synchronous cleanup of an abandoned spawn.
 async fn spawn_on_resident_thread(
     cmd: Command,
+    control_fd: OwnedFd,
     handle: tokio::runtime::Handle,
 ) -> io::Result<Child> {
     use std::sync::mpsc::{channel, Sender};
@@ -535,6 +539,7 @@ async fn spawn_on_resident_thread(
     enum Req {
         Spawn(
             Command,
+            OwnedFd,
             tokio::runtime::Handle,
             tokio::sync::oneshot::Sender<io::Result<Child>>,
         ),
@@ -545,20 +550,167 @@ async fn spawn_on_resident_thread(
         std::thread::Builder::new()
             .name("workerd-spawner".into())
             .spawn(move || {
-                while let Ok(Req::Spawn(mut cmd, handle, resp)) = rx.recv() {
-                    let _guard = handle.enter();
-                    let _ = resp.send(cmd.spawn());
+                while let Ok(Req::Spawn(mut cmd, control_fd, handle, resp)) = rx.recv() {
+                    #[cfg(test)]
+                    let test_gate = take_spawn_test_gate_for(&cmd);
+                    #[cfg(test)]
+                    if let Some(gate) = &test_gate {
+                        gate.wait_for_release_and_probe(control_fd.as_raw_fd());
+                    }
+                    let spawned = {
+                        let _guard = handle.enter();
+                        cmd.spawn()
+                    };
+                    // The raw fd number captured by `pre_exec` is owned by
+                    // this request until `spawn()` returns. Only after the
+                    // child has either exec'd (with the fd duplicated onto
+                    // fd 3) or reported a pre-exec error may this copy close.
+                    drop(control_fd);
+                    #[cfg(test)]
+                    let spawn_ok = spawned.is_ok();
+                    #[cfg(test)]
+                    let child_pid = spawned.as_ref().ok().and_then(|child| child.id());
+                    if let Err(returned) = resp.send(spawned) {
+                        // The requester was cancelled while this spawn was
+                        // queued or in progress. `kill_on_drop` would signal
+                        // only the leader pid and would not guarantee a reap;
+                        // explicitly kill the process group and synchronously
+                        // collect the leader before servicing another launch.
+                        if let Ok(child) = returned {
+                            kill_reap_unclaimed_child(child);
+                        }
+                    }
+                    #[cfg(test)]
+                    if let Some(gate) = &test_gate {
+                        gate.finish(spawn_ok, child_pid);
+                    }
                 }
             })
             .expect("workerd spawner thread");
         tx
     });
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
-    tx.send(Req::Spawn(cmd, handle, resp_tx))
+    tx.send(Req::Spawn(cmd, control_fd, handle, resp_tx))
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "workerd spawner thread gone"))?;
     resp_rx
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "workerd spawner response lost"))?
+}
+
+/// Kill and reap a successfully spawned child whose response receiver has
+/// already gone away. `process_group(0)` runs before exec, and a fork/exec
+/// spawn with pre-exec hooks only returns success after exec or reports the
+/// child-side error, so the process group already exists here. `try_wait`
+/// reaps the leader directly; dropping the tokio handle alone would only
+/// arrange best-effort orphan collection.
+fn kill_reap_unclaimed_child(mut child: Child) {
+    if let Some(pid) = child.id() {
+        signal_process_group(pid, libc::SIGKILL);
+    }
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(1)),
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default)]
+struct SpawnTestGateState {
+    entered: bool,
+    release: bool,
+    fd_open_after_release: Option<bool>,
+    fd_socket_after_release: Option<bool>,
+    finished: bool,
+    spawn_ok: bool,
+    child_pid: Option<u32>,
+}
+
+#[cfg(test)]
+struct SpawnTestGate {
+    expected_program: std::path::PathBuf,
+    state: std::sync::Mutex<SpawnTestGateState>,
+    changed: std::sync::Condvar,
+}
+
+#[cfg(test)]
+static SPAWN_TEST_GATE: std::sync::Mutex<Option<Arc<SpawnTestGate>>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+impl SpawnTestGate {
+    fn install(expected_program: std::path::PathBuf) -> Arc<Self> {
+        let gate = Arc::new(Self {
+            expected_program,
+            state: std::sync::Mutex::new(SpawnTestGateState::default()),
+            changed: std::sync::Condvar::new(),
+        });
+        *SPAWN_TEST_GATE.lock().expect("spawn test gate") = Some(gate.clone());
+        gate
+    }
+
+    fn wait_for_release_and_probe(&self, fd: std::os::fd::RawFd) {
+        let mut state = self.state.lock().expect("spawn test gate state");
+        state.entered = true;
+        self.changed.notify_all();
+        while !state.release {
+            state = self.changed.wait(state).expect("spawn test gate state");
+        }
+
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let rc = loop {
+            // SAFETY: `stat` points at writable memory sized for the platform
+            // `struct stat`; `fd` is only probed, never consumed or modified.
+            let rc = unsafe { libc::fstat(fd, stat.as_mut_ptr()) };
+            if rc == 0 {
+                break rc;
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                break rc;
+            }
+        };
+        if rc == 0 {
+            // SAFETY: fstat succeeded, so the kernel initialized the struct.
+            let stat = unsafe { stat.assume_init() };
+            state.fd_open_after_release = Some(true);
+            state.fd_socket_after_release = Some((stat.st_mode & libc::S_IFMT) == libc::S_IFSOCK);
+        } else {
+            state.fd_open_after_release = Some(false);
+            state.fd_socket_after_release = Some(false);
+        }
+    }
+
+    fn finish(&self, spawn_ok: bool, child_pid: Option<u32>) {
+        let mut state = self.state.lock().expect("spawn test gate state");
+        state.spawn_ok = spawn_ok;
+        state.child_pid = child_pid;
+        state.finished = true;
+        self.changed.notify_all();
+    }
+
+    fn release(&self) {
+        let mut state = self.state.lock().expect("spawn test gate state");
+        state.release = true;
+        self.changed.notify_all();
+    }
+
+    fn snapshot(&self) -> SpawnTestGateState {
+        *self.state.lock().expect("spawn test gate state")
+    }
+}
+
+#[cfg(test)]
+fn take_spawn_test_gate_for(cmd: &Command) -> Option<Arc<SpawnTestGate>> {
+    let mut installed = SPAWN_TEST_GATE.lock().expect("spawn test gate");
+    let matches = installed
+        .as_ref()
+        .is_some_and(|gate| gate.expected_program.as_os_str() == cmd.as_std().get_program());
+    if matches {
+        installed.take()
+    } else {
+        None
+    }
 }
 
 /// T13/L1: process-group guard. `kill_on_drop` on a `tokio::process::
@@ -628,8 +780,117 @@ pub fn pid_alive(pid: u32) -> bool {
 #[cfg(test)]
 mod launch_security_tests {
     use super::*;
+    use crate::endpoint::WorkerEndpoint;
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
+
+    fn cancellation_spec(dir: &Path) -> TenantLaunchSpec {
+        let binary = dir.join("sleeper.sh");
+        std::fs::write(&binary, "#!/bin/sh\nexec /bin/sleep 3600\n").expect("write sleeper");
+        let mut permissions = std::fs::metadata(&binary)
+            .expect("sleeper metadata")
+            .permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(&binary, permissions).expect("sleeper permissions");
+        let config_path = dir.join("config.json");
+        std::fs::write(&config_path, "{}\n").expect("write config");
+        let mut worker_endpoints = BTreeMap::new();
+        worker_endpoints.insert(
+            "w".to_string(),
+            WorkerEndpoint::Unix(dir.join("sock").join("w.sock")),
+        );
+        TenantLaunchSpec {
+            tenant_id: "cancelled-launch".into(),
+            binary,
+            config_path,
+            config_digest: "d".into(),
+            work_dir: dir.to_path_buf(),
+            external_addrs: vec![],
+            env: Default::default(),
+            base_env: Default::default(),
+            images_endpoints: Default::default(),
+            worker_endpoints,
+            qconsumer_endpoints: Default::default(),
+            wfops_endpoints: Default::default(),
+            cron_endpoints: Default::default(),
+            wfop_tokens: Default::default(),
+            limits: crate::spec::ResourceLimits::default(),
+            heartbeat_endpoint: None,
+            waituntil_endpoint: None,
+            extra_args: vec![],
+            generation: 1,
+            isolation: None,
+            relaunch: None,
+            do_storage: None,
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelled_queued_launch_keeps_control_fd_and_reaps_child() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let spec = cancellation_spec(dir.path());
+        let gate = SpawnTestGate::install(spec.binary.clone());
+        struct ReleaseOnDrop(Arc<SpawnTestGate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _release_on_drop = ReleaseOnDrop(gate.clone());
+        let launcher = ProcessWorkerdLauncher;
+        let launch = tokio::spawn(async move { launcher.launch(&spec).await });
+
+        let mut entered = false;
+        for _ in 0..200 {
+            if gate.snapshot().entered {
+                entered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(entered, "spawner did not receive the launch request");
+
+        launch.abort();
+        let joined = launch.await;
+        assert!(
+            matches!(joined, Err(error) if error.is_cancelled()),
+            "the queued launch future must be fully cancelled before spawn resumes"
+        );
+        gate.release();
+
+        let mut finished = false;
+        for _ in 0..200 {
+            if gate.snapshot().finished {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(finished, "spawner did not finish the cancelled launch");
+        let state = gate.snapshot();
+        assert_eq!(
+            state.fd_open_after_release,
+            Some(true),
+            "the spawn request must still own the control fd after cancellation"
+        );
+        assert_eq!(
+            state.fd_socket_after_release,
+            Some(true),
+            "the owned fd must still be the socketpair end, not a recycled descriptor"
+        );
+        assert!(
+            state.spawn_ok,
+            "spawn must not fail when the requester is cancelled"
+        );
+        let pid = state.child_pid.expect("successful spawn has a pid");
+        assert!(
+            !pid_alive(pid),
+            "abandoned child {pid} must be killed and reaped"
+        );
+    }
 
     #[tokio::test]
     async fn drain_pipe_tailed_handles_multibyte_utf8_across_line_cap() {
