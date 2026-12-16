@@ -508,6 +508,292 @@ fn whoami_transport_error_is_short_and_does_not_echo_reqwest_internals() {
     );
 }
 
+/// Minimal control-plane stand-in for `of doctor`: answers health, identity,
+/// and the cells fallback, recording every request line.
+fn doctor_plane(identity_status: u16) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+            }
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+            seen.lock().unwrap().push(format!("{method} {path}"));
+            let (status, body) = match (method, path) {
+                ("GET", "/healthz") => ("200 OK", r#"{"ok":true}"#.to_string()),
+                ("GET", "/api/v1/identity") if identity_status == 401 => (
+                    "401 Unauthorized",
+                    r#"{"error":{"code":"UNAUTHORIZED","message":"invalid token"}}"#.to_string(),
+                ),
+                ("GET", "/api/v1/identity") if identity_status == 404 => (
+                    "404 Not Found",
+                    r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.to_string(),
+                ),
+                ("GET", "/api/v1/identity") => (
+                    "200 OK",
+                    r#"{"login":"admin","authType":"master"}"#.to_string(),
+                ),
+                ("GET", "/api/v1/cells") => ("200 OK", r#"{"data":{"cells":[]}}"#.to_string()),
+                _ => (
+                    "404 Not Found",
+                    r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.to_string(),
+                ),
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (origin, hits)
+}
+
+fn save_doctor_profile(sandbox: &Sandbox, url: &str) {
+    let path = sandbox.config_home().join("config.json");
+    let mut config = PlaneConfig {
+        current_profile: Some("default".into()),
+        ..PlaneConfig::default()
+    };
+    config.profiles.insert(
+        "default".into(),
+        PlaneProfile {
+            url: url.into(),
+            token: "a".repeat(64),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        },
+    );
+    save_config(&path, &config).expect("save profile config");
+}
+
+fn run_doctor(sandbox: &Sandbox, cwd: &Path, args: &[&str]) -> Output {
+    Command::new(of())
+        .arg("doctor")
+        .args(args)
+        .current_dir(cwd)
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .stdin(Stdio::null())
+        .output()
+        .expect("run of doctor")
+}
+
+#[test]
+fn doctor_checks_control_plane_profile_reachability_and_credential() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path().join("control-plane-work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    let (plane, hits) = doctor_plane(200);
+    save_doctor_profile(&sandbox, &plane);
+
+    let out = run_doctor(&sandbox, &work, &[]);
+    let stdout = text(&out.stdout);
+    assert!(
+        out.status.success(),
+        "stdout={stdout}\nstderr={}",
+        text(&out.stderr)
+    );
+    assert!(stdout.contains("[ok] profile"), "{stdout}");
+    assert!(stdout.contains("[ok] plane"), "{stdout}");
+    assert!(stdout.contains("[ok] credential"), "{stdout}");
+    assert!(stdout.contains("identity 'admin'"), "{stdout}");
+    assert!(stdout.contains("master-token"), "{stdout}");
+    assert!(!stdout.contains(".of does not exist"), "{stdout}");
+    assert!(!stdout.contains("of init"), "{stdout}");
+    let seen = hits.lock().unwrap().clone();
+    assert!(seen.iter().any(|r| r == "GET /healthz"), "{seen:?}");
+    assert!(seen.iter().any(|r| r == "GET /api/v1/identity"), "{seen:?}");
+
+    let json_out = run_doctor(&sandbox, &work, &["--json"]);
+    assert!(json_out.status.success(), "{}", text(&json_out.stderr));
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("doctor stdout is one JSON document");
+    assert_eq!(report["ok"], true);
+    let checks = report["checks"].as_array().expect("checks");
+    let ids: Vec<&str> = checks
+        .iter()
+        .map(|c| c["id"].as_str().expect("check id"))
+        .collect();
+    assert_eq!(ids, vec!["profile", "plane", "credential"]);
+    assert!(checks.iter().all(|c| c["status"] == "ok"), "{checks:?}");
+}
+
+#[test]
+fn doctor_falls_back_to_cells_on_a_plane_without_introspection() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path().join("old-plane-work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    let (plane, hits) = doctor_plane(404);
+    save_doctor_profile(&sandbox, &plane);
+
+    let out = run_doctor(&sandbox, &work, &[]);
+    let stdout = text(&out.stdout);
+    assert!(
+        out.status.success(),
+        "stdout={stdout}\nstderr={}",
+        text(&out.stderr)
+    );
+    assert!(stdout.contains("[ok] credential"), "{stdout}");
+    assert!(stdout.contains("no introspection endpoint"), "{stdout}");
+    assert!(stdout.contains("opaque"), "{stdout}");
+    let seen = hits.lock().unwrap().clone();
+    assert!(seen.iter().any(|r| r == "GET /api/v1/cells"), "{seen:?}");
+}
+
+#[test]
+fn doctor_reports_unreachable_plane_without_failing_non_strict_run() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path().join("unreachable-plane-work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    save_doctor_profile(&sandbox, "http://127.0.0.1:1");
+
+    let out = run_doctor(&sandbox, &work, &[]);
+    let stdout = text(&out.stdout);
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("[action] plane"), "{stdout}");
+    assert!(
+        stdout.contains("cannot reach the plane at http://127.0.0.1:1"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("[action] credential"), "{stdout}");
+    assert!(!stdout.contains(".of does not exist"), "{stdout}");
+}
+
+#[test]
+fn doctor_without_profile_prints_sign_in_guidance() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path().join("unconfigured-work");
+    std::fs::create_dir_all(&work).expect("work dir");
+
+    let out = run_doctor(&sandbox, &work, &[]);
+    let stdout = text(&out.stdout);
+    assert!(
+        out.status.success(),
+        "action status must not fail without --strict: {stdout}"
+    );
+    assert!(stdout.contains("[action] profile"), "{stdout}");
+    assert!(stdout.contains("not signed in"), "{stdout}");
+    assert!(
+        stdout.contains("of login --site http://127.0.0.1:8787"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(".of does not exist"), "{stdout}");
+    assert!(!stdout.contains("of init"), "{stdout}");
+
+    let strict = run_doctor(&sandbox, &work, &["--strict"]);
+    assert!(
+        !strict.status.success(),
+        "--strict must fail on action status"
+    );
+    assert!(text(&strict.stdout).contains("not signed in"));
+
+    let json_out = run_doctor(&sandbox, &work, &["--json"]);
+    assert!(json_out.status.success(), "{}", text(&json_out.stderr));
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("doctor stdout is one JSON document");
+    assert_eq!(report["ok"], true);
+    let checks = report["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["id"], "profile");
+    assert_eq!(checks[0]["status"], "action");
+}
+
+#[test]
+fn doctor_standalone_root_requires_present_or_explicit_root() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path().join("standalone-work");
+    std::fs::create_dir_all(&work).expect("work dir");
+
+    let missing = run_doctor(&sandbox, &work, &["--root", ".of"]);
+    let stdout = text(&missing.stdout);
+    assert!(!missing.status.success(), "{stdout}");
+    assert!(stdout.contains("[fail] root"), "{stdout}");
+    assert!(stdout.contains(".of does not exist"), "{stdout}");
+    assert!(stdout.contains("of init"), "{stdout}");
+    assert!(!stdout.contains("profile"), "{stdout}");
+
+    let root = work.join(".of");
+    OfLocal::init(
+        &root,
+        &InitParams {
+            cell_id: "local".into(),
+            tenant_id: "local".into(),
+            facade_manifest: None,
+            facade_dist_root: None,
+            max_versions_per_worker: None,
+        },
+    )
+    .expect("init root");
+    let present = run_doctor(&sandbox, &work, &[]);
+    let stdout = text(&present.stdout);
+    assert!(
+        present.status.success(),
+        "stdout={stdout}\nstderr={}",
+        text(&present.stderr)
+    );
+    assert!(stdout.contains("[ok] root"), "{stdout}");
+    assert!(!stdout.contains("[ok] profile"), "{stdout}");
+}
+
+#[test]
+fn doctor_reports_untrusted_profile_permissions_without_network_probe() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let work = sandbox.path().join("bad-mode-work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    let (plane, hits) = doctor_plane(200);
+    save_doctor_profile(&sandbox, &plane);
+    let config = sandbox.config_home().join("config.json");
+    std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+    let out = run_doctor(&sandbox, &work, &[]);
+    let stdout = text(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    assert!(stdout.contains("[fail] profile"), "{stdout}");
+    assert!(stdout.contains("chmod 600"), "{stdout}");
+    assert!(!stdout.contains(".of does not exist"), "{stdout}");
+    assert!(
+        hits.lock().unwrap().is_empty(),
+        "doctor must not send a credential to an untrusted config file"
+    );
+}
+
+#[test]
+fn doctor_reports_rejected_control_plane_credential() {
+    let sandbox = Sandbox::new();
+    let work = sandbox.path().join("rejected-cred-work");
+    std::fs::create_dir_all(&work).expect("work dir");
+    let (plane, _) = doctor_plane(401);
+    save_doctor_profile(&sandbox, &plane);
+
+    let out = run_doctor(&sandbox, &work, &[]);
+    let stdout = text(&out.stdout);
+    assert!(!out.status.success(), "{stdout}");
+    assert!(stdout.contains("[ok] plane"), "{stdout}");
+    assert!(stdout.contains("[fail] credential"), "{stdout}");
+    assert!(stdout.contains("rejected"), "{stdout}");
+    assert!(!stdout.contains("[ok] credential"), "{stdout}");
+    assert!(!stdout.contains(".of does not exist"), "{stdout}");
+}
+
 #[test]
 fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
     let sandbox = Sandbox::new();

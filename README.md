@@ -292,13 +292,18 @@ To deploy to a control plane instead, sign in once with `of login`
 targets that console's origin; `--site <url>` targets a self-hosted plane,
 default is the local all-in-one at http://127.0.0.1:8787) and then run
 `of deploy <worker_dir>`; the [CLI reference](docs/cli-reference.md) covers
-login profiles, hostnames, secrets, logs and analytics queries.
+login profiles, hostnames, secrets, logs and analytics queries. Run
+`of doctor` from a directory without a standalone `.of/` root to check the
+selected control-plane profile's config file permissions, plane reachability
+and credential introspection (the same check `of whoami` prints), or pass
+`--root <dir>` to diagnose a standalone root instead.
 
 Other operator commands: `of logs --root <dir> <worker> [--follow]
 [--since 5m] [--level error] [--json]` (read-only tail, never consumes
 the drain cursor) and `of doctor [--root <dir>] [--json] [--strict]`
-(workerd pin, root/key permissions, disk, ports, facade manifest,
-service health, project config).
+(standalone: workerd pin, root/key permissions, disk, ports, facade
+manifest, service health, project config; control plane without `--root`
+and no `.of/`: profile permissions, plane reachability, credential).
 
 ## Building and testing
 

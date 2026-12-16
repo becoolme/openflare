@@ -1021,6 +1021,25 @@ impl IdentityOutcome {
     }
 }
 
+/// Credential kind label shared by `of whoami` and `of doctor`. The plane's
+/// own credential-kind verdict wins when it is offered; the shape heuristic
+/// is the fallback for planes that predate authType. Member logins can never
+/// contain a colon, so the composite key identity is unambiguous even when
+/// the heuristic has to decide.
+pub fn credential_kind(outcome: &IdentityOutcome, token: &str) -> &'static str {
+    match outcome {
+        IdentityOutcome::Identity(report) => match report.auth_type.as_deref() {
+            Some("master") => "master-token",
+            Some("member") => "member",
+            Some("api-key") => "api-key",
+            _ if report.login == "admin" => "master-token",
+            _ if report.login.starts_with("api-key:") => "api-key",
+            _ => "member",
+        },
+        _ => credential_shape(token).as_str(),
+    }
+}
+
 /// Verify the client's credential against the plane's introspection
 /// endpoint. Network failures are Err (the plane is unreachable and
 /// nothing can be verified); the outcome enum carries the verdict.
