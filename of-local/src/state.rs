@@ -853,6 +853,7 @@ impl LocalState {
             revision: self.revision,
             tenants: vec![TenantDesired {
                 networks: Vec::new(),
+                edge_security: None,
                 standalone_containers: Vec::new(),
                 tenant_id: self.tenant_id.clone(),
                 workers,

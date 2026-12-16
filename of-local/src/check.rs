@@ -269,6 +269,7 @@ pub(crate) fn validate_packed_worker_with_reference_stubs(
         revision: 1,
         tenants: vec![TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: CHECK_TENANT.to_string(),
             workers,

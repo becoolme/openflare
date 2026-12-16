@@ -95,6 +95,9 @@ pub struct PreviewBinding {
 /// converge — never mutated in place.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RouteTable {
+    pub(crate) security: HashMap<String, Arc<crate::edge_security::Compiled>>,
+    // Workers can be held on the previous generation while App routes advance.
+    held_security: HashMap<String, Arc<crate::edge_security::Compiled>>,
     map: Arc<HashMap<String, RouteTarget>>,
     /// Dev-only catch-all target — populated when the desired doc
     /// contains exactly ONE worker (the `of dev` shape). The ingress
@@ -157,6 +160,27 @@ fn finish_host(host: String) -> Option<String> {
 }
 
 impl RouteTable {
+    pub(crate) fn security_for(
+        &self,
+        target: &RouteTarget,
+    ) -> Option<&crate::edge_security::Compiled> {
+        let team = target.tenant_id();
+        if matches!(target, RouteTarget::Worker(_)) {
+            if let Some(old) = self.held_security.get(team) {
+                return Some(old);
+            }
+        }
+        self.security.get(team).map(Arc::as_ref)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_route(host: &str, target: RouteTarget) -> Self {
+        Self {
+            map: Arc::new(HashMap::from([(host.to_owned(), target)])),
+            ..Self::default()
+        }
+    }
+
     /// Build from a verified snapshot, production hostnames only.
     ///
     /// Preview hostnames stay unroutable here: the preview domain is host
@@ -285,6 +309,19 @@ impl RouteTable {
             }
         }
         Self {
+            held_security: HashMap::new(),
+            security: verified
+                .tenants
+                .iter()
+                .filter_map(|t| {
+                    Some((
+                        t.tenant_id.clone(),
+                        Arc::new(crate::edge_security::Compiled::new(
+                            t.edge_security.as_ref()?,
+                        )),
+                    ))
+                })
+                .collect(),
             map: Arc::new(map),
             catch_all: (worker_count == 1)
                 .then_some(only_target)
@@ -356,7 +393,24 @@ impl RouteTable {
                 _ => None,
             },
         };
+        let mut held_security = HashMap::new();
+        for target in map.values().chain(catch_all.iter()) {
+            let team = target.tenant_id();
+            if matches!(target, RouteTarget::Worker(_)) && hold_back(team) {
+                if let Some(policy) = previous
+                    .held_security
+                    .get(team)
+                    .or_else(|| previous.security.get(team))
+                {
+                    held_security
+                        .entry(team.to_owned())
+                        .or_insert_with(|| policy.clone());
+                }
+            }
+        }
         Self {
+            held_security,
+            security: next.security,
             map: Arc::new(map),
             catch_all,
         }
@@ -475,6 +529,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn edge_security_survives_repeated_worker_holdbacks() {
+        let mut old = RouteTable::from_desired(&preview_desired());
+        let team = old
+            .lookup("api.example.com")
+            .unwrap()
+            .tenant_id()
+            .to_owned();
+        let policy = serde_json::from_str(r#"{"lists":{},"rules":[]}"#).unwrap();
+        old.security
+            .insert(team, Arc::new(crate::edge_security::Compiled::new(&policy)));
+        for _ in 0..2 {
+            old = RouteTable::publish_when_ready(&old, RouteTable::default(), |_| true);
+            assert!(old
+                .security_for(old.lookup("api.example.com").unwrap())
+                .is_some());
+        }
+        let ready = RouteTable::publish_when_ready(
+            &old,
+            RouteTable::from_desired(&preview_desired()),
+            |_| false,
+        );
+        assert!(ready
+            .security_for(ready.lookup("api.example.com").unwrap())
+            .is_none());
+    }
+
     fn preview_desired() -> ComputeDesired {
         use snapshot_protocol::compute_desired::{
             BindingDesired, PreviewDesired, RouteDesired, TenantDesired, VersionDesired,
@@ -501,6 +582,7 @@ mod tests {
             revision: 3,
             tenants: vec![TenantDesired {
                 networks: Vec::new(),
+                edge_security: None,
                 standalone_containers: Vec::new(),
                 tenant_id: "t1".into(),
                 workers: vec![
@@ -680,6 +762,7 @@ mod tests {
             revision: 1,
             tenants: vec![TenantDesired {
                 networks: Vec::new(),
+                edge_security: None,
                 standalone_containers: Vec::new(),
                 tenant_id: "t1".into(),
                 workers: vec![
@@ -750,6 +833,7 @@ mod tests {
             revision: 1,
             tenants: vec![snapshot_protocol::compute_desired::TenantDesired {
                 networks: Vec::new(),
+                edge_security: None,
                 standalone_containers: Vec::new(),
                 tenant_id: "t1".into(),
                 workers: vec![snapshot_protocol::compute_desired::WorkerDesired {

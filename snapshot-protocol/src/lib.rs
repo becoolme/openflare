@@ -35,3 +35,5 @@ pub use envelope::{
     SignedSnapshot, SigningKey, TrustedKey, Verified,
 };
 pub use error::SnapshotError;
+
+pub mod edge;

@@ -1754,6 +1754,14 @@ fn rewrite_query(uri: &mut axum::http::Uri, query: &str) -> Result<(), IngressEr
     Ok(())
 }
 
+#[derive(Clone)]
+struct ResolvedGeo(Option<crate::geoip::GeoRecord>);
+impl crate::geoip::GeoLookup for ResolvedGeo {
+    fn lookup(&self, _: std::net::IpAddr) -> Option<crate::geoip::GeoRecord> {
+        self.0.clone()
+    }
+}
+
 async fn proxy_inner(
     state: Arc<IngressState>,
     peer: SocketAddr,
@@ -1775,6 +1783,44 @@ async fn proxy_inner(
         .lookup(&host)
         .or_else(|| dev_catch_all_target(&state, routes.as_ref(), &host))
         .ok_or(IngressError::UnknownHost)?;
+    // PREVIEW ACCESS: a preview hostname is authenticated BEFORE any
+    // tenant work. Missing/expired/mismatched tokens are a hard 403 —
+    // there is no anonymous mode and no fallback to the production
+    // instance. The token is accepted from the query string (a shareable
+    // link) or from the host-scoped bootstrap cookie, and is stripped
+    // from the forwarded request either way.
+    let preview_set_cookie = match target.as_worker().and_then(|w| w.preview.as_ref()) {
+        Some(binding) => authorize_preview(&state, &mut req, binding)?,
+        None => None,
+    };
+
+    if let Some(policy) = routes.security_for(target) {
+        let ip = geoip_lookup_ip(&state.client_ip, &peer.ip(), req.headers());
+        let record = ip.and_then(|ip| state.geoip.as_ref()?.lookup(ip));
+        let mut cf = cf_metadata(&state.client_ip, &peer.ip(), req.headers());
+        if let Some(r) = &record {
+            cf.merge_geo(r);
+        }
+        let visitor = crate::edge_security::Visitor {
+            ip,
+            country: cf.country.as_deref(),
+            asn: cf.asn,
+            host: &host,
+            req: &req,
+        };
+        if let Some(status) = state.traffic.security.check(policy, target, visitor) {
+            return Ok((
+                if status == 429 {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+                [("cache-control", "no-store")],
+            )
+                .into_response());
+        }
+        req.extensions_mut().insert(ResolvedGeo(record));
+    }
     let target = match target {
         crate::route::RouteTarget::Worker(w) => w,
         crate::route::RouteTarget::Container(ctr) => {
@@ -1782,17 +1828,6 @@ async fn proxy_inner(
             drop(routes);
             return proxy_container(state, peer, req, &host, &ctr).await;
         }
-    };
-
-    // PREVIEW ACCESS: a preview hostname is authenticated BEFORE any
-    // tenant work. Missing/expired/mismatched tokens are a hard 403 —
-    // there is no anonymous mode and no fallback to the production
-    // instance. The token is accepted from the query string (a shareable
-    // link) or from the host-scoped bootstrap cookie, and is stripped
-    // from the forwarded request either way.
-    let preview_set_cookie = match &target.preview {
-        Some(binding) => authorize_preview(&state, &mut req, binding)?,
-        None => None,
     };
 
     // B12: request accounting starts once routing resolves to a
@@ -2448,7 +2483,9 @@ async fn handle_routed(
                     // The tenant may have gone to sleep between the
                     // state check and the resolve: wake, then retry.
                     attempt += 1;
-                    if attempt < 3 && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await? {
+                    if attempt < 3
+                        && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await?
+                    {
                         continue;
                     }
                     return Err(IngressError::WorkerUnavailable);
@@ -2460,7 +2497,9 @@ async fn handle_routed(
                     attempt += 1;
                     // A slot closed by a hibernation attempt: wake
                     // (aborts the attempt / relaunches) and retry.
-                    if attempt < 3 && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await? {
+                    if attempt < 3
+                        && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await?
+                    {
                         continue;
                     }
                     if attempt >= 2 {
@@ -2515,10 +2554,16 @@ async fn handle_routed(
         peer,
         &state.forwarded_proto,
         &state.client_ip,
-        state
-            .geoip
-            .as_deref()
-            .map(|g| g as &dyn crate::geoip::GeoLookup),
+        parts
+            .extensions
+            .get::<ResolvedGeo>()
+            .map(|g| g as &dyn crate::geoip::GeoLookup)
+            .or_else(|| {
+                state
+                    .geoip
+                    .as_deref()
+                    .map(|g| g as &dyn crate::geoip::GeoLookup)
+            }),
         parts.version,
         is_ws,
     );
@@ -2789,10 +2834,16 @@ async fn proxy_container_inner(
         peer,
         &state.forwarded_proto,
         &state.client_ip,
-        state
-            .geoip
-            .as_deref()
-            .map(|g| g as &dyn crate::geoip::GeoLookup),
+        parts
+            .extensions
+            .get::<ResolvedGeo>()
+            .map(|g| g as &dyn crate::geoip::GeoLookup)
+            .or_else(|| {
+                state
+                    .geoip
+                    .as_deref()
+                    .map(|g| g as &dyn crate::geoip::GeoLookup)
+            }),
         parts.version,
         is_ws,
     );
@@ -4926,6 +4977,83 @@ mod ws_tests {
         req.headers_mut()
             .insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6"));
         req
+    }
+
+    #[tokio::test]
+    async fn edge_security_protects_http_and_upgrade_before_dispatch() {
+        let state = container_state(std::path::Path::new("/unused"));
+        let peer = "192.0.2.1:1234".parse().unwrap();
+        for target in [
+            crate::route::RouteTarget::Container(ctr_target()),
+            crate::route::RouteTarget::Worker(crate::route::WorkerRoute {
+                tenant_id: "team-a".into(),
+                worker_id: "w".into(),
+                version_id: "v".into(),
+                assets_first: false,
+                images: false,
+                preview: None,
+                cache: None,
+                traffic_collect_paths: false,
+            }),
+        ] {
+            let mut table = RouteTable::test_route("app.example.com", target);
+            let mut policy:snapshot_protocol::edge::Policy=serde_json::from_value(serde_json::json!({
+          "lists":{},"rules":[{"id":"r","action":"block","resource":"","port":"","host":"","rate":1,"period":60,"burst":1,"simulate":false,
+          "groups":[[{"field":"ip","name":"","op":"is","value":"192.0.2.1"}]]}]
+          })).unwrap();
+            let install = |table: &mut RouteTable, p: &snapshot_protocol::edge::Policy| {
+                table.security.insert(
+                    "team-a".into(),
+                    Arc::new(crate::edge_security::Compiled::new(p)),
+                );
+                state.set_routes(table.clone());
+            };
+            if let Some(worker) = table.lookup_worker("app.example.com") {
+                let mut preview = worker.clone();
+                preview.preview = Some(PreviewBinding {
+                    version_id: "v".into(),
+                    worker_id: "w".into(),
+                });
+                let mut protected = RouteTable::test_route(
+                    "app.example.com",
+                    crate::route::RouteTarget::Worker(preview),
+                );
+                install(&mut protected, &policy);
+                assert!(matches!(
+                    proxy_inner(state.clone(), peer, ctr_request()).await,
+                    Err(IngressError::PreviewForbidden(_))
+                ));
+            }
+            install(&mut table, &policy);
+            let mut req = ctr_request();
+            req.headers_mut()
+                .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            req.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+            assert_eq!(
+                proxy_inner(state.clone(), peer, req)
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+            policy.rules[0].action = snapshot_protocol::edge::Action::Limit;
+            install(&mut table, &policy);
+            // The first request is allowed through to the absent upstream.
+            assert!(proxy_inner(state.clone(), peer, ctr_request())
+                .await
+                .is_err());
+            assert_eq!(
+                proxy_inner(state.clone(), peer, ctr_request())
+                    .await
+                    .unwrap()
+                    .status(),
+                429
+            );
+        }
+        let samples = state.traffic().collect().await.security_events;
+        assert_eq!(samples.len(), 4);
+        assert!(!serde_json::to_string(&samples).unwrap().contains("x=1"));
     }
 
     #[test]
