@@ -1230,18 +1230,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
             }
         });
-        // DO alarm index: persisted in the cell state dir so it survives
-        // controller restarts. Without a state dir it is memory-only and
-        // every class is re-observed on the next report tick.
-        let alarm_path = config
+        // DO alarm index and report counter baselines: persisted in the cell
+        // state dir so they survive controller restarts. Without a state dir
+        // the alarm index is memory-only and report baselines are not
+        // durable (a restart re-sends cumulative pod counters as a first
+        // sample).
+        let cell_state_dir = config
             .fence_file
             .as_ref()
             .and_then(|f| std::path::Path::new(f).parent().map(|d| d.to_path_buf()))
-            .or_else(|| config.cron_state_dir.clone())
-            .map(|d| cell_controller::alarm_index::index_path(&d));
+            .or_else(|| config.cron_state_dir.clone());
+        let alarm_path = cell_state_dir
+            .as_deref()
+            .map(cell_controller::alarm_index::index_path);
+        let report_state_path = cell_state_dir
+            .as_deref()
+            .map(cell_controller::report::report_state_path);
         if alarm_path.is_none() {
             tracing::warn!(
-                "no cell state dir — DO alarm index is in-memory only (rebuilt each tick)"
+                "no cell state dir — DO alarm index and report baselines are in-memory only"
             );
         }
         let alarm_index =
@@ -1283,6 +1290,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     if let Some(sampler) = host_sampler {
                         reporter = reporter.with_host_sampler(sampler);
+                    }
+                    if let Some(path) = report_state_path {
+                        reporter = reporter.with_state_file(path);
                     }
                     let mut tick = tokio::time::interval(every);
                     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

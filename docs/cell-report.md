@@ -23,6 +23,12 @@ Each tick:
 2. Diffs counters against the previous scrape and sends **window deltas**.
    A newly seen series after the first sample contributes `0` (unknown
    baseline), never its lifetime value; a process restart sets `reset`.
+   Pod/boot, D1, DO-usage and container baselines are persisted in the cell
+   state directory (`report-state.json`, mode 0600, atomic write) so a
+   controller-only restart continues from the pending report's candidate
+   baselines or the last acknowledged counters instead of resending cumulative
+   values as a new first sample. Without a cell state directory (no fence file
+   parent and no `cron_state_dir`) the checkpoint is memory-only.
 3. Queries `of-sql` `POST /internal/stats` (signed service auth) for the D1
    databases and queues declared by the signed desired.
 4. Calls each pod's `POST /v1/introspect/instances` for the declared
@@ -30,10 +36,17 @@ Each tick:
 5. `POST /api/internal/clusters/<cell>/of/metrics` with one document.
 
 A failed pod/data-plane/class scan only adds an entry to `resources.errors`;
-the rest of the report is still pushed. Failed pushes keep the delta state, so
-the next successful push covers the lost window. The control plane stores the
-report idempotently per `(cell, sampledAtMs)`, so a retried HTTP push cannot
-double-count a window.
+the rest of the report is still pushed. A failed or ambiguous push keeps the
+exact report body pending and replays it (same `sampledAtMs`) before any newer
+collection, so counters accrued meanwhile are sent in the following report's
+delta rather than merged into a second timestamp. The control plane stores
+reports idempotently per `(cell, sampledAtMs)`, so a dropped acknowledgement or
+duplicate delivery cannot double-count a window. The pending report and the
+candidate baselines are written to `report-state.json` before the push; after
+acceptance the checkpoint is rewritten without the pending report. A crash
+between delivery and acknowledgement therefore replays the same report on the
+next start and the control plane deduplicates it. The same checkpoint preserves
+per-pod and boot baselines across a controller-only restart.
 
 ## Wire shape
 

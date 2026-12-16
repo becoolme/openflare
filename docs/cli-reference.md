@@ -691,7 +691,8 @@ differences do not share storage. A resource that merely has the binding's
 name is never used as a substitute. Redeploys keep a resource already bound by
 the worker when it is the legacy or current automatic target. If an ambiguous
 legacy target is shared by another colliding automatic binding, deploy fails
-before binding and requires an explicit target. Explicitly naming the same
+during read-only planning, before any resource is created or bound, and
+requires an explicit target. Explicitly naming the same
 resource remains supported. An explicit target that does not exist fails
 before worker/version creation, even when it equals the binding name.
 

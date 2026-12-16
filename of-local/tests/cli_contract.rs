@@ -1214,3 +1214,215 @@ fn plane_deploy_redeploys_an_existing_worker_without_recreating_it() {
         "redeploy never uploaded a version: {requests:?}"
     );
 }
+
+/// Plane stand-in for deploy validation ordering: lists are empty and the
+/// KV create endpoint works, so a write would be visible if ordering regressed.
+fn deploy_validation_plane()
+-> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let hits = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = hits.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = header.split_once(':') {
+                    if k.eq_ignore_ascii_case("content-length") {
+                        content_length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts
+                .next()
+                .unwrap_or("")
+                .split('?')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            seen.lock().unwrap().push(format!("{method} {path}"));
+            let (status, payload) = match (method.as_str(), path.as_str()) {
+                ("GET", "/api/v1/cells/local/kv/namespaces") => {
+                    ("200 OK", r#"{"data":{"namespaces":[]}}"#.to_string())
+                }
+                ("POST", "/api/v1/cells/local/kv/namespaces") => (
+                    "201 Created",
+                    r#"{"data":{"namespace":{"namespace_id":"eeeeeeeeeeeeeeeeeeeeeeeeee","title":"cli-order-cache"}}}"#
+                        .to_string(),
+                ),
+                ("GET", "/api/v1/cells/local/r2/buckets") => {
+                    ("200 OK", r#"{"data":{"buckets":[]}}"#.to_string())
+                }
+                _ => (
+                    "404 Not Found",
+                    r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.to_string(),
+                ),
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (origin, hits)
+}
+
+#[test]
+fn plane_deploy_validates_before_provisioning_and_dry_run_is_read_only() {
+    let sandbox = Sandbox::new();
+    let dir = sandbox.worker(
+        "cli-order",
+        "index.js",
+        "export default { fetch() { return new Response('ok') } }\n",
+    );
+    let token = sandbox.path().join("token");
+    std::fs::write(&token, "a".repeat(64)).expect("token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    let (plane, hits) = deploy_validation_plane();
+    let base_args = |worker_dir: &Path, dry_run: bool| {
+        let mut args = vec![
+            "deploy".to_string(),
+            "--site".to_string(),
+            plane.clone(),
+            "--cell".to_string(),
+            "local".to_string(),
+            "--team".to_string(),
+            "default".to_string(),
+            "--token-file".to_string(),
+            token.display().to_string(),
+        ];
+        if dry_run {
+            args.push("--dry-run".to_string());
+        }
+        args.push(worker_dir.display().to_string());
+        args
+    };
+    std::fs::write(
+        dir.join("of.toml"),
+        "name = \"cli-order\"\nmainModule = \"index.js\"\ncompatibilityDate = \"2024-09-25\"\n\n[bindings.kv]\nCACHE = { autoProvision = true }\n\n[bindings.r2]\nFILES = \"missing-bucket\"\n",
+    )
+    .expect("mixed config");
+    let out = Command::new(of())
+        .args(base_args(&dir, false))
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .output()
+        .expect("run of deploy");
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("bucket 'missing-bucket' not found"), "{stderr}");
+    let requests = hits.lock().unwrap().clone();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request == "POST /api/v1/cells/local/kv/namespaces"),
+        "mixed validation failure created a KV namespace: {requests:?}"
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|request| request == "GET /api/v1/cells/local/kv/namespaces"),
+        "{requests:?}"
+    );
+
+    std::fs::write(
+        dir.join("of.toml"),
+        "name = \"cli-order\"\nmainModule = \"index.js\"\ncompatibilityDate = \"2024-09-25\"\n\n[bindings.kv]\nCACHE = { autoProvision = true }\n\n[[tailConsumers]]\nservice = \"missing-tail\"\n",
+    )
+    .expect("tail config");
+    let out = Command::new(of())
+        .args(base_args(&dir, false))
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .output()
+        .expect("run of deploy");
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("target worker 'missing-tail' not found"),
+        "{stderr}"
+    );
+    let requests = hits.lock().unwrap().clone();
+    assert!(
+        !requests
+            .iter()
+            .any(|request| request == "POST /api/v1/cells/local/kv/namespaces"),
+        "later reference validation failure created a KV namespace: {requests:?}"
+    );
+
+    std::fs::write(
+        dir.join("of.toml"),
+        "name = \"cli-order\"\nmainModule = \"index.js\"\ncompatibilityDate = \"2024-09-25\"\n\n[bindings.kv]\nCACHE = { autoProvision = true }\n",
+    )
+    .expect("kv config");
+    let out = Command::new(of())
+        .args(base_args(&dir, false))
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .output()
+        .expect("run of deploy");
+    let stderr = text(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        // Auto-provisioned names carry a `--<16 hex>` digest of worker+binding.
+        stderr.contains("created this deploy: KV namespace 'cli-order-cache--"),
+        "later write failure did not identify created resources: {stderr}"
+    );
+    assert!(stderr.contains("retry the deploy to reuse"), "{stderr}");
+    let requests = hits.lock().unwrap().clone();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request == "POST /api/v1/cells/local/kv/namespaces"),
+        "{requests:?}"
+    );
+    assert!(
+        !requests.iter().any(|request| request.starts_with("DELETE ")),
+        "{requests:?}"
+    );
+
+    let before_dry_run = hits.lock().unwrap().len();
+    let out = Command::new(of())
+        .args(base_args(&dir, true))
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .output()
+        .expect("run of deploy --dry-run");
+    let stderr = text(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(
+        hits.lock().unwrap().len(),
+        before_dry_run,
+        "dry run reached the plane"
+    );
+}

@@ -23,6 +23,7 @@ use of_local::cli::vectorize::cmd_vectorize;
 use of_local::cli::wfop::cmd_wfop_plane;
 use of_local::cli::worker_lifecycle::{cmd_rollback_plane, cmd_versions_plane};
 use of_local::cli::workflows::cmd_workflows_plane;
+use of_local::hidden_input::prompt_hidden_line;
 use of_local::terminal_text::sanitize_terminal_text;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
@@ -2226,38 +2227,6 @@ fn read_plane_token(args: &[String]) -> Result<String, String> {
     }
     of_local::plane::validate_token(&token)?;
     Ok(token)
-}
-
-/// Interactive token prompt: one line from the terminal with echo off, so a
-/// pasted secret never lands in scrollback. The prompt goes to stderr to keep
-/// stdout clean. Echo is restored even when the read fails.
-fn prompt_hidden_line(prompt: &str) -> Result<String, String> {
-    use std::io::{BufRead, Write};
-    use std::os::fd::AsRawFd;
-    let fd = std::io::stdin().as_raw_fd();
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
-    // SAFETY: `termios` is a plain C struct of integer fields and bytes, so
-    // the all-zero bit pattern is a valid value; `tcgetattr` overwrites it
-    // before any field is read.
-    let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd` is stdin, checked to be a terminal; `saved` is a valid out-pointer.
-    let have_tty = unsafe { libc::tcgetattr(fd, &mut saved) } == 0;
-    if have_tty {
-        let mut quiet = saved;
-        quiet.c_lflag &= !libc::ECHO;
-        quiet.c_lflag |= libc::ECHONL;
-        // SAFETY: same fd; `quiet` is a fully initialised copy of `saved`.
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) };
-    }
-    let mut line = String::new();
-    let read = std::io::stdin().lock().read_line(&mut line);
-    if have_tty {
-        // SAFETY: restores the attributes read above.
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &saved) };
-    }
-    read.map_err(|e| format!("read token: {e}"))?;
-    Ok(line)
 }
 
 fn json_ids(data: &serde_json::Value, list_key: &str, id_key: &str) -> Vec<String> {
@@ -7706,7 +7675,7 @@ async fn cmd_deploy_plane_inner(
         .and_then(|v| v.as_str())
         .ok_or("mainModule missing after config normalization")?;
     let client = of_local::plane::PlaneClient::new(profile)?;
-    let mut bindings = of_local::plane::translate_plane_bindings(
+    let mut resource_plan = of_local::plane::plan_plane_bindings(
         &client,
         cell,
         team,
@@ -7723,12 +7692,12 @@ async fn cmd_deploy_plane_inner(
         meta.get("durableObjectMigrations"),
     )
     .await?;
-    bindings.extend(durable_objects.bindings.clone());
-    let queue_consumers = of_local::plane::translate_plane_queue_consumers(
+    of_local::plane::plan_plane_queue_consumers(
         &client,
         cell,
         team,
         meta.get("queueConsumers"),
+        &mut resource_plan,
     )
     .await?;
     let version_metadata = of_local::plane::plane_version_metadata(
@@ -7774,13 +7743,14 @@ async fn cmd_deploy_plane_inner(
     if let Some(pending) = &g.pending_assets {
         of_local::plane::validate_plane_assets_payload(pending)?;
     }
+    let planned_bindings = resource_plan.bindings();
     if let Some(assets) = &assets_config {
-        let pending = g
-            .pending_assets
+        g.pending_assets
             .as_ref()
             .ok_or("internal error: assets config without scanned asset content")?;
-        if bindings
+        if planned_bindings
             .iter()
+            .chain(durable_objects.bindings.iter())
             .any(|b| b.get("name").and_then(|v| v.as_str()) == Some(assets.binding.as_str()))
         {
             return Err(format!(
@@ -7788,25 +7758,20 @@ async fn cmd_deploy_plane_inner(
                 assets.binding
             ));
         }
-        if bindings.len() >= 64 {
+        if planned_bindings.len() + durable_objects.bindings.len() >= 64 {
             return Err("control-plane deploy accepts at most 64 resource bindings".into());
         }
-        bindings.push(serde_json::json!({
-            "name": assets.binding,
-            "type": "ASSETS",
-            "resourceId": pending.manifest_digest,
-            "permissionRead": true,
-            "permissionWrite": false,
-        }));
     }
+    let planned_assets_bindings = planned_bindings
+        .iter()
+        .chain(durable_objects.bindings.iter())
+        .filter(|binding| binding.get("type").and_then(|v| v.as_str()) == Some("ASSETS"))
+        .count()
+        + usize::from(assets_config.is_some());
     if assets_config
         .as_ref()
         .is_some_and(|assets| assets.routing.is_some())
-        && bindings
-            .iter()
-            .filter(|binding| binding.get("type").and_then(|v| v.as_str()) == Some("ASSETS"))
-            .count()
-            > 1
+        && planned_assets_bindings > 1
     {
         return Err(
             "control-plane deploy cannot combine precomputed asset bindings with assetsFirst/runWorkerFirst routing yet; deploy them without routing or use a single directory assets binding"
@@ -7826,7 +7791,10 @@ async fn cmd_deploy_plane_inner(
                 return Err("versionMetadata binding conflicts with another env binding".into());
             }
         }
-        for binding in &bindings {
+        for binding in planned_bindings
+            .iter()
+            .chain(durable_objects.bindings.iter())
+        {
             let name = binding
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -7834,6 +7802,14 @@ async fn cmd_deploy_plane_inner(
             if !env_names.insert(name.to_string()) {
                 return Err(format!(
                     "binding name '{name}' conflicts with another env binding"
+                ));
+            }
+        }
+        if let Some(assets) = &assets_config {
+            if !env_names.insert(assets.binding.clone()) {
+                return Err(format!(
+                    "binding name '{}' conflicts with another env binding",
+                    assets.binding
                 ));
             }
         }
@@ -7845,55 +7821,6 @@ async fn cmd_deploy_plane_inner(
                 ));
             }
         }
-    }
-    let mut body = serde_json::json!({
-        "versionId": fresh_version_id()?,
-        "mainModule": main_module,
-        "modules": modules,
-        "compatibilityDate": meta.get("compatibilityDate").cloned().unwrap_or_else(|| serde_json::json!("2025-01-01")),
-        "compatibilityFlags": meta.get("compatibilityFlags").cloned().unwrap_or_else(|| serde_json::json!([])),
-        "crons": meta.get("crons").cloned().unwrap_or_else(|| serde_json::json!([])),
-        "queueConsumers": queue_consumers,
-        "tailConsumers": tail_consumers,
-        "streamingTailConsumers": streaming_tail_consumers,
-        "versionMetadata": version_metadata,
-        "observability": observability,
-        "bindings": bindings,
-        "activate": true,
-        "publish": true,
-    });
-    if let Some(tag) = overrides.tag.as_deref().filter(|tag| !tag.is_empty()) {
-        body["tag"] = serde_json::json!(tag);
-    }
-    if !quotas.is_null() {
-        body["quotas"] = quotas;
-    }
-    if !durable_objects.classes.is_empty() {
-        body["durableObjectClasses"] = serde_json::json!(durable_objects
-            .classes
-            .iter()
-            .map(|class| serde_json::json!({
-                "className": class.class_name,
-                "enableSql": class.enable_sql,
-            }))
-            .collect::<Vec<_>>());
-    }
-    if let Some(assets) = &assets_config {
-        if let Some(routing) = assets.routing {
-            body["assetsRouting"] = serde_json::json!(routing);
-        }
-        if !assets.run_worker_first.is_empty() {
-            body["assetsRunWorkerFirst"] = serde_json::json!(assets.run_worker_first);
-        }
-        if let Some(base_path) = &assets.base_path {
-            body["assetsBasePath"] = serde_json::json!(base_path);
-        }
-    }
-    // deploy-source treats an absent `vars` key as "inherit current rows".
-    // Use that safer behavior for a worker whose config declares no vars;
-    // once vars are declared the config is authoritative for the whole set.
-    if !vars.is_empty() {
-        body["vars"] = serde_json::Value::Object(vars);
     }
     let worker_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}");
     let mut worker_exists = false;
@@ -8081,11 +8008,91 @@ async fn cmd_deploy_plane_inner(
             ));
         }
     }
+    let version_id = fresh_version_id()?;
+    // Every validation and read-only lookup above has passed. Provision only
+    // the missing resources planned from the fetched metadata, then build the
+    // version body with the resolved ids.
+    let provisioning =
+        of_local::plane::execute_plane_resource_plan(&client, cell, team, &mut resource_plan)
+            .await?;
+    macro_rules! deploy_step {
+        ($expr:expr) => {
+            match $expr {
+                Ok(value) => value,
+                Err(err) => return Err(provisioning.append_error_context(err)),
+            }
+        };
+    }
+    let mut bindings = resource_plan.bindings();
+    bindings.extend(durable_objects.bindings.clone());
+    if let Some(assets) = &assets_config {
+        let pending = g
+            .pending_assets
+            .as_ref()
+            .ok_or("internal error: assets config without scanned asset content")?;
+        bindings.push(serde_json::json!({
+            "name": assets.binding,
+            "type": "ASSETS",
+            "resourceId": pending.manifest_digest,
+            "permissionRead": true,
+            "permissionWrite": false,
+        }));
+    }
+    let queue_consumers = resource_plan.queue_consumers();
+    let mut body = serde_json::json!({
+        "versionId": version_id,
+        "mainModule": main_module,
+        "modules": modules,
+        "compatibilityDate": meta.get("compatibilityDate").cloned().unwrap_or_else(|| serde_json::json!("2025-01-01")),
+        "compatibilityFlags": meta.get("compatibilityFlags").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "crons": meta.get("crons").cloned().unwrap_or_else(|| serde_json::json!([])),
+        "queueConsumers": queue_consumers,
+        "tailConsumers": tail_consumers,
+        "streamingTailConsumers": streaming_tail_consumers,
+        "versionMetadata": version_metadata,
+        "observability": observability,
+        "bindings": bindings,
+        "activate": true,
+        "publish": true,
+    });
+    if let Some(tag) = overrides.tag.as_deref().filter(|tag| !tag.is_empty()) {
+        body["tag"] = serde_json::json!(tag);
+    }
+    if !quotas.is_null() {
+        body["quotas"] = quotas;
+    }
+    if !durable_objects.classes.is_empty() {
+        body["durableObjectClasses"] = serde_json::json!(durable_objects
+            .classes
+            .iter()
+            .map(|class| serde_json::json!({
+                "className": class.class_name,
+                "enableSql": class.enable_sql,
+            }))
+            .collect::<Vec<_>>());
+    }
+    if let Some(assets) = &assets_config {
+        if let Some(routing) = assets.routing {
+            body["assetsRouting"] = serde_json::json!(routing);
+        }
+        if !assets.run_worker_first.is_empty() {
+            body["assetsRunWorkerFirst"] = serde_json::json!(assets.run_worker_first);
+        }
+        if let Some(base_path) = &assets.base_path {
+            body["assetsBasePath"] = serde_json::json!(base_path);
+        }
+    }
+    // deploy-source treats an absent `vars` key as "inherit current rows".
+    // Use that safer behavior for a worker whose config declares no vars;
+    // once vars are declared the config is authoritative for the whole set.
+    if !vars.is_empty() {
+        body["vars"] = serde_json::Value::Object(vars);
+    }
     // The plane answers a repeat create with 409 OF_WORKER_CONFLICT, so only
     // create a worker the lookup above did not find; a redeploy goes straight
     // to deploy-source, which uploads and activates a new version.
     if !worker_exists {
-        client
+        deploy_step!(client
             .post(
                 &format!("/api/v1/cells/{cell}/workers"),
                 serde_json::json!({
@@ -8095,7 +8102,7 @@ async fn cmd_deploy_plane_inner(
                     "compatibilityDate": body["compatibilityDate"],
                 }),
             )
-            .await?;
+            .await);
     }
     let mut hostnames_attached = 0usize;
     let mut hostnames_pending: Vec<&String> = hostnames_to_claim.iter().collect();
@@ -8104,20 +8111,21 @@ async fn cmd_deploy_plane_inner(
     // hostname conflict fails before the new version becomes live.
     if !worker_has_active_version {
         for hostname in hostnames_pending.drain(..) {
-            client
+            deploy_step!(client
                 .post(
                     &format!("{worker_path}/hostnames"),
                     serde_json::json!({"hostname": hostname}),
                 )
-                .await?;
+                .await);
             hostnames_attached += 1;
         }
     }
-    let workflows_synced =
+    let workflows_synced = deploy_step!(
         of_local::plane::upsert_plane_workflows(&client, cell, team, &name, &workflow_declarations)
-            .await?;
+            .await
+    );
     let flagship_apps_synced = if let Some(apps) = &g.flagship_apps {
-        of_local::plane::upsert_plane_flagship_apps(&client, cell, team, apps).await?
+        deploy_step!(of_local::plane::upsert_plane_flagship_apps(&client, cell, team, apps).await)
     } else {
         0
     };
@@ -8135,15 +8143,15 @@ async fn cmd_deploy_plane_inner(
             objects.insert(digest.clone(), bytes);
         }
         for (digest, bytes) in objects {
-            client
+            deploy_step!(client
                 .put_bytes(
                     &format!("/api/v1/cells/{cell}/teams/{team}/assets/objects/{digest}"),
                     bytes,
                     "application/octet-stream",
                 )
-                .await?;
+                .await);
         }
-        client
+        deploy_step!(client
             .put_bytes(
                 &format!(
                     "/api/v1/cells/{cell}/teams/{team}/assets/manifests/{}",
@@ -8152,38 +8160,38 @@ async fn cmd_deploy_plane_inner(
                 &pending.manifest_bytes,
                 "application/json",
             )
-            .await?;
+            .await);
     }
     if !secret_uploads.is_empty() {
         let secret_base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/secrets");
         for (key, value) in &secret_uploads {
-            let segment = of_local::plane::id_segment(key)?;
-            client
+            let segment = deploy_step!(of_local::plane::id_segment(key));
+            deploy_step!(client
                 .put(
                     &format!("{secret_base}/{segment}"),
                     serde_json::json!({"value": value}),
                 )
-                .await?;
+                .await);
         }
     }
-    let deployed = client
+    let deployed = deploy_step!(client
         .post(
             &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
             body,
         )
-        .await?;
+        .await);
     let urls: Vec<String> = hostname_plan
         .desired
         .iter()
         .map(|h| format!("https://{h}"))
         .collect();
     for hostname in hostnames_pending {
-        client
+        deploy_step!(client
             .post(
                 &format!("{worker_path}/hostnames"),
                 serde_json::json!({"hostname": hostname}),
             )
-            .await?;
+            .await);
         hostnames_attached += 1;
     }
     if !args.iter().any(|a| a == "--json") {

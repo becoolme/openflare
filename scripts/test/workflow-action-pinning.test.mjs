@@ -1,15 +1,18 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 
-const pinWorkflow = readFileSync(
-  new URL("../../.github/workflows/pin-workerd.yml", import.meta.url),
-  "utf8",
-);
-const releaseWorkflow = readFileSync(
-  new URL("../../.github/workflows/release.yml", import.meta.url),
-  "utf8",
-);
+const workflowsDir = new URL("../../.github/workflows/", import.meta.url);
+const workflows = readdirSync(workflowsDir)
+  .filter((name) => /\.ya?ml$/.test(name))
+  .sort()
+  .map((name) => ({
+    name,
+    source: readFileSync(new URL(name, workflowsDir), "utf8"),
+  }));
+const byName = new Map(workflows.map(({ name, source }) => [name, source]));
+const pinWorkflow = byName.get("pin-workerd.yml");
+const releaseWorkflow = byName.get("release.yml");
 
 // The pin job can push branches, open pull requests and dispatch workflows
 // with GITHUB_TOKEN, and the release workflow publishes artifacts with a
@@ -18,8 +21,14 @@ const releaseWorkflow = readFileSync(
 function actionUses(source) {
   const entries = [];
   for (const [index, line] of source.split("\n").entries()) {
-    const match = line.match(/^\s*(?:-\s*)?uses:\s*(\S+)\s*(?:#.*)?$/);
-    if (match) entries.push({ line: index + 1, value: match[1] });
+    const match = line.match(/^\s*(?:-\s*)?uses:\s*(\S+)(?:\s+#\s*(.*?))?\s*$/);
+    if (match) {
+      entries.push({
+        line: index + 1,
+        value: match[1],
+        comment: (match[2] ?? "").trim(),
+      });
+    }
   }
   return entries;
 }
@@ -29,6 +38,12 @@ function unpinnedActions(source) {
     const separator = value.lastIndexOf("@");
     return separator <= 0 || !/^[0-9a-f]{40}$/.test(value.slice(separator + 1));
   });
+}
+
+function missingVersionComments(source) {
+  return actionUses(source).filter(
+    ({ comment }) => !/^(?:v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?|stable)\b/i.test(comment),
+  );
 }
 
 test("pin-workerd keeps the write scope that makes action pinning necessary", () => {
@@ -65,7 +80,35 @@ test("release pins every action to a full commit SHA", () => {
   assert.deepEqual(unpinnedActions(releaseWorkflow), []);
 });
 
-test("the pin guard rejects the mutable tag form from the audit", () => {
+test("every workflow action is pinned to a full commit SHA with a version comment", () => {
+  assert.ok(workflows.length > 0, "no workflow files found");
+  for (const { name, source } of workflows) {
+    assert.deepEqual(unpinnedActions(source), [], `${name} has a mutable action reference`);
+    assert.deepEqual(
+      missingVersionComments(source),
+      [],
+      `${name} has an action pin without a version comment`,
+    );
+  }
+});
+
+test("dtolnay/rust-toolchain pins the stable ref with a stable note", () => {
+  let count = 0;
+  for (const { name, source } of workflows) {
+    for (const { line, value, comment } of actionUses(source)) {
+      if (!value.startsWith("dtolnay/rust-toolchain@")) continue;
+      count += 1;
+      assert.equal(
+        comment,
+        "stable",
+        `${name}:${line} must keep the # stable note beside the pinned SHA`,
+      );
+    }
+  }
+  assert.ok(count > 0, "expected at least one dtolnay/rust-toolchain reference");
+});
+
+test("the pin guard rejects mutable tags and missing or non-version comments", () => {
   const fixture = [
     "    steps:",
     "      - uses: actions/checkout@v5",
@@ -73,9 +116,20 @@ test("the pin guard rejects the mutable tag form from the audit", () => {
     "          ref: main",
     "      - uses: actions/setup-node@main",
     "      - uses: actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9",
+    "      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2",
+    "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # pinned",
   ].join("\n");
   assert.deepEqual(
     unpinnedActions(fixture).map(({ value }) => value),
     ["actions/checkout@v5", "actions/setup-node@main"],
+  );
+  assert.deepEqual(
+    missingVersionComments(fixture).map(({ value }) => value),
+    [
+      "actions/checkout@v5",
+      "actions/setup-node@main",
+      "actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9",
+      "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
+    ],
   );
 });
