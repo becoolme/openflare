@@ -2894,7 +2894,7 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
             // The browser flow already minted a key. Keep it: save the
             // profile without a cell so the approval is not thrown away.
             let _lock = of_local::plane::lock_config(&config_path)?;
-            let mut cfg = load_plane_config()?;
+            let mut cfg = of_local::plane::load_config(&config_path)?;
             of_local::plane::upsert_profile(&mut cfg, profile_name, profile.clone())?;
             cfg.current_profile = Some(profile_name.to_string());
             of_local::plane::save_config(&config_path, &cfg)?;
@@ -2955,7 +2955,7 @@ async fn cmd_login(args: &[String]) -> Result<(), String> {
     profile.team_id = Some(team.clone());
 
     let _lock = of_local::plane::lock_config(&config_path)?;
-    let mut cfg = load_plane_config()?;
+    let mut cfg = of_local::plane::load_config(&config_path)?;
     of_local::plane::upsert_profile(&mut cfg, profile_name, profile.clone())?;
     cfg.current_profile = Some(profile_name.to_string());
     of_local::plane::save_config(&config_path, &cfg)?;

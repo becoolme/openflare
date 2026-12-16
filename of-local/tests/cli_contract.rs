@@ -1358,12 +1358,7 @@ fn read_browser_plane_request(
     reader.read_exact(&mut body).ok()?;
     let mut parts = request_line.split_whitespace();
     let method = parts.next()?.to_string();
-    let path = parts
-        .next()?
-        .split('?')
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let path = parts.next()?.split('?').next().unwrap_or("").to_string();
     Some((method, path, body))
 }
 
@@ -1381,7 +1376,9 @@ fn browser_login_plane() -> BrowserLoginPlane {
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
-            let Ok(cloned) = stream.try_clone() else { continue };
+            let Ok(cloned) = stream.try_clone() else {
+                continue;
+            };
             let mut reader = BufReader::new(cloned);
             let Some((method, path, body)) = read_browser_plane_request(&mut reader) else {
                 continue;
@@ -1623,6 +1620,32 @@ fn browser_login_explicit_url_beats_the_console_origin() {
     );
 }
 
+fn run_rejected_browser_login(sandbox: &Sandbox) -> (Output, BrowserLoginPlane, PathBuf) {
+    let plane = browser_login_plane();
+    let (opener_bin, opener_log) = write_fake_browser_opener(sandbox);
+    let child = spawn_browser_login_with_fake_opener(sandbox, &plane, &opener_bin, &opener_log);
+    let output = wait_child_output(child, Duration::from_secs(3));
+    (output, plane, opener_log)
+}
+
+fn assert_browser_login_never_started(
+    output: &Output,
+    plane: &BrowserLoginPlane,
+    opener_log: &Path,
+) {
+    let stderr = text(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    assert!(
+        plane.requests.lock().unwrap().is_empty(),
+        "login reached the plane before rejecting the config store: {:?}",
+        plane.requests.lock().unwrap()
+    );
+    assert!(
+        !opener_log.exists() || std::fs::read_to_string(opener_log).unwrap().is_empty(),
+        "browser opener ran before rejecting the config store"
+    );
+}
+
 #[test]
 fn browser_login_rejects_loose_config_dir_before_network_or_browser() {
     use std::os::unix::fs::PermissionsExt;
@@ -1631,28 +1654,45 @@ fn browser_login_rejects_loose_config_dir_before_network_or_browser() {
     std::fs::create_dir(&config_home).expect("config home");
     std::fs::set_permissions(&config_home, std::fs::Permissions::from_mode(0o755))
         .expect("loosen config home");
-    let plane = browser_login_plane();
-    let (opener_bin, opener_log) = write_fake_browser_opener(&sandbox);
-    let child = spawn_browser_login_with_fake_opener(&sandbox, &plane, &opener_bin, &opener_log);
-    let output = wait_child_output(child, Duration::from_secs(3));
+    let (output, plane, opener_log) = run_rejected_browser_login(&sandbox);
     let stderr = text(&output.stderr);
-    assert!(!output.status.success(), "{stderr}");
-    assert!(stderr.contains(&config_home.display().to_string()), "{stderr}");
+    assert_browser_login_never_started(&output, &plane, &opener_log);
+    assert!(
+        stderr.contains(&config_home.display().to_string()),
+        "{stderr}"
+    );
     assert!(stderr.contains("mode 0755"), "{stderr}");
     assert!(
         stderr.contains(&format!("chmod 700 {}", config_home.display())),
         "{stderr}"
     );
-    assert!(
-        plane.requests.lock().unwrap().is_empty(),
-        "login reached the plane before rejecting the config dir: {:?}",
-        plane.requests.lock().unwrap()
-    );
-    assert!(
-        !opener_log.exists() || std::fs::read_to_string(&opener_log).unwrap().is_empty(),
-        "browser opener ran before rejecting the config dir"
-    );
     assert!(!config_home.join("config.json").exists());
+}
+
+#[test]
+fn browser_login_rejects_loose_config_file_before_network_or_browser() {
+    use std::os::unix::fs::PermissionsExt;
+    let sandbox = Sandbox::new();
+    let config_home = sandbox.config_home();
+    std::fs::create_dir(&config_home).expect("config home");
+    std::fs::set_permissions(&config_home, std::fs::Permissions::from_mode(0o700))
+        .expect("private config home");
+    let config_path = config_home.join("config.json");
+    std::fs::write(&config_path, r#"{"schemaVersion":1,"profiles":{}}"#).expect("config file");
+    std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o644))
+        .expect("loosen config file");
+    let (output, plane, opener_log) = run_rejected_browser_login(&sandbox);
+    let stderr = text(&output.stderr);
+    assert_browser_login_never_started(&output, &plane, &opener_log);
+    assert!(
+        stderr.contains(&config_path.display().to_string()),
+        "{stderr}"
+    );
+    assert!(stderr.contains("mode 0644"), "{stderr}");
+    assert!(
+        stderr.contains(&format!("chmod 600 {}", config_path.display())),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1679,8 +1719,16 @@ fn browser_login_missing_and_private_config_dirs_succeed() {
         assert_eq!(stdout["teamId"].as_str(), Some("acme"));
 
         let config_path = config_home.join("config.json");
-        let dir_mode = std::fs::metadata(&config_home).unwrap().permissions().mode() & 0o777;
-        let file_mode = std::fs::metadata(&config_path).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(&config_home)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&config_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(dir_mode, 0o700, "precreate={precreate}");
         assert_eq!(file_mode, 0o600, "precreate={precreate}");
         let config: serde_json::Value =
@@ -1705,7 +1753,10 @@ fn browser_login_missing_and_private_config_dirs_succeed() {
         );
         drop(requests);
         assert_eq!(
-            std::fs::read_to_string(&opener_log).unwrap().lines().count(),
+            std::fs::read_to_string(&opener_log)
+                .unwrap()
+                .lines()
+                .count(),
             1,
             "precreate={precreate}"
         );

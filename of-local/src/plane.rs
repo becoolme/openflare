@@ -155,7 +155,10 @@ fn shell_quote_path(path: &Path) -> String {
     if !raw.is_empty()
         && raw.bytes().all(|b| {
             b.is_ascii_alphanumeric()
-                || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@' | b'=' | b',' | b'%')
+                || matches!(
+                    b,
+                    b'/' | b'.' | b'_' | b'-' | b'+' | b':' | b'@' | b'=' | b',' | b'%'
+                )
         })
     {
         return raw;
