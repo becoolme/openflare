@@ -19,7 +19,7 @@ Code:
 - `scripts/load-cloudflare-config.mjs` — the `cloudflare.config.*` Node
   loader (default path, unchanged);
 - `scripts/load-wrangler-config.mjs` — the embedded `wrangler.config.*`
-  Node loader (default path, unchanged apart from the CLI warning);
+  Node loader (default path; the CLI warns before running it);
 - `scripts/shims/cloudflare-config-public.mjs` — Workers-safe
   `@cloudflare/config` shim;
 - `scripts/shims/wrangler-config-public.mjs` — Workers-safe `wrangler`
