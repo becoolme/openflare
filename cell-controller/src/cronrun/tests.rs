@@ -1,6 +1,6 @@
 use super::*;
 use crate::execset::{CellOp, ExecutedSet, SeenSet};
-use crate::lease::MemoryLeaseStore;
+use crate::lease::{LeaseClaim, LeaseError, MemoryLeaseStore};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
@@ -130,6 +130,169 @@ fn terminal(execution: CronRunExecution) -> CellOpAck {
         CronRunExecution::Terminal(ack) => ack,
         CronRunExecution::Defer => panic!("expected terminal ack"),
     }
+}
+
+#[derive(Clone)]
+struct ManualClock {
+    now: Arc<Mutex<DateTime<Utc>>>,
+}
+
+impl ManualClock {
+    fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            now: Arc::new(Mutex::new(now)),
+        }
+    }
+
+    fn get(&self) -> DateTime<Utc> {
+        *self.now.lock().unwrap()
+    }
+
+    fn set(&self, now: DateTime<Utc>) {
+        *self.now.lock().unwrap() = now;
+    }
+}
+
+struct BlockingLease {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    claim: LeaseClaim,
+    held_after_claim: bool,
+}
+
+impl BlockingLease {
+    fn new(until: DateTime<Utc>, held_after_claim: bool) -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            claim: LeaseClaim {
+                holder: "ctrl-0".into(),
+                until,
+                epoch: 7,
+            },
+            held_after_claim,
+        })
+    }
+
+    async fn wait_for_claim(&self) {
+        self.entered.notified().await;
+    }
+
+    fn release_claim(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[async_trait::async_trait]
+impl LeaseStore for BlockingLease {
+    async fn claim(
+        &self,
+        _holder: &str,
+        _ttl: ChronoDuration,
+        _now: DateTime<Utc>,
+    ) -> Result<LeaseOutcome, LeaseError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        Ok(LeaseOutcome::Held(self.claim.clone()))
+    }
+
+    fn held(&self, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
+        self.held_after_claim
+            && claim.holder == self.claim.holder
+            && claim.epoch == self.claim.epoch
+            && now < self.claim.until
+    }
+}
+
+async fn execute_after_claim_time_jump(
+    op_valid_for_secs: i64,
+    desired_valid_for_secs: i64,
+    advance_by_secs: i64,
+    lease_held_after_claim: bool,
+) -> (
+    CronRunExecution,
+    Arc<Mutex<Vec<(serde_json::Value, String)>>>,
+) {
+    let (host, hits) = host_server(
+        StatusCode::OK,
+        json!({"delivered": true, "outcome": "ok", "duplicate": false}),
+    )
+    .await;
+    let start = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+    let clock = ManualClock::new(start);
+    let lease = BlockingLease::new(start + ChronoDuration::hours(1), lease_held_after_claim);
+    let lease_dyn: Arc<dyn LeaseStore> = lease.clone();
+    let mut exec = CronRunExecutor::new(
+        &[("pod-0".into(), host)],
+        Duration::from_secs(3),
+        lease_dyn,
+        "ctrl-0",
+        ChronoDuration::minutes(3),
+    )
+    .unwrap();
+    let exec_clock = clock.clone();
+    exec.clock = Arc::new(move || exec_clock.get());
+
+    let op = op(
+        "op-blocked-claim",
+        json!({"scheduleId": "c1"}),
+        Some((start + ChronoDuration::seconds(op_valid_for_secs)).timestamp()),
+    );
+    let desired_expiry = Some(start + ChronoDuration::seconds(desired_valid_for_secs));
+    let task = tokio::spawn(async move {
+        let desired = desired();
+        exec.execute(&op, Some(&desired), desired_expiry).await
+    });
+    lease.wait_for_claim().await;
+    clock.set(start + ChronoDuration::seconds(advance_by_secs));
+    lease.release_claim();
+    (task.await.unwrap(), hits)
+}
+
+#[tokio::test]
+async fn op_expiring_during_lease_claim_is_expired_without_dispatch() {
+    let (execution, hits) = execute_after_claim_time_jump(10, 3_600, 11, true).await;
+    let ack = terminal(execution);
+    assert_eq!(ack.status, "EXPIRED");
+    assert_eq!(ack.error.as_deref(), Some("dispatch deadline passed"));
+    assert!(hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn desired_expiring_during_lease_claim_fails_without_dispatch() {
+    let (execution, hits) = execute_after_claim_time_jump(3_600, 10, 11, true).await;
+    let ack = terminal(execution);
+    assert_eq!(ack.status, "FAILED");
+    assert_eq!(ack.error.as_deref(), Some("desired.expired"));
+    assert!(hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn valid_run_after_lease_claim_still_dispatches_once_with_stable_identity() {
+    let (execution, hits) = execute_after_claim_time_jump(3_600, 3_600, 1, true).await;
+    let ack = terminal(execution);
+    assert_eq!(ack.status, "DONE");
+    let hits = hits.lock().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].0["scheduleId"],
+        manual_schedule_slot("op-blocked-claim")
+    );
+    assert_eq!(
+        hits[0].1,
+        format!(
+            "team-a:w1:of_v1:{}:{}",
+            manual_schedule_slot("op-blocked-claim"),
+            hits[0].0["scheduledTime"].as_str().unwrap()
+        )
+    );
+}
+
+#[tokio::test]
+async fn lease_loss_after_claim_still_defers_without_dispatch() {
+    let (execution, hits) = execute_after_claim_time_jump(3_600, 3_600, 1, false).await;
+    assert_eq!(execution, CronRunExecution::Defer);
+    assert!(hits.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

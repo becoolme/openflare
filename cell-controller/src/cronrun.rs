@@ -172,6 +172,7 @@ pub struct CronRunExecutor {
     holder: String,
     ttl: chrono::Duration,
     exclusions: Option<Arc<crate::pod_exclusion::PodExclusions>>,
+    clock: Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>,
 }
 
 impl CronRunExecutor {
@@ -197,6 +198,7 @@ impl CronRunExecutor {
             holder: holder.into(),
             ttl,
             exclusions: None,
+            clock: Arc::new(Utc::now),
         })
     }
 
@@ -204,6 +206,10 @@ impl CronRunExecutor {
     pub fn with_exclusions(mut self, exclusions: Arc<crate::pod_exclusion::PodExclusions>) -> Self {
         self.exclusions = Some(exclusions);
         self
+    }
+
+    fn now(&self) -> DateTime<Utc> {
+        (self.clock)()
     }
 
     fn pod_for(&self, tenant_id: &str, worker_id: &str) -> Option<String> {
@@ -265,7 +271,7 @@ impl CronRunExecutor {
         if !valid_worker_id(&op.worker_id) {
             return CronRunExecution::Terminal(fail(op, "invalid workerId"));
         }
-        let now_epoch = Utc::now().timestamp();
+        let now_epoch = self.now().timestamp();
         let Some(deadline) = op.expires_at else {
             return CronRunExecution::Terminal(fail(op, "missing expiresAt"));
         };
@@ -275,7 +281,7 @@ impl CronRunExecutor {
         let Some(desired) = desired else {
             return CronRunExecution::Terminal(fail(op, "no desired installed"));
         };
-        let now = Utc::now();
+        let now = self.now();
         if desired_expires_at.map_or(true, |expires| now >= expires) {
             return CronRunExecution::Terminal(fail(op, "desired.expired"));
         }
@@ -342,11 +348,20 @@ impl CronRunExecutor {
             expression: expression.clone(),
             lease_epoch: claim.epoch,
         };
-        // Re-check immediately before the only side effect. A loss here
-        // is still pre-dispatch, so the op remains honestly PENDING.
+        // Re-check immediately before the only side effect. Both deadlines
+        // can pass while the lease claim is awaited; keep their terminal
+        // outcomes, while lease loss is still pre-dispatch and therefore
+        // leaves the op honestly PENDING.
+        let dispatch_now = self.now();
+        if dispatch_now.timestamp() >= deadline {
+            return CronRunExecution::Terminal(expired(op));
+        }
+        if desired_expires_at.map_or(true, |expires| dispatch_now >= expires) {
+            return CronRunExecution::Terminal(fail(op, "desired.expired"));
+        }
         if !self.lease.held(
             &claim,
-            Utc::now() + chrono::Duration::seconds(LEASE_DISPATCH_MARGIN_SECS),
+            dispatch_now + chrono::Duration::seconds(LEASE_DISPATCH_MARGIN_SECS),
         ) {
             return CronRunExecution::Defer;
         }
