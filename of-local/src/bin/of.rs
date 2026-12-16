@@ -7859,6 +7859,7 @@ async fn cmd_deploy_plane_inner(
                                     | Some("R2")
                                     | Some("D1")
                                     | Some("QUEUE")
+                                    | Some("K2")
                                     | Some("SERVICE")
                                     | Some("ASSETS")
                                     | Some("WORKER_LOADER")
@@ -10719,6 +10720,308 @@ mod tests {
             scoped_cell_op_body("R2_PUT", payload, PLANE_R2_OP_JSON_BODY_MAX_BYTES, "r2").unwrap();
         let serialized = serde_json::to_vec(&body).unwrap().len();
         assert!(serialized < PLANE_R2_OP_JSON_BODY_MAX_BYTES);
+    }
+
+    #[derive(Default)]
+    struct MockDeployPlaneState {
+        worker_exists: bool,
+        active_version_id: Option<String>,
+        versions: Vec<serde_json::Value>,
+        deploy_bodies: Vec<serde_json::Value>,
+        worker_creates: usize,
+    }
+
+    type SharedMockDeployPlane = std::sync::Arc<std::sync::Mutex<MockDeployPlaneState>>;
+
+    struct MockDeployPlane {
+        url: String,
+        state: SharedMockDeployPlane,
+        server: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockDeployPlane {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    async fn mock_deploy_plane_k2_streams() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "data": {
+                "streams": [{
+                    "stream_id": "dddddddddddddddddddddddddddddddd",
+                    "name": "verify-events",
+                }],
+            }
+        }))
+    }
+
+    async fn mock_deploy_plane_k2_binding() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({
+            "data": {
+                "binding": {
+                    "type": "K2",
+                    "resourceId": "dddddddddddddddddddddddddddddddd",
+                    "permissionRead": true,
+                    "permissionWrite": true,
+                },
+            }
+        }))
+    }
+
+    async fn mock_deploy_plane_get_worker(
+        axum::extract::State(state): axum::extract::State<SharedMockDeployPlane>,
+        axum::extract::Path(worker): axum::extract::Path<String>,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        let (active_version_id, versions) = {
+            let state = state.lock().unwrap();
+            if !state.worker_exists {
+                return (
+                    axum::http::StatusCode::NOT_FOUND,
+                    axum::Json(serde_json::json!({
+                        "error": {"code": "NOT_FOUND", "message": "not found"}
+                    })),
+                );
+            }
+            (state.active_version_id.clone(), state.versions.clone())
+        };
+        (
+            axum::http::StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "data": {
+                    "worker": {
+                        "name": worker,
+                        "status": "ACTIVE",
+                        "activeVersionId": active_version_id,
+                    },
+                    "versions": versions,
+                    "hostnames": [],
+                }
+            })),
+        )
+    }
+
+    async fn mock_deploy_plane_workflows() -> axum::Json<serde_json::Value> {
+        axum::Json(serde_json::json!({"data": {"workflows": []}}))
+    }
+
+    async fn mock_deploy_plane_create_worker(
+        axum::extract::State(state): axum::extract::State<SharedMockDeployPlane>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
+        let mut state = state.lock().unwrap();
+        state.worker_exists = true;
+        state.worker_creates += 1;
+        (
+            axum::http::StatusCode::CREATED,
+            axum::Json(serde_json::json!({
+                "data": {"worker": {"name": body["name"], "status": "ACTIVE"}}
+            })),
+        )
+    }
+
+    async fn mock_deploy_plane_deploy_source(
+        axum::extract::State(state): axum::extract::State<SharedMockDeployPlane>,
+        axum::Json(body): axum::Json<serde_json::Value>,
+    ) -> axum::Json<serde_json::Value> {
+        let version_id = body["versionId"]
+            .as_str()
+            .expect("deploy-source body carries versionId")
+            .to_string();
+        let revision = {
+            let mut state = state.lock().unwrap();
+            state.deploy_bodies.push(body.clone());
+            state.versions.push(body);
+            state.active_version_id = Some(version_id.clone());
+            state.versions.len()
+        };
+        axum::Json(serde_json::json!({
+            "data": {
+                "version": {"versionId": version_id},
+                "activated": true,
+                "revision": revision,
+            }
+        }))
+    }
+
+    async fn mock_deploy_plane() -> MockDeployPlane {
+        let state: SharedMockDeployPlane =
+            std::sync::Arc::new(std::sync::Mutex::new(MockDeployPlaneState::default()));
+        let app = axum::Router::new()
+            .route(
+                "/api/v1/cells/local/k2/streams",
+                axum::routing::get(mock_deploy_plane_k2_streams),
+            )
+            .route(
+                "/api/v1/cells/local/k2/streams/{stream}/binding",
+                axum::routing::get(mock_deploy_plane_k2_binding),
+            )
+            .route(
+                "/api/v1/cells/local/teams/local/workers/{worker}",
+                axum::routing::get(mock_deploy_plane_get_worker),
+            )
+            .route(
+                "/api/v1/cells/local/teams/local/workers/{worker}/workflows",
+                axum::routing::get(mock_deploy_plane_workflows),
+            )
+            .route(
+                "/api/v1/cells/local/workers",
+                axum::routing::post(mock_deploy_plane_create_worker),
+            )
+            .route(
+                "/api/v1/cells/local/teams/local/workers/{worker}/deploy-source",
+                axum::routing::post(mock_deploy_plane_deploy_source),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        MockDeployPlane {
+            url: format!("http://{addr}"),
+            state,
+            server,
+        }
+    }
+
+    /// #1115 regression: an active K2 binding is a binding this deploy path
+    /// can reproduce, so the second control-plane deploy must pass the
+    /// existing-worker guard and activate a new version with the same stream.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_plane_second_deploy_keeps_k2_binding() {
+        let temp = tempfile::tempdir().unwrap();
+        let worker_dir = temp.path().join("worker");
+        std::fs::create_dir_all(&worker_dir).unwrap();
+        std::fs::write(
+            worker_dir.join("wrangler.toml"),
+            "name = \"k2-update\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\nno_bundle = true\n\n[[k2]]\nbinding = \"EVENTS\"\nstream = \"verify-events\"\n",
+        )
+        .unwrap();
+        std::fs::write(worker_dir.join("main.js"), "export default {}\n").unwrap();
+        let plane = mock_deploy_plane().await;
+        let profile = of_local::plane::PlaneProfile {
+            url: plane.url.clone(),
+            token: "test-plane-token-0123456789abcdef012345".into(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        };
+        let args = vec!["--json".to_string()];
+        let secrets = std::collections::BTreeMap::new();
+        let overrides = of_local::worker_pkg::DeployOverrides::default();
+        let worker_dir = worker_dir.to_str().unwrap();
+
+        cmd_deploy_plane(
+            &args, worker_dir, false, &overrides, &secrets, false, &profile,
+        )
+        .await
+        .unwrap();
+        std::fs::write(
+            Path::new(worker_dir).join("main.js"),
+            "export default { async fetch() { return new Response('v2') } }\n",
+        )
+        .unwrap();
+        cmd_deploy_plane(
+            &args, worker_dir, false, &overrides, &secrets, false, &profile,
+        )
+        .await
+        .unwrap();
+
+        let state = plane.state.lock().unwrap();
+        assert_eq!(
+            state.worker_creates, 1,
+            "update must not recreate the worker"
+        );
+        assert_eq!(
+            state.deploy_bodies.len(),
+            2,
+            "both deploys must reach deploy-source"
+        );
+        let expected_binding = serde_json::json!({
+            "name": "EVENTS",
+            "type": "K2",
+            "resourceId": "dddddddddddddddddddddddddddddddd",
+            "permissionRead": true,
+            "permissionWrite": true,
+        });
+        for body in &state.deploy_bodies {
+            assert_eq!(
+                body["bindings"],
+                serde_json::json!([expected_binding.clone()]),
+                "deploy-source must carry the resolved K2 stream binding"
+            );
+        }
+        assert_ne!(
+            state.deploy_bodies[0]["versionId"], state.deploy_bodies[1]["versionId"],
+            "the edit must activate a fresh version"
+        );
+        assert_eq!(
+            state.active_version_id.as_deref(),
+            state.deploy_bodies[1]["versionId"].as_str()
+        );
+    }
+
+    /// The K2 allowlist addition must not weaken the existing-worker safety
+    /// gate for binding types or version-scoped features this CLI still cannot
+    /// reproduce.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn control_plane_redeploy_still_refuses_irreproducible_features() {
+        let temp = tempfile::tempdir().unwrap();
+        let worker_dir = temp.path().join("worker");
+        std::fs::create_dir_all(&worker_dir).unwrap();
+        std::fs::write(
+            worker_dir.join("wrangler.toml"),
+            "name = \"k2-update\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\nno_bundle = true\n\n[[k2]]\nbinding = \"EVENTS\"\nstream = \"verify-events\"\n",
+        )
+        .unwrap();
+        std::fs::write(worker_dir.join("main.js"), "export default {}\n").unwrap();
+        let plane = mock_deploy_plane().await;
+        let profile = of_local::plane::PlaneProfile {
+            url: plane.url.clone(),
+            token: "test-plane-token-0123456789abcdef012345".into(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        };
+        let args = vec!["--json".to_string()];
+        let secrets = std::collections::BTreeMap::new();
+        let overrides = of_local::worker_pkg::DeployOverrides::default();
+        let worker_dir = worker_dir.to_str().unwrap();
+
+        for version in [
+            serde_json::json!({
+                "versionId": "v-existing",
+                "bindings": [{"name": "MYSTERY", "type": "FUTURE_BINDING"}],
+            }),
+            serde_json::json!({
+                "versionId": "v-existing",
+                "bindings": [],
+                "cache": {"enabled": true},
+            }),
+        ] {
+            {
+                let mut state = plane.state.lock().unwrap();
+                state.worker_exists = true;
+                state.active_version_id = Some("v-existing".into());
+                state.versions.clear();
+                state.versions.push(version);
+            }
+            let err = cmd_deploy_plane(
+                &args, worker_dir, false, &overrides, &secrets, false, &profile,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains("control-plane features this CLI cannot reproduce"),
+                "{err}"
+            );
+        }
+
+        let state = plane.state.lock().unwrap();
+        assert_eq!(state.worker_creates, 0);
+        assert!(
+            state.deploy_bodies.is_empty(),
+            "a refused deploy must not reach deploy-source"
+        );
     }
 
     #[test]
