@@ -728,6 +728,10 @@ pub struct TenantRuntime {
     do_freeze_notify: Notify,
     /// W4-r2: serialized-switch request-hold gate (see SwitchGate).
     pub switch_gate: SwitchGate,
+    /// IMG1 (#1127): per-tenant `/cdn-cgi/image/` transform permits.
+    /// Kept on the tenant runtime so fairness state follows the tenant
+    /// lifecycle without a host-wide map to clean up.
+    image_transform_permits: tokio::sync::Semaphore,
     /// MIG-4: worker ids the last launch failure was attributed to
     /// (`service worker-<id>` in sanitized stderr, validated against
     /// the desired worker set). Drives precise `workerIds` on tenant
@@ -801,6 +805,9 @@ impl TenantRuntime {
             do_freeze_requests: std::sync::Mutex::new(Vec::new()),
             do_freeze_notify: Notify::new(),
             switch_gate: SwitchGate::default(),
+            image_transform_permits: tokio::sync::Semaphore::new(
+                crate::cdn_cgi::MAX_CONCURRENT_TRANSFORMS_PER_TENANT,
+            ),
             attributed_workers: arc_swap::ArcSwap::from_pointee(Vec::new()),
             excluded_workers: arc_swap::ArcSwap::from_pointee(Vec::new()),
             born: Instant::now(),
@@ -942,6 +949,11 @@ impl TenantRuntime {
     /// Tenant id.
     pub fn tenant_id(&self) -> &str {
         &self.tenant_id
+    }
+
+    /// IMG1 (#1127): per-tenant `/cdn-cgi/image/` transform permits.
+    pub fn image_transform_permits(&self) -> &tokio::sync::Semaphore {
+        &self.image_transform_permits
     }
 
     /// Current lifecycle state.

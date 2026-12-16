@@ -279,6 +279,17 @@ fn declare_all(r: &Registry) {
         "of_host_switch_hold_rejects_total",
         "Requests refused during a switch hold (capacity|timeout).",
     );
+    // IMG1 (#1127): `/cdn-cgi/image/` transform permit queueing and
+    // capacity rejections.
+    r.declare_histogram(
+        "of_host_image_transform_permit_wait_seconds",
+        "Time spent waiting for per-tenant and host-wide /cdn-cgi/image/ transform permits.",
+        DURATION_BUCKETS,
+    );
+    r.declare_counter(
+        "of_host_image_transform_rejected_total",
+        "/cdn-cgi/image/ transforms rejected after the permit wait timed out (reason tenant_busy|host_busy).",
+    );
     r.declare_gauge(
         "of_host_switch_held_inflight",
         "Requests currently held for a serialized switch.",
@@ -1201,6 +1212,19 @@ mod tests {
         assert!(
             text.contains("of_host_network_ingress_connection_rejected_total"),
             "network ingress rejection counter missing from /metrics"
+        );
+    }
+
+    #[test]
+    fn image_transform_permit_metrics_are_declared() {
+        let text = super::registry().render();
+        assert!(
+            text.contains("# TYPE of_host_image_transform_permit_wait_seconds histogram"),
+            "image transform permit wait histogram missing from /metrics"
+        );
+        assert!(
+            text.contains("# TYPE of_host_image_transform_rejected_total counter"),
+            "image transform rejection counter missing from /metrics"
         );
     }
 }
