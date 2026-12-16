@@ -140,6 +140,254 @@ jobs:
             cargo build --release --locked -p of-local --bin of --target ${{ matrix.target }}
           cp "target/${{ matrix.target }}/release/of" "dist/of-${{ matrix.name }}"
 
+      # Programmatic wrangler configs are evaluated by Node. Pin the same
+      # runtime line the repository tests with so the smoke below exercises
+      # the supported dependency rather than whichever runner image happens
+      # to be current.
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: "24.22.1"
+
+      # The x64 macOS leg cross-compiles on an Apple Silicon runner. Rosetta
+      # is not preinstalled there, and the smoke below deliberately executes
+      # the artifact rather than only inspecting it.
+      - name: Install Rosetta for the macOS x64 smoke
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          /usr/bin/arch -x86_64 /usr/bin/true
+
+      # Exercise the artifact through the same installer a fresh install
+      # uses. The checkout's helper script and in-repo bundler build tree are
+      # then moved away and no loader override is set. TypeScript and
+      # JavaScript programmatic configs must both check and build; TOML is
+      # the static control and must not depend on Node at all.
+      - name: Smoke test installed artifact
+        run: |
+          set -euo pipefail
+          smoke="$RUNNER_TEMP/of-artifact-smoke"
+          if [ -z "${OF_RELEASE_TAG:-}" ]; then
+            echo "OF_RELEASE_TAG is required for the artifact smoke" >&2
+            exit 1
+          fi
+          rm -rf "$smoke"
+          mkdir -p "$smoke/prefix" "$smoke/release"
+          cp "dist/of-${{ matrix.name }}" "$smoke/release/"
+          (
+            cd "$smoke/release"
+            shasum -a 256 "of-${{ matrix.name }}" > "of-${{ matrix.name }}.sha256"
+          )
+          OF_PLATFORM="${{ matrix.name }}" \
+            OF_RELEASE_BASE="file://$smoke/release" \
+            OF_PREFIX="$smoke/prefix" \
+            sh scripts/install-of.sh "$OF_RELEASE_TAG" >/dev/null
+          test -x "$smoke/prefix/of"
+          restore_checkout() {
+            if [ -f "$smoke/checkout-loader.mjs" ]; then
+              mv "$smoke/checkout-loader.mjs" scripts/load-wrangler-config.mjs
+            fi
+            if [ -d of-bundler/target.artifact-smoke ] && [ ! -e of-bundler/target ]; then
+              mv of-bundler/target.artifact-smoke of-bundler/target
+            fi
+          }
+          server_pid=""
+          stop_release_server() {
+            if [ -n "$server_pid" ]; then
+              kill "$server_pid" 2>/dev/null || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+          }
+          trap 'stop_release_server; restore_checkout' EXIT
+          mv scripts/load-wrangler-config.mjs "$smoke/checkout-loader.mjs"
+          test -d of-bundler/target
+          test ! -e of-bundler/target.artifact-smoke
+          mv of-bundler/target of-bundler/target.artifact-smoke
+          test ! -e scripts/load-wrangler-config.mjs
+          test ! -e of-bundler/target
+          unset OF_WRANGLER_CONFIG_LOADER OF_NODE_BIN
+
+          write_entry() {
+            cat > "$1/src.js" <<'EOF'
+          export default {
+            fetch() {
+              return new Response("ok");
+            }
+          };
+          EOF
+          }
+
+          mkdir -p "$smoke/project-ts"
+          write_entry "$smoke/project-ts"
+          cat > "$smoke/project-ts/wrangler.config.ts" <<'EOF'
+          const cfg: Record<string, unknown> = {
+            name: "release-smoke-ts",
+            main: "./src.js",
+            compatibility_date: "2025-01-01",
+            no_bundle: true,
+          };
+          export default cfg;
+          EOF
+
+          mkdir -p "$smoke/project-js"
+          write_entry "$smoke/project-js"
+          cat > "$smoke/project-js/wrangler.config.js" <<'EOF'
+          export default async () => ({
+            name: "release-smoke-js",
+            main: "./src.js",
+            compatibility_date: "2025-01-01",
+            no_bundle: true,
+          });
+          EOF
+
+          mkdir -p "$smoke/project-toml"
+          write_entry "$smoke/project-toml"
+          cat > "$smoke/project-toml/wrangler.toml" <<'EOF'
+          name = "release-smoke-toml"
+          main = "./src.js"
+          compatibility_date = "2025-01-01"
+          no_bundle = true
+          EOF
+
+          # A same-version forced upgrade exercises the real upgrade path:
+          # download over HTTP, checksum verification, staged replacement and
+          # execution of the replacement. Serve the isolated release directory
+          # on loopback because the installer supports file:// but the Rust
+          # upgrader's HTTP client does not.
+          cat > "$smoke/release-server.mjs" <<'EOF'
+          import { createServer } from "node:http";
+          import { writeFileSync } from "node:fs";
+          import { readFile } from "node:fs/promises";
+          import { join } from "node:path";
+
+          const [root, portFile] = process.argv.slice(2);
+          const asset = /^of-(linux-x64|linux-arm64|macos-x64|macos-arm64)(\.sha256)?$/;
+          const server = createServer((req, res) => {
+            const name = new URL(req.url, "http://localhost").pathname.slice(1);
+            if (!asset.test(name)) {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
+            readFile(join(root, name)).then(
+              (body) => {
+                res.writeHead(200);
+                res.end(body);
+              },
+              () => {
+                res.writeHead(404);
+                res.end();
+              },
+            );
+          });
+          server.listen(0, "127.0.0.1", () => {
+            writeFileSync(portFile, String(server.address().port));
+          });
+          EOF
+          node "$smoke/release-server.mjs" "$smoke/release" "$smoke/server.port" &
+          server_pid=$!
+          for _ in 1 2 3 4 5; do
+            [ -s "$smoke/server.port" ] && break
+            sleep 1
+          done
+          test -s "$smoke/server.port"
+          mkdir -p "$smoke/upgrade-prefix"
+          cp "$smoke/prefix/of" "$smoke/upgrade-prefix/of"
+          inode_of() {
+            stat -c %i "$1" 2>/dev/null || stat -f %i "$1"
+          }
+          # Keep the old inode open so its number cannot be reused while the
+          # upgrade renames the replacement over the running copy.
+          exec 9<"$smoke/upgrade-prefix/of"
+          upgrade_inode_before=$(inode_of "$smoke/upgrade-prefix/of")
+          port=$(cat "$smoke/server.port")
+          OF_RELEASE_BASE="http://127.0.0.1:$port" \
+            "$smoke/upgrade-prefix/of" upgrade "$OF_RELEASE_TAG" --force \
+            >"$smoke/upgrade.out" 2>&1 || {
+              cat "$smoke/upgrade.out" >&2
+              exit 1
+            }
+          upgrade_inode_after=$(inode_of "$smoke/upgrade-prefix/of")
+          exec 9<&-
+          if [ "$upgrade_inode_before" = "$upgrade_inode_after" ]; then
+            echo "of upgrade succeeded without replacing the binary" >&2
+            exit 1
+          fi
+
+          for ofbin in "$smoke/prefix/of" "$smoke/upgrade-prefix/of"; do
+            for project in ts js toml; do
+              (
+                cd "$smoke/project-$project" || exit 1
+                "$ofbin" check . >/dev/null
+                "$ofbin" build . >/dev/null
+              )
+            done
+          done
+
+          fake_node="$smoke/fake-node"
+          cat > "$fake_node" <<'EOF'
+          #!/bin/sh
+          if [ "$1" = "--version" ]; then
+            echo v20.11.0
+            exit 0
+          fi
+          exit 9
+          EOF
+          chmod 0755 "$fake_node"
+          if (
+            cd "$smoke/project-ts" || exit 1
+            OF_NODE_BIN="$fake_node" "$smoke/prefix/of" check . >"$smoke/old-node.out" 2>&1
+          ); then
+            echo "unsupported Node unexpectedly accepted" >&2
+            exit 1
+          fi
+          grep -q "Node.js >= 22.6" "$smoke/old-node.out"
+          grep -q "install Node.js 24+" "$smoke/old-node.out"
+          grep -q "OF_NODE_BIN" "$smoke/old-node.out"
+
+          if (
+            cd "$smoke/project-ts" || exit 1
+            OF_NODE_BIN="$smoke/missing-node" "$smoke/prefix/of" check . >"$smoke/missing-node.out" 2>&1
+          ); then
+            echo "missing Node unexpectedly accepted" >&2
+            exit 1
+          fi
+          grep -q "install Node.js" "$smoke/missing-node.out"
+          grep -q "OF_NODE_BIN" "$smoke/missing-node.out"
+
+          # Also cover the plain fresh-install failure mode: no override and
+          # no `node` anywhere on PATH. The binary is invoked by absolute
+          # path, so only the config evaluator can be missing.
+          mkdir -p "$smoke/no-node-path"
+          if (
+            cd "$smoke/project-ts" || exit 1
+            PATH="$smoke/no-node-path" "$smoke/prefix/of" check . >"$smoke/no-node.out" 2>&1
+          ); then
+            echo "missing PATH node unexpectedly accepted" >&2
+            exit 1
+          fi
+          grep -q "install Node" "$smoke/no-node.out"
+          grep -q "OF_NODE_BIN" "$smoke/no-node.out"
+
+          # Static configuration is the control: it never starts the Node
+          # loader. Neither a bad override nor a failing `node` first in PATH
+          # may affect it.
+          mkdir -p "$smoke/failing-node-bin"
+          cat > "$smoke/failing-node-bin/node" <<'EOF'
+          #!/bin/sh
+          exit 9
+          EOF
+          chmod 0755 "$smoke/failing-node-bin/node"
+          (
+            cd "$smoke/project-toml" || exit 1
+            PATH="$smoke/failing-node-bin:$PATH" OF_NODE_BIN="$smoke/missing-node" \
+              "$smoke/prefix/of" check . >/dev/null
+            PATH="$smoke/failing-node-bin:$PATH" OF_NODE_BIN="$smoke/missing-node" \
+              "$smoke/prefix/of" build . >/dev/null
+          )
+          restore_checkout
+
       - name: Checksums
         run: |
           cd dist

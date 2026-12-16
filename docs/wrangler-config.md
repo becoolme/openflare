@@ -204,13 +204,28 @@ before they reach stderr, so config values are not echoed back.
 ## Programmatic `wrangler.config.ts` / `.js`
 
 Wrangler's own programmatic format is supported in the default `node`
-config sandbox. `scripts/load-wrangler-config.mjs` imports the file with
-Node's TypeScript type stripping, accepts a default-exported object or a
-function returning one, prints the resulting object as wrangler-shaped
-JSON, and `project_cfg.rs` runs it through the same `resolve_env` →
-`normalize_wrangler_config` path as every other wrangler file. Named
-`env` blocks therefore work the same way they do in static wrangler
-files.
+config sandbox. A copy of `scripts/load-wrangler-config.mjs` embedded in
+`of` imports the file with Node's TypeScript type stripping, accepts a
+default-exported object or a function returning one, prints the resulting
+object as wrangler-shaped JSON, and `project_cfg.rs` runs it through the
+same `resolve_env` → `normalize_wrangler_config` path as every other
+wrangler file. Named `env` blocks therefore work the same way they do in
+static wrangler files.
+
+Requirements and packaging:
+
+- **Node.js must be installed** and on `PATH` (override with
+  `OF_NODE_BIN`). Node >= 22.6 is required. TypeScript evaluation uses
+  Node's type stripping; Node >= 22.18 (or >= 23.6) strips types
+  without a compatibility flag. Node 24 is the tested runtime. A missing
+  or unsupported runtime fails with `OF_CONFIG_LOADER_FAILED` and an
+  install/`OF_NODE_BIN` hint before the project config is executed.
+- `of` binaries embed the exact `scripts/load-wrangler-config.mjs` they
+  were built from and materialize it to a private, content-addressed cache
+  file at run time. A fresh single-file install and `of upgrade` therefore
+  need neither a source checkout nor a separately installed companion
+  script, and an upgrade cannot reuse an older loader by accident.
+  `OF_WRANGLER_CONFIG_LOADER` remains as an explicit development override.
 
 The child uses the same fixed working directory, cleared environment
 allowlist, deadline and output caps as the `cloudflare.config.*` Node
@@ -362,6 +377,10 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   `wrangler.config.ts` / `.js` format yet and rejects it with
   `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation; static
   wrangler files remain readable in either mode.
+- 2026-12-16: the `wrangler.config.ts` / `.js` helper is embedded in
+  `of`, content-addressed by exact bytes, and evaluated with a checked
+  Node runtime. Fresh installs and upgrades no longer depend on a checkout
+  or companion script.
 - 2026-12-02: correction — `images.transform()` no longer returns 501;
   the jSquash WASM engine is vendored and the transform pipeline runs
   end to end (decode PNG/JPEG/WebP/AVIF/GIF-first-frame/BMP, encode
@@ -380,9 +399,10 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   `--env` doubles as the loader `mode`; `cf-worker` entrypoints are
   rebased onto the worker directory; loader failures map to
   `OF_CONFIG_INVALID` / `OF_CONFIG_LOADER_FAILED` /
-  `OF_CONFIG_LOADER_TIMEOUT`. `wrangler.config.*` still fails closed.
-  The child process is restricted (fixed cwd, cleared env allowlist,
-  timeout, output caps) but **not** sandboxed — see the section above.
+  `OF_CONFIG_LOADER_TIMEOUT`. At that point `wrangler.config.*` still
+  failed closed. The child process is restricted (fixed cwd, cleared env
+  allowlist, timeout, output caps) but **not** sandboxed; see the section
+  above.
 - 2026-11-21: `tail_consumers` is accepted (table or legacy string
   entries, deduped, max 16) and carried to the signed snapshot as
   resolved same-tenant worker ids; empty lists are ignored.

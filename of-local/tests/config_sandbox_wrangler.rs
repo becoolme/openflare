@@ -15,7 +15,8 @@ struct Fixture {
     loader: PathBuf,
     node_wrapper: PathBuf,
     bundler: PathBuf,
-    calls: PathBuf,
+    loader_calls: PathBuf,
+    node_calls: PathBuf,
 }
 
 fn fixture(config_file: &str) -> Fixture {
@@ -44,14 +45,15 @@ fn fixture_with_build_script(config_file: &str, with_build_script: bool) -> Fixt
     )
     .unwrap();
 
-    let calls = root.path().join("node-loader-calls");
-    let calls_js = serde_json::to_string(&calls.to_string_lossy().into_owned()).unwrap();
+    let loader_calls = root.path().join("node-config-loader-calls");
+    let loader_calls_js =
+        serde_json::to_string(&loader_calls.to_string_lossy().into_owned()).unwrap();
     let loader = root.path().join("record-node-config-loader.mjs");
     std::fs::write(
         &loader,
         format!(
             "import {{ appendFileSync }} from \"node:fs\";\n\
-             appendFileSync({calls_js}, \"called\\n\");\n\
+             appendFileSync({loader_calls_js}, \"called\\n\");\n\
              process.stdout.write(JSON.stringify({{ raw: {{ name: \"w\", main: \"./src.js\", compatibility_date: \"2025-01-01\" }} }}) + \"\\n\");\n"
         ),
     )
@@ -61,6 +63,7 @@ fn fixture_with_build_script(config_file: &str, with_build_script: bool) -> Fixt
     // Wrap Node as well as the loader script. The unsupported path must not
     // even resolve or spawn the evaluator binary, regardless of which loader
     // path a regression accidentally chooses.
+    let node_calls = root.path().join("node-calls");
     let node_wrapper = root.path().join("record-node");
     std::fs::write(
         &node_wrapper,
@@ -69,7 +72,7 @@ fn fixture_with_build_script(config_file: &str, with_build_script: bool) -> Fixt
 printf 'called\n' >> {}
 exec node "$@"
 "#,
-            shell_quote(&calls)
+            shell_quote(&node_calls)
         ),
     )
     .unwrap();
@@ -103,7 +106,8 @@ printf '%s\n' '{"ok":{"main_source":"export default {}","chunks":[],"externals":
         loader,
         node_wrapper,
         bundler,
-        calls,
+        loader_calls,
+        node_calls,
     }
 }
 
@@ -140,9 +144,10 @@ fn assert_rejected_before_node(fixture: &Fixture, out: &Output, command: &str) {
         "{command} error does not name the explicit Node escape hatch: {stderr}"
     );
     assert!(
-        !fixture.calls.exists(),
-        "{command} invoked the Node configuration evaluator: {}",
-        std::fs::read_to_string(&fixture.calls).unwrap_or_default()
+        !fixture.node_calls.exists() && !fixture.loader_calls.exists(),
+        "{command} invoked the Node configuration evaluator: node={:?} loader={:?}",
+        std::fs::read_to_string(&fixture.node_calls).unwrap_or_default(),
+        std::fs::read_to_string(&fixture.loader_calls).unwrap_or_default()
     );
 }
 
@@ -227,8 +232,8 @@ fn assert_node_mode_invokes_loader(fixture: &Fixture, args: &[String], command: 
         "{command} failed in explicit Node mode:\nstdout: {stdout}\nstderr: {stderr}"
     );
     assert!(
-        fixture.calls.exists(),
-        "{command} did not invoke the Node configuration evaluator in explicit Node mode"
+        fixture.loader_calls.exists(),
+        "{command} did not evaluate the programmatic config in explicit Node mode"
     );
 }
 
@@ -286,6 +291,40 @@ fn explicit_node_mode_still_evaluates_wrangler_programmatic_configs() {
             "deploy --dry-run unexpectedly reached the mock target"
         );
     }
+}
+
+#[test]
+fn embedded_loader_works_when_tmpdir_is_relative() {
+    if !node_supports_programmatic_configs() {
+        eprintln!("skipping relative TMPDIR embedded-loader test: node is unavailable or too old");
+        return;
+    }
+    let fixture = fixture_without_build_script("wrangler.config.ts");
+    let cwd = fixture.root.path().join("cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+        .arg("check")
+        .arg("--config-sandbox=node")
+        .arg(&fixture.project)
+        .current_dir(&cwd)
+        .env("TMPDIR", "relative-cache")
+        .env("OF_BUNDLER", &fixture.bundler)
+        .env("HOME", fixture.root.path())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_WRANGLER_CONFIG_LOADER")
+        .env_remove("OF_NODE_BIN")
+        .output()
+        .expect("spawn of");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "embedded loader must remain absolute when TMPDIR is relative:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        cwd.join("relative-cache").is_dir(),
+        "the relative TMPDIR cache was not created below the invocation directory"
+    );
 }
 
 #[test]
