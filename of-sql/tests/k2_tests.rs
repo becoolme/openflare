@@ -220,7 +220,11 @@ async fn wire_consume_delivers_100kib_record_with_batch_id() {
         serde_json::json!({"subscriptionId":sub,"workerId":"empty","maxRecords":1}),
     )
     .await;
-    assert_eq!((code, body["success"].as_bool()), (200, Some(true)), "{body}");
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
     assert!(body["batch"]["batchId"].is_null(), "{body}");
     assert!(body["batch"]["leasedUntilMs"].is_null(), "{body}");
     assert_eq!(body["batch"]["records"].as_array().unwrap().len(), 0);
@@ -233,7 +237,11 @@ async fn wire_consume_delivers_100kib_record_with_batch_id() {
         serde_json::json!({"records":[{"content":hex::encode(&content)}]}),
     )
     .await;
-    assert_eq!((code, body["success"].as_bool()), (200, Some(true)), "{body}");
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
 
     let (code, body) = oneshot(
         app,
@@ -257,9 +265,8 @@ async fn wire_consume_delivers_100kib_record_with_batch_id() {
 #[tokio::test]
 async fn wire_consume_trims_multi_record_response_before_leasing() {
     let tmp = TempDir::new().unwrap();
-    let app = wire::app(
-        AppState::new(tmp.path().join("dbs"), [7u8; 32]).with_body_max(12 * 1024 * 1024),
-    );
+    let app =
+        wire::app(AppState::new(tmp.path().join("dbs"), [7u8; 32]).with_body_max(12 * 1024 * 1024));
     let s = "ef".repeat(16);
 
     let (_, body) = oneshot(
@@ -283,7 +290,11 @@ async fn wire_consume_trims_multi_record_response_before_leasing() {
         ]}),
     )
     .await;
-    assert_eq!((code, body["success"].as_bool()), (200, Some(true)), "{body}");
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
 
     let (code, body) = oneshot(
         app.clone(),
@@ -337,7 +348,11 @@ async fn wire_oversized_legacy_record_returns_actionable_error_details() {
         serde_json::json!({"name":"orders","retentionSeconds":3600}),
     )
     .await;
-    assert_eq!((code, body["success"].as_bool()), (200, Some(true)), "{body}");
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
     let (_, body) = oneshot(
         app.clone(),
         "POST",

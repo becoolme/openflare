@@ -796,7 +796,7 @@ impl D1OpsExecutor {
                         .map(|b| format!(" ({b} bytes)"))
                         .unwrap_or_default();
                     return fail_with(&format!(
-                        "OF_K2_TOO_LARGE: k2 consume response exceeded the cell transport budget{bytes}; the batch id could not be decoded. Do not retry in a loop: wait for the current lease to expire, then retry with a smaller maxRecords when possible; a backend OF_K2_TOO_LARGE error names the batch to ack or nack"
+                        "OF_K2_TOO_LARGE: k2 consume response exceeded the cell transport budget{bytes}; the batch id could not be decoded. Do not retry in a loop: wait for the current lease to expire, then retry with a smaller maxRecords when possible; if maxRecords is already 1, update of-sql so its typed error can name the batch to ack or nack"
                     ));
                 }
                 D1OpAck {
@@ -2620,7 +2620,10 @@ mod tests {
         let ack = exec.execute_k2_cell(&cell_op("consume")).await;
         assert_eq!(ack.status, "DONE", "{:?}", ack.error);
         let result = ack.result.expect("done ack carries the cell result");
-        assert_eq!(result["batch"]["batchId"], serde_json::json!("b".repeat(32)));
+        assert_eq!(
+            result["batch"]["batchId"],
+            serde_json::json!("b".repeat(32))
+        );
         assert_eq!(
             result["batch"]["records"][0]["content"]
                 .as_str()
@@ -2633,7 +2636,10 @@ mod tests {
             let seen = seen.lock().unwrap();
             assert_eq!(seen.len(), 1);
             assert_eq!(seen[0].0, sid);
-            assert_eq!(seen[0].1["subscriptionId"], serde_json::json!("c".repeat(32)));
+            assert_eq!(
+                seen[0].1["subscriptionId"],
+                serde_json::json!("c".repeat(32))
+            );
             assert_eq!(seen[0].1["workerId"], serde_json::json!("w1"));
         }
         // Produce is worker-binding traffic, never a cell op.
@@ -2758,12 +2764,10 @@ mod tests {
             tenant_id: Some("team-1".into()),
             expires_at: None,
         };
-        let ack = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            exec.execute_k2_cell(&op),
-        )
-        .await
-        .expect("oversized K2 consume reply must be refused without reading the body");
+        let ack =
+            tokio::time::timeout(std::time::Duration::from_secs(1), exec.execute_k2_cell(&op))
+                .await
+                .expect("oversized K2 consume reply must be refused without reading the body");
         assert_eq!(ack.status, "FAILED");
         let error = ack.error.as_deref().unwrap_or("");
         assert!(

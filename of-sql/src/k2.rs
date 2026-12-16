@@ -963,7 +963,11 @@ impl SqliteK2Backend {
             // iteration stops at the first row that crosses the budget, so
             // the raw bytes of a huge tail are never materialized.
             let until = now + lease_ms;
-            let mut encoded_len = consume_envelope_wire_len(32, until);
+            // Generate the id before sizing so the exact id length is the
+            // length being budgeted; an empty result merely leaves the id
+            // unused, which is harmless because ids do not need to be dense.
+            let batch_id = gen_id();
+            let mut encoded_len = consume_envelope_wire_len(batch_id.len(), until);
             let (pending, oversized_first) = {
                 let mut st = tx
                     .prepare(
@@ -1021,7 +1025,6 @@ impl SqliteK2Backend {
                     records: Vec::new(),
                 }));
             }
-            let batch_id = gen_id();
             insert_lease(tx, &sub, &worker, &batch_id, until, &pending)?;
             Ok(ConsumeSelection::Batch(ConsumeBatch {
                 batch_id: Some(batch_id),
@@ -1661,6 +1664,91 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn oversized_legacy_multi_record_batch_is_released_and_trimmed() {
+        let tmp = TempDir::new().unwrap();
+        let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+        let b = SqliteK2Backend::new(reg);
+        let s = sid();
+        b.configure(&s, "orders", RETENTION_DEFAULT_MS)
+            .await
+            .unwrap();
+        let content = vec![b'x'; 600_000];
+        for seq in [1, 2] {
+            inject_record(
+                &tmp,
+                &s,
+                &ConsumedRecord {
+                    seq,
+                    timestamp_ms: 0,
+                    content: content.clone(),
+                    headers: "{}".into(),
+                },
+            );
+        }
+        let sub = b.create_subscription(&s, "c", "earliest").await.unwrap();
+
+        // Pre-fix cells could lease one batch larger than the transport can
+        // return. Replaying it must not renew that unreadable lease; the
+        // batch is released and the same records are leased again in a
+        // transport-sized prefix.
+        let legacy_batch = "1".repeat(32);
+        let db_root = crate::paths::k2_root_for(&tmp.path().join("dbs"));
+        let db_file = crate::paths::derive_db_file(&db_root, s.as_str()).unwrap();
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        conn.execute(
+            "INSERT INTO _of_k2_leases(batch_id,sub_id,worker_id,leased_until_ms) VALUES(?1,?2,'w',?3)",
+            params![legacy_batch, sub.id, now + LEASE_MS],
+        )
+        .unwrap();
+        for seq in [1, 2] {
+            conn.execute(
+                "INSERT INTO _of_k2_dlv(sub_id,seq,batch_id) VALUES(?1,?2,?3)",
+                params![sub.id, seq, legacy_batch],
+            )
+            .unwrap();
+        }
+        drop(conn);
+
+        let first = b.consume(&s, &sub.id, "w", 2).await.unwrap();
+        let first_id = first.batch_id.as_deref().unwrap();
+        assert_ne!(first_id, legacy_batch);
+        assert_eq!(first.records.len(), 1);
+        assert_eq!(first.records[0].seq, 1);
+        assert!(
+            consume_response_wire_len(
+                first_id.len(),
+                first.leased_until_ms.unwrap(),
+                &first.records,
+            ) <= CONSUME_RESPONSE_MAX_BYTES
+        );
+        let conn = rusqlite::Connection::open(&db_file).unwrap();
+        let legacy_rows: i64 = conn
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM _of_k2_leases WHERE batch_id=?1) + (SELECT COUNT(*) FROM _of_k2_dlv WHERE batch_id=?1)",
+                params![legacy_batch],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            legacy_rows, 0,
+            "the unreadable legacy lease must be released"
+        );
+        drop(conn);
+
+        let replay = b.consume(&s, &sub.id, "w", 2).await.unwrap();
+        assert_eq!(replay.batch_id.as_deref(), Some(first_id));
+        assert_eq!(replay.records.len(), 1);
+        b.ack(&s, &sub.id, first_id).await.unwrap();
+        let second = b.consume(&s, &sub.id, "w", 2).await.unwrap();
+        assert_eq!(second.records.len(), 1);
+        assert_eq!(second.records[0].seq, 2);
+    }
+
+    #[tokio::test]
     async fn oversized_single_record_error_preserves_ack_nack_recovery() {
         let tmp = TempDir::new().unwrap();
         let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
@@ -1718,7 +1806,10 @@ mod tests {
                 ..
             } => {
                 assert_eq!(batch_id, &first_batch);
-                assert_eq!(*leased_until_ms, first_until, "retry renewed an unreadable lease");
+                assert_eq!(
+                    *leased_until_ms, first_until,
+                    "retry renewed an unreadable lease"
+                );
             }
             other => panic!("expected ConsumeTooLarge retry, got {other:?}"),
         }
