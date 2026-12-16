@@ -185,9 +185,9 @@ impl AlarmWakeTransport for HttpAlarmWake {
     }
 }
 
-/// Controller-side alarm waker. In-memory cooldown state is intentionally
-/// disposable: a restart re-wakes at most `MAX` due entries, which the host
-/// single-flight coalesces.
+/// Controller-side alarm waker. In-memory cooldown and rotation state are
+/// intentionally disposable: a restart re-wakes at most `MAX` due entries,
+/// which the host single-flight coalesces.
 pub struct AlarmWaker {
     index: Arc<AlarmIndex>,
     cooldown: Duration,
@@ -859,10 +859,18 @@ mod tests {
         let waker = AlarmWaker::new(index.clone())
             .with_cooldown(Duration::from_secs(1))
             .with_max_per_tick(1);
-        let t = Mock {
-            calls: AtomicUsize::new(0),
-            fail: false,
-        };
+        #[derive(Default)]
+        struct Recorder {
+            calls: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl AlarmWakeTransport for Recorder {
+            async fn wake(&self, _pod: &str, entry: &AlarmEntry) -> Result<(), AlarmWakeError> {
+                self.calls.lock().unwrap().push(entry.object_id.clone());
+                Ok(())
+            }
+        }
+        let t = Recorder::default();
         let now = Instant::now();
         let s = waker.tick(&assignments(), &t, now, 1000).await;
         assert_eq!((s.sent, s.ok), (1, 1));
@@ -871,7 +879,7 @@ mod tests {
             .await;
         assert_eq!((s.sent, s.ok), (1, 1));
         assert_eq!(index.snapshot().len(), 2);
-        assert_eq!(t.calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*t.calls.lock().unwrap(), vec!["obj-a", "obj-b"]);
     }
 
     #[tokio::test]
