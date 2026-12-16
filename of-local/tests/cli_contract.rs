@@ -1215,6 +1215,330 @@ fn plane_deploy_redeploys_an_existing_worker_without_recreating_it() {
     );
 }
 
+#[derive(Default)]
+struct K2DeployPlaneState {
+    worker_exists: bool,
+    active_version_id: Option<String>,
+    versions: Vec<serde_json::Value>,
+    deploy_bodies: Vec<serde_json::Value>,
+    worker_creates: usize,
+}
+
+type SharedK2DeployPlane = std::sync::Arc<std::sync::Mutex<K2DeployPlaneState>>;
+
+const K2_STREAM_NAME: &str = "verify-events";
+const K2_STREAM_ID: &str = "dddddddddddddddddddddddddddddddd";
+
+/// Stateful plane stand-in for a K2-bound worker deployment. The mock keeps
+/// the active version across two separate CLI invocations, records every
+/// deploy-source body, and answers 409 for a duplicate worker create just as
+/// the real plane does.
+fn k2_deploy_plane(worker: &'static str) -> (String, SharedK2DeployPlane) {
+    use std::io::{BufRead, BufReader, Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    let state: SharedK2DeployPlane = std::sync::Arc::new(std::sync::Mutex::new(
+        K2DeployPlaneState::default(),
+    ));
+    let server_state = state.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut request_line = String::new();
+            if reader.read_line(&mut request_line).is_err() {
+                continue;
+            }
+            let mut content_length = 0usize;
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+                if let Some((key, value)) = header.split_once(':') {
+                    if key.eq_ignore_ascii_case("content-length") {
+                        content_length = value.trim().parse().unwrap_or(0);
+                    }
+                }
+            }
+            let mut body = vec![0u8; content_length];
+            let _ = reader.read_exact(&mut body);
+            let mut parts = request_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let target = parts.next().unwrap_or("").to_string();
+            let path = target.split('?').next().unwrap_or("").to_string();
+            let body_json: serde_json::Value =
+                serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+            let worker_path = format!("/api/v1/cells/local/teams/local/workers/{worker}");
+            let workflows_path = format!("{worker_path}/workflows");
+            let deploy_path = format!("{worker_path}/deploy-source");
+            let binding_path =
+                format!("/api/v1/cells/local/k2/streams/{K2_STREAM_ID}/binding");
+            let bad_target = || {
+                (
+                    "400 Bad Request".to_string(),
+                    r#"{"error":{"code":"BAD_REQUEST","message":"unexpected query"}}"#.to_string(),
+                )
+            };
+            let (status, payload) = if method == "GET" && path == "/api/v1/cells/local/k2/streams" {
+                if target == "/api/v1/cells/local/k2/streams?teamId=local" {
+                    (
+                        "200 OK".to_string(),
+                        serde_json::json!({
+                            "data": {"streams": [{
+                                "stream_id": K2_STREAM_ID,
+                                "name": K2_STREAM_NAME,
+                            }]}
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    bad_target()
+                }
+            } else if method == "GET" && path == binding_path {
+                (
+                    "200 OK".to_string(),
+                    serde_json::json!({
+                        "data": {"binding": {
+                            "type": "K2",
+                            "resourceId": K2_STREAM_ID,
+                            "permissionRead": true,
+                            "permissionWrite": true,
+                        }}
+                    })
+                    .to_string(),
+                )
+            } else if method == "GET" && path == worker_path {
+                let state = server_state.lock().unwrap();
+                if state.worker_exists {
+                    (
+                        "200 OK".to_string(),
+                        serde_json::json!({
+                            "data": {
+                                "worker": {
+                                    "name": worker,
+                                    "status": "ACTIVE",
+                                    "activeVersionId": state.active_version_id,
+                                },
+                                "versions": state.versions,
+                                "hostnames": [],
+                            }
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    (
+                        "404 Not Found".to_string(),
+                        r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.to_string(),
+                    )
+                }
+            } else if method == "GET" && path == workflows_path {
+                (
+                    "200 OK".to_string(),
+                    r#"{"data":{"workflows":[]}}"#.to_string(),
+                )
+            } else if method == "POST" && path == "/api/v1/cells/local/workers" {
+                let mut state = server_state.lock().unwrap();
+                if state.worker_exists {
+                    (
+                        "409 Conflict".to_string(),
+                        r#"{"error":{"code":"OF_WORKER_CONFLICT","message":"Worker already exists"}}"#
+                            .to_string(),
+                    )
+                } else {
+                    state.worker_exists = true;
+                    state.worker_creates += 1;
+                    (
+                        "201 Created".to_string(),
+                        serde_json::json!({
+                            "data": {"worker": {"name": body_json["name"], "status": "ACTIVE"}}
+                        })
+                        .to_string(),
+                    )
+                }
+            } else if method == "POST" && path == deploy_path {
+                match body_json["versionId"].as_str() {
+                    Some(version_id) => {
+                        let revision = {
+                            let mut state = server_state.lock().unwrap();
+                            state.deploy_bodies.push(body_json.clone());
+                            state.versions.push(body_json.clone());
+                            state.active_version_id = Some(version_id.to_string());
+                            state.versions.len()
+                        };
+                        (
+                            "200 OK".to_string(),
+                            serde_json::json!({
+                                "data": {
+                                    "version": {"versionId": version_id},
+                                    "activated": true,
+                                    "revision": revision,
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                    None => (
+                        "400 Bad Request".to_string(),
+                        r#"{"error":{"code":"BAD_REQUEST","message":"missing versionId"}}"#
+                            .to_string(),
+                    ),
+                }
+            } else {
+                (
+                    "404 Not Found".to_string(),
+                    r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.to_string(),
+                )
+            };
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+                    payload.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    (origin, state)
+}
+
+fn write_cli_token(sandbox: &Sandbox) -> PathBuf {
+    let token = sandbox.path().join("token");
+    std::fs::write(&token, "a".repeat(64)).expect("token");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    }
+    token
+}
+
+fn write_k2_cli_worker(sandbox: &Sandbox) -> PathBuf {
+    let dir = sandbox.path().join("k2-update");
+    std::fs::create_dir_all(&dir).expect("worker dir");
+    std::fs::write(
+        dir.join("wrangler.toml"),
+        format!(
+            "name = \"k2-update\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\nno_bundle = true\n\n[[k2]]\nbinding = \"EVENTS\"\nstream = \"{K2_STREAM_NAME}\"\n"
+        ),
+    )
+    .expect("wrangler.toml");
+    std::fs::write(dir.join("main.js"), "export default {}\n").expect("main module");
+    dir
+}
+
+fn run_plane_deploy(sandbox: &Sandbox, plane: &str, token: &Path, dir: &Path) -> Output {
+    Command::new(of())
+        .arg("deploy")
+        .args(["--site", plane, "--cell", "local", "--team", "local"])
+        .arg("--token-file")
+        .arg(token)
+        .arg(dir)
+        .stdin(Stdio::null())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .output()
+        .expect("run of deploy")
+}
+
+/// #1115 regression: a second CLI deploy of a K2-bound worker must update the
+/// existing worker and resolve the configured stream name to the same stream.
+#[test]
+fn plane_deploy_redeploys_k2_binding_without_recreating_worker() {
+    let sandbox = Sandbox::new();
+    let dir = write_k2_cli_worker(&sandbox);
+    let token = write_cli_token(&sandbox);
+    let (plane, state) = k2_deploy_plane("k2-update");
+
+    let first = run_plane_deploy(&sandbox, &plane, &token, &dir);
+    assert!(first.status.success(), "{}", text(&first.stderr));
+    std::fs::write(
+        dir.join("main.js"),
+        "export default { async fetch() { return new Response('v2') } }\n",
+    )
+    .expect("edit main module");
+    let second = run_plane_deploy(&sandbox, &plane, &token, &dir);
+    assert!(second.status.success(), "{}", text(&second.stderr));
+
+    let state = state.lock().unwrap();
+    assert_eq!(
+        state.worker_creates, 1,
+        "update must not recreate the worker"
+    );
+    assert_eq!(
+        state.deploy_bodies.len(),
+        2,
+        "both deploys must reach deploy-source"
+    );
+    let expected_binding = serde_json::json!({
+        "name": "EVENTS",
+        "type": "K2",
+        "resourceId": K2_STREAM_ID,
+        "permissionRead": true,
+        "permissionWrite": true,
+    });
+    for body in &state.deploy_bodies {
+        assert_eq!(
+            body["bindings"],
+            serde_json::json!([expected_binding.clone()]),
+            "deploy-source must carry the resolved K2 stream binding"
+        );
+    }
+    assert_ne!(
+        state.deploy_bodies[0]["versionId"], state.deploy_bodies[1]["versionId"],
+        "the edit must activate a fresh version"
+    );
+    assert_eq!(
+        state.active_version_id.as_deref(),
+        state.deploy_bodies[1]["versionId"].as_str()
+    );
+}
+
+/// The K2 allowlist addition must not weaken the existing-worker safety gate
+/// for binding types or version-scoped features this CLI cannot reproduce.
+#[test]
+fn plane_deploy_still_refuses_irreproducible_active_version_features() {
+    let sandbox = Sandbox::new();
+    let dir = write_k2_cli_worker(&sandbox);
+    let token = write_cli_token(&sandbox);
+    let (plane, state) = k2_deploy_plane("k2-update");
+
+    for version in [
+        serde_json::json!({
+            "versionId": "v-existing",
+            "bindings": [{"name": "MYSTERY", "type": "FUTURE_BINDING"}],
+        }),
+        serde_json::json!({
+            "versionId": "v-existing",
+            "bindings": [],
+            "cache": {"enabled": true},
+        }),
+    ] {
+        {
+            let mut state = state.lock().unwrap();
+            state.worker_exists = true;
+            state.active_version_id = Some("v-existing".into());
+            state.versions.clear();
+            state.versions.push(version);
+        }
+        let output = run_plane_deploy(&sandbox, &plane, &token, &dir);
+        let stderr = text(&output.stderr);
+        assert!(!output.status.success(), "{stderr}");
+        assert!(
+            stderr.contains("control-plane features this CLI cannot reproduce"),
+            "{stderr}"
+        );
+    }
+
+    let state = state.lock().unwrap();
+    assert_eq!(state.worker_creates, 0);
+    assert!(
+        state.deploy_bodies.is_empty(),
+        "a refused deploy must not reach deploy-source"
+    );
+}
+
 /// Plane stand-in for deploy validation ordering: lists are empty and the
 /// KV create endpoint works, so a write would be visible if ordering regressed.
 fn deploy_validation_plane()
