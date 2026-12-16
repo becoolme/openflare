@@ -2492,16 +2492,43 @@ fn generated_resource_name(worker: &str, binding: &str) -> String {
     out
 }
 
+enum PlaneResourceTarget {
+    Explicit(String),
+    AutoProvision,
+}
+
+/// Parse the packed KV/R2/D1 target shape. Plain strings are explicit
+/// user-facing names or ids; only the exact packed marker means the identifier
+/// was omitted and automatic provisioning is allowed.
+fn plane_resource_target(
+    family: &str,
+    target: &serde_json::Value,
+    shape: &str,
+) -> Result<PlaneResourceTarget, String> {
+    match serde_json::from_value::<crate::worker_pkg::ResourceTargetToml>(target.clone()) {
+        Ok(crate::worker_pkg::ResourceTargetToml::Explicit(target)) => {
+            Ok(PlaneResourceTarget::Explicit(target))
+        }
+        Ok(crate::worker_pkg::ResourceTargetToml::AutoProvision(_)) => {
+            Ok(PlaneResourceTarget::AutoProvision)
+        }
+        Err(_) => Err(format!(
+            r#"[bindings.{family}] values must be {shape} or {{"autoProvision":true}}"#
+        )),
+    }
+}
+
 /// Translate the user-facing resource names in `[bindings]` into the
 /// plane's server-minted ids. KV/D1/queue accepts either the display name
 /// or the id (ids win), while R2's wire resource id is the bucket name.
 ///
-/// Automatic provisioning mirrors Wrangler: when a binding declares no
-/// resource identity (the pack layer defaults a missing id to the binding
-/// name itself), a missing KV/R2/D1/queue resource is created on the spot
-/// under a deterministic `<worker>-<binding>` name — re-deploys find it by
-/// that name instead of creating duplicates. An explicitly declared
-/// id/name that does not exist stays an error, so typos still fail fast.
+/// Automatic provisioning mirrors Wrangler: when a binding carries the
+/// packed `{"autoProvision": true}` omission marker, a missing KV/R2/D1
+/// resource is created on the spot under a deterministic `<worker>-<binding>`
+/// name — re-deploys resolve that generated name directly instead of first
+/// trying a same-named unrelated resource. An explicitly declared id/name
+/// that does not exist stays an error, even when it equals the binding name,
+/// so typos still fail fast.
 /// Queues are the exception: their wrangler `queue` name is the identity,
 /// so a missing queue name is always created under that exact name.
 pub async fn translate_plane_bindings(
@@ -2681,16 +2708,23 @@ pub async fn translate_plane_bindings(
     };
 
     for (name, target) in kv_cfg {
-        let wanted = target
-            .as_str()
-            .ok_or("[bindings.kv] values must be namespace titles or ids")?;
+        let target = plane_resource_target("kv", target, "namespace titles or ids")?;
         let list = kv_list
             .as_ref()
             .expect("kv list loaded when kv bindings exist");
-        let id = match resolve_named_resource(list, "namespaces", "namespace_id", "title", wanted) {
-            Ok(id) => id,
-            Err(e) if wanted == name => {
-                // No explicit id in config: provision (or reuse) the
+        let id = match target {
+            PlaneResourceTarget::Explicit(wanted) => {
+                match resolve_named_resource(list, "namespaces", "namespace_id", "title", &wanted) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        return Err(format!(
+                            "KV binding {name}: {e}; create it with `of kv namespace create`"
+                        ));
+                    }
+                }
+            }
+            PlaneResourceTarget::AutoProvision => {
+                // No explicit id in config: provision (or reuse) only the
                 // deterministic `<worker>-<binding>` namespace.
                 let generated = generated_resource_name(worker_name, name);
                 match resolve_named_resource(
@@ -2717,18 +2751,11 @@ pub async fn translate_plane_bindings(
                     }
                 }
             }
-            Err(e) => {
-                return Err(format!(
-                    "KV binding {name}: {e}; create it with `of kv namespace create`"
-                ));
-            }
         };
         push(serde_json::json!({"name": name, "type": "KV", "resourceId": id}))?;
     }
     for (name, target) in r2_cfg {
-        let bucket = target
-            .as_str()
-            .ok_or("[bindings.r2] values must be bucket names")?;
+        let target = plane_resource_target("r2", target, "bucket names")?;
         let list = r2_list
             .as_ref()
             .expect("r2 list loaded when r2 bindings exist");
@@ -2744,40 +2771,52 @@ pub async fn translate_plane_bindings(
                     == Some(want)
             })
         };
-        let bucket_owned: String = if bucket_exists(bucket) {
-            bucket.to_string()
-        } else if bucket == name {
-            // No explicit bucket_name in config: provision (or reuse) the
-            // deterministic `<worker>-<binding>` bucket.
-            let generated = generated_resource_name(worker_name, name);
-            if bucket_exists(&generated) {
-                generated
-            } else {
-                client
-                    .post(
-                        &format!("/api/v1/cells/{cell}/r2/buckets"),
-                        serde_json::json!({"teamId": team, "bucketName": generated}),
-                    )
-                    .await?;
-                generated
+        let bucket_owned: String = match target {
+            PlaneResourceTarget::Explicit(bucket) => {
+                if bucket_exists(&bucket) {
+                    bucket
+                } else {
+                    return Err(format!(
+                        "R2 binding {name}: bucket '{bucket}' not found; create it with `of r2 bucket create`"
+                    ));
+                }
             }
-        } else {
-            return Err(format!(
-                "R2 binding {name}: bucket '{bucket}' not found; create it with `of r2 bucket create`"
-            ));
+            PlaneResourceTarget::AutoProvision => {
+                // No explicit bucket_name in config: provision (or reuse)
+                // only the deterministic `<worker>-<binding>` bucket.
+                let generated = generated_resource_name(worker_name, name);
+                if bucket_exists(&generated) {
+                    generated
+                } else {
+                    client
+                        .post(
+                            &format!("/api/v1/cells/{cell}/r2/buckets"),
+                            serde_json::json!({"teamId": team, "bucketName": generated}),
+                        )
+                        .await?;
+                    generated
+                }
+            }
         };
         push(serde_json::json!({"name": name, "type": "R2", "resourceId": bucket_owned}))?;
     }
     for (name, target) in d1_cfg {
-        let wanted = target
-            .as_str()
-            .ok_or("[bindings.d1] values must be database names or ids")?;
+        let target = plane_resource_target("d1", target, "database names or ids")?;
         let list = d1_list
             .as_ref()
             .expect("d1 list loaded when d1 bindings exist");
-        let id = match resolve_named_resource(list, "databases", "database_id", "name", wanted) {
-            Ok(id) => id,
-            Err(e) if wanted == name => {
+        let id = match target {
+            PlaneResourceTarget::Explicit(wanted) => {
+                match resolve_named_resource(list, "databases", "database_id", "name", &wanted) {
+                    Ok(id) => id,
+                    Err(e) => {
+                        return Err(format!(
+                            "D1 binding {name}: {e}; create it with `of d1 create`"
+                        ));
+                    }
+                }
+            }
+            PlaneResourceTarget::AutoProvision => {
                 let generated = generated_resource_name(worker_name, name);
                 match resolve_named_resource(list, "databases", "database_id", "name", &generated) {
                     Ok(id) => id,
@@ -2796,11 +2835,6 @@ pub async fn translate_plane_bindings(
                             .ok_or("plane d1 create response has no database_id")?
                     }
                 }
-            }
-            Err(e) => {
-                return Err(format!(
-                    "D1 binding {name}: {e}; create it with `of d1 create`"
-                ));
             }
         };
         push(serde_json::json!({"name": name, "type": "D1", "resourceId": id}))?;
@@ -4089,6 +4123,39 @@ mod tests {
         (format!("http://{addr}"), handle)
     }
 
+    async fn one_shot_plane(body: &'static str) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = socket.read(&mut chunk).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            let text = String::from_utf8_lossy(&buf).to_string();
+            let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("").to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            socket.write_all(response.as_bytes()).await.unwrap();
+            vec![format!("{method} {path}")]
+        });
+        (format!("http://{addr}"), server)
+    }
+
     async fn read_http_request(socket: &mut tokio::net::TcpStream) {
         use tokio::io::AsyncReadExt;
         let mut buf = Vec::new();
@@ -4434,12 +4501,12 @@ mod tests {
             team_id: Some("local".into()),
         };
         let client = PlaneClient::new(&profile).unwrap();
-        // Missing-id bindings default to the binding name at pack time;
-        // the queue name is its identity. All four are absent plane-side.
+        // Missing-id bindings carry the packed omission marker; the queue
+        // name is its identity. All four are absent plane-side.
         let bindings = serde_json::json!({
-            "kv": {"CACHE": "CACHE"},
-            "r2": {"BUCKET": "BUCKET"},
-            "d1": {"DB": "DB"},
+            "kv": {"CACHE": {"autoProvision": true}},
+            "r2": {"BUCKET": {"autoProvision": true}},
+            "d1": {"DB": {"autoProvision": true}},
             "queue": {"JOBS": "jobs"}
         });
         let out = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
@@ -4458,6 +4525,122 @@ mod tests {
         // Four list reads, then one create per missing resource.
         assert_eq!(seen.len(), 8, "{seen:?}");
         assert!(seen[4..].iter().all(|p| p.starts_with("POST ")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_r2_stays_on_the_generated_bucket() {
+        let (url, server) = one_shot_plane(
+            r#"{"data":{"buckets":[{"bucket_name":"hello-media"},{"bucket_name":"media"}]}}"#,
+        )
+        .await;
+        let profile = PlaneProfile {
+            url,
+            token: token(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "hello",
+            &serde_json::json!({"r2": {"media": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({"name":"media","type":"R2","resourceId":"hello-media"})]
+        );
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].starts_with("GET /api/v1/cells/local/r2/buckets"),
+            "{seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_explicit_target_equal_to_binding_resolves_literal_target() {
+        for (family, list, expected) in [
+            (
+                "kv",
+                r#"{"data":{"namespaces":[{"namespace_id":"ns-generated","title":"hello-media"},{"namespace_id":"ns-literal","title":"media"}]}}"#,
+                "ns-literal",
+            ),
+            (
+                "r2",
+                r#"{"data":{"buckets":[{"bucket_name":"hello-media"},{"bucket_name":"media"}]}}"#,
+                "media",
+            ),
+            (
+                "d1",
+                r#"{"data":{"databases":[{"database_id":"db-generated","name":"hello-media"},{"database_id":"db-literal","name":"media"}]}}"#,
+                "db-literal",
+            ),
+        ] {
+            let (url, server) = one_shot_plane(list).await;
+            let profile = PlaneProfile {
+                url,
+                token: token(),
+                cell_id: Some("local".into()),
+                team_id: Some("local".into()),
+            };
+            let client = PlaneClient::new(&profile).unwrap();
+            let bindings: serde_json::Value =
+                serde_json::from_str(&format!(r#"{{"{family}":{{"media":"media"}}}}"#)).unwrap();
+            let out = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+                .await
+                .unwrap();
+            assert_eq!(
+                out,
+                vec![
+                    serde_json::json!({"name":"media","type":family.to_uppercase(),"resourceId":expected})
+                ]
+            );
+            let seen = server.await.unwrap();
+            assert_eq!(seen.len(), 1, "{family}: {seen:?}");
+            assert!(seen[0].starts_with("GET "), "{family}: {seen:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_explicit_target_equal_to_binding_never_provisions() {
+        for (bindings, empty_list, create_hint) in [
+            (
+                r#"{"kv":{"media":"media"}}"#,
+                r#"{"data":{"namespaces":[]}}"#,
+                "of kv namespace create",
+            ),
+            (
+                r#"{"r2":{"media":"media"}}"#,
+                r#"{"data":{"buckets":[]}}"#,
+                "of r2 bucket create",
+            ),
+            (
+                r#"{"d1":{"media":"media"}}"#,
+                r#"{"data":{"databases":[]}}"#,
+                "of d1 create",
+            ),
+        ] {
+            let (url, server) = one_shot_plane(empty_list).await;
+            let profile = PlaneProfile {
+                url,
+                token: token(),
+                cell_id: Some("local".into()),
+                team_id: Some("local".into()),
+            };
+            let client = PlaneClient::new(&profile).unwrap();
+            let bindings: serde_json::Value = serde_json::from_str(bindings).unwrap();
+            let err = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+                .await
+                .unwrap_err();
+            assert!(err.contains(create_hint), "{err}");
+            let seen = server.await.unwrap();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert!(seen[0].starts_with("GET "), "{seen:?}");
+        }
     }
 
     #[tokio::test]

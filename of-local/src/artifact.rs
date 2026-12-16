@@ -20,9 +20,12 @@
 //! No secret values are inputs to this format. `[secrets]` config contributes
 //! binding names only; neither standalone secret refs nor values are emitted.
 //! Resource references in `deployment.bindings`, queue consumers and tail
-//! consumers remain LOGICAL names. The trusted runner must resolve them with
-//! the same control-plane translation rules used by `of deploy` before calling
-//! the plane API. Cell/team identifiers are deliberately absent.
+//! consumers remain LOGICAL names. For KV/R2/D1 a plain string is the
+//! explicit logical target, while the exact `{"autoProvision": true}` object
+//! records an omitted wrangler resource identifier. The trusted runner must
+//! resolve both shapes with the same control-plane translation rules used by
+//! `of deploy` before calling the plane API. Cell/team identifiers are
+//! deliberately absent.
 //!
 //! Hostname provenance, additive Durable Object migrations, workflow
 //! declarations and explicit `flagship.json` apps are part of the logical

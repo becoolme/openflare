@@ -681,6 +681,14 @@ version references while pending, and mint a fresh random id when the name is
 re-created after completion. A wait timeout means the outcome is unknown, not
 failure; repeating the delete command is the recovery path.
 
+Control-plane deploy resolves explicit KV namespace titles or ids, R2 bucket
+names, and D1 database names or ids literally. When wrangler omits one of
+those resource identifiers, packing carries the omission explicitly and deploy
+provisions or reuses the deterministic `<worker>-<binding>` resource; a
+resource that merely has the binding's name is never used as a substitute. An
+explicit target that does not exist fails before worker/version creation, even
+when it equals the binding name.
+
 Control-plane deploy translates `queues.consumers` / `[[queueConsumers]]` by
 resolving queue and dead-letter queue names or ids through the plane, validating
 batch/retry/concurrency bounds before submission, and treating the deployed
