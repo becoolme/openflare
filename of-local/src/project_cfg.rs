@@ -389,7 +389,7 @@ fn unsupported_wrangler_programmatic_format(config_file: &str) -> ProjectConfigE
     ProjectConfigError {
         code: "OF_CONFIG_UNSUPPORTED_FORMAT",
         message: format!(
-            "{config_file} cannot be evaluated in --config-sandbox=worker yet; use --config-sandbox=node or a static wrangler.toml/json/jsonc"
+            "{config_file} cannot be evaluated in --config-sandbox=worker yet; use --config-sandbox=node or replace it with a static wrangler.toml/json/jsonc"
         ),
         field: Some("configFile".into()),
     }
@@ -6347,6 +6347,26 @@ console.log("after the payload");
             assert_eq!(src, MetaSource::Wrangler(file.into()));
             assert_eq!(meta.name, "w");
         }
+    }
+
+    #[test]
+    fn legacy_of_toml_still_loads_in_worker_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("m.js"), "export default {}\n").unwrap();
+        fs::write(
+            dir.path().join("of.toml"),
+            "name=\"w\"\nmainModule=\"m.js\"\ncompatibilityDate=\"2025-01-01\"\n",
+        )
+        .unwrap();
+        let (meta, src) = load_worker_meta_for_env_preview_sandbox(
+            dir.path(),
+            None,
+            false,
+            ConfigSandbox::Worker,
+        )
+        .unwrap();
+        assert_eq!(src, MetaSource::OfToml);
+        assert_eq!(meta.name, "w");
     }
 
     #[test]

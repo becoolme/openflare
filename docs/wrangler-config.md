@@ -195,7 +195,7 @@ test matrix: [config-sandbox-spike.md](config-sandbox-spike.md).
 | sandbox bundle/startup/evaluation/payload failure | `OF_CONFIG_LOADER_FAILED` (message carries the phase) |
 | sandbox evaluation exceeded `OF_CF_CONFIG_SANDBOX_TIMEOUT_MS` | `OF_CONFIG_LOADER_TIMEOUT` |
 | sandbox missing workerd (`--config-sandbox=worker`) | `OF_CONFIG_LOADER_FAILED` (install workerd or use `node`) |
-| selected `wrangler.config.ts` / `.js` with `--config-sandbox=worker` | `OF_CONFIG_UNSUPPORTED_FORMAT` (use `node` or a static wrangler file) |
+| selected `wrangler.config.ts` / `.js` with `--config-sandbox=worker` | `OF_CONFIG_UNSUPPORTED_FORMAT` (use `node` or replace it with a static wrangler file) |
 
 Nothing is silently ignored: a broken programmatic config fails the
 command. Zod issues are projected to `code`/`path`/`message` (capped at 20)
@@ -223,7 +223,7 @@ accepts (enums, namespaces and parameter properties fail).
 selected configuration, `of check`, `of build` and `of deploy` fail with
 `OF_CONFIG_UNSUPPORTED_FORMAT` before resolving or invoking the Node
 loader; there is no silent Node fallback. Use the explicit/default `node`
-mode for a programmatic wrangler config, or use a static
+mode for a programmatic wrangler config, or replace it with a static
 `wrangler.toml`/`wrangler.json`/`wrangler.jsonc` file with worker mode.
 
 ## Behaviors

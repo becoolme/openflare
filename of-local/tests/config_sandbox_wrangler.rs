@@ -19,15 +19,25 @@ struct Fixture {
 }
 
 fn fixture(config_file: &str) -> Fixture {
+    fixture_with_build_script(config_file, true)
+}
+
+fn fixture_without_build_script(config_file: &str) -> Fixture {
+    fixture_with_build_script(config_file, false)
+}
+
+fn fixture_with_build_script(config_file: &str, with_build_script: bool) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("src.js"), "export default {}\n").unwrap();
-    std::fs::write(
-        project.join("package.json"),
-        r#"{"scripts":{"build":"node -e \"console.log('build')\""}}"#,
-    )
-    .unwrap();
+    if with_build_script {
+        std::fs::write(
+            project.join("package.json"),
+            r#"{"scripts":{"build":"node -e \"console.log('build')\""}}"#,
+        )
+        .unwrap();
+    }
     std::fs::write(
         project.join(config_file),
         "export default { name: \"w\", main: \"./src.js\", compatibility_date: \"2025-01-01\" };\n",
@@ -229,7 +239,9 @@ fn explicit_node_mode_still_evaluates_wrangler_programmatic_configs() {
         return;
     }
     for config_file in ["wrangler.config.ts", "wrangler.config.js"] {
-        let check_fixture = fixture(config_file);
+        // No project build hook here: the marker can only come from the
+        // command's real configuration load, not the vite output probe.
+        let check_fixture = fixture_without_build_script(config_file);
         assert_node_mode_invokes_loader(
             &check_fixture,
             &[
@@ -240,7 +252,7 @@ fn explicit_node_mode_still_evaluates_wrangler_programmatic_configs() {
             "check",
         );
 
-        let build_fixture = fixture(config_file);
+        let build_fixture = fixture_without_build_script(config_file);
         assert_node_mode_invokes_loader(
             &build_fixture,
             &[
@@ -251,7 +263,7 @@ fn explicit_node_mode_still_evaluates_wrangler_programmatic_configs() {
             "build",
         );
 
-        let deploy_fixture = fixture(config_file);
+        let deploy_fixture = fixture_without_build_script(config_file);
         let token = token_file(deploy_fixture.root.path());
         let (url, hits) = mock_deploy_target();
         assert_node_mode_invokes_loader(
