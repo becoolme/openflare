@@ -180,7 +180,7 @@ USAGE:
   of tail [--profile <p>] <worker> [--format json|pretty] [--status <status>] [--search <text>]
                               [--level <lvl>]   (control-plane live tail)
                               (pretty timestamps are local time with UTC offset)
-  of doctor [--root <dir>] [--env <name>] [--json] [--strict]
+  of doctor [--root <dir>] [--env <name>] [--json] [--strict]   (standalone root or control-plane profile)
   of rollback --root <dir> <worker> <version_id>
   of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
   of hostnames add --root <dir> <worker> <hostname>

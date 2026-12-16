@@ -704,6 +704,16 @@ fn doctor_without_profile_prints_sign_in_guidance() {
         "--strict must fail on action status"
     );
     assert!(text(&strict.stdout).contains("not signed in"));
+
+    let json_out = run_doctor(&sandbox, &work, &["--json"]);
+    assert!(json_out.status.success(), "{}", text(&json_out.stderr));
+    let report: serde_json::Value =
+        serde_json::from_slice(&json_out.stdout).expect("doctor stdout is one JSON document");
+    assert_eq!(report["ok"], true);
+    let checks = report["checks"].as_array().expect("checks");
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0]["id"], "profile");
+    assert_eq!(checks[0]["status"], "action");
 }
 
 #[test]
