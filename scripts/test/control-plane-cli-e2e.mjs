@@ -863,13 +863,23 @@ const server = http.createServer((req, res) => {
           return k2finish(res, failure, null)
         }
         if (parts[9] === 'consume' && req.method === 'POST') {
+          if (b.workerId === 'oversized-worker') {
+            const oversizedBatch = '9'.repeat(32)
+            const message = `k2 record seq 1 is too large for the consume response transport; batch ${oversizedBatch} is leased; ack the batch to skip the record, or nack it to leave it pending`
+            const failure = { success: false, error: message, code: 'OF_K2_TOO_LARGE' }
+            if (!k2Return202) return json(res, 413, message, 'OF_K2_TOO_LARGE')
+            return k2finish(res, failure, null)
+          }
           let lease = state.leases.get(b.workerId)
           if (!lease && state.pending) {
             lease = {
               batch: {
                 batchId: k2hex(0x1000 + ++k2BatchCreates),
                 leasedUntilMs: 1766000300000,
-                records: [{ seq: 1, timestampMs: 1766000000000, content: '68656c6c6f', headers: { kind: 'e2e' } }],
+                records: [
+                  { seq: 1, timestampMs: 1766000000000, content: '68656c6c6f', headers: { kind: 'e2e' } },
+                  { seq: 2, timestampMs: 1766000000001, content: '00ff', headers: {} },
+                ],
               },
             }
             state.pending = false
@@ -3040,8 +3050,11 @@ new_classes=["KvCounter"]
   const consumeAsync = await run(consumeArgs)
   assert.equal(consumeAsync, consumeInline)
   const consumed = JSON.parse(consumeInline)
+  assert.equal(typeof consumed.batchId, 'string')
+  assert.equal(consumed.records.length, 2)
   assert.equal(consumed.records[0].content, 'aGVsbG8=')
   assert.deepEqual(consumed.records[0].headers, { kind: 'e2e' })
+  assert.equal(consumed.records[1].content, 'AP8=')
 
   const extendArgs = ['k2', 'extend', 'events_01', subscription.id, consumed.batchId, '--worker', 'cli-worker', '--profile', 'e2e']
   k2Return202 = false
@@ -3067,6 +3080,21 @@ new_classes=["KvCounter"]
   k2Return202 = true
   const emptyConsumeAsync = await run(consumeArgs)
   assert.equal(emptyConsumeAsync, emptyConsumeInline)
+
+  const oversizedConsumeArgs = ['k2', 'consume', 'events_01', subscription.id, '--worker', 'oversized-worker', '--profile', 'e2e']
+  k2Return202 = false
+  const oversizedInlineResult = await spawnOf(oversizedConsumeArgs)
+  k2Return202 = true
+  const oversizedAsyncResult = await spawnOf(oversizedConsumeArgs)
+  assert.equal(oversizedInlineResult.status, 1)
+  assert.equal(oversizedAsyncResult.status, oversizedInlineResult.status)
+  assert.equal(oversizedInlineResult.stdout, '')
+  assert.equal(oversizedAsyncResult.stdout, oversizedInlineResult.stdout)
+  assert.equal(oversizedAsyncResult.stderr, oversizedInlineResult.stderr)
+  assert.match(oversizedAsyncResult.stderr, /OF_K2_TOO_LARGE/)
+  assert.match(oversizedAsyncResult.stderr, /ack the batch/)
+  assert.match(oversizedAsyncResult.stderr, new RegExp('9'.repeat(32)))
+  k2Return202 = false
 
   const releasedBatch = '2'.repeat(32)
   const nackArgs = ['k2', 'nack', 'events_01', subscription.id, releasedBatch, '--profile', 'e2e']

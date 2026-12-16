@@ -5,6 +5,7 @@
 use of_sql::engine::EngineRegistry;
 use of_sql::k2::{
     K2Error, K2Reaper, K2Record, SqliteK2Backend, StreamId, BATCH_MAX_RECORDS, LEASE_MS,
+    RECORD_MAX_BYTES,
 };
 use of_sql::wire::{self, AppState};
 use std::sync::Arc;
@@ -196,6 +197,203 @@ async fn wire_full_cycle_produce_consume_ack_nack() {
     .await;
     assert!(body["batch"]["batchId"].is_null());
     assert_eq!(body["batch"]["records"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn wire_consume_delivers_100kib_record_with_batch_id() {
+    let tmp = TempDir::new().unwrap();
+    let app = wire::app(AppState::new(tmp.path().join("dbs"), [7u8; 32]));
+    let s = "cd".repeat(16);
+
+    let (_, body) = oneshot(
+        app.clone(),
+        "POST",
+        &format!("/streams/{s}/subscribe"),
+        serde_json::json!({"name":"c","startAt":"earliest"}),
+    )
+    .await;
+    let sub = body["subscription"]["id"].as_str().unwrap().to_string();
+    let (code, body) = oneshot(
+        app.clone(),
+        "POST",
+        &format!("/streams/{s}/consume"),
+        serde_json::json!({"subscriptionId":sub,"workerId":"empty","maxRecords":1}),
+    )
+    .await;
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+    assert!(body["batch"]["batchId"].is_null(), "{body}");
+    assert!(body["batch"]["leasedUntilMs"].is_null(), "{body}");
+    assert_eq!(body["batch"]["records"].as_array().unwrap().len(), 0);
+
+    let content = vec![b'x'; 100 * 1024];
+    let (code, body) = oneshot(
+        app.clone(),
+        "POST",
+        &format!("/streams/{s}/produce"),
+        serde_json::json!({"records":[{"content":hex::encode(&content)}]}),
+    )
+    .await;
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+
+    let (code, body) = oneshot(
+        app,
+        "POST",
+        &format!("/streams/{s}/consume"),
+        serde_json::json!({"subscriptionId":sub,"workerId":"w","maxRecords":1}),
+    )
+    .await;
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+    assert!(body["batch"]["batchId"].is_string(), "{body}");
+    assert_eq!(
+        hex::decode(body["batch"]["records"][0]["content"].as_str().unwrap()).unwrap(),
+        content
+    );
+}
+
+#[tokio::test]
+async fn wire_consume_trims_multi_record_response_before_leasing() {
+    let tmp = TempDir::new().unwrap();
+    let app =
+        wire::app(AppState::new(tmp.path().join("dbs"), [7u8; 32]).with_body_max(12 * 1024 * 1024));
+    let s = "ef".repeat(16);
+
+    let (_, body) = oneshot(
+        app.clone(),
+        "POST",
+        &format!("/streams/{s}/subscribe"),
+        serde_json::json!({"name":"c","startAt":"earliest"}),
+    )
+    .await;
+    let sub = body["subscription"]["id"].as_str().unwrap().to_string();
+    let content = vec![b'x'; 600_000];
+    let hex_content = hex::encode(&content);
+    let (code, body) = oneshot(
+        app.clone(),
+        "POST",
+        &format!("/streams/{s}/produce"),
+        serde_json::json!({"records":[
+            {"content":hex_content},
+            {"content":hex_content},
+            {"content":hex_content}
+        ]}),
+    )
+    .await;
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+
+    let (code, body) = oneshot(
+        app.clone(),
+        "POST",
+        &format!("/streams/{s}/consume"),
+        serde_json::json!({"subscriptionId":sub,"workerId":"w","maxRecords":3}),
+    )
+    .await;
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+    assert!(body["batch"]["batchId"].is_string(), "{body}");
+    assert_eq!(
+        body["batch"]["records"].as_array().unwrap().len(),
+        1,
+        "the first transport-sized prefix must be leased instead of losing the batch id"
+    );
+    assert_eq!(body["batch"]["records"][0]["seq"].as_i64(), Some(1));
+
+    let batch = body["batch"]["batchId"].as_str().unwrap().to_string();
+    let (code, _) = oneshot(
+        app.clone(),
+        "POST",
+        &format!("/streams/{s}/ack"),
+        serde_json::json!({"subscriptionId":sub,"batchId":batch}),
+    )
+    .await;
+    assert_eq!(code, 200);
+    let (_, body) = oneshot(
+        app,
+        "POST",
+        &format!("/streams/{s}/consume"),
+        serde_json::json!({"subscriptionId":sub,"workerId":"w","maxRecords":3}),
+    )
+    .await;
+    assert_eq!(body["batch"]["records"].as_array().unwrap().len(), 1);
+    assert_eq!(body["batch"]["records"][0]["seq"].as_i64(), Some(2));
+}
+
+#[tokio::test]
+async fn wire_oversized_legacy_record_returns_actionable_error_details() {
+    let tmp = TempDir::new().unwrap();
+    let app = wire::app(AppState::new(tmp.path().join("dbs"), [7u8; 32]));
+    let s = "ab".repeat(16);
+    let (code, body) = oneshot(
+        app.clone(),
+        "POST",
+        &format!("/streams/{s}/configure"),
+        serde_json::json!({"name":"orders","retentionSeconds":3600}),
+    )
+    .await;
+    assert_eq!(
+        (code, body["success"].as_bool()),
+        (200, Some(true)),
+        "{body}"
+    );
+    let (_, body) = oneshot(
+        app.clone(),
+        "POST",
+        &format!("/streams/{s}/subscribe"),
+        serde_json::json!({"name":"c","startAt":"earliest"}),
+    )
+    .await;
+    let sub = body["subscription"]["id"].as_str().unwrap().to_string();
+
+    // Current produce validation cannot create this row, but a corrupted or
+    // pre-validation legacy row must still fail as a typed, recoverable error
+    // rather than as a truncated success body.
+    let db_root = of_sql::paths::k2_root_for(&tmp.path().join("dbs"));
+    let db_file = of_sql::paths::derive_db_file(&db_root, &s).unwrap();
+    let conn = rusqlite::Connection::open(db_file).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    conn.execute(
+        "INSERT INTO _of_k2_records(ts_ms,content,headers) VALUES(?1,?2,'{}')",
+        rusqlite::params![now, vec![b'x'; RECORD_MAX_BYTES + 100_000]],
+    )
+    .unwrap();
+    drop(conn);
+
+    let (code, body) = oneshot(
+        app,
+        "POST",
+        &format!("/streams/{s}/consume"),
+        serde_json::json!({"subscriptionId":sub,"workerId":"w","maxRecords":1}),
+    )
+    .await;
+    assert_eq!(code, 413, "{body}");
+    assert_eq!(body["success"].as_bool(), Some(false));
+    assert_eq!(body["code"].as_str(), Some("OF_K2_TOO_LARGE"));
+    assert!(body["batchId"].is_string(), "{body}");
+    assert!(body["leasedUntilMs"].is_number(), "{body}");
+    let error = body["error"].as_str().unwrap();
+    assert!(error.contains("ack the batch"), "{error}");
+    assert!(error.contains("nack it"), "{error}");
 }
 
 #[tokio::test]
