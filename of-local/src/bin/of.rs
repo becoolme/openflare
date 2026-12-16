@@ -7859,6 +7859,7 @@ async fn cmd_deploy_plane_inner(
                                     | Some("R2")
                                     | Some("D1")
                                     | Some("QUEUE")
+                                    | Some("K2")
                                     | Some("SERVICE")
                                     | Some("ASSETS")
                                     | Some("WORKER_LOADER")
