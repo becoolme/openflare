@@ -40,8 +40,10 @@ function unpinnedActions(source) {
   });
 }
 
-function uncommentedActions(source) {
-  return actionUses(source).filter(({ comment }) => comment.length === 0);
+function missingVersionComments(source) {
+  return actionUses(source).filter(
+    ({ comment }) => !/^(?:v?\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?|stable)\b/i.test(comment),
+  );
 }
 
 test("pin-workerd keeps the write scope that makes action pinning necessary", () => {
@@ -82,7 +84,11 @@ test("every workflow action is pinned to a full commit SHA with a version commen
   assert.ok(workflows.length > 0, "no workflow files found");
   for (const { name, source } of workflows) {
     assert.deepEqual(unpinnedActions(source), [], `${name} has a mutable action reference`);
-    assert.deepEqual(uncommentedActions(source), [], `${name} has an unlabelled action pin`);
+    assert.deepEqual(
+      missingVersionComments(source),
+      [],
+      `${name} has an action pin without a version comment`,
+    );
   }
 });
 
@@ -102,7 +108,7 @@ test("dtolnay/rust-toolchain pins the stable ref with a stable note", () => {
   assert.ok(count > 0, "expected at least one dtolnay/rust-toolchain reference");
 });
 
-test("the pin guard rejects the mutable tag and missing-comment forms from the audit", () => {
+test("the pin guard rejects mutable tags and missing or non-version comments", () => {
   const fixture = [
     "    steps:",
     "      - uses: actions/checkout@v5",
@@ -111,17 +117,19 @@ test("the pin guard rejects the mutable tag and missing-comment forms from the a
     "      - uses: actions/setup-node@main",
     "      - uses: actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9",
     "      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2",
+    "      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # pinned",
   ].join("\n");
   assert.deepEqual(
     unpinnedActions(fixture).map(({ value }) => value),
     ["actions/checkout@v5", "actions/setup-node@main"],
   );
   assert.deepEqual(
-    uncommentedActions(fixture).map(({ value }) => value),
+    missingVersionComments(fixture).map(({ value }) => value),
     [
       "actions/checkout@v5",
       "actions/setup-node@main",
       "actions/cache@0c45773b623bea8c8e75f6c82b208c3cf94ea4f9",
+      "actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093",
     ],
   );
 });
