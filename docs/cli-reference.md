@@ -695,7 +695,10 @@ an R2 `bucket_name`, or a D1 `database_id`, packing carries the omission
 explicitly and deploy provisions or reuses a deterministic collision-resistant
 resource: its normalized `<worker>-<binding>` prefix carries a stable digest of
 the exact worker/binding pair, so case, separator, boundary, and truncation
-differences do not share storage. A resource that merely has the binding's
+differences do not share storage. Because R2 bucket names are globally unique
+across teams in the plane, a newly generated R2 bucket digest also covers the
+cell and team; older R2 buckets created with the unscoped worker/binding digest
+are still inherited or reused. A resource that merely has the binding's
 name is never used as a substitute. Redeploys keep a resource already bound by
 the worker when it is the legacy or current automatic target. If an ambiguous
 legacy target is shared by another colliding automatic binding, deploy fails
@@ -940,10 +943,11 @@ list`, preview URLs, and the current MVP limits) are in
 `tokenSecretFile` in `root/config/of-host.toml` (previews are
 token-gated by default; `of versions share` mints a fresh link).
 
-`--config-sandbox=worker` evaluates a `cloudflare.config.*` in a workerd
-dynamic worker instead of the default Node loader; it needs
-`OF_WORKERD_BIN` and fails closed without one. The worker sandbox does not
-yet evaluate `wrangler.config.ts` or `wrangler.config.js`: those projects
-fail with `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation. Static
-wrangler files and `of.toml` are read as before. See
-[config-sandbox-spike.md](config-sandbox-spike.md).
+`--config-sandbox=worker` evaluates `cloudflare.config.*` and
+`wrangler.config.ts` / `.js` in a workerd dynamic worker instead of the
+default Node loader; it needs `OF_WORKERD_BIN` and fails closed without
+one. In Node mode `of` prints a stderr warning before evaluating an
+executable config because project code can access files and the network
+with the invoking user's privileges; never run `of check` on untrusted pull
+requests in Node mode. Static wrangler files and `of.toml` are read as
+before. See [config-sandbox-spike.md](config-sandbox-spike.md).

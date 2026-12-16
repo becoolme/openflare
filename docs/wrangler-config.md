@@ -151,7 +151,13 @@ This is **not** a sandbox. A config file is arbitrary Node code: it can
 read the filesystem, open sockets, spawn processes and inherit the
 invoking user's privileges. Only run `cloudflare.config.*` or
 `wrangler.config.*` from projects you trust, exactly as you would for
-`wrangler`/`cf`.
+`wrangler`/`cf`. Before every Node evaluation `of` prints a warning on
+stderr naming the config file and stating that project code can access
+files and the network with the invoking user's privileges. **Never run
+`of check` (or `of deploy`, `of build`, `of dev`, `of doctor`) on an
+untrusted project or pull request in Node mode**; use
+`--config-sandbox=worker` for untrusted code, and treat `of check` as an
+offline gate only for trusted trees in Node mode.
 
 ### Worker sandbox (`--config-sandbox=worker`)
 
@@ -168,12 +174,10 @@ of check --config-sandbox=worker ./worker
 ```
 
 `node` stays the default. The sandbox needs a workerd binary
-(`OF_WORKERD_BIN`) and fails closed without one. It currently implements
-only the `cloudflare.config.*` evaluation contract: when the selected file
-is `wrangler.config.ts` or `wrangler.config.js`, the command fails with
-`OF_CONFIG_UNSUPPORTED_FORMAT` before resolving or invoking the Node
-config loader. Static wrangler files are parsed as before because they are
-not executable configuration.
+(`OF_WORKERD_BIN`) and fails closed without one. It evaluates both
+`cloudflare.config.*` and `wrangler.config.ts` / `wrangler.config.js`.
+Static wrangler files are parsed as before because they are not
+executable configuration.
 
 One evaluation has a 5 s wall-clock deadline
 (`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms); on timeout the whole
@@ -195,7 +199,6 @@ test matrix: [config-sandbox-spike.md](config-sandbox-spike.md).
 | sandbox bundle/startup/evaluation/payload failure | `OF_CONFIG_LOADER_FAILED` (message carries the phase) |
 | sandbox evaluation exceeded `OF_CF_CONFIG_SANDBOX_TIMEOUT_MS` | `OF_CONFIG_LOADER_TIMEOUT` |
 | sandbox missing workerd (`--config-sandbox=worker`) | `OF_CONFIG_LOADER_FAILED` (install workerd or use `node`) |
-| selected `wrangler.config.ts` / `.js` with `--config-sandbox=worker` | `OF_CONFIG_UNSUPPORTED_FORMAT` (use `node` or replace it with a static wrangler file) |
 
 Nothing is silently ignored: a broken programmatic config fails the
 command. Zod issues are projected to `code`/`path`/`message` (capped at 20)
@@ -203,14 +206,17 @@ before they reach stderr, so config values are not echoed back.
 
 ## Programmatic `wrangler.config.ts` / `.js`
 
-Wrangler's own programmatic format is supported in the default `node`
-config sandbox. A copy of `scripts/load-wrangler-config.mjs` embedded in
-`of` imports the file with Node's TypeScript type stripping, accepts a
-default-exported object or a function returning one, prints the resulting
-object as wrangler-shaped JSON, and `project_cfg.rs` runs it through the
-same `resolve_env` → `normalize_wrangler_config` path as every other
-wrangler file. Named `env` blocks therefore work the same way they do in
-static wrangler files.
+Wrangler's own programmatic format is supported in both config sandboxes.
+In the default `node` mode a copy of `scripts/load-wrangler-config.mjs`
+embedded in `of` imports the file with Node's TypeScript type stripping,
+accepts a default-exported object or a function returning one, prints the
+resulting object as wrangler-shaped JSON, and `project_cfg.rs` runs it
+through the same `resolve_env` → `normalize_wrangler_config` path as every
+other wrangler file. In `--config-sandbox=worker` mode the same module is
+bundled and evaluated in a workerd dynamic worker (with a Workers-safe
+`defineConfig` shim for `import { defineConfig } from "wrangler"`), then
+validated and normalized on the trusted side. Named `env` blocks therefore
+work the same way they do in static wrangler files.
 
 Requirements and packaging:
 
@@ -230,16 +236,19 @@ Requirements and packaging:
 The child uses the same fixed working directory, cleared environment
 allowlist, deadline and output caps as the `cloudflare.config.*` Node
 loader. This is a restricted child process, not a security sandbox: the
-config is still arbitrary Node code with the invoking user's rights.
-TypeScript support is limited to the erasable syntax Node's type stripping
-accepts (enums, namespaces and parameter properties fail).
+config is still arbitrary Node code with the invoking user's rights, and
+Node mode prints a warning on stderr before evaluating it. TypeScript
+support is limited to the erasable syntax Node's type stripping accepts
+(enums, namespaces and parameter properties fail).
 
-`--config-sandbox=worker` cannot evaluate this format yet. When it is the
-selected configuration, `of check`, `of build` and `of deploy` fail with
-`OF_CONFIG_UNSUPPORTED_FORMAT` before resolving or invoking the Node
-loader; there is no silent Node fallback. Use the explicit/default `node`
-mode for a programmatic wrangler config, or replace it with a static
-`wrangler.toml`/`wrangler.json`/`wrangler.jsonc` file with worker mode.
+In worker mode (`--config-sandbox=worker`) the same format evaluates in the
+workerd sandbox with no host filesystem, no outbound network and no
+inherited environment beyond the allowlist; failures to read files or open
+sockets fail closed with `OF_CONFIG_LOADER_FAILED`. Use worker mode for
+untrusted code and never run `of check`/`of deploy` on untrusted pull
+requests in Node mode. Wrangler configs that rely on Node-only packages or
+APIs beyond `defineConfig` fail in worker mode rather than falling back to
+Node.
 
 ## Behaviors
 
@@ -373,10 +382,10 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 
 ## Changelog
 
-- 2026-12-16: `--config-sandbox=worker` does not support the executable
-  `wrangler.config.ts` / `.js` format yet and rejects it with
-  `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation; static
-  wrangler files remain readable in either mode.
+- 2026-12-16: `--config-sandbox=worker` now evaluates `wrangler.config.ts`
+  / `.js` in the workerd sandbox instead of rejecting it; Node mode emits a
+  stderr warning naming the executable config file before evaluation, and
+  static wrangler files remain readable in either mode.
 - 2026-12-16: the `wrangler.config.ts` / `.js` helper is embedded in
   `of`, content-addressed by exact bytes, and evaluated with a checked
   Node runtime. Fresh installs and upgrades no longer depend on a checkout

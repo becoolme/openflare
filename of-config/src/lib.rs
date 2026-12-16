@@ -28,6 +28,7 @@ pub mod egress;
 pub mod error;
 mod escape;
 pub mod heartbeat;
+pub mod isolation;
 pub mod launch_args;
 pub mod logs;
 pub mod manifest;

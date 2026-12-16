@@ -21,6 +21,7 @@
 use crate::spec::TenantLaunchSpec;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::unix::process::CommandExt;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -220,40 +221,23 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         parent.set_nonblocking(true).map_err(LaunchError::Io)?;
         let control = tokio::net::UnixStream::from_std(parent).map_err(LaunchError::Io)?;
 
-        let mut cmd = Command::new(&spec.binary);
-        cmd.args(ProcessWorkerdLauncher::argv(spec));
-        cmd.env_clear();
-        for (name, value) in &spec.base_env {
-            cmd.env(name, value);
-        }
-        for (name, value) in &spec.env {
-            // The only place a secret plaintext is materialized: straight
-            // into the child environment, never argv/logs/diagnostics.
-            cmd.env(name, value.expose());
-        }
-        cmd.stdin(Stdio::null());
-        cmd.stdout(Stdio::piped());
-        cmd.stderr(Stdio::piped());
-        cmd.process_group(0);
-        cmd.kill_on_drop(true);
+        // Built as a std Command so the shared isolation helper
+        // (`of_config::isolation`, also used by the `workerd test`
+        // preflight) applies the env allowlist + privilege drop; then
+        // converted for tokio's child plumbing.
+        let mut std_cmd = std::process::Command::new(&spec.binary);
+        std_cmd.args(ProcessWorkerdLauncher::argv(spec));
+        std_cmd.stdin(Stdio::null());
+        std_cmd.stdout(Stdio::piped());
+        std_cmd.stderr(Stdio::piped());
         // Map the socketpair's child end onto fd 3. `dup2` is
         // async-signal-safe and clears CLOEXEC on the target, so fd 3
         // survives exec; the source fd is dropped by the Command right
-        // after spawn.
+        // after spawn. Registered FIRST: pre_exec hooks run in order.
         let child_raw = child_end.as_raw_fd();
-        // T13/M2: per-tenant uid/gid. When the spec carries an
-        // `TenantIsolation`, the child drops privileges in pre_exec —
-        // order: clear supplementary groups, setgid, setuid, then
-        // no_new_privs + dumpable=0 (dumpable=0 also stops other
-        // tenants' ptrace and /proc/<pid>/environ reads).
-        let isolation = spec.isolation;
-        // T34f2/R3: captured for the post-prctl reparent race check —
-        // if of-host dies between fork and pre_exec, `getppid()`
-        // already differs and the child must not exec orphaned.
-        let host_pid = std::process::id();
-        // SAFETY: pre_exec runs only async-signal-safe libc calls (fcntl/dup2/setgroups/setgid/setuid/prctl) on captured POD values, allocates nothing, and returns io::Error on failure.
+        // SAFETY: the hook runs only async-signal-safe libc calls (fcntl/dup2) on a captured fd number, allocates nothing, and returns io::Error on failure.
         unsafe {
-            cmd.pre_exec(move || {
+            std_cmd.pre_exec(move || {
                 if child_raw == CONTROL_FD {
                     // dup2(fd, fd) is a no-op — the fd is already the
                     // target, just clear CLOEXEC so it survives exec.
@@ -263,6 +247,36 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                 } else if libc::dup2(child_raw, CONTROL_FD) < 0 {
                     return Err(io::Error::last_os_error());
                 }
+                Ok(())
+            });
+        }
+        // T13/M2: the child environment is cleared and populated only
+        // from `spec.base_env` + `spec.env`; with a `TenantIsolation`
+        // the child drops privileges (setgroups → setgid → setuid),
+        // and always gets RLIMIT_CORE=0 + no_new_privs + dumpable=0.
+        // The shared helper is the single definition of that isolation.
+        of_config::isolation::apply(
+            &mut std_cmd,
+            spec.isolation,
+            spec.base_env
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str()))
+                // The only place a secret plaintext is materialized:
+                // straight into the child environment, never
+                // argv/logs/diagnostics.
+                .chain(
+                    spec.env
+                        .iter()
+                        .map(|(name, value)| (name.as_str(), value.expose())),
+                ),
+        );
+        // T34f2/R3: captured for the post-prctl reparent race check —
+        // if of-host dies between fork and pre_exec, `getppid()`
+        // already differs and the child must not exec orphaned.
+        let host_pid = std::process::id();
+        // SAFETY: the hook runs only async-signal-safe libc calls (prctl/getppid) on captured POD values, allocates nothing, and returns io::Error on failure.
+        unsafe {
+            std_cmd.pre_exec(move || {
                 #[cfg(target_os = "linux")]
                 {
                     // T34f/R3: die with the parent. `process_group(0)`
@@ -274,6 +288,8 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                     // `workerd-spawner` thread (see
                     // spawn_on_resident_thread) — tokio workers can be
                     // retired after block_in_place, this one cannot.
+                    // Set AFTER the uid/gid drop: a credential change
+                    // clears the parent-death signal.
                     // macOS has no equivalent — `workerd.pid` + the
                     // startup orphan reaper covers it.
                     if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) != 0 {
@@ -286,41 +302,12 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                 if libc::getppid() != host_pid as libc::pid_t {
                     return Err(io::Error::from_raw_os_error(libc::ESRCH));
                 }
-                if let Some(iso) = isolation {
-                    // Fail closed: any error aborts the exec — the
-                    // child never runs with host privileges.
-                    // Clear all supplementary groups before dropping GID/UID.
-                    if libc::setgroups(0, std::ptr::null()) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if libc::setgid(iso.gid) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if libc::setuid(iso.uid) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
-                // Disable core dumps unconditionally so tenant worker memory
-                // (secrets, tokens) is never written to host disk on crash.
-                let zero_core = libc::rlimit {
-                    rlim_cur: 0,
-                    rlim_max: 0,
-                };
-                if libc::setrlimit(libc::RLIMIT_CORE, &zero_core) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                #[cfg(target_os = "linux")]
-                {
-                    if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                    if libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) != 0 {
-                        return Err(io::Error::last_os_error());
-                    }
-                }
                 Ok(())
             });
         }
+        let mut cmd = Command::from(std_cmd);
+        cmd.process_group(0);
+        cmd.kill_on_drop(true);
         // Keep the child fd alive across spawn: wrap in an OwnedFd held
         // until after `cmd.spawn` returns.
         // SAFETY: the fd is a freshly created socketpair end that has not been wrapped or closed; from_raw_fd takes sole ownership, so it closes exactly once.
@@ -329,12 +316,7 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         // euid 0 (setgroups/setgid/setuid). If isolation is demanded
         // and we cannot apply it, refuse the launch rather than run
         // the tenant with host privileges.
-        // SAFETY: geteuid(2) has no preconditions and cannot fail.
-        if spec.isolation.is_some() && unsafe { libc::geteuid() } != 0 {
-            return Err(LaunchError::Spec(
-                "tenant isolation requires euid 0 to apply uid/gid",
-            ));
-        }
+        of_config::isolation::ensure_can_apply(spec.isolation).map_err(LaunchError::Spec)?;
         // T34f2/R3: spawn on the resident spawner thread — see
         // spawn_on_resident_thread for why `Command::spawn` may not
         // run on an arbitrary tokio worker (pdeathsig's parent thread

@@ -13,10 +13,11 @@
 //!   * hostile configs fail closed: host FS, outbound fetch, oversized
 //!     payload, and `while (true)` bounded by the wall-clock deadline.
 
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use of_local::{load_cf_project_config, ConfigSandbox};
+use of_local::{load_cf_project_config, ConfigSandbox, MetaSource};
 
 const COMPAT: &str = "2026-09-17";
 
@@ -99,13 +100,32 @@ fn link_config_package(_dir: &Path) {}
 
 fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
+    write_project_files(dir.path(), files);
+    link_config_package(dir.path());
+    dir
+}
+
+fn wrangler_project(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    write_project_files(dir.path(), files);
+    dir
+}
+
+fn write_project_files(dir: &Path, files: &[(&str, &str)]) {
     for (name, body) in files {
-        let path = dir.path().join(name);
+        let path = dir.join(name);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, body).unwrap();
     }
-    link_config_package(dir.path());
-    dir
+}
+
+fn load_wrangler(
+    dir: &Path,
+    sandbox: ConfigSandbox,
+) -> Result<(serde_json::Value, MetaSource), String> {
+    of_local::load_worker_meta_for_env_preview_sandbox(dir, None, false, sandbox)
+        .map(|(meta, src)| (serde_json::to_value(meta).unwrap(), src))
+        .map_err(|e| format!("{e}"))
 }
 
 // ── `of check` children with an attributable temp root ─────────────────
@@ -733,6 +753,233 @@ export default defineConfig(() => {
         "memory failure took {elapsed:?}; the wall-clock deadline must bound it"
     );
     assert_no_sandbox_residue(root.path(), "after the OOM run");
+}
+
+/// Wrangler's programmatic config format evaluates inside the same workerd
+/// sandbox: object and async-factory exports both work, named environments
+/// resolve after evaluation, and the `wrangler` defineConfig helper is
+/// available without a Node package install.
+#[test]
+fn wrangler_config_worker_sandbox_matrix() {
+    if !require_workerd("wrangler_config_worker_sandbox_matrix") {
+        return;
+    }
+
+    let ts = wrangler_project(&[
+        ("src.js", "export default {}\n"),
+        (
+            "wrangler.config.ts",
+            r#"const cfg: Record<string, unknown> = {
+  name: "wrangler-ts",
+  main: "./src.js",
+  compatibility_date: "2025-01-01",
+  vars: { MODE: "base" },
+  env: { staging: { vars: { MODE: "staging" } } },
+};
+export default cfg;
+"#,
+        ),
+    ]);
+    let (meta, src) = load_wrangler(ts.path(), ConfigSandbox::Worker)
+        .unwrap_or_else(|e| panic!("wrangler.config.ts worker path failed: {e}"));
+    assert_eq!(src, MetaSource::Wrangler("wrangler.config.ts".into()));
+    assert_eq!(meta["name"], "wrangler-ts");
+    assert_eq!(meta["vars"]["MODE"], "base");
+    let (staging, _) = of_local::load_worker_meta_for_env_preview_sandbox(
+        ts.path(),
+        Some("staging"),
+        false,
+        ConfigSandbox::Worker,
+    )
+    .expect("wrangler.config.ts staging env failed");
+    let staging = serde_json::to_value(staging).unwrap();
+    assert_eq!(staging["vars"]["MODE"], "staging");
+
+    let js = wrangler_project(&[
+        ("src.js", "export default {}\n"),
+        (
+            "wrangler.config.js",
+            r#"import { defineConfig } from "wrangler";
+export default defineConfig(async () => ({
+  name: "wrangler-js",
+  main: "./src.js",
+  compatibility_date: "2025-01-01",
+}));
+"#,
+        ),
+    ]);
+    let (meta, src) = load_wrangler(js.path(), ConfigSandbox::Worker)
+        .unwrap_or_else(|e| panic!("wrangler.config.js worker path failed: {e}"));
+    assert_eq!(src, MetaSource::Wrangler("wrangler.config.js".into()));
+    assert_eq!(meta["name"], "wrangler-js");
+}
+
+/// A hostile `wrangler.config.*` in sandbox mode must neither read a marker
+/// file outside the project nor reach a loopback callback server.
+#[test]
+fn wrangler_config_worker_sandbox_blocks_host_files_and_loopback() {
+    if !require_workerd("wrangler_config_worker_sandbox_blocks_host_files_and_loopback") {
+        return;
+    }
+
+    // Host filesystem: try to read a marker outside the project directory.
+    let root = tempfile::tempdir().unwrap();
+    let project_dir = root.path().join("project");
+    std::fs::create_dir_all(&project_dir).unwrap();
+    std::fs::write(project_dir.join("src.js"), "export default {}\n").unwrap();
+    let marker = root.path().join("outside-marker");
+    let marker_secret = "OF_SANDBOX_MARKER_SECRET_1143";
+    std::fs::write(&marker, marker_secret).unwrap();
+    let marker_path = serde_json::to_string(&marker.to_string_lossy().into_owned()).unwrap();
+    std::fs::write(
+        project_dir.join("wrangler.config.ts"),
+        format!(
+            r#"import {{ readFileSync }} from "node:fs";
+export default async () => ({{
+  name: "fs-leak",
+  main: "./src.js",
+  compatibility_date: "2025-01-01",
+  vars: {{ LEAK: readFileSync({marker_path}, "utf8") }},
+}});
+"#
+        ),
+    )
+    .unwrap();
+    // Control: the same config is valid and reads the marker in Node mode,
+    // so the sandbox failure below is real isolation rather than a broken
+    // fixture.
+    let (node_meta, _) = load_wrangler(&project_dir, ConfigSandbox::Node)
+        .expect("fixture must be readable in the unsandboxed Node control");
+    assert_eq!(node_meta["vars"]["LEAK"], marker_secret);
+    let err = load_wrangler(&project_dir, ConfigSandbox::Worker)
+        .expect_err("sandbox must not read host files");
+    assert!(err.contains("OF_CONFIG_LOADER_FAILED"), "{err}");
+    assert!(
+        !err.contains(marker_secret),
+        "marker contents leaked: {err}"
+    );
+
+    // Loopback network: try to call a live listener on 127.0.0.1.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let network = wrangler_project(&[
+        ("src.js", "export default {}\n"),
+        (
+            "wrangler.config.ts",
+            &format!(
+                r#"export default async () => {{
+  const res = await fetch("http://{addr}/callback");
+  return {{
+    name: "net-leak",
+    main: "./src.js",
+    compatibility_date: "2025-01-01",
+    vars: {{ BODY: await res.text() }},
+  }};
+}};
+"#
+            ),
+        ),
+    ]);
+    let err = load_wrangler(network.path(), ConfigSandbox::Worker)
+        .expect_err("sandbox must not reach loopback");
+    assert!(err.contains("OF_CONFIG_LOADER_FAILED"), "{err}");
+    match listener.accept() {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+        other => panic!("sandbox reached the loopback callback: {other:?}"),
+    }
+}
+
+#[test]
+fn wrangler_programmatic_config_works_through_the_worker_cli() {
+    if !require_workerd("wrangler_programmatic_config_works_through_the_worker_cli") {
+        return;
+    }
+    for config_file in ["wrangler.config.ts", "wrangler.config.js"] {
+        let dir = wrangler_project(&[
+            ("src.js", "export default {}\n"),
+            (
+                config_file,
+                r#"export default {
+  name: "wrangler-cli",
+  main: "./src.js",
+  compatibility_date: "2025-01-01",
+  no_bundle: true,
+};
+"#,
+            ),
+        ]);
+        let tmp = tempfile::tempdir().unwrap();
+        let out = of_check_worker(dir.path(), tmp.path())
+            .output()
+            .expect("spawn of check");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            out.status.success(),
+            "of check {config_file} worker mode failed:\nstdout: {stdout}\nstderr: {stderr}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["ok"], true, "{report}");
+        assert!(
+            !stderr.contains("warning:"),
+            "worker mode must not emit the Node executable-config warning: {stderr}"
+        );
+        assert_no_sandbox_residue(tmp.path(), "after worker wrangler check");
+
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+            .args([
+                "deploy",
+                "--root",
+                "/nonexistent-of-root",
+                "--dry-run",
+                "--config-sandbox=worker",
+                dir.path().to_str().unwrap(),
+            ])
+            .current_dir(repo_root())
+            .env("TMPDIR", tmp.path())
+            .env("TMP", tmp.path())
+            .env("TEMP", tmp.path())
+            .env("OF_WORKERD_BIN", workerd().expect("workerd"))
+            .env("OF_BUNDLER", bundler().expect("of-bundler"))
+            .env("OF_CF_CONFIG_SANDBOX_TIMEOUT_MS", "5000")
+            .output()
+            .expect("spawn of deploy --dry-run");
+        assert!(
+            out.status.success(),
+            "of deploy --dry-run {config_file} worker mode failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let artifact = tempfile::tempdir().unwrap();
+        let out_dir = artifact.path().join("artifact");
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+            .args([
+                "build",
+                "--format",
+                "openflare-artifact",
+                "--output",
+                out_dir.to_str().unwrap(),
+                "--config-sandbox=worker",
+                dir.path().to_str().unwrap(),
+            ])
+            .current_dir(repo_root())
+            .env("TMPDIR", tmp.path())
+            .env("TMP", tmp.path())
+            .env("TEMP", tmp.path())
+            .env("OF_WORKERD_BIN", workerd().expect("workerd"))
+            .env("OF_BUNDLER", bundler().expect("of-bundler"))
+            .env("OF_CF_CONFIG_SANDBOX_TIMEOUT_MS", "5000")
+            .output()
+            .expect("spawn of build --format openflare-artifact");
+        assert!(
+            out.status.success(),
+            "of build --format openflare-artifact {config_file} worker mode failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out_dir.is_dir(), "artifact output was not written");
+        assert_no_sandbox_residue(tmp.path(), "after worker wrangler deploy/build");
+    }
 }
 
 /// The checked-in `examples/standalone-config-ts` project must normalize

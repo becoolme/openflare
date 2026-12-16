@@ -140,14 +140,10 @@ pub struct DoStorageSpec {
     pub transfer_sources: std::collections::BTreeMap<(String, String), String>,
 }
 
-/// Per-tenant process identity (T13/M2).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TenantIsolation {
-    /// Real/effective uid of the child process.
-    pub uid: u32,
-    /// Real/effective gid (sole supplementary group cleared too).
-    pub gid: u32,
-}
+/// Per-tenant process identity (T13/M2) — the shared
+/// [`of_config::isolation::ProcessIdentity`], so the live launch and
+/// the `workerd test` preflight drop to the same type.
+pub type TenantIsolation = of_config::isolation::ProcessIdentity;
 
 /// Everything the supervisor needs to re-assemble this spec for a
 /// retry: the tenant fragment + desired revision it was rendered from.
