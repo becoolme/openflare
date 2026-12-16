@@ -126,7 +126,7 @@ const resourceNames = {}
 for (const row of manifest.kv_namespaces ?? []) {
   const title = trim(`${row.id ?? row.binding}-${suffix}`)
   const created = await api('POST', `${root}/kv/namespaces`, { teamId: team, title })
-  bindings.push({ name: row.binding, type: 'KV', resourceId: created.namespace.namespace_id, permissionRead: true, permissionWrite: true })
+  bindings.push({ name: row.binding, type: 'KV', resourceId: created.namespace.namespaceId ?? created.namespace.namespace_id, permissionRead: true, permissionWrite: true })
 }
 for (const row of manifest.r2_buckets ?? []) {
   const bucketName = trim(`${row.bucket_name}-${suffix}`)

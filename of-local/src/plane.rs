@@ -2758,12 +2758,9 @@ pub async fn translate_plane_bindings(
                                 serde_json::json!({"teamId": team, "title": generated}),
                             )
                             .await?;
-                        created
-                            .get("namespace")
-                            .and_then(|n| n.get("namespace_id"))
-                            .and_then(|v| v.as_str())
+                        created_kv_namespace_id(&created)
                             .map(str::to_string)
-                            .ok_or("plane kv create response has no namespace_id")?
+                            .ok_or("plane kv create response has no namespace id")?
                     }
                 }
             }
@@ -3770,6 +3767,12 @@ pub async fn translate_plane_queue_consumers(
     Ok(out)
 }
 
+/// The namespace id in a plane `POST kv/namespaces` response. Older planes
+/// return `namespace_id`; current ones return camelCase `namespaceId`.
+fn created_kv_namespace_id(created: &serde_json::Value) -> Option<&str> {
+    row_string(created.get("namespace")?, "namespace_id", "namespaceId")
+}
+
 fn row_string<'a>(row: &'a serde_json::Value, snake: &str, camel: &str) -> Option<&'a str> {
     row.get(snake)
         .or_else(|| row.get(camel))
@@ -3941,6 +3944,16 @@ mod tests {
         ] {
             assert!(!plane_url_is_loopback(url), "{url} must keep proxy rules");
         }
+    }
+
+    #[test]
+    fn created_kv_namespace_id_accepts_both_casings() {
+        let snake = serde_json::json!({"namespace": {"namespace_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa"}});
+        let camel = serde_json::json!({"namespace": {"namespaceId": "bbbbbbbbbbbbbbbbbbbbbbbbbb"}});
+        assert_eq!(created_kv_namespace_id(&snake), Some("aaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert_eq!(created_kv_namespace_id(&camel), Some("bbbbbbbbbbbbbbbbbbbbbbbbbb"));
+        assert_eq!(created_kv_namespace_id(&serde_json::json!({"namespace": {}})), None);
+        assert_eq!(created_kv_namespace_id(&serde_json::json!({})), None);
     }
 
     #[test]
