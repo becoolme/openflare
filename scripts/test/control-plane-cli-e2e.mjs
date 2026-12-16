@@ -3203,7 +3203,13 @@ deleted_classes=["OldDO"]
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /maxBatchTimeoutMs must be whole seconds/)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[queueConsumers]]\nqueue="missing-queue"\n')
-  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /queue 'missing-queue' not found/)
+  // A consumer naming a queue that does not exist yet auto-provisions it
+  // under the configured name instead of failing the deploy.
+  await run(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')])
+  const autoQueues = [...queues.values()].filter((x) => x.name === 'missing-queue')
+  assert.equal(autoQueues.length, 1)
+  assert.equal(JSON.parse(await run(['delete', '--profile', 'e2e', '--worker', 'qc-bad-worker'])).deleted, true)
+  for (const q of autoQueues) queues.delete(q.queue_id)
   assert.equal(workers.has('e2e:qc-bad-worker'), false)
   writeFileSync(join(tmp, 'qc-bad', 'of.toml'), 'name="qc-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[bindings]\nversionMetadata="1BAD"\n')
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'qc-bad')]), /valid env identifier/)
