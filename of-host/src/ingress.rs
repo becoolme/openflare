@@ -5004,7 +5004,7 @@ mod ws_tests {
             let install = |table: &mut RouteTable, p: &snapshot_protocol::edge::Policy| {
                 table.security.insert(
                     "team-a".into(),
-                    Arc::new(crate::edge_security::Compiled::new(p)),
+                    Arc::new(crate::edge_security::Compiled::new(p).unwrap()),
                 );
                 state.set_routes(table.clone());
             };

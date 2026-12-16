@@ -64,15 +64,42 @@ fn valid_network(raw: &str) -> bool {
     let (addr, prefix) = raw
         .split_once('/')
         .map_or((raw, None), |(a, b)| (a, Some(b)));
-    addr.parse::<std::net::IpAddr>().is_ok_and(|ip| {
-        prefix.is_none_or(|bits| {
-            bits.len() <= 3
-                && bits.bytes().all(|b| b.is_ascii_digit())
-                && bits
-                    .parse::<u8>()
-                    .is_ok_and(|n| n <= if ip.is_ipv4() { 32 } else { 128 })
-        })
-    })
+    let Ok(ip) = addr.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    // Client IPs are canonicalized, so an IPv4-mapped IPv6 CIDR would
+    // never match a canonical IPv4 client. Reject it instead of accepting
+    // a rule that silently does nothing.
+    if ip.to_canonical() != ip {
+        return false;
+    }
+    let Some(bits) = prefix else {
+        return true;
+    };
+    if bits.is_empty() || bits.len() > 3 || !bits.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(prefix) = bits.parse::<u8>() else {
+        return false;
+    };
+    let width = if ip.is_ipv4() { 32 } else { 128 };
+    if prefix > width {
+        return false;
+    }
+    let host_bits = u32::from(width - prefix);
+    if host_bits == 0 {
+        return true;
+    }
+    let value = match ip {
+        std::net::IpAddr::V4(v) => u128::from(u32::from(v)),
+        std::net::IpAddr::V6(v) => u128::from(v),
+    };
+    let mask = if host_bits >= 128 {
+        u128::MAX
+    } else {
+        (1u128 << host_bits) - 1
+    };
+    value & mask == 0
 }
 fn identifier(s: &str) -> bool {
     (1..=64).contains(&s.len())
@@ -166,5 +193,39 @@ mod tests {
         let mut p = base;
         p.rules[0].resource.clear();
         assert!(!p.valid());
+    }
+
+    #[test]
+    fn rejects_non_canonical_and_ipv4_mapped_networks() {
+        let list_policy = |cidr: &str| -> Policy {
+            serde_json::from_value(serde_json::json!({
+                "lists": {"a": [cidr]},
+                "rules": [{"id": "test", "resource": "app", "host": "", "port": "web", "action": "limit", "simulate": true, "rate": 1, "burst": 1, "period": 60,
+                    "groups": [[{"field": "list", "name": "", "op": "is", "value": "a"}]]}]
+            }))
+            .unwrap()
+        };
+        let inline_policy = |cidr: &str| -> Policy {
+            serde_json::from_value(serde_json::json!({
+                "lists": {},
+                "rules": [{"id": "test", "resource": "app", "host": "", "port": "web", "action": "limit", "simulate": true, "rate": 1, "burst": 1, "period": 60,
+                    "groups": [[{"field": "ip", "name": "", "op": "is", "value": cidr}]]}]
+            }))
+            .unwrap()
+        };
+        for valid in ["192.0.2.0/24", "2001:db8::/32", "192.0.2.1", "2001:db8::1"] {
+            assert!(list_policy(valid).valid(), "list rejected {valid}");
+            assert!(inline_policy(valid).valid(), "inline rejected {valid}");
+        }
+        for bad in [
+            "192.0.2.5/24",
+            "2001:db8::1/64",
+            "2001:db8::/129",
+            "::ffff:192.0.2.0/120",
+            "::ffff:192.0.2.1",
+        ] {
+            assert!(!list_policy(bad).valid(), "list accepted {bad}");
+            assert!(!inline_policy(bad).valid(), "inline accepted {bad}");
+        }
     }
 }
