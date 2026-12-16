@@ -109,10 +109,19 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of hyperdrive get` | `--profile <value>` |
 | `of hyperdrive list` | `--profile <value>` |
 | `of init` | `--cell <value>` `--container-egress-interceptor-image <value>` `--dev-allow-same-device-durability` `--enable-containers` `--facade-dist <value>` `--ingress-listen <value>` `--mode <capnp\|stub>` `--root <value>` `--tenant <value>` `--workerd <value>` |
+| `of k2 ack` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` |
+| `of k2 config` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of k2 configure` | `--profile <value>` `--retention-seconds <value>` `--wait-ms <value>` (default: `10000`) |
+| `of k2 consume` | `--max-records <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` |
 | `of k2 create` | `--profile <value>` |
 | `of k2 delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
+| `of k2 extend` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` |
 | `of k2 get` | `--profile <value>` |
 | `of k2 list` | `--profile <value>` |
+| `of k2 nack` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` |
+| `of k2 subscribe` | `--profile <value>` `--start-at <earliest\|latest>` `--wait-ms <value>` (default: `10000`) |
+| `of k2 subscriptions` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
+| `of k2 unsubscribe` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
 | `of key` | `--root <value>` |
 | `of kv bulk delete` (destructive) | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
 | `of kv bulk put` | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |

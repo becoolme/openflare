@@ -2460,13 +2460,55 @@ pub async fn upsert_plane_flagship_apps(
     Ok(apps.len())
 }
 
+/// Deterministic name for an auto-provisioned resource: `<worker>-<binding>`
+/// folded to the plane's id charset (lowercase alphanumerics and hyphens,
+/// at most 63 chars). Binding names are JS identifiers, so case folds and
+/// `_`/`$` become hyphens.
+fn generated_resource_name(worker: &str, binding: &str) -> String {
+    let mut out = String::new();
+    for c in format!("{worker}-{binding}").to_lowercase().chars() {
+        let c = if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            c
+        } else {
+            '-'
+        };
+        if c == '-' && out.ends_with('-') {
+            continue;
+        }
+        out.push(c);
+    }
+    while out.starts_with('-') {
+        out.remove(0);
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.len() > 63 {
+        out.truncate(63);
+        while out.ends_with('-') {
+            out.pop();
+        }
+    }
+    out
+}
+
 /// Translate the user-facing resource names in `[bindings]` into the
 /// plane's server-minted ids. KV/D1/queue accepts either the display name
 /// or the id (ids win), while R2's wire resource id is the bucket name.
+///
+/// Automatic provisioning mirrors Wrangler: when a binding declares no
+/// resource identity (the pack layer defaults a missing id to the binding
+/// name itself), a missing KV/R2/D1/queue resource is created on the spot
+/// under a deterministic `<worker>-<binding>` name — re-deploys find it by
+/// that name instead of creating duplicates. An explicitly declared
+/// id/name that does not exist stays an error, so typos still fail fast.
+/// Queues are the exception: their wrangler `queue` name is the identity,
+/// so a missing queue name is always created under that exact name.
 pub async fn translate_plane_bindings(
     client: &PlaneClient,
     cell: &str,
     team: &str,
+    worker_name: &str,
     bindings: &serde_json::Value,
 ) -> Result<Vec<serde_json::Value>, String> {
     let kv_cfg = object_entries(bindings.get("kv"));
@@ -2645,10 +2687,42 @@ pub async fn translate_plane_bindings(
         let list = kv_list
             .as_ref()
             .expect("kv list loaded when kv bindings exist");
-        let id = resolve_named_resource(list, "namespaces", "namespace_id", "title", wanted)
-            .map_err(|e| {
-                format!("KV binding {name}: {e}; create it with `of kv namespace create`")
-            })?;
+        let id = match resolve_named_resource(list, "namespaces", "namespace_id", "title", wanted) {
+            Ok(id) => id,
+            Err(e) if wanted == name => {
+                // No explicit id in config: provision (or reuse) the
+                // deterministic `<worker>-<binding>` namespace.
+                let generated = generated_resource_name(worker_name, name);
+                match resolve_named_resource(
+                    list,
+                    "namespaces",
+                    "namespace_id",
+                    "title",
+                    &generated,
+                ) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        let created = client
+                            .post(
+                                &format!("/api/v1/cells/{cell}/kv/namespaces"),
+                                serde_json::json!({"teamId": team, "title": generated}),
+                            )
+                            .await?;
+                        created
+                            .get("namespace")
+                            .and_then(|n| n.get("namespace_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .ok_or("plane kv create response has no namespace_id")?
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "KV binding {name}: {e}; create it with `of kv namespace create`"
+                ));
+            }
+        };
         push(serde_json::json!({"name": name, "type": "KV", "resourceId": id}))?;
     }
     for (name, target) in r2_cfg {
@@ -2662,17 +2736,37 @@ pub async fn translate_plane_bindings(
             .get("buckets")
             .and_then(|v| v.as_array())
             .ok_or("plane response has no buckets list")?;
-        if !rows.iter().any(|row| {
-            row.get("bucket_name")
-                .or_else(|| row.get("bucketName"))
-                .and_then(|v| v.as_str())
-                == Some(bucket)
-        }) {
+        let bucket_exists = |want: &str| {
+            rows.iter().any(|row| {
+                row.get("bucket_name")
+                    .or_else(|| row.get("bucketName"))
+                    .and_then(|v| v.as_str())
+                    == Some(want)
+            })
+        };
+        let bucket_owned: String = if bucket_exists(bucket) {
+            bucket.to_string()
+        } else if bucket == name {
+            // No explicit bucket_name in config: provision (or reuse) the
+            // deterministic `<worker>-<binding>` bucket.
+            let generated = generated_resource_name(worker_name, name);
+            if bucket_exists(&generated) {
+                generated
+            } else {
+                client
+                    .post(
+                        &format!("/api/v1/cells/{cell}/r2/buckets"),
+                        serde_json::json!({"teamId": team, "bucketName": generated}),
+                    )
+                    .await?;
+                generated
+            }
+        } else {
             return Err(format!(
                 "R2 binding {name}: bucket '{bucket}' not found; create it with `of r2 bucket create`"
             ));
-        }
-        push(serde_json::json!({"name": name, "type": "R2", "resourceId": bucket}))?;
+        };
+        push(serde_json::json!({"name": name, "type": "R2", "resourceId": bucket_owned}))?;
     }
     for (name, target) in d1_cfg {
         let wanted = target
@@ -2681,8 +2775,34 @@ pub async fn translate_plane_bindings(
         let list = d1_list
             .as_ref()
             .expect("d1 list loaded when d1 bindings exist");
-        let id = resolve_named_resource(list, "databases", "database_id", "name", wanted)
-            .map_err(|e| format!("D1 binding {name}: {e}; create it with `of d1 create`"))?;
+        let id = match resolve_named_resource(list, "databases", "database_id", "name", wanted) {
+            Ok(id) => id,
+            Err(e) if wanted == name => {
+                let generated = generated_resource_name(worker_name, name);
+                match resolve_named_resource(list, "databases", "database_id", "name", &generated) {
+                    Ok(id) => id,
+                    Err(_) => {
+                        let created = client
+                            .post(
+                                &format!("/api/v1/cells/{cell}/d1/databases"),
+                                serde_json::json!({"teamId": team, "name": generated}),
+                            )
+                            .await?;
+                        created
+                            .get("database")
+                            .and_then(|d| d.get("database_id"))
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string)
+                            .ok_or("plane d1 create response has no database_id")?
+                    }
+                }
+            }
+            Err(e) => {
+                return Err(format!(
+                    "D1 binding {name}: {e}; create it with `of d1 create`"
+                ));
+            }
+        };
         push(serde_json::json!({"name": name, "type": "D1", "resourceId": id}))?;
     }
     for (name, target) in queue_cfg {
@@ -2699,8 +2819,26 @@ pub async fn translate_plane_bindings(
         let list = queue_list
             .as_ref()
             .expect("queue list loaded when queue bindings exist");
-        let id = resolve_named_resource(list, "queues", "queue_id", "name", queue)
-            .map_err(|e| format!("queue binding {name}: {e}; create it with `of queues create`"))?;
+        let id = match resolve_named_resource(list, "queues", "queue_id", "name", queue) {
+            Ok(id) => id,
+            Err(_) => {
+                // The wrangler queue name is the identity: provision it
+                // under that exact name when the plane does not have one.
+                let mut body = serde_json::json!({"teamId": team, "name": queue});
+                if let Some(delay) = delay {
+                    body["deliveryDelaySeconds"] = serde_json::json!(delay);
+                }
+                let created = client
+                    .post(&format!("/api/v1/cells/{cell}/queues"), body)
+                    .await?;
+                created
+                    .get("queue")
+                    .and_then(|q| q.get("queue_id"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .ok_or("plane queue create response has no queue_id")?
+            }
+        };
         let mut binding = serde_json::json!({"name": name, "type": "QUEUE", "resourceId": id});
         if let Some(delay) = delay {
             binding["deliveryDelaySeconds"] = serde_json::json!(delay);
@@ -3426,6 +3564,36 @@ fn queue_consumer_u64(
 /// schema. Standalone derives queue ids locally; the control plane owns
 /// server-minted queue ids, so display names are resolved through the plane
 /// and ambiguous names fail closed before the worker is created or replaced.
+/// Resolve a queue by name or id against a freshly listed set, creating it
+/// under the wanted name when the plane has no such queue (automatic
+/// provisioning for consumer and dead-letter queues, mirroring Wrangler).
+async fn resolve_or_create_queue(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    list: &serde_json::Value,
+    wanted: &str,
+) -> Result<(String, String), String> {
+    match resolve_queue_row(list, wanted) {
+        Ok(pair) => Ok(pair),
+        Err(_) => {
+            let created = client
+                .post(
+                    &format!("/api/v1/cells/{cell}/queues"),
+                    serde_json::json!({"teamId": team, "name": wanted}),
+                )
+                .await?;
+            let id = created
+                .get("queue")
+                .and_then(|q| q.get("queue_id"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .ok_or("plane queue create response has no queue_id")?;
+            Ok((id, wanted.to_string()))
+        }
+    }
+}
+
 pub async fn translate_plane_queue_consumers(
     client: &PlaneClient,
     cell: &str,
@@ -3473,9 +3641,8 @@ pub async fn translate_plane_queue_consumers(
             .and_then(|v| v.as_str())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("queueConsumers[{index}].queue must be a non-empty string"))?;
-        let (queue_id, queue_name) = resolve_queue_row(&list, wanted).map_err(|e| {
-            format!("queueConsumers[{index}]: {e}; create it with `of queues create`")
-        })?;
+        let (queue_id, queue_name) =
+            resolve_or_create_queue(client, cell, team, &list, wanted).await?;
         if !seen.insert(queue_id.clone()) {
             return Err(format!(
                 "queueConsumers[{index}] duplicates queue '{queue_name}'"
@@ -3487,12 +3654,10 @@ pub async fn translate_plane_queue_consumers(
                 format!("queueConsumers[{index}].deadLetterQueue must be a non-empty string")
             })?),
         };
-        let dead_letter = dead_letter
-            .map(|wanted| {
-                resolve_queue_row(&list, wanted)
-                    .map_err(|e| format!("queueConsumers[{index}].deadLetterQueue: {e}"))
-            })
-            .transpose()?;
+        let dead_letter = match dead_letter {
+            None => None,
+            Some(wanted) => Some(resolve_or_create_queue(client, cell, team, &list, wanted).await?),
+        };
         if let Some((dead_id, _)) = &dead_letter {
             if dead_id == &queue_id {
                 return Err(format!(
@@ -4171,7 +4336,7 @@ mod tests {
             "queue": {"JOBS": {"queue": "jobs", "deliveryDelaySeconds": 5}},
             "k2": {"STREAM": "events"}
         });
-        let out = translate_plane_bindings(&client, "local", "local", &bindings)
+        let out = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
             .await
             .unwrap();
         assert_eq!(
@@ -4192,6 +4357,148 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn translate_bindings_auto_provisions_missing_resources() {
+        // Empty lists for every kind, then create endpoints. The mock
+        // records (method, path) pairs and answers by route.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut seen: Vec<String> = Vec::new();
+            loop {
+                let accepted =
+                    tokio::time::timeout(std::time::Duration::from_millis(1500), listener.accept())
+                        .await;
+                let Ok(Ok((mut socket, _))) = accepted else {
+                    break;
+                };
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let text = String::from_utf8_lossy(&buf).to_string();
+                let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+                let method = parts.next().unwrap_or("").to_string();
+                let path = parts.next().unwrap_or("").to_string();
+                seen.push(format!("{method} {path}"));
+                let body = match (method.as_str(), path.as_str()) {
+                    ("GET", p) if p.starts_with("/api/v1/cells/local/kv/namespaces") => {
+                        r#"{"data":{"namespaces":[]}}"#
+                    }
+                    ("POST", p) if p.starts_with("/api/v1/cells/local/kv/namespaces") => {
+                        r#"{"data":{"namespace":{"namespace_id":"eeeeeeeeeeeeeeeeeeeeeeeeee","title":"hello-cache"}}}"#
+                    }
+                    ("GET", p) if p.starts_with("/api/v1/cells/local/r2/buckets") => {
+                        r#"{"data":{"buckets":[]}}"#
+                    }
+                    ("POST", p) if p.starts_with("/api/v1/cells/local/r2/buckets") => {
+                        r#"{"data":{"bucket":{"bucket_name":"hello-bucket"}}}"#
+                    }
+                    ("GET", p) if p.starts_with("/api/v1/cells/local/d1/databases") => {
+                        r#"{"data":{"databases":[]}}"#
+                    }
+                    ("POST", p) if p.starts_with("/api/v1/cells/local/d1/databases") => {
+                        r#"{"data":{"database":{"database_id":"ffffffffffffffffffffffffff","name":"hello-db"}}}"#
+                    }
+                    ("GET", p) if p.starts_with("/api/v1/cells/local/queues") => {
+                        r#"{"data":{"queues":[]}}"#
+                    }
+                    ("POST", p) if p.starts_with("/api/v1/cells/local/queues") => {
+                        r#"{"data":{"queue":{"queue_id":"11111111111111111111111111","name":"jobs"}}}"#
+                    }
+                    _ => r#"{"data":null,"error":{"code":"NOT_FOUND","message":"not found"}}"#,
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+            }
+            seen
+        });
+        let profile = PlaneProfile {
+            url: format!("http://{addr}"),
+            token: token(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        // Missing-id bindings default to the binding name at pack time;
+        // the queue name is its identity. All four are absent plane-side.
+        let bindings = serde_json::json!({
+            "kv": {"CACHE": "CACHE"},
+            "r2": {"BUCKET": "BUCKET"},
+            "d1": {"DB": "DB"},
+            "queue": {"JOBS": "jobs"}
+        });
+        let out = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                serde_json::json!({"name":"BUCKET","type":"R2","resourceId":"hello-bucket"}),
+                serde_json::json!({"name":"CACHE","type":"KV","resourceId":"eeeeeeeeeeeeeeeeeeeeeeeeee"}),
+                serde_json::json!({"name":"DB","type":"D1","resourceId":"ffffffffffffffffffffffffff"}),
+                serde_json::json!({"name":"JOBS","type":"QUEUE","resourceId":"11111111111111111111111111"}),
+            ]
+        );
+        let seen = server.await.unwrap();
+        // Four list reads, then one create per missing resource.
+        assert_eq!(seen.len(), 8, "{seen:?}");
+        assert!(seen[4..].iter().all(|p| p.starts_with("POST ")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_explicit_missing_id_still_errors() {
+        let (url, server) = mock_plane_resources().await;
+        let profile = PlaneProfile {
+            url,
+            token: token(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        };
+        let client = PlaneClient::new(&profile).unwrap();
+        let err = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "hello",
+            &serde_json::json!({"kv": {"CACHE": "no-such-namespace"}}),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.contains("create it with `of kv namespace create`"),
+            "{err}"
+        );
+        drop(server);
+    }
+
+    #[test]
+    fn generated_resource_name_folds_to_plane_id_charset() {
+        assert_eq!(generated_resource_name("hello", "CACHE"), "hello-cache");
+        assert_eq!(
+            generated_resource_name("my_app", "my_bucket"),
+            "my-app-my-bucket"
+        );
+        assert_eq!(generated_resource_name("w", "_x"), "w-x");
+        let long = generated_resource_name(&"a".repeat(40), &"B".repeat(40));
+        assert!(long.len() <= 63 && !long.ends_with('-'), "{long}");
+    }
+
+    #[tokio::test]
     async fn translate_capability_bindings_without_resource_io() {
         let profile = PlaneProfile {
             url: "http://127.0.0.1:9".into(),
@@ -4204,6 +4511,7 @@ mod tests {
             &client,
             "local",
             "local",
+            "hello",
             &serde_json::json!({
                 "workerLoaders": ["LOADER"],
                 "unsafeEvals": ["UNSAFE"],
@@ -4238,6 +4546,7 @@ mod tests {
             &client,
             "local",
             "local",
+            "hello",
             &serde_json::json!({"assets": {"PRECOMPUTED": digest}}),
         )
         .await
@@ -4259,7 +4568,7 @@ mod tests {
             serde_json::json!({"assets": ["a".repeat(64)]}),
         ] {
             assert!(
-                translate_plane_bindings(&client, "local", "local", &value)
+                translate_plane_bindings(&client, "local", "local", "hello", &value)
                     .await
                     .is_err(),
                 "{value}"
@@ -4420,7 +4729,7 @@ mod tests {
             serde_json::json!({"secretsStore": {"S": "default/x"}}),
         ] {
             assert!(
-                translate_plane_bindings(&client, "local", "local", &value)
+                translate_plane_bindings(&client, "local", "local", "hello", &value)
                     .await
                     .is_err(),
                 "{value}"
@@ -4444,7 +4753,7 @@ mod tests {
             serde_json::json!({"vectorize": {"V": {"index_name":"docs","dimensions":3,"metric":"cosine","extra":true}}}),
         ] {
             assert!(
-                translate_plane_bindings(&client, "local", "local", &value)
+                translate_plane_bindings(&client, "local", "local", "hello", &value)
                     .await
                     .is_err(),
                 "{value}"
@@ -4465,6 +4774,7 @@ mod tests {
             &client,
             "local",
             "local",
+            "hello",
             &serde_json::json!({"flagship": {"FLAGS": "checkout"}}),
         )
         .await
@@ -4479,7 +4789,7 @@ mod tests {
             serde_json::json!({"flagship": ["checkout"]}),
         ] {
             assert!(
-                translate_plane_bindings(&client, "local", "local", &value)
+                translate_plane_bindings(&client, "local", "local", "hello", &value)
                     .await
                     .is_err(),
                 "{value}"
@@ -4500,6 +4810,7 @@ mod tests {
             &client,
             "local",
             "local",
+            "hello",
             &serde_json::json!({"sendEmail": {"EMAIL": {
                 "destinationAddress":"to@example.com",
                 "allowedSenderAddresses":["from@example.com"]
@@ -4524,7 +4835,7 @@ mod tests {
             serde_json::json!({"sendEmail": {"EMAIL": {"extra":true}}}),
         ] {
             assert!(
-                translate_plane_bindings(&client, "local", "local", &value)
+                translate_plane_bindings(&client, "local", "local", "hello", &value)
                     .await
                     .is_err(),
                 "{value}"
@@ -4545,6 +4856,7 @@ mod tests {
             &client,
             "local",
             "local",
+            "hello",
             &serde_json::json!({"ratelimit": {"RL": {"namespaceId":"1001","limit":1500,"period":60}}}),
         )
         .await
@@ -4560,7 +4872,7 @@ mod tests {
             serde_json::json!({"ratelimit": {"RL": {"namespaceId":"1","limit":1,"period":60,"extra":true}}}),
         ] {
             assert!(
-                translate_plane_bindings(&client, "local", "local", &value)
+                translate_plane_bindings(&client, "local", "local", "hello", &value)
                     .await
                     .is_err(),
                 "{value}"
@@ -4581,6 +4893,7 @@ mod tests {
             &client,
             "local",
             "local",
+            "hello",
             &serde_json::json!({"analyticsEngine": {"AE": "weather"}}),
         )
         .await
@@ -4595,7 +4908,7 @@ mod tests {
             serde_json::json!({"analyticsEngine": {"AE": "bad-set"}}),
         ] {
             assert!(
-                translate_plane_bindings(&client, "local", "local", &value)
+                translate_plane_bindings(&client, "local", "local", "hello", &value)
                     .await
                     .is_err(),
                 "{value}"
@@ -4619,7 +4932,7 @@ mod tests {
             serde_json::json!({"browser": ["BROWSER"], "workerLoaders": ["BROWSER"]}),
         ] {
             assert!(
-                translate_plane_bindings(&client, "local", "local", &value)
+                translate_plane_bindings(&client, "local", "local", "hello", &value)
                     .await
                     .is_err(),
                 "{value}"
@@ -4640,6 +4953,7 @@ mod tests {
             &client,
             "local",
             "local",
+            "hello",
             &serde_json::json!({"pg": ["DB"]}),
         )
         .await
@@ -4650,7 +4964,7 @@ mod tests {
             serde_json::json!({"k2": {"STREAM": "bad/name"}}),
         ] {
             assert!(
-                translate_plane_bindings(&client, "local", "local", &value)
+                translate_plane_bindings(&client, "local", "local", "hello", &value)
                     .await
                     .is_err(),
                 "{value}"

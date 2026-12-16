@@ -131,6 +131,15 @@ USAGE:
   of k2 create <stream> [--profile <name>]
   of k2 get <name|stream-id> [--profile <name>]
   of k2 delete <name|stream-id> [--wait-ms <n>] [--profile <name>]
+  of k2 subscribe <stream> <name> [--start-at earliest|latest] [--wait-ms <n>] [--profile <name>]
+  of k2 subscriptions <stream> [--wait-ms <n>] [--profile <name>]
+  of k2 unsubscribe <stream> <subscription-id> [--wait-ms <n>] [--profile <name>]
+  of k2 consume <stream> <subscription-id> --worker <id> [--max-records <n>] [--wait-ms <n>] [--profile <name>]
+  of k2 ack <stream> <subscription-id> <batch-id> [--worker <id>] [--wait-ms <n>] [--profile <name>]
+  of k2 nack <stream> <subscription-id> <batch-id> [--worker <id>] [--wait-ms <n>] [--profile <name>]
+  of k2 extend <stream> <subscription-id> <batch-id> --worker <id> [--wait-ms <n>] [--profile <name>]
+  of k2 config <stream> [--wait-ms <n>] [--profile <name>]
+  of k2 configure <stream> --retention-seconds <n> [--wait-ms <n>] [--profile <name>]
   of secrets-store list [--profile <name>]
   of secrets-store put <store-id> <secret-name> [--profile <name>]
   of secrets-store delete <store-id> <secret-name> [--profile <name>]
@@ -7542,6 +7551,7 @@ async fn cmd_deploy_plane_inner(
         &client,
         cell,
         team,
+        &name,
         meta.get("bindings").unwrap_or(&serde_json::Value::Null),
     )
     .await?;

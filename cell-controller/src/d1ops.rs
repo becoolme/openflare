@@ -2522,6 +2522,83 @@ mod tests {
         assert_eq!(ack.error.as_deref(), Some("invalid resourceId"));
     }
 
+    #[tokio::test]
+    async fn k2_op_forwards_consume_to_streams_route() {
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<Vec<(String, serde_json::Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                axum::Router::new().route(
+                    "/streams/{id}/consume",
+                    axum::routing::post(
+                        move |path: axum::extract::Path<String>,
+                              axum::Json(body): axum::Json<serde_json::Value>| {
+                            let seen = seen2.clone();
+                            async move {
+                                seen.lock().unwrap().push((path.0, body));
+                                axum::Json(serde_json::json!({
+                                    "success": true,
+                                    "batch": {
+                                        "batchId": "b".repeat(32),
+                                        "leasedUntilMs": 5,
+                                        "records": []
+                                    }
+                                }))
+                            }
+                        },
+                    ),
+                ),
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let secret = dir.path().join("d1.secret");
+        write_test_secret(&secret);
+        let exec = D1OpsExecutor::new(&D1SqlConfig {
+            endpoint: format!("http://{addr}"),
+            auth_secret_file: secret.to_string_lossy().into(),
+            timeout_secs: 2,
+            promote_endpoint: None,
+            auto_failover: Vec::new(),
+        })
+        .unwrap();
+        let sid = "a".repeat(32);
+        let cell_op = |op: &str| crate::execset::CellOp {
+            id: "op-k2".into(),
+            seq: 11,
+            kind: "K2_OP".into(),
+            worker_id: String::new(),
+            resource_key: sid.clone(),
+            payload: serde_json::json!({
+                "op": op,
+                "args": {"subscriptionId": "c".repeat(32), "workerId": "w1", "maxRecords": 5}
+            }),
+            tenant_id: Some("team-1".into()),
+            expires_at: None,
+        };
+        let ack = exec.execute_k2_cell(&cell_op("consume")).await;
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        let result = ack.result.expect("done ack carries the cell result");
+        assert_eq!(result["batch"]["batchId"], serde_json::json!("b".repeat(32)));
+        {
+            let seen = seen.lock().unwrap();
+            assert_eq!(seen.len(), 1);
+            assert_eq!(seen[0].0, sid);
+            assert_eq!(seen[0].1["subscriptionId"], serde_json::json!("c".repeat(32)));
+            assert_eq!(seen[0].1["workerId"], serde_json::json!("w1"));
+        }
+        // Produce is worker-binding traffic, never a cell op.
+        let rejected = exec.execute_k2_cell(&cell_op("produce")).await;
+        assert_eq!(rejected.status, "FAILED");
+        assert_eq!(rejected.error.as_deref(), Some("k2 op not allowed"));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
     #[test]
     fn drop_path_selects_kind_namespace() {
         let id = "a".repeat(26);

@@ -3033,6 +3033,81 @@
       "status": "supported"
     },
     {
+      "id": "conformance.k2-basic.s01-send-one-record-with-headers",
+      "kind": "conformance-step",
+      "layer": "runtime-conformance",
+      "binding": "k2",
+      "caseId": "k2-basic",
+      "stepId": "s01-send-one-record-with-headers",
+      "name": "send one record with headers",
+      "defaultAssertions": [
+        "HTTP status is 2xx unless explicitly declared",
+        "JSON response has no top-level error unless explicitly declared"
+      ],
+      "basis": {
+        "kind": "golden-conformance",
+        "evidence": [
+          "https://developers.cloudflare.com/k2/features/produce/ (worker binding send(records); records {content <=1MiB, headers map<string,string>}; batches are atomic)",
+          "facade/facade-k2.ts + facade/k2-wire.ts (cloudflare-internal:k2 shim emits /send; the facade forwards to the provider's {bindingId}/send route and relays the typed envelope)",
+          "of-provider/src/k2.rs (record <=1MB, batch <=5MB and <=10k records, headers shape enforced at ingress)",
+          "of-sql/src/k2.rs (produce + consume core: subscriptions, leases, ack/nack/extend — the storage half of the consume path, exercised by of-sql/tests/k2_tests.rs)",
+          "apps/plane/src/admin/services/k2.ts in becoolme/openflare-control (subscription/consume management API over K2_OP cell ops; consume itself is covered there, not by a worker binding, matching Cloudflare)"
+        ]
+      },
+      "owner": "k2",
+      "status": "supported"
+    },
+    {
+      "id": "conformance.k2-basic.s02-send-a-two-record-batch",
+      "kind": "conformance-step",
+      "layer": "runtime-conformance",
+      "binding": "k2",
+      "caseId": "k2-basic",
+      "stepId": "s02-send-a-two-record-batch",
+      "name": "send a two-record batch",
+      "defaultAssertions": [
+        "HTTP status is 2xx unless explicitly declared",
+        "JSON response has no top-level error unless explicitly declared"
+      ],
+      "basis": {
+        "kind": "golden-conformance",
+        "evidence": [
+          "https://developers.cloudflare.com/k2/features/produce/ (worker binding send(records); records {content <=1MiB, headers map<string,string>}; batches are atomic)",
+          "facade/facade-k2.ts + facade/k2-wire.ts (cloudflare-internal:k2 shim emits /send; the facade forwards to the provider's {bindingId}/send route and relays the typed envelope)",
+          "of-provider/src/k2.rs (record <=1MB, batch <=5MB and <=10k records, headers shape enforced at ingress)",
+          "of-sql/src/k2.rs (produce + consume core: subscriptions, leases, ack/nack/extend — the storage half of the consume path, exercised by of-sql/tests/k2_tests.rs)",
+          "apps/plane/src/admin/services/k2.ts in becoolme/openflare-control (subscription/consume management API over K2_OP cell ops; consume itself is covered there, not by a worker binding, matching Cloudflare)"
+        ]
+      },
+      "owner": "k2",
+      "status": "supported"
+    },
+    {
+      "id": "conformance.k2-basic.s03-oversize-record-is-refused",
+      "kind": "conformance-step",
+      "layer": "runtime-conformance",
+      "binding": "k2",
+      "caseId": "k2-basic",
+      "stepId": "s03-oversize-record-is-refused",
+      "name": "oversize record is refused",
+      "defaultAssertions": [
+        "HTTP status is 2xx unless explicitly declared",
+        "JSON response has no top-level error unless explicitly declared"
+      ],
+      "basis": {
+        "kind": "golden-conformance",
+        "evidence": [
+          "https://developers.cloudflare.com/k2/features/produce/ (worker binding send(records); records {content <=1MiB, headers map<string,string>}; batches are atomic)",
+          "facade/facade-k2.ts + facade/k2-wire.ts (cloudflare-internal:k2 shim emits /send; the facade forwards to the provider's {bindingId}/send route and relays the typed envelope)",
+          "of-provider/src/k2.rs (record <=1MB, batch <=5MB and <=10k records, headers shape enforced at ingress)",
+          "of-sql/src/k2.rs (produce + consume core: subscriptions, leases, ack/nack/extend — the storage half of the consume path, exercised by of-sql/tests/k2_tests.rs)",
+          "apps/plane/src/admin/services/k2.ts in becoolme/openflare-control (subscription/consume management API over K2_OP cell ops; consume itself is covered there, not by a worker binding, matching Cloudflare)"
+        ]
+      },
+      "owner": "k2",
+      "status": "supported"
+    },
+    {
       "id": "conformance.kv-basic.s01-put-k1",
       "kind": "conformance-step",
       "layer": "runtime-conformance",
@@ -6162,5 +6237,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "e83451424b8aadbb0c1653b41c341d550a842866c911060686da149aacf9467e"
+  "planDigest": "88790e33ee01eaf77b55b1ad17e6acfc3c7a0ba3be3e068fb3447b8d452226e8"
 }

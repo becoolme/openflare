@@ -47,6 +47,7 @@ export const KNOWN_BINDINGS = [
   "vectorize",
   "node-compat",
   "browser",
+  "k2",
 ];
 
 const ID_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;

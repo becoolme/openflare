@@ -3,7 +3,8 @@
 ## Current coverage
 
 Executable cases cover KV, R2, D1, Queues, Cache, Cron, Durable Objects,
-static Assets, plain Vars, the basic Rate Limiting binding result, and
+static Assets, plain Vars, the basic Rate Limiting binding result, the
+K2 produce binding, and
 Browser (`puppeteer.launch`/`connect` over the `/v1/*` control surface
 against the vendored kitesurf engine, including a PNG screenshot
 golden).
