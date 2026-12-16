@@ -72,6 +72,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut policy_nano_cpus = 1_000_000_000u64;
     let mut policy_memory_bytes = 256u64 * 1024 * 1024;
     let mut reaper_session_id: Option<String> = None;
+    let mut policy_session_id: Option<String> = None;
     let mut reaper_control_socket: Option<PathBuf> = None;
     let mut control_tenant_id: Option<String> = None;
     let mut control_auth_secret_file: Option<PathBuf> = None;
@@ -135,6 +136,7 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     .map_err(|_| "--policy-memory-bytes must be a positive integer".to_string())?;
             }
             "--reaper-session-id" => reaper_session_id = Some(value(flag)?),
+            "--policy-session-id" => policy_session_id = Some(value(flag)?),
             "--reaper-control-socket" => {
                 reaper_control_socket = Some(PathBuf::from(value(flag)?));
             }
@@ -181,15 +183,24 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     config.upstream_connect_timeout = Duration::from_millis(connect_timeout_ms);
     config.shutdown_timeout = Duration::from_millis(shutdown_timeout_ms);
     if enforce_policy {
-        config.policy = Some(
-            PolicyConfig::new(
-                policy_runtime,
-                policy_digests,
-                policy_nano_cpus,
-                policy_memory_bytes,
-            )
-            .with_platform_sidecar_digests(policy_sidecar_digests),
-        );
+        let mut policy = PolicyConfig::new(
+            policy_runtime,
+            policy_digests,
+            policy_nano_cpus,
+            policy_memory_bytes,
+        )
+        .with_platform_sidecar_digests(policy_sidecar_digests);
+        // Per-container Docker calls are only forwarded for containers of
+        // this workerd session; without one every container call is refused.
+        if let Some(session_id) = policy_session_id.or_else(|| reaper_session_id.clone()) {
+            if !of_config::valid_session_id(&session_id) {
+                return Err("--policy-session-id must be a valid workerd session id".to_string());
+            }
+            policy = policy.with_container_instance_quotas(Default::default(), session_id);
+        }
+        config.policy = Some(policy);
+    } else if policy_session_id.is_some() {
+        return Err("--policy-session-id requires --enforce-policy".to_string());
     }
     let control = match (
         reaper_control_socket,
@@ -255,6 +266,7 @@ fn print_usage() {
            --policy-allowed-digest <d>           allowed sha256:<64 hex> digest; repeatable, required with policy\n\
            --policy-nano-cpus <n>                CPU clamp, NanoCpus units (default 1000000000)\n\
            --policy-memory-bytes <n>             memory clamp in bytes (default 268435456)\n\
+           --policy-session-id <id>              workerd session whose containers the policy proxy may address\n\
            --reaper-session-id <id>              enable M1.4 reaper for an exact workerd session id\n\
            --reaper-control-socket <path>        shim activity control socket; required with reaper\n\
            --reaper-inactivity-timeout-ms <n>    container inactivity timeout (default 300000)\n\

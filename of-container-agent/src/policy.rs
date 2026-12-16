@@ -348,6 +348,7 @@ pub fn enforce_create_policy(
         .as_object_mut()
         .ok_or_else(|| PolicyError::rejected("container create body must be a JSON object"))?;
     reject_case_insensitive_duplicates(object)?;
+    reject_networking_config(object)?;
 
     let image_digest = enforce_image_digest(object, config)?;
     let host_config = ensure_host_config(object)?;
@@ -564,6 +565,26 @@ fn enforce_dangerous_host_config(
         serde_json::json!(["no-new-privileges"]),
     );
 
+    // Mount-masking, cgroup placement and storage-driver options change how
+    // the runtime isolates the container from the host; none are tenant
+    // controls and workerd never sets them.
+    for field in [
+        "MaskedPaths",
+        "ReadonlyPaths",
+        "CgroupParent",
+        "DeviceCgroupRules",
+        "StorageOpt",
+    ] {
+        if let Some(value) = get_ci(host_config, field) {
+            if !json_value_is_empty(value) {
+                return Err(PolicyError::rejected(format!(
+                    "tenant-controlled {field} is forbidden"
+                )));
+            }
+            remove_ci(host_config, field);
+        }
+    }
+
     for field in ["Devices", "DeviceRequests", "VolumesFrom", "GroupAdd"] {
         if let Some(value) = get_ci(host_config, field) {
             let empty = value.as_array().is_some_and(Vec::is_empty) || value.is_null();
@@ -771,6 +792,45 @@ fn reject_host_path_binds(host_config: &Map<String, Value>) -> Result<(), Policy
         }
     }
     Ok(())
+}
+
+/// Container networking is decided by `HostConfig.NetworkMode` (and the
+/// sidecar rewrite); per-endpoint configuration at create time would attach
+/// the container to additional networks, aliases or static addresses. Only an
+/// absent, null or empty `NetworkingConfig` (optionally with an empty
+/// `EndpointsConfig`) is accepted.
+fn reject_networking_config(object: &mut Map<String, Value>) -> Result<(), PolicyError> {
+    let Some(value) = get_ci(object, "NetworkingConfig") else {
+        return Ok(());
+    };
+    let acceptable = match value {
+        Value::Null => true,
+        Value::Object(networking) => {
+            reject_case_insensitive_duplicates(networking)?;
+            networking.iter().all(|(key, value)| {
+                key.eq_ignore_ascii_case("EndpointsConfig") && json_value_is_empty(value)
+            })
+        }
+        _ => false,
+    };
+    if !acceptable {
+        return Err(PolicyError::rejected(
+            "tenant-controlled NetworkingConfig is forbidden",
+        ));
+    }
+    remove_ci(object, "NetworkingConfig");
+    Ok(())
+}
+
+/// Null, empty string, empty array or empty object.
+fn json_value_is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        _ => false,
+    }
 }
 
 fn reject_case_insensitive_duplicates(object: &Map<String, Value>) -> Result<(), PolicyError> {
@@ -1039,13 +1099,11 @@ mod tests {
         .into_bytes();
         let rewritten = enforce_create_policy(&inert, Some("app"), &policy()).unwrap();
         let json: Value = serde_json::from_slice(&rewritten).unwrap();
-        assert!(
-            json["HostConfig"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .all(|key| !key.eq_ignore_ascii_case("PublishAllPorts"))
-        );
+        assert!(json["HostConfig"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| !key.eq_ignore_ascii_case("PublishAllPorts")));
         assert!(json["ExposedPorts"].get("80/tcp").is_some());
 
         // A non-boolean PublishAllPorts value is likewise stripped by the
@@ -1053,13 +1111,11 @@ mod tests {
         let inert_typed = create(&digest('a'), r#"{"PublishAllPorts":"true"}"#);
         let rewritten = enforce_create_policy(&inert_typed, Some("app"), &policy()).unwrap();
         let json: Value = serde_json::from_slice(&rewritten).unwrap();
-        assert!(
-            json["HostConfig"]
-                .as_object()
-                .unwrap()
-                .keys()
-                .all(|key| !key.eq_ignore_ascii_case("PublishAllPorts"))
-        );
+        assert!(json["HostConfig"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .all(|key| !key.eq_ignore_ascii_case("PublishAllPorts")));
     }
 
     #[test]
@@ -1175,6 +1231,88 @@ mod tests {
             assert!(
                 enforce_create_policy(&body, Some("app"), &policy()).is_err(),
                 "expected {forbidden} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn networking_config_must_be_empty() {
+        let digest = digest('a');
+        for accepted in [
+            "null",
+            "{}",
+            r#"{"EndpointsConfig":{}}"#,
+            r#"{"endpointsconfig":null}"#,
+        ] {
+            let body = format!(
+                "{{\"Image\":\"registry.example/image@{digest}\",\"HostConfig\":{{}},\"NetworkingConfig\":{accepted}}}"
+            );
+            let rewritten = enforce_create_policy(body.as_bytes(), Some("app"), &policy())
+                .unwrap_or_else(|error| panic!("{accepted} rejected: {}", error.reason));
+            let json: Value = serde_json::from_slice(&rewritten).unwrap();
+            assert!(json.get("NetworkingConfig").is_none());
+        }
+        for (field, rejected) in [
+            ("NetworkingConfig", r#"{"EndpointsConfig":{"of-other":{}}}"#),
+            (
+                "networkingConfig",
+                r#"{"EndpointsConfig":{"host":{"Aliases":["x"]}}}"#,
+            ),
+            ("NETWORKINGCONFIG", r#"{"Other":1}"#),
+            ("NetworkingConfig", r#"[]"#),
+            (
+                "NetworkingConfig",
+                r#"{"EndpointsConfig":{},"endpointsconfig":{"bridge":{}}}"#,
+            ),
+        ] {
+            let body = format!(
+                "{{\"Image\":\"registry.example/image@{digest}\",\"HostConfig\":{{}},\"{field}\":{rejected}}}"
+            );
+            assert!(
+                enforce_create_policy(body.as_bytes(), Some("app"), &policy()).is_err(),
+                "{field}: {rejected} must be rejected"
+            );
+        }
+        // Two top-level spellings are rejected as duplicates before the
+        // empty-check can be satisfied by only one of them.
+        let body = format!(
+            "{{\"Image\":\"registry.example/image@{digest}\",\"HostConfig\":{{}},\"NetworkingConfig\":{{}},\"networkingconfig\":{{\"EndpointsConfig\":{{\"x\":{{}}}}}}}}"
+        );
+        assert!(enforce_create_policy(body.as_bytes(), Some("app"), &policy()).is_err());
+    }
+
+    #[test]
+    fn isolation_override_host_config_fields_are_rejected() {
+        for (field, value) in [
+            ("MaskedPaths", r#"[]"#),
+            ("ReadonlyPaths", r#"null"#),
+            ("CgroupParent", r#""""#),
+            ("DeviceCgroupRules", r#"[]"#),
+            ("StorageOpt", r#"{}"#),
+        ] {
+            let body = create(&digest('a'), &format!("{{\"{field}\":{value}}}"));
+            let rewritten = enforce_create_policy(&body, Some("app"), &policy())
+                .unwrap_or_else(|error| panic!("empty {field} rejected: {}", error.reason));
+            let json: Value = serde_json::from_slice(&rewritten).unwrap();
+            assert!(json["HostConfig"].get(field).is_none());
+        }
+        for (field, value) in [
+            ("MaskedPaths", r#"["/proc/kcore"]"#),
+            ("maskedpaths", r#"["/proc/kcore"]"#),
+            ("ReadonlyPaths", r#"["/proc/sys"]"#),
+            ("CgroupParent", r#""/""#),
+            ("cgroupparent", r#""system.slice""#),
+            ("DeviceCgroupRules", r#"["c 1:3 rwm"]"#),
+            ("StorageOpt", r#"{"size":"1T"}"#),
+            ("storageopt", r#"{"size":"1T"}"#),
+            ("MaskedPaths", r#""x""#),
+        ] {
+            let body = create(&digest('a'), &format!("{{\"{field}\":{value}}}"));
+            let error = enforce_create_policy(&body, Some("app"), &policy()).unwrap_err();
+            assert!(
+                error.reason.contains("is forbidden"),
+                "{field}: {value} -> {}",
+                error.reason
             );
         }
     }

@@ -321,6 +321,12 @@ fn config_validation_fails_closed() {
     ));
 }
 
+/// The workerd session the policy proxy is bound to in these tests.
+const SESSION: &str = "of-test";
+/// A canonical workerd application container name in [`SESSION`].
+const APP: &str =
+    "workerd-of-test-key-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
 fn test_policy() -> PolicyConfig {
     let mut digests = BTreeSet::new();
     digests.insert(format!("sha256:{}", "a".repeat(64)));
@@ -330,11 +336,12 @@ fn test_policy() -> PolicyConfig {
         1_000_000_000,
         256 * 1024 * 1024,
     )
+    .with_container_instance_quotas(Default::default(), SESSION.to_string())
 }
 
 fn fixed_create_request(body: &str) -> Vec<u8> {
     format!(
-        "POST /containers/create?name=app HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+        "POST /containers/create?name={APP} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
         body.len(),
         body
     )
@@ -371,11 +378,11 @@ async fn read_upstream_request(stream: &mut UnixStream) -> Vec<u8> {
 async fn policy_rewrites_chunked_create_and_preserves_response() {
     let harness = Harness::start_with_policy(8, Some(test_policy())).await;
     let body = format!(
-        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"NetworkMode\":\"container:app-proxy\",\"NanoCpus\":0,\"Memory\":0}}}}",
+        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"NetworkMode\":\"container:{APP}-proxy\",\"NanoCpus\":0,\"Memory\":0}}}}",
         "a".repeat(64)
     );
     let request = format!(
-        "POST /containers/create?name=app HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        "POST /containers/create?name={APP} HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n{:x}\r\n{}\r\n0\r\n\r\n",
         body.len(),
         body
     );
@@ -530,9 +537,14 @@ async fn keep_alive_cannot_smuggle_privileged_create_after_benign_request() {
 
 #[tokio::test]
 async fn double_slash_and_percent_encoded_create_paths_are_policed() {
+    // `//` is not a canonical request target (400); `%63reate` decodes to the
+    // create route, which still requires a session container name (403).
     let harness = Harness::start_with_policy(8, Some(test_policy())).await;
     let body = "{\"Image\":\"evil\",\"HostConfig\":{\"Privileged\":true}}";
-    for path in ["//containers/create", "/containers/%63reate"] {
+    for (path, status) in [
+        ("//containers/create", "400 Bad Request"),
+        ("/containers/%63reate", "403 Forbidden"),
+    ] {
         let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
         let req = format!(
             "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{body}",
@@ -543,8 +555,8 @@ async fn double_slash_and_percent_encoded_create_paths_are_policed() {
         client.read_to_end(&mut response).await.unwrap();
         let response = String::from_utf8_lossy(&response);
         assert!(
-            response.starts_with("HTTP/1.1 403 Forbidden"),
-            "expected 403 for {path}, got: {response}"
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "expected {status} for {path}, got: {response}"
         );
     }
     harness.stop().await;
@@ -683,18 +695,21 @@ async fn pipelined_requests_are_served_in_order_on_separate_upstream_connections
 
     // The same connection keeps working for a later, non-pipelined request.
     client
-        .write_all(b"GET /containers/json HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .write_all(
+            format!("GET /containers/{APP}/json HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+        )
         .await
         .unwrap();
     let (_, body) = read_framed_response(&mut client, &mut buf).await;
-    assert_eq!(body, b"/containers/json");
+    assert_eq!(body, format!("/containers/{APP}/json").as_bytes());
     assert!(buf.is_empty());
 
     let records = records.lock().unwrap().clone();
     assert_eq!(records.len(), 3, "one upstream connection per request");
+    let app_json = format!("/containers/{APP}/json");
     for (record, target) in records
         .iter()
-        .zip(["/_ping", "/v1.43/version", "/containers/json"])
+        .zip(["/_ping", "/v1.43/version", app_json.as_str()])
     {
         let text = String::from_utf8_lossy(record);
         assert!(
@@ -714,20 +729,25 @@ async fn pipelined_create_is_policed_and_following_request_is_answered() {
     let harness = Harness::start_with_policy(8, Some(test_policy())).await;
     let (records, docker) = spawn_recording_docker(Arc::clone(&harness.upstream_listener));
     let body = format!(
-        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"NetworkMode\":\"container:app-proxy\",\"NanoCpus\":0,\"Memory\":0}}}}",
+        "{{\"Image\":\"registry.example/app@sha256:{}\",\"HostConfig\":{{\"NetworkMode\":\"container:{APP}-proxy\",\"NanoCpus\":0,\"Memory\":0}}}}",
         "a".repeat(64)
     );
     let mut pipelined = fixed_create_request(&body);
-    pipelined.extend_from_slice(b"GET /containers/app/json HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    pipelined.extend_from_slice(
+        format!("GET /containers/{APP}/json HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes(),
+    );
 
     let mut client = UnixStream::connect(&harness.listen_path).await.unwrap();
     client.write_all(&pipelined).await.unwrap();
     let mut buf = Vec::new();
     let (head, response_body) = read_framed_response(&mut client, &mut buf).await;
     assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
-    assert_eq!(response_body, b"/containers/create?name=app");
+    assert_eq!(
+        response_body,
+        format!("/containers/create?name={APP}").as_bytes()
+    );
     let (_, response_body) = read_framed_response(&mut client, &mut buf).await;
-    assert_eq!(response_body, b"/containers/app/json");
+    assert_eq!(response_body, format!("/containers/{APP}/json").as_bytes());
 
     let seen = records.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);
@@ -736,7 +756,7 @@ async fn pipelined_create_is_policed_and_following_request_is_answered() {
     assert_eq!(json["HostConfig"]["Runtime"], "runsc");
     let get = String::from_utf8_lossy(&seen[1]);
     assert!(
-        get.starts_with("GET /containers/app/json HTTP/1.1\r\n"),
+        get.starts_with(&format!("GET /containers/{APP}/json HTTP/1.1\r\n")),
         "{get}"
     );
     assert_eq!(request_count(&seen[1]), 1);
@@ -769,10 +789,13 @@ async fn malformed_pipelined_request_is_rejected_and_never_forwarded() {
     let harness = Harness::start_with_policy(8, Some(test_policy())).await;
     let (records, docker) = spawn_recording_docker(Arc::clone(&harness.upstream_listener));
 
+    let conflicting = format!(
+        "POST /containers/{APP}/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n"
+    );
     let cases: [&[u8]; 3] = [
         b"GARBAGE\r\nnot http at all\r\n\r\n",
         // Classic CL.TE desync attempt: conflicting body framing.
-        b"POST /containers/app/start HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\nGET /smuggled HTTP/1.1\r\n\r\n",
+        conflicting.as_bytes(),
         // Bare-LF head that another parser could split differently.
         b"GET /smuggled HTTP/1.1\nHost: localhost\n\nGET /smuggled2 HTTP/1.1\r\n\r\n",
     ];
@@ -810,11 +833,11 @@ async fn malformed_pipelined_request_is_rejected_and_never_forwarded() {
 async fn content_length_and_chunked_bodies_are_forwarded_exactly() {
     let harness = Harness::start_with_policy(8, Some(test_policy())).await;
     let (records, docker) = spawn_recording_docker(Arc::clone(&harness.upstream_listener));
-    let fixed = b"PUT /containers/app/archive?path=/tmp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-tar\r\nContent-Length: 5\r\n\r\nhello";
+    let fixed = format!("PUT /containers/{APP}/archive?path=%2Ftmp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/x-tar\r\nContent-Length: 5\r\n\r\nhello");
     let chunked_body = b"3;ext=1\r\nabc\r\nA\r\n0123456789\r\n0\r\n\r\n";
-    let mut pipelined = fixed.to_vec();
+    let mut pipelined = fixed.into_bytes();
     pipelined.extend_from_slice(
-        b"POST /exec/abc/resize?h=1&w=1 HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n",
+        format!("POST /containers/{APP}/kill?signal=SIGKILL HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n").as_bytes(),
     );
     pipelined.extend_from_slice(chunked_body);
     pipelined.extend_from_slice(b"GET /_ping HTTP/1.1\r\nHost: localhost\r\n\r\n");
@@ -826,12 +849,12 @@ async fn content_length_and_chunked_bodies_are_forwarded_exactly() {
     }
     let mut buf = Vec::new();
     for expected in [
-        b"/containers/app/archive?path=/tmp".as_slice(),
-        b"/exec/abc/resize?h=1&w=1",
-        b"/_ping",
+        format!("/containers/{APP}/archive?path=%2Ftmp"),
+        format!("/containers/{APP}/kill?signal=SIGKILL"),
+        "/_ping".to_string(),
     ] {
         let (_, body) = read_framed_response(&mut client, &mut buf).await;
-        assert_eq!(body, expected);
+        assert_eq!(body, expected.as_bytes());
     }
 
     let records = records.lock().unwrap().clone();
@@ -851,7 +874,12 @@ async fn content_length_and_chunked_bodies_are_forwarded_exactly() {
 #[tokio::test]
 async fn policy_upgrade_holds_pipelined_bytes_until_docker_switches_protocols() {
     let harness = Harness::start_with_policy(8, Some(test_policy())).await;
-    let request: &[u8] = b"POST /exec/abc/start HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: 28\r\n\r\n{\"Detach\":false,\"Tty\":false}";
+    // Docker itself only switches protocols for attach/exec, which the policy
+    // proxy does not forward; this exercises the generic upgrade relay on an
+    // allowlisted route against a fake daemon that answers 101.
+    let request: &'static [u8] = format!("POST /containers/{APP}/wait HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: tcp\r\nContent-Type: application/json\r\nContent-Length: 28\r\n\r\n{{\"Detach\":false,\"Tty\":false}}")
+        .into_bytes()
+        .leak();
     let early_stream_bytes: &[u8] = b"stdin-before-101";
     let upstream_listener = Arc::clone(&harness.upstream_listener);
     let upstream_task = tokio::spawn(async move {
