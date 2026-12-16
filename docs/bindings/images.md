@@ -172,9 +172,9 @@ GET /cdn-cgi/image/width=300,fit=cover,format=auto/uploads/cat.png
   with buffered image inputs. A request acquires its tenant permit and
   then the host permit before opening any upstream socket, and the two
   waits share a one-second budget. A permit timeout returns
-  `HTTP 503` with `ERROR 9491` instead of waiting out the 30-second
-  upstream timeout, so one tenant's stalled source cannot starve other
-  tenants. Wait time is exported as
+  `HTTP 503` with `ERROR 9491` (or the `onerror=redirect` 302) instead
+  of waiting out the 30-second upstream timeout, so one tenant's stalled
+  source cannot starve other tenants. Wait time is exported as
   `of_host_image_transform_permit_wait_seconds{tenant}` and rejections
   as `of_host_image_transform_rejected_total{tenant,reason}` (`reason`
   is `tenant_busy` or `host_busy`).
@@ -360,7 +360,7 @@ resource-identifying keys besides `binding`.
   resolution, `draw=((k=v,...))` group parsing with same-origin
   overlay + font fetch (`text`/`font=(url=)` entries → `draw_text`/
   `draw_font`), svg-hush sanitize pass-through for SVG sources,
-  facade socket fan-out, `ERROR <code>` shaping (24 unit tests).
+  facade socket fan-out, `ERROR <code>` shaping (38 unit tests).
 - `facade/svg-hush.ts` — TypeScript port of upstream's svg-hush for the
   `cf.image` egress path (the `/cdn-cgi/` path uses the crate itself):
   allowlisted elements/attributes, xlink→href, same-origin URL
