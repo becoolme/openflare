@@ -10,19 +10,21 @@ error messages.
 
 ## File selection
 
-`of deploy` / `of serve` look for, in order (`WRANGLER_CANDIDATES`,
-`project_cfg.rs:28`):
+`of deploy`, `of check`, `of build` and `of dev` select the first existing
+configuration in this order:
 
-1. `wrangler.json`
-2. `wrangler.jsonc`
-3. `wrangler.toml`
+1. `cloudflare.config.ts`
+2. `cloudflare.config.js`
+3. `wrangler.config.ts`
+4. `wrangler.config.js`
+5. `wrangler.json`
+6. `wrangler.jsonc`
+7. `wrangler.toml`
 
-A `of.toml` in the project root takes precedence — it is treated as
-native standalone configuration and the wrangler file is not read. After
-that, Cloudflare's programmatic `cloudflare.config.ts` / `.js` wins over
-the wrangler family (see the next section). `wrangler.config.ts` / `.js`
-is a different, wrangler-specific format and is still never executed — it
-fails closed. The file is capped at 256 KiB (`MAX_CONFIG_BYTES`).
+The legacy native `of.toml` is a fallback: it is read only when none of
+those files exist. Static files are parsed; `cloudflare.config.*` and
+`wrangler.config.*` are executable formats evaluated by their respective
+loaders. Each file is capped at 256 KiB (`MAX_CONFIG_BYTES`).
 
 `env.<name>` blocks are resolved before normalization:
 `NON_INHERITABLE_ENV_KEYS` (`project_cfg.rs:59`) replace the top-level
@@ -40,8 +42,7 @@ of doctor --env staging
 The same option applies to remote `of deploy --url` and `of deploy --dry-run`.
 If named environments exist and `--env` is omitted, the command fails with
 the available environment names instead of using the base config. `--env`
-with a higher-precedence `of.toml` is rejected because that format has no
-environment blocks.
+with `of.toml` is rejected because that format has no environment blocks.
 
 ## Programmatic `cloudflare.config.ts` / `.js`
 
@@ -57,10 +58,8 @@ own loader instead of shipping an evaluator:
    `wrangler.toml` takes. There is no second mapping table: every key,
    bound and error code below applies unchanged.
 
-Selection order is `of.toml` > `cloudflare.config.ts` >
-`cloudflare.config.js` > `wrangler.json` > `wrangler.jsonc` >
-`wrangler.toml`. A `wrangler.config.*` file next to them still fails
-closed with the "programmatic config file" message.
+`cloudflare.config.*` has the highest precedence in the selection order
+above. A lower-precedence file next to it is not read or evaluated.
 
 ### Requirements
 
@@ -150,8 +149,9 @@ with:
 
 This is **not** a sandbox. A config file is arbitrary Node code: it can
 read the filesystem, open sockets, spawn processes and inherit the
-invoking user's privileges. Only run `cloudflare.config.*` from projects
-you trust, exactly as you would for `wrangler`/`cf`.
+invoking user's privileges. Only run `cloudflare.config.*` or
+`wrangler.config.*` from projects you trust, exactly as you would for
+`wrangler`/`cf`.
 
 ### Worker sandbox (`--config-sandbox=worker`)
 
@@ -168,7 +168,13 @@ of check --config-sandbox=worker ./worker
 ```
 
 `node` stays the default. The sandbox needs a workerd binary
-(`OF_WORKERD_BIN`) and fails closed without one.
+(`OF_WORKERD_BIN`) and fails closed without one. It currently implements
+only the `cloudflare.config.*` evaluation contract: when the selected file
+is `wrangler.config.ts` or `wrangler.config.js`, the command fails with
+`OF_CONFIG_UNSUPPORTED_FORMAT` before resolving or invoking the Node
+config loader. Static wrangler files are parsed as before because they are
+not executable configuration.
+
 One evaluation has a 5 s wall-clock deadline
 (`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms); on timeout the whole
 workerd process group is killed and the command exits with
@@ -189,10 +195,36 @@ test matrix: [config-sandbox-spike.md](config-sandbox-spike.md).
 | sandbox bundle/startup/evaluation/payload failure | `OF_CONFIG_LOADER_FAILED` (message carries the phase) |
 | sandbox evaluation exceeded `OF_CF_CONFIG_SANDBOX_TIMEOUT_MS` | `OF_CONFIG_LOADER_TIMEOUT` |
 | sandbox missing workerd (`--config-sandbox=worker`) | `OF_CONFIG_LOADER_FAILED` (install workerd or use `node`) |
+| selected `wrangler.config.ts` / `.js` with `--config-sandbox=worker` | `OF_CONFIG_UNSUPPORTED_FORMAT` (use `node` or a static wrangler file) |
 
 Nothing is silently ignored: a broken programmatic config fails the
 command. Zod issues are projected to `code`/`path`/`message` (capped at 20)
 before they reach stderr, so config values are not echoed back.
+
+## Programmatic `wrangler.config.ts` / `.js`
+
+Wrangler's own programmatic format is supported in the default `node`
+config sandbox. `scripts/load-wrangler-config.mjs` imports the file with
+Node's TypeScript type stripping, accepts a default-exported object or a
+function returning one, prints the resulting object as wrangler-shaped
+JSON, and `project_cfg.rs` runs it through the same `resolve_env` →
+`normalize_wrangler_config` path as every other wrangler file. Named
+`env` blocks therefore work the same way they do in static wrangler
+files.
+
+The child uses the same fixed working directory, cleared environment
+allowlist, deadline and output caps as the `cloudflare.config.*` Node
+loader. This is a restricted child process, not a security sandbox: the
+config is still arbitrary Node code with the invoking user's rights.
+TypeScript support is limited to the erasable syntax Node's type stripping
+accepts (enums, namespaces and parameter properties fail).
+
+`--config-sandbox=worker` cannot evaluate this format yet. When it is the
+selected configuration, `of check`, `of build` and `of deploy` fail with
+`OF_CONFIG_UNSUPPORTED_FORMAT` before resolving or invoking the Node
+loader; there is no silent Node fallback. Use the explicit/default `node`
+mode for a programmatic wrangler config, or use a static
+`wrangler.toml`/`wrangler.json`/`wrangler.jsonc` file with worker mode.
 
 ## Behaviors
 
@@ -326,6 +358,10 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 
 ## Changelog
 
+- 2026-12-16: `--config-sandbox=worker` does not support the executable
+  `wrangler.config.ts` / `.js` format yet and rejects it with
+  `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation; static
+  wrangler files remain readable in either mode.
 - 2026-12-02: correction — `images.transform()` no longer returns 501;
   the jSquash WASM engine is vendored and the transform pipeline runs
   end to end (decode PNG/JPEG/WebP/AVIF/GIF-first-frame/BMP, encode

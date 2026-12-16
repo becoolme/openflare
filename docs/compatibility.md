@@ -172,11 +172,15 @@ These are not tied to one binding.
   a config file is arbitrary Node code with the invoking user's
   filesystem and network access. `cf-worker` entrypoints are never
   executed by the loader, but `of` still ships projects unbundled, so a
-  TypeScript worker entrypoint must be pre-built to JS. `wrangler.config.*`
-  is not evaluated. `of deploy --config-sandbox=worker` optionally moves
-  the evaluation into a workerd dynamic worker (no host FS, no network,
-  5 s wall-clock deadline) with the same `RawConfig`; `node` remains the
-  default. [`docs/wrangler-config.md`](wrangler-config.md) ·
+  TypeScript worker entrypoint must be pre-built to JS. Wrangler's own
+  `wrangler.config.ts` / `.js` format is evaluated by a restricted Node
+  child in the default `node` mode. `--config-sandbox=worker`
+  optionally moves `cloudflare.config.*` evaluation into a workerd dynamic
+  worker (no host FS, no network, 5 s wall-clock deadline) with the same
+  `RawConfig`; `node` remains the default. Worker mode cannot evaluate
+  `wrangler.config.*` yet and rejects it with
+  `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation.
+  [`docs/wrangler-config.md`](wrangler-config.md) ·
   [sandbox design](config-sandbox-spike.md)
 
 ## Unsupported bindings
@@ -202,7 +206,10 @@ All deploy-time rejections are typed (`of-local/src/project_cfg.rs`):
 
 - `OF_CONFIG_INVALID` — a supported key with a malformed value.
 - `OF_CONFIG_UNSUPPORTED_FIELD` — a key OpenFlare does not implement.
-- `OF_CONFIG_LOADER_FAILED` — the helper for `cloudflare.config.*`
+- `OF_CONFIG_UNSUPPORTED_FORMAT` — the selected executable config format
+  cannot run in the requested evaluation sandbox (currently
+  `wrangler.config.ts` / `.js` with `--config-sandbox=worker`).
+- `OF_CONFIG_LOADER_FAILED` — the helper for an executable config format
   could not run, exited non-zero for a reason other than a config-parse
   rejection, or printed an unusable document. In worker-sandbox mode this
   also covers bundling, workerd startup, evaluation and payload-size
@@ -219,6 +226,9 @@ Runtime failures visible at ingress carry platform codes documented in
 
 ## Changelog
 
+- 2026-12-16: `--config-sandbox=worker` rejects `wrangler.config.ts` /
+  `.js` with `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation
+  instead of silently using the default Node loader.
 - 2026-11-28: `node:fs` documented and verified end-to-end
   ([node-fs.md](node-fs.md)). The runtime support was already present
   but undocumented and untested — and NOT on by default in practice:

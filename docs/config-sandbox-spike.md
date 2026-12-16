@@ -78,9 +78,12 @@ of check --config-sandbox=worker ./worker
 
 `--env <name>` still maps to the loader `mode`, and `--preview` still
 sets `isPreview`. Both flags are forwarded unchanged in either sandbox,
-including remote (`--url`) and `--dry-run` packing. `of.toml` and
-wrangler files are read, never evaluated, so the flag does not affect
-them.
+including remote (`--url`) and `--dry-run` packing. `of.toml` and static
+wrangler files are read, never evaluated, so the flag does not affect them.
+`wrangler.config.ts` and `wrangler.config.js` are executable configuration;
+the worker sandbox cannot evaluate that format yet, so the command fails
+with `OF_CONFIG_UNSUPPORTED_FORMAT` before the Node loader is invoked. Use
+`--config-sandbox=node` for those projects.
 
 ### Requirements and knobs
 
