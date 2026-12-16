@@ -1,0 +1,12 @@
+{
+  // Conformance case: K2 produce binding send() against a real workerd
+  // shim -> facade-k2 -> provider -> of-sql chain. Consumption is
+  // subscription-based over the management API (no worker binding consume
+  // method exists on Cloudflare either) and is covered by the plane e2e
+  // and of-sql wire tests; this case proves the produce data plane.
+  "name": "conf-k2-basic",
+  "main": "worker.js",
+  "compatibility_date": "2024-09-25",
+  "routes": ["conf-k2-basic.of.local/*"],
+  "k2": [{ "binding": "EVENTS", "stream": "conf-k2-events" }],
+}
