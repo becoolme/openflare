@@ -120,16 +120,21 @@ jobs:
         run: |
           set -euo pipefail
           smoke="$RUNNER_TEMP/of-artifact-smoke"
+          if [ -z "${OF_RELEASE_TAG:-}" ]; then
+            echo "OF_RELEASE_TAG is required for the artifact smoke" >&2
+            exit 1
+          fi
           rm -rf "$smoke"
-          mkdir -p "$smoke/prefix"
+          mkdir -p "$smoke/prefix" "$smoke/release"
+          cp "dist/of-${{ matrix.name }}" "$smoke/release/"
           (
-            cd dist
+            cd "$smoke/release"
             shasum -a 256 "of-${{ matrix.name }}" > "of-${{ matrix.name }}.sha256"
           )
           OF_PLATFORM="${{ matrix.name }}" \
-            OF_RELEASE_BASE="file://$PWD/dist" \
+            OF_RELEASE_BASE="file://$smoke/release" \
             OF_PREFIX="$smoke/prefix" \
-            sh scripts/install-of.sh of-v0.0.0-smoke >/dev/null
+            sh scripts/install-of.sh "$OF_RELEASE_TAG" >/dev/null
           test -x "$smoke/prefix/of"
           mv scripts/load-wrangler-config.mjs "$smoke/checkout-loader.mjs"
           restore_loader() {
@@ -137,7 +142,14 @@ jobs:
               mv "$smoke/checkout-loader.mjs" scripts/load-wrangler-config.mjs
             fi
           }
-          trap restore_loader EXIT
+          server_pid=""
+          stop_release_server() {
+            if [ -n "$server_pid" ]; then
+              kill "$server_pid" 2>/dev/null || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+          }
+          trap 'stop_release_server; restore_loader' EXIT
           test ! -e scripts/load-wrangler-config.mjs
           unset OF_WRANGLER_CONFIG_LOADER OF_NODE_BIN
 
@@ -183,12 +195,79 @@ jobs:
           no_bundle = true
           EOF
 
-          for project in ts js toml; do
-            (
-              cd "$smoke/project-$project" || exit 1
-              "$smoke/prefix/of" check . >/dev/null
-              "$smoke/prefix/of" build . >/dev/null
-            )
+          # A same-version forced upgrade exercises the real upgrade path:
+          # download over HTTP, checksum verification, staged replacement and
+          # execution of the replacement. Serve the isolated release directory
+          # on loopback because the installer supports file:// but the Rust
+          # upgrader's HTTP client does not.
+          cat > "$smoke/release-server.mjs" <<'EOF'
+          import { createServer } from "node:http";
+          import { writeFileSync } from "node:fs";
+          import { readFile } from "node:fs/promises";
+          import { join } from "node:path";
+
+          const [root, portFile] = process.argv.slice(2);
+          const asset = /^of-(linux-x64|linux-arm64|macos-x64|macos-arm64)(\.sha256)?$/;
+          const server = createServer((req, res) => {
+            const name = new URL(req.url, "http://localhost").pathname.slice(1);
+            if (!asset.test(name)) {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
+            readFile(join(root, name)).then(
+              (body) => {
+                res.writeHead(200);
+                res.end(body);
+              },
+              () => {
+                res.writeHead(404);
+                res.end();
+              },
+            );
+          });
+          server.listen(0, "127.0.0.1", () => {
+            writeFileSync(portFile, String(server.address().port));
+          });
+          EOF
+          node "$smoke/release-server.mjs" "$smoke/release" "$smoke/server.port" &
+          server_pid=$!
+          for _ in 1 2 3 4 5; do
+            [ -s "$smoke/server.port" ] && break
+            sleep 1
+          done
+          test -s "$smoke/server.port"
+          mkdir -p "$smoke/upgrade-prefix"
+          cp "$smoke/prefix/of" "$smoke/upgrade-prefix/of"
+          inode_of() {
+            stat -c %i "$1" 2>/dev/null || stat -f %i "$1"
+          }
+          # Keep the old inode open so its number cannot be reused while the
+          # upgrade renames the replacement over the running copy.
+          exec 9<"$smoke/upgrade-prefix/of"
+          upgrade_inode_before=$(inode_of "$smoke/upgrade-prefix/of")
+          port=$(cat "$smoke/server.port")
+          OF_RELEASE_BASE="http://127.0.0.1:$port" \
+            "$smoke/upgrade-prefix/of" upgrade "$OF_RELEASE_TAG" --force \
+            >"$smoke/upgrade.out" 2>&1 || {
+              cat "$smoke/upgrade.out" >&2
+              exit 1
+            }
+          upgrade_inode_after=$(inode_of "$smoke/upgrade-prefix/of")
+          exec 9<&-
+          if [ "$upgrade_inode_before" = "$upgrade_inode_after" ]; then
+            echo "of upgrade succeeded without replacing the binary" >&2
+            exit 1
+          fi
+
+          for ofbin in "$smoke/prefix/of" "$smoke/upgrade-prefix/of"; do
+            for project in ts js toml; do
+              (
+                cd "$smoke/project-$project" || exit 1
+                "$ofbin" check . >/dev/null
+                "$ofbin" build . >/dev/null
+              )
+            done
           done
 
           fake_node="$smoke/fake-node"

@@ -721,12 +721,14 @@ fn cf_node_bin() -> Result<std::ffi::OsString, ProjectConfigError> {
             ));
         }
         // Like the loader override, this path is interpreted before the
-        // child is moved into the worker project directory.
-        let p = std::fs::canonicalize(&p).map_err(|e| {
+        // child is moved into the worker project directory. Absolutize it
+        // without resolving symlinks: version-manager shims can depend on
+        // the symlink path the operator selected.
+        let p = std::path::absolute(&p).map_err(|e| {
             invalid_code(
                 "OF_CONFIG_LOADER_FAILED",
                 "nodeBin",
-                &format!("cannot resolve {CF_NODE_ENV}: {e}"),
+                &format!("cannot make {CF_NODE_ENV} absolute: {e}"),
             )
         })?;
         return Ok(p.into_os_string());
@@ -1415,14 +1417,15 @@ fn wrangler_config_loader_script() -> Result<PathBuf, ProjectConfigError> {
     if let Ok(v) = std::env::var(WRANGLER_CONFIG_LOADER_ENV) {
         let p = PathBuf::from(v);
         if p.is_file() {
-            // The child runs with the worker project as its cwd, so keep no
-            // relative components in an override path that was resolved
-            // against the parent's cwd.
-            return std::fs::canonicalize(&p).map_err(|e| {
+            // The child runs with the worker project as its cwd, so resolve
+            // a relative override against the parent's cwd now. Do not
+            // canonicalize away symlinks: an override is the exact file the
+            // developer selected.
+            return std::path::absolute(&p).map_err(|e| {
                 invalid_code(
                     "OF_CONFIG_LOADER_FAILED",
                     "configLoader",
-                    &format!("cannot resolve {WRANGLER_CONFIG_LOADER_ENV}: {e}"),
+                    &format!("cannot make {WRANGLER_CONFIG_LOADER_ENV} absolute: {e}"),
                 )
             });
         }
@@ -6343,7 +6346,7 @@ console.log("after the payload");
         let _override = EnvVarGuard::set(WRANGLER_CONFIG_LOADER_ENV, stub.to_str().unwrap());
         assert_eq!(
             wrangler_config_loader_script().unwrap(),
-            stub.canonicalize().unwrap()
+            std::path::absolute(&stub).unwrap()
         );
     }
 

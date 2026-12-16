@@ -399,9 +399,10 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   `--env` doubles as the loader `mode`; `cf-worker` entrypoints are
   rebased onto the worker directory; loader failures map to
   `OF_CONFIG_INVALID` / `OF_CONFIG_LOADER_FAILED` /
-  `OF_CONFIG_LOADER_TIMEOUT`. `wrangler.config.*` still fails closed.
-  The child process is restricted (fixed cwd, cleared env allowlist,
-  timeout, output caps) but **not** sandboxed — see the section above.
+  `OF_CONFIG_LOADER_TIMEOUT`. At that point `wrangler.config.*` still
+  failed closed. The child process is restricted (fixed cwd, cleared env
+  allowlist, timeout, output caps) but **not** sandboxed — see the section
+  above.
 - 2026-11-21: `tail_consumers` is accepted (table or legacy string
   entries, deduped, max 16) and carried to the signed snapshot as
   resolved same-tenant worker ids; empty lists are ignored.

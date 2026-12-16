@@ -26,17 +26,21 @@ test("release smoke tests programmatic and static configs with the installed art
   assert.ok(smoke, "release workflow is missing the installed-artifact smoke step");
   for (const required of [
     "scripts/install-of.sh",
+    "$smoke/release",
     "wrangler.config.ts",
     "wrangler.config.js",
     "wrangler.toml",
     "checkout-loader.mjs",
+    "upgrade \"$OF_RELEASE_TAG\" --force",
+    "$smoke/upgrade-prefix/of",
     "Node.js >= 22.6",
     "OF_NODE_BIN",
   ]) {
     assert.ok(smoke.includes(required), `smoke step is missing ${required}`);
   }
-  assert.match(smoke, /"\$smoke\/prefix\/of" check \./);
-  assert.match(smoke, /"\$smoke\/prefix\/of" build \./);
+  assert.match(smoke, /for ofbin in "\$smoke\/prefix\/of" "\$smoke\/upgrade-prefix\/of"/);
+  assert.match(smoke, /"\$ofbin" check \./);
+  assert.match(smoke, /"\$ofbin" build \./);
   assert.match(workflow, /actions\/setup-node@[0-9a-f]{40} # v5\.0\.0/);
   assert.match(workflow, /node-version: "24\.22\.1"/);
 });
