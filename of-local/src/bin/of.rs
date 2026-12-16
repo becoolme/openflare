@@ -1797,7 +1797,11 @@ impl OfflineValidationMode {
 /// the vite build output IS the production artifact. Framework
 /// adapters whose build output is missing (opennext, astro, remix
 /// shims) get their `build` script run first, as `of dev` does.
-fn vite_prepare_dir(dir: String, env_name: Option<&str>) -> Result<String, String> {
+fn vite_prepare_dir(
+    dir: String,
+    env_name: Option<&str>,
+    sandbox: of_local::ConfigSandbox,
+) -> Result<String, String> {
     let path = std::path::Path::new(&dir);
     match of_local::viteproj::prepare(path) {
         Ok(Some(out)) => {
@@ -1812,7 +1816,7 @@ fn vite_prepare_dir(dir: String, env_name: Option<&str>) -> Result<String, Strin
             match of_local::custombuild::prepare(path) {
                 Ok(true) => eprintln!("of: custom build ran ([build] command)"),
                 Ok(false) => {
-                    of_local::viteproj::build_if_output_missing_for(path, env_name, "of")
+                    of_local::viteproj::build_if_output_missing_for(path, env_name, sandbox, "of")
                         .map_err(|e| e.to_string())?;
                 }
                 Err(e) => return Err(e.to_string()),
@@ -1826,13 +1830,15 @@ fn vite_prepare_dir(dir: String, env_name: Option<&str>) -> Result<String, Strin
 fn cmd_check_as(args: &[String], mode: OfflineValidationMode) -> Result<(), String> {
     use of_local::worker_pkg::DeployOverrides;
     let pos = positional(args);
-    let dir = vite_prepare_dir(worker_dir_arg(&pos, mode.command())?, arg(args, "--env"))?;
+    let worker_dir = worker_dir_arg(&pos, mode.command())?;
+    let sandbox = config_sandbox(args)?;
+    let dir = vite_prepare_dir(worker_dir, arg(args, "--env"), sandbox)?;
     let dir = &dir;
     let overrides = DeployOverrides {
         env_name: arg(args, "--env").map(String::from),
         vars: collect_vars(args)?,
         tag: arg(args, "--tag").map(String::from),
-        config_sandbox: config_sandbox(args)?,
+        config_sandbox: sandbox,
         ..Default::default()
     };
     let report =
@@ -1920,14 +1926,16 @@ fn cmd_build_openflare_artifact(args: &[String]) -> Result<(), String> {
         .filter(|v| !v.is_empty())
         .ok_or("--output <dir> required for --format openflare-artifact")?;
     let pos = positional(args);
-    let dir = vite_prepare_dir(worker_dir_arg(&pos, "of build")?, arg(args, "--env"))?;
+    let worker_dir = worker_dir_arg(&pos, "of build")?;
+    let sandbox = config_sandbox(args)?;
+    let dir = vite_prepare_dir(worker_dir, arg(args, "--env"), sandbox)?;
     let dir = &dir;
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
         env_name: arg(args, "--env").map(String::from),
         vars: collect_vars(args)?,
         tag: arg(args, "--tag").map(String::from),
-        config_sandbox: config_sandbox(args)?,
+        config_sandbox: sandbox,
         ..Default::default()
     };
     let report = of_local::artifact::build_openflare_artifact(
@@ -8234,7 +8242,9 @@ async fn cmd_deploy_plane_inner(
 async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     use of_local::worker_pkg::{DeployOverrides, DeployUpload, UploadAssets};
     let pos = positional(args);
-    let dir = vite_prepare_dir(worker_dir_arg(&pos, "of deploy")?, arg(args, "--env"))?;
+    let worker_dir = worker_dir_arg(&pos, "of deploy")?;
+    let sandbox = config_sandbox(args)?;
+    let dir = vite_prepare_dir(worker_dir, arg(args, "--env"), sandbox)?;
     let preview = args.iter().any(|a| a == "--preview");
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
@@ -8242,7 +8252,7 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
         vars: collect_vars(args)?,
         tag: arg(args, "--tag").map(String::from),
         is_preview: preview,
-        config_sandbox: config_sandbox(args)?,
+        config_sandbox: sandbox,
         ..Default::default()
     };
     let secrets = collect_secrets(args)?;

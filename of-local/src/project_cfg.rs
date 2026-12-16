@@ -16,7 +16,8 @@
 //!   * `wrangler.config.ts` / `.js` (Wrangler's own programmatic format) are
 //!     evaluated by `scripts/load-wrangler-config.mjs` in the same restricted
 //!     Node child process and then normalized by the exact same path as a
-//!     wrangler file;
+//!     wrangler file. `--config-sandbox=worker` cannot evaluate this format
+//!     yet and rejects it before the Node child is started;
 //!   * a wrangler `service` entrypoint is validated and omitted KV/R2/D1
 //!     resource identifiers keep an explicit auto-provisioning marker at the
 //!     WorkerToml conversion boundary (documented).
@@ -381,6 +382,19 @@ fn invalid_code(code: &'static str, field: &str, what: &str) -> ProjectConfigErr
     }
 }
 
+/// `wrangler.config.*` is executable configuration. The worker sandbox only
+/// implements the `cloudflare.config.*` evaluation contract today, so this
+/// format must be rejected before the Node evaluator is even resolved.
+fn unsupported_wrangler_programmatic_format(config_file: &str) -> ProjectConfigError {
+    ProjectConfigError {
+        code: "OF_CONFIG_UNSUPPORTED_FORMAT",
+        message: format!(
+            "{config_file} cannot be evaluated in --config-sandbox=worker yet; use --config-sandbox=node or replace it with a static wrangler.toml/json/jsonc"
+        ),
+        field: Some("configFile".into()),
+    }
+}
+
 /// Which config source produced the meta — surfaced for observability.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetaSource {
@@ -460,8 +474,10 @@ pub fn load_worker_meta_for_env_preview(
 }
 
 /// [`load_worker_meta_for_env_preview`] with an explicit config-evaluation
-/// sandbox. Only a `cloudflare.config.*` source is affected; `of.toml` and
-/// wrangler files are read, never evaluated.
+/// sandbox. `Worker` evaluation currently supports only `cloudflare.config.*`;
+/// a programmatic `wrangler.config.*` is rejected before any Node evaluation,
+/// while static wrangler files and `of.toml` are still read rather than
+/// evaluated.
 pub fn load_worker_meta_for_env_preview_sandbox(
     worker_dir: &Path,
     env_name: Option<&str>,
@@ -525,6 +541,7 @@ pub(crate) fn load_worker_meta_with(
                 worker_dir,
                 programmatic,
                 env_name,
+                sandbox,
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
@@ -1354,14 +1371,19 @@ fn wrangler_config_loader_script() -> Result<PathBuf, ProjectConfigError> {
 
 /// Evaluate a `wrangler.config.ts`/`.js` through the restricted Node child
 /// and normalize the result exactly like a wrangler TOML/JSON file. The
-/// evaluation sandbox knob only applies to `cloudflare.config.*`; a
-/// wrangler programmatic config always runs in the Node loader.
+/// worker-sandbox selection fails closed before the loader helper or Node
+/// binary is resolved; this function is the only programmatic-wrangler
+/// evaluation path.
 fn load_wrangler_ts_project_config_inner(
     project_dir: &Path,
     config_file: &str,
     env_name: Option<&str>,
+    sandbox: ConfigSandbox,
     local_dev_skipped: Option<&mut Vec<String>>,
 ) -> Result<(Value, Value, Vec<String>), ProjectConfigError> {
+    if sandbox == ConfigSandbox::Worker {
+        return Err(unsupported_wrangler_programmatic_format(config_file));
+    }
     if !WRANGLER_TS_CANDIDATES.contains(&config_file) {
         return Err(invalid_code(
             "OF_CONFIG_INVALID",
@@ -6232,6 +6254,11 @@ console.log("after the payload");
             staging.vars.get("MODE").map(String::as_str),
             Some("staging")
         );
+        let (explicit, explicit_src) =
+            load_worker_meta_for_env_preview_sandbox(dir.path(), None, false, ConfigSandbox::Node)
+                .unwrap();
+        assert_eq!(explicit_src, src);
+        assert_eq!(explicit.vars.get("MODE").map(String::as_str), Some("base"));
     }
 
     #[test]
@@ -6259,6 +6286,87 @@ console.log("after the payload");
                 );
             }
         }
+    }
+
+    #[test]
+    fn wrangler_programmatic_config_is_rejected_before_node_in_worker_sandbox() {
+        let _lock = cf_env_lock();
+        for file in ["wrangler.config.ts", "wrangler.config.js"] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("src.js"), "export default {}\n").unwrap();
+            fs::write(
+                dir.path().join(file),
+                "export default { name: \"w\", main: \"./src.js\", compatibility_date: \"2025-01-01\" };\n",
+            )
+            .unwrap();
+            let missing_loader = dir.path().join("missing-loader.mjs");
+            let _guard =
+                EnvVarGuard::set(WRANGLER_CONFIG_LOADER_ENV, missing_loader.to_str().unwrap());
+
+            let err = load_worker_meta_for_env_preview_sandbox(
+                dir.path(),
+                None,
+                false,
+                ConfigSandbox::Worker,
+            )
+            .expect_err("worker sandbox must reject this executable format before Node");
+            let msg = format!("{err}");
+            assert!(msg.contains("OF_CONFIG_UNSUPPORTED_FORMAT"), "{msg}");
+            assert!(msg.contains(file), "{msg}");
+            assert!(msg.contains("--config-sandbox=node"), "{msg}");
+        }
+    }
+
+    #[test]
+    fn static_wrangler_configs_still_load_in_worker_sandbox() {
+        let cases = [
+            (
+                "wrangler.json",
+                r#"{"name":"w","main":"src.js","compatibility_date":"2025-01-01"}"#,
+            ),
+            (
+                "wrangler.jsonc",
+                "// comment\n{\"name\":\"w\",\"main\":\"src.js\",\"compatibility_date\":\"2025-01-01\"}",
+            ),
+            (
+                "wrangler.toml",
+                "name = \"w\"\nmain = \"src.js\"\ncompatibility_date = \"2025-01-01\"\n",
+            ),
+        ];
+        for (file, body) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("src.js"), "export default {}\n").unwrap();
+            fs::write(dir.path().join(file), body).unwrap();
+            let (meta, src) = load_worker_meta_for_env_preview_sandbox(
+                dir.path(),
+                None,
+                false,
+                ConfigSandbox::Worker,
+            )
+            .unwrap_or_else(|e| panic!("{file} must stay readable in worker mode: {e}"));
+            assert_eq!(src, MetaSource::Wrangler(file.into()));
+            assert_eq!(meta.name, "w");
+        }
+    }
+
+    #[test]
+    fn legacy_of_toml_still_loads_in_worker_sandbox() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("m.js"), "export default {}\n").unwrap();
+        fs::write(
+            dir.path().join("of.toml"),
+            "name=\"w\"\nmainModule=\"m.js\"\ncompatibilityDate=\"2025-01-01\"\n",
+        )
+        .unwrap();
+        let (meta, src) = load_worker_meta_for_env_preview_sandbox(
+            dir.path(),
+            None,
+            false,
+            ConfigSandbox::Worker,
+        )
+        .unwrap();
+        assert_eq!(src, MetaSource::OfToml);
+        assert_eq!(meta.name, "w");
     }
 
     #[test]

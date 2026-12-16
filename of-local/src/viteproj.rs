@@ -337,12 +337,18 @@ pub fn build_if_output_missing(
 pub fn build_if_output_missing_for(
     project_dir: &Path,
     env_name: Option<&str>,
+    sandbox: crate::project_cfg::ConfigSandbox,
     who: &str,
 ) -> Result<bool, LocalError> {
     if !has_build_script(project_dir) {
         return Ok(false);
     }
-    let Ok((meta, _)) = crate::project_cfg::load_worker_meta_for_env(project_dir, env_name) else {
+    let Ok((meta, _)) = crate::project_cfg::load_worker_meta_for_env_preview_sandbox(
+        project_dir,
+        env_name,
+        false,
+        sandbox,
+    ) else {
         return Ok(false);
     };
     build_if_output_missing(project_dir, &meta.main_module, who)

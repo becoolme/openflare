@@ -927,5 +927,8 @@ token-gated by default; `of versions share` mints a fresh link).
 
 `--config-sandbox=worker` evaluates a `cloudflare.config.*` in a workerd
 dynamic worker instead of the default Node loader; it needs
-`OF_WORKERD_BIN` and fails closed without one. See
+`OF_WORKERD_BIN` and fails closed without one. The worker sandbox does not
+yet evaluate `wrangler.config.ts` or `wrangler.config.js`: those projects
+fail with `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation. Static
+wrangler files and `of.toml` are read as before. See
 [config-sandbox-spike.md](config-sandbox-spike.md).
