@@ -36,6 +36,7 @@ test("release smoke tests programmatic and static configs with the installed art
     "Node.js >= 22.6",
     "install Node.js 24+",
     "failing-node-bin",
+    "no-node-path",
     "OF_NODE_BIN",
   ]) {
     assert.ok(smoke.includes(required), `smoke step is missing ${required}`);

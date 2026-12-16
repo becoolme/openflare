@@ -215,8 +215,8 @@ static wrangler files.
 Requirements and packaging:
 
 - **Node.js must be installed** and on `PATH` (override with
-  `OF_NODE_BIN`). Node >= 22.6 is required because TypeScript evaluation
-  uses Node's type stripping; Node >= 22.18 (or >= 23.6) strips types
+  `OF_NODE_BIN`). Node >= 22.6 is required. TypeScript evaluation uses
+  Node's type stripping; Node >= 22.18 (or >= 23.6) strips types
   without a compatibility flag. Node 24 is the tested runtime. A missing
   or unsupported runtime fails with `OF_CONFIG_LOADER_FAILED` and an
   install/`OF_NODE_BIN` hint before the project config is executed.

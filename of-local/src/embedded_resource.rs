@@ -97,16 +97,25 @@ mod tests {
     #[test]
     fn tampered_cache_is_rewritten_and_mode_is_exact() {
         use std::os::unix::fs::PermissionsExt;
+        struct RemoveOnDrop(PathBuf);
+        impl Drop for RemoveOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
         const BYTES: &[u8] = b"embedded-resource-test-v1";
-        let path = materialize("of-test-resource", BYTES, 0o600, "").unwrap();
+        let name = format!("of-test-resource-{}", std::process::id());
+        let path = materialize(&name, BYTES, 0o600, "").unwrap();
+        let _cleanup = RemoveOnDrop(path.clone());
 
         std::fs::write(&path, b"tampered").unwrap();
-        let again = materialize("of-test-resource", BYTES, 0o600, "").unwrap();
+        let again = materialize(&name, BYTES, 0o600, "").unwrap();
         assert_eq!(again, path);
         assert_eq!(std::fs::read(&path).unwrap(), BYTES);
 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let again = materialize("of-test-resource", BYTES, 0o600, "").unwrap();
+        let again = materialize(&name, BYTES, 0o600, "").unwrap();
         assert_eq!(again, path);
         assert_eq!(
             std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
@@ -118,7 +127,7 @@ mod tests {
         std::fs::write(&victim, b"not the embedded resource").unwrap();
         std::fs::remove_file(&path).unwrap();
         std::os::unix::fs::symlink(&victim, &path).unwrap();
-        let again = materialize("of-test-resource", BYTES, 0o600, "").unwrap();
+        let again = materialize(&name, BYTES, 0o600, "").unwrap();
         assert_eq!(again, path);
         assert!(!std::fs::symlink_metadata(&path)
             .unwrap()

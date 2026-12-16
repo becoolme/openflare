@@ -749,23 +749,42 @@ fn node_at_least(version: (u32, u32), minimum: (u32, u32)) -> bool {
 }
 
 fn node_type_stripping_default(version: (u32, u32)) -> bool {
-    version.0 >= 24 || (version.0 == 23 && version.1 >= 6) || (version.0 == 22 && version.1 >= 18)
+    version.0 >= 24
+        || (version.0 == 23 && version.1 >= 6)
+        || (version.0 == 22 && version.1 >= 18)
 }
 
 /// Probe the exact Node binary before evaluating a programmatic wrangler
 /// config. Without this check an old runtime dies on the type-stripping
 /// flag before the helper can print its own diagnostic, leaving users with
 /// Node's raw option parser error instead of the dependency they need to
-/// fix.
+/// fix. The probe runs in the project directory because the evaluation does:
+/// version-manager shims may select a different runtime by working directory.
 fn ensure_wrangler_node_runtime(
     node: &std::ffi::OsString,
+    project_dir: &Path,
     config_file: &str,
 ) -> Result<(u32, u32), ProjectConfigError> {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+    let action =
+        format!("install Node.js 24+ or set {CF_NODE_ENV} to a supported Node.js runtime");
     let mut cmd = std::process::Command::new(node);
-    cmd.arg("--version");
-    let (status, stdout, _stderr, _truncated) =
-        run_cf_loader_child(cmd, config_file, std::time::Duration::from_secs(10))?;
-    let action = format!("install Node.js 24+ or set {CF_NODE_ENV} to a supported Node.js runtime");
+    cmd.arg("--version").current_dir(project_dir);
+    let probe = run_cf_loader_child(cmd, config_file, PROBE_TIMEOUT).map_err(|e| {
+        if e.code == "OF_CONFIG_LOADER_TIMEOUT" {
+            invalid_code(
+                "OF_CONFIG_LOADER_TIMEOUT",
+                config_file,
+                &format!(
+                    "probing the Node.js version needed to evaluate {config_file} exceeded {} ms - {action}",
+                    PROBE_TIMEOUT.as_millis()
+                ),
+            )
+        } else {
+            e
+        }
+    });
+    let (status, stdout, _stderr, _truncated) = probe?;
     if !status.success() {
         return Err(invalid_code(
             "OF_CONFIG_LOADER_FAILED",
@@ -1494,7 +1513,7 @@ fn load_wrangler_ts_project_config_inner(
     }
     let script = wrangler_config_loader_script()?;
     let node = cf_node_bin()?;
-    let node_version = ensure_wrangler_node_runtime(&node, config_file)?;
+    let node_version = ensure_wrangler_node_runtime(&node, project_dir, config_file)?;
     let mut cmd = std::process::Command::new(&node);
     if !node_type_stripping_default(node_version) {
         cmd.arg("--experimental-strip-types");
@@ -6481,6 +6500,46 @@ console.log("after the payload");
             "unexpected error: {msg}"
         );
         assert!(msg.contains(CF_NODE_ENV), "unexpected error: {msg}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn wrangler_config_node_probe_uses_the_project_working_directory() {
+        use std::os::unix::fs::PermissionsExt;
+        let _lock = cf_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("src.js"), "export default {}").unwrap();
+        fs::write(dir.path().join(".probe-in-project"), "").unwrap();
+        fs::write(
+            dir.path().join("wrangler.config.ts"),
+            r#"const cfg: Record<string, unknown> = { name: "cwd-probe", main: "./src.js", compatibility_date: "2025-01-01", no_bundle: true };
+export default cfg;
+"#,
+        )
+        .unwrap();
+        let node = dir.path().join("cwd-shim-node");
+        fs::write(
+            &node,
+            r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  if [ -f .probe-in-project ]; then
+    echo v24.22.1
+  else
+    echo v20.11.0
+  fi
+  exit 0
+fi
+printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"2025-01-01","no_bundle":true}}'
+"#,
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&node).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&node, perms).unwrap();
+        let _node = EnvVarGuard::set(CF_NODE_ENV, node.to_str().unwrap());
+
+        let (meta, _) = load_worker_meta(dir.path()).unwrap();
+        assert_eq!(meta.name, "cwd-probe");
     }
 
     #[cfg(unix)]

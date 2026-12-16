@@ -177,7 +177,7 @@ These are not tied to one binding.
   `wrangler.config.ts` / `.js` format is evaluated through the
   version-matched helper embedded in `of` by a restricted Node child in
   the default `node` mode; Node >= 22.6 is required and no companion
-  script is installed. `--config-sandbox=worker`
+  script needs to be installed. `--config-sandbox=worker`
   optionally moves `cloudflare.config.*` evaluation into a workerd dynamic
   worker (no host FS, no network, 5 s wall-clock deadline) with the same
   `RawConfig`; `node` remains the default. Worker mode cannot evaluate
@@ -233,8 +233,9 @@ Runtime failures visible at ingress carry platform codes documented in
   `.js` with `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation
   instead of silently using the default Node loader.
 - 2026-12-16: the `wrangler.config.ts` / `.js` helper is embedded in
-  `of` and checked at runtime, so fresh installs and upgrades evaluate
-  programmatic wrangler configs without a checkout or companion script.
+  `of` and its Node runtime is checked, so fresh installs and upgrades
+  evaluate programmatic wrangler configs without a checkout or companion
+  script.
 - 2026-11-28: `node:fs` documented and verified end-to-end
   ([node-fs.md](node-fs.md)). The runtime support was already present
   but undocumented and untested — and NOT on by default in practice:

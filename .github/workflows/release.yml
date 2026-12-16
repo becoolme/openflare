@@ -301,6 +301,20 @@ jobs:
           grep -q "install Node.js" "$smoke/missing-node.out"
           grep -q "OF_NODE_BIN" "$smoke/missing-node.out"
 
+          # Also cover the plain fresh-install failure mode: no override and
+          # no `node` anywhere on PATH. The binary is invoked by absolute
+          # path, so only the config evaluator can be missing.
+          mkdir -p "$smoke/no-node-path"
+          if (
+            cd "$smoke/project-ts" || exit 1
+            PATH="$smoke/no-node-path" "$smoke/prefix/of" check . >"$smoke/no-node.out" 2>&1
+          ); then
+            echo "missing PATH node unexpectedly accepted" >&2
+            exit 1
+          fi
+          grep -q "install Node" "$smoke/no-node.out"
+          grep -q "OF_NODE_BIN" "$smoke/no-node.out"
+
           # Static configuration is the control: it never starts the Node
           # loader. Neither a bad override nor a failing `node` first in PATH
           # may affect it.
