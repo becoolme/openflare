@@ -95,6 +95,12 @@ struct Retry {
     failures: u32,
 }
 
+struct WorkItem {
+    key: Key,
+    pod: String,
+    entry: AlarmEntry,
+}
+
 /// Production wake transport (`POST {pod}/v1/do-alarm/wake`).
 pub struct HttpAlarmWake {
     client: Client,
@@ -222,33 +228,20 @@ impl AlarmWaker {
         self
     }
 
-    /// One wake pass. `assignments` decides which pod owns the tenant.
-    pub async fn tick(
+    /// Phase 1 (synchronous, so no lock guard crosses an await): classify due
+    /// entries into cooling / unassigned / sendable, capped at `max_per_tick`
+    /// sends. Start after the previous tick's cursor and wrap around the
+    /// sorted due list so a long-lived prefix of due entries cannot consume
+    /// every tick.
+    fn select_work(
         &self,
         assignments: &BTreeMap<String, PodAssignment>,
-        transport: &dyn AlarmWakeTransport,
+        due: &[AlarmEntry],
         now: Instant,
-        now_ms: u64,
-    ) -> WakeSummary {
-        let due = self.index.due(now_ms);
-        let mut summary = WakeSummary {
-            due: due.len(),
-            ..Default::default()
-        };
-        crate::metrics::alarm_wake(due.len(), 0, 0, 0);
-        if due.is_empty() {
-            return summary;
-        }
-        // Phase 1 (sequential): classify due entries into cooling /
-        // unassigned / sendable, capped at `max_per_tick` sends. Start after
-        // the previous tick's cursor and wrap around the sorted due list so a
-        // long-lived prefix of due entries cannot consume every tick.
-        struct WorkItem {
-            key: Key,
-            pod: String,
-            entry: AlarmEntry,
-        }
+    ) -> (Vec<WorkItem>, usize, usize) {
         let mut work: Vec<WorkItem> = Vec::new();
+        let mut cooling_count = 0usize;
+        let mut unassigned_count = 0usize;
         let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
         let start = match cursor.as_ref() {
             Some(c) => {
@@ -281,12 +274,12 @@ impl AlarmWaker {
                 retry.get(&key).is_some_and(|r| r.next > now)
             };
             if cooling {
-                summary.cooling += 1;
+                cooling_count += 1;
                 continue;
             }
             let pod = pod_for(assignments, entry);
             let Some(pod) = pod else {
-                summary.unassigned += 1;
+                unassigned_count += 1;
                 let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
                 retry.insert(
                     key,
@@ -306,7 +299,29 @@ impl AlarmWaker {
         if let Some(last) = last_examined {
             *cursor = Some(last);
         }
-        drop(cursor);
+        (work, cooling_count, unassigned_count)
+    }
+
+    /// One wake pass. `assignments` decides which pod owns the tenant.
+    pub async fn tick(
+        &self,
+        assignments: &BTreeMap<String, PodAssignment>,
+        transport: &dyn AlarmWakeTransport,
+        now: Instant,
+        now_ms: u64,
+    ) -> WakeSummary {
+        let due = self.index.due(now_ms);
+        let mut summary = WakeSummary {
+            due: due.len(),
+            ..Default::default()
+        };
+        crate::metrics::alarm_wake(due.len(), 0, 0, 0);
+        if due.is_empty() {
+            return summary;
+        }
+        let (work, cooling, unassigned) = self.select_work(assignments, &due, now);
+        summary.cooling = cooling;
+        summary.unassigned = unassigned;
         summary.sent = work.len();
         // Phase 2 (bounded concurrency): dispatch with at most
         // `concurrency` requests in flight, so a pod that accepts TCP
