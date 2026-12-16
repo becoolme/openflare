@@ -25,7 +25,7 @@
 #     of-host:  cache_smoke cron_smoke d1_smoke preflight_smoke
 #                r2_smoke wfops_smoke workerd_entry_smoke workflows_smoke
 #     of-local: preflight
-#                config_sandbox (cloudflare.config worker sandbox matrix)
+#                config_sandbox (cloudflare/wrangler config worker sandbox matrix)
 #     of-config: logs_emit tail_worker_workerd
 #                workerd_schema (WORKERD_CAPNP, optional arg $2)
 #

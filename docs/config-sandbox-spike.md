@@ -1,32 +1,42 @@
-# `cloudflare.config.*` evaluation in a workerd sandbox
+# Programmatic config evaluation in a workerd sandbox
 
-Status: **opt-in implementation.** `of deploy` / `of check` accept
-`--config-sandbox=worker`; the default remains `node`, so existing
+Status: **opt-in implementation.** `of deploy` / `of check` / `of build`
+accept `--config-sandbox=worker` for both `cloudflare.config.*` and
+`wrangler.config.ts` / `.js`; the default remains `node`, so existing
 projects and scripts keep their current behaviour. The sandbox runs the
 config bundle in a workerd dynamic worker — no host filesystem, no
 outbound network — and keeps validation and `convertToWranglerConfig` on
-the trusted side.
+the trusted side. When Node mode evaluates an executable config, `of`
+prints a stderr warning naming the file and warning that project code can
+access files and the network under the invoking user; never run
+`of check` on untrusted pull requests in Node mode.
 
 Code:
 
 - `scripts/load-cloudflare-config-worker.mjs` — production driver
-  (bundle → dynamic worker → JSON → trusted zod/convert);
-- `scripts/load-cloudflare-config.mjs` — the Node loader (default path,
-  unchanged);
+  (bundle → dynamic worker → JSON → trusted zod/convert for
+  `cloudflare.config.*`, or raw wrangler object for `wrangler.config.*`);
+- `scripts/load-cloudflare-config.mjs` — the `cloudflare.config.*` Node
+  loader (default path, unchanged);
+- `scripts/load-wrangler-config.mjs` — the embedded `wrangler.config.*`
+  Node loader (default path; the CLI warns before running it);
 - `scripts/shims/cloudflare-config-public.mjs` — Workers-safe
   `@cloudflare/config` shim;
+- `scripts/shims/wrangler-config-public.mjs` — Workers-safe `wrangler`
+  `defineConfig` shim;
 - `of-local/src/project_cfg.rs` — sandbox selection, helper invocation,
-  deadline/error mapping;
-- `of-local/tests/config_sandbox.rs` and
+  deadline/error mapping, Node-mode warning;
+- `of-local/tests/config_sandbox.rs`,
+  `of-local/tests/config_sandbox_wrangler.rs` and
   `spike/config-sandbox/verify.mjs` — the test matrix.
 
 ## Why
 
 The Node path (`docs/wrangler-config.md`) is a *restricted child
-process*, not a sandbox: a `cloudflare.config.ts` is arbitrary Node code
-with the invoking user's filesystem, network and process rights. The
-worker sandbox removes those rights from the untrusted evaluation step
-without changing the resulting `RawConfig`.
+process*, not a sandbox: a `cloudflare.config.ts` or `wrangler.config.ts`
+is arbitrary Node code with the invoking user's filesystem, network and
+process rights. The worker sandbox removes those rights from the untrusted
+evaluation step without changing the resulting `RawConfig`.
 
 ## Chain
 
@@ -80,10 +90,12 @@ of check --config-sandbox=worker ./worker
 sets `isPreview`. Both flags are forwarded unchanged in either sandbox,
 including remote (`--url`) and `--dry-run` packing. `of.toml` and static
 wrangler files are read, never evaluated, so the flag does not affect them.
-`wrangler.config.ts` and `wrangler.config.js` are executable configuration;
-the worker sandbox cannot evaluate that format yet, so the command fails
-with `OF_CONFIG_UNSUPPORTED_FORMAT` before the Node loader is invoked. Use
-`--config-sandbox=node` for those projects.
+`wrangler.config.ts` and `wrangler.config.js` are executable configuration
+and use the same worker sandbox driver with `--format wrangler`: a
+default-exported object or async factory is evaluated in the dynamic worker
+(with a Workers-safe `wrangler` shim for `defineConfig`) and returned as
+wrangler-shaped JSON. `of check` on an untrusted pull request must use
+worker mode, never Node mode.
 
 ### Requirements and knobs
 
@@ -352,6 +364,9 @@ job instead of turning the suite into silent skips.
 
 ## Changelog
 
+- 2026-12-16: the sandbox driver evaluates `wrangler.config.ts` / `.js`
+  (`--format wrangler`) as well as `cloudflare.config.*`; Node mode emits
+  a stderr warning naming the file before executable config evaluation.
 - 2026-11-23: robustness coverage. Adds an
   `examples/standalone-config-ts` real project and asserts Node/worker
   parity on its RawConfig *and* normalized output; adds 10x repeat,

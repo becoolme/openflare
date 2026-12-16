@@ -1,6 +1,7 @@
-//! Regression coverage for `--config-sandbox=worker` with Wrangler's
-//! programmatic config format: the unsupported combination must fail before
-//! the Node configuration evaluator is invoked.
+//! Node-mode behavior for executable `wrangler.config.ts` / `.js` configs:
+//! explicit Node evaluation keeps working, and every Node evaluation emits
+//! the unsandboxed-execution warning naming the config file. Worker-sandbox
+//! isolation for this format is covered by `config_sandbox.rs`.
 
 use std::io::Write;
 use std::net::TcpListener;
@@ -16,29 +17,13 @@ struct Fixture {
     node_wrapper: PathBuf,
     bundler: PathBuf,
     loader_calls: PathBuf,
-    node_calls: PathBuf,
-}
-
-fn fixture(config_file: &str) -> Fixture {
-    fixture_with_build_script(config_file, true)
 }
 
 fn fixture_without_build_script(config_file: &str) -> Fixture {
-    fixture_with_build_script(config_file, false)
-}
-
-fn fixture_with_build_script(config_file: &str, with_build_script: bool) -> Fixture {
     let root = tempfile::tempdir().unwrap();
     let project = root.path().join("project");
     std::fs::create_dir_all(&project).unwrap();
     std::fs::write(project.join("src.js"), "export default {}\n").unwrap();
-    if with_build_script {
-        std::fs::write(
-            project.join("package.json"),
-            r#"{"scripts":{"build":"node -e \"console.log('build')\""}}"#,
-        )
-        .unwrap();
-    }
     std::fs::write(
         project.join(config_file),
         "export default { name: \"w\", main: \"./src.js\", compatibility_date: \"2025-01-01\" };\n",
@@ -60,22 +45,9 @@ fn fixture_with_build_script(config_file: &str, with_build_script: bool) -> Fixt
     .unwrap();
     assert!(loader.is_file(), "test double loader missing");
 
-    // Wrap Node as well as the loader script. The unsupported path must not
-    // even resolve or spawn the evaluator binary, regardless of which loader
-    // path a regression accidentally chooses.
-    let node_calls = root.path().join("node-calls");
+    // Wrap Node so a test can prove the Node loader path ran when it should.
     let node_wrapper = root.path().join("record-node");
-    std::fs::write(
-        &node_wrapper,
-        format!(
-            r#"#!/bin/sh
-printf 'called\n' >> {}
-exec node "$@"
-"#,
-            shell_quote(&node_calls)
-        ),
-    )
-    .unwrap();
+    std::fs::write(&node_wrapper, "#!/bin/sh\nexec node \"$@\"\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -83,8 +55,8 @@ exec node "$@"
     }
 
     // Validation normally shells out to the real bundler. That is outside
-    // this regression's scope, so the control tests use a protocol-shaped
-    // double which consumes the spec and returns the minimal entry module.
+    // this regression's scope, so these tests use a protocol-shaped double
+    // which consumes the spec and returns the minimal entry module.
     let bundler = root.path().join("record-bundler");
     std::fs::write(
         &bundler,
@@ -107,12 +79,7 @@ printf '%s\n' '{"ok":{"main_source":"export default {}","chunks":[],"externals":
         node_wrapper,
         bundler,
         loader_calls,
-        node_calls,
     }
-}
-
-fn shell_quote(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
 fn run_of(fixture: &Fixture, args: &[String]) -> Output {
@@ -126,41 +93,6 @@ fn run_of(fixture: &Fixture, args: &[String]) -> Output {
         .env_remove("OF_PROFILE")
         .output()
         .expect("spawn of")
-}
-
-fn assert_rejected_before_node(fixture: &Fixture, out: &Output, command: &str) {
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        !out.status.success(),
-        "{command} unexpectedly succeeded:\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("OF_CONFIG_UNSUPPORTED_FORMAT"),
-        "{command} did not fail with the unsupported-format error:\nstdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stderr.contains("--config-sandbox=node"),
-        "{command} error does not name the explicit Node escape hatch: {stderr}"
-    );
-    assert!(
-        !fixture.node_calls.exists() && !fixture.loader_calls.exists(),
-        "{command} invoked the Node configuration evaluator: node={:?} loader={:?}",
-        std::fs::read_to_string(&fixture.node_calls).unwrap_or_default(),
-        std::fs::read_to_string(&fixture.loader_calls).unwrap_or_default()
-    );
-}
-
-fn check_or_build(command: &str, config_file: &str) {
-    let fixture = fixture(config_file);
-    let project = fixture.project.to_string_lossy().into_owned();
-    let args = vec![
-        command.to_string(),
-        "--config-sandbox=worker".to_string(),
-        project,
-    ];
-    let out = run_of(&fixture, &args);
-    assert_rejected_before_node(&fixture, &out, command);
 }
 
 fn token_file(dir: &Path) -> PathBuf {
@@ -223,7 +155,39 @@ fn node_supports_programmatic_configs() -> bool {
         .unwrap_or(false)
 }
 
-fn assert_node_mode_invokes_loader(fixture: &Fixture, args: &[String], command: &str) {
+fn assert_node_warning(stderr: &str, config_file: &str) {
+    assert!(
+        stderr.contains("warning:"),
+        "missing executable-config warning: {stderr}"
+    );
+    assert!(
+        stderr.contains(config_file),
+        "warning does not name {config_file}: {stderr}"
+    );
+    assert!(
+        stderr.contains("executable configuration"),
+        "warning does not say the config is executable: {stderr}"
+    );
+    assert!(
+        stderr.contains("files and network"),
+        "warning does not mention files and network access: {stderr}"
+    );
+    assert!(
+        stderr.contains("invoking user"),
+        "warning does not mention the invoking user's privileges: {stderr}"
+    );
+    assert!(
+        stderr.contains("--config-sandbox=worker"),
+        "warning does not point at the sandboxed mode: {stderr}"
+    );
+}
+
+fn assert_node_mode_invokes_loader(
+    fixture: &Fixture,
+    args: &[String],
+    command: &str,
+    config_file: &str,
+) {
     let out = run_of(fixture, args);
     let stderr = String::from_utf8_lossy(&out.stderr);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -235,6 +199,7 @@ fn assert_node_mode_invokes_loader(fixture: &Fixture, args: &[String], command: 
         fixture.loader_calls.exists(),
         "{command} did not evaluate the programmatic config in explicit Node mode"
     );
+    assert_node_warning(&stderr, config_file);
 }
 
 #[test]
@@ -255,6 +220,7 @@ fn explicit_node_mode_still_evaluates_wrangler_programmatic_configs() {
                 check_fixture.project.to_string_lossy().into_owned(),
             ],
             "check",
+            config_file,
         );
 
         let build_fixture = fixture_without_build_script(config_file);
@@ -266,6 +232,7 @@ fn explicit_node_mode_still_evaluates_wrangler_programmatic_configs() {
                 build_fixture.project.to_string_lossy().into_owned(),
             ],
             "build",
+            config_file,
         );
 
         let deploy_fixture = fixture_without_build_script(config_file);
@@ -284,6 +251,7 @@ fn explicit_node_mode_still_evaluates_wrangler_programmatic_configs() {
                 deploy_fixture.project.to_string_lossy().into_owned(),
             ],
             "deploy",
+            config_file,
         );
         assert_eq!(
             hits.load(Ordering::Relaxed),
@@ -291,6 +259,37 @@ fn explicit_node_mode_still_evaluates_wrangler_programmatic_configs() {
             "deploy --dry-run unexpectedly reached the mock target"
         );
     }
+}
+
+#[test]
+fn node_mode_warning_is_emitted_for_cloudflare_programmatic_configs() {
+    if !node_supports_programmatic_configs() {
+        eprintln!("skipping cloudflare warning test: node is unavailable or too old");
+        return;
+    }
+    let fixture = fixture_without_build_script("cloudflare.config.ts");
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+        .args([
+            "check",
+            "--config-sandbox=node",
+            fixture.project.to_string_lossy().as_ref(),
+        ])
+        .current_dir(fixture.root.path())
+        .env("OF_CF_CONFIG_LOADER", &fixture.loader)
+        .env("OF_BUNDLER", &fixture.bundler)
+        .env("OF_NODE_BIN", &fixture.node_wrapper)
+        .env("HOME", fixture.root.path())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_WRANGLER_CONFIG_LOADER")
+        .output()
+        .expect("spawn of");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "cloudflare config check failed:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert_node_warning(&stderr, "cloudflare.config.ts");
 }
 
 #[test]
@@ -325,57 +324,5 @@ fn embedded_loader_works_when_tmpdir_is_relative() {
         cwd.join("relative-cache").is_dir(),
         "the relative TMPDIR cache was not created below the invocation directory"
     );
-}
-
-#[test]
-fn check_rejects_wrangler_programmatic_configs_before_node_in_worker_mode() {
-    for config_file in ["wrangler.config.ts", "wrangler.config.js"] {
-        check_or_build("check", config_file);
-    }
-}
-
-#[test]
-fn build_rejects_wrangler_programmatic_configs_before_node_in_worker_mode() {
-    for config_file in ["wrangler.config.ts", "wrangler.config.js"] {
-        check_or_build("build", config_file);
-
-        let fixture = fixture(config_file);
-        let output = fixture.root.path().join("artifact");
-        let args = vec![
-            "build".to_string(),
-            "--format".to_string(),
-            "openflare-artifact".to_string(),
-            "--output".to_string(),
-            output.to_string_lossy().into_owned(),
-            "--config-sandbox=worker".to_string(),
-            fixture.project.to_string_lossy().into_owned(),
-        ];
-        let out = run_of(&fixture, &args);
-        assert_rejected_before_node(&fixture, &out, "build --format openflare-artifact");
-    }
-}
-
-#[test]
-fn deploy_rejects_wrangler_programmatic_configs_before_node_in_worker_mode() {
-    for config_file in ["wrangler.config.ts", "wrangler.config.js"] {
-        let fixture = fixture(config_file);
-        let token = token_file(fixture.root.path());
-        let (url, hits) = mock_deploy_target();
-        let args = vec![
-            "deploy".to_string(),
-            "--url".to_string(),
-            url,
-            "--token-file".to_string(),
-            token.to_string_lossy().into_owned(),
-            "--config-sandbox=worker".to_string(),
-            fixture.project.to_string_lossy().into_owned(),
-        ];
-        let out = run_of(&fixture, &args);
-        assert_rejected_before_node(&fixture, &out, "deploy");
-        assert_eq!(
-            hits.load(Ordering::Relaxed),
-            0,
-            "deploy reached the mock target instead of failing during config discovery"
-        );
-    }
+    assert_node_warning(&stderr, "wrangler.config.ts");
 }
