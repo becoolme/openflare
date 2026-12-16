@@ -371,9 +371,17 @@ struct OpsData {
 }
 
 const MAX_OPS_PAGE_BYTES: usize = 2 * 1024 * 1024;
-/// Result JSON cap inside a single ACK — keeps the ACK body far under
-/// the control-plane bound.
+/// Result JSON cap inside a single legacy D1 ACK — keeps the ACK body far
+/// under the legacy control-plane bound.
 const MAX_RESULT_BYTES: usize = 192 * 1024;
+/// K2 ops use only the generic cell-op channel, whose ack body limit is
+/// 16 MiB. The 2 MiB result cap covers every legal single K2 record after
+/// the internal hex expansion (one 1,000,000-byte record becomes
+/// 2,000,000 hex characters before a small amount of JSON overhead only
+/// when headers are empty; the produce byte invariant makes headers trade
+/// against content). Multi-record batches are trimmed to this same budget
+/// by of-sql before a lease is written.
+const K2_RESULT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ACK_BODY_BYTES: usize = 1024 * 1024;
 /// Envelope overhead of one ack POST body (`{"acks":[...]}` is 11
 /// bytes) plus slack — subtracted from [`MAX_ACK_BODY_BYTES`] by the
@@ -658,8 +666,16 @@ impl D1OpsExecutor {
     /// body is streamed and cut at [`MAX_RESULT_BYTES`], never buffered
     /// in full (issue #661). Untyped bodies stay fail-closed.
     async fn read_engine_body(resp: reqwest::Response) -> Result<serde_json::Value, String> {
+        Self::read_engine_body_capped(resp, MAX_RESULT_BYTES).await
+    }
+
+    /// [`Self::read_engine_body`] with a caller-selected response cap.
+    async fn read_engine_body_capped(
+        resp: reqwest::Response,
+        cap: usize,
+    ) -> Result<serde_json::Value, String> {
         let status = resp.status();
-        let body = read_body_capped(resp, MAX_RESULT_BYTES).await?;
+        let body = read_body_capped(resp, cap).await?;
         if !status.is_success() {
             if let CappedBody::Complete(bytes) = &body {
                 if let Ok(typed) = serde_json::from_slice::<serde_json::Value>(bytes) {
@@ -714,7 +730,7 @@ impl D1OpsExecutor {
         .await
         .map_err(|_| "request timeout".to_string())?
         .map_err(|e| format!("transport: {e}"))?;
-        Self::read_engine_body(resp).await
+        Self::read_engine_body_capped(resp, K2_RESULT_BYTES).await
     }
 
     /// Generic-channel entry for `K2_OP` rows — payload
@@ -772,12 +788,24 @@ impl D1OpsExecutor {
             )
             .await
         {
-            Ok(v) => D1OpAck {
-                seq: op.seq,
-                status: "DONE",
-                result: Some(v),
-                error: None,
-            },
+            Ok(v) => {
+                if k2op == "consume" && v.get("truncated") == Some(&serde_json::json!(true)) {
+                    let bytes = v
+                        .get("bytes")
+                        .and_then(|b| b.as_u64())
+                        .map(|b| format!(" ({b} bytes)"))
+                        .unwrap_or_default();
+                    return fail_with(&format!(
+                        "OF_K2_TOO_LARGE: k2 consume response exceeded the cell transport budget{bytes}; retry with a smaller maxRecords and a fresh workerId, or ack/nack the leased batch named by the backend error"
+                    ));
+                }
+                D1OpAck {
+                    seq: op.seq,
+                    status: "DONE",
+                    result: Some(v),
+                    error: None,
+                }
+            }
             Err(e) => fail_with(&e),
         }
     }
@@ -2545,7 +2573,15 @@ mod tests {
                                     "batch": {
                                         "batchId": "b".repeat(32),
                                         "leasedUntilMs": 5,
-                                        "records": []
+                                        // Larger than the legacy 192 KiB D1
+                                        // result cap, but well inside the K2
+                                        // generic-channel budget.
+                                        "records": [{
+                                            "seq": 1,
+                                            "timestampMs": 4,
+                                            "content": "ab".repeat(105_000),
+                                            "headers": {}
+                                        }]
                                     }
                                 }))
                             }
@@ -2585,6 +2621,14 @@ mod tests {
         assert_eq!(ack.status, "DONE", "{:?}", ack.error);
         let result = ack.result.expect("done ack carries the cell result");
         assert_eq!(result["batch"]["batchId"], serde_json::json!("b".repeat(32)));
+        assert_eq!(
+            result["batch"]["records"][0]["content"]
+                .as_str()
+                .unwrap()
+                .len(),
+            210_000,
+            "a consume result over the legacy D1 cap must survive the K2 channel"
+        );
         {
             let seen = seen.lock().unwrap();
             assert_eq!(seen.len(), 1);
@@ -2597,6 +2641,138 @@ mod tests {
         assert_eq!(rejected.status, "FAILED");
         assert_eq!(rejected.error.as_deref(), Some("k2 op not allowed"));
         assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    fn exact_cap_consume_body() -> String {
+        for pad in 0..2usize {
+            let headers = if pad == 0 {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({ "k": "x".repeat(pad) })
+            };
+            let make = |content: String| {
+                serde_json::json!({
+                    "success": true,
+                    "batch": {
+                        "batchId": "b".repeat(32),
+                        "leasedUntilMs": 1_700_000_300_000i64,
+                        "records": [{
+                            "seq": 1,
+                            "timestampMs": 1_700_000_000_000i64,
+                            "content": content,
+                            "headers": headers,
+                        }]
+                    }
+                })
+                .to_string()
+            };
+            let fixed = make(String::new()).len();
+            let remaining = K2_RESULT_BYTES.saturating_sub(fixed);
+            if remaining % 2 == 0 {
+                let body = make("a".repeat(remaining));
+                assert_eq!(body.len(), K2_RESULT_BYTES);
+                return body;
+            }
+        }
+        panic!("no exact-cap consume body shape");
+    }
+
+    #[test]
+    fn k2_result_cap_matches_of_sql_consume_budget() {
+        assert_eq!(
+            K2_RESULT_BYTES,
+            of_sql::k2::CONSUME_RESPONSE_MAX_BYTES,
+            "of-sql trims consume batches to the exact cap this executor reads"
+        );
+    }
+
+    #[tokio::test]
+    async fn k2_consume_exact_cap_reply_is_done_and_ack_budgeted() {
+        let body = exact_cap_consume_body();
+        let app = axum::Router::new().fallback(move || {
+            let body = body.clone();
+            async move {
+                (
+                    [(axum::http::header::CONTENT_TYPE, "application/json")],
+                    body,
+                )
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&base, &dir, 2);
+        let op = crate::execset::CellOp {
+            id: "op-k2-exact".into(),
+            seq: 13,
+            kind: "K2_OP".into(),
+            worker_id: String::new(),
+            resource_key: "a".repeat(32),
+            payload: serde_json::json!({
+                "op": "consume",
+                "args": {"subscriptionId": "c".repeat(32), "workerId": "w1", "maxRecords": 1}
+            }),
+            tenant_id: Some("team-1".into()),
+            expires_at: None,
+        };
+        let ack = exec.execute_k2_cell(&op).await;
+        assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+        let result = ack.result.as_ref().expect("exact-cap result");
+        assert!(result["batch"]["batchId"].is_string());
+
+        let cell_ack = crate::execset::CellOpAck {
+            seq: ack.seq,
+            status: ack.status,
+            result: ack.result,
+            error: ack.error,
+        };
+        let acks = [cell_ack];
+        let ranges = crate::wfops::ack_batches(&acks, crate::wfops::CELL_OPS_ACK_BATCH_BYTES);
+        assert_eq!(ranges, vec![0..1]);
+        let posted = serde_json::json!({ "acks": acks }).to_string();
+        assert!(posted.len() <= crate::wfops::CELL_OPS_ACK_BATCH_BYTES);
+        server.abort();
+    }
+
+    /// Issue #1096: even if an engine ever emits an unreadable consume body,
+    /// the cell must fail the op with a typed error instead of acking the
+    /// truncation marker as a successful empty batch.
+    #[tokio::test]
+    async fn k2_consume_oversized_engine_reply_fails_closed() {
+        let (base, server) = declared_length_engine(K2_RESULT_BYTES + 1).await;
+        let dir = tempfile::tempdir().unwrap();
+        let exec = exec_at(&base, &dir, 2);
+        let op = crate::execset::CellOp {
+            id: "op-k2-large".into(),
+            seq: 12,
+            kind: "K2_OP".into(),
+            worker_id: String::new(),
+            resource_key: "a".repeat(32),
+            payload: serde_json::json!({
+                "op": "consume",
+                "args": {"subscriptionId": "c".repeat(32), "workerId": "w1", "maxRecords": 5}
+            }),
+            tenant_id: Some("team-1".into()),
+            expires_at: None,
+        };
+        let ack = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            exec.execute_k2_cell(&op),
+        )
+        .await
+        .expect("oversized K2 consume reply must be refused without reading the body");
+        assert_eq!(ack.status, "FAILED");
+        let error = ack.error.as_deref().unwrap_or("");
+        assert!(
+            error.starts_with("OF_K2_TOO_LARGE: "),
+            "unexpected error: {error}"
+        );
+        assert!(error.contains("smaller maxRecords"), "{error}");
+        assert!(ack.result.is_none());
+        server.abort();
     }
 
     #[test]

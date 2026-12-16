@@ -1599,18 +1599,30 @@ fn k2_fail(
     e: &crate::k2::K2Error,
 ) -> Response {
     crate::metrics::query(op, outcome, started.elapsed().as_secs_f64());
+    let mut body = json!({
+        "success": false,
+        "error": e.to_string(),
+        "code": e.code(),
+        "retryable": e.retryable(),
+    });
+    if let crate::k2::K2Error::ConsumeTooLarge {
+        seq,
+        batch_id,
+        leased_until_ms,
+        encoded_bytes,
+        limit,
+    } = e
+    {
+        body["seq"] = json!(seq);
+        body["batchId"] = json!(batch_id);
+        body["leasedUntilMs"] = json!(leased_until_ms);
+        body["encodedBytes"] = json!(encoded_bytes);
+        body["transportLimitBytes"] = json!(limit);
+    }
     Response::builder()
         .status(e.status())
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            json!({
-                "success": false,
-                "error": e.to_string(),
-                "code": e.code(),
-                "retryable": e.retryable(),
-            })
-            .to_string(),
-        ))
+        .body(Body::from(body.to_string()))
         .unwrap()
 }
 
@@ -1661,16 +1673,6 @@ fn k2_parse_headers(v: Option<&serde_json::Value>) -> Result<String, crate::k2::
         }
         _ => Err(K2Error::InvalidInput("headers must be an object".into())),
     }
-}
-
-fn k2_record_json(r: &crate::k2::ConsumedRecord) -> serde_json::Value {
-    json!({
-        "seq": r.seq,
-        "timestampMs": r.timestamp_ms,
-        "content": hex::encode(&r.content),
-        "headers": serde_json::from_str::<serde_json::Value>(&r.headers)
-            .unwrap_or_else(|_| json!({})),
-    })
 }
 
 async fn k2_drop_handler(
@@ -1860,15 +1862,7 @@ async fn k2_handler(State(state): State<AppState>, request: axum::extract::Reque
                     .unwrap_or(100);
                 let max = u32::try_from(max).unwrap_or(u32::MAX);
                 let batch = backend.consume(&stream, &sub_id, &worker_id, max).await?;
-                let records: Vec<_> = batch.records.iter().map(k2_record_json).collect();
-                Ok(json!({
-                    "success": true,
-                    "batch": {
-                        "batchId": batch.batch_id,
-                        "leasedUntilMs": batch.leased_until_ms,
-                        "records": records,
-                    }
-                }))
+                Ok(crate::k2::consume_response_json(&batch))
             }
             "ack" => {
                 let sub_id = need_str("subscriptionId")?;
