@@ -11,6 +11,16 @@ function linuxRunner(target) {
   return match[1];
 }
 
+function jobBlock(name) {
+  const marker = `  ${name}:\n`;
+  const start = workflow.indexOf(`\n${marker}`);
+  assert.notEqual(start, -1, `release workflow is missing the ${name} job`);
+  const bodyStart = start + 1;
+  const afterMarker = bodyStart + marker.length;
+  const next = workflow.slice(afterMarker).search(/\n  [a-zA-Z0-9_-]+:\n/);
+  return next === -1 ? workflow.slice(bodyStart) : workflow.slice(bodyStart, afterMarker + next);
+}
+
 test("linux release legs keep the glibc-compatible Ubuntu baseline", () => {
   // The release binaries dynamically link glibc. Building either GNU/Linux
   // leg on Ubuntu 24.04 makes it fail to start on Debian 12 and Ubuntu
@@ -59,4 +69,59 @@ test("release smoke tests programmatic and static configs with the installed art
   const beforeSmoke = workflow.slice(0, smokeStart);
   assert.match(beforeSmoke, /actions\/setup-node@[0-9a-f]{40} # v5\.0\.0/);
   assert.match(beforeSmoke, /node-version: "24\.22\.1"/);
+});
+
+test("release gates on a recent green conformance run before building", () => {
+  const gate = jobBlock("conformance-gate");
+  const build = jobBlock("build");
+  const release = jobBlock("release");
+
+  assert.match(workflow, /workflow_dispatch:[\s\S]*conformance_override_reason:/);
+  assert.match(build, /\n    needs: conformance-gate\n/);
+  assert.match(release, /\n    needs: \[build, conformance-gate\]\n/);
+  assert.match(gate, /\n      contents: read\n/);
+  assert.match(gate, /\n      actions: read\n/);
+  assert.match(gate, /node scripts\/check-conformance-gate\.mjs/);
+  assert.match(gate, /--workflow conformance\.yml/);
+  assert.match(gate, /CONFORMANCE_MAX_AGE_DAYS: "14"/);
+  assert.match(
+    gate,
+    /CONFORMANCE_OVERRIDE_REASON: \$\{\{ inputs\.conformance_override_reason \}\}/,
+  );
+  const runScript = gate.slice(gate.indexOf("        run: |"));
+  assert.ok(
+    !runScript.includes("${{ inputs."),
+    "workflow_dispatch inputs must reach the gate through env, never shell interpolation",
+  );
+  for (const output of [
+    "status",
+    "run_url",
+    "run_id",
+    "run_sha",
+    "run_branch",
+    "run_completed_at",
+    "override_reason",
+  ]) {
+    assert.match(gate, new RegExp(`\\n      ${output}: \\$\\{\\{ steps\\.gate\\.outputs\\.${output} \\}\\}`));
+  }
+});
+
+test("release manifest and notes cite the conformance gate result", () => {
+  const release = jobBlock("release");
+  assert.match(
+    release,
+    /CONFORMANCE_STATUS: \$\{\{ needs\.conformance-gate\.outputs\.status \}\}/,
+  );
+  assert.match(
+    release,
+    /CONFORMANCE_RUN_URL: \$\{\{ needs\.conformance-gate\.outputs\.run_url \}\}/,
+  );
+  assert.match(
+    release,
+    /CONFORMANCE_OVERRIDE_REASON: \$\{\{ needs\.conformance-gate\.outputs\.override_reason \}\}/,
+  );
+  assert.match(release, /conformance,/);
+  assert.match(release, /Conformance: green run/);
+  assert.match(release, /Conformance: recent green default-branch run/);
+  assert.match(release, /Conformance gate: OVERRIDDEN/);
 });

@@ -5,8 +5,10 @@ name: Binding conformance
 # unit tests; this is the release gate that actually exercises KV / R2 /
 # D1 / DO / queues / cron / cache through the facade + provider.
 #
-# Manual dispatch is the supported way to produce the report for a
-# release: attach the `conformance-report` artifact to the release notes.
+# Release gate: release.yml requires a green run of this workflow for the
+# release commit or a recent default-branch run before it builds or
+# publishes anything. Manual dispatch is the supported way to produce that
+# run on demand; the run carries the `conformance-report` artifact.
 
 on:
   schedule:

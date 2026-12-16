@@ -897,29 +897,39 @@ impl SqliteK2Backend {
                 .map_err(EngineError::Sqlite)?;
             if let Some((batch_id, leased_until)) = held {
                 let records = read_batch(tx, &sub, &batch_id)?;
-                let renewed_until = now + lease_ms;
-                let encoded_bytes =
-                    consume_response_wire_len(batch_id.len(), renewed_until, &records);
-                if encoded_bytes <= CONSUME_RESPONSE_MAX_BYTES {
-                    tx.execute(
-                        "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE sub_id=?2 AND batch_id=?3",
-                        params![renewed_until, sub, batch_id],
-                    )
-                    .map_err(EngineError::Sqlite)?;
-                    return Ok(ConsumeSelection::Batch(ConsumeBatch {
-                        batch_id: Some(batch_id),
-                        leased_until_ms: Some(renewed_until),
-                        records,
-                    }));
+                if !records.is_empty() {
+                    let renewed_until = now + lease_ms;
+                    let encoded_bytes =
+                        consume_response_wire_len(batch_id.len(), renewed_until, &records);
+                    if encoded_bytes <= CONSUME_RESPONSE_MAX_BYTES {
+                        tx.execute(
+                            "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE sub_id=?2 AND batch_id=?3",
+                            params![renewed_until, sub, batch_id],
+                        )
+                        .map_err(EngineError::Sqlite)?;
+                        return Ok(ConsumeSelection::Batch(ConsumeBatch {
+                            batch_id: Some(batch_id),
+                            leased_until_ms: Some(renewed_until),
+                            records,
+                        }));
+                    }
+                    if records.len() == 1 {
+                        return Ok(ConsumeSelection::Oversized {
+                            batch_id,
+                            leased_until_ms: leased_until,
+                            seq: records[0].seq,
+                            encoded_bytes,
+                        });
+                    }
                 }
-                if records.len() == 1 {
-                    return Ok(ConsumeSelection::Oversized {
-                        batch_id,
-                        leased_until_ms: leased_until,
-                        seq: records[0].seq,
-                        encoded_bytes,
-                    });
-                }
+
+                // Release the held batch whole and fall through to ordinary
+                // selection. Either it is an oversized multi-record batch, or
+                // the replay is empty: read_batch joins coverage to records, so
+                // an empty replay means no coverage row in this batch has a
+                // surviving record. A TTL sweep can remove those records while
+                // the lease is still live; renewing the lease here would pin
+                // the holder to an empty batch and hide newer records.
                 tx.execute(
                     "DELETE FROM _of_k2_dlv WHERE sub_id=?1 AND batch_id=?2",
                     params![sub, batch_id],
