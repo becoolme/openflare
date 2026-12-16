@@ -2530,12 +2530,7 @@ fn generated_resource_name(worker: &str, binding: &str) -> String {
 /// resources whose names are scoped by team, so the digest also covers the
 /// cell and team to keep two tenants deploying the same worker/binding pair
 /// from deriving the same bucket name.
-fn scoped_generated_resource_name(
-    worker: &str,
-    binding: &str,
-    cell: &str,
-    team: &str,
-) -> String {
+fn scoped_generated_resource_name(worker: &str, binding: &str, cell: &str, team: &str) -> String {
     generated_resource_name_with_scope(worker, binding, Some((cell, team)))
 }
 
@@ -2552,13 +2547,16 @@ fn generated_resource_name_with_scope(
     let mut hasher = sha2::Sha256::new();
     hasher.update((worker.len() as u64).to_be_bytes());
     hasher.update(worker.as_bytes());
-    hasher.update(binding.as_bytes());
     if let Some((cell, team)) = scope {
         hasher.update(b"of-r2-team-scope");
+        hasher.update((binding.len() as u64).to_be_bytes());
+        hasher.update(binding.as_bytes());
         hasher.update((cell.len() as u64).to_be_bytes());
         hasher.update(cell.as_bytes());
         hasher.update((team.len() as u64).to_be_bytes());
         hasher.update(team.as_bytes());
+    } else {
+        hasher.update(binding.as_bytes());
     }
     let digest = hex::encode(hasher.finalize());
     let suffix = &digest[..SUFFIX_LEN];
@@ -3787,17 +3785,18 @@ pub async fn plan_plane_bindings(
                     plan.record_reused(format!("R2 bucket '{bound}'"));
                     PlannedResourceRef::Resolved(bound.clone())
                 } else {
-                    let existing = if resource_id_exists(list, "buckets", "bucket_name", &auto.generated)? {
+                    let existing = if resource_id_exists(
+                        list,
+                        "buckets",
+                        "bucket_name",
+                        &auto.generated,
+                    )? {
                         Some(auto.generated.clone())
+                    } else if let Some(prior) = auto.prior_generated.as_deref() {
+                        resource_id_exists(list, "buckets", "bucket_name", prior)?
+                            .then(|| prior.to_string())
                     } else {
-                        match auto.prior_generated.as_deref() {
-                            Some(prior)
-                                if resource_id_exists(list, "buckets", "bucket_name", prior)? =>
-                            {
-                                Some(prior.to_string())
-                            }
-                            _ => None,
-                        }
+                        None
                     };
                     if let Some(existing) = existing {
                         plan.record_reused(format!("R2 bucket '{existing}'"));
@@ -7161,6 +7160,7 @@ mod tests {
     #[test]
     fn scoped_generated_resource_name_is_team_and_cell_scoped() {
         let scoped = scoped_generated_resource_name("api", "BUCKET", "cell-a", "team-a");
+        assert_eq!(scoped, "api-bucket--dcbe2753552bce77");
         assert_eq!(
             scoped,
             scoped_generated_resource_name("api", "BUCKET", "cell-a", "team-a")
