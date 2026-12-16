@@ -9850,6 +9850,8 @@ mod tests {
     }
 
     fn assert_mock_auth_url(auth_url: &reqwest::Url, expected_id: &str) -> String {
+        assert_eq!(auth_url.path(), "/cli-auth");
+        assert!(auth_url.fragment().is_none());
         let mut keys: Vec<String> = auth_url
             .query_pairs()
             .map(|(key, _)| key.into_owned())
@@ -9858,7 +9860,23 @@ mod tests {
         assert_eq!(keys, ["id", "state"]);
         let query: std::collections::HashMap<_, _> = auth_url.query_pairs().into_owned().collect();
         assert_eq!(query["id"], expected_id);
+        assert_base64url(&query["state"], 32);
         query["state"].clone()
+    }
+
+    async fn send_browser_callback(port: u16, state: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let request = format!(
+            "GET /callback?state={state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n"
+        );
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
     }
 
     /// Drive the real browser-login state machine: capture the console URL
@@ -9868,8 +9886,6 @@ mod tests {
         plane_url: &str,
         state: MockBrowserPlaneState,
     ) -> (Result<String, String>, reqwest::Url) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
         let args = argv(&["--console-url", plane_url]);
         let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel();
         let completed = state.completed_registrations.clone();
@@ -9893,16 +9909,13 @@ mod tests {
                 )
             };
             let callback_state = assert_mock_auth_url(&auth_url, &expected_id);
-            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
-                .await
-                .unwrap();
-            let request = format!(
-                "GET /callback?state={callback_state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n"
+            let wrong_state = send_browser_callback(port, "wrong-state").await;
+            assert!(
+                wrong_state.contains("Sign-in not completed"),
+                "forged state was not rejected: {wrong_state}"
             );
-            socket.write_all(request.as_bytes()).await.unwrap();
-            let mut response = Vec::new();
-            socket.read_to_end(&mut response).await.unwrap();
-            assert!(String::from_utf8_lossy(&response).contains("200 OK"));
+            let response = send_browser_callback(port, &callback_state).await;
+            assert!(response.contains("200 OK"), "{response}");
             auth_url
         };
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
