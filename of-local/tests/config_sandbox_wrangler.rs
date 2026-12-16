@@ -294,6 +294,40 @@ fn explicit_node_mode_still_evaluates_wrangler_programmatic_configs() {
 }
 
 #[test]
+fn embedded_loader_works_when_tmpdir_is_relative() {
+    if !node_supports_programmatic_configs() {
+        eprintln!("skipping relative TMPDIR embedded-loader test: node is unavailable or too old");
+        return;
+    }
+    let fixture = fixture_without_build_script("wrangler.config.ts");
+    let cwd = fixture.root.path().join("cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+        .arg("check")
+        .arg("--config-sandbox=node")
+        .arg(&fixture.project)
+        .current_dir(&cwd)
+        .env("TMPDIR", "relative-cache")
+        .env("OF_BUNDLER", &fixture.bundler)
+        .env("HOME", fixture.root.path())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_WRANGLER_CONFIG_LOADER")
+        .env_remove("OF_NODE_BIN")
+        .output()
+        .expect("spawn of");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "embedded loader must remain absolute when TMPDIR is relative:\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        cwd.join("relative-cache").is_dir(),
+        "the relative TMPDIR cache was not created below the invocation directory"
+    );
+}
+
+#[test]
 fn check_rejects_wrangler_programmatic_configs_before_node_in_worker_mode() {
     for config_file in ["wrangler.config.ts", "wrangler.config.js"] {
         check_or_build("check", config_file);

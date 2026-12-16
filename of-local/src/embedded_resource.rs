@@ -40,7 +40,13 @@ pub(crate) fn materialize(
     };
     #[cfg(not(unix))]
     let uid = 0u32;
-    let dir = std::env::temp_dir().join(format!("openflare-{uid}"));
+    // The materialized path is handed to helper processes after their working
+    // directory is changed. A relative TMPDIR must be pinned against this
+    // process's cwd now; returning it unchanged would make the helper resolve
+    // the cache again below its own project directory.
+    let temp_dir = std::path::absolute(std::env::temp_dir())
+        .map_err(|e| format!("cannot resolve the embedded-resource temporary directory: {e}"))?;
+    let dir = temp_dir.join(format!("openflare-{uid}"));
     of_securefs::ensure_private_dir(&dir)
         .map_err(|e| format!("cannot create a private embedded-resource cache: {e}"))?;
 

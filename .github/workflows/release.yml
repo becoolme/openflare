@@ -112,10 +112,10 @@ jobs:
           /usr/bin/arch -x86_64 /usr/bin/true
 
       # Exercise the artifact through the same installer a fresh install
-      # uses. The checkout's helper script is then moved away and no loader
-      # override is set. TypeScript and JavaScript programmatic configs must
-      # both check and build; TOML is the static control and must not depend
-      # on Node at all.
+      # uses. The checkout's helper script and in-repo bundler build tree are
+      # then moved away and no loader override is set. TypeScript and
+      # JavaScript programmatic configs must both check and build; TOML is
+      # the static control and must not depend on Node at all.
       - name: Smoke test installed artifact
         run: |
           set -euo pipefail
@@ -136,10 +136,12 @@ jobs:
             OF_PREFIX="$smoke/prefix" \
             sh scripts/install-of.sh "$OF_RELEASE_TAG" >/dev/null
           test -x "$smoke/prefix/of"
-          mv scripts/load-wrangler-config.mjs "$smoke/checkout-loader.mjs"
-          restore_loader() {
+          restore_checkout() {
             if [ -f "$smoke/checkout-loader.mjs" ]; then
               mv "$smoke/checkout-loader.mjs" scripts/load-wrangler-config.mjs
+            fi
+            if [ -d of-bundler/target.artifact-smoke ] && [ ! -e of-bundler/target ]; then
+              mv of-bundler/target.artifact-smoke of-bundler/target
             fi
           }
           server_pid=""
@@ -149,8 +151,13 @@ jobs:
               wait "$server_pid" 2>/dev/null || true
             fi
           }
-          trap 'stop_release_server; restore_loader' EXIT
+          trap 'stop_release_server; restore_checkout' EXIT
+          mv scripts/load-wrangler-config.mjs "$smoke/checkout-loader.mjs"
+          test -d of-bundler/target
+          test ! -e of-bundler/target.artifact-smoke
+          mv of-bundler/target of-bundler/target.artifact-smoke
           test ! -e scripts/load-wrangler-config.mjs
+          test ! -e of-bundler/target
           unset OF_WRANGLER_CONFIG_LOADER OF_NODE_BIN
 
           write_entry() {
@@ -331,7 +338,7 @@ jobs:
             PATH="$smoke/failing-node-bin:$PATH" OF_NODE_BIN="$smoke/missing-node" \
               "$smoke/prefix/of" build . >/dev/null
           )
-          restore_loader
+          restore_checkout
 
       - name: Checksums
         run: |

@@ -31,7 +31,9 @@ test("release smoke tests programmatic and static configs with the installed art
     "wrangler.config.js",
     "wrangler.toml",
     "checkout-loader.mjs",
+    "of-bundler/target.artifact-smoke",
     "test ! -e scripts/load-wrangler-config.mjs",
+    "test ! -e of-bundler/target",
     "unset OF_WRANGLER_CONFIG_LOADER OF_NODE_BIN",
     "upgrade \"$OF_RELEASE_TAG\" --force",
     "$smoke/upgrade-prefix/of",
@@ -52,6 +54,9 @@ test("release smoke tests programmatic and static configs with the installed art
     2,
     "static-config control must keep the bad PATH/OF_NODE_BIN assignments on the check and build commands",
   );
-  assert.match(workflow, /actions\/setup-node@[0-9a-f]{40} # v5\.0\.0/);
-  assert.match(workflow, /node-version: "24\.22\.1"/);
+  const smokeStart = workflow.indexOf("      - name: Smoke test installed artifact");
+  assert.notEqual(smokeStart, -1, "release workflow is missing the installed-artifact smoke step");
+  const beforeSmoke = workflow.slice(0, smokeStart);
+  assert.match(beforeSmoke, /actions\/setup-node@[0-9a-f]{40} # v5\.0\.0/);
+  assert.match(beforeSmoke, /node-version: "24\.22\.1"/);
 });
