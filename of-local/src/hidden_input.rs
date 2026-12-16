@@ -336,6 +336,12 @@ fn propagate_signal(sig: libc::c_int) {
 fn read_line_interruptibly(fd: RawFd, guard: &InterruptGuard) -> LineRead {
     let mut bytes = Vec::new();
     loop {
+        // Check the signal flag before blocking again: a termination signal
+        // caught after an interrupted poll must not lose its wakeup if the
+        // async-signal-safe pipe write could not be delivered.
+        if let Some(sig) = guard.received_signal() {
+            return LineRead::Interrupted(sig);
+        }
         let mut pollfds = [
             libc::pollfd {
                 fd,
