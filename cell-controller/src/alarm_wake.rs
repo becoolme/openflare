@@ -69,6 +69,27 @@ pub struct WakeSummary {
 
 type Key = (String, String, String, String, u64);
 
+/// Position in the sorted due-entry order used to resume the scan on the next
+/// tick, so persistent due entries cannot consume every slot forever.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct CursorKey {
+    at_ms: u64,
+    tenant_id: String,
+    worker_id: String,
+    class_key: String,
+    object_id: String,
+}
+
+fn cursor_key(entry: &AlarmEntry) -> CursorKey {
+    CursorKey {
+        at_ms: entry.at_ms,
+        tenant_id: entry.tenant_id.clone(),
+        worker_id: entry.worker_id.clone(),
+        class_key: entry.class_key.clone(),
+        object_id: entry.object_id.clone(),
+    }
+}
+
 struct Retry {
     next: Instant,
     failures: u32,
@@ -167,6 +188,10 @@ pub struct AlarmWaker {
     max_per_tick: usize,
     concurrency: usize,
     retry: Mutex<BTreeMap<Key, Retry>>,
+    /// Last due entry examined by the previous tick. The next tick starts
+    /// after it and wraps at the end of the sorted due list, rotating the
+    /// per-tick send budget across all due entries.
+    cursor: Mutex<Option<CursorKey>>,
 }
 
 impl AlarmWaker {
@@ -177,6 +202,7 @@ impl AlarmWaker {
             max_per_tick: DEFAULT_MAX_PER_TICK,
             concurrency: DEFAULT_CONCURRENCY,
             retry: Mutex::new(BTreeMap::new()),
+            cursor: Mutex::new(None),
         }
     }
 
@@ -214,17 +240,35 @@ impl AlarmWaker {
             return summary;
         }
         // Phase 1 (sequential): classify due entries into cooling /
-        // unassigned / sendable, capped at `max_per_tick` sends.
+        // unassigned / sendable, capped at `max_per_tick` sends. Start after
+        // the previous tick's cursor and wrap around the sorted due list so a
+        // long-lived prefix of due entries cannot consume every tick.
         struct WorkItem {
             key: Key,
             pod: String,
             entry: AlarmEntry,
         }
         let mut work: Vec<WorkItem> = Vec::new();
-        for entry in due {
+        let mut cursor = self.cursor.lock().unwrap_or_else(|e| e.into_inner());
+        let start = match cursor.as_ref() {
+            Some(c) => {
+                let idx = due.partition_point(|e| cursor_key(e) <= *c);
+                if idx == due.len() {
+                    0
+                } else {
+                    idx
+                }
+            }
+            None => 0,
+        };
+        let len = due.len();
+        let mut last_examined: Option<CursorKey> = None;
+        for offset in 0..len {
             if work.len() >= self.max_per_tick {
                 break;
             }
+            let entry = &due[(start + offset) % len];
+            last_examined = Some(cursor_key(entry));
             let key: Key = (
                 entry.tenant_id.clone(),
                 entry.worker_id.clone(),
@@ -240,7 +284,7 @@ impl AlarmWaker {
                 summary.cooling += 1;
                 continue;
             }
-            let pod = pod_for(assignments, &entry);
+            let pod = pod_for(assignments, entry);
             let Some(pod) = pod else {
                 summary.unassigned += 1;
                 let mut retry = self.retry.lock().unwrap_or_else(|e| e.into_inner());
@@ -253,8 +297,16 @@ impl AlarmWaker {
                 );
                 continue;
             };
-            work.push(WorkItem { key, pod, entry });
+            work.push(WorkItem {
+                key,
+                pod,
+                entry: entry.clone(),
+            });
         }
+        if let Some(last) = last_examined {
+            *cursor = Some(last);
+        }
+        drop(cursor);
         summary.sent = work.len();
         // Phase 2 (bounded concurrency): dispatch with at most
         // `concurrency` requests in flight, so a pod that accepts TCP
@@ -588,6 +640,254 @@ mod tests {
             .await;
         assert_eq!((s.due, s.sent), (0, 0));
         server.await.unwrap();
+    }
+
+    fn assignment(pod_id: &str, tenant_id: &str, worker_id: &str) -> (String, PodAssignment) {
+        (
+            pod_id.to_string(),
+            PodAssignment {
+                pod_id: pod_id.to_string(),
+                revision: 1,
+                payload_digest: "a".repeat(64),
+                envelope_digest: String::new(),
+                generated_at: String::new(),
+                workers: vec![AssignedWorker {
+                    tenant_id: tenant_id.to_string(),
+                    worker_id: worker_id.to_string(),
+                }],
+            },
+        )
+    }
+
+    #[tokio::test]
+    async fn persistent_due_entries_do_not_starve_later_tenants() {
+        let index = Arc::new(AlarmIndex::open(None));
+        let class_a = AlarmClass {
+            tenant_id: "tenant-a".into(),
+            worker_id: "tenant-a:api".into(),
+            class_key: "a".repeat(64),
+        };
+        let observations_a: Vec<AlarmObservation> = (1..=384u64)
+            .map(|ms| AlarmObservation {
+                object_id: format!("a-{ms:04}"),
+                at_ms: Some(ms),
+                known: true,
+            })
+            .collect();
+        index.observe_class(&class_a, &observations_a, 0).unwrap();
+        let class_b = AlarmClass {
+            tenant_id: "tenant-b".into(),
+            worker_id: "tenant-b:api".into(),
+            class_key: "b".repeat(64),
+        };
+        index
+            .observe_class(
+                &class_b,
+                &[AlarmObservation {
+                    object_id: "b-0000".into(),
+                    at_ms: Some(500),
+                    known: true,
+                }],
+                0,
+            )
+            .unwrap();
+        let assigns = BTreeMap::from([
+            assignment("pod-a", "tenant-a", "tenant-a:api"),
+            assignment("pod-b", "tenant-b", "tenant-b:api"),
+        ]);
+
+        #[derive(Default)]
+        struct Recorder {
+            calls: std::sync::Mutex<Vec<(String, String)>>,
+        }
+        #[async_trait]
+        impl AlarmWakeTransport for Recorder {
+            async fn wake(&self, _pod: &str, entry: &AlarmEntry) -> Result<(), AlarmWakeError> {
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((entry.tenant_id.clone(), entry.object_id.clone()));
+                Ok(())
+            }
+        }
+        let transport = Recorder::default();
+        let waker = AlarmWaker::new(index.clone());
+        let mut now = Instant::now();
+        let mut now_ms = 1000u64;
+        let mut first_b_tick = None;
+        for tick in 1..=120u64 {
+            let summary = waker.tick(&assigns, &transport, now, now_ms).await;
+            assert!(summary.sent <= DEFAULT_MAX_PER_TICK);
+            let calls = transport.calls.lock().unwrap();
+            if first_b_tick.is_none() && calls.iter().any(|(tenant, _)| tenant == "tenant-b") {
+                first_b_tick = Some(tick);
+            }
+            drop(calls);
+            now += Duration::from_secs(5);
+            now_ms += 5000;
+        }
+        assert!(
+            first_b_tick.is_some_and(|tick| tick <= 8),
+            "later tenant was starved: first wake at tick {first_b_tick:?}"
+        );
+        let calls = transport.calls.lock().unwrap();
+        assert!(calls.iter().any(|(tenant, _)| tenant == "tenant-a"));
+        assert!(
+            calls
+                .iter()
+                .filter(|(tenant, _)| tenant == "tenant-b")
+                .count()
+                > 1
+        );
+    }
+
+    #[tokio::test]
+    async fn rotating_cursor_tracks_changing_index_and_removed_entries() {
+        let index = Arc::new(AlarmIndex::open(None));
+        let cls = class();
+        index
+            .observe_class(
+                &cls,
+                &[
+                    AlarmObservation {
+                        object_id: "obj-a".into(),
+                        at_ms: Some(100),
+                        known: true,
+                    },
+                    AlarmObservation {
+                        object_id: "obj-b".into(),
+                        at_ms: Some(200),
+                        known: true,
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+        let waker = AlarmWaker::new(index.clone())
+            .with_cooldown(Duration::from_secs(30))
+            .with_max_per_tick(1);
+        #[derive(Default)]
+        struct Recorder {
+            calls: std::sync::Mutex<Vec<String>>,
+        }
+        #[async_trait]
+        impl AlarmWakeTransport for Recorder {
+            async fn wake(&self, _pod: &str, entry: &AlarmEntry) -> Result<(), AlarmWakeError> {
+                self.calls.lock().unwrap().push(entry.object_id.clone());
+                Ok(())
+            }
+        }
+        let t = Recorder::default();
+        let now = Instant::now();
+        let s = waker.tick(&assignments(), &t, now, 1000).await;
+        assert_eq!((s.due, s.sent, s.ok), (2, 1, 1));
+        assert_eq!(index.snapshot().len(), 2);
+        assert_eq!(*t.calls.lock().unwrap(), vec!["obj-a"]);
+
+        // Authoritative refresh removes the entry the cursor points at and
+        // inserts a new earlier due entry.
+        index
+            .observe_class(
+                &cls,
+                &[
+                    AlarmObservation {
+                        object_id: "obj-c".into(),
+                        at_ms: Some(50),
+                        known: true,
+                    },
+                    AlarmObservation {
+                        object_id: "obj-b".into(),
+                        at_ms: Some(200),
+                        known: true,
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+        let s = waker.tick(&assignments(), &t, now, 1000).await;
+        assert_eq!((s.due, s.sent, s.ok), (2, 1, 1));
+        assert_eq!(index.snapshot().len(), 2);
+        assert_eq!(*t.calls.lock().unwrap(), vec!["obj-a", "obj-b"]);
+
+        // After wrapping past the removed cursor the new earlier entry is
+        // still woken; nothing pending is dropped.
+        let s = waker
+            .tick(&assignments(), &t, now + Duration::from_secs(31), 1000)
+            .await;
+        assert_eq!(s.sent, 1);
+        assert_eq!(*t.calls.lock().unwrap(), vec!["obj-a", "obj-b", "obj-c"]);
+    }
+
+    #[tokio::test]
+    async fn failed_refresh_keeps_pending_entries_wakeable() {
+        let index = Arc::new(AlarmIndex::open(None));
+        let cls = class();
+        index
+            .observe_class(
+                &cls,
+                &[
+                    AlarmObservation {
+                        object_id: "obj-a".into(),
+                        at_ms: Some(100),
+                        known: true,
+                    },
+                    AlarmObservation {
+                        object_id: "obj-b".into(),
+                        at_ms: Some(200),
+                        known: true,
+                    },
+                ],
+                0,
+            )
+            .unwrap();
+        index.mark_unknown(&cls, 150).unwrap();
+        let waker = AlarmWaker::new(index.clone())
+            .with_cooldown(Duration::from_secs(1))
+            .with_max_per_tick(1);
+        let t = Mock {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        };
+        let now = Instant::now();
+        let s = waker.tick(&assignments(), &t, now, 1000).await;
+        assert_eq!((s.sent, s.ok), (1, 1));
+        let s = waker
+            .tick(&assignments(), &t, now + Duration::from_secs(2), 1000)
+            .await;
+        assert_eq!((s.sent, s.ok), (1, 1));
+        assert_eq!(index.snapshot().len(), 2);
+        assert_eq!(t.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn rotation_preserves_per_tick_cap_and_cooldown() {
+        let index = Arc::new(AlarmIndex::open(None));
+        let cls = class();
+        let observations: Vec<AlarmObservation> = (0..5u64)
+            .map(|i| AlarmObservation {
+                object_id: format!("obj-{i}"),
+                at_ms: Some(100 + i),
+                known: true,
+            })
+            .collect();
+        index.observe_class(&cls, &observations, 0).unwrap();
+        let waker = AlarmWaker::new(index.clone())
+            .with_cooldown(Duration::from_secs(30))
+            .with_max_per_tick(2);
+        let t = Mock {
+            calls: AtomicUsize::new(0),
+            fail: false,
+        };
+        let now = Instant::now();
+        let s1 = waker.tick(&assignments(), &t, now, 1000).await;
+        let s2 = waker.tick(&assignments(), &t, now, 1000).await;
+        let s3 = waker.tick(&assignments(), &t, now, 1000).await;
+        assert_eq!((s1.sent, s2.sent, s3.sent), (2, 2, 1));
+        assert_eq!(t.calls.load(Ordering::SeqCst), 5);
+        // All entries remain due but their cooldown still suppresses wakes.
+        let s4 = waker.tick(&assignments(), &t, now, 1000).await;
+        assert_eq!((s4.due, s4.sent, s4.cooling), (5, 0, 5));
+        assert_eq!(t.calls.load(Ordering::SeqCst), 5);
     }
 
     #[tokio::test]
