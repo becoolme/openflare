@@ -782,18 +782,37 @@ impl SqliteK2Backend {
                 .optional()
                 .map_err(EngineError::Sqlite)?;
             if let Some((batch_id, _)) = held {
-                let until = now + lease_ms;
+                let records = read_batch(tx, &sub, &batch_id)?;
+                if !records.is_empty() {
+                    let until = now + lease_ms;
+                    tx.execute(
+                        "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE sub_id=?2 AND batch_id=?3",
+                        params![until, sub, batch_id],
+                    )
+                    .map_err(EngineError::Sqlite)?;
+                    return Ok(ConsumeBatch {
+                        batch_id: Some(batch_id),
+                        leased_until_ms: Some(until),
+                        records,
+                    });
+                }
+
+                // read_batch joins coverage to records, so an empty replay means
+                // no coverage row in this batch has a surviving record. A TTL
+                // sweep can remove those records while the lease is still live;
+                // renewing the lease here would pin the holder to an empty batch
+                // and hide newer records. Release the dead coverage and lease in
+                // this transaction, then fall through to ordinary selection.
                 tx.execute(
-                    "UPDATE _of_k2_leases SET leased_until_ms=?1 WHERE sub_id=?2 AND batch_id=?3",
-                    params![until, sub, batch_id],
+                    "DELETE FROM _of_k2_dlv WHERE sub_id=?1 AND batch_id=?2",
+                    params![sub, batch_id],
                 )
                 .map_err(EngineError::Sqlite)?;
-                let records = read_batch(tx, &sub, &batch_id)?;
-                return Ok(ConsumeBatch {
-                    batch_id: Some(batch_id),
-                    leased_until_ms: Some(until),
-                    records,
-                });
+                tx.execute(
+                    "DELETE FROM _of_k2_leases WHERE sub_id=?1 AND batch_id=?2",
+                    params![sub, batch_id],
+                )
+                .map_err(EngineError::Sqlite)?;
             }
 
             let live: i64 = tx

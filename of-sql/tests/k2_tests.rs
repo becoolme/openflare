@@ -2,6 +2,7 @@
 //! subscription lifecycle, wire endpoint validation, drop/tombstone, and
 //! lease-expiry recovery — mirroring queue_tests.rs coverage.
 
+use of_sql::clock::Clock;
 use of_sql::engine::EngineRegistry;
 use of_sql::k2::{
     K2Error, K2Reaper, K2Record, SqliteK2Backend, StreamId, BATCH_MAX_RECORDS, LEASE_MS,
@@ -18,6 +19,28 @@ fn backend(tmp: &TempDir) -> (Arc<EngineRegistry>, SqliteK2Backend) {
     let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
     let be = SqliteK2Backend::new(reg.clone());
     (reg, be)
+}
+
+fn lease_count(tmp: &TempDir, stream: &StreamId, sub_id: &str) -> i64 {
+    let db_root = tmp.path().join("dbs");
+    let k2_root = of_sql::paths::k2_root_for(&db_root);
+    let leaf = of_sql::paths::derive_db_dir_readonly(&k2_root, stream.as_str())
+        .unwrap()
+        .expect("stream database directory");
+    let conn = rusqlite::Connection::open(leaf.join("db.sqlite")).unwrap();
+    conn.query_row(
+        "SELECT COUNT(*) FROM _of_k2_leases WHERE sub_id=?1",
+        rusqlite::params![sub_id],
+        |r| r.get(0),
+    )
+    .unwrap()
+}
+
+fn k2_record(content: &[u8]) -> K2Record {
+    K2Record {
+        content: content.to_vec(),
+        headers: "{}".into(),
+    }
 }
 
 async fn oneshot(
@@ -686,6 +709,134 @@ async fn retention_reap_removes_expired_records() {
 
     let (records, _coverage) = be.reap(&s).await.unwrap();
     assert_eq!(records, 1);
+}
+
+#[tokio::test]
+async fn reap_releases_empty_live_lease_and_holder_consumes_new_records() {
+    let tmp = TempDir::new().unwrap();
+    let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+    let clock = Arc::new(of_sql::clock::TestClock::new(0));
+    let be = SqliteK2Backend::new(reg.clone()).with_clock(clock.clone());
+    let s = sid();
+    be.configure(&s, "orders", of_sql::k2::RETENTION_MIN_MS)
+        .await
+        .unwrap();
+    be.produce(&s, &[k2_record(b"expired")]).await.unwrap();
+    let sub = be.create_subscription(&s, "c", "earliest").await.unwrap();
+
+    // Lease the record just before its retention expiry. The lease remains
+    // live when the next sweep deletes the record underneath it.
+    clock.set(of_sql::k2::RETENTION_MIN_MS as u64 - 1);
+    let leased = be.consume(&s, &sub.id, "w", 10).await.unwrap();
+    assert_eq!(leased.records.len(), 1);
+    let empty_batch = leased.batch_id.clone().unwrap();
+    clock.advance(2);
+    assert!((clock.now_ms() as i64) < leased.leased_until_ms.unwrap());
+
+    be.produce(&s, &[k2_record(b"new")]).await.unwrap();
+    let reaped = be.reap(&s).await.unwrap();
+    assert_eq!(reaped, (1, 1));
+
+    // The holder must not be pinned to a replay of zero records. Releasing
+    // the empty lease in the same consume transaction lets ordinary selection
+    // lease the newer record immediately.
+    let next = be.consume(&s, &sub.id, "w", 10).await.unwrap();
+    assert_eq!(next.records.len(), 1);
+    assert_eq!(next.records[0].content, b"new");
+    assert_ne!(next.batch_id.as_deref(), Some(empty_batch.as_str()));
+    assert!(matches!(
+        be.extend(&s, &sub.id, &empty_batch, "w").await,
+        Err(K2Error::LeaseLost)
+    ));
+}
+
+#[tokio::test]
+async fn reap_preserves_surviving_records_in_partially_expired_batch() {
+    let tmp = TempDir::new().unwrap();
+    let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+    let clock = Arc::new(of_sql::clock::TestClock::new(0));
+    let be = SqliteK2Backend::new(reg.clone()).with_clock(clock.clone());
+    let s = sid();
+    be.configure(&s, "orders", of_sql::k2::RETENTION_MIN_MS)
+        .await
+        .unwrap();
+    be.produce(&s, &[k2_record(b"old")]).await.unwrap();
+    clock.set(200_000);
+    be.produce(&s, &[k2_record(b"surviving")]).await.unwrap();
+    let sub = be.create_subscription(&s, "c", "earliest").await.unwrap();
+    let leased = be.consume(&s, &sub.id, "w", 10).await.unwrap();
+    assert_eq!(leased.records.len(), 2);
+    let batch_id = leased.batch_id.clone().unwrap();
+
+    // Keep the lease live by polling it, as a worker does while processing a
+    // batch. At 100 seconds past the first hour mark, the first record is past
+    // retention while the second is still inside it.
+    let target = 3_700_000;
+    while clock.now_ms() < target {
+        let step = (target - clock.now_ms()).min((LEASE_MS / 2) as u64);
+        clock.advance(step);
+        let replay = be.consume(&s, &sub.id, "w", 10).await.unwrap();
+        assert_eq!(replay.batch_id.as_deref(), Some(batch_id.as_str()));
+        assert_eq!(replay.records.len(), 2);
+    }
+
+    let reaped = be.reap(&s).await.unwrap();
+    assert_eq!(reaped, (1, 1));
+    let replay = be.consume(&s, &sub.id, "w", 10).await.unwrap();
+    assert_eq!(replay.batch_id.as_deref(), Some(batch_id.as_str()));
+    assert_eq!(replay.records.len(), 1);
+    assert_eq!(replay.records[0].content, b"surviving");
+}
+
+#[tokio::test]
+async fn empty_reaped_leases_release_per_subscription_without_accumulating() {
+    let tmp = TempDir::new().unwrap();
+    let reg = Arc::new(EngineRegistry::new(tmp.path().join("dbs")));
+    let clock = Arc::new(of_sql::clock::TestClock::new(0));
+    let be = SqliteK2Backend::new(reg.clone()).with_clock(clock.clone());
+    let s = sid();
+    be.configure(&s, "orders", of_sql::k2::RETENTION_MIN_MS)
+        .await
+        .unwrap();
+    be.produce(&s, &[k2_record(b"expired")]).await.unwrap();
+    let sub_a = be.create_subscription(&s, "a", "earliest").await.unwrap();
+    let sub_b = be.create_subscription(&s, "b", "earliest").await.unwrap();
+
+    clock.set(of_sql::k2::RETENTION_MIN_MS as u64 - 1);
+    let leased_a = be.consume(&s, &sub_a.id, "wa", 10).await.unwrap();
+    let leased_b = be.consume(&s, &sub_b.id, "wb", 10).await.unwrap();
+    assert_eq!(lease_count(&tmp, &s, &sub_a.id), 1);
+    assert_eq!(lease_count(&tmp, &s, &sub_b.id), 1);
+    clock.advance(2);
+    assert!((clock.now_ms() as i64) < leased_a.leased_until_ms.unwrap());
+    assert!((clock.now_ms() as i64) < leased_b.leased_until_ms.unwrap());
+
+    let reaped = be.reap(&s).await.unwrap();
+    assert_eq!(reaped, (1, 2));
+
+    // With no pending records, repeated holder polls return the empty
+    // no-batch response and leave no lease rows behind in either subscription.
+    for _ in 0..3 {
+        let a = be.consume(&s, &sub_a.id, "wa", 10).await.unwrap();
+        assert!(a.batch_id.is_none());
+        assert!(a.records.is_empty());
+        let b = be.consume(&s, &sub_b.id, "wb", 10).await.unwrap();
+        assert!(b.batch_id.is_none());
+        assert!(b.records.is_empty());
+    }
+    assert_eq!(lease_count(&tmp, &s, &sub_a.id), 0);
+    assert_eq!(lease_count(&tmp, &s, &sub_b.id), 0);
+
+    // Coverage remains subscription-scoped after the cleanup: both holders can
+    // independently lease a record produced after the reap.
+    be.produce(&s, &[k2_record(b"new")]).await.unwrap();
+    let a = be.consume(&s, &sub_a.id, "wa", 10).await.unwrap();
+    let b = be.consume(&s, &sub_b.id, "wb", 10).await.unwrap();
+    assert_eq!(a.records.len(), 1);
+    assert_eq!(a.records[0].content, b"new");
+    assert_eq!(b.records.len(), 1);
+    assert_eq!(b.records[0].content, b"new");
+    assert_ne!(a.batch_id, b.batch_id);
 }
 
 // Issue #625: no scheduler used to call `reap`, so expired records stayed on
