@@ -6578,6 +6578,12 @@ impl Actor {
     /// runs — `workerd test` BINDS declared sockets, so the probe uses
     /// the isolated variant (same dir ⇒ same embeds) and never
     /// collides with the live generation's `unix:` sockets.
+    ///
+    /// The check child runs as the tenant uid under isolation (same as
+    /// the live launch), so the scratch disk dirs and the twin config
+    /// get the same ownership handoff as the assembled generation dir
+    /// (already chowned by assemble, before this runs); the
+    /// secret-bearing twin lands 0600 via the shared atomic writer.
     fn preflight_prep(spec: &TenantLaunchSpec) -> Result<PathBuf, String> {
         let text =
             std::fs::read_to_string(&spec.config_path).map_err(|e| format!("config read: {e}"))?;
@@ -6586,8 +6592,31 @@ impl Actor {
         let twin = spec.work_dir.join("config.preflight.capnp");
         let isolated = of_config::check::isolated_variant(&text, &scratch)
             .map_err(|e| format!("preflight config: {e}"))?;
-        std::fs::write(&twin, isolated).map_err(|e| format!("preflight config: {e}"))?;
+        crate::assemble::chown_gen_dir(&scratch, spec.isolation)
+            .map_err(|e| format!("preflight dir: {e}"))?;
+        if let Ok(entries) = std::fs::read_dir(&scratch) {
+            for e in entries.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    crate::assemble::chown_gen_dir(&e.path(), spec.isolation)
+                        .map_err(|e| format!("preflight dir: {e}"))?;
+                }
+            }
+        }
+        of_securefs::atomic_write_ephemeral(&twin, isolated.as_bytes(), 0o600)
+            .map_err(|e| format!("preflight config: {e}"))?;
+        crate::assemble::chown_isolated(&twin, spec.isolation)
+            .map_err(|e| format!("preflight config: {e}"))?;
         Ok(twin)
+    }
+
+    /// Whether the host runs with per-tenant isolation (the
+    /// assembler's policy) — the preflight fails closed when it does
+    /// and a spec carries no tenant identity.
+    fn isolation_required(&self) -> bool {
+        self.deps
+            .assembler
+            .as_ref()
+            .is_some_and(|a| a.isolation_required())
     }
 
     /// MIG-9: run the bounded config preflight OFF the actor thread
@@ -6642,7 +6671,9 @@ impl Actor {
             .env
             .values()
             .map(|v| v.expose().to_string())
+            .chain(attempt.base_env.values().cloned())
             .collect();
+        let isolation = preflight_isolation(&attempt, self.isolation_required());
         let timeout = self.preflight_timeout;
         self.preflight = Some(PreflightCtx {
             seq,
@@ -6663,6 +6694,7 @@ impl Actor {
                     &external_addrs,
                     &extra_args,
                     needles.into_iter(),
+                    &isolation,
                     timeout,
                     cancel_in_check,
                 )
@@ -10021,6 +10053,7 @@ fn preflight_workerd<I: Iterator<Item = String>>(
         external_addrs,
         extra_args,
         &needles.collect::<Vec<_>>(),
+        &of_config::check::CheckIsolation::default(),
         timeout,
     )
 }
@@ -10029,7 +10062,8 @@ fn preflight_workerd<I: Iterator<Item = String>>(
 /// spawn_blocking task — identical check, plus the actor's cancel
 /// flag. When it flips (stop/supersede), the check group-kills and
 /// reaps the child inside one wait tick; `CheckKind::Cancelled` is
-/// never a config verdict.
+/// never a config verdict. `isolation` carries the live launch's
+/// tenant identity + environment allowlist.
 #[allow(clippy::too_many_arguments)]
 fn preflight_workerd_cancellable<I: Iterator<Item = String>>(
     binary: &Path,
@@ -10037,6 +10071,7 @@ fn preflight_workerd_cancellable<I: Iterator<Item = String>>(
     external_addrs: &[of_config::ExternalAddr],
     extra_args: &[String],
     needles: I,
+    isolation: &of_config::check::CheckIsolation,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), of_config::check::CheckFailure> {
@@ -10046,9 +10081,36 @@ fn preflight_workerd_cancellable<I: Iterator<Item = String>>(
         external_addrs,
         extra_args,
         &needles.collect::<Vec<_>>(),
+        isolation,
         timeout,
         cancel,
     )
+}
+
+/// The check child's isolation for `spec` — exactly what the live
+/// launcher applies: the spec's tenant identity and its environment
+/// allowlist (`base_env` + `env`). `required` is the host's isolation
+/// policy: with it on, a spec without an identity fails the check
+/// closed instead of running it with host credentials.
+fn preflight_isolation(
+    spec: &TenantLaunchSpec,
+    required: bool,
+) -> of_config::check::CheckIsolation {
+    of_config::check::CheckIsolation {
+        required,
+        identity: spec.isolation,
+        env: Some(
+            spec.base_env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .chain(
+                    spec.env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.expose().to_string())),
+                )
+                .collect(),
+        ),
+    }
 }
 
 async fn launch_one(
@@ -10760,6 +10822,13 @@ pub trait TenantAssembler: Send + Sync {
     /// tenant assembly — default no-op so non-isolating assemblers
     /// need no state.
     fn sync_desired_tenants(&self, _tenant_ids: &[String]) {}
+
+    /// Whether this assembler runs tenants under per-tenant uid/gid
+    /// isolation. The launch preflight fails closed when it does and a
+    /// spec carries no identity. Default: no isolation policy.
+    fn isolation_required(&self) -> bool {
+        false
+    }
 
     /// Render + materialize one generation for `tenant`.
     fn assemble(
@@ -13291,6 +13360,68 @@ mod tests {
             PREFLIGHT_TEST_TIMEOUT,
         )
         .expect_err("silent non-zero exit must not pass as 'no tests'");
+    }
+
+    /// The preflight child gets the live launch's identity and
+    /// environment allowlist (`base_env` + `env`), nothing else.
+    #[test]
+    fn preflight_isolation_mirrors_the_launch_spec() {
+        let dir = tmpdir("pf-iso-spec");
+        let mut spec = test_spec(&dir);
+        spec.base_env.insert("PATH".into(), "/usr/bin:/bin".into());
+        spec.env.insert(
+            "OF_SECRET_X".into(),
+            of_config::SecretValue::new("sv".to_string()),
+        );
+        spec.isolation = Some(crate::spec::TenantIsolation {
+            uid: 4242,
+            gid: 4242,
+        });
+        let iso = preflight_isolation(&spec, true);
+        assert!(iso.required);
+        assert_eq!(iso.identity, spec.isolation);
+        let env = iso.env.expect("env is always an explicit allowlist");
+        assert!(env.contains(&("PATH".into(), "/usr/bin:/bin".into())));
+        assert!(env.contains(&("OF_SECRET_X".into(), "sv".into())));
+        assert_eq!(env.len(), 2, "{env:?}");
+    }
+
+    /// Fail closed: a host running with isolation whose spec carries no
+    /// tenant identity never runs the check with host credentials.
+    #[test]
+    fn preflight_fails_closed_when_isolation_lacks_identity() {
+        let dir = tmpdir("pf-iso-closed");
+        let cfg = dir.join("config.capnp");
+        std::fs::write(&cfg, b"(services = [])").unwrap();
+        let bin = fake_workerd(&dir, "No tests found!", 1);
+        let mut spec = test_spec(&dir);
+        spec.base_env.insert("PATH".into(), "/usr/bin:/bin".into());
+        assert!(spec.isolation.is_none());
+        let err = preflight_workerd_cancellable(
+            &bin,
+            &cfg,
+            &[],
+            &[],
+            std::iter::empty(),
+            &preflight_isolation(&spec, true),
+            PREFLIGHT_TEST_TIMEOUT,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect_err("isolation required without identity must reject");
+        assert_eq!(err.kind, of_config::check::CheckKind::Rejected, "{err:?}");
+        assert!(err.detail.contains("no tenant identity"), "{err:?}");
+        // Same spec on a non-isolating host: the check runs and passes.
+        preflight_workerd_cancellable(
+            &bin,
+            &cfg,
+            &[],
+            &[],
+            std::iter::empty(),
+            &preflight_isolation(&spec, false),
+            PREFLIGHT_TEST_TIMEOUT,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("no isolation policy: the check runs");
     }
 
     #[test]
