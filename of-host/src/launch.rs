@@ -597,19 +597,39 @@ async fn spawn_on_resident_thread(
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "workerd spawner response lost"))?
 }
 
+/// Long enough for a SIGKILLed child to become reaped in every normal
+/// case; a kernel-uninterruptible process must not wedge the one spawner
+/// thread (and with it every later tenant launch) forever.
+const UNCLAIMED_CHILD_REAP_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Kill and reap a successfully spawned child whose response receiver has
 /// already gone away. `process_group(0)` runs before exec, and a fork/exec
 /// spawn with pre-exec hooks only returns success after exec or reports the
-/// child-side error, so the process group already exists here. `try_wait`
-/// reaps the leader directly; dropping the tokio handle alone would only
-/// arrange best-effort orphan collection.
+/// child-side error, so the process group already exists here. The explicit
+/// leader kill is a backstop if child code moves itself out of that group
+/// during the tiny exec-to-cleanup window; it is not the `kill_on_drop`
+/// fallback. `try_wait` reaps the leader directly. If even SIGKILL cannot
+/// complete inside the bound, dropping the tokio handle leaves it to the
+/// orphan collector rather than blocking every later launch forever.
 fn kill_reap_unclaimed_child(mut child: Child) {
-    if let Some(pid) = child.id() {
+    let pid = child.id();
+    if let Some(pid) = pid {
         signal_process_group(pid, libc::SIGKILL);
     }
+    let _ = child.start_kill();
+    let deadline = std::time::Instant::now() + UNCLAIMED_CHILD_REAP_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(_)) | Err(_) => return,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                if let Some(pid) = pid {
+                    tracing::warn!(
+                        pid,
+                        "cancelled workerd spawn did not reap within 10s; continuing in the orphan collector"
+                    );
+                }
+                return;
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(1)),
         }
     }
@@ -844,7 +864,7 @@ mod launch_security_tests {
         let launch = tokio::spawn(async move { launcher.launch(&spec).await });
 
         let mut entered = false;
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if gate.snapshot().entered {
                 entered = true;
                 break;
@@ -862,7 +882,7 @@ mod launch_security_tests {
         gate.release();
 
         let mut finished = false;
-        for _ in 0..200 {
+        for _ in 0..1000 {
             if gate.snapshot().finished {
                 finished = true;
                 break;
@@ -871,6 +891,17 @@ mod launch_security_tests {
         }
         assert!(finished, "spawner did not finish the cancelled launch");
         let state = gate.snapshot();
+        struct KillGroupOnDrop(Option<u32>);
+        impl Drop for KillGroupOnDrop {
+            fn drop(&mut self) {
+                if let Some(pid) = self.0 {
+                    signal_process_group(pid, libc::SIGKILL);
+                }
+            }
+        }
+        // A regression must not leave the 3600-second sleeper behind
+        // when an assertion fails.
+        let mut kill_group_on_drop = KillGroupOnDrop(state.child_pid);
         assert_eq!(
             state.fd_open_after_release,
             Some(true),
@@ -890,6 +921,7 @@ mod launch_security_tests {
             !pid_alive(pid),
             "abandoned child {pid} must be killed and reaped"
         );
+        kill_group_on_drop.0 = None;
     }
 
     #[tokio::test]
