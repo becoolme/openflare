@@ -62,7 +62,30 @@ const hyperdrives = new Map()
 const pgTenants = new Map()
 const k2Streams = new Map()
 const k2Ops = new Map()
+const k2Subscriptions = new Map()
 let k2StreamCreates = 0
+let k2SubscriptionCreates = 0
+let k2BatchCreates = 0
+let k2OpCreates = 0
+let k2Return202 = false
+const k2hex = (n) => n.toString(16).padStart(32, '0')
+const k2key = (streamId, subscriptionId) => `${streamId}:${subscriptionId}`
+const k2batchWire = (batch, hexContent) => ({
+  batchId: batch?.batchId ?? null,
+  leasedUntilMs: batch?.leasedUntilMs ?? null,
+  records: (batch?.records ?? []).map((record) => ({
+    ...record,
+    content: hexContent ? record.content : Buffer.from(record.content, 'hex').toString('base64'),
+  })),
+})
+const k2finish = (res, result, inline, status = 200) => {
+  if (k2Return202) {
+    const opId = `k2-op-${++k2OpCreates}`
+    k2Ops.set(opId, { id: opId, kind: 'K2_OP', status: 'DONE', result, error: null })
+    return json(res, 202, { opId, channel: 'cell', statusUrl: `/api/v1/cells/local/ops/${opId}` })
+  }
+  return json(res, status, inline)
+}
 let d1Creates = 0
 let queueCreates = 0
 const hyperdriveCredentialPuts = []
@@ -797,6 +820,104 @@ const server = http.createServer((req, res) => {
         k2Streams.delete(streamId)
         return json(res, 202, { opId, seq: 1, channel: 'cell', status: 'PURGE_PENDING' })
       }
+      if (parts[7] === 'subscriptions' && !parts[8]) {
+        if (req.method === 'POST') {
+          const existing = [...k2Subscriptions.values()].find((x) => x.streamId === streamId && x.subscription.name === b.name)
+          if (existing) {
+            if (existing.subscription.startAt !== b.startAt) return json(res, 422, 'K2 subscription name exists with different startAt', 'OF_K2_CONFLICT')
+            return k2finish(res, { success: true, subscription: existing.subscription }, { subscription: existing.subscription }, 201)
+          }
+          const subscription = {
+            id: k2hex(++k2SubscriptionCreates),
+            name: b.name,
+            startAt: b.startAt,
+            createdMs: 1766000000000 + k2SubscriptionCreates,
+          }
+          k2Subscriptions.set(k2key(streamId, subscription.id), {
+            streamId,
+            subscription,
+            pending: true,
+            leases: new Map(),
+          })
+          return k2finish(res, { success: true, subscription }, { subscription }, 201)
+        }
+        if (req.method === 'GET') {
+          const subscriptions = [...k2Subscriptions.values()]
+            .filter((x) => x.streamId === streamId)
+            .map((x) => x.subscription)
+          return k2finish(res, { success: true, subscriptions }, { subscriptions })
+        }
+      }
+      if (parts[7] === 'subscriptions' && parts[8]) {
+        const subscriptionId = decodeURIComponent(parts[8])
+        const state = k2Subscriptions.get(k2key(streamId, subscriptionId))
+        if (!parts[9] && req.method === 'DELETE') {
+          const deleted = state != null
+          if (deleted) k2Subscriptions.delete(k2key(streamId, subscriptionId))
+          if (!k2Return202 && !deleted) return json(res, 404, 'K2 subscription not found', 'OF_K2_SUBSCRIPTION_NOT_FOUND')
+          return k2finish(res, { success: true, deleted }, { deleted: true })
+        }
+        if (!state) {
+          const failure = { success: false, error: 'k2 not found', code: 'OF_K2_NOT_FOUND' }
+          if (!k2Return202) return json(res, 404, 'k2 not found', 'OF_K2_NOT_FOUND')
+          return k2finish(res, failure, null)
+        }
+        if (parts[9] === 'consume' && req.method === 'POST') {
+          let lease = state.leases.get(b.workerId)
+          if (!lease && state.pending) {
+            lease = {
+              batch: {
+                batchId: k2hex(0x1000 + ++k2BatchCreates),
+                leasedUntilMs: 1766000300000,
+                records: [{ seq: 1, timestampMs: 1766000000000, content: '68656c6c6f', headers: { kind: 'e2e' } }],
+              },
+            }
+            state.pending = false
+            state.leases.set(b.workerId, lease)
+          }
+          const batch = lease?.batch ?? null
+          const rawBatch = k2batchWire(batch, true)
+          return k2finish(res, { success: true, batch: rawBatch }, k2batchWire(batch, false))
+        }
+        if (parts[9] === 'batches' && parts[10] && parts[11] && req.method === 'POST') {
+          const batchId = decodeURIComponent(parts[10])
+          const action = parts[11]
+          if (batchId === 'f'.repeat(32)) {
+            const failure = { success: false, error: 'k2 lease lost', code: 'OF_K2_LEASE_LOST' }
+            if (!k2Return202) return json(res, 409, 'k2 lease lost', 'OF_K2_LEASE_LOST')
+            return k2finish(res, failure, null)
+          }
+          if (action === 'ack') {
+            for (const [worker, lease] of state.leases) {
+              if (lease.batch.batchId === batchId) state.leases.delete(worker)
+            }
+            return k2finish(res, { success: true }, { batchId, acked: true })
+          }
+          if (action === 'nack') {
+            for (const [worker, lease] of state.leases) {
+              if (lease.batch.batchId === batchId) {
+                state.leases.delete(worker)
+                state.pending = true
+              }
+            }
+            return k2finish(res, { success: true }, { batchId, released: true })
+          }
+          if (action === 'extend') {
+            return k2finish(res, { success: true, leasedUntilMs: 1766000300000 }, { leasedUntilMs: 1766000300000 })
+          }
+        }
+      }
+      if (parts[7] === 'config') {
+        if (req.method === 'GET') {
+          const config = { name: stream.name, retentionSeconds: stream.retentionSeconds ?? 604800 }
+          return k2finish(res, { success: true, config }, { config })
+        }
+        if (req.method === 'PUT') {
+          stream.retentionSeconds = b.retentionSeconds
+          const config = { name: stream.name, retentionSeconds: b.retentionSeconds }
+          return k2finish(res, { success: true }, { config })
+        }
+      }
       if (parts[7] === 'binding' && req.method === 'GET') {
         return json(res, 200, {
           binding: { type: 'K2', resourceId: streamId, permissionRead: true, permissionWrite: true },
@@ -1436,6 +1557,13 @@ const spawnOf = (args, input = '', cwd, extraEnv = {}) => new Promise((resolve, 
     cliOutput.push(stdout, stderr)
     resolve({ status, stdout, stderr })
   })
+  // Most commands never read stdin. An immediate failure can therefore
+  // close the pipe before a secret-bearing invocation writes to
+  // it; the child result, not this transport race, is what the assertions
+  // need to judge.
+  child.stdin.on('error', (err) => {
+    if (err.code !== 'EPIPE') reject(err)
+  })
   child.stdin.end(input)
 })
 // Keep the contract fixtures focused on plane behaviour: destructive
@@ -1456,6 +1584,7 @@ const DESTRUCTIVE_PREFIXES = [
   'hostnames rm',
   'hyperdrive delete',
   'k2 delete',
+  'k2 unsubscribe',
   'kv bulk delete',
   'kv key delete',
   'kv namespace delete',
@@ -2883,6 +3012,113 @@ new_classes=["KvCounter"]
   assert.deepEqual(scratchK2Delete, { success: true, dropped: true })
   const recreatedK2 = JSON.parse(await run(['k2', 'create', 'scratch-stream', '--profile', 'e2e'])).stream
   assert.notEqual(recreatedK2.stream_id, scratchK2.stream_id)
+
+  // K2 mutation/read commands must have the same documented output whether
+  // the plane finishes the cell op inline or answers 202 and the CLI polls
+  // the completed op. The mock applies the mutation at submission time; the
+  // poll is read-only, so a correct CLI never submits the mutation twice.
+  const subscribeArgs = ['k2', 'subscribe', 'events_01', 'sub-e2e', '--start-at', 'earliest', '--profile', 'e2e']
+  k2Return202 = false
+  const subscribeInline = await run(subscribeArgs)
+  k2Return202 = true
+  const subscribeAsync = await run(subscribeArgs)
+  assert.equal(subscribeAsync, subscribeInline)
+  const subscription = JSON.parse(subscribeInline).subscription
+  assert.match(subscription.id, /^[0-9a-f]{32}$/)
+
+  const subscriptionsArgs = ['k2', 'subscriptions', 'events_01', '--profile', 'e2e']
+  k2Return202 = false
+  const subscriptionsInline = await run(subscriptionsArgs)
+  k2Return202 = true
+  const subscriptionsAsync = await run(subscriptionsArgs)
+  assert.equal(subscriptionsAsync, subscriptionsInline)
+
+  const consumeArgs = ['k2', 'consume', 'events_01', subscription.id, '--worker', 'cli-worker', '--profile', 'e2e']
+  k2Return202 = false
+  const consumeInline = await run(consumeArgs)
+  k2Return202 = true
+  const consumeAsync = await run(consumeArgs)
+  assert.equal(consumeAsync, consumeInline)
+  const consumed = JSON.parse(consumeInline)
+  assert.equal(consumed.records[0].content, 'aGVsbG8=')
+  assert.deepEqual(consumed.records[0].headers, { kind: 'e2e' })
+
+  const extendArgs = ['k2', 'extend', 'events_01', subscription.id, consumed.batchId, '--worker', 'cli-worker', '--profile', 'e2e']
+  k2Return202 = false
+  const extendInline = await run(extendArgs)
+  k2Return202 = true
+  const extendAsync = await run(extendArgs)
+  assert.equal(extendAsync, extendInline)
+  assert.deepEqual(JSON.parse(extendInline), { leasedUntilMs: 1766000300000 })
+
+  const ackArgs = ['k2', 'ack', 'events_01', subscription.id, consumed.batchId, '--profile', 'e2e']
+  const ackPath = `/api/v1/cells/local/k2/streams/${createdK2.stream_id}/subscriptions/${subscription.id}/batches/${consumed.batchId}/ack`
+  const ackRequestsBefore = requests.length
+  const ackAsync = await run(ackArgs)
+  const ackPosts = requests.slice(ackRequestsBefore).filter((x) => x.startsWith(`POST ${ackPath}`))
+  assert.equal(ackPosts.length, 1, 'polling a completed K2 op must not resubmit the ack')
+  k2Return202 = false
+  const ackInline = await run(ackArgs)
+  assert.equal(ackAsync, ackInline)
+  assert.deepEqual(JSON.parse(ackInline), { batchId: consumed.batchId, acked: true })
+
+  const emptyConsumeInline = await run(consumeArgs)
+  assert.deepEqual(JSON.parse(emptyConsumeInline), { batchId: null, leasedUntilMs: null, records: [] })
+  k2Return202 = true
+  const emptyConsumeAsync = await run(consumeArgs)
+  assert.equal(emptyConsumeAsync, emptyConsumeInline)
+
+  const releasedBatch = '2'.repeat(32)
+  const nackArgs = ['k2', 'nack', 'events_01', subscription.id, releasedBatch, '--profile', 'e2e']
+  k2Return202 = false
+  const nackInline = await run(nackArgs)
+  k2Return202 = true
+  const nackAsync = await run(nackArgs)
+  assert.equal(nackAsync, nackInline)
+  assert.deepEqual(JSON.parse(nackInline), { batchId: releasedBatch, released: true })
+
+  const configureByName = ['k2', 'configure', 'events_01', '--retention-seconds', '7200', '--profile', 'e2e']
+  const configureById = ['k2', 'configure', createdK2.stream_id, '--retention-seconds', '7200', '--profile', 'e2e']
+  k2Return202 = false
+  const configureInline = await run(configureByName)
+  k2Return202 = true
+  const configureAsync = await run(configureById)
+  assert.equal(configureAsync, configureInline)
+  assert.deepEqual(JSON.parse(configureInline), { config: { name: 'events_01', retentionSeconds: 7200 } })
+
+  const configArgs = ['k2', 'config', createdK2.stream_id, '--profile', 'e2e']
+  k2Return202 = false
+  const configInline = await run(configArgs)
+  k2Return202 = true
+  const configAsync = await run(configArgs)
+  assert.equal(configAsync, configInline)
+
+  const missingSubscription = '0'.repeat(32)
+  const missingUnsubscribeArgs = ['k2', 'unsubscribe', 'events_01', missingSubscription, '--profile', 'e2e']
+  k2Return202 = false
+  const missingInlineResult = await spawnOf(withConfirmation(missingUnsubscribeArgs))
+  k2Return202 = true
+  const missingAsyncResult = await spawnOf(withConfirmation(missingUnsubscribeArgs))
+  assert.equal(missingInlineResult.status, 1)
+  assert.equal(missingAsyncResult.status, missingInlineResult.status)
+  assert.equal(missingInlineResult.stdout, '')
+  assert.equal(missingAsyncResult.stdout, missingInlineResult.stdout)
+  assert.equal(missingAsyncResult.stderr, missingInlineResult.stderr)
+  assert.match(missingAsyncResult.stderr, /OF_K2_SUBSCRIPTION_NOT_FOUND/)
+
+  const failedBatch = 'f'.repeat(32)
+  const failedAckArgs = ['k2', 'ack', 'events_01', subscription.id, failedBatch, '--profile', 'e2e']
+  k2Return202 = false
+  const failedInlineResult = await spawnOf(failedAckArgs)
+  k2Return202 = true
+  const failedAsyncResult = await spawnOf(failedAckArgs)
+  assert.equal(failedInlineResult.status, 1)
+  assert.equal(failedAsyncResult.status, failedInlineResult.status)
+  assert.equal(failedInlineResult.stdout, '')
+  assert.equal(failedAsyncResult.stdout, failedInlineResult.stdout)
+  assert.equal(failedAsyncResult.stderr, failedInlineResult.stderr)
+  assert.match(failedAsyncResult.stderr, /OF_K2_LEASE_LOST/)
+  k2Return202 = false
 
   await run(['deploy', '--profile', 'e2e', join(tmp, 'tail-target')])
   await run(['deploy', '--profile', 'e2e', join(tmp, 'stream-target')])
