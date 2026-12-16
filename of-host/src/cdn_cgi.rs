@@ -2429,6 +2429,47 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_rejection_honors_onerror_redirect() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant_hits = spawn_tenant_server(
+            dir.path().join("w1.sock"),
+            None,
+            vec![("/base.png", b"base".to_vec())],
+        );
+        let runtime = install_test_runtime_named(dir.path(), "t-1127-redirect");
+        let host_permits = Arc::new(Semaphore::new(1));
+        let held = host_permits.clone().acquire_owned().await.unwrap();
+        let headers = HeaderMap::new();
+        let parsed = parse_options("width=100,onerror=redirect", &headers, "example.com").unwrap();
+        let route = images_route();
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            run_transform_with_limits(
+                &headers,
+                "/base.png",
+                parsed,
+                &route,
+                &runtime,
+                "example.com",
+                TransformLimits {
+                    permits: &host_permits,
+                    tenant_permits: runtime.image_transform_permits(),
+                    permit_wait: Duration::from_millis(50),
+                    per_input_bytes: 1024,
+                    total_input_bytes: 1024,
+                },
+            ),
+        )
+        .await
+        .expect("busy redirect hung")
+        .expect("transform failed at the ingress layer");
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        assert_eq!(resp.headers().get(header::LOCATION).unwrap(), "/base.png");
+        assert_eq!(tenant_hits.load(Ordering::Relaxed), 0);
+        drop(held);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn host_cap_limits_concurrent_buffered_transforms() {
         let dir_1 = tempfile::tempdir().unwrap();
         let mut stalled_1 = spawn_stalled_tenant_server(dir_1.path().join("w1.sock"), b"base");

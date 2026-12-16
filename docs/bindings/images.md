@@ -360,7 +360,7 @@ resource-identifying keys besides `binding`.
   resolution, `draw=((k=v,...))` group parsing with same-origin
   overlay + font fetch (`text`/`font=(url=)` entries → `draw_text`/
   `draw_font`), svg-hush sanitize pass-through for SVG sources,
-  facade socket fan-out, `ERROR <code>` shaping (38 unit tests).
+  facade socket fan-out, `ERROR <code>` shaping (39 unit tests).
 - `facade/svg-hush.ts` — TypeScript port of upstream's svg-hush for the
   `cf.image` egress path (the `/cdn-cgi/` path uses the crate itself):
   allowlisted elements/attributes, xlink→href, same-origin URL
