@@ -2498,7 +2498,8 @@ fn legacy_generated_resource_name(worker: &str, binding: &str) -> String {
 /// Collision-resistant deterministic name for an auto-provisioned resource.
 /// The readable prefix uses the legacy normalization, while the suffix is a
 /// stable digest of the exact worker and binding strings with their boundary
-/// preserved. Retries of one logical binding therefore converge on the same
+/// preserved, separated by a double hyphen the legacy normalization cannot
+/// emit. Retries of one logical binding therefore converge on the same
 /// resource, but case, separator, boundary and truncation differences in the
 /// original inputs do not.
 fn generated_resource_name(worker: &str, binding: &str) -> String {
@@ -2513,14 +2514,14 @@ fn generated_resource_name(worker: &str, binding: &str) -> String {
     hasher.update(binding.as_bytes());
     let digest = hex::encode(hasher.finalize());
     let suffix = &digest[..SUFFIX_LEN];
-    let max_base_len = MAX_LEN - SUFFIX_LEN - 1;
+    let max_base_len = MAX_LEN - SUFFIX_LEN - 2;
     if base.len() > max_base_len {
         base.truncate(max_base_len);
         while base.ends_with('-') {
             base.pop();
         }
     }
-    format!("{base}-{suffix}")
+    format!("{base}--{suffix}")
 }
 
 enum PlaneResourceTarget {
@@ -2633,6 +2634,20 @@ fn resource_id_exists(
     Ok(rows
         .iter()
         .any(|row| row_string(row, id_key, &camel_id) == Some(wanted)))
+}
+
+fn resolve_optional_named_resource(
+    list: &serde_json::Value,
+    list_key: &str,
+    id_key: &str,
+    name_key: &str,
+    wanted: &str,
+) -> Result<Option<String>, String> {
+    match resolve_named_resource(list, list_key, id_key, name_key, wanted) {
+        Ok(id) => Ok(Some(id)),
+        Err(err) if err == format!("resource '{wanted}' not found") => Ok(None),
+        Err(err) => Err(err),
+    }
 }
 
 fn resource_name_for_id<'a>(
@@ -3215,15 +3230,15 @@ pub async fn translate_plane_bindings(
                 if let Some(bound) = &plan.inherited_id {
                     bound.clone()
                 } else {
-                    match resolve_named_resource(
+                    match resolve_optional_named_resource(
                         list,
                         "namespaces",
                         "namespace_id",
                         "title",
                         &plan.generated,
-                    ) {
-                        Ok(id) => id,
-                        Err(_) => {
+                    )? {
+                        Some(id) => id,
+                        None => {
                             let created = client
                                 .post(
                                     &format!("/api/v1/cells/{cell}/kv/namespaces"),
@@ -3301,15 +3316,15 @@ pub async fn translate_plane_bindings(
                 if let Some(bound) = &plan.inherited_id {
                     bound.clone()
                 } else {
-                    match resolve_named_resource(
+                    match resolve_optional_named_resource(
                         list,
                         "databases",
                         "database_id",
                         "name",
                         &plan.generated,
-                    ) {
-                        Ok(id) => id,
-                        Err(_) => {
+                    )? {
+                        Some(id) => id,
+                        None => {
                             let created = client
                                 .post(
                                     &format!("/api/v1/cells/{cell}/d1/databases"),
@@ -4669,27 +4684,19 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::io::AsyncWriteExt;
             let mut seen = Vec::new();
             for _ in 0..expected_requests {
                 let (mut socket, _) = listener.accept().await.unwrap();
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 4096];
-                loop {
-                    let n = socket.read(&mut chunk).await.unwrap();
-                    if n == 0 {
-                        break;
-                    }
-                    buf.extend_from_slice(&chunk[..n]);
-                    if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                        break;
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf).to_string();
-                let mut parts = text.lines().next().unwrap_or("").split_whitespace();
+                let (head, request_body) = read_http_request(&mut socket).await;
+                let mut parts = head.lines().next().unwrap_or("").split_whitespace();
                 let method = parts.next().unwrap_or("").to_string();
                 let path = parts.next().unwrap_or("").to_string();
-                seen.push(format!("{method} {path}"));
+                if request_body.is_empty() {
+                    seen.push(format!("{method} {path}"));
+                } else {
+                    seen.push(format!("{method} {path} {request_body}"));
+                }
                 let (status, body) = routes
                     .iter()
                     .find(|(route_method, route_path, _, _)| {
@@ -4714,7 +4721,7 @@ mod tests {
         (format!("http://{addr}"), server)
     }
 
-    async fn read_http_request(socket: &mut tokio::net::TcpStream) {
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, String) {
         use tokio::io::AsyncReadExt;
         let mut buf = Vec::new();
         let mut chunk = [0u8; 4096];
@@ -4736,6 +4743,14 @@ mod tests {
                 }
             }
         }
+        let text = String::from_utf8_lossy(&buf).to_string();
+        let Some(head_end) = text.find("\r\n\r\n") else {
+            return (text, String::new());
+        };
+        (
+            text[..head_end].to_string(),
+            text[head_end + 4..].to_string(),
+        )
     }
 
     fn dummy_client(url: String) -> PlaneClient {
@@ -4983,82 +4998,72 @@ mod tests {
 
     #[tokio::test]
     async fn translate_bindings_auto_provisions_missing_resources() {
-        // Empty lists for every kind, then create endpoints. The mock
-        // records (method, path) pairs and answers by route.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            use tokio::io::{AsyncReadExt, AsyncWriteExt};
-            let mut seen: Vec<String> = Vec::new();
-            loop {
-                let accepted =
-                    tokio::time::timeout(std::time::Duration::from_millis(1500), listener.accept())
-                        .await;
-                let Ok(Ok((mut socket, _))) = accepted else {
-                    break;
-                };
-                let mut buf = Vec::new();
-                let mut chunk = [0u8; 1024];
-                loop {
-                    match socket.read(&mut chunk).await {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            buf.extend_from_slice(&chunk[..n]);
-                            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                                break;
-                            }
-                        }
-                        Err(_) => break,
-                    }
-                }
-                let text = String::from_utf8_lossy(&buf).to_string();
-                let mut parts = text.lines().next().unwrap_or("").split_whitespace();
-                let method = parts.next().unwrap_or("").to_string();
-                let path = parts.next().unwrap_or("").to_string();
-                seen.push(format!("{method} {path}"));
-                let body = match (method.as_str(), path.as_str()) {
-                    ("GET", p) if p.starts_with("/api/v1/cells/local/kv/namespaces") => {
-                        r#"{"data":{"namespaces":[]}}"#
-                    }
-                    ("POST", p) if p.starts_with("/api/v1/cells/local/kv/namespaces") => {
-                        r#"{"data":{"namespace":{"namespace_id":"eeeeeeeeeeeeeeeeeeeeeeeeee","title":"hello-cache"}}}"#
-                    }
-                    ("GET", p) if p.starts_with("/api/v1/cells/local/r2/buckets") => {
-                        r#"{"data":{"buckets":[]}}"#
-                    }
-                    ("POST", p) if p.starts_with("/api/v1/cells/local/r2/buckets") => {
-                        r#"{"data":{"bucket":{"bucket_name":"hello-bucket"}}}"#
-                    }
-                    ("GET", p) if p.starts_with("/api/v1/cells/local/d1/databases") => {
-                        r#"{"data":{"databases":[]}}"#
-                    }
-                    ("POST", p) if p.starts_with("/api/v1/cells/local/d1/databases") => {
-                        r#"{"data":{"database":{"database_id":"ffffffffffffffffffffffffff","name":"hello-db"}}}"#
-                    }
-                    ("GET", p) if p.starts_with("/api/v1/cells/local/queues") => {
-                        r#"{"data":{"queues":[]}}"#
-                    }
-                    ("POST", p) if p.starts_with("/api/v1/cells/local/queues") => {
-                        r#"{"data":{"queue":{"queue_id":"11111111111111111111111111","name":"jobs"}}}"#
-                    }
-                    _ => r#"{"data":null,"error":{"code":"NOT_FOUND","message":"not found"}}"#,
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = socket.write_all(response.as_bytes()).await;
-            }
-            seen
-        });
-        let profile = PlaneProfile {
-            url: format!("http://{addr}"),
-            token: token(),
-            cell_id: Some("local".into()),
-            team_id: Some("local".into()),
-        };
-        let client = PlaneClient::new(&profile).unwrap();
+        let kv_generated = generated_resource_name("hello", "CACHE");
+        let r2_generated = generated_resource_name("hello", "BUCKET");
+        let d1_generated = generated_resource_name("hello", "DB");
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/hello".into(),
+                    404,
+                    r#"{"error":{"code":"OF_WORKER_NOT_FOUND","message":"Worker not found"}}"#
+                        .into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    200,
+                    r#"{"data":{"namespaces":[]}}"#.into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/r2/buckets".into(),
+                    200,
+                    r#"{"data":{"buckets":[]}}"#.into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/d1/databases".into(),
+                    200,
+                    r#"{"data":{"databases":[]}}"#.into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/queues".into(),
+                    200,
+                    r#"{"data":{"queues":[]}}"#.into(),
+                ),
+                (
+                    "POST".into(),
+                    "/api/v1/cells/local/kv/namespaces".into(),
+                    201,
+                    r#"{"data":{"namespace":{"namespace_id":"eeeeeeeeeeeeeeeeeeeeeeeeee"}}}"#
+                        .into(),
+                ),
+                (
+                    "POST".into(),
+                    "/api/v1/cells/local/r2/buckets".into(),
+                    201,
+                    r#"{"data":{"bucket":{}}}"#.into(),
+                ),
+                (
+                    "POST".into(),
+                    "/api/v1/cells/local/d1/databases".into(),
+                    201,
+                    r#"{"data":{"database":{"database_id":"ffffffffffffffffffffffffff"}}}"#.into(),
+                ),
+                (
+                    "POST".into(),
+                    "/api/v1/cells/local/queues".into(),
+                    201,
+                    r#"{"data":{"queue":{"queue_id":"11111111111111111111111111"}}}"#.into(),
+                ),
+            ],
+            9,
+        )
+        .await;
+        let client = plane_client(url);
         // Missing-id bindings carry the packed omission marker; the queue
         // name is its identity. All four are absent plane-side.
         let bindings = serde_json::json!({
@@ -5073,18 +5078,99 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                serde_json::json!({"name":"BUCKET","type":"R2","resourceId":generated_resource_name("hello", "BUCKET")}),
+                serde_json::json!({"name":"BUCKET","type":"R2","resourceId":r2_generated}),
                 serde_json::json!({"name":"CACHE","type":"KV","resourceId":"eeeeeeeeeeeeeeeeeeeeeeeeee"}),
                 serde_json::json!({"name":"DB","type":"D1","resourceId":"ffffffffffffffffffffffffff"}),
                 serde_json::json!({"name":"JOBS","type":"QUEUE","resourceId":"11111111111111111111111111"}),
             ]
         );
         let seen = server.await.unwrap();
-        // One worker-detail read, four resource list reads, then one create
-        // per missing resource.
-        assert_eq!(seen.len(), 9, "{seen:?}");
-        assert!(seen[1..5].iter().all(|p| p.starts_with("GET ")), "{seen:?}");
-        assert!(seen[5..].iter().all(|p| p.starts_with("POST ")), "{seen:?}");
+        let expected = [
+            "GET /api/v1/cells/local/teams/local/workers/hello",
+            "GET /api/v1/cells/local/kv/namespaces?teamId=local",
+            "GET /api/v1/cells/local/r2/buckets?teamId=local",
+            "GET /api/v1/cells/local/d1/databases?teamId=local",
+            "GET /api/v1/cells/local/queues?teamId=local",
+            "POST /api/v1/cells/local/kv/namespaces",
+            "POST /api/v1/cells/local/r2/buckets",
+            "POST /api/v1/cells/local/d1/databases",
+            "POST /api/v1/cells/local/queues",
+        ];
+        assert_eq!(seen.len(), expected.len(), "{seen:?}");
+        for (request, prefix) in seen.iter().zip(expected) {
+            assert!(
+                request.starts_with(prefix),
+                "{request} must start with {prefix}"
+            );
+        }
+        let body = |index: usize| {
+            serde_json::from_str::<serde_json::Value>(
+                seen[index].splitn(3, ' ').nth(2).expect("POST body"),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            body(5),
+            serde_json::json!({"teamId":"local","title":kv_generated})
+        );
+        assert_eq!(
+            body(6),
+            serde_json::json!({"teamId":"local","bucketName":r2_generated})
+        );
+        assert_eq!(
+            body(7),
+            serde_json::json!({"teamId":"local","name":d1_generated})
+        );
+        assert_eq!(body(8), serde_json::json!({"teamId":"local","name":"jobs"}));
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_rejects_malformed_resource_lists_before_creating() {
+        for (family, binding, list_path, list_key) in [
+            (
+                "kv",
+                "CACHE",
+                "/api/v1/cells/local/kv/namespaces",
+                "namespaces",
+            ),
+            ("r2", "BUCKET", "/api/v1/cells/local/r2/buckets", "buckets"),
+            ("d1", "DB", "/api/v1/cells/local/d1/databases", "databases"),
+        ] {
+            let (url, server) = scripted_plane(
+                vec![
+                    (
+                        "GET".into(),
+                        "/api/v1/cells/local/teams/local/workers/hello".into(),
+                        404,
+                        r#"{"error":{"code":"OF_WORKER_NOT_FOUND","message":"Worker not found"}}"#
+                            .into(),
+                    ),
+                    ("GET".into(), list_path.into(), 200, r#"{"data":{}}"#.into()),
+                ],
+                2,
+            )
+            .await;
+            let client = plane_client(url);
+            let err = translate_plane_bindings(
+                &client,
+                "local",
+                "local",
+                "hello",
+                &serde_json::json!({family: {binding: {"autoProvision": true}}}),
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.contains(&format!("plane response has no {list_key} list")),
+                "{family}: {err}"
+            );
+            let seen = server.await.unwrap();
+            assert_eq!(seen.len(), 2, "{family}: {seen:?}");
+            assert!(
+                seen.iter().all(|path| path.starts_with("GET ")),
+                "{family}: {seen:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5676,17 +5762,23 @@ mod tests {
     fn generated_resource_name_is_stable_distinct_and_bounded() {
         assert_eq!(
             generated_resource_name("hello", "CACHE"),
-            "hello-cache-ada24349864c8a18"
+            "hello-cache--ada24349864c8a18"
         );
         assert_eq!(
             generated_resource_name("my_app", "my_bucket"),
-            "my-app-my-bucket-1e3c0f67d2189160"
+            "my-app-my-bucket--1e3c0f67d2189160"
         );
-        assert_eq!(generated_resource_name("w", "_x"), "w-x-1c71a17e86ab65ab");
+        assert_eq!(generated_resource_name("w", "_x"), "w-x--1c71a17e86ab65ab");
         assert_eq!(
             generated_resource_name("hello", "CACHE"),
             generated_resource_name("hello", "CACHE")
         );
+        // The double-hyphen separator keeps the new namespace disjoint from
+        // every legacy folded name, even one whose binding text resembles a
+        // digest suffix.
+        let lookalike = legacy_generated_resource_name("hello", "cache_ada24349864c8a18");
+        assert_eq!(lookalike, "hello-cache-ada24349864c8a18");
+        assert_ne!(generated_resource_name("hello", "CACHE"), lookalike);
 
         for ((worker_a, binding_a), (worker_b, binding_b)) in [
             (("shop-api", "DATA"), ("shop", "API_DATA")),
@@ -5715,9 +5807,11 @@ mod tests {
         let long_b = generated_resource_name(&long_worker, &long_lower);
         assert_eq!(long_a.len(), 63, "{long_a}");
         assert_eq!(long_b.len(), 63, "{long_b}");
-        assert!(long_a
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
+        assert!(
+            long_a
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        );
         assert!(!long_a.ends_with('-'));
         assert_ne!(long_a, long_b);
     }
