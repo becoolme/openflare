@@ -2531,26 +2531,437 @@ fn plane_resource_targets<'a>(
         .collect()
 }
 
-/// Translate the user-facing resource names in `[bindings]` into the
-/// plane's server-minted ids. KV/D1/queue accepts either the display name
-/// or the id (ids win), while R2's wire resource id is the bucket name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PlannedResourceKind {
+    KvNamespace,
+    R2Bucket,
+    D1Database,
+    Queue,
+}
+
+impl PlannedResourceKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::KvNamespace => "KV namespace",
+            Self::R2Bucket => "R2 bucket",
+            Self::D1Database => "D1 database",
+            Self::Queue => "queue",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlannedResourceCreate {
+    kind: PlannedResourceKind,
+    name: String,
+    delivery_delay_seconds: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+enum PlannedResourceRef {
+    Resolved(String),
+    Pending(usize),
+}
+
+impl PlannedResourceRef {
+    fn placeholder_id(&self) -> String {
+        match self {
+            Self::Resolved(id) => id.clone(),
+            Self::Pending(_) => String::new(),
+        }
+    }
+
+    fn pending_index(&self) -> Option<usize> {
+        match self {
+            Self::Resolved(_) => None,
+            Self::Pending(index) => Some(*index),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PlannedPlaneBinding {
+    value: serde_json::Value,
+    pending_resource: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct PlannedQueueConsumer {
+    value: serde_json::Value,
+    pending_queue: Option<usize>,
+    pending_dead_letter_queue: Option<usize>,
+}
+
+/// Read-only resource translation plan for a control-plane deploy. Planning
+/// performs list/detail reads and all config validation, then
+/// [`execute_plane_resource_plan`] performs only the provision writes for
+/// missing resources that the plan recorded.
+#[derive(Debug, Clone, Default)]
+pub struct PlaneResourcePlan {
+    creates: Vec<PlannedResourceCreate>,
+    bindings: Vec<PlannedPlaneBinding>,
+    queue_consumers: Vec<PlannedQueueConsumer>,
+    queue_list: Option<serde_json::Value>,
+    pending_kv_namespaces: BTreeMap<String, usize>,
+    pending_r2_buckets: BTreeMap<String, usize>,
+    pending_d1_databases: BTreeMap<String, usize>,
+    pending_queues: BTreeMap<String, usize>,
+    reused: Vec<String>,
+}
+
+impl PlaneResourcePlan {
+    fn schedule_create(
+        &mut self,
+        kind: PlannedResourceKind,
+        name: &str,
+        delivery_delay_seconds: Option<u64>,
+    ) -> usize {
+        let index = self.creates.len();
+        self.creates.push(PlannedResourceCreate {
+            kind,
+            name: name.to_string(),
+            delivery_delay_seconds,
+        });
+        index
+    }
+
+    fn record_reused(&mut self, description: String) {
+        if !self.reused.contains(&description) {
+            self.reused.push(description);
+        }
+    }
+
+    /// Current binding rows. Before `execute_plane_resource_plan` runs, ids
+    /// for resources still pending provisioning are empty placeholders; the
+    /// names and types are final for validation.
+    pub fn bindings(&self) -> Vec<serde_json::Value> {
+        self.bindings
+            .iter()
+            .map(|entry| entry.value.clone())
+            .collect()
+    }
+
+    /// Current translated queue-consumer rows, with pending queue ids filled
+    /// once `execute_plane_resource_plan` runs.
+    pub fn queue_consumers(&self) -> Vec<serde_json::Value> {
+        self.queue_consumers
+            .iter()
+            .map(|entry| entry.value.clone())
+            .collect()
+    }
+}
+
+fn push_planned_binding(
+    plan: &mut PlaneResourcePlan,
+    names: &mut std::collections::BTreeSet<String>,
+    binding: serde_json::Value,
+    pending_resource: Option<usize>,
+) -> Result<(), String> {
+    let name = binding
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or("internal error: binding without name")?;
+    validate_binding_name(name)?;
+    if !names.insert(name.to_string()) {
+        return Err(format!("binding name '{name}' is declared more than once"));
+    }
+    plan.bindings.push(PlannedPlaneBinding {
+        value: binding,
+        pending_resource,
+    });
+    Ok(())
+}
+
+struct PlannedQueueRef {
+    identity: String,
+    resource: PlannedResourceRef,
+    name: String,
+}
+
+fn resolve_planned_queue(
+    plan: &mut PlaneResourcePlan,
+    list: &serde_json::Value,
+    wanted: &str,
+    delivery_delay_seconds: Option<u64>,
+) -> Result<PlannedQueueRef, String> {
+    if let Some((id, name)) = resolve_queue_row_opt(list, wanted)? {
+        plan.record_reused(format!("queue '{name}' ({id})"));
+        return Ok(PlannedQueueRef {
+            identity: format!("id:{id}"),
+            resource: PlannedResourceRef::Resolved(id),
+            name,
+        });
+    }
+    if let Some(&index) = plan.pending_queues.get(wanted) {
+        if delivery_delay_seconds.is_some() && plan.creates[index].delivery_delay_seconds.is_none()
+        {
+            plan.creates[index].delivery_delay_seconds = delivery_delay_seconds;
+        }
+        return Ok(PlannedQueueRef {
+            identity: format!("pending:{wanted}"),
+            resource: PlannedResourceRef::Pending(index),
+            name: wanted.to_string(),
+        });
+    }
+    let index = plan.schedule_create(PlannedResourceKind::Queue, wanted, delivery_delay_seconds);
+    plan.pending_queues.insert(wanted.to_string(), index);
+    Ok(PlannedQueueRef {
+        identity: format!("pending:{wanted}"),
+        resource: PlannedResourceRef::Pending(index),
+        name: wanted.to_string(),
+    })
+}
+
+fn materialize_resource_plan(plan: &mut PlaneResourcePlan, ids: &[String]) {
+    for binding in &mut plan.bindings {
+        if let Some(index) = binding.pending_resource {
+            binding.value["resourceId"] = serde_json::json!(ids[index]);
+        }
+    }
+    for consumer in &mut plan.queue_consumers {
+        if let Some(index) = consumer.pending_queue {
+            consumer.value["queueId"] = serde_json::json!(ids[index]);
+        }
+        if let Some(index) = consumer.pending_dead_letter_queue {
+            consumer.value["deadLetterQueueId"] = serde_json::json!(ids[index]);
+        }
+    }
+}
+
+async fn lookup_planned_resource_after_conflict(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    kind: PlannedResourceKind,
+    name: &str,
+) -> Result<Option<String>, String> {
+    match kind {
+        PlannedResourceKind::KvNamespace => {
+            let list = client
+                .get(&format!("/api/v1/cells/{cell}/kv/namespaces?teamId={team}"))
+                .await?;
+            resolve_named_resource_opt(&list, "namespaces", "namespace_id", "title", name)
+        }
+        PlannedResourceKind::R2Bucket => {
+            let list = client
+                .get(&format!("/api/v1/cells/{cell}/r2/buckets?teamId={team}"))
+                .await?;
+            let rows = list
+                .get("buckets")
+                .and_then(|v| v.as_array())
+                .ok_or("plane response has no buckets list")?;
+            let exists = rows.iter().any(|row| {
+                row.get("bucket_name")
+                    .or_else(|| row.get("bucketName"))
+                    .and_then(|v| v.as_str())
+                    == Some(name)
+            });
+            Ok(exists.then(|| name.to_string()))
+        }
+        PlannedResourceKind::D1Database => {
+            let list = client
+                .get(&format!("/api/v1/cells/{cell}/d1/databases?teamId={team}"))
+                .await?;
+            resolve_named_resource_opt(&list, "databases", "database_id", "name", name)
+        }
+        PlannedResourceKind::Queue => {
+            let list = client
+                .get(&format!("/api/v1/cells/{cell}/queues?teamId={team}"))
+                .await?;
+            Ok(resolve_queue_row_opt(&list, name)?.map(|(id, _)| id))
+        }
+    }
+}
+
+struct ExecutedPlannedResource {
+    id: String,
+    reused: bool,
+}
+
+async fn execute_planned_resource_create(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    create: &PlannedResourceCreate,
+) -> Result<ExecutedPlannedResource, String> {
+    let result = match create.kind {
+        PlannedResourceKind::KvNamespace => {
+            let created = client
+                .post(
+                    &format!("/api/v1/cells/{cell}/kv/namespaces"),
+                    serde_json::json!({"teamId": team, "title": create.name}),
+                )
+                .await?;
+            created_kv_namespace_id(&created)
+                .map(str::to_string)
+                .ok_or("plane kv create response has no namespace id")?
+        }
+        PlannedResourceKind::R2Bucket => {
+            client
+                .post(
+                    &format!("/api/v1/cells/{cell}/r2/buckets"),
+                    serde_json::json!({"teamId": team, "bucketName": create.name}),
+                )
+                .await?;
+            create.name.clone()
+        }
+        PlannedResourceKind::D1Database => {
+            let created = client
+                .post(
+                    &format!("/api/v1/cells/{cell}/d1/databases"),
+                    serde_json::json!({"teamId": team, "name": create.name}),
+                )
+                .await?;
+            let database = created
+                .get("database")
+                .ok_or("plane d1 create response has no database_id")?;
+            row_string(database, "database_id", "databaseId")
+                .map(str::to_string)
+                .ok_or("plane d1 create response has no database_id")?
+        }
+        PlannedResourceKind::Queue => {
+            let mut body = serde_json::json!({"teamId": team, "name": create.name});
+            if let Some(delay) = create.delivery_delay_seconds {
+                body["deliveryDelaySeconds"] = serde_json::json!(delay);
+            }
+            let created = client
+                .post(&format!("/api/v1/cells/{cell}/queues"), body)
+                .await?;
+            let queue = created
+                .get("queue")
+                .ok_or("plane queue create response has no queue_id")?;
+            row_string(queue, "queue_id", "queueId")
+                .map(str::to_string)
+                .ok_or("plane queue create response has no queue_id")?
+        }
+    };
+    Ok(ExecutedPlannedResource {
+        id: result,
+        reused: false,
+    })
+}
+
+fn provisioning_details(created: &[String], reused: &[String]) -> Option<String> {
+    let mut details = Vec::new();
+    if !created.is_empty() {
+        details.push(format!("created this deploy: {}", created.join(", ")));
+    }
+    if !reused.is_empty() {
+        details.push(format!("reused existing: {}", reused.join(", ")));
+    }
+    (!details.is_empty()).then(|| details.join("; "))
+}
+
+/// Provisioned resources from a deploy plan, reported on later deploy errors
+/// so operators know what already exists before retrying.
+#[derive(Debug, Clone, Default)]
+pub struct PlaneProvisioningReport {
+    created: Vec<String>,
+    reused: Vec<String>,
+}
+
+impl PlaneProvisioningReport {
+    /// Append the preserved-resource context to a later deploy failure.
+    pub fn append_error_context(&self, err: String) -> String {
+        match provisioning_details(&self.created, &self.reused) {
+            Some(details) => format!(
+                "{err}; {details}; existing resources were kept, retry the deploy to reuse them"
+            ),
+            None => err,
+        }
+    }
+}
+
+fn provisioning_error(
+    action: &str,
+    err: &str,
+    created: &[String],
+    reused: &[String],
+) -> String {
+    let mut message = format!("plane resource provisioning failed while {action}: {err}");
+    if let Some(details) = provisioning_details(created, reused) {
+        message.push_str("; ");
+        message.push_str(&details);
+        message.push_str("; existing resources were kept, retry the deploy to reuse them");
+    }
+    message
+}
+
+/// Execute the missing-resource writes recorded by a read-only planning pass.
+/// Existing or concurrently reused resources are never deleted.
+pub async fn execute_plane_resource_plan(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    plan: &mut PlaneResourcePlan,
+) -> Result<PlaneProvisioningReport, String> {
+    let mut ids = Vec::with_capacity(plan.creates.len());
+    let mut created = Vec::new();
+    let mut reused = plan.reused.clone();
+    for create in &plan.creates {
+        let action = format!("creating {} '{}'", create.kind.label(), create.name);
+        let outcome = match execute_planned_resource_create(client, cell, team, create).await {
+            Ok(outcome) => outcome,
+            Err(err) if err.contains("HTTP 409") => {
+                match lookup_planned_resource_after_conflict(
+                    client, cell, team, create.kind, &create.name,
+                )
+                .await
+                {
+                    Ok(Some(id)) => ExecutedPlannedResource { id, reused: true },
+                    Ok(None) => return Err(provisioning_error(&action, &err, &created, &reused)),
+                    Err(lookup_err) => {
+                        let detail =
+                            format!("{err}; re-list after conflict failed: {lookup_err}");
+                        return Err(provisioning_error(&action, &detail, &created, &reused));
+                    }
+                }
+            }
+            Err(err) => return Err(provisioning_error(&action, &err, &created, &reused)),
+        };
+        if outcome.reused {
+            reused.push(format!(
+                "{} '{}' ({})",
+                create.kind.label(),
+                create.name,
+                outcome.id
+            ));
+        } else {
+            created.push(format!(
+                "{} '{}' ({})",
+                create.kind.label(),
+                create.name,
+                outcome.id
+            ));
+        }
+        ids.push(outcome.id);
+    }
+    materialize_resource_plan(plan, &ids);
+    Ok(PlaneProvisioningReport { created, reused })
+}
+
+/// Plan the user-facing resource names in `[bindings]` into the plane's
+/// server-minted ids without writing anything. KV/D1/queue accepts either
+/// the display name or the id (ids win), while R2's wire resource id is the
+/// bucket name.
 ///
 /// Automatic provisioning mirrors Wrangler: when a binding carries the
 /// packed `{"autoProvision": true}` omission marker, a missing KV/R2/D1
-/// resource is created on the spot under a deterministic `<worker>-<binding>`
-/// name — re-deploys resolve that generated name directly instead of first
-/// trying a same-named unrelated resource. An explicitly declared id/name
-/// that does not exist stays an error, even when it equals the binding name,
-/// so typos still fail fast.
+/// resource is planned for creation under a deterministic
+/// `<worker>-<binding>` name — re-deploys resolve that generated name
+/// directly instead of first trying a same-named unrelated resource. An
+/// explicitly declared id/name that does not exist stays an error, even when
+/// it equals the binding name, so typos still fail fast.
 /// Queues are the exception: their wrangler `queue` name is the identity,
-/// so a missing queue name is always created under that exact name.
-pub async fn translate_plane_bindings(
+/// so a missing queue name is always planned for creation under that exact
+/// name.
+pub async fn plan_plane_bindings(
     client: &PlaneClient,
     cell: &str,
     team: &str,
     worker_name: &str,
     bindings: &serde_json::Value,
-) -> Result<Vec<serde_json::Value>, String> {
+) -> Result<PlaneResourcePlan, String> {
     let kv_cfg = object_entries(bindings.get("kv"));
     let r2_cfg = object_entries(bindings.get("r2"));
     let d1_cfg = object_entries(bindings.get("d1"));
@@ -2709,29 +3120,28 @@ pub async fn translate_plane_bindings(
         )
     };
 
-    let mut out = Vec::new();
-    let mut names = std::collections::BTreeSet::new();
-    let mut push = |binding: serde_json::Value| -> Result<(), String> {
-        let name = binding
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or("internal error: binding without name")?;
-        validate_binding_name(name)?;
-        if !names.insert(name.to_string()) {
-            return Err(format!("binding name '{name}' is declared more than once"));
-        }
-        out.push(binding);
-        Ok(())
+    let mut plan = PlaneResourcePlan {
+        queue_list: queue_list.clone(),
+        ..Default::default()
     };
+    let mut names = std::collections::BTreeSet::new();
+    macro_rules! push_binding {
+        ($binding:expr) => {
+            push_planned_binding(&mut plan, &mut names, $binding, None)
+        };
+    }
 
     for (name, target) in kv_targets {
         let list = kv_list
             .as_ref()
             .expect("kv list loaded when kv bindings exist");
-        let id = match target {
+        let resource = match target {
             PlaneResourceTarget::Explicit(wanted) => {
                 match resolve_named_resource(list, "namespaces", "namespace_id", "title", &wanted) {
-                    Ok(id) => id,
+                    Ok(id) => {
+                        plan.record_reused(format!("KV namespace '{wanted}' ({id})"));
+                        PlannedResourceRef::Resolved(id)
+                    }
                     Err(e) => {
                         return Err(format!(
                             "KV binding {name}: {e}; create it with `of kv namespace create`"
@@ -2743,29 +3153,42 @@ pub async fn translate_plane_bindings(
                 // No explicit id in config: provision (or reuse) only the
                 // deterministic `<worker>-<binding>` namespace.
                 let generated = generated_resource_name(worker_name, name);
-                match resolve_named_resource(
+                match resolve_named_resource_opt(
                     list,
                     "namespaces",
                     "namespace_id",
                     "title",
                     &generated,
                 ) {
-                    Ok(id) => id,
-                    Err(_) => {
-                        let created = client
-                            .post(
-                                &format!("/api/v1/cells/{cell}/kv/namespaces"),
-                                serde_json::json!({"teamId": team, "title": generated}),
-                            )
-                            .await?;
-                        created_kv_namespace_id(&created)
-                            .map(str::to_string)
-                            .ok_or("plane kv create response has no namespace id")?
+                    Ok(Some(id)) => {
+                        plan.record_reused(format!("KV namespace '{generated}' ({id})"));
+                        PlannedResourceRef::Resolved(id)
                     }
+                    Ok(None) => {
+                        let index = match plan.pending_kv_namespaces.get(&generated) {
+                            Some(&index) => index,
+                            None => {
+                                let index = plan.schedule_create(
+                                    PlannedResourceKind::KvNamespace,
+                                    &generated,
+                                    None,
+                                );
+                                plan.pending_kv_namespaces.insert(generated, index);
+                                index
+                            }
+                        };
+                        PlannedResourceRef::Pending(index)
+                    }
+                    Err(e) => return Err(format!("KV binding {name}: {e}")),
                 }
             }
         };
-        push(serde_json::json!({"name": name, "type": "KV", "resourceId": id}))?;
+        let binding = serde_json::json!({
+            "name": name,
+            "type": "KV",
+            "resourceId": resource.placeholder_id(),
+        });
+        push_planned_binding(&mut plan, &mut names, binding, resource.pending_index())?;
     }
     for (name, target) in r2_targets {
         let list = r2_list
@@ -2783,10 +3206,11 @@ pub async fn translate_plane_bindings(
                     == Some(want)
             })
         };
-        let bucket_owned: String = match target {
+        let resource = match target {
             PlaneResourceTarget::Explicit(bucket) => {
                 if bucket_exists(&bucket) {
-                    bucket
+                    plan.record_reused(format!("R2 bucket '{bucket}'"));
+                    PlannedResourceRef::Resolved(bucket)
                 } else {
                     return Err(format!(
                         "R2 binding {name}: bucket '{bucket}' not found; create it with `of r2 bucket create`"
@@ -2798,28 +3222,43 @@ pub async fn translate_plane_bindings(
                 // only the deterministic `<worker>-<binding>` bucket.
                 let generated = generated_resource_name(worker_name, name);
                 if bucket_exists(&generated) {
-                    generated
+                    plan.record_reused(format!("R2 bucket '{generated}'"));
+                    PlannedResourceRef::Resolved(generated)
                 } else {
-                    client
-                        .post(
-                            &format!("/api/v1/cells/{cell}/r2/buckets"),
-                            serde_json::json!({"teamId": team, "bucketName": generated}),
-                        )
-                        .await?;
-                    generated
+                    let index = match plan.pending_r2_buckets.get(&generated) {
+                        Some(&index) => index,
+                        None => {
+                            let index = plan.schedule_create(
+                                PlannedResourceKind::R2Bucket,
+                                &generated,
+                                None,
+                            );
+                            plan.pending_r2_buckets.insert(generated, index);
+                            index
+                        }
+                    };
+                    PlannedResourceRef::Pending(index)
                 }
             }
         };
-        push(serde_json::json!({"name": name, "type": "R2", "resourceId": bucket_owned}))?;
+        let binding = serde_json::json!({
+            "name": name,
+            "type": "R2",
+            "resourceId": resource.placeholder_id(),
+        });
+        push_planned_binding(&mut plan, &mut names, binding, resource.pending_index())?;
     }
     for (name, target) in d1_targets {
         let list = d1_list
             .as_ref()
             .expect("d1 list loaded when d1 bindings exist");
-        let id = match target {
+        let resource = match target {
             PlaneResourceTarget::Explicit(wanted) => {
                 match resolve_named_resource(list, "databases", "database_id", "name", &wanted) {
-                    Ok(id) => id,
+                    Ok(id) => {
+                        plan.record_reused(format!("D1 database '{wanted}' ({id})"));
+                        PlannedResourceRef::Resolved(id)
+                    }
                     Err(e) => {
                         return Err(format!(
                             "D1 binding {name}: {e}; create it with `of d1 create`"
@@ -2829,26 +3268,42 @@ pub async fn translate_plane_bindings(
             }
             PlaneResourceTarget::AutoProvision => {
                 let generated = generated_resource_name(worker_name, name);
-                match resolve_named_resource(list, "databases", "database_id", "name", &generated) {
-                    Ok(id) => id,
-                    Err(_) => {
-                        let created = client
-                            .post(
-                                &format!("/api/v1/cells/{cell}/d1/databases"),
-                                serde_json::json!({"teamId": team, "name": generated}),
-                            )
-                            .await?;
-                        created
-                            .get("database")
-                            .and_then(|d| d.get("database_id"))
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .ok_or("plane d1 create response has no database_id")?
+                match resolve_named_resource_opt(
+                    list,
+                    "databases",
+                    "database_id",
+                    "name",
+                    &generated,
+                ) {
+                    Ok(Some(id)) => {
+                        plan.record_reused(format!("D1 database '{generated}' ({id})"));
+                        PlannedResourceRef::Resolved(id)
                     }
+                    Ok(None) => {
+                        let index = match plan.pending_d1_databases.get(&generated) {
+                            Some(&index) => index,
+                            None => {
+                                let index = plan.schedule_create(
+                                    PlannedResourceKind::D1Database,
+                                    &generated,
+                                    None,
+                                );
+                                plan.pending_d1_databases.insert(generated, index);
+                                index
+                            }
+                        };
+                        PlannedResourceRef::Pending(index)
+                    }
+                    Err(e) => return Err(format!("D1 binding {name}: {e}")),
                 }
             }
         };
-        push(serde_json::json!({"name": name, "type": "D1", "resourceId": id}))?;
+        let binding = serde_json::json!({
+            "name": name,
+            "type": "D1",
+            "resourceId": resource.placeholder_id(),
+        });
+        push_planned_binding(&mut plan, &mut names, binding, resource.pending_index())?;
     }
     for (name, target) in queue_cfg {
         let (queue, delay) = match target {
@@ -2864,31 +3319,21 @@ pub async fn translate_plane_bindings(
         let list = queue_list
             .as_ref()
             .expect("queue list loaded when queue bindings exist");
-        let id = match resolve_named_resource(list, "queues", "queue_id", "name", queue) {
-            Ok(id) => id,
-            Err(_) => {
-                // The wrangler queue name is the identity: provision it
-                // under that exact name when the plane does not have one.
-                let mut body = serde_json::json!({"teamId": team, "name": queue});
-                if let Some(delay) = delay {
-                    body["deliveryDelaySeconds"] = serde_json::json!(delay);
-                }
-                let created = client
-                    .post(&format!("/api/v1/cells/{cell}/queues"), body)
-                    .await?;
-                created
-                    .get("queue")
-                    .and_then(|q| q.get("queue_id"))
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .ok_or("plane queue create response has no queue_id")?
-            }
-        };
-        let mut binding = serde_json::json!({"name": name, "type": "QUEUE", "resourceId": id});
+        let resolved = resolve_planned_queue(&mut plan, list, queue, delay)?;
+        let mut binding = serde_json::json!({
+            "name": name,
+            "type": "QUEUE",
+            "resourceId": resolved.resource.placeholder_id(),
+        });
         if let Some(delay) = delay {
             binding["deliveryDelaySeconds"] = serde_json::json!(delay);
         }
-        push(binding)?;
+        push_planned_binding(
+            &mut plan,
+            &mut names,
+            binding,
+            resolved.resource.pending_index(),
+        )?;
     }
     for (name, target) in service_cfg {
         let (service, entrypoint, props) = match target {
@@ -2956,7 +3401,7 @@ pub async fn translate_plane_bindings(
             binding["props"] = serde_json::json!(String::from_utf8(canonical)
                 .map_err(|_| "service props canonical JSON is not UTF-8")?);
         }
-        push(binding)?;
+        push_binding!(binding)?;
     }
     for (name, config) in secrets_store_cfg {
         let object = config
@@ -3007,7 +3452,7 @@ pub async fn translate_plane_bindings(
                 "secrets-store binding {name}: secret '{store_id}/{secret_name}' not found; create it with `of secrets-store put`"
             ));
         }
-        push(serde_json::json!({
+        push_binding!(serde_json::json!({
             "name": name,
             "type": "SECRETS_STORE",
             "resourceId": secret_ref,
@@ -3093,7 +3538,7 @@ pub async fn translate_plane_bindings(
                 "vectorize binding {name}: index '{index_name}' has immutable dimensions/metric that do not match the config"
             ));
         }
-        push(serde_json::json!({
+        push_binding!(serde_json::json!({
             "name": name,
             "type": "VECTORIZE",
             "resourceId": index_id,
@@ -3156,7 +3601,7 @@ pub async fn translate_plane_bindings(
                 "plane k2 binding response resourceId does not match the resolved stream".into(),
             );
         }
-        push(serde_json::json!({
+        push_binding!(serde_json::json!({
             "name": name,
             "type": "K2",
             "resourceId": resource_id,
@@ -3201,7 +3646,7 @@ pub async fn translate_plane_bindings(
                 "plane hyperdrive binding response resourceId does not match the resolved resource"
             ));
         }
-        push(serde_json::json!({
+        push_binding!(serde_json::json!({
             "name": name,
             "type": "HYPERDRIVE",
             "resourceId": resource_id,
@@ -3242,7 +3687,7 @@ pub async fn translate_plane_bindings(
                 "plane PG binding response resourceId does not match the resolved tenant".into(),
             );
         }
-        push(serde_json::json!({
+        push_binding!(serde_json::json!({
             "name": name,
             "type": "PG",
             "resourceId": resource_id,
@@ -3251,7 +3696,7 @@ pub async fn translate_plane_bindings(
         }))?;
     }
     for (name, app_id) in flagship_cfg {
-        push(serde_json::json!({
+        push_binding!(serde_json::json!({
             "name": name,
             "type": "FLAGSHIP",
             "resourceId": app_id,
@@ -3326,7 +3771,7 @@ pub async fn translate_plane_bindings(
         if !allowed_senders.is_empty() {
             out["allowedSenderAddresses"] = serde_json::json!(allowed_senders);
         }
-        push(out)?;
+        push_binding!(out)?;
     }
     for (name, config) in ratelimit_cfg {
         let object = config
@@ -3367,7 +3812,7 @@ pub async fn translate_plane_bindings(
         if period != 10 && period != 60 {
             return Err(format!("rate-limit binding {name}.period must be 10 or 60"));
         }
-        push(serde_json::json!({
+        push_binding!(serde_json::json!({
             "name": name,
             "type": "RATELIMIT",
             "resourceId": format!("{namespace_id}:{limit}:{period}"),
@@ -3387,7 +3832,7 @@ pub async fn translate_plane_bindings(
                 "analytics engine binding {name} dataset must match [A-Za-z0-9_]{{1,256}}"
             ));
         }
-        push(serde_json::json!({
+        push_binding!(serde_json::json!({
             "name": name,
             "type": "ANALYTICS_ENGINE",
             "resourceId": dataset,
@@ -3406,7 +3851,7 @@ pub async fn translate_plane_bindings(
                 "asset binding {name} manifest digest must be 64 lowercase hex characters"
             ));
         }
-        push(serde_json::json!({
+        push_binding!(serde_json::json!({
             "name": name,
             "type": "ASSETS",
             "resourceId": digest,
@@ -3435,18 +3880,37 @@ pub async fn translate_plane_bindings(
                 format!("[bindings].{key}[{index}] must be a binding-name string")
             })?;
             validate_binding_name(name).map_err(|e| format!("{label} binding {name}: {e}"))?;
-            push(serde_json::json!({
+            push_binding!(serde_json::json!({
                 "name": name,
                 "type": ty,
                 "resourceId": resource_id,
             }))?;
         }
     }
-    if out.len() > 64 {
+    if plan.bindings.len() > 64 {
         return Err("control-plane deploy accepts at most 64 resource bindings".into());
     }
-    out.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
-    Ok(out)
+    plan.bindings.sort_by(|a, b| {
+        a.value["name"]
+            .as_str()
+            .cmp(&b.value["name"].as_str())
+    });
+    Ok(plan)
+}
+
+/// Translate bindings and execute any planned provisioning writes in one step.
+/// Deploy uses [`plan_plane_bindings`] plus a separate
+/// [`execute_plane_resource_plan`] call after all deploy validation passes.
+pub async fn translate_plane_bindings(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    worker_name: &str,
+    bindings: &serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut plan = plan_plane_bindings(client, cell, team, worker_name, bindings).await?;
+    execute_plane_resource_plan(client, cell, team, &mut plan).await?;
+    Ok(plan.bindings())
 }
 
 /// Plane version tags share the JavaScript/zod `.max(128)` length
@@ -3546,7 +4010,10 @@ fn queue_row_identity(row: &serde_json::Value) -> Option<(String, String)> {
     Some((id.to_string(), name.to_string()))
 }
 
-fn resolve_queue_row(list: &serde_json::Value, wanted: &str) -> Result<(String, String), String> {
+fn resolve_queue_row_opt(
+    list: &serde_json::Value,
+    wanted: &str,
+) -> Result<Option<(String, String)>, String> {
     let rows = list
         .get("queues")
         .and_then(|v| v.as_array())
@@ -3571,15 +4038,21 @@ fn resolve_queue_row(list: &serde_json::Value, wanted: &str) -> Result<(String, 
     }
     if let Some(found) = by_id {
         if by_name.is_empty() {
-            return Ok(found);
+            return Ok(Some(found));
         }
         return Err(format!("queue name '{wanted}' is ambiguous; use its id"));
     }
     match by_name.as_slice() {
-        [(id, name)] => Ok((id.clone(), name.clone())),
-        [] => Err(format!("queue '{wanted}' not found")),
+        [(id, name)] => Ok(Some((id.clone(), name.clone()))),
+        [] => Ok(None),
         _ => Err(format!("queue name '{wanted}' is ambiguous; use its id")),
     }
+}
+
+#[cfg(test)]
+fn resolve_queue_row(list: &serde_json::Value, wanted: &str) -> Result<(String, String), String> {
+    resolve_queue_row_opt(list, wanted)?
+        .ok_or_else(|| format!("queue '{wanted}' not found"))
 }
 
 fn queue_consumer_u64(
@@ -3605,63 +4078,40 @@ fn queue_consumer_u64(
     Ok(Some(number))
 }
 
-/// Translate normalized `queueConsumers` config into the plane's version
-/// schema. Standalone derives queue ids locally; the control plane owns
-/// server-minted queue ids, so display names are resolved through the plane
-/// and ambiguous names fail closed before the worker is created or replaced.
-/// Resolve a queue by name or id against a freshly listed set, creating it
-/// under the wanted name when the plane has no such queue (automatic
-/// provisioning for consumer and dead-letter queues, mirroring Wrangler).
-async fn resolve_or_create_queue(
-    client: &PlaneClient,
-    cell: &str,
-    team: &str,
-    list: &serde_json::Value,
-    wanted: &str,
-) -> Result<(String, String), String> {
-    match resolve_queue_row(list, wanted) {
-        Ok(pair) => Ok(pair),
-        Err(_) => {
-            let created = client
-                .post(
-                    &format!("/api/v1/cells/{cell}/queues"),
-                    serde_json::json!({"teamId": team, "name": wanted}),
-                )
-                .await?;
-            let id = created
-                .get("queue")
-                .and_then(|q| q.get("queue_id"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string)
-                .ok_or("plane queue create response has no queue_id")?;
-            Ok((id, wanted.to_string()))
-        }
-    }
-}
-
-pub async fn translate_plane_queue_consumers(
+/// Plan normalized `queueConsumers` config into the plane's version schema.
+/// Queue ids are server-minted, so names resolve against the listed set and
+/// missing queues are only scheduled for creation; no write happens until the
+/// whole deploy plan has been validated and executed.
+pub async fn plan_plane_queue_consumers(
     client: &PlaneClient,
     cell: &str,
     team: &str,
     value: Option<&serde_json::Value>,
-) -> Result<Vec<serde_json::Value>, String> {
+    plan: &mut PlaneResourcePlan,
+) -> Result<(), String> {
     let Some(value) = value else {
-        return Ok(Vec::new());
+        return Ok(());
     };
     if value.is_null() {
-        return Ok(Vec::new());
+        return Ok(());
     }
     let rows = value.as_array().ok_or("queueConsumers must be an array")?;
     if rows.len() > 100 {
         return Err("queueConsumers accepts at most 100 entries".into());
     }
     if rows.is_empty() {
-        return Ok(Vec::new());
+        return Ok(());
     }
-    let list = client
-        .get(&format!("/api/v1/cells/{cell}/queues?teamId={team}"))
-        .await?;
-    let mut out = Vec::with_capacity(rows.len());
+    let list = match &plan.queue_list {
+        Some(list) => list.clone(),
+        None => {
+            let list = client
+                .get(&format!("/api/v1/cells/{cell}/queues?teamId={team}"))
+                .await?;
+            plan.queue_list = Some(list.clone());
+            list
+        }
+    };
     let mut seen = std::collections::BTreeSet::new();
     for (index, row) in rows.iter().enumerate() {
         let object = row
@@ -3686,11 +4136,11 @@ pub async fn translate_plane_queue_consumers(
             .and_then(|v| v.as_str())
             .filter(|v| !v.is_empty())
             .ok_or_else(|| format!("queueConsumers[{index}].queue must be a non-empty string"))?;
-        let (queue_id, queue_name) =
-            resolve_or_create_queue(client, cell, team, &list, wanted).await?;
-        if !seen.insert(queue_id.clone()) {
+        let resolved = resolve_planned_queue(plan, &list, wanted, None)?;
+        if !seen.insert(resolved.identity.clone()) {
             return Err(format!(
-                "queueConsumers[{index}] duplicates queue '{queue_name}'"
+                "queueConsumers[{index}] duplicates queue '{}'",
+                resolved.name
             ));
         }
         let dead_letter = match object.get("deadLetterQueue") {
@@ -3701,10 +4151,10 @@ pub async fn translate_plane_queue_consumers(
         };
         let dead_letter = match dead_letter {
             None => None,
-            Some(wanted) => Some(resolve_or_create_queue(client, cell, team, &list, wanted).await?),
+            Some(wanted) => Some(resolve_planned_queue(plan, &list, wanted, None)?),
         };
-        if let Some((dead_id, _)) = &dead_letter {
-            if dead_id == &queue_id {
+        if let Some(dead) = &dead_letter {
+            if dead.identity == resolved.identity {
                 return Err(format!(
                     "queueConsumers[{index}] deadLetterQueue must differ from queue"
                 ));
@@ -3741,11 +4191,11 @@ pub async fn translate_plane_queue_consumers(
             })
             .transpose()?;
         let mut translated = serde_json::json!({
-            "queueId": queue_id,
-            "queueName": queue_name,
+            "queueId": resolved.resource.placeholder_id(),
+            "queueName": resolved.name,
         });
-        if let Some((dead_id, _)) = dead_letter {
-            translated["deadLetterQueueId"] = serde_json::json!(dead_id);
+        if let Some(dead) = &dead_letter {
+            translated["deadLetterQueueId"] = serde_json::json!(dead.resource.placeholder_id());
         }
         if let Some(v) = max_batch_size {
             translated["maxBatchSize"] = serde_json::json!(v);
@@ -3762,9 +4212,28 @@ pub async fn translate_plane_queue_consumers(
         if let Some(v) = max_concurrency {
             translated["maxConcurrency"] = serde_json::json!(v);
         }
-        out.push(translated);
+        plan.queue_consumers.push(PlannedQueueConsumer {
+            value: translated,
+            pending_queue: resolved.resource.pending_index(),
+            pending_dead_letter_queue: dead_letter
+                .as_ref()
+                .and_then(|dead| dead.resource.pending_index()),
+        });
     }
-    Ok(out)
+    Ok(())
+}
+
+/// Translate queue consumers and immediately execute any planned provisioning.
+pub async fn translate_plane_queue_consumers(
+    client: &PlaneClient,
+    cell: &str,
+    team: &str,
+    value: Option<&serde_json::Value>,
+) -> Result<Vec<serde_json::Value>, String> {
+    let mut plan = PlaneResourcePlan::default();
+    plan_plane_queue_consumers(client, cell, team, value, &mut plan).await?;
+    execute_plane_resource_plan(client, cell, team, &mut plan).await?;
+    Ok(plan.queue_consumers())
 }
 
 /// The namespace id in a plane `POST kv/namespaces` response. Older planes
@@ -3809,13 +4278,13 @@ pub fn valid_plane_k2_stream_name(value: &str) -> bool {
 /// selector that is one row's id and a different row's display name is
 /// likewise ambiguous and fails closed, so a shadowing display name
 /// cannot redirect an operator to the id row.
-pub fn resolve_named_resource(
+fn resolve_named_resource_opt(
     list: &serde_json::Value,
     list_key: &str,
     id_key: &str,
     name_key: &str,
     wanted: &str,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let rows = list
         .get(list_key)
         .and_then(|v| v.as_array())
@@ -3836,17 +4305,28 @@ pub fn resolve_named_resource(
         if by_name.iter().any(|index| !by_id.contains(index)) {
             return Err(format!("resource name '{wanted}' is ambiguous; use its id"));
         }
-        return Ok(wanted.to_string());
+        return Ok(Some(wanted.to_string()));
     }
     let matches: Vec<&str> = by_name
         .iter()
         .filter_map(|index| row_string(&rows[*index], id_key, &camel_id))
         .collect();
     match matches.as_slice() {
-        [one] => Ok((*one).to_string()),
-        [] => Err(format!("resource '{wanted}' not found")),
+        [one] => Ok(Some((*one).to_string())),
+        [] => Ok(None),
         _ => Err(format!("resource name '{wanted}' is ambiguous; use its id")),
     }
+}
+
+pub fn resolve_named_resource(
+    list: &serde_json::Value,
+    list_key: &str,
+    id_key: &str,
+    name_key: &str,
+    wanted: &str,
+) -> Result<String, String> {
+    resolve_named_resource_opt(list, list_key, id_key, name_key, wanted)?
+        .ok_or_else(|| format!("resource '{wanted}' not found"))
 }
 
 #[cfg(test)]
@@ -4181,6 +4661,243 @@ mod tests {
             vec![format!("{method} {path}")]
         });
         (format!("http://{addr}"), server)
+    }
+
+    #[derive(Default)]
+    struct MockPlaneState {
+        kv: Vec<serde_json::Value>,
+        buckets: Vec<serde_json::Value>,
+        d1: Vec<serde_json::Value>,
+        queues: Vec<serde_json::Value>,
+        kv_conflict_once: bool,
+        r2_fail_once: Option<u16>,
+        r2_conflict_once: bool,
+    }
+
+    struct MockPlane {
+        url: String,
+        state: std::sync::Arc<std::sync::Mutex<MockPlaneState>>,
+        requests: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Drop for MockPlane {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    impl MockPlane {
+        async fn start(initial: MockPlaneState) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let state = std::sync::Arc::new(std::sync::Mutex::new(initial));
+            let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let state_for_task = state.clone();
+            let requests_for_task = requests.clone();
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let Some((method, path, body)) = read_mock_request(&mut socket).await else {
+                        continue;
+                    };
+                    requests_for_task
+                        .lock()
+                        .unwrap()
+                        .push(format!("{method} {path}"));
+                    let (status, payload) = mock_plane_response(
+                        &state_for_task,
+                        &method,
+                        &path,
+                        body.as_deref().unwrap_or(&[]),
+                    );
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    use tokio::io::AsyncWriteExt;
+                    let _ = socket.write_all(response.as_bytes()).await;
+                }
+            });
+            Self {
+                url: format!("http://{addr}"),
+                state,
+                requests,
+                task,
+            }
+        }
+
+        fn requests(&self) -> Vec<String> {
+            self.requests.lock().unwrap().clone()
+        }
+
+        fn post_count(&self, prefix: &str) -> usize {
+            let wanted = format!("POST {prefix}");
+            self.requests()
+                .iter()
+                .filter(|request| request.as_str() == wanted)
+                .count()
+        }
+    }
+
+    async fn read_mock_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> Option<(String, String, Option<Vec<u8>>)> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let head_end = loop {
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(index) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break index;
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let mut parts = head.lines().next()?.split_whitespace();
+        let method = parts.next()?.to_string();
+        let path = parts.next()?.to_string();
+        let content_length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        let body_start = head_end + 4;
+        while buf.len() < body_start + content_length {
+            let n = socket.read(&mut chunk).await.ok()?;
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let body = buf
+            .get(body_start..body_start + content_length)
+            .map(|bytes| bytes.to_vec());
+        Some((method, path, body))
+    }
+
+    fn mock_plane_response(
+        state: &std::sync::Mutex<MockPlaneState>,
+        method: &str,
+        path: &str,
+        body: &[u8],
+    ) -> (u16, String) {
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+        let mut state = state.lock().unwrap();
+        let ok = |value: serde_json::Value| (200u16, serde_json::json!({"data": value}).to_string());
+        let not_found = || {
+            (
+                404u16,
+                r#"{"error":{"code":"NOT_FOUND","message":"not found"}}"#.to_string(),
+            )
+        };
+        if method == "GET" && path.starts_with("/api/v1/cells/local/kv/namespaces") {
+            return ok(serde_json::json!({"namespaces": state.kv}));
+        }
+        if method == "POST" && path == "/api/v1/cells/local/kv/namespaces" {
+            let title = body["title"].as_str().unwrap_or("").to_string();
+            let row = serde_json::json!({
+                "namespace_id": format!("kv-{title}"),
+                "title": title,
+            });
+            if state.kv_conflict_once {
+                state.kv_conflict_once = false;
+                if !state.kv.iter().any(|row| row["title"] == title) {
+                    state.kv.push(row);
+                }
+                return (
+                    409,
+                    r#"{"error":{"code":"CONFLICT","message":"namespace already exists"}}"#
+                        .to_string(),
+                );
+            }
+            if !state.kv.iter().any(|row| row["title"] == title) {
+                state.kv.push(row.clone());
+            }
+            return (201, serde_json::json!({"data": {"namespace": row}}).to_string());
+        }
+        if method == "GET" && path.starts_with("/api/v1/cells/local/r2/buckets") {
+            return ok(serde_json::json!({"buckets": state.buckets}));
+        }
+        if method == "POST" && path == "/api/v1/cells/local/r2/buckets" {
+            if let Some(status) = state.r2_fail_once.take() {
+                return (
+                    status,
+                    r#"{"error":{"code":"BOOM","message":"simulated create failure"}}"#.to_string(),
+                );
+            }
+            let name = body["bucketName"].as_str().unwrap_or("").to_string();
+            let row = serde_json::json!({"bucket_name": name});
+            if !state.buckets.iter().any(|row| row["bucket_name"] == name) {
+                state.buckets.push(row.clone());
+            }
+            if state.r2_conflict_once {
+                state.r2_conflict_once = false;
+                return (
+                    409,
+                    r#"{"error":{"code":"CONFLICT","message":"bucket already exists"}}"#
+                        .to_string(),
+                );
+            }
+            return (201, serde_json::json!({"data": {"bucket": row}}).to_string());
+        }
+        if method == "GET" && path.starts_with("/api/v1/cells/local/d1/databases") {
+            return ok(serde_json::json!({"databases": state.d1}));
+        }
+        if method == "POST" && path == "/api/v1/cells/local/d1/databases" {
+            let name = body["name"].as_str().unwrap_or("").to_string();
+            let row = serde_json::json!({
+                "database_id": format!("d1-{name}"),
+                "name": name,
+            });
+            if !state.d1.iter().any(|row| row["name"] == name) {
+                state.d1.push(row.clone());
+            }
+            return (201, serde_json::json!({"data": {"database": row}}).to_string());
+        }
+        if method == "GET" && path.starts_with("/api/v1/cells/local/queues") {
+            return ok(serde_json::json!({"queues": state.queues}));
+        }
+        if method == "POST" && path == "/api/v1/cells/local/queues" {
+            let name = body["name"].as_str().unwrap_or("").to_string();
+            let existing = state
+                .queues
+                .iter()
+                .find(|row| row["name"] == name)
+                .cloned();
+            let row = existing.unwrap_or_else(|| {
+                let row = serde_json::json!({
+                    "queue_id": format!("q-{name}"),
+                    "name": name,
+                });
+                state.queues.push(row.clone());
+                row
+            });
+            return (200, serde_json::json!({"data": {"queue": row}}).to_string());
+        }
+        not_found()
+    }
+
+    fn local_client(url: String) -> PlaneClient {
+        let profile = PlaneProfile {
+            url,
+            token: token(),
+            cell_id: Some("local".into()),
+            team_id: Some("local".into()),
+        };
+        PlaneClient::new(&profile).unwrap()
     }
 
     async fn read_http_request(socket: &mut tokio::net::TcpStream) {
@@ -4552,6 +5269,347 @@ mod tests {
         // Four list reads, then one create per missing resource.
         assert_eq!(seen.len(), 8, "{seen:?}");
         assert!(seen[4..].iter().all(|p| p.starts_with("POST ")), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn mixed_binding_validation_failure_creates_nothing() {
+        let plane = MockPlane::start(MockPlaneState::default()).await;
+        let client = local_client(plane.url.clone());
+        let bindings = serde_json::json!({
+            "kv": {"CACHE": {"autoProvision": true}},
+            "r2": {"FILES": "missing-bucket"}
+        });
+        let err = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+            .await
+            .unwrap_err();
+        assert!(err.contains("bucket 'missing-bucket' not found"), "{err}");
+        let requests = plane.requests();
+        assert!(
+            requests.iter().all(|request| request.starts_with("GET ")),
+            "validation failure issued a write: {requests:?}"
+        );
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("GET /api/v1/cells/local/kv/namespaces")));
+        assert!(requests
+            .iter()
+            .any(|request| request.starts_with("GET /api/v1/cells/local/r2/buckets")));
+    }
+
+    #[tokio::test]
+    async fn duplicate_binding_names_fail_before_provisioning() {
+        let plane = MockPlane::start(MockPlaneState::default()).await;
+        let client = local_client(plane.url.clone());
+        let bindings = serde_json::json!({
+            "kv": {"SHARED": {"autoProvision": true}},
+            "r2": {"SHARED": {"autoProvision": true}}
+        });
+        let err = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+            .await
+            .unwrap_err();
+        assert!(err.contains("binding name 'SHARED' is declared more than once"), "{err}");
+        let requests = plane.requests();
+        assert!(
+            requests.iter().all(|request| request.starts_with("GET ")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn later_invalid_service_reference_fails_before_provisioning() {
+        let plane = MockPlane::start(MockPlaneState::default()).await;
+        let client = local_client(plane.url.clone());
+        let bindings = serde_json::json!({
+            "kv": {"CACHE": {"autoProvision": true}},
+            "service": {"API": "missing-worker"}
+        });
+        let err = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("service binding API target worker 'missing-worker' not found"),
+            "{err}"
+        );
+        let requests = plane.requests();
+        assert!(
+            requests.iter().all(|request| request.starts_with("GET ")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_queue_consumers_fail_before_provisioning() {
+        let client_plane = MockPlane::start(MockPlaneState::default()).await;
+        let client = local_client(client_plane.url.clone());
+        let duplicate = serde_json::json!([
+            {"queue": "dup-queue"},
+            {"queue": "dup-queue"}
+        ]);
+        let err = translate_plane_queue_consumers(&client, "local", "local", Some(&duplicate))
+            .await
+            .unwrap_err();
+        assert!(err.contains("duplicates queue 'dup-queue'"), "{err}");
+        let invalid = serde_json::json!([
+            {"queue": "new-queue", "maxBatchTimeoutMs": 1500}
+        ]);
+        let err = translate_plane_queue_consumers(&client, "local", "local", Some(&invalid))
+            .await
+            .unwrap_err();
+        assert!(err.contains("maxBatchTimeoutMs must be whole seconds"), "{err}");
+        let self_dead_letter = serde_json::json!([
+            {"queue": "new-queue", "deadLetterQueue": "new-queue"}
+        ]);
+        let err =
+            translate_plane_queue_consumers(&client, "local", "local", Some(&self_dead_letter))
+                .await
+                .unwrap_err();
+        assert!(err.contains("deadLetterQueue must differ from queue"), "{err}");
+        let requests = client_plane.requests();
+        assert!(
+            requests.iter().all(|request| request.starts_with("GET ")),
+            "{requests:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_bindings_create_only_missing_resources() {
+        let mut initial = MockPlaneState::default();
+        initial.kv.push(serde_json::json!({
+            "namespace_id": "ns-existing",
+            "title": "cache-ns"
+        }));
+        initial
+            .buckets
+            .push(serde_json::json!({"bucket_name": "media"}));
+        initial.queues.push(serde_json::json!({
+            "queue_id": "q-existing",
+            "name": "jobs"
+        }));
+        let plane = MockPlane::start(initial).await;
+        let client = local_client(plane.url.clone());
+        let bindings = serde_json::json!({
+            "kv": {"CACHE": "cache-ns", "AUTO": {"autoProvision": true}},
+            "r2": {"BUCKET": "media", "UPLOADS": {"autoProvision": true}},
+            "d1": {"DB": {"autoProvision": true}},
+            "queue": {"JOBS": "jobs", "NEW": "new-q"}
+        });
+        let out = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                serde_json::json!({"name": "AUTO", "type": "KV", "resourceId": "kv-hello-auto"}),
+                serde_json::json!({"name": "BUCKET", "type": "R2", "resourceId": "media"}),
+                serde_json::json!({"name": "CACHE", "type": "KV", "resourceId": "ns-existing"}),
+                serde_json::json!({"name": "DB", "type": "D1", "resourceId": "d1-hello-db"}),
+                serde_json::json!({"name": "JOBS", "type": "QUEUE", "resourceId": "q-existing"}),
+                serde_json::json!({"name": "NEW", "type": "QUEUE", "resourceId": "q-new-q"}),
+                serde_json::json!({"name": "UPLOADS", "type": "R2", "resourceId": "hello-uploads"}),
+            ]
+        );
+        let requests = plane.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.starts_with("POST "))
+                .count(),
+            4,
+            "{requests:?}"
+        );
+        assert_eq!(
+            plane.post_count("/api/v1/cells/local/kv/namespaces"),
+            1,
+            "{requests:?}"
+        );
+        assert_eq!(
+            plane.post_count("/api/v1/cells/local/r2/buckets"),
+            1,
+            "{requests:?}"
+        );
+        assert_eq!(
+            plane.post_count("/api/v1/cells/local/d1/databases"),
+            1,
+            "{requests:?}"
+        );
+        assert_eq!(
+            plane.post_count("/api/v1/cells/local/queues"),
+            1,
+            "{requests:?}"
+        );
+        let state = plane.state.lock().unwrap();
+        assert_eq!(state.kv.len(), 2);
+        assert!(state.kv.iter().any(|row| row["title"] == "cache-ns"));
+        assert_eq!(state.buckets.len(), 2);
+        assert!(state.buckets.iter().any(|row| row["bucket_name"] == "media"));
+        assert_eq!(state.d1.len(), 1);
+        assert_eq!(state.queues.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn binding_and_consumer_share_one_pending_queue_create() {
+        let plane = MockPlane::start(MockPlaneState::default()).await;
+        let client = local_client(plane.url.clone());
+        let bindings = serde_json::json!({
+            "queue": {"JOBS": "jobs"}
+        });
+        let mut plan = plan_plane_bindings(&client, "local", "local", "hello", &bindings)
+            .await
+            .unwrap();
+        let consumers = serde_json::json!([
+            {"queue": "jobs", "deadLetterQueue": "dlq"}
+        ]);
+        plan_plane_queue_consumers(
+            &client,
+            "local",
+            "local",
+            Some(&consumers),
+            &mut plan,
+        )
+        .await
+        .unwrap();
+        execute_plane_resource_plan(&client, "local", "local", &mut plan)
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.bindings(),
+            vec![serde_json::json!({
+                "name": "JOBS",
+                "type": "QUEUE",
+                "resourceId": "q-jobs"
+            })]
+        );
+        assert_eq!(
+            plan.queue_consumers(),
+            vec![serde_json::json!({
+                "queueId": "q-jobs",
+                "queueName": "jobs",
+                "deadLetterQueueId": "q-dlq"
+            })]
+        );
+        assert_eq!(
+            plane.post_count("/api/v1/cells/local/queues"),
+            2,
+            "{:?}",
+            plane.requests()
+        );
+    }
+
+    #[tokio::test]
+    async fn partial_create_failure_reports_created_and_retry_reuses_them() {
+        let mut initial = MockPlaneState::default();
+        initial
+            .buckets
+            .push(serde_json::json!({"bucket_name": "media"}));
+        initial.r2_fail_once = Some(500);
+        let plane = MockPlane::start(initial).await;
+        let client = local_client(plane.url.clone());
+        let bindings = serde_json::json!({
+            "kv": {"CACHE": {"autoProvision": true}},
+            "r2": {"MEDIA": "media", "UPLOADS": {"autoProvision": true}}
+        });
+        let err = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+            .await
+            .unwrap_err();
+        assert!(err.contains("plane API HTTP 500"), "{err}");
+        assert!(err.contains("KV namespace 'hello-cache'"), "{err}");
+        assert!(err.contains("R2 bucket 'media'"), "{err}");
+        assert!(err.contains("retry the deploy"), "{err}");
+        let first_requests = plane.requests();
+        assert!(
+            !first_requests.iter().any(|request| request.starts_with("DELETE ")),
+            "{first_requests:?}"
+        );
+        {
+            let state = plane.state.lock().unwrap();
+            assert_eq!(state.kv.len(), 1);
+            assert!(state.buckets.iter().any(|row| row["bucket_name"] == "media"));
+            assert!(!state.buckets.iter().any(|row| row["bucket_name"] == "hello-uploads"));
+        }
+        let out = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                serde_json::json!({"name": "CACHE", "type": "KV", "resourceId": "kv-hello-cache"}),
+                serde_json::json!({"name": "MEDIA", "type": "R2", "resourceId": "media"}),
+                serde_json::json!({"name": "UPLOADS", "type": "R2", "resourceId": "hello-uploads"}),
+            ]
+        );
+        let all_requests = plane.requests();
+        assert_eq!(
+            all_requests
+                .iter()
+                .filter(|request| {
+                    request.as_str() == "POST /api/v1/cells/local/kv/namespaces"
+                })
+                .count(),
+            1,
+            "{all_requests:?}"
+        );
+        assert_eq!(
+            all_requests
+                .iter()
+                .filter(|request| request.as_str() == "POST /api/v1/cells/local/r2/buckets")
+                .count(),
+            2,
+            "{all_requests:?}"
+        );
+        assert!(
+            !all_requests.iter().any(|request| request.starts_with("DELETE ")),
+            "{all_requests:?}"
+        );
+        let state = plane.state.lock().unwrap();
+        assert!(state.kv.iter().any(|row| row["title"] == "hello-cache"));
+        assert!(state.buckets.iter().any(|row| row["bucket_name"] == "media"));
+        assert!(state.buckets.iter().any(|row| row["bucket_name"] == "hello-uploads"));
+    }
+
+    #[tokio::test]
+    async fn create_conflict_reuses_concurrently_created_resources() {
+        let mut initial = MockPlaneState::default();
+        initial.kv_conflict_once = true;
+        initial.r2_conflict_once = true;
+        let plane = MockPlane::start(initial).await;
+        let client = local_client(plane.url.clone());
+        let bindings = serde_json::json!({
+            "kv": {"CACHE": {"autoProvision": true}},
+            "r2": {"UPLOADS": {"autoProvision": true}}
+        });
+        let out = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            vec![
+                serde_json::json!({"name": "CACHE", "type": "KV", "resourceId": "kv-hello-cache"}),
+                serde_json::json!({"name": "UPLOADS", "type": "R2", "resourceId": "hello-uploads"}),
+            ]
+        );
+        let requests = plane.requests();
+        assert!(
+            !requests.iter().any(|request| request.starts_with("DELETE ")),
+            "{requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| {
+                    request.as_str() == "POST /api/v1/cells/local/kv/namespaces"
+                })
+                .count(),
+            1,
+            "{requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.as_str() == "POST /api/v1/cells/local/r2/buckets")
+                .count(),
+            1,
+            "{requests:?}"
+        );
     }
 
     #[tokio::test]
