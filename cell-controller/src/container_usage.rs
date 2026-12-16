@@ -94,13 +94,26 @@ struct UsageInstance {
     volumes: Vec<VolumeUsageReport>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Counters {
     cpu_ns: u64,
     net_rx: u64,
     net_tx: u64,
     blk_read: u64,
     blk_write: u64,
+}
+
+/// Persisted container counter baseline. The controller stores this with the
+/// report state so a controller-only restart does not lose the previous
+/// sample and silently drop (or duplicate) a container usage window.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ContainerUsageState {
+    #[serde(default)]
+    last_sampled_at_ms: Option<i64>,
+    #[serde(default)]
+    baselines: BTreeMap<String, (String, Counters)>,
 }
 
 impl Counters {
@@ -145,6 +158,19 @@ impl ContainerUsageReader {
             baselines: BTreeMap::new(),
             parse_error_warned: None,
         }
+    }
+
+    pub(crate) fn snapshot_state(&self) -> ContainerUsageState {
+        ContainerUsageState {
+            last_sampled_at_ms: self.last_sampled_at_ms,
+            baselines: self.baselines.clone(),
+        }
+    }
+
+    pub(crate) fn restore_state(&mut self, state: ContainerUsageState) {
+        self.last_sampled_at_ms = state.last_sampled_at_ms;
+        self.baselines = state.baselines;
+        self.parse_error_warned = None;
     }
 
     pub fn read(&mut self, now_ms: i64) -> Vec<ContainerUsageReport> {
