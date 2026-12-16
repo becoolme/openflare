@@ -1,6 +1,6 @@
 use super::*;
 use crate::execset::{CellOp, ExecutedSet, SeenSet};
-use crate::lease::MemoryLeaseStore;
+use crate::lease::{LeaseClaim, LeaseError, MemoryLeaseStore};
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
@@ -130,6 +130,188 @@ fn terminal(execution: CronRunExecution) -> CellOpAck {
         CronRunExecution::Terminal(ack) => ack,
         CronRunExecution::Defer => panic!("expected terminal ack"),
     }
+}
+
+#[derive(Clone)]
+struct ManualClock {
+    now: Arc<Mutex<DateTime<Utc>>>,
+}
+
+impl ManualClock {
+    fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            now: Arc::new(Mutex::new(now)),
+        }
+    }
+
+    fn get(&self) -> DateTime<Utc> {
+        *self.now.lock().unwrap()
+    }
+
+    fn set(&self, now: DateTime<Utc>) {
+        *self.now.lock().unwrap() = now;
+    }
+}
+
+struct BlockingLease {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+    claim: Mutex<Option<LeaseClaim>>,
+}
+
+impl BlockingLease {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+            claim: Mutex::new(None),
+        })
+    }
+
+    async fn wait_for_claim(&self) {
+        self.entered.notified().await;
+    }
+
+    fn release_claim(&self) {
+        self.release.notify_one();
+    }
+}
+
+#[async_trait::async_trait]
+impl LeaseStore for BlockingLease {
+    async fn claim(
+        &self,
+        holder: &str,
+        ttl: ChronoDuration,
+        now: DateTime<Utc>,
+    ) -> Result<LeaseOutcome, LeaseError> {
+        self.entered.notify_one();
+        self.release.notified().await;
+        let claim = LeaseClaim {
+            holder: holder.into(),
+            until: now + ttl,
+            epoch: 7,
+        };
+        *self.claim.lock().unwrap() = Some(claim.clone());
+        Ok(LeaseOutcome::Held(claim))
+    }
+
+    fn held(&self, claim: &LeaseClaim, now: DateTime<Utc>) -> bool {
+        self.claim.lock().unwrap().as_ref().is_some_and(|current| {
+            current.holder == claim.holder && current.epoch == claim.epoch && now < current.until
+        })
+    }
+}
+
+const BLOCKED_CLAIM_TEST_START_SECS: i64 = 4_000_000_000;
+
+async fn execute_after_claim_time_jump(
+    op_valid_for_secs: i64,
+    desired_valid_for_secs: i64,
+    advance_by_secs: i64,
+    lease_ttl_ms: i64,
+) -> (
+    CronRunExecution,
+    Arc<Mutex<Vec<(serde_json::Value, String)>>>,
+) {
+    let (host, hits) = host_server(
+        StatusCode::OK,
+        json!({"delivered": true, "outcome": "ok", "duplicate": false}),
+    )
+    .await;
+    let start = DateTime::from_timestamp(BLOCKED_CLAIM_TEST_START_SECS, 0).unwrap();
+    let clock = ManualClock::new(start);
+    let lease = BlockingLease::new();
+    let lease_dyn: Arc<dyn LeaseStore> = lease.clone();
+    let mut exec = CronRunExecutor::new(
+        &[("pod-0".into(), host)],
+        Duration::from_secs(3),
+        lease_dyn,
+        "ctrl-0",
+        ChronoDuration::milliseconds(lease_ttl_ms),
+    )
+    .unwrap();
+    let exec_clock = clock.clone();
+    exec.clock = Arc::new(move || exec_clock.get());
+
+    let op = op(
+        "op-blocked-claim",
+        json!({"scheduleId": "c1"}),
+        Some((start + ChronoDuration::seconds(op_valid_for_secs)).timestamp()),
+    );
+    let desired_expiry = Some(start + ChronoDuration::seconds(desired_valid_for_secs));
+    let task = tokio::spawn(async move {
+        let desired = desired();
+        exec.execute(&op, Some(&desired), desired_expiry).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), lease.wait_for_claim())
+        .await
+        .expect("execution did not reach the lease claim");
+    clock.set(start + ChronoDuration::seconds(advance_by_secs));
+    lease.release_claim();
+    let execution = tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .expect("execution did not finish after the lease claim")
+        .unwrap();
+    (execution, hits)
+}
+
+#[tokio::test]
+async fn op_expiring_during_lease_claim_is_expired_without_dispatch() {
+    let (execution, hits) = execute_after_claim_time_jump(10, 3_600, 11, 3_600_000).await;
+    let ack = terminal(execution);
+    assert_eq!(ack.status, "EXPIRED");
+    assert_eq!(ack.error.as_deref(), Some("dispatch deadline passed"));
+    assert!(hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn desired_expiring_during_lease_claim_fails_without_dispatch() {
+    let (execution, hits) = execute_after_claim_time_jump(3_600, 10, 11, 3_600_000).await;
+    let ack = terminal(execution);
+    assert_eq!(ack.status, "FAILED");
+    assert_eq!(ack.error.as_deref(), Some("desired.expired"));
+    assert!(hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn valid_run_after_lease_claim_still_dispatches_once_with_stable_identity() {
+    let (execution, hits) = execute_after_claim_time_jump(3_600, 3_600, 1, 3_600_000).await;
+    let ack = terminal(execution);
+    assert_eq!(ack.status, "DONE");
+    let expected_scheduled_time = DateTime::from_timestamp(
+        BLOCKED_CLAIM_TEST_START_SECS + 3_600 - CRON_RUN_DEFAULT_TTL_SECS,
+        0,
+    )
+    .unwrap()
+    .to_rfc3339_opts(SecondsFormat::Millis, true);
+    assert_eq!(
+        ack.result.unwrap()["scheduledTime"],
+        expected_scheduled_time
+    );
+
+    let hits = hits.lock().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].0["scheduleId"],
+        manual_schedule_slot("op-blocked-claim")
+    );
+    assert_eq!(hits[0].0["scheduledTime"], expected_scheduled_time);
+    assert_eq!(
+        hits[0].1,
+        format!(
+            "team-a:w1:of_v1:{}:{}",
+            manual_schedule_slot("op-blocked-claim"),
+            expected_scheduled_time
+        )
+    );
+}
+
+#[tokio::test]
+async fn lease_loss_after_claim_still_defers_without_dispatch() {
+    let (execution, hits) = execute_after_claim_time_jump(3_600, 3_600, 2, 1_500).await;
+    assert_eq!(execution, CronRunExecution::Defer);
+    assert!(hits.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
