@@ -155,9 +155,11 @@ invoking user's privileges. Only run `cloudflare.config.*` or
 stderr naming the config file and stating that project code can access
 files and the network with the invoking user's privileges. **Never run
 `of check` (or `of deploy`, `of build`, `of dev`, `of doctor`) on an
-untrusted project or pull request in Node mode**; use
-`--config-sandbox=worker` for untrusted code, and treat `of check` as an
-offline gate only for trusted trees in Node mode.
+untrusted project or pull request in Node mode**. `--config-sandbox=worker`
+confines executable config evaluation, but it does not sandbox a static
+`[build] command` where that hook applies; inspect or remove such a hook
+before running these commands on an untrusted checkout, and treat `of check`
+as an offline gate only for trusted trees.
 
 ### Worker sandbox (`--config-sandbox=worker`)
 
@@ -252,9 +254,9 @@ Node.
 
 ## Behaviors
 
-- **supported / partial** — a normalized runtime setting: parsed,
-  validated, and carried into the signed worker-version input. Partial
-  means the documented strict subset only.
+- **supported / partial** — a normalized setting: parsed, validated, and
+  carried into the signed worker-version input or the documented
+  dev/artifact pipeline. Partial means the documented strict subset only.
 - **CLI build effect** — read by CLI orchestration rather than carried
   as a runtime field. It can execute local commands or decide which
   files are packed, so it is never equivalent to "ignored".
@@ -267,15 +269,17 @@ Node.
 
 | Field | Class | Current behavior |
 | --- | --- | --- |
-| `build` | CLI build effect | `[build] command` is omitted from the normalized runtime config, but the CLI reads it from a static `wrangler.toml`/`wrangler.json`/`wrangler.jsonc` and runs it through `sh -c` before `of check`, `of build`, `of deploy`, and the first `of dev` deploy for a non-vite project. `of check` is therefore not side-effect-free for such a project. `cwd` selects an in-project command directory and `watch_dir` scopes dev rebuilds. |
+| `build` | CLI build effect | `[build] command` is omitted from the normalized runtime config, but the CLI reads it from a static `wrangler.toml`/`wrangler.json`/`wrangler.jsonc` and runs it through `sh -c` before `of check`, `of build`, `of deploy`, and the initial `of dev` deploy for a non-vite project; `of dev` can run it again for watched rebuilds. `of check` is therefore not side-effect-free for such a project. `cwd` selects an in-project command directory and `watch_dir` scopes dev rebuilds. |
 | `placement`, including `placement.mode` | accepted but unapplied hint | accepted and dropped as a whole. Smart Placement and region hints have no scheduling effect and do not change the normalized bundle input. |
-| `containers` | normalized runtime setting (partial) | the strict digest-pinned subset is normalized and projected into the worker-version input. This is packaging validation, not proof of a live container deployment or control-plane rollout; see [Containers](bindings/containers.md). |
+| `containers` | normalized runtime setting (partial) | the strict digest-pinned subset is normalized and projected into the worker-version input. This is packaging validation, not proof of a live container deployment or control-plane rollout of this form; see [Containers](bindings/containers.md). |
 | `containers[].name`, `containers[].image_build_context`, `containers[].image_vars`, `containers[].rollout`, `containers[].constraints`, `containers[].ssh` | unsupported fields | fail closed with `OF_CONFIG_UNSUPPORTED_FIELD`; nested image build keys do the same. |
 
 ## Normalized runtime settings
 
-These top-level keys parse into the normalized worker configuration and the
-signed worker-version input. "Partial" means the documented strict subset.
+These top-level keys parse into the normalized worker configuration.
+Runtime rows are carried into the signed worker-version input; rows marked
+dev-only or bundle-shaping affect only that documented pipeline. "Partial"
+means the documented strict subset.
 
 | Key | Behavior | Code location |
 | --- | --- | --- |
@@ -306,7 +310,7 @@ signed worker-version input. "Partial" means the documented strict subset.
 | `ai` | partial — Workers AI binding; table keys `binding` (required) and `remote` (accepted and ignored — inference always relays to the cell's configured upstream). `env.<binding>` is the `Ai` class (`.run(model, inputs)`): chat + embeddings relay to the operator-configured OpenAI-compatible upstream with true SSE streaming. Renders `wrapped` → `cloudflare-internal:ai-api` → `facade-ai` → provider. See [Workers AI](bindings/ai.md) | `project_cfg.rs` `ai` arm |
 | `durable_objects` | supported — see [Durable Objects](bindings/durable-objects.md); `bindings[]` with `name`, `class_name`, `script_name` | `project_cfg.rs:1003` |
 | `migrations` | supported — `tag`, `new_classes`, `new_sqlite_classes`, `renamed_classes` (`{from,to}`), `deleted_classes`; **`transferred_classes` rejected** | `project_cfg.rs:1062` |
-| `containers` | partial — strict digest-pinned subset attached to same-worker SQLite Durable Object classes; see [Containers](bindings/containers.md) and the section below. Build, mutable-tag, rollout, constraint and SSH semantics fail closed | `project_cfg.rs` `containers` arm; `worker_pkg.rs` container assembly |
+| `containers` | partial — strict digest-pinned subset attached to same-worker SQLite Durable Object classes; see [Containers](bindings/containers.md) and the section below. Image builds, tag-only mutable references, rollout policy, constraints and SSH fail closed | `project_cfg.rs` `containers` arm; `worker_pkg.rs` container assembly |
 | `triggers` | supported — `crons` only; see [Cron Triggers](bindings/cron-triggers.md) | `project_cfg.rs:1179` |
 | `route` / `routes` | supported — pattern strings or `{ pattern }` → `routeHostnames`; `{ pattern, custom_domain = true }` → `customDomains` (bare FQDN claim, `enabled = false` drops it); `zone_name`/`zone_id`/`previews_enabled` accepted and ignored; `route` and `routes` are mutually exclusive (`OF_CONFIG_INVALID`) | `project_cfg.rs:1591`, `route_to_hostname` `:555` |
 | `assets` | supported — see [Static assets](bindings/static-assets.md); `directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`, `base_path` | `project_cfg.rs:1235` |
@@ -382,12 +386,14 @@ a digest-pinned `image` and accepts static `instance_type` /
 `max_instances`; `scheduling_policy = "durable_object"` instead carries
 digest-pinned named `[containers.images]` entries. `name`,
 `image_build_context`, `image_vars`, `rollout`, `constraints`, `ssh`,
-nested image `dockerfile` / `build_context` / `build_vars`, mutable tags,
-and unknown fields fail closed.
+nested image `dockerfile` / `build_context` / `build_vars`, mutable tag-only
+references, and unknown fields fail closed.
 
 `of check` validating this shape means the declaration packed into the
 signed version input. It does not pull an image, start a container, or
-prove control-plane rollout support.
+prove control-plane rollout support for this form. Control-plane deploys and
+`of build --format openflare-artifact` currently reject the declaration
+rather than omitting it.
 
 ## CLI build effects
 
@@ -396,7 +402,10 @@ strict normalizer omits it from the signed worker-version input, but
 that omission does **not** mean the CLI ignores it. For a plain or
 framework project with a static `wrangler.toml`, `wrangler.json`, or
 `wrangler.jsonc` that is not already handled by the vite-plugin path,
-`of check`, `of build`, `of deploy` and the first `of dev` deploy run:
+`of check`, `of build`, `of deploy` and the initial `of dev` deploy run
+the command. During a watched `of dev` session it can run again for each
+rebuild triggered inside `watch_dir` (or anywhere in the project when
+`watch_dir` is omitted):
 
 ```toml
 [build]
@@ -407,18 +416,19 @@ command = "npm run build"
 
 The command runs through `sh -c` with the invoking user's rights before
 the rest of validation or packing finishes. In particular, `of check`
-can execute project code and write project files even though it does
-not publish a deployment. Treat a custom build exactly like running the
+can execute project code and write files even though it does not publish
+a deployment. Treat a custom build exactly like running the
 project's build script yourself; do not run these commands on untrusted
 checkouts. `--config-sandbox=worker` evaluates executable configuration
 files in a sandbox; it does not sandbox this shell command. A failing
 command fails the CLI command. Vite-plugin projects take precedence and do
 not use this hook.
 
-The orchestration hook is read directly from those static files. A `build`
-table produced only by `cloudflare.config.*` or `wrangler.config.*` is
-normalized away like any other `build` key, but this path does not execute
-it as a shell command.
+The orchestration hook is read directly from the top-level table in those
+static files; an env-scoped `[env.<name>.build]` table is not executed by
+this hook. A `build` table produced only by `cloudflare.config.*` or
+`wrangler.config.*` is normalized away like any other `build` key, but this
+path does not execute it as a shell command.
 
 `command` text itself has no runtime representation. It can affect the
 artifact only by changing the files subsequently gathered for the pack.
@@ -493,9 +503,10 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   normalized runtime settings, accepted-but-unapplied hints, and
   unsupported fields. Documented that `[build] command` can execute
   during `of check`, that `placement` is an unapplied hint, and the
-  strict digest-pinned `[[containers]]` packaging subset. Also corrected
-  nested-key and dev-table classifications that were lumped into the wrong
-  dropped/rejected buckets.
+  strict digest-pinned `[[containers]]` packaging subset. Control-plane
+  deploys and `of build --format openflare-artifact` now reject that
+  declaration rather than omitting it. Also corrected nested-key and dev-table classifications
+  that were lumped into the wrong dropped/rejected buckets.
 - 2026-12-16: `--config-sandbox=worker` now evaluates `wrangler.config.ts`
   / `.js` in the workerd sandbox instead of rejecting it; Node mode emits a
   stderr warning naming the executable config file before evaluation, and

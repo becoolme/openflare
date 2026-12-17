@@ -26,16 +26,18 @@ class_name = "ContainerActor"
 image = "nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae"
 ```
 
-The entrypoint must export the named Durable Object class (`ContainerActor`
-here); the container declaration attaches to that class rather than creating
-it.
+At runtime the entrypoint must export the named Durable Object class
+(`ContainerActor` here); the container declaration attaches to that class
+rather than creating it.
 
 Every container declaration must satisfy all of these packaging rules:
 
 - `class_name` names a same-worker SQLite Durable Object class in the
   migration-derived class set. On the first deploy that introduces the class,
   declare it through `new_sqlite_classes` as shown; `new_classes` does not
-  qualify.
+  qualify. The class name must be an ASCII JavaScript identifier of at most
+  64 bytes, container class names cannot repeat within the worker, and one
+  worker can declare at most 32 containers.
 - The same class has a Durable Object binding that resolves to the same
   worker. A binding that resolves to another worker through `script_name` is
   not accepted for containers.
@@ -43,9 +45,11 @@ Every container declaration must satisfy all of these packaging rules:
   `compatibility_date` `2026-04-01` or newer, or the
   `containers_pid_namespace` compatibility flag. The
   `no_containers_pid_namespace` flag makes the deploy fail closed.
-- Every image reference is immutable: `<repository>@sha256:<64 lowercase hex>`.
-  A tag-only reference is rejected because it can change meaning; the digest is
-  the identity the signed version carries.
+- Every image reference carries an immutable digest:
+  `<reference>@sha256:<64 lowercase hex>`. A tag-only reference is rejected
+  because it can change meaning; the digest is the identity the signed version
+  carries. References are capped at 512 bytes, and whitespace, ASCII control
+  characters, quotes, backslashes and URL schemes are rejected.
 
 With the default scheduling policy (`scheduling_policy` omitted or
 `"default"`):
@@ -72,9 +76,10 @@ web = { image = "registry.example/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 ```
 
 Named images must be digest-pinned. At most 100 names are accepted; each
-non-empty name is capped at 128 bytes and cannot contain control characters.
-This policy does not accept the top-level `image`, static `instance_type`, or
-`max_instances`; runtime-selected instance sizing is not implemented.
+non-empty name is capped at 128 bytes and cannot contain ASCII control
+characters. This policy does not accept the top-level `image`, static
+`instance_type`, or `max_instances`; runtime-selected instance sizing is not
+implemented.
 
 ## Where it runs
 
@@ -89,8 +94,9 @@ This policy does not accept the top-level `image`, static `instance_type`, or
   does not pull the image, contact Docker, start a container, or prove that the
   local host is wired for containers.
 - Control-plane rollout for this wrangler/Durable Object form remains pending.
-  Do not read a successful package validation as control-plane container
-  deployment support.
+  Control-plane deploys and `of build --format openflare-artifact` fail
+  closed rather than dropping the declaration. Do not read a successful
+  package validation as control-plane container deployment support.
 
 ## Backends
 
@@ -111,8 +117,10 @@ pin its digest, and then deploy the reference.
 - Rollout policy, placement constraints, SSH access, application names, and
   build variables are not represented and fail closed rather than being
   silently ignored.
-- Control-plane rollout is pending; the implemented live acceptance is the
-  standalone container-enabled host path.
+- Control-plane rollout of this wrangler/Durable Object form is pending;
+  control-plane deploys and `of build --format openflare-artifact` fail
+  closed. The implemented live acceptance is the standalone container-enabled
+  host path.
 - A successful `of check` is packaging evidence only, not evidence that a
   container started.
 
@@ -153,11 +161,16 @@ legacy host PID-namespace compatibility.
   instance ceilings, and named images.
 - `shared/of-project-config-vectors.json` — golden vectors covering the
   normalized container rows and representative unsupported build/rollout keys.
+- `of-local/tests/openflare_artifact.rs` and
+  `scripts/test/control-plane-cli-e2e.mjs` — fail-closed artifact and
+  control-plane deploy regression coverage while control-plane rollout is
+  pending.
 - `docs/container-agent.md` — agent/render boundary and the detailed runtime
   threat model.
 
 ## Changelog
 
 - 2026-12-17: initial user-facing support page for the strict wrangler
-  `[[containers]]` packaging subset, including the minimum valid declaration
-  and the build/rollout keys that remain unsupported.
+  `[[containers]]` packaging subset, including the minimum valid declaration,
+  the build/rollout keys that remain unsupported, and the fail-closed
+  control-plane deploy/artifact behavior while rollout is pending.

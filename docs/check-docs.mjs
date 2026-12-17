@@ -154,12 +154,31 @@ if (!readme.includes("| [Containers](containers.md) | Partial |")) {
 if (!readme.includes("| `build` | CLI build effect |")) {
   fail("docs/bindings/README.md", "non-binding key table missing the CLI build effect row");
 }
-if (!readme.includes("| `placement`, including `placement.mode` | Accepted but unapplied hint |")) {
+if (!readme.includes("| `placement`, including `placement.mode` | accepted but unapplied hint |")) {
   fail("docs/bindings/README.md", "non-binding key table missing the placement hint row");
 }
 for (const line of readme.split("\n")) {
   if (line.includes("| Unsupported |") && (line.includes("`containers`") || line.includes("`placement.mode`"))) {
     fail("docs/bindings/README.md", `unsupported row still contains containers or placement: ${line}`);
+  }
+}
+const compatibility = readFileSync(join(docsDir, "compatibility.md"), "utf8");
+if (!compatibility.includes("| Containers | Partial | [bindings/containers.md](bindings/containers.md) |")) {
+  fail("docs/compatibility.md", "summary missing a Partial Containers row");
+}
+if (!compatibility.includes("(`placement` is an accepted but unapplied hint)")) {
+  fail("docs/compatibility.md", "platform differences missing the unapplied placement classification");
+}
+const compatibilityUnsupported = compatibility.split("## Unsupported bindings")[1]?.split("## Error taxonomy")[0] ?? "";
+if (compatibilityUnsupported.includes("`containers`")) {
+  fail("docs/compatibility.md", "unsupported-bindings section still classifies `containers` as unsupported");
+}
+for (const [file, text] of [
+  ["docs/compatibility.md", compatibility],
+  ["docs/cli-reference.md", readFileSync(join(docsDir, "cli-reference.md"), "utf8")],
+]) {
+  if (!text.includes("`[build] command` also runs through `sh -c`")) {
+    fail(file, "config-sandbox warning omits static custom-build execution");
   }
 }
 const containersPath = join(bindingsDir, "containers.md");
@@ -171,9 +190,11 @@ if (!existsSync(containersPath)) {
     "minimum declaration accepted by the standalone packaging path",
     "compatibility_date = \"2026-04-01\"",
     "new_sqlite_classes",
+    "containers_pid_namespace",
     "image_build_context",
     "rollout",
     "of check` performs offline packaging",
+    "Control-plane deploys and `of build --format openflare-artifact` fail",
   ]) {
     if (!containersPage.includes(needle)) {
       fail("docs/bindings/containers.md", `missing container documentation text: ${needle}`);
@@ -183,6 +204,7 @@ if (!existsSync(containersPath)) {
 const vectorFile = JSON.parse(readFileSync(join(root, "shared/of-project-config-vectors.json"), "utf8"));
 const vectorNames = new Set(vectorFile.vectors.map((vector) => vector.name));
 for (const name of [
+  "build command table is omitted from normalized config",
   "placement smart hint is accepted and dropped",
   "containers strict default declaration normalized",
   "containers durable_object named images normalized",

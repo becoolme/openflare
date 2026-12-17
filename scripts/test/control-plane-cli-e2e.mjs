@@ -1757,6 +1757,26 @@ new_sqlite_classes=["Counter"]
 tag="v2"
 new_classes=["KvCounter"]
 `)
+  mkdirSync(join(tmp, 'containersw'))
+  writeFileSync(join(tmp, 'containersw', 'main.js'), `export class ContainerActor {}
+export default {}
+`)
+  writeFileSync(join(tmp, 'containersw', 'wrangler.toml'), `name="containers-worker"
+main="main.js"
+compatibility_date="2026-04-01"
+no_bundle=true
+
+[durable_objects]
+bindings=[{name="CONTAINER_ACTOR",class_name="ContainerActor"}]
+
+[[migrations]]
+tag="v1"
+new_sqlite_classes=["ContainerActor"]
+
+[[containers]]
+class_name="ContainerActor"
+image="nginx@sha256:${'a'.repeat(64)}"
+`)
   mkdirSync(join(tmp, 'assetsw'))
   mkdirSync(join(tmp, 'assetsw', 'public'))
   writeFileSync(join(tmp, 'assetsw', 'main.js'), 'export default { async fetch() { return new Response("worker") } }\n')
@@ -2132,6 +2152,10 @@ new_classes=["KvCounter"]
   const deployBodiesBeforeBadTag = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', '--tag', 'x'.repeat(129), join(tmp, 'w')]), /--tag must be at most 128 UTF-16 code units/)
   assert.equal(deployBodies.length, deployBodiesBeforeBadTag)
+  const requestsBeforeContainerDeploy = requests.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'containersw')]), /does not support worker container declarations/)
+  assert.equal(requests.length, requestsBeforeContainerDeploy)
+  assert.equal(workers.has('e2e:containers-worker'), false)
   const rb = JSON.parse(await run(['rollback', '--profile', 'e2e', '--worker', 'e2e', release7.versionId]))
   assert.equal(rb.activated, true)
   await run(['hostnames', 'add', '--profile', 'e2e', '--worker', 'e2e', 'e2e.example.com'])

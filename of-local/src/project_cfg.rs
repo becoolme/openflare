@@ -3321,10 +3321,10 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             "containers" => {
                 // Strict container subset: registry references must already be
                 // digest-pinned at pack time. Default-policy static sizing is
-                // normalized here; build contexts/vars, max-instance policy,
-                // rollout and mutable operational semantics are meaningful CF
-                // intent but have no truthful runtime implementation yet, so
-                // they fail closed here rather than being silently dropped.
+                // normalized here; build contexts/vars, rollout and mutable
+                // operational semantics are meaningful CF intent but have no
+                // truthful runtime implementation yet, so they fail closed
+                // here rather than being silently dropped.
                 let entries = table_list(value, "containers")?;
                 let mut arr = Vec::new();
                 for (i, e) in entries.iter().enumerate() {
@@ -4216,11 +4216,10 @@ pub(crate) fn parse_dev_table(
             }
             // Machine-generated defaults rather than divergent intent:
             // the vite plugin emits `enable_containers`/`generate_types`
-            // boilerplate into every build's `dev` table. Neither has
-            // runtime effect here — containers fail closed at their own
-            // declaration site, typegen is an editor side effect — so
-            // accept and drop them. `container_engine` likewise only
-            // matters once containers exist.
+            // boilerplate into every build's `dev` table. Neither selects
+            // behavior here: container availability is governed by the
+            // declaration and host provisioning, typegen is an editor side
+            // effect, and `of dev` exposes no container-engine choice.
             "enable_containers" | "container_engine" | "generate_types" => {}
             "upstream_protocol" => {
                 let s = v
@@ -7915,9 +7914,9 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
         }
 
         // Machine-generated vite-plugin defaults are accepted and
-        // dropped: they carry no runtime effect here (containers fail
-        // at their own declaration site; typegen is an editor side
-        // effect; `upstream_protocol = "http"` is the sole serve mode).
+        // dropped: they select no behavior here (container availability is
+        // governed by the declaration and host provisioning; typegen is an
+        // editor side effect; `upstream_protocol = "http"` is the sole mode).
         for input in [
             serde_json::json!({"generate_types": false}),
             serde_json::json!({"enable_containers": true}),

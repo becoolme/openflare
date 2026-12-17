@@ -1961,6 +1961,22 @@
    }
   },
   {
+   "name": "build command table is omitted from normalized config",
+   "files": {
+    "wrangler.toml": "name = \"svc\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2025-01-01\"\n\n[build]\ncommand = \"npm run build\"\nwatch_dir = [\"src\"]\n"
+   },
+   "expect": {
+    "ok": true,
+    "source": "wrangler.toml",
+    "config": {
+     "schemaVersion": 1,
+     "name": "svc",
+     "main": "src/index.ts",
+     "compatibilityDate": "2025-01-01"
+    }
+   }
+  },
+  {
    "name": "placement smart hint is accepted and dropped",
    "files": {
     "wrangler.toml": "name = \"svc\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2025-01-01\"\n\n[placement]\nmode = \"smart\"\n"

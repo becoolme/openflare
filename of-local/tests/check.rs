@@ -1,7 +1,7 @@
 //! `of check` — offline deploy gate: runs the identical
 //! gather→assemble→`ComputeDesired::validate` pipeline a real deploy
 //! runs, without state, a cell, or deployment side effects. A declared
-//! wrangler custom build still runs first and may write project files.
+//! wrangler custom build still runs first and may write files.
 
 use std::fs;
 use std::path::Path;
@@ -60,6 +60,52 @@ no_bundle = true
     let placement = check_worker(placement_dir.path(), &DeployOverrides::default()).unwrap();
     assert_eq!(baseline.version_id, placement.version_id);
     assert_eq!(baseline.bundle_digest, placement.bundle_digest);
+}
+
+fn container_worker(dir: &Path, toml: &str) {
+    worker(dir, toml);
+    fs::write(
+        dir.join("index.js"),
+        "export class ContainerActor {}\nexport default { fetch() { return new Response(\"ok\"); } }\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn check_accepts_strict_container_declaration_and_versions_it() {
+    let baseline_dir = tempfile::tempdir().unwrap();
+    let container_dir = tempfile::tempdir().unwrap();
+    let shared = r#"name = "container-check"
+main = "index.js"
+compatibility_date = "2026-04-01"
+no_bundle = true
+
+[durable_objects]
+bindings = [{ name = "CONTAINER_ACTOR", class_name = "ContainerActor" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ContainerActor"]
+"#;
+    container_worker(baseline_dir.path(), shared);
+    let with_container = format!(
+        "{shared}\n[[containers]]\nclass_name = \"ContainerActor\"\nimage = \"nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae\"\n"
+    );
+    container_worker(container_dir.path(), &with_container);
+    let baseline = check_worker(baseline_dir.path(), &DeployOverrides::default()).unwrap();
+    let container = check_worker(container_dir.path(), &DeployOverrides::default()).unwrap();
+    assert!(
+        container
+            .bindings
+            .iter()
+            .any(|b| b.contains("CONTAINER_ACTOR")),
+        "{:?}",
+        container.bindings
+    );
+    assert_ne!(
+        baseline.version_id, container.version_id,
+        "a normalized container declaration must enter worker-version identity"
+    );
 }
 
 #[test]
