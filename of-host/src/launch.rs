@@ -838,10 +838,13 @@ mod launch_security_tests {
     use super::*;
     use crate::endpoint::WorkerEndpoint;
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
+
+    mod write_executable {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+    }
 
     struct KillGroupOnDrop(Option<u32>);
     impl Drop for KillGroupOnDrop {
@@ -853,12 +856,7 @@ mod launch_security_tests {
     }
 
     fn write_executable_script(path: &Path, contents: &str) {
-        std::fs::write(path, contents).expect("write script");
-        let mut permissions = std::fs::metadata(path)
-            .expect("script metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("script permissions");
+        write_executable::write_executable_script(path, contents, 0o755);
     }
 
     fn cancellation_spec(dir: &Path) -> TenantLaunchSpec {

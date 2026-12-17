@@ -3,6 +3,10 @@
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod write_executable {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+}
+
 #[test]
 fn corrupt_fence_file_refuses_startup() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -21,13 +25,7 @@ fn corrupt_fence_file_refuses_startup() {
     }
     std::fs::write(&params, b"{}").expect("params");
     let workerd = root.join("workerd");
-    std::fs::write(&workerd, b"#!/bin/sh\nexit 0\n").expect("workerd stub");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&workerd, std::fs::Permissions::from_mode(0o755))
-            .expect("workerd mode");
-    }
+    write_executable::write_executable_script(&workerd, "#!/bin/sh\nexit 0\n", 0o755);
     let fence = root.join("fence.json");
     std::fs::write(&fence, b"{not json").expect("corrupt fence");
     let desired = root.join("envelope.json");

@@ -5,17 +5,20 @@
 
 use std::path::{Path, PathBuf};
 
+mod write_executable {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+}
+
 fn fake_workerd(root: &Path) -> PathBuf {
     let fake = root.parent().unwrap().join(format!(
         "fake-workerd-{}",
         root.file_name().unwrap().to_string_lossy()
     ));
-    std::fs::write(&fake, "#!/bin/sh\necho 'workerd 2026.1.0'\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_executable::write_executable_script(
+        &fake,
+        "#!/bin/sh\necho 'workerd 2026.1.0'\n",
+        0o755,
+    );
     fake
 }
 

@@ -10,6 +10,10 @@ use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+mod write_executable {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+}
+
 struct Fixture {
     root: tempfile::TempDir,
     project: PathBuf,
@@ -47,30 +51,24 @@ fn fixture_without_build_script(config_file: &str) -> Fixture {
 
     // Wrap Node so a test can prove the Node loader path ran when it should.
     let node_wrapper = root.path().join("record-node");
-    std::fs::write(&node_wrapper, "#!/bin/sh\nexec node \"$@\"\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&node_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+    write_executable::write_executable_script(
+        &node_wrapper,
+        "#!/bin/sh\nexec node \"$@\"\n",
+        0o700,
+    );
 
     // Validation normally shells out to the real bundler. That is outside
     // this regression's scope, so these tests use a protocol-shaped double
     // which consumes the spec and returns the minimal entry module.
     let bundler = root.path().join("record-bundler");
-    std::fs::write(
+    write_executable::write_executable_script(
         &bundler,
         r#"#!/bin/sh
 cat >/dev/null
 printf '%s\n' '{"ok":{"main_source":"export default {}","chunks":[],"externals":[]}}'
 "#,
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bundler, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
+        0o700,
+    );
 
     Fixture {
         root,

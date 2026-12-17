@@ -5,6 +5,10 @@
 use of_local::{DeployOverrides, InitParams, LocalError, OfLocal};
 use std::path::{Path, PathBuf};
 
+mod write_executable {
+    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+}
+
 /// T37b: drop guard — unique top-level dir per test; parallel tests
 /// never share a parent on cleanup.
 /// `path` is what tests see; `cleanup` is the unique parent removed on
@@ -365,12 +369,11 @@ fn init_rejects_stub_mode_with_real_workerd() {
     let root = root().join("d5-mismatch");
     std::fs::create_dir_all(&root).unwrap();
     let fake = root.join("fake-workerd");
-    std::fs::write(&fake, "#!/bin/sh\necho 'workerd 2025.1.0'\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_executable::write_executable_script(
+        &fake,
+        "#!/bin/sh\necho 'workerd 2025.1.0'\n",
+        0o755,
+    );
     let exe = env!("CARGO_BIN_EXE_of");
     let out = std::process::Command::new(exe)
         .args(["init", "--root"])
@@ -446,12 +449,11 @@ fn init_reconfigure_rejects_on_drift_and_rewrites() {
     // harmless fake so these invocations exercise config semantics.
     // (outside `root` — init requires an EMPTY root dir)
     let fake = root.parent().unwrap().join("d7-fake-workerd");
-    std::fs::write(&fake, "#!/bin/sh\necho 'workerd 2026.1.0'\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    write_executable::write_executable_script(
+        &fake,
+        "#!/bin/sh\necho 'workerd 2026.1.0'\n",
+        0o755,
+    );
     let fake_s = fake.to_str().unwrap().to_string();
     let run = |args: &[&str]| std::process::Command::new(exe).args(args).output().unwrap();
     let w = fake_s.as_str();
