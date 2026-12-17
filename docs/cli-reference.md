@@ -11,6 +11,12 @@ live; with serve down they open the root directly (the writer lock
 serializes against a running serve). Secret values come from stdin only
 — never argv.
 
+The CLI rejects options and extra positional arguments that the selected
+command does not accept, before it reaches the command handler. A close
+option spelling gets a suggestion (`--proflie` -> `--profile`), and `--`
+ends option parsing so keys, values and file names that begin with a
+hyphen still pass through as operands.
+
 `of doctor` is mode-aware. With `--root <dir>` or an existing `.of/`
 directory it runs the standalone checks (workerd pin, root/key permissions,
 disk, ports, facade, services, project config). Otherwise it checks the
@@ -60,7 +66,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of containers build-env set` | `--profile <value>` `--secret` |
 | `of containers builds` | `--limit <value>` `--profile <value>` |
 | `of containers builds logs` | `--follow` `--profile <value>` |
-| `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret-file <value>` `--var <value>` `--volume <value>` |
+| `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--file <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret-file <value>` `--var <value>` `--volume <value>` |
 | `of containers delete` (destructive) | `--profile <value>` `--purge-volumes` `--yes` |
 | `of containers deployments` | `--profile <value>` |
 | `of containers info` | `--profile <value>` |
@@ -116,7 +122,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of hyperdrive delete` (destructive) | `--profile <value>` `--yes` |
 | `of hyperdrive get` | `--profile <value>` |
 | `of hyperdrive list` | `--profile <value>` |
-| `of init` | `--cell <value>` `--container-egress-interceptor-image <value>` `--dev-allow-same-device-durability` `--enable-containers` `--facade-dist <value>` `--ingress-listen <value>` `--mode <capnp\|stub>` `--root <value>` `--tenant <value>` `--workerd <value>` |
+| `of init` | `--cell <value>` `--container-egress-interceptor-image <value>` `--control-listen <value>` `--dev-allow-same-device-durability` `--enable-containers` `--facade-dist <value>` `--ingress-listen <value>` `--metrics-listen <value>` `--mode <capnp\|stub>` `--of-sql-addr <value>` `--of-sql-listen <value>` `--of-sql-metrics-listen <value>` `--provider-metrics-listen <value>` `--reconfigure` `--root <value>` `--tenant <value>` `--workerd <value>` |
 | `of k2 ack` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` |
 | `of k2 config` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
 | `of k2 configure` | `--profile <value>` `--retention-seconds <value>` `--wait-ms <value>` (default: `10000`) |
@@ -150,7 +156,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of pg get` | `--profile <value>` |
 | `of pg list` | `--profile <value>` |
 | `of pg update` | `--endpoint <value>` `--profile <value>` `--read-only` `--read-write` `--tenant-slug <value>` |
-| `of probe` | `--file <value>` `--url <value>` |
+| `of probe` | `--dir-sockets <value>` `--file <value>` `--url <value>` |
 | `of profiles` | - |
 | `of promote` | `--root <value>` `--worker <value>` |
 | `of queue-metrics` | `--queue-id <value>` `--queue-name <value>` `--root <value>` `--tenant <value>` |

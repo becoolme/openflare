@@ -48,11 +48,13 @@ USAGE:
   of queues ack <name|id> --file <json|-> [--wait-ms <n>] [--profile <name>]
   of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
            [--facade-dist <dir>] [--workerd <path>] [--ingress-listen <addr>]
+           [--control-listen <addr>] [--metrics-listen <addr>] [--provider-metrics-listen <addr>]
+           [--of-sql-addr <url>] [--of-sql-listen <addr>] [--of-sql-metrics-listen <addr>]
            [--enable-containers --container-egress-interceptor-image <ref@sha256:...>]
-           [--dev-allow-same-device-durability]
+           [--dev-allow-same-device-durability] [--reconfigure]
   of serve --root <dir> [--supervise] [--of-host-bin <p>] [--of-provider-bin <p>]
            [--of-sql-bin <p>] [--mgmt-tcp-listen <addr> --mgmt-tcp-token-file <p>]
-  of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs] [--verbose]
+  of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs] [--verbose|-v]
            [--workerd <p>] [--stub] [--allow-unpinned-workerd]
            [--of-host-bin <p>] [--of-provider-bin <p>] [--of-sql-bin <p>]
            [--facade-dist <dir>] [--var K:V]... [--test [--root <dir>]]
@@ -206,7 +208,7 @@ USAGE:
   of renew   --root <dir>
   of key     --root <dir>                        (print trusted public key)
   of health  --root <dir>                        (mgmt /healthz → exit code)
-  of probe   --url <http://host:port/path> | --file <path>
+  of probe   --url <http://host:port/path> | --file <path> | --dir-sockets <dir>
   of do-snapshot --root <dir> --worker <name> --class <uniqueKey> --tenant <id>
   of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --target-epoch <n>
   of do-failover-fence --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --expect-epoch <n> --reserved-for <holderId>
@@ -353,6 +355,238 @@ fn config_sandbox(args: &[String]) -> Result<of_local::ConfigSandbox, String> {
     }
 }
 
+/// Reject options and operands that the selected command does not accept.
+///
+/// The CLI parses flags by looking each one up by name, so a misspelled or
+/// misplaced flag used to be ignored while the command ran with a different
+/// target or default. The usage banner already produces a per-command flag
+/// table (`cli_catalog`); enforce it centrally before dispatch.
+fn validate_strict_args(args: &[String]) -> Result<(), String> {
+    let Some(cmd) = args.first() else {
+        return Ok(());
+    };
+    if matches!(
+        cmd.as_str(),
+        "help" | "--help" | "-h" | "__catalog" | "version" | "--version" | "-V"
+    ) {
+        if matches!(cmd.as_str(), "version" | "--version" | "-V") && args.len() > 1 {
+            return Err(format!(
+                "`of {cmd}` takes no arguments\n\nusage:\n  of {cmd}"
+            ));
+        }
+        return Ok(());
+    }
+
+    let catalog = of_local::cli_catalog::parse(USAGE);
+    let normalized = normalize_cli_args(args);
+    let Some((spec, path_len)) = matching_command(&catalog, &normalized) else {
+        return Ok(());
+    };
+    let operands = scan_strict_args(args, spec, path_len)?;
+    if let Some(max) = spec.max_positionals {
+        if let Some(extra) = operands.get(max) {
+            return Err(format!(
+                "unexpected argument '{extra}' for `of {}`\n\nusage:\n{}",
+                spec.command,
+                strict_usage(&spec.command)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Canonicalize the command aliases that dispatch accepts but the usage
+/// banner spells only once (for example `update` -> `upgrade`, `ls` ->
+/// `list`). Only command-path positions are rewritten; operands keep their
+/// original spelling.
+fn normalize_cli_args(args: &[String]) -> Vec<String> {
+    let mut normalized = args.to_vec();
+    if let Some(command) = normalized.first_mut() {
+        match command.as_str() {
+            "update" => *command = "upgrade".into(),
+            "ae" => *command = "analytics".into(),
+            "container" => *command = "containers".into(),
+            _ => {}
+        }
+    }
+    let alias_family = normalized.first().is_some_and(|command| {
+        matches!(
+            command.as_str(),
+            "kv" | "r2"
+                | "d1"
+                | "queues"
+                | "flagship"
+                | "vectorize"
+                | "hyperdrive"
+                | "pg"
+                | "k2"
+                | "secrets-store"
+                | "containers"
+                | "workflows"
+                | "durable-objects"
+        )
+    });
+    if alias_family {
+        for token in normalized.iter_mut().take(4).skip(1) {
+            match token.as_str() {
+                "ls" => *token = "list".into(),
+                "rm" => *token = "delete".into(),
+                _ => {}
+            }
+        }
+    }
+    if normalized.first().is_some_and(|command| command == "kv")
+        && normalized
+            .get(1)
+            .is_some_and(|action| action == "namespaces")
+    {
+        normalized[1] = "namespace".into();
+    }
+    if normalized
+        .first()
+        .is_some_and(|command| command == "workflows")
+        && normalized.get(1).is_some_and(|action| action == "create")
+    {
+        normalized[1] = "upsert".into();
+    }
+    normalized
+}
+
+fn matching_command<'a>(
+    catalog: &'a of_local::cli_catalog::Catalog,
+    args: &[String],
+) -> Option<(&'a of_local::cli_catalog::CommandSpec, usize)> {
+    catalog
+        .commands
+        .iter()
+        .filter(|spec| {
+            spec.path.len() <= args.len()
+                && spec
+                    .path
+                    .iter()
+                    .zip(args)
+                    .all(|(command, argument)| command == argument)
+        })
+        .max_by_key(|spec| spec.path.len())
+        .map(|spec| (spec, spec.path.len()))
+}
+
+fn strict_allowed_flags(spec: &of_local::cli_catalog::CommandSpec) -> Vec<&str> {
+    let mut allowed: Vec<&str> = spec.flags.iter().map(|flag| flag.name.as_str()).collect();
+    // `--json` is a documented no-op on the machine-first control-plane
+    // resource commands, and is an explicit non-interactive signal for every
+    // destructive command. Keep accepting it where those contracts apply even
+    // though the per-command banner does not repeat it.
+    if (spec.destructive
+        || matches!(
+            spec.command.split(' ').next().unwrap_or(""),
+            "kv" | "r2" | "d1" | "queues"
+        ))
+        && !allowed.contains(&"--json")
+    {
+        allowed.push("--json");
+    }
+    allowed
+}
+
+fn scan_strict_args<'a>(
+    args: &'a [String],
+    spec: &of_local::cli_catalog::CommandSpec,
+    path_len: usize,
+) -> Result<Vec<&'a str>, String> {
+    let allowed = strict_allowed_flags(spec);
+    let mut operands = Vec::new();
+    let mut index = path_len;
+    while index < args.len() {
+        let token = args[index].as_str();
+        if token == "--" {
+            operands.extend(args[index + 1..].iter().map(String::as_str));
+            break;
+        }
+        if let Some(raw_name) = token.strip_prefix("--") {
+            let (name, has_inline_value) = match raw_name.split_once('=') {
+                Some((name, _)) => (format!("--{name}"), true),
+                None => (format!("--{raw_name}"), false),
+            };
+            if name == "--yes" && !spec.destructive {
+                return Err("--yes only applies to destructive commands".into());
+            }
+            if !allowed.contains(&name.as_str()) {
+                return Err(unknown_option(&spec.command, &name, &allowed));
+            }
+            let takes_value = spec
+                .flags
+                .iter()
+                .find(|flag| flag.name == name)
+                .is_some_and(|flag| flag.takes_value);
+            if takes_value {
+                if !has_inline_value {
+                    match args.get(index + 1).map(String::as_str) {
+                        None | Some("--") => {
+                            return Err(missing_value(&spec.command, &name));
+                        }
+                        Some(next) if next.starts_with("--") => {
+                            return Err(missing_value(&spec.command, &name));
+                        }
+                        Some(_) => {}
+                    }
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            } else {
+                if has_inline_value {
+                    return Err(format!(
+                        "{name} does not take a value for `of {}`\n\nusage:\n{}",
+                        spec.command,
+                        strict_usage(&spec.command)
+                    ));
+                }
+                index += 1;
+            }
+            continue;
+        }
+        if token.starts_with('-') && token != "-" {
+            if token == "-v" && spec.command == "dev" {
+                index += 1;
+                continue;
+            }
+            return Err(unknown_option(&spec.command, token, &allowed));
+        }
+        operands.push(token);
+        index += 1;
+    }
+    Ok(operands)
+}
+
+fn unknown_option(command: &str, token: &str, allowed: &[&str]) -> String {
+    let near = allowed
+        .iter()
+        .map(|flag| (edit_distance(token, flag), *flag))
+        .filter(|(distance, flag)| *distance <= 2.max(flag.len() / 4) && *distance < flag.len())
+        .min();
+    let mut message = format!("unknown option '{token}' for `of {command}`");
+    if let Some((_, suggestion)) = near {
+        message.push_str(&format!("\n    did you mean '{suggestion}'?"));
+    }
+    message.push_str("\n\nusage:\n");
+    message.push_str(&strict_usage(command));
+    message
+}
+
+fn missing_value(command: &str, flag: &str) -> String {
+    format!(
+        "{flag} requires a value for `of {command}` \
+         (use {flag}=<value> for a value starting with '--')\n\nusage:\n{}",
+        strict_usage(command)
+    )
+}
+
+fn strict_usage(command: &str) -> String {
+    let top = command.split(' ').next().unwrap_or(command);
+    command_usage(top).unwrap_or_else(|| format!("  of {command}\n"))
+}
+
 async fn run(args: Vec<String>) -> Result<(), String> {
     let Some(cmd) = args.first().map(String::as_str) else {
         print!("{HELP}");
@@ -370,6 +604,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         return print_command_help(cmd);
     }
+    validate_strict_args(&args)?;
     confirm_destructive(&args)?;
     match cmd {
         "--version" | "-V" | "version" => {
@@ -713,12 +948,20 @@ fn cmd_catalog(args: &[String]) -> Result<(), String> {
     Err("usage: of __catalog --json|--markdown".into())
 }
 
+/// Whether an option appears before the POSIX end-of-options marker. A token
+/// after `--` is an operand, even when it is spelled like a flag.
+fn has_option(args: &[String], name: &str) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == name)
+}
+
 /// Destructive commands must be confirmed with `--yes` unless a person
 /// answers an interactive prompt. Non-TTY stdin and `--json` never imply
 /// consent. A read-only `--dry-run` of prune/time-travel stays allowed.
 fn confirm_destructive(args: &[String]) -> Result<(), String> {
     let Some(command) = of_local::cli_catalog::destructive_command(args) else {
-        if args.iter().any(|a| a == "--yes")
+        if has_option(args, "--yes")
             && args
                 .first()
                 .is_some_and(|cmd| usage_commands().contains(&cmd.as_str()))
@@ -727,15 +970,15 @@ fn confirm_destructive(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     };
-    if args.iter().any(|a| a == "--yes") {
+    if has_option(args, "--yes") {
         return Ok(());
     }
-    if args.iter().any(|a| a == "--dry-run")
+    if has_option(args, "--dry-run")
         && matches!(command.as_str(), "versions prune" | "d1 time-travel")
     {
         return Ok(());
     }
-    if !args.iter().any(|a| a == "--json") && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+    if !has_option(args, "--json") && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         use std::io::Write;
         eprint!("of {command} is destructive; type 'yes' to continue: ");
         let _ = std::io::stderr().flush();
@@ -9229,6 +9472,130 @@ async fn cmd_queue_http(args: &[String], pos: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_args_reject_unknown_flags_and_suggest() {
+        let err = validate_strict_args(&argv(&["profiles", "--bogus-flag-xyz"])).unwrap_err();
+        assert!(err.contains("--bogus-flag-xyz"), "{err}");
+        assert!(err.contains("usage:"), "{err}");
+        assert!(err.contains("of profiles"), "{err}");
+
+        let err = validate_strict_args(&argv(&["deploy", "--proflie", "prod"])).unwrap_err();
+        assert!(err.contains("unknown option '--proflie'"), "{err}");
+        assert!(err.contains("did you mean '--profile'?"), "{err}");
+        assert!(err.contains("of deploy"), "{err}");
+
+        let err = validate_strict_args(&argv(&["profiles", "--yes"])).unwrap_err();
+        assert!(
+            err.contains("--yes only applies to destructive commands"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn strict_args_reject_missing_or_inline_bare_values() {
+        let err = validate_strict_args(&argv(&["deploy", "--env"])).unwrap_err();
+        assert!(err.contains("--env requires a value"), "{err}");
+        let err = validate_strict_args(&argv(&["deploy", "--env", "--dry-run"])).unwrap_err();
+        assert!(err.contains("--env requires a value"), "{err}");
+        let err = validate_strict_args(&argv(&["deploy", "--json=true"])).unwrap_err();
+        assert!(err.contains("--json does not take a value"), "{err}");
+    }
+
+    #[test]
+    fn strict_args_keep_end_of_options_passthrough() {
+        assert!(validate_strict_args(&argv(&[
+            "kv",
+            "key",
+            "get",
+            "--namespace",
+            "cache",
+            "--",
+            "--dash-key",
+        ]))
+        .is_ok());
+    }
+
+    #[test]
+    fn strict_args_reject_extra_positionals() {
+        let err = validate_strict_args(&argv(&["profiles", "unexpected"])).unwrap_err();
+        assert!(err.contains("unexpected argument 'unexpected'"), "{err}");
+        assert!(err.contains("of profiles"), "{err}");
+
+        assert!(validate_strict_args(&argv(&["promote", "--root", "r", "w", "v"])).is_ok());
+        let err = validate_strict_args(&argv(&["promote", "--root", "r", "w", "v", "extra"]))
+            .unwrap_err();
+        assert!(err.contains("unexpected argument 'extra'"), "{err}");
+    }
+
+    #[test]
+    fn strict_args_accept_operational_and_alias_flags() {
+        for args in [
+            argv(&[
+                "init",
+                "--root",
+                "r",
+                "--reconfigure",
+                "--control-listen",
+                "127.0.0.1:9091",
+                "--metrics-listen",
+                "127.0.0.1:9494",
+                "--provider-metrics-listen",
+                "127.0.0.1:9493",
+                "--of-sql-addr",
+                "http://127.0.0.1:8090",
+                "--of-sql-listen",
+                "127.0.0.1:8090",
+                "--of-sql-metrics-listen",
+                "127.0.0.1:9492",
+            ]),
+            argv(&["probe", "--dir-sockets", "/run/of"]),
+            argv(&["containers", "create", "web", "--file", "-"]),
+        ] {
+            assert!(validate_strict_args(&args).is_ok(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn every_catalog_command_has_a_positional_limit() {
+        let catalog = of_local::cli_catalog::parse(USAGE);
+        for spec in &catalog.commands {
+            assert!(
+                spec.max_positionals.is_some() || spec.command == "r2 object delete",
+                "{} has no positional limit",
+                spec.command
+            );
+        }
+        let limit = |command: &str| {
+            catalog
+                .commands
+                .iter()
+                .find(|spec| spec.command == command)
+                .unwrap()
+                .max_positionals
+        };
+        assert_eq!(limit("containers create"), Some(1));
+        assert_eq!(limit("do-key"), Some(2));
+        assert_eq!(limit("hostnames ls"), Some(1));
+        assert_eq!(limit("login"), Some(0));
+        assert_eq!(limit("queue-metrics"), Some(0));
+        assert_eq!(limit("r2 bucket list"), Some(0));
+        assert_eq!(limit("wfop"), Some(0));
+    }
+
+    #[test]
+    fn strict_args_accept_dispatch_aliases() {
+        for args in [
+            argv(&["kv", "namespace", "ls"]),
+            argv(&["kv", "namespaces", "ls"]),
+            argv(&["r2", "object", "rm"]),
+            argv(&["workflows", "create", "wf"]),
+            argv(&["hostnames", "ls", "--root", "r", "w"]),
+            argv(&["dev", "-v"]),
+        ] {
+            assert!(validate_strict_args(&args).is_ok(), "{args:?}");
+        }
+    }
 
     #[test]
     fn unknown_command_is_short_and_suggests() {

@@ -287,6 +287,110 @@ fn catalog_is_hidden_from_user_help() {
 }
 
 #[test]
+fn unknown_flags_are_rejected_with_the_offending_token_and_suggestion() {
+    let sandbox = Sandbox::new();
+    let cases: &[(&[&str], &str, Option<&str>)] = &[
+        (&["profiles", "--bogus-flag-xyz"], "--bogus-flag-xyz", None),
+        (
+            &["deploy", "--proflie", "prod"],
+            "--proflie",
+            Some("did you mean '--profile'?"),
+        ),
+        (
+            &["kv", "namespace", "list", "--namespaec-id", "x"],
+            "--namespaec-id",
+            Some("did you mean '--namespace-id'?"),
+        ),
+        (
+            &["r2", "object", "get", "--buckt", "b"],
+            "--buckt",
+            Some("did you mean '--bucket'?"),
+        ),
+        (&["containers", "list", "--bogus"], "--bogus", None),
+        (&["versions", "prune", "--bogus"], "--bogus", None),
+    ];
+    for (case, token, suggestion) in cases {
+        let args: Vec<String> = case.iter().map(|part| part.to_string()).collect();
+        let out = run_with_config(&sandbox, &args, b"");
+        assert!(
+            !out.status.success(),
+            "`of {}` accepted an unknown flag",
+            case.join(" ")
+        );
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains(token),
+            "`of {}` did not name {token}: {stderr}",
+            case.join(" ")
+        );
+        assert!(
+            stderr.contains("usage:") && stderr.contains("of "),
+            "`of {}` did not print the command usage: {stderr}",
+            case.join(" ")
+        );
+        if let Some(suggestion) = suggestion {
+            assert!(
+                stderr.contains(suggestion),
+                "`of {}` did not suggest {suggestion}: {stderr}",
+                case.join(" ")
+            );
+        }
+    }
+}
+
+#[test]
+fn unexpected_positionals_are_rejected_with_the_offending_token() {
+    let sandbox = Sandbox::new();
+    for (case, extra) in [
+        (vec!["profiles", "unexpected"], "unexpected"),
+        (vec!["containers", "list", "unexpected"], "unexpected"),
+        (vec!["r2", "bucket", "list", "unexpected"], "unexpected"),
+        (
+            vec!["r2", "object", "get", "key", "extra", "--bucket", "b"],
+            "extra",
+        ),
+    ] {
+        let args: Vec<String> = case.iter().map(|part| part.to_string()).collect();
+        let out = run_with_config(&sandbox, &args, b"");
+        assert!(
+            !out.status.success(),
+            "`of {}` accepted an extra positional",
+            case.join(" ")
+        );
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains(&format!("unexpected argument '{extra}'")),
+            "`of {}` did not name {extra}: {stderr}",
+            case.join(" ")
+        );
+    }
+}
+
+#[test]
+fn end_of_options_passthrough_is_not_rejected_as_an_unknown_flag() {
+    let sandbox = Sandbox::new();
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "kv".into(),
+            "key".into(),
+            "get".into(),
+            "--namespace".into(),
+            "cache".into(),
+            "--".into(),
+            "--dash-key".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success(), "an unconfigured plane must fail");
+    let stderr = text(&out.stderr);
+    assert!(
+        !stderr.contains("unknown option") && !stderr.contains("unexpected argument"),
+        "`--` passthrough was rejected: {stderr}"
+    );
+}
+
+#[test]
 fn invalid_enum_values_fail_with_the_accepted_set() {
     let sandbox = Sandbox::new();
     let good = sandbox.worker("good", "main.js", "export default {}\n");
@@ -1179,8 +1283,7 @@ fn destructive_commands_require_explicit_confirmation() {
             "{command} does not advertise --yes"
         );
 
-        let mut args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
-        args.extend(["--profile".into(), "missing".into()]);
+        let args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
         let out = run_with_config(&sandbox, &args, b"");
         assert!(
             !out.status.success(),
@@ -1288,6 +1391,25 @@ fn destructive_commands_require_explicit_confirmation() {
     );
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("--yes only applies to destructive commands"));
+
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "secret".into(),
+            "rm".into(),
+            "--root".into(),
+            sandbox.path().join("missing-root").display().to_string(),
+            "--".into(),
+            "--yes".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("is destructive; pass --yes"),
+        "a --yes operand after `--` must not confirm deletion: {}",
+        text(&out.stderr)
+    );
 }
 
 /// Minimal plane stand-in: answers every request with 503 and records the
