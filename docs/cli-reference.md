@@ -52,10 +52,12 @@ The error shape is:
 
 `code` is stable for a given failure class. Plane HTTP errors propagate the
 plane's error code when it has a safe shape, otherwise they use `PLANE_API`;
-transport failures use `PLANE_UNREACHABLE`, usage-prefixed command-line errors
-use `USAGE`, and other client-side failures use `CLI_ERROR`. `details` is optional; plane
-errors include the HTTP `status`. `message` is terminal-control sanitized and
-is safe to print.
+transport failures use `PLANE_UNREACHABLE`, typed project-config diagnostics
+propagate their `OF_CONFIG_*` code and `details.field` (for example
+`alias.demo-lib`), usage-prefixed command-line errors use `USAGE`, and other
+client-side failures use `CLI_ERROR`. `details` is optional; plane errors
+include the HTTP `status`. `message` is terminal-control sanitized and is safe
+to print.
 
 The current JSON pass covers read-only list, get, info, stats, status,
 inspection and diagnostic commands. Commands that already accepted `--json`

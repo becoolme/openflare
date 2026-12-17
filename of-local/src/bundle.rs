@@ -45,9 +45,9 @@ pub struct BundleOpts {
     pub compatibility_date: String,
     pub compatibility_flags: Vec<String>,
     /// Specifier rewrites applied before resolution (`key$` = exact,
-    /// otherwise prefix; values are absolute files). Deploy paths leave
-    /// this empty — it exists for out-of-band tooling such as the
-    /// `cloudflare.config.ts` sandbox spike.
+    /// otherwise prefix; values are absolute files). The config sandbox
+    /// uses exact `$` keys for its shims; wrangler `alias` entries are
+    /// resolved to exact `$` keys at pack time as well.
     pub alias: BTreeMap<String, String>,
 }
 

@@ -13,6 +13,9 @@ deploy/docker/workerd
 # local cargo home / node deps
 .cargo-home/
 node_modules/
+# Fixture dependency tracked intentionally for module-alias tests.
+!of-local/tests/fixtures/module-alias/node_modules/
+!of-local/tests/fixtures/module-alias/node_modules/**
 
 # Python bytecode (written when scripts/check-no-cjk.py is imported)
 __pycache__/
