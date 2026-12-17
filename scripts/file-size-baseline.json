@@ -1,0 +1,314 @@
+{
+  "schemaVersion": 1,
+  "purpose": "Shrink-only baseline of Rust source files above the 1500-line budget. Entries are removed by splitting files below the threshold; never add or grow an entry. Regenerate only with a deliberate commit.",
+  "entries": [
+    {
+      "file": "cell-controller/src/ae_query.rs",
+      "lines": 1620
+    },
+    {
+      "file": "cell-controller/src/bin/cell-controller.rs",
+      "lines": 1527
+    },
+    {
+      "file": "cell-controller/src/controller.rs",
+      "lines": 1760
+    },
+    {
+      "file": "cell-controller/src/cron.rs",
+      "lines": 2865
+    },
+    {
+      "file": "cell-controller/src/d1ops.rs",
+      "lines": 4782
+    },
+    {
+      "file": "cell-controller/src/queue_dispatch.rs",
+      "lines": 4765
+    },
+    {
+      "file": "cell-controller/src/report.rs",
+      "lines": 4763
+    },
+    {
+      "file": "cell-controller/src/traffic.rs",
+      "lines": 2016
+    },
+    {
+      "file": "cell-controller/src/volume_restore.rs",
+      "lines": 1545
+    },
+    {
+      "file": "cell-controller/src/wfops.rs",
+      "lines": 1997
+    },
+    {
+      "file": "cell-controller/tests/e2e.rs",
+      "lines": 2186
+    },
+    {
+      "file": "of-config/src/capnp.rs",
+      "lines": 4796
+    },
+    {
+      "file": "of-config/src/check.rs",
+      "lines": 1594
+    },
+    {
+      "file": "of-config/tests/render.rs",
+      "lines": 2638
+    },
+    {
+      "file": "of-container-agent/src/policy_transport.rs",
+      "lines": 2410
+    },
+    {
+      "file": "of-container-agent/src/standalone/docker.rs",
+      "lines": 1789
+    },
+    {
+      "file": "of-container-agent/src/standalone/reconcile.rs",
+      "lines": 9300
+    },
+    {
+      "file": "of-container-agent/src/standalone/volume_restore.rs",
+      "lines": 2908
+    },
+    {
+      "file": "of-container-agent/src/supervisor.rs",
+      "lines": 2361
+    },
+    {
+      "file": "of-host/src/ae.rs",
+      "lines": 1914
+    },
+    {
+      "file": "of-host/src/assemble.rs",
+      "lines": 1689
+    },
+    {
+      "file": "of-host/src/cache.rs",
+      "lines": 2260
+    },
+    {
+      "file": "of-host/src/cdn_cgi.rs",
+      "lines": 3086
+    },
+    {
+      "file": "of-host/src/config.rs",
+      "lines": 4876
+    },
+    {
+      "file": "of-host/src/do_placement_store.rs",
+      "lines": 2066
+    },
+    {
+      "file": "of-host/src/do_snapshot.rs",
+      "lines": 1778
+    },
+    {
+      "file": "of-host/src/do_switch_pipeline.rs",
+      "lines": 5227
+    },
+    {
+      "file": "of-host/src/do_wal.rs",
+      "lines": 4536
+    },
+    {
+      "file": "of-host/src/hibernate.rs",
+      "lines": 1630
+    },
+    {
+      "file": "of-host/src/ingress.rs",
+      "lines": 5470
+    },
+    {
+      "file": "of-host/src/logs.rs",
+      "lines": 2107
+    },
+    {
+      "file": "of-host/src/supervisor.rs",
+      "lines": 21262
+    },
+    {
+      "file": "of-host/src/traffic.rs",
+      "lines": 1730
+    },
+    {
+      "file": "of-host/src/wc_shared.rs",
+      "lines": 2183
+    },
+    {
+      "file": "of-host/src/wc.rs",
+      "lines": 2596
+    },
+    {
+      "file": "of-host/src/wf_delete.rs",
+      "lines": 2079
+    },
+    {
+      "file": "of-host/tests/assemble.rs",
+      "lines": 1983
+    },
+    {
+      "file": "of-host/tests/d1_smoke.rs",
+      "lines": 2479
+    },
+    {
+      "file": "of-host/tests/do_p3c2.rs",
+      "lines": 1573
+    },
+    {
+      "file": "of-host/tests/do_transfer.rs",
+      "lines": 2567
+    },
+    {
+      "file": "of-host/tests/do_wal.rs",
+      "lines": 2953
+    },
+    {
+      "file": "of-host/tests/ingress.rs",
+      "lines": 2430
+    },
+    {
+      "file": "of-host/tests/workerd_entry_smoke.rs",
+      "lines": 1518
+    },
+    {
+      "file": "of-host/tests/workflows_smoke.rs",
+      "lines": 1502
+    },
+    {
+      "file": "of-local/src/artifact.rs",
+      "lines": 2287
+    },
+    {
+      "file": "of-local/src/bin/of.rs",
+      "lines": 11432
+    },
+    {
+      "file": "of-local/src/dev.rs",
+      "lines": 2985
+    },
+    {
+      "file": "of-local/src/lib.rs",
+      "lines": 1917
+    },
+    {
+      "file": "of-local/src/plane.rs",
+      "lines": 8497
+    },
+    {
+      "file": "of-local/src/project_cfg.rs",
+      "lines": 8408
+    },
+    {
+      "file": "of-local/src/state.rs",
+      "lines": 1653
+    },
+    {
+      "file": "of-local/src/worker_pkg.rs",
+      "lines": 4811
+    },
+    {
+      "file": "of-local/tests/cli_contract.rs",
+      "lines": 2038
+    },
+    {
+      "file": "of-local/tests/local_ops.rs",
+      "lines": 2028
+    },
+    {
+      "file": "of-objstore/tests/s3_wire.rs",
+      "lines": 1709
+    },
+    {
+      "file": "of-provider/src/assets.rs",
+      "lines": 2833
+    },
+    {
+      "file": "of-provider/src/kv/fs.rs",
+      "lines": 1833
+    },
+    {
+      "file": "of-provider/src/pgproxy.rs",
+      "lines": 2783
+    },
+    {
+      "file": "of-provider/src/pgreadonly.rs",
+      "lines": 1776
+    },
+    {
+      "file": "of-provider/src/pgwire.rs",
+      "lines": 2001
+    },
+    {
+      "file": "of-provider/src/r2/fs.rs",
+      "lines": 3332
+    },
+    {
+      "file": "of-provider/src/r2/s3.rs",
+      "lines": 2379
+    },
+    {
+      "file": "of-provider/src/server.rs",
+      "lines": 3571
+    },
+    {
+      "file": "of-provider/src/vectorize.rs",
+      "lines": 3021
+    },
+    {
+      "file": "of-provider/tests/assets_fetch.rs",
+      "lines": 1595
+    },
+    {
+      "file": "of-provider/tests/r2_multipart.rs",
+      "lines": 1974
+    },
+    {
+      "file": "of-provider/tests/server_http.rs",
+      "lines": 2759
+    },
+    {
+      "file": "of-securefs/src/lib.rs",
+      "lines": 2142
+    },
+    {
+      "file": "of-sql/src/engine.rs",
+      "lines": 4459
+    },
+    {
+      "file": "of-sql/src/k2.rs",
+      "lines": 2116
+    },
+    {
+      "file": "of-sql/src/persist.rs",
+      "lines": 2783
+    },
+    {
+      "file": "of-sql/src/queue.rs",
+      "lines": 4006
+    },
+    {
+      "file": "of-sql/src/wire.rs",
+      "lines": 4187
+    },
+    {
+      "file": "of-sql/tests/persist_tests.rs",
+      "lines": 2620
+    },
+    {
+      "file": "of-sql/tests/queue_tests.rs",
+      "lines": 2426
+    },
+    {
+      "file": "of-sql/tests/time_travel_tests.rs",
+      "lines": 1801
+    },
+    {
+      "file": "snapshot-protocol/src/compute_desired.rs",
+      "lines": 6496
+    }
+  ]
+}

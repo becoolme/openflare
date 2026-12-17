@@ -197,6 +197,10 @@ jobs:
       # toolchain versions, so this style gate will not fail on a stable bump.
       - name: Rust formatting
         run: cargo fmt --all -- --check
+      # Full-tree because line counts are global state, and it costs
+      # milliseconds. The pre-commit hook is only fast local feedback.
+      - name: Rust file-size budget
+        run: node scripts/check-file-size.mjs
       # Every production `unsafe` block carries a `// SAFETY:` comment, and
       # warning counts are ratcheted shrink-only against
       # scripts/clippy-baseline.json. Every clippy lint in the default
