@@ -249,6 +249,11 @@ function main(argv) {
   }
 
   if (options.write) {
+    if (parsed.diagnostics.length === 0 && !parsed.sawBuildFinished) {
+      throw new Error(
+        "refusing to write a baseline from empty clippy output (expected --message-format=json)",
+      );
+    }
     const document = buildBaselineDocument(parsed.counts);
     writeFileSync(options.baseline, `${JSON.stringify(document, null, 2)}\n`);
     console.log(
