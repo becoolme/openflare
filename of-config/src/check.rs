@@ -253,7 +253,7 @@ pub fn isolated_variant(text: &str, scratch: &Path) -> Result<String, std::io::E
     // silently leaves a LIVE path in the twin — the check would then
     // touch the serving generation's storage. Fail closed instead:
     // every residual `disk = (path` must point inside scratch, and
-    // no `unix:` literal may survive anywhere.
+    // no unix socket address or `socketPath` may survive unrewritten.
     let scratch_prefix = format!("{}/", scratch.to_string_lossy().trim_end_matches('/'));
     let mut scan = out.as_str();
     while let Some(i) = scan.find(MARK) {
