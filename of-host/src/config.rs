@@ -1767,6 +1767,16 @@ pub struct IngressConfig {
     /// Max request body bytes.
     #[serde(default = "default_max_body")]
     pub max_body_bytes: usize,
+    /// HTTP/1 request-head read deadline in milliseconds (new and
+    /// keep-alive connections). Range 100..=300000, default 30000.
+    #[serde(default = "default_header_read_timeout_ms")]
+    pub header_read_timeout_ms: u64,
+    /// Concurrent TCP connections served by the ingress listener,
+    /// including idle keep-alive and upgraded WebSocket connections.
+    /// Range 1..=65536, default 4096; connections over the cap are
+    /// closed immediately.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
     /// W4-r2: per-request budget while a serialized DO switch holds
     /// the tenant's routes (0 disables holding → immediate 503).
     #[serde(default = "default_switch_hold_ms")]
@@ -2186,6 +2196,12 @@ fn default_conn_timeout_ms() -> u64 {
 fn default_max_body() -> usize {
     4 * 1024 * 1024
 }
+fn default_header_read_timeout_ms() -> u64 {
+    30_000
+}
+fn default_max_connections() -> usize {
+    crate::ingress::DEFAULT_MAX_CONNECTIONS
+}
 fn default_switch_hold_ms() -> u64 {
     10_000
 }
@@ -2215,6 +2231,18 @@ impl IngressConfig {
             "ingress.maxBodyBytes",
             1,
             1_073_741_824,
+            err
+        );
+        ensure_timeout_ms!(
+            self.header_read_timeout_ms,
+            "ingress.headerReadTimeoutMs",
+            err
+        );
+        ensure_range!(
+            self.max_connections,
+            "ingress.maxConnections",
+            1,
+            65_536,
             err
         );
         ensure_range!(self.switch_hold_ms, "ingress.switchHoldMs", 0, 300_000, err);
@@ -2293,6 +2321,15 @@ impl IngressConfig {
         self.websocket.limits()
     }
 
+    /// Connection bounds for the tenant HTTP ingress listener.
+    pub fn serve_limits(&self) -> crate::ingress::ServeLimits {
+        crate::ingress::ServeLimits {
+            max_connections: self.max_connections,
+            header_read_timeout: Duration::from_millis(self.header_read_timeout_ms),
+            ..crate::ingress::ServeLimits::default()
+        }
+    }
+
     /// MIG-9: the validated client-IP policy.
     pub fn client_ip_policy(&self) -> crate::ingress::ClientIpPolicy {
         self.client_ip.policy()
@@ -2325,6 +2362,8 @@ impl Default for IngressConfig {
             request_timeout_ms: default_req_timeout_ms(),
             connect_timeout_ms: default_conn_timeout_ms(),
             max_body_bytes: default_max_body(),
+            header_read_timeout_ms: default_header_read_timeout_ms(),
+            max_connections: default_max_connections(),
             switch_hold_ms: default_switch_hold_ms(),
             switch_hold_max_reqs: default_switch_hold_reqs(),
             switch_hold_max_bytes: default_switch_hold_bytes(),
@@ -3972,6 +4011,34 @@ mod tests {
                 },
             ),
             (
+                "headerReadTimeoutMs",
+                IngressConfig {
+                    header_read_timeout_ms: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "headerReadTimeoutMs",
+                IngressConfig {
+                    header_read_timeout_ms: 300_001,
+                    ..Default::default()
+                },
+            ),
+            (
+                "maxConnections",
+                IngressConfig {
+                    max_connections: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "maxConnections",
+                IngressConfig {
+                    max_connections: 65_537,
+                    ..Default::default()
+                },
+            ),
+            (
                 "switchHoldMs",
                 IngressConfig {
                     switch_hold_ms: 300_001,
@@ -3997,6 +4064,16 @@ mod tests {
         }
         .validate()
         .unwrap();
+
+        let cfg = IngressConfig {
+            header_read_timeout_ms: 250,
+            max_connections: 7,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let limits = cfg.serve_limits();
+        assert_eq!(limits.header_read_timeout, Duration::from_millis(250));
+        assert_eq!(limits.max_connections, 7);
     }
 
     /// Dev catch-all configuration is explicit: the allow-list is
