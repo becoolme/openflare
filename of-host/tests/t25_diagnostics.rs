@@ -5,6 +5,9 @@
 
 use of_host::launch::{LogTail, LOG_TAIL_CAP};
 
+#[path = "../../test-support/write_executable.rs"]
+mod write_executable;
+
 // ---------- L16: LogTail ----------
 
 #[test]
@@ -70,7 +73,6 @@ async fn launch_stderr_tail_redacts_seven_byte_secret_from_child_env() {
     use of_host::launch::{ProcessWorkerdLauncher, WorkerdLauncher};
     use of_host::spec::{ResourceLimits, TenantLaunchSpec};
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     let secret = "q7x9k2z";
@@ -80,16 +82,11 @@ async fn launch_stderr_tail_redacts_seven_byte_secret_from_child_env() {
     let config_path = work_dir.join("config.json");
     std::fs::write(&config_path, "{}").expect("config");
     let script = work_dir.join("emit-secret.sh");
-    std::fs::write(
+    write_executable::write_executable_script(
         &script,
         "#!/bin/sh\nprintf '%s\\n' \"stderr-marker:$SHORT_SECRET\" >&2\nexit 0\n",
-    )
-    .expect("script");
-    let mut permissions = std::fs::metadata(&script)
-        .expect("script metadata")
-        .permissions();
-    permissions.set_mode(0o700);
-    std::fs::set_permissions(&script, permissions).expect("script mode");
+        0o700,
+    );
 
     let mut env = BTreeMap::new();
     env.insert(

@@ -11,6 +11,9 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "../../test-support/write_executable.rs"]
+mod write_executable;
+
 fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");
     l.local_addr().expect("local addr").port()
@@ -47,13 +50,7 @@ fn metrics_answers_before_the_first_desired_snapshot() {
     }
     std::fs::write(&params, b"{}").expect("params");
     let workerd = root.join("workerd");
-    std::fs::write(&workerd, b"#!/bin/sh\nexit 0\n").expect("workerd stub");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&workerd, std::fs::Permissions::from_mode(0o755))
-            .expect("workerd mode");
-    }
+    write_executable::write_executable_script(&workerd, "#!/bin/sh\nexit 0\n", 0o755);
     let desired = root.join("missing-envelope.json");
     assert!(!desired.exists());
     let port = free_port();

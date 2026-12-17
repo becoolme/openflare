@@ -8,6 +8,8 @@
 #
 # Required:
 #   OF_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex>
+#   OF_DOCKER_SOCKET_GID=<gid owning /var/run/docker.sock>  (up.sh and the
+#   containers e2e scripts derive it from the socket when unset)
 #
 # The supervisor derives the bare digest from that one reference at process
 # start, so the workerd image and agent platform authority cannot diverge.
@@ -75,12 +77,16 @@ services:
     cap_add:
       - NET_ADMIN
     user: "${OF_UID:-10001}:${OF_GID:-10001}"
-    # Docker socket access without running as uid 0. Orbstack/Desktop exposes
-    # the socket as root:root 0660; on Linux set OF_DOCKER_SOCKET_GID to the
-    # host docker group id. The agent is the ONLY service allowed to see the
-    # real socket — workerd/of-host receive only derived per-tenant sockets.
+    # Docker socket access without running as uid 0. Orbstack/Desktop presents
+    # the mounted socket as root:root 0660 inside containers (gid 0), while
+    # Linux bind mounts preserve its host group (usually docker), so
+    # OF_DOCKER_SOCKET_GID must name the gid that can access the socket in this
+    # container. Raw compose fails fast when it is unset; up.sh and the
+    # containers e2e scripts derive it. The agent is the ONLY service allowed
+    # to see the real socket — workerd/of-host receive only derived per-tenant
+    # sockets.
     group_add:
-      - "${OF_DOCKER_SOCKET_GID:-0}"
+      - "${OF_DOCKER_SOCKET_GID:?set to the gid owning /var/run/docker.sock in the agent container (Linux: stat -Lc %g /var/run/docker.sock; Docker Desktop/Orbstack: 0)}"
     volumes:
       - of-data:/data
       - /var/run/docker.sock:/var/run/docker.sock

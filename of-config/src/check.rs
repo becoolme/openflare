@@ -811,6 +811,11 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    mod write_executable {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+    }
+    use write_executable::write_executable_script;
+
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
             "of-check-test-{}-{}-{}",
@@ -1031,31 +1036,8 @@ mod tests {
     }
 
     fn fake_workerd(dir: &Path, script: &str, code: i32) -> PathBuf {
-        // Written by a separate `sh` process, never by this test process:
-        // if this process held the write fd, a sibling test thread forking
-        // at that moment would inherit it (CLOEXEC only drops it at exec),
-        // and our own spawn of the script would fail with ETXTBSY
-        // ("Text file busy"). A child's write fd cannot leak that way.
-        use std::io::Write;
         let bin = dir.join("workerd");
-        let mut child = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("cat > \"$1\" && chmod 755 \"$1\"")
-            .arg("sh")
-            .arg(&bin)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("#!/bin/sh\n{script}\nexit {code}\n").as_bytes())
-            .unwrap();
-        assert!(
-            child.wait().unwrap().success(),
-            "writing fake workerd failed"
-        );
+        write_executable_script(&bin, &format!("#!/bin/sh\n{script}\nexit {code}\n"), 0o755);
         bin
     }
 
@@ -1266,16 +1248,11 @@ echo 'No tests found!' >&2",
         let mut guards = Vec::new();
         let mut marks = Vec::new();
         let mut bins = Vec::new();
-        use std::os::unix::fs::PermissionsExt;
         // Release gate: saturating children hold their slot until the
         // test creates this file (hard cap 60 s so a panicking test
         // never strands them) — the hold is event-driven, not a
         // wall-clock `sleep` the assertion has to race.
         let release = dir.join("release");
-        // Write EVERY script before spawning any check thread: a
-        // concurrent fork() in another thread can briefly inherit a
-        // still-open write fd of a script and make its exec fail
-        // with ETXTBSY.
         for i in 0..MAX_CONCURRENT_CHECKS {
             // Each saturating child drops a marker WHEN it starts —
             // that is the proof its slot is really held (the permit
@@ -1283,43 +1260,30 @@ echo 'No tests found!' >&2",
             // tests' checks transiently occupying slots.
             let m = dir.join(format!("started-{i}"));
             let bin = dir.join(format!("workerd-{i}"));
-            std::fs::write(
+            write_executable_script(
                 &bin,
-                format!(
+                &format!(
                     "#!/bin/sh\necho started > {}\nn=0\nwhile [ ! -e {} ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n",
                     m.display(),
                     release.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                0o755,
+            );
             marks.push(m);
             bins.push(bin);
         }
         for bin in bins {
             let c = cfgp.clone();
             guards.push(std::thread::spawn(move || {
-                // A foreign test's fork can still race the exec
-                // (ETXTBSY) — retry only that spawn failure so the
-                // slot is really taken; any other verdict is final.
-                for _ in 0..20 {
-                    let r = check_workerd_loads_bounded(
-                        &bin,
-                        &c,
-                        &[],
-                        &[],
-                        &[],
-                        &CheckIsolation::default(),
-                        Duration::from_secs(30),
-                    );
-                    match &r {
-                        Err(e) if e.kind == CheckKind::Rejected && e.detail.contains("busy") => {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        _ => return r,
-                    }
-                }
-                Err(CheckFailure::rejected("ETXTBSY retries exhausted"))
+                check_workerd_loads_bounded(
+                    &bin,
+                    &c,
+                    &[],
+                    &[],
+                    &[],
+                    &CheckIsolation::default(),
+                    Duration::from_secs(30),
+                )
             }));
         }
         let deadline = Instant::now() + Duration::from_secs(10);

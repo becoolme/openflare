@@ -8,6 +8,7 @@
 //! cell's publication.
 
 use crate::retry::RetryPlan;
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -540,7 +541,7 @@ pub trait AckSink: Send + Sync {
 pub struct HttpAckSink {
     client: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
     plan: RetryPlan,
 }
 
@@ -548,7 +549,7 @@ impl HttpAckSink {
     /// `timeout` bounds each attempt; `plan` bounds attempts.
     pub fn new(
         url: impl Into<String>,
-        token: impl Into<String>,
+        token: impl IntoTokenProvider,
         timeout: std::time::Duration,
         plan: RetryPlan,
     ) -> Result<Self, AckError> {
@@ -559,7 +560,7 @@ impl HttpAckSink {
         Ok(Self {
             client,
             url: url.into(),
-            token: token.into(),
+            token: token.into_token_provider(),
             plan,
         })
     }
@@ -582,7 +583,7 @@ impl AckSink for HttpAckSink {
             match self
                 .client
                 .post(&self.url)
-                .bearer_auth(&self.token)
+                .bearer_auth(self.token.token())
                 .json(ack)
                 .send()
                 .await

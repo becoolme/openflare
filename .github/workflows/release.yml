@@ -6,11 +6,13 @@ name: Release of CLI
 # does the same for the dispatched commit; dispatch releases must run from
 # main so their sigstore identity passes the release verification policy.
 #
-# Every release first passes the conformance gate
+# Every release evaluates the conformance gate
 # (scripts/check-conformance-gate.mjs): it requires a green Binding
-# conformance run for the release commit, or a recent default-branch run.
-# A dispatch-only override reason bypasses the gate and is recorded in the
-# release manifest and notes.
+# conformance run for the release commit, or a recent default-branch run,
+# unless a dispatch-only override reason is supplied. The override is
+# recorded in the release manifest and notes. The release-inputs job also
+# requires the newest CHANGELOG.md entry to match the release tag before any
+# build starts.
 on:
   push:
     tags: ["of-v*"]
@@ -78,6 +80,7 @@ jobs:
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
     steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - name: Validate release coordinates
         id: inputs
         env:
@@ -103,6 +106,10 @@ jobs:
               exit 1
               ;;
           esac
+          # A release tag is only valid when the commit being released already
+          # carries that version as the newest changelog entry. Checking here
+          # fails the workflow before the expensive build matrix starts.
+          python3 scripts/release/check-changelog.py --tag "$tag"
           # Fail before the build matrix if an existing tag names another
           # commit. The publish step re-checks this because tags are mutable,
           # but the early check avoids signing evidence for the common case.

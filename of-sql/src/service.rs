@@ -507,7 +507,7 @@ impl ServiceConfig {
 pub fn load_secret_0600(
     path: &std::path::Path,
     purpose: of_securefs::SecretPurpose,
-) -> io::Result<Vec<u8>> {
+) -> io::Result<of_securefs::Zeroizing<Vec<u8>>> {
     Ok(of_securefs::load_service_secret(path, purpose)?.into_bytes())
 }
 
@@ -515,7 +515,7 @@ pub fn load_secret_0600(
 /// calls [`ServiceAuth::verify`].
 #[derive(Clone)]
 pub struct ServiceAuth {
-    secret: Vec<u8>,
+    secret: of_securefs::Zeroizing<Vec<u8>>,
 }
 
 impl std::fmt::Debug for ServiceAuth {
@@ -535,8 +535,10 @@ fn body_sha_hex(body: &[u8]) -> String {
 }
 
 impl ServiceAuth {
-    pub fn new(secret: Vec<u8>) -> Self {
-        Self { secret }
+    pub fn new(secret: impl Into<of_securefs::Zeroizing<Vec<u8>>>) -> Self {
+        Self {
+            secret: secret.into(),
+        }
     }
 
     /// The signed message (epoch/seq default to `-`). A tenant attribution

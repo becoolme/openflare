@@ -55,7 +55,7 @@ fn unix_nanos() -> u64 {
 /// sent).
 /// Deliberately does not reuse the of-sql crate -- keeps the service boundary; the format comments are synced on both sides.
 pub struct SqlAuthSigner {
-    secret: Vec<u8>,
+    secret: of_securefs::Zeroizing<Vec<u8>>,
 }
 
 impl std::fmt::Debug for SqlAuthSigner {
@@ -65,8 +65,10 @@ impl std::fmt::Debug for SqlAuthSigner {
 }
 
 impl SqlAuthSigner {
-    pub fn new(secret: Vec<u8>) -> Self {
-        Self { secret }
+    pub fn new(secret: impl Into<of_securefs::Zeroizing<Vec<u8>>>) -> Self {
+        Self {
+            secret: secret.into(),
+        }
     }
 
     fn sign_message(
@@ -184,7 +186,11 @@ impl std::fmt::Debug for D1Client {
 }
 
 impl D1Client {
-    pub fn new(addr: String, secret: Vec<u8>, timeout: Duration) -> Result<Self, ProviderError> {
+    pub fn new(
+        addr: String,
+        secret: impl Into<of_securefs::Zeroizing<Vec<u8>>>,
+        timeout: Duration,
+    ) -> Result<Self, ProviderError> {
         if addr.is_empty()
             || addr.len() > 256
             || !(addr.starts_with("http://") || addr.starts_with("https://"))
