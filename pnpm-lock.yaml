@@ -12,8 +12,8 @@ importers:
         specifier: 1.0.0-rc.3
         version: 1.0.0-rc.3
       dotenv:
-        specifier: 16.4.7
-        version: 16.4.7
+        specifier: 18.0.10
+        version: 18.0.10
       esbuild:
         specifier: 0.25.12
         version: 0.25.12
@@ -442,9 +442,10 @@ packages:
     resolution: {integrity: sha512-Btj2BOOO83o3WyH59e8MgXsxEQVcarkUOpEYrubB0urwnN10yQ364rsiByU11nZlqWYZm05i/of7io4mzihBtQ==}
     engines: {node: '>=8'}
 
-  dotenv@16.4.7:
-    resolution: {integrity: sha512-47qPchRCykZC03FhkYAhrvwU4xDBFIj1QPqaarj6mdM/hgUzfPHcpkHJOn3mJAufFeeAxAzeGsr5X0M4k6fLZQ==}
+  dotenv@18.0.10:
+    resolution: {integrity: sha512-89FAA1xchzK2mxVWdr5F/0rldwiueXs6zJM86rO66EzekR1iBdiXRthyG+m5GvkJaFH3C2LESzamTkgndmLT2A==}
     engines: {node: '>=12'}
+    hasBin: true
 
   error-stack-parser-es@1.0.5:
     resolution: {integrity: sha512-5qucVt2XcuGMcEGgWI7i+yZpmpByQ8J1lHhcL7PwqCwu9FPP3VUXzT4ltHe5i2z9dePwEHcDVOAfSnHsOlCXRA==}
@@ -845,7 +846,7 @@ snapshots:
 
   detect-libc@2.1.2: {}
 
-  dotenv@16.4.7: {}
+  dotenv@18.0.10: {}
 
   error-stack-parser-es@1.0.5: {}
 
