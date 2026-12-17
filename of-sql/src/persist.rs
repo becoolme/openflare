@@ -2063,7 +2063,7 @@ impl Persister {
             .iter()
             .filter_map(|e| parse_snap_name(&e.key).map(|lsn| (lsn, e.key.clone())))
             .collect();
-        snapshots.sort_by(|a, b| b.0.cmp(&a.0));
+        snapshots.sort_by_key(|s| std::cmp::Reverse(s.0));
         let kept_snapshots: HashSet<&str> = snapshots
             .iter()
             .take(SNAP_RETENTION)
@@ -2325,7 +2325,7 @@ impl Persister {
             let snap_key = format!("{}.snap", e.key.trim_end_matches(".json"));
             out.push((snap_key, meta));
         }
-        out.sort_by(|a, b| b.1.lsn.cmp(&a.1.lsn));
+        out.sort_by_key(|s| std::cmp::Reverse(s.1.lsn));
         Ok(out)
     }
 
