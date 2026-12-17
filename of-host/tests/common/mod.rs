@@ -561,14 +561,27 @@ impl Drop for IngressGuard {
 /// `IngressGuard::stop` (or drop → abort). Always prefer this over
 /// hand-rolled spawn helpers.
 pub async fn start_ingress(state: &Arc<of_host::ingress::IngressState>) -> IngressGuard {
+    start_ingress_with_limits(state, of_host::ingress::ServeLimits::default()).await
+}
+
+/// Same as [`start_ingress`] with explicit connection bounds.
+pub async fn start_ingress_with_limits(
+    state: &Arc<of_host::ingress::IngressState>,
+    limits: of_host::ingress::ServeLimits,
+) -> IngressGuard {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let state = state.clone();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let task = tokio::spawn(async move {
-        of_host::ingress::serve(listener, state, async move {
-            let _ = rx.await;
-        })
+        of_host::ingress::serve_with_limits(
+            listener,
+            state,
+            async move {
+                let _ = rx.await;
+            },
+            limits,
+        )
         .await
     });
     IngressGuard {

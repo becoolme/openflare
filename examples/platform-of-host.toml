@@ -71,6 +71,10 @@ failWindowMs = 120000
 requestTimeoutMs = 30000
 connectTimeoutMs = 500
 maxBodyBytes = 1048576
+# HTTP/1 request-head read deadline (new and idle keep-alive connections).
+# headerReadTimeoutMs = 30000   # 100..=300000
+# Concurrent ingress TCP connections; over-cap connections close immediately.
+# maxConnections = 4096        # 1..=65536
 # MIG-7: match deploy/k8s — Traefik's X-Forwarded-Proto is honored
 # only from the pod CIDR; every other source fails closed to http.
 forwardedProto = "trusted-proxy-header"

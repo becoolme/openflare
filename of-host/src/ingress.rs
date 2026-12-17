@@ -33,6 +33,7 @@ use axum::routing::any;
 use axum::Router;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
+use hyper_util::service::TowerToHyperService;
 use snapshot_protocol::preview_token;
 use std::collections::HashMap;
 use std::io;
@@ -1396,19 +1397,218 @@ pub fn router(state: Arc<IngressState>) -> Router {
     Router::new().fallback(any(proxy)).with_state(state)
 }
 
-/// Serve the ingress on `listener` until `shutdown` resolves; stops
-/// accepting first so in-flight proxied requests can drain.
+/// Default deadline for reading a complete HTTP/1 request head on a new
+/// connection or the next keep-alive request.
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default cap on concurrent TCP connections served by the ingress.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+/// Default interval between HTTP/2 keep-alive probes.
+pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Default time an HTTP/2 peer may fail to answer a keep-alive probe.
+pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default maximum concurrent HTTP/2 streams per connection.
+pub const DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 128;
+/// Backoff after an `accept` error so a persistent failure cannot spin.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Connection bounds for the tenant HTTP ingress listener.
+#[derive(Clone, Debug)]
+pub struct ServeLimits {
+    /// Concurrent TCP connections served at once. A connection over the
+    /// cap is closed immediately; the permit is held for its lifetime.
+    pub max_connections: usize,
+    /// HTTP/1 request-head read deadline.
+    pub header_read_timeout: Duration,
+    /// HTTP/2 keep-alive probe interval.
+    pub http2_keep_alive_interval: Duration,
+    /// HTTP/2 keep-alive probe timeout.
+    pub http2_keep_alive_timeout: Duration,
+    /// HTTP/2 maximum concurrent streams per connection.
+    pub http2_max_concurrent_streams: u32,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
+            http2_keep_alive_interval: DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL,
+            http2_keep_alive_timeout: DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+            http2_max_concurrent_streams: DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
+        }
+    }
+}
+
+/// Serve the ingress on `listener` with default connection limits until
+/// `shutdown` resolves.
 pub async fn serve(
     listener: TcpListener,
     state: Arc<IngressState>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
+    serve_with_limits(listener, state, shutdown, ServeLimits::default()).await
+}
+
+/// Serve the ingress on `listener` with explicit connection limits until
+/// `shutdown` resolves; stops accepting first so in-flight proxied
+/// requests can drain.
+///
+/// `axum::serve` accepts every connection and starts an unbounded task
+/// without installing a hyper timer: hyper's HTTP/1 `header_read_timeout`
+/// is inert without one. This loop installs a timer on both protocol
+/// builders, enforces a connection semaphore for the connection's whole
+/// lifetime, and keeps WebSocket upgrades working.
+pub async fn serve_with_limits(
+    listener: TcpListener,
+    state: Arc<IngressState>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    limits: ServeLimits,
+) -> io::Result<()> {
+    use futures_util::FutureExt;
+    use tower::Service as _;
+
+    let max_connections = limits.max_connections.max(1);
+    let permits = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let mut make_service = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (close_tx, close_rx) = tokio::sync::watch::channel(());
+    let mut shutdown = std::pin::pin!(shutdown);
+
+    loop {
+        let (stream, peer) = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    tracing::warn!(%error, "ingress accept failed; retrying");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                    continue;
+                }
+            },
+        };
+        // The permit rides inside the IO wrapper, so it is held for the
+        // life of the connection including a promoted WebSocket upgrade
+        // and released when the socket/upgraded tunnel ends. At the cap
+        // the accepted socket is dropped immediately instead of spawning
+        // unbounded tasks and descriptors.
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            crate::metrics::registry().inc("of_host_ingress_connection_rejected_total", &[], 1.0);
+            tracing::debug!(
+                %peer,
+                cap = max_connections,
+                "ingress connection cap reached"
+            );
+            drop(stream);
+            continue;
+        };
+        let stream = IngressStream {
+            inner: stream,
+            _permit: permit,
+        };
+        let service = match make_service.call(peer).await {
+            Ok(service) => service,
+            // `IntoMakeServiceWithConnectInfo` is infallible.
+            Err(error) => match error {},
+        };
+        let hyper_service = TowerToHyperService::new(service);
+        let mut conn_shutdown = shutdown_rx.clone();
+        let close_rx = close_rx.clone();
+        let limits = limits.clone();
+        tokio::spawn(async move {
+            let mut builder =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+            builder
+                .http1()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(limits.header_read_timeout)
+                .http2()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .enable_connect_protocol()
+                .keep_alive_interval(Some(limits.http2_keep_alive_interval))
+                .keep_alive_timeout(limits.http2_keep_alive_timeout)
+                .max_concurrent_streams(Some(limits.http2_max_concurrent_streams.max(1)));
+            let conn = builder.serve_connection_with_upgrades(
+                hyper_util::rt::TokioIo::new(stream),
+                hyper_service,
+            );
+            let mut conn = std::pin::pin!(conn);
+            let mut signal_closed = std::pin::pin!(async move {
+                let _ = conn_shutdown.changed().await;
+            }
+            .fuse());
+            loop {
+                tokio::select! {
+                    result = conn.as_mut() => {
+                        if let Err(error) = result {
+                            tracing::debug!(%peer, %error, "ingress connection ended");
+                        }
+                        break;
+                    }
+                    _ = &mut signal_closed => {
+                        conn.as_mut().graceful_shutdown();
+                    }
+                }
+            }
+            drop(close_rx);
+        });
+    }
+
+    // Stop accepting, tell live connections to drain, then wait for them.
+    drop(listener);
+    let _ = shutdown_tx.send(true);
+    drop(close_rx);
+    close_tx.closed().await;
+    Ok(())
+}
+
+/// TCP stream wrapper holding the connection-cap permit. Keeping the
+/// permit on the IO object makes it survive a hyper upgrade, where the
+/// connection future resolves and the raw socket moves to the tunnel
+/// task, and release only when that final owner drops the socket.
+struct IngressStream {
+    inner: tokio::net::TcpStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsyncRead for IngressStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for IngressStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 type UpstreamBody = http_body_util::combinators::UnsyncBoxBody<Bytes, axum::Error>;

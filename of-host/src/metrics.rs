@@ -155,6 +155,11 @@ fn declare_all(r: &Registry) {
         "of_host_ws_bytes_total",
         "WebSocket tunnel bytes by direction (client_to_worker, worker_to_client).",
     );
+    // ---- tenant ingress connection cap ----
+    r.declare_counter(
+        "of_host_ingress_connection_rejected_total",
+        "Tenant HTTP ingress connections closed immediately because the listener was at its connection cap.",
+    );
     // ---- network ingress (container -> Worker sockets) ----
     r.declare_counter(
         "of_host_network_ingress_connection_rejected_total",
@@ -1212,6 +1217,15 @@ mod tests {
         assert!(
             text.contains("of_host_network_ingress_connection_rejected_total"),
             "network ingress rejection counter missing from /metrics"
+        );
+    }
+
+    #[test]
+    fn tenant_ingress_rejection_series_is_exported() {
+        let text = super::registry().render();
+        assert!(
+            text.contains("of_host_ingress_connection_rejected_total"),
+            "tenant ingress rejection counter missing from /metrics"
         );
     }
 

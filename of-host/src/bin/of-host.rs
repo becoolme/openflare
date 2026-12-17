@@ -931,10 +931,16 @@ async fn run_async(
     }
     let ingress_task = {
         let ingress_state = ingress_state.clone();
-        tokio::spawn(ingress::serve(listener, ingress_state, async move {
-            let mut rx = shutdown_rx;
-            let _ = rx.changed().await;
-        }))
+        let serve_limits = config.ingress.serve_limits();
+        tokio::spawn(ingress::serve_with_limits(
+            listener,
+            ingress_state,
+            async move {
+                let mut rx = shutdown_rx;
+                let _ = rx.changed().await;
+            },
+            serve_limits,
+        ))
     };
 
     // Reload + converge loop.
