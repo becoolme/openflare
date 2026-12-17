@@ -22,13 +22,14 @@ use crate::execset::{CellOp, CellOpAck};
 use crate::queue_dispatch::QueueSqlClient;
 
 pub const QUEUE_SEND_KIND: &str = "QUEUE_SEND";
+pub const QUEUE_CONFIG_KIND: &str = "QUEUE_CONFIG";
 const MAX_MESSAGES: usize = 100;
 const MAX_TOTAL_BYTES: usize = 256 * 1024;
 
 pub fn is_queueop_kind(kind: &str) -> bool {
     matches!(
         kind,
-        QUEUE_SEND_KIND | "QUEUE_HTTP_CONFIG" | "QUEUE_PULL" | "QUEUE_ACK"
+        QUEUE_SEND_KIND | QUEUE_CONFIG_KIND | "QUEUE_HTTP_CONFIG" | "QUEUE_PULL" | "QUEUE_ACK"
     )
 }
 
@@ -95,6 +96,7 @@ impl QueueOpsExecutor {
             }
             body["requestId"] = serde_json::json!(op.id);
             let operation = match op.kind.as_str() {
+                QUEUE_CONFIG_KIND => "configure",
                 "QUEUE_HTTP_CONFIG" => "http-config",
                 "QUEUE_PULL" => "http-pull",
                 "QUEUE_ACK" => "http-ack",
@@ -126,7 +128,14 @@ impl QueueOpsExecutor {
                         error: None,
                     }
                 }
-                Err(e) => failed(op, &format!("QUEUE_HTTP_FAILED: {e:?}")),
+                Err(e) => {
+                    let prefix = if op.kind == QUEUE_CONFIG_KIND {
+                        "QUEUE_CONFIG_FAILED"
+                    } else {
+                        "QUEUE_HTTP_FAILED"
+                    };
+                    failed(op, &format!("{prefix}: {e:?}"))
+                }
             };
         }
         let Ok(p) = serde_json::from_value::<SendPayload>(op.payload.clone()) else {
@@ -237,7 +246,13 @@ mod tests {
 
     #[test]
     fn kind_matching() {
-        for kind in ["QUEUE_SEND", "QUEUE_PULL", "QUEUE_ACK", "QUEUE_HTTP_CONFIG"] {
+        for kind in [
+            "QUEUE_SEND",
+            "QUEUE_CONFIG",
+            "QUEUE_PULL",
+            "QUEUE_ACK",
+            "QUEUE_HTTP_CONFIG",
+        ] {
             assert!(is_queueop_kind(kind));
         }
         assert!(!is_queueop_kind("KV_PUT"));
@@ -279,6 +294,19 @@ mod tests {
         o.expires_at = Some(1);
         let ack = exec().execute(&o).await;
         assert_eq!(ack.status, "EXPIRED");
+    }
+
+    #[tokio::test]
+    async fn valid_config_attempts_transport() {
+        let mut o = op(serde_json::json!({
+            "tenantId": "team",
+            "queueId": "q-physical",
+            "messageRetentionPeriodSeconds": 1_209_600,
+        }));
+        o.kind = QUEUE_CONFIG_KIND.into();
+        let ack = exec().execute(&o).await;
+        assert_eq!(ack.status, "FAILED");
+        assert!(ack.error.unwrap().contains("QUEUE_CONFIG_FAILED"));
     }
 
     #[tokio::test]

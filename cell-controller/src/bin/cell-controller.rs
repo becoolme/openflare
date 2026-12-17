@@ -398,6 +398,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // on these bits so an older cell never rejects the whole snapshot.
         service_props: true,
         queue_delivery_delay: true,
+        queue_message_retention: d1_capability,
         // `workerLoader` bindings render with this generation (the
         // workerd pin carries the fork's `maxWorkers` field) --
         // unconditionally on.

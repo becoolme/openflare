@@ -565,6 +565,7 @@ fn desired_ack_fixture() {
             service_entrypoint: true,
             service_props: true,
             queue_delivery_delay: true,
+            queue_message_retention: true,
             worker_loader: true,
             quotas: true,
             quotas_outbound_connections: true,
@@ -862,6 +863,36 @@ fn batched_tail_capability_is_optional_and_has_the_control_plane_wire_name() {
                 case["emits"].as_bool().unwrap()
             );
             assert!(wire.get("tail_consumers").is_none());
+        }
+    }
+}
+
+#[test]
+fn queue_message_retention_capability_is_optional_and_has_the_control_plane_wire_name() {
+    let definition: serde_json::Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-ack-queue-retention-capability.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed =
+            serde_json::from_value::<cell_controller::ack::AckCapabilities>(case["input"].clone());
+        assert_eq!(
+            parsed.is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "case {}",
+            case["id"]
+        );
+        if let Ok(caps) = parsed {
+            assert_eq!(
+                caps.queue_message_retention,
+                case["value"].as_bool().unwrap()
+            );
+            let wire = serde_json::to_value(caps).unwrap();
+            assert_eq!(
+                wire.get("queueMessageRetention").is_some(),
+                case["emits"].as_bool().unwrap()
+            );
+            assert!(wire.get("queue_message_retention").is_none());
         }
     }
 }
