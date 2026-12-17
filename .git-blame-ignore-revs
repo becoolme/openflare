@@ -1,0 +1,7 @@
+# Formatting-only commits hidden from `git blame`.
+# Use locally with: git config blame.ignoreRevsFile .git-blame-ignore-revs
+# (GitHub's blame view reads this file automatically.)
+# Record the squash commit on main, not the pull request branch commit.
+
+# ci: enforce cargo fmt check in lint job (#1176): cargo fmt --all of the workspace
+99f02e33860000166000e65f08f26f128da46336
