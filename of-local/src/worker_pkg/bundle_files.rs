@@ -57,8 +57,8 @@ pub(crate) fn validate_alias_target_for_spec(
         || raw.len() > 1024
         || raw.starts_with('/')
         || raw.contains('\\')
-        || raw.contains('\0')
         || raw.contains(':')
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err(bad());
     }
@@ -157,9 +157,8 @@ pub(crate) fn resolve_bundle_aliases(
         let target = validate_alias_target_for_spec(spec, raw_target)
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
         let field = alias_field(spec);
-        let alias_err = |what: &str| {
-            LocalError::WorkerOwned(format!("[OF_CONFIG_INVALID] {field}: {what} ({field})"))
-        };
+        let alias_err =
+            |what: &str| LocalError::WorkerOwned(invalid_config(&field, what).to_string());
         if !dot_file_path_allowed(&target, dot_roots) {
             return Err(alias_err("target must not point into a hidden directory"));
         }
@@ -297,6 +296,7 @@ mod tests {
             "sub/../other.js",
             "dir/",
             "with\\\\slash.js",
+            "bad\u{1b}name.js",
         ] {
             let bad = serde_json::json!({
                 "name": "svc",

@@ -1,4 +1,4 @@
-import { value } from "./helper.js";
+import { value } from "demo-wrapper";
 
 export default {
   fetch() {

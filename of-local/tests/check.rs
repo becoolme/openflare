@@ -274,6 +274,19 @@ fn module_alias_invalid_targets_are_field_specific() {
         .to_string();
     assert!(disabled.contains("OF_CONFIG_INVALID"), "{disabled}");
     assert!(disabled.contains("no_bundle"), "{disabled}");
+    assert!(disabled.contains("alias"), "{disabled}");
+
+    write_alias_config(
+        dir.path(),
+        "src/direct.js",
+        Some("{\"demo-lib\": \"./.git/config\"}"),
+        false,
+    );
+    let hidden = check_worker(dir.path(), &DeployOverrides::default())
+        .unwrap_err()
+        .to_string();
+    assert!(hidden.contains("alias.demo-lib"), "{hidden}");
+    assert!(hidden.contains("hidden"), "{hidden}");
 }
 
 #[cfg(unix)]
