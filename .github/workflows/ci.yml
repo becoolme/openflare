@@ -191,10 +191,11 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: "1.100.0"
           components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # rustfmt's output for the default configuration is stable across
-      # toolchain versions, so this style gate will not fail on a stable bump.
+      # toolchain versions, so bumping the pinned toolchain will not fail this gate.
       - name: Rust formatting
         run: cargo fmt --all -- --check
       # Full-tree because line counts are global state, and it costs
@@ -202,14 +203,18 @@ jobs:
       - name: Rust file-size budget
         run: node scripts/check-file-size.mjs
       # Every production `unsafe` block carries a `// SAFETY:` comment, and
-      # warning counts are ratcheted shrink-only against
+      # warning counts are ratcheted shrink-only per `crate::lint` against
       # scripts/clippy-baseline.json. Every clippy lint in the default
       # `clippy::all` group that was at zero when the ratchet was introduced is
-      # individually denied below so it can never start warning again. Lints
-      # absent from the baseline (new toolchain lints) are reported as
-      # `unknown-lints` without failing the job, keeping a floating stable
-      # toolchain green. Regenerate the baseline deliberately after shrinking
-      # counts with `node scripts/check-clippy-ratchet.mjs --write <clippy-json>`.
+      # individually denied below so it can never start warning again. A
+      # `crate::lint` entry absent from the baseline counts as zero and fails;
+      # counts that shrank fail until the baseline is regenerated.
+      #
+      # The toolchain is pinned here while the baseline records the clippy
+      # version that produced it, and the ratchet refuses to compare across
+      # versions. Bump the toolchain and regenerate the baseline with
+      # `node scripts/check-clippy-ratchet.mjs --write <clippy-json>` in the
+      # same dedicated change.
       - name: Clippy (unsafe blocks, zero-count denials, warning ratchet)
         env:
           CARGO_INCREMENTAL: '0'
