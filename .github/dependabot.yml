@@ -36,6 +36,15 @@ updates:
       time: "04:10"
       timezone: "Etc/UTC"
     open-pull-requests-limit: 5
+    ignore:
+      # dotenv and minimatch are reference oracles for
+      # scripts/contract/reference-parser-diff.mjs. They track the semantics
+      # wrangler ships, so a new major is a deliberate oracle change, not a
+      # routine bump.
+      - dependency-name: "dotenv"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "minimatch"
+        update-types: ["version-update:semver-major"]
     groups:
       minor-patch:
         applies-to: version-updates
