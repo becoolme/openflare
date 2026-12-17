@@ -57,6 +57,8 @@ live on one device, so this quick-start stack passes
 into the standalone stack without exposing the real Docker socket to workerd:
 
 ```sh
+# Linux; on macOS use `stat -Lf %g /var/run/docker.sock`.
+OF_DOCKER_SOCKET_GID=$(stat -Lc %g /var/run/docker.sock) \
 OF_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex> \
 WORKERD_SOURCE=file WORKERD_SHA256=$WORKERD_SHA256 \
 docker compose \
@@ -143,9 +145,13 @@ This is development wiring, not production isolation: the default container
 runtime is `runc` because Docker Desktop/Orbstack does not install `runsc`;
 the overlay passes `--allow-runc-dev` as an explicit development acknowledgement.
 Set `OF_CONTAINER_RUNTIME=runsc` only on a host where runsc is installed;
-production must use runsc or fail closed. On Linux set
-`OF_DOCKER_SOCKET_GID` to the host docker socket group instead of the
-Orbstack/Desktop root-group default. The interceptor image must be pinned by
+production must use runsc or fail closed. `OF_DOCKER_SOCKET_GID` is required
+by the overlay: it is the gid owning `/var/run/docker.sock` on the Docker host
+(on Linux usually the `docker` group; Docker Desktop/Orbstack often root or
+the host user's group). Raw `docker compose` fails fast when it is unset;
+`up.sh`, `e2e-containers.sh` and `e2e-private-registry-pull.sh` derive it from
+the socket when unset (`stat -Lc %g` on Linux, `stat -Lf %g` on macOS).
+The interceptor image must be pinned by
 digest; the supervisor derives the bare policy digest from the same full
 reference at process start so the two authorities cannot diverge.
 

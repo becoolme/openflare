@@ -1156,7 +1156,10 @@ networking, the ingress and the three unauthenticated metrics listeners bind
 loopback by default (`OF_BIND` and `OF_METRICS_BIND` opt in to broader binds);
 the optional monitoring profile needs such an explicit metrics bind and a
 host-facing scrape target because its bridge containers cannot reach host
-loopback. The overlay defaults to `runc`
+loopback. The overlay requires `OF_DOCKER_SOCKET_GID` to be the gid owning
+the host Docker socket and fails fast when it is unset; `up.sh` and the
+containers e2e scripts derive it from the socket when unset. The overlay
+defaults to `runc`
 because local Docker Desktop/Orbstack lacks runsc; that is an explicit development
 exception guarded by `--allow-runc-dev`, not the production isolation posture. Secret rotation remains the
 already implemented content-rekey mechanism: replacing a valid secret file causes
