@@ -1606,7 +1606,7 @@ fn http_transaction(
     Ok(result)
 }
 
-fn validate_msg_id(id: &str) -> Result<(), QueueError> {
+pub(crate) fn validate_msg_id(id: &str) -> Result<(), QueueError> {
     if id.is_empty() || id.len() > MSG_ID_MAX || !id.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
         return Err(QueueError::InvalidInput(
             "message id must be 1-128 printable non-space ASCII".into(),

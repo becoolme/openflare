@@ -447,6 +447,12 @@ async fn wire_config_round_trip_and_metrics_expose_effective_retention() {
             "queueId": id,
             "messageRetentionPeriodSeconds": 60
         }),
+        serde_json::json!({
+            "tenantId": "team",
+            "queueId": id,
+            "requestId": "spaces are not valid",
+            "messageRetentionPeriodSeconds": 60
+        }),
     ] {
         let (code, _) = oneshot(app.clone(), &format!("/queues/{id}/configure"), body).await;
         assert_eq!(code, 400);

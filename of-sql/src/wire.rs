@@ -3890,6 +3890,16 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                         "queueId does not match the route queue".into(),
                     ));
                 }
+                let Some(request_id) = obj.get("requestId").and_then(|v| v.as_str()) else {
+                    return Err(crate::queue::QueueError::InvalidInput(
+                        "requestId is required".into(),
+                    ));
+                };
+                crate::queue::validate_msg_id(request_id).map_err(|_| {
+                    crate::queue::QueueError::InvalidInput(
+                        "requestId must be 1-128 printable non-space ASCII".into(),
+                    )
+                })?;
                 let owner = obj.get("tenantId").and_then(|v| v.as_str());
                 let secs = obj
                     .get("messageRetentionPeriodSeconds")
