@@ -1161,6 +1161,13 @@ pub struct DesiredConfig {
     /// validate: an unlabeled pod could adopt any assignment).
     #[serde(default)]
     pub pod_id: Option<String>,
+    /// Durable revision-fence file. When set, the last accepted
+    /// `(revision, envelopeDigest)` is restored at startup and persisted
+    /// atomically after every advancing verification, so an older signed
+    /// snapshot replayed after a restart is still rejected. Required in
+    /// assignment (production pod) mode; optional for standalone/tests.
+    #[serde(default)]
+    pub fence_file: Option<PathBuf>,
 }
 
 fn default_reload_ms() -> u64 {
@@ -2461,6 +2468,14 @@ impl HostConfig {
         if self.desired.trusted_keys.is_empty() {
             return Err(ConfigError::NoKeys);
         }
+        if self
+            .desired
+            .fence_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(ConfigError::Invalid("desired.fenceFile"));
+        }
         if !self.workerd_binary.is_absolute() || !self.workerd_binary.is_file() {
             return Err(ConfigError::BadBinary);
         }
@@ -2778,6 +2793,11 @@ impl HostConfig {
         // listener (the controller's probe endpoint) — both loopback
         // and 0700-dir enforced where applicable.
         if self.desired.assignment_file.is_some() {
+            if self.desired.fence_file.is_none() {
+                return Err(ConfigError::Parse(
+                    "desired.fenceFile required when desired.assignmentFile is set",
+                ));
+            }
             let Some(pod_id) = &self.desired.pod_id else {
                 return Err(ConfigError::Parse("desired.podId"));
             };
@@ -4751,5 +4771,106 @@ mod tests {
         }
         // Unknown key → deny_unknown_fields.
         assert!(toml::from_str::<GeoIpConfig>("bogus = 1\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod desired_fence_config_tests {
+    use super::*;
+
+    fn host_toml(root: &Path, extra_desired: &str) -> String {
+        let workerd = root.join("workerd");
+        std::fs::write(&workerd, "#!/bin/sh\n").unwrap();
+        format!(
+            r#"cellId = "cell-1"
+workerdBinary = "{}"
+workDir = "{}"
+cacheDir = "{}"
+listenAddr = "127.0.0.1:8080"
+controlListen = "127.0.0.1:9091"
+
+[desired]
+path = "{}"
+assignmentFile = "{}"
+podId = "pod-0"
+{extra_desired}
+trustedKeys = [{{ keyId = "bf29c9743adb0a97f43ae4bc", publicKey = "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=" }}]
+
+[render]
+mode = "capnp"
+paramsFile = "{}"
+"#,
+            workerd.display(),
+            root.join("work").display(),
+            root.join("cache").display(),
+            root.join("envelope.json").display(),
+            root.join("assignment.json").display(),
+            root.join("params.json").display(),
+        )
+    }
+
+    #[test]
+    fn fence_file_is_camel_case_optional_and_required_in_assignment_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let without = host_toml(dir.path(), "");
+        let err = toml::from_str::<HostConfig>(&without)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("desired.fenceFile"),
+            "assignment mode must require fenceFile: {err}"
+        );
+
+        let fence = dir.path().join("fence.json");
+        let with = host_toml(dir.path(), &format!("fenceFile = \"{}\"", fence.display()));
+        let cfg: HostConfig = toml::from_str(&with).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.desired.fence_file.as_deref(), Some(fence.as_path()));
+
+        // An empty path is never a usable fence file.
+        let empty = host_toml(dir.path(), "fenceFile = \"\"");
+        let err = toml::from_str::<HostConfig>(&empty)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("desired.fenceFile"), "{err}");
+
+        // snake_case is not part of the config contract.
+        let bad = host_toml(dir.path(), "fence_file = \"/tmp/fence.json\"");
+        assert!(toml::from_str::<HostConfig>(&bad).is_err());
+    }
+
+    #[test]
+    fn fence_file_stays_optional_without_assignment_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let workerd = dir.path().join("workerd");
+        std::fs::write(&workerd, "#!/bin/sh\n").unwrap();
+        let toml = format!(
+            r#"cellId = "cell-1"
+workerdBinary = "{}"
+workDir = "{}"
+cacheDir = "{}"
+listenAddr = "127.0.0.1:8080"
+
+[desired]
+path = "{}"
+trustedKeys = [{{ keyId = "bf29c9743adb0a97f43ae4bc", publicKey = "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=" }}]
+
+[render]
+mode = "capnp"
+paramsFile = "{}"
+"#,
+            workerd.display(),
+            dir.path().join("work").display(),
+            dir.path().join("cache").display(),
+            dir.path().join("envelope.json").display(),
+            dir.path().join("params.json").display(),
+        );
+        let cfg: HostConfig = toml::from_str(&toml).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.desired.fence_file.is_none());
     }
 }

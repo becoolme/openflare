@@ -240,3 +240,253 @@ fn tampered_empty_snapshot_still_fails_closed() {
     assert!(store.reload(test_now()).is_err());
     assert_eq!(store.tenant_ids(), None);
 }
+
+// ---- Issue #1125: durable revision fence across restarts ----
+
+use of_provider::desired_file::FileLoadError;
+use snapshot_protocol::compute_desired::ComputeDesiredError;
+use snapshot_protocol::fence::{FenceStore, FileFenceStore};
+use snapshot_protocol::SnapshotError;
+
+#[test]
+fn fence_file_persists_watermark_and_rejects_rollback_after_restart() {
+    let dir = TestDir::new();
+    let path = dir.path().join("desired.bin");
+    let fence_path = dir.path().join("state").join("fence.json");
+    let fixture = fixture();
+    let payload = desired(
+        5,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &payload, 5);
+
+    let store = file_store(&path, &fixture)
+        .with_fence_file(&fence_path)
+        .unwrap();
+    assert_eq!(store.reload(test_now()).unwrap(), 5);
+    let persisted = FileFenceStore::new(&fence_path).load().unwrap().unwrap();
+    assert_eq!(persisted.0, 5);
+    assert_eq!(persisted.1.len(), 64);
+
+    // Simulate a restart with an older signed snapshot at the desired path.
+    drop(store);
+    let older = desired(
+        4,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &older, 4);
+    let restarted = file_store(&path, &fixture)
+        .with_fence_file(&fence_path)
+        .unwrap();
+    let err = restarted.reload(test_now()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileLoadError::Verify(ComputeDesiredError::Snapshot(
+                SnapshotError::RevisionRollback
+            ))
+        ),
+        "older revision must be rejected after restart: {err:?}"
+    );
+    assert!(restarted.snapshot(test_now()).is_err());
+}
+
+#[test]
+fn fence_file_rejects_same_revision_different_digest_after_restart() {
+    let dir = TestDir::new();
+    let path = dir.path().join("desired.bin");
+    let fence_path = dir.path().join("fence.json");
+    let fixture = fixture();
+    let first = desired(
+        5,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &first, 5);
+    let store = file_store(&path, &fixture)
+        .with_fence_file(&fence_path)
+        .unwrap();
+    assert_eq!(store.reload(test_now()).unwrap(), 5);
+
+    drop(store);
+    let changed = desired(
+        5,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST2, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &changed, 5);
+    let restarted = file_store(&path, &fixture)
+        .with_fence_file(&fence_path)
+        .unwrap();
+    let err = restarted.reload(test_now()).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            FileLoadError::Verify(ComputeDesiredError::Snapshot(
+                SnapshotError::RevisionConflict
+            ))
+        ),
+        "same revision with a different digest must be rejected after restart: {err:?}"
+    );
+    assert!(restarted.snapshot(test_now()).is_err());
+}
+
+#[test]
+fn fence_file_advances_and_rewrites_atomically_on_new_revision() {
+    let dir = TestDir::new();
+    let path = dir.path().join("desired.bin");
+    let fence_path = dir.path().join("nested").join("fence.json");
+    let fixture = fixture();
+    let first = desired(
+        5,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &first, 5);
+    let store = file_store(&path, &fixture)
+        .with_fence_file(&fence_path)
+        .unwrap();
+    assert_eq!(store.reload(test_now()).unwrap(), 5);
+    let (first_rev, first_digest) = FileFenceStore::new(&fence_path).load().unwrap().unwrap();
+    assert_eq!(first_rev, 5);
+
+    let next = desired(
+        6,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &next, 6);
+    assert_eq!(store.reload(test_now()).unwrap(), 6);
+    let (second_rev, second_digest) = FileFenceStore::new(&fence_path).load().unwrap().unwrap();
+    assert_eq!(second_rev, 6);
+    assert_ne!(first_digest, second_digest);
+}
+
+#[test]
+fn corrupt_fence_file_fails_closed_on_restore() {
+    let dir = TestDir::new();
+    let path = dir.path().join("desired.bin");
+    let fence_path = dir.path().join("fence.json");
+    let fixture = fixture();
+    write_snapshot(
+        &path,
+        &fixture,
+        &desired(
+            5,
+            vec![tenant(
+                TENANT,
+                vec![worker(WORKER, VERSION, DIGEST, vec![])],
+            )],
+        ),
+        5,
+    );
+    std::fs::write(&fence_path, b"{not json").unwrap();
+    let err = file_store(&path, &fixture)
+        .with_fence_file(&fence_path)
+        .err()
+        .expect("corrupt fence must refuse restore");
+    assert!(
+        err.to_string().contains("corrupt"),
+        "error should name corruption: {err}"
+    );
+    // A fence file that parses but fails validation is also rejected.
+    std::fs::write(
+        &fence_path,
+        serde_json::to_vec(&serde_json::json!({
+            "schema_version": 1,
+            "revision": 0,
+            "envelope_digest": "a".repeat(64)
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(file_store(&path, &fixture)
+        .with_fence_file(&fence_path)
+        .is_err());
+}
+
+#[test]
+fn fence_persist_failure_keeps_previous_snapshot_unapplied() {
+    let dir = TestDir::new();
+    let path = dir.path().join("desired.bin");
+    let fence_path = dir.path().join("blocker").join("fence.json");
+    let fixture = fixture();
+    write_snapshot(
+        &path,
+        &fixture,
+        &desired(
+            5,
+            vec![tenant(
+                TENANT,
+                vec![worker(WORKER, VERSION, DIGEST, vec![])],
+            )],
+        ),
+        5,
+    );
+    let store = file_store(&path, &fixture)
+        .with_fence_file(&fence_path)
+        .unwrap();
+    // Replace the not-yet-existing parent directory with a regular file so
+    // the fence write fails after verification succeeds.
+    std::fs::write(dir.path().join("blocker"), b"not a directory").unwrap();
+    let err = store.reload(test_now()).unwrap_err();
+    assert!(
+        matches!(err, FileLoadError::Fence(_)),
+        "fence persist failure must surface as Fence error: {err:?}"
+    );
+    assert!(store.snapshot(test_now()).is_err());
+
+    // Once the disk path recovers, retrying the same snapshot persists the
+    // watermark (the guard advanced in memory) and applies it.
+    std::fs::remove_file(dir.path().join("blocker")).unwrap();
+    assert_eq!(store.reload(test_now()).unwrap(), 5);
+    assert_eq!(
+        FileFenceStore::new(&fence_path).load().unwrap().unwrap().0,
+        5
+    );
+    assert!(store.snapshot(test_now()).is_ok());
+}
+
+#[test]
+fn without_fence_file_behaviour_is_unchanged() {
+    let dir = TestDir::new();
+    let path = dir.path().join("desired.bin");
+    let fixture = fixture();
+    let payload = desired(
+        5,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &payload, 5);
+    let first = file_store(&path, &fixture);
+    assert_eq!(first.reload(test_now()).unwrap(), 5);
+
+    // No configured fence: a fresh store starts with an empty in-memory
+    // guard and accepts an older revision, preserving legacy behaviour.
+    let older = desired(
+        4,
+        vec![tenant(
+            TENANT,
+            vec![worker(WORKER, VERSION, DIGEST, vec![])],
+        )],
+    );
+    write_snapshot(&path, &fixture, &older, 4);
+    let second = file_store(&path, &fixture);
+    assert_eq!(second.reload(test_now()).unwrap(), 4);
+}
