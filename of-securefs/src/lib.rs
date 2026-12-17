@@ -558,10 +558,12 @@ fn not_a_directory(leaf: bool) -> io::Error {
 
 /// Walk `path` from its root, one component at a time, refusing every
 /// symlink except the root-owned platform roots described on
-/// [`open_component`]. With `create_mode`, missing components are created
-/// with that exact mode through `mkdirat(2)` in the already-validated parent
-/// descriptor and then re-opened and re-validated, so an `EEXIST` race never
-/// adopts a foreign directory or follows a raced symlink.
+/// [`open_component`]. Any `..` component is rejected as invalid input
+/// before a directory is opened or created. With `create_mode`, missing
+/// components are created with that exact mode through `mkdirat(2)` in the
+/// already-validated parent descriptor and then re-opened and re-validated,
+/// so an `EEXIST` race never adopts a foreign directory or follows a raced
+/// symlink.
 fn open_dir_chain(path: &Path, create_mode: Option<libc::mode_t>) -> io::Result<DirFd> {
     open_dir_chain_with(path, create_mode, AncestorPolicy::Strict)
 }

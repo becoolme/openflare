@@ -148,6 +148,8 @@ impl PartialEq for ServiceSecret {
 
 impl Eq for ServiceSecret {}
 
+// Test-only observation point: records whether the buffer was all zero
+// right after `Drop` wiped it, while the allocation is still live.
 #[cfg(test)]
 thread_local! {
     static DROP_WAS_ZEROED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
