@@ -76,6 +76,11 @@ test("the repository passes the full-tree file-size budget", () => {
   assert.equal(baseline.schemaVersion, 1);
   assert.match(baseline.purpose, /never add or grow/i);
   assert.ok(baseline.entries.length > 0);
+  assert.deepEqual(
+    baseline.entries.map((entry) => entry.file),
+    baseline.entries.map((entry) => entry.file).sort(),
+    "baseline entries must be in deterministic path order",
+  );
 });
 
 test("new files may not exceed the threshold", () => {

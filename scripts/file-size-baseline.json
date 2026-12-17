@@ -135,12 +135,12 @@
       "lines": 1730
     },
     {
-      "file": "of-host/src/wc_shared.rs",
-      "lines": 2183
-    },
-    {
       "file": "of-host/src/wc.rs",
       "lines": 2596
+    },
+    {
+      "file": "of-host/src/wc_shared.rs",
+      "lines": 2183
     },
     {
       "file": "of-host/src/wf_delete.rs",

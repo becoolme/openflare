@@ -52,6 +52,11 @@ function isExcluded(relPath) {
   return relPath.split("/").some((segment) => SKIPPED_DIRS.has(segment));
 }
 
+function comparePaths(a, b) {
+  // Plain code-point order so the baseline is identical across locales.
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 function countLines(data) {
   // Match `wc -l`: count newline bytes, not a trailing line without a newline.
   let lines = 0;
@@ -227,7 +232,7 @@ function writeBaseline(root, baselinePath, io) {
   const entries = [...counts]
     .filter(([, lines]) => lines > THRESHOLD)
     .map(([file, lines]) => ({ file, lines }))
-    .sort((a, b) => a.file.localeCompare(b.file));
+    .sort((a, b) => comparePaths(a.file, b.file));
   const document = {
     schemaVersion: 1,
     purpose:
