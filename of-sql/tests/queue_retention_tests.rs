@@ -293,6 +293,20 @@ async fn configured_retention_survives_registry_restart() {
     );
 }
 
+#[tokio::test]
+async fn dropped_queue_rejects_retention_configuration() {
+    let tmp = TempDir::new().unwrap();
+    let be = backend(&tmp);
+    let q = qid("t");
+    be.send(&q, &[msg("gone")], NOW).await.unwrap();
+    assert!(be.drop_queue(&q).unwrap());
+    assert!(matches!(
+        be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+            .await,
+        Err(QueueError::Dropped)
+    ));
+}
+
 async fn oneshot(
     app: axum::Router,
     uri: &str,
@@ -363,25 +377,49 @@ async fn wire_config_round_trip_and_metrics_expose_effective_retention() {
         let (code, _) = oneshot(
             app.clone(),
             &format!("/queues/{id}/configure"),
-            serde_json::json!({"messageRetentionPeriodSeconds": value}),
+            serde_json::json!({
+                "tenantId": "team",
+                "queueId": id,
+                "requestId": "op-invalid-value",
+                "messageRetentionPeriodSeconds": value
+            }),
         )
         .await;
         assert_eq!(code, 400);
     }
-    let (code, _) = oneshot(
-        app.clone(),
-        &format!("/queues/{id}/configure"),
-        serde_json::json!({"messageRetentionPeriodSeconds": 1_209_600, "extra": true}),
-    )
-    .await;
-    assert_eq!(code, 400);
-    let (code, _) = oneshot(
-        app.clone(),
-        &format!("/queues/{id}/configure"),
-        serde_json::json!({"queueId": "z".repeat(26), "messageRetentionPeriodSeconds": 1_209_600}),
-    )
-    .await;
-    assert_eq!(code, 400);
+    for body in [
+        serde_json::json!({
+            "tenantId": "team",
+            "queueId": id,
+            "requestId": "op-extra",
+            "messageRetentionPeriodSeconds": 1_209_600,
+            "extra": true
+        }),
+        serde_json::json!({
+            "tenantId": "team",
+            "queueId": "z".repeat(26),
+            "requestId": "op-wrong-queue",
+            "messageRetentionPeriodSeconds": 1_209_600
+        }),
+        serde_json::json!({
+            "queueId": id,
+            "requestId": "op-no-tenant",
+            "messageRetentionPeriodSeconds": 60
+        }),
+        serde_json::json!({
+            "tenantId": "team",
+            "requestId": "op-no-queue",
+            "messageRetentionPeriodSeconds": 60
+        }),
+        serde_json::json!({
+            "tenantId": "team",
+            "queueId": id,
+            "messageRetentionPeriodSeconds": 60
+        }),
+    ] {
+        let (code, _) = oneshot(app.clone(), &format!("/queues/{id}/configure"), body).await;
+        assert_eq!(code, 400);
+    }
 
     let body = metrics_body(app, &id).await;
     assert_eq!(body["metrics"]["messageRetentionMs"], 1_209_600_000);

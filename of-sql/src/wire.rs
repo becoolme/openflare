@@ -3867,10 +3867,18 @@ async fn queue_handler(State(state): State<AppState>, request: axum::extract::Re
                     ));
                 }
                 for key in ["tenantId", "queueId", "requestId"] {
-                    if obj.get(key).is_some_and(|value| !value.is_string()) {
-                        return Err(crate::queue::QueueError::InvalidInput(format!(
-                            "{key} must be a string"
-                        )));
+                    match obj.get(key) {
+                        Some(value) if value.is_string() => {}
+                        Some(_) => {
+                            return Err(crate::queue::QueueError::InvalidInput(format!(
+                                "{key} must be a string"
+                            )));
+                        }
+                        None => {
+                            return Err(crate::queue::QueueError::InvalidInput(format!(
+                                "{key} is required"
+                            )));
+                        }
                     }
                 }
                 if obj

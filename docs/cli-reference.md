@@ -654,15 +654,16 @@ alias, and the aliases are mutually exclusive. Delivery delay is an integer
 are random per incarnation: after a completed purge, recreating the same name
 does not reuse the old physical queue id. Wrangler's `--jurisdiction` and
 `--message-retention-period-secs` create/update options are outside the
-OpenFlare plane schema (OpenFlare retention is fixed at four days) and fail as
-unknown options rather than being silently dropped. Wrangler's Worker-consumer
-`queues consumer add|remove <queue> <script>` management commands are likewise
-not plane-native CLI operations here: OpenFlare deploy treats the declared
-consumer set in worker configuration as authoritative. Wrangler's `queues info`
-and `queues consumer http list` inspection commands likewise have no separate
-plane read API; use `queues list` for catalog fields and `queues stats` for the
-live snapshot. Wrangler HTTP-consumer `--batch-size` and
-`--visibility-timeout-secs` are per-pull settings in this plane rather than
+current OpenFlare plane schema and fail as unknown options rather than being
+silently dropped. The runtime retention range is no longer fixed at four days;
+control-plane retention mutation remains a separate gated rollout. Wrangler's
+Worker-consumer `queues consumer add|remove <queue> <script>` management
+commands are likewise not plane-native CLI operations here: OpenFlare deploy
+treats the declared consumer set in worker configuration as authoritative.
+Wrangler's `queues info` and `queues consumer http list` inspection commands
+likewise have no separate plane read API; use `queues list` for catalog fields
+and `queues stats` for the live snapshot. Wrangler HTTP-consumer `--batch-size`
+and `--visibility-timeout-secs` are per-pull settings in this plane rather than
 stored consumer configuration, and `--retry-delay-secs` is represented by the
 delay on each retry acknowledgement; those create-time flags therefore fail as
 unknown options instead of being silently dropped. Wrangler's consumer-list,

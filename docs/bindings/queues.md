@@ -176,6 +176,14 @@ not extend retention. Control-plane retention mutation/stats and migration
 validation remain a separate rollout and must fail closed on cells that do
 not advertise `queueMessageRetention`.
 
+For that gated rollout, the cell-op kind is `QUEUE_CONFIG`. Its payload
+carries `tenantId`, `queueId` and integer `messageRetentionPeriodSeconds`;
+the executor adds the operation id as the wire `requestId` and posts to the
+of-sql `/queues/{id}/configure` operation. The wire operation requires the
+tenant, matching queue id, request id and retention value, rejects unknown
+fields and treats the scalar write as idempotent for a retry of the same
+operation. It is not a tenant-facing endpoint.
+
 Control-plane queue ids are random per incarnation. Creating an existing
 name is idempotent while the row exists; after a completed delete, creating
 the same name mints a fresh id rather than reopening tombstoned storage.
@@ -298,7 +306,7 @@ Cloudflare's pull-consumer reference defines the payload and delivery
 behavior: <https://developers.cloudflare.com/queues/configuration/pull-consumers/>.
 ## Changelog
 
-- 2026-12-13: Corrected the Cloudflare retention comparison and documented runtime-configurable per-queue retention clocks, bounds and operator visibility.
+- 2026-12-17: Corrected the Cloudflare retention comparison and documented runtime-configurable per-queue retention clocks, bounds and operator visibility.
 - 2026-12-12: Documented bounded HTTP pull replay retention and lazy receipt cleanup.
 - 2026-12-12: Scoped dead-letter targets to the owning tenant in snapshot validation, the dispatcher and `of-sql`.
 - 2026-11-29: Documented control-plane queue update, send, stats, asynchronous send semantics, and the UTF-8 body boundary.
