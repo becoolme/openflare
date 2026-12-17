@@ -1362,6 +1362,16 @@ fn weak_tag_eq(a: &str, b: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// `<workspace>/target/<name>` without a `..` component: of-securefs
+    /// rejects `..` in cache roots.
+    fn workspace_target(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target")
+            .join(name)
+    }
+
     fn scope_for(tenant: &str, store: &Arc<Mutex<Store>>, limits: CacheLimits) -> Arc<TenantScope> {
         Arc::new(TenantScope {
             service: ServiceInner {
@@ -2037,7 +2047,7 @@ mod tests {
     #[test]
     fn bug1_cache_degrade_is_observable() {
         use std::os::unix::fs::PermissionsExt;
-        let base = PathBuf::from("../target/tmp-bug1").join(format!("root-{}", std::process::id()));
+        let base = workspace_target("tmp-bug1").join(format!("root-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let bad = base.join("cache");
         std::fs::create_dir(&bad).unwrap();
@@ -2076,7 +2086,7 @@ mod tests {
     #[test]
     fn c1r2_cache_root_idempotent() {
         use std::os::unix::fs::PermissionsExt;
-        let base = PathBuf::from("../target/tmp-c1r2").join(format!("root-{}", std::process::id()));
+        let base = workspace_target("tmp-c1r2").join(format!("root-{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("cache");
         // First create → 0711; second new() on the SAME root also
@@ -2130,8 +2140,7 @@ mod tests {
     #[test]
     fn cache_root_not_created_below_writable_ancestor() {
         use std::os::unix::fs::PermissionsExt;
-        let base =
-            PathBuf::from("../target/tmp-cache-anc").join(format!("root-{}", std::process::id()));
+        let base = workspace_target("tmp-cache-anc").join(format!("root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         let shared = base.join("shared");
