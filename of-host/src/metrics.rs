@@ -6,8 +6,10 @@
 //! - `worker_id`/`tenant_id` (and their `worker`/`tenant` aliases):
 //!   platform ids from the signed desired — never worker names, Host
 //!   headers or request data. Series are capped per metric by
-//!   [`of_metrics::MAX_SERIES_PER_METRIC`] and every identity label
-//!   folds into `_overflow` beyond the cap. Series belonging to a
+//!   [`of_metrics::MAX_TOTAL_SERIES_PER_METRIC`]; every identity label
+//!   folds into `_overflow` beyond the first cap, and dynamically valued
+//!   enum labels eventually fold into the terminal all-`_overflow`
+//!   series. Series belonging to a
 //!   deleted tenant/worker are removed ([`forget_tenant`]/
 //!   [`forget_worker`]) rather than leaking for the process lifetime.
 //! - `status_class`/`outcome`/`reason`/`binding_type`: fixed enums.
