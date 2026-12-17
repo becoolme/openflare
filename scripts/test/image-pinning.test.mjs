@@ -17,6 +17,16 @@ const composeImageRepositories = [
 
 const dockerfileImageRepositories = ["debian", "rust", "docker"];
 
+// The control repository's release path builds these two images with
+// `RUST_IMAGE` / `DEBIAN_IMAGE` bake args set to its release-validated pins,
+// so they keep the ARG indirection (Dependabot cannot update those FROM lines;
+// the release pins are the source of truth for them). Every other Dockerfile
+// must use literal FROM references so Dependabot can bump them.
+const releaseOverrideArgs = new Map([
+  ["deploy/docker/Dockerfile.cells", new Set(["RUST_IMAGE", "DEBIAN_IMAGE"])],
+  ["deploy/docker/Dockerfile.of-local", new Set(["RUST_IMAGE", "DEBIAN_IMAGE"])],
+]);
+
 function imageRepository(reference) {
   const noDigest = reference.split("@")[0];
   const lastSlash = noDigest.lastIndexOf("/");
@@ -185,9 +195,9 @@ test("production dockerfile base image defaults are digest-pinned", () => {
       let image = from.reference;
       const argName = exactArgName(image);
       if (argName !== null) {
-        assert.equal(
-          argName,
-          "WORKERD_IMAGE",
+        assert.ok(
+          argName === "WORKERD_IMAGE" ||
+            (releaseOverrideArgs.get(displayPath)?.has(argName) ?? false),
           `${displayPath}:${from.line} hides a pinned base image behind ARG ${argName}; ` +
             "Dependabot only updates literal FROM references",
         );

@@ -39,12 +39,7 @@ test("builder stage compiles the of-bundler helper", () => {
   const body = stage("builder");
   // of-bundler's lock is the higher toolchain floor (rolldown/oxc need
   // 1.97); one toolchain builds both trees, so the pin must satisfy it.
-  const rustPin = dockerfile.match(/^FROM rust:(\d+)\.(\d+)\.\d+-bookworm@sha256:[0-9a-f]{64} AS builder$/m);
-  assert.ok(rustPin, "builder stage uses a digest-pinned rust bookworm image");
-  assert.ok(
-    Number(rustPin[1]) > 1 || (Number(rustPin[1]) === 1 && Number(rustPin[2]) >= 97),
-    `rust builder image must satisfy the 1.97 toolchain floor, got ${rustPin[0]}`,
-  );
+  assert.match(dockerfile, /^ARG RUST_IMAGE=rust:1\.97\.0-bookworm@sha256:[0-9a-f]{64}$/m);
   assert.match(body, /--manifest-path of-bundler\/Cargo\.toml/);
   assert.match(body, /of-bundler\/target\/release\/of-bundler \/out\/of-bundler/);
   assert.match(
