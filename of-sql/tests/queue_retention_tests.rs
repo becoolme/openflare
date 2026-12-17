@@ -402,6 +402,12 @@ async fn wire_config_round_trip_and_metrics_expose_effective_retention() {
             "messageRetentionPeriodSeconds": 1_209_600
         }),
         serde_json::json!({
+            "tenantId": "other-team",
+            "queueId": id,
+            "requestId": "op-cross-tenant",
+            "messageRetentionPeriodSeconds": 60
+        }),
+        serde_json::json!({
             "queueId": id,
             "requestId": "op-no-tenant",
             "messageRetentionPeriodSeconds": 60

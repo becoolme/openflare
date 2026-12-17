@@ -941,8 +941,10 @@ pub trait QueueBackend: Send + Sync {
         now_ms: i64,
     ) -> Result<u32, QueueError>;
     /// `{backlogCount, backlogBytes, oldestMessageTimestampMs,
-    /// visibleCount, inFlightCount, delayedCount, deadCount}` (T37b-r4
-    /// visibility split; now is injected with the same clock semantics as other ops).
+    /// visibleCount, inFlightCount, delayedCount, deadCount,
+    /// messageRetentionMs}` (T37b-r4 visibility split plus the effective
+    /// operational retention policy; now is injected with the same clock
+    /// semantics as other ops).
     async fn metrics(&self, queue: &QueueId, now_ms: i64) -> Result<QueueMetrics, QueueError>;
     /// Cheap read-only probe for the dispatcher: number of messages the next
     /// `claim` could take right now. It mirrors the claim selection predicate

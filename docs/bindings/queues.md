@@ -180,9 +180,10 @@ For that gated rollout, the cell-op kind is `QUEUE_CONFIG`. Its payload
 carries `tenantId`, `queueId` and integer `messageRetentionPeriodSeconds`;
 the executor adds the operation id as the wire `requestId` and posts to the
 of-sql `/queues/{id}/configure` operation. The wire operation requires the
-tenant, matching queue id, request id and retention value, rejects unknown
-fields and treats the scalar write as idempotent for a retry of the same
-operation. It is not a tenant-facing endpoint.
+tenant, matching queue id, request id and retention value and rejects unknown
+fields. The scalar write is replay-safe for a retried operation; ordering
+distinct configuration changes is the cell-op channel's responsibility. It is
+not a tenant-facing endpoint.
 
 Control-plane queue ids are random per incarnation. Creating an existing
 name is idempotent while the row exists; after a completed delete, creating
