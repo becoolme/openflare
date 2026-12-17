@@ -2823,12 +2823,9 @@ async fn edge_security_signed_console_publications() {
     let ingress = start_ingress(&state).await;
     let mut guard = RevisionGuard::new();
     let samples = fixture["snapshots"].as_array().unwrap();
-    assert_eq!(samples.len(), 5);
-    for (envelope, expected) in
-        samples
-            .iter()
-            .zip([[200, 200], [403, 403], [200, 200], [200, 429], [200, 200]])
-    {
+    let statuses = [[200, 200], [403, 403], [200, 200], [200, 429], [200, 200]];
+    assert_eq!(samples.len(), statuses.len());
+    for (envelope, expected) in samples.iter().zip(statuses) {
         let raw = serde_json::to_vec(envelope).unwrap();
         let desired = verify_compute_desired(&raw, cell, &keys, &mut guard, chrono::Utc::now())
             .unwrap()
