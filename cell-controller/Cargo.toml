@@ -42,6 +42,6 @@ path = "src/bin/cell-controller.rs"
 
 [dev-dependencies]
 parquet = { version = "59", features = ["arrow"] }
-arrow = "59"
+arrow = "60"
 tempfile = "3"
 of-sql = { path = "../of-sql" }
