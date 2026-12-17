@@ -52,7 +52,9 @@ pub fn error_json(message: &str) -> serde_json::Value {
             plane_code.unwrap_or_else(|| "PLANE_API".to_string()),
             Some(serde_json::json!({"status": status})),
         )
-    } else if message.starts_with("cannot reach the plane at ") {
+    } else if message.starts_with("cannot reach the plane at ")
+        || message.starts_with("control-plane deploy could not reach the plane at ")
+    {
         ("PLANE_UNREACHABLE".to_string(), None)
     } else if message.starts_with("usage:") || message.starts_with("unknown command") {
         ("USAGE".to_string(), None)
@@ -112,6 +114,12 @@ mod tests {
         assert_eq!(
             error_json("cannot reach the plane at http://localhost: connection refused")["error"]
                 ["code"],
+            "PLANE_UNREACHABLE"
+        );
+        assert_eq!(
+            error_json(
+                "control-plane deploy could not reach the plane at http://localhost: refused"
+            )["error"]["code"],
             "PLANE_UNREACHABLE"
         );
         assert_eq!(error_json("state is corrupt")["error"]["code"], "CLI_ERROR");

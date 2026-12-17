@@ -38,6 +38,8 @@ For a command that accepts `--json`:
   `of: ...` line, and the failure is never written as text to stdout.
 - `--json` after the `--` end-of-options marker is a positional value, not an
   output-mode flag.
+- `r2 object get` refuses `--json` together with `--pipe` or a `-` output
+  target, because those modes keep stdout as the raw object bytes.
 
 The error shape is:
 
@@ -53,7 +55,9 @@ errors include the HTTP `status`. `message` is terminal-control sanitized and
 is safe to print.
 
 The current JSON pass covers read-only list, get, info, stats, status,
-inspection and diagnostic commands. The exemption reason codes are:
+inspection and diagnostic commands. Commands that already accepted `--json`
+before this pass (`artifact verify`, `build`, `check`, `deploy`, `doctor` and
+`logs`) keep their existing shapes. The exemption reason codes are:
 
 - `write-command-pending`: the command mutates state or has a dual-use
   operator action. These commands are the next JSON pass.

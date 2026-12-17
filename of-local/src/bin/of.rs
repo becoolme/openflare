@@ -901,13 +901,14 @@ fn cmd_health(root: &Path, json: bool) -> Result<(), String> {
         std::fs::read(of_local::keys::mgmt_token_path(root)).map_err(|e| format!("token: {e}"))?;
     let token = String::from_utf8(token).map_err(|_| "token utf8")?;
     let (status, body) = unix_http(&sock, "GET", "/healthz", Some(&token), None)?;
+    if !json {
+        print!("{body}");
+    }
     if status == 200 {
         if json {
             let value = serde_json::from_str(&body)
                 .map_err(|e| format!("healthz returned a non-JSON body: {e}"))?;
             print_json(&value);
-        } else {
-            print!("{body}");
         }
         Ok(())
     } else {
