@@ -27,7 +27,6 @@
     "of-host::clippy::chunks_exact_to_as_chunks": 1,
     "of-host::clippy::collapsible_match": 2,
     "of-host::clippy::doc_lazy_continuation": 27,
-    "of-host::clippy::field_reassign_with_default": 1,
     "of-host::clippy::if_same_then_else": 1,
     "of-host::clippy::io_other_error": 19,
     "of-host::clippy::iter_kv_map": 1,
