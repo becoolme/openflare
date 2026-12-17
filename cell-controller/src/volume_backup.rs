@@ -29,6 +29,7 @@
 //! the upload restarts from `start` (the plane replaces the earlier
 //! multipart upload for the op).
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -253,7 +254,7 @@ pub struct CompletedPart {
 /// Control-plane side of the upload: cell-token authenticated, op-scoped.
 pub struct BackupPlane {
     base: String,
-    token: String,
+    token: SharedTokenProvider,
     http: reqwest::Client,
     s3: reqwest::Client,
 }
@@ -262,7 +263,7 @@ impl BackupPlane {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
         part_timeout: Duration,
     ) -> Result<Self, String> {
@@ -287,7 +288,7 @@ impl BackupPlane {
                 "{}/api/internal/clusters/{cell_id}/of/volume-backups",
                 base.as_str().trim_end_matches('/')
             ),
-            token,
+            token: token.into_token_provider(),
             http,
             s3,
         })
@@ -302,7 +303,7 @@ impl BackupPlane {
         let resp = self
             .http
             .post(format!("{}/{op_id}/{action}", self.base))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .json(&body)
             .send()
             .await

@@ -10,6 +10,7 @@
 //! Off unless `[d1sql].auto_failover` entries exist. There is no quorum: the
 //! object-store manifest CAS is the single-writer authority.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use async_trait::async_trait;
 use of_provider::d1::SqlAuthSigner;
 use serde::{Deserialize, Serialize};
@@ -279,14 +280,14 @@ pub struct HttpAutoDeps {
     signer: SqlAuthSigner,
     control_plane: String,
     cell_id: String,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl HttpAutoDeps {
     pub fn new(
         control_plane: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         auth_secret: Vec<u8>,
     ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
@@ -300,7 +301,7 @@ impl HttpAutoDeps {
             signer: SqlAuthSigner::new(auth_secret),
             control_plane: control_plane.trim_end_matches('/').to_string(),
             cell_id: cell_id.to_string(),
-            token,
+            token: token.into_token_provider(),
         })
     }
 }
@@ -360,7 +361,7 @@ impl AutoFailoverDeps for HttpAutoDeps {
         let resp = self
             .client
             .post(url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .json(&serde_json::json!({
                 "databaseId": database_id,
                 "epoch": epoch,

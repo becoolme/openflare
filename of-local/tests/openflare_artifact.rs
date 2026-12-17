@@ -1209,7 +1209,6 @@ fn cli_artifact_verify_rejects_invalid_args() {
     for args in [
         vec!["artifact"],
         vec!["artifact", "verify"],
-        vec!["artifact", "inspect", dir],
         vec!["artifact", "verify", "--bogus", dir],
         vec!["artifact", "verify", "--json=true", dir],
         vec!["artifact", "verify", "--json", "--json", dir],
@@ -1227,4 +1226,18 @@ fn cli_artifact_verify_rejects_invalid_args() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn cli_artifact_rejects_unknown_subcommand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    let output = cli(&["artifact", "inspect", dir]);
+    assert!(!output.status.success(), "unknown subcommand accepted");
+    assert!(output.stdout.is_empty(), "unknown subcommand wrote stdout");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unknown artifact subcommand 'inspect'") && stderr.contains("verify"),
+        "{stderr}"
+    );
 }

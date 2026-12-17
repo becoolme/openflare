@@ -305,6 +305,19 @@ test("release coordinates are validated before the build matrix starts", () => {
   assert.match(workflow, /OF_RELEASE_TAG: \$\{\{ needs\.release-inputs\.outputs\.tag \}\}/);
 });
 
+test("release validates the changelog before the build matrix starts", () => {
+  const inputs = jobBlock("release-inputs");
+  const checkout = inputs.indexOf("uses: actions/checkout@");
+  const validation = inputs.indexOf("python3 scripts/release/check-changelog.py --tag");
+  assert.notEqual(checkout, -1, "release-inputs must check out the release commit");
+  assert.notEqual(validation, -1, "release-inputs must run the changelog check");
+  assert.ok(checkout < validation, "the changelog check needs the checkout first");
+  assert.match(inputs, /python3 scripts\/release\/check-changelog\.py --tag "\$tag"/);
+  const inputsJob = workflow.indexOf("\n  release-inputs:\n");
+  const buildJob = workflow.indexOf("\n  build:\n");
+  assert.ok(inputsJob < buildJob, "release-inputs must finish before the build matrix");
+});
+
 test("releases are staged as drafts and published only after verification", () => {
   const uploadStep = stepIndex("Upload release assets to a draft release");
   const verifyStep = stepIndex("Verify the uploaded release assets");

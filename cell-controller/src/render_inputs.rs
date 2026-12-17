@@ -20,6 +20,7 @@
 //! Failure keeps the previous file — stale render inputs serve old
 //! generations; nothing deletes it (fail closed, same rule as desired).
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
@@ -246,7 +247,7 @@ struct Committed {
 pub struct HttpRenderInputsSource {
     client: reqwest::Client,
     url: reqwest::Url,
-    token: String,
+    token: SharedTokenProvider,
     committed: Mutex<Committed>,
     retry: RetryPlan,
     max_body_bytes: usize,
@@ -289,7 +290,7 @@ impl HttpRenderInputsSource {
     pub fn new(
         base: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
         retry: RetryPlan,
     ) -> Result<Self, String> {
@@ -299,7 +300,7 @@ impl HttpRenderInputsSource {
     pub fn with_body_cap(
         base: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
         retry: RetryPlan,
         max_body_bytes: usize,
@@ -329,7 +330,7 @@ impl HttpRenderInputsSource {
         Ok(Self {
             client,
             url,
-            token,
+            token: token.into_token_provider(),
             committed: Mutex::new(Committed::default()),
             retry,
             max_body_bytes,
@@ -356,7 +357,10 @@ impl HttpRenderInputsSource {
     }
 
     async fn try_fetch(&self) -> Result<Option<Fetched>, String> {
-        let mut req = self.client.get(self.url.clone()).bearer_auth(&self.token);
+        let mut req = self
+            .client
+            .get(self.url.clone())
+            .bearer_auth(self.token.token());
         if let Some(tag) = self
             .committed
             .lock()
@@ -725,7 +729,7 @@ mod tests {
         assert!(HttpRenderInputsSource::new(
             "http://10.0.0.5:3000",
             "c1",
-            "t".into(),
+            "t",
             Duration::from_secs(1),
             RetryPlan::default(),
         )
@@ -733,7 +737,7 @@ mod tests {
         assert!(HttpRenderInputsSource::new(
             "http://127.0.0.1:3000",
             "c1",
-            "t".into(),
+            "t",
             Duration::from_secs(1),
             RetryPlan::default(),
         )
@@ -741,7 +745,7 @@ mod tests {
         assert!(HttpRenderInputsSource::new(
             "https://cp.example.com",
             "c1",
-            "t".into(),
+            "t",
             Duration::from_secs(1),
             RetryPlan::default(),
         )
@@ -749,7 +753,7 @@ mod tests {
         assert!(HttpRenderInputsSource::new(
             "ftp://127.0.0.1",
             "c1",
-            "t".into(),
+            "t",
             Duration::from_secs(1),
             RetryPlan::default(),
         )

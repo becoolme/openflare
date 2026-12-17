@@ -19,6 +19,16 @@ The standalone mode runs the whole stack with one `docker compose up`.
 
 > Status: early, actively developed. The wire formats and CLI may still change.
 
+## Releases and project policies
+
+- [CHANGELOG.md](CHANGELOG.md) records user-visible runtime and CLI changes,
+  breaking changes and migration notes for each release.
+- [GOVERNANCE.md](GOVERNANCE.md) explains how decisions, reviews, releases
+  and security reports are handled.
+- [AI-DECLARATION.md](AI-DECLARATION.md) discloses where AI assistance is
+  used, how maintainer accountability is enforced and which release checks
+  apply.
+
 ## Deployment modes
 
 | | Standalone | With a control plane |
