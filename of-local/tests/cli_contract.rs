@@ -327,7 +327,7 @@ fn subcommand_typos_name_the_token_and_suggest_corrections() {
         (
             &["k2", "crete", "stream"],
             "unknown k2 subcommand 'crete' \u{2014} did you mean 'create'?",
-            "valid k2 subcommands: list, create, get, delete",
+            "valid k2 subcommands: list, create, get, delete, subscribe, subscriptions, unsubscribe, consume, ack, nack, extend, config, configure",
         ),
         (
             &["containers", "build-env", "lst", "web"],
@@ -409,6 +409,31 @@ fn subcommand_typos_name_the_token_and_suggest_corrections() {
             parts.join(" ")
         );
     }
+}
+
+#[test]
+fn unknown_options_are_not_misreported_as_subcommand_typos() {
+    let args = ["kv", "--wat", "namespace", "list"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("unknown kv option '--wat'"), "{stderr}");
+    assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
+
+    let args = ["kv", "--profile", "default", "namspace", "list"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("unknown kv subcommand 'namspace'"),
+        "{stderr}"
+    );
 }
 
 #[test]
