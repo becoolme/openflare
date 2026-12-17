@@ -62,6 +62,7 @@ pub mod source;
 pub mod standalone;
 pub mod storagepurge;
 pub mod traffic;
+pub mod token;
 pub mod verify;
 pub mod volume_backup;
 pub mod volume_restore;

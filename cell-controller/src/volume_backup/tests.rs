@@ -165,7 +165,7 @@ async fn harness() -> Harness {
     let plane = BackupPlane::new(
         &format!("{base}/"),
         CELL,
-        TOKEN.into(),
+        TOKEN,
         Duration::from_secs(5),
         Duration::from_secs(30),
     )
@@ -300,13 +300,13 @@ impl Harness {
         let src = crate::wfops::HttpCellOpsSource::new(
             &self.base,
             CELL,
-            TOKEN.into(),
+            TOKEN,
             Duration::from_secs(2),
         )?;
         let sink = crate::wfops::HttpCellOpsAckSink::new(
             &self.base,
             CELL,
-            TOKEN.into(),
+            TOKEN,
             Duration::from_secs(2),
         )?;
         let order = crate::d1ops::D1OrderGuard::default();
@@ -980,7 +980,7 @@ fn receipt_persistence_cleans_files_even_without_in_memory_state() {
         BackupPlane::new(
             "http://127.0.0.1:1",
             CELL,
-            TOKEN.into(),
+            TOKEN,
             Duration::from_secs(1),
             Duration::from_secs(1),
         )
@@ -1094,7 +1094,7 @@ fn plane_rejects_bad_config() {
     assert!(BackupPlane::new(
         "not a url",
         CELL,
-        "t".into(),
+        "t",
         Duration::from_secs(1),
         Duration::from_secs(1)
     )
@@ -1102,7 +1102,7 @@ fn plane_rejects_bad_config() {
     assert!(BackupPlane::new(
         "http://x",
         "../c",
-        "t".into(),
+        "t",
         Duration::from_secs(1),
         Duration::from_secs(1)
     )

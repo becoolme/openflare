@@ -628,14 +628,14 @@ async fn journaled_redelivery_replays_ack_without_refiring_trigger() {
     let src = crate::wfops::HttpCellOpsSource::new(
         &plane,
         "cell-1",
-        "token".into(),
+        "token",
         Duration::from_secs(2),
     )
     .unwrap();
     let sink = crate::wfops::HttpCellOpsAckSink::new(
         &plane,
         "cell-1",
-        "token".into(),
+        "token",
         Duration::from_secs(2),
     )
     .unwrap();
@@ -726,14 +726,14 @@ async fn unknown_future_kind_is_left_pending_even_when_workflow_executor_exists(
     let src = crate::wfops::HttpCellOpsSource::new(
         &plane,
         "cell-1",
-        "token".into(),
+        "token",
         Duration::from_secs(2),
     )
     .unwrap();
     let sink = crate::wfops::HttpCellOpsAckSink::new(
         &plane,
         "cell-1",
-        "token".into(),
+        "token",
         Duration::from_secs(2),
     )
     .unwrap();

@@ -16,6 +16,7 @@
 //! `apps/console/app/pages/kit/api.vue`; see `fixtures/of-wire/cell-report.json`.
 
 use crate::alarm_index::{AlarmClass, AlarmIndex, AlarmObservation, AlarmSnapshot};
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use crate::assign::PodAssignment;
 use serde::{Deserialize, Serialize};
 use snapshot_protocol::compute_desired::{BindingDesired, ComputeDesired};
@@ -2255,7 +2256,7 @@ pub struct HttpReportIo {
     pods: BTreeMap<String, String>,
     control_plane_url: String,
     cell_id: String,
-    token: String,
+    token: SharedTokenProvider,
     stats: Option<Box<crate::d1ops::D1OpsExecutor>>,
     timeout: Duration,
 }
@@ -2265,7 +2266,7 @@ impl HttpReportIo {
         pods: &[(String, String)],
         control_plane_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         stats: Option<crate::d1ops::D1OpsExecutor>,
         timeout: Duration,
     ) -> Result<Self, String> {
@@ -2289,7 +2290,7 @@ impl HttpReportIo {
             pods: map,
             control_plane_url: control_plane_url.trim_end_matches('/').to_string(),
             cell_id: cell_id.to_string(),
-            token,
+            token: token.into_token_provider(),
             stats: stats.map(Box::new),
             timeout,
         })
@@ -2440,7 +2441,7 @@ impl ReportIo for HttpReportIo {
             self.timeout,
             self.http
                 .post(&url)
-                .bearer_auth(&self.token)
+                .bearer_auth(self.token.token())
                 .json(snapshot)
                 .send(),
         )
@@ -2479,7 +2480,10 @@ impl ReportIo for HttpReportIo {
             self.timeout,
             self.http
                 .post(&url)
-                .header("authorization", format!("Bearer {}", self.token))
+                .header(
+                    "authorization",
+                    format!("Bearer {}", self.token.token()),
+                )
                 .header("content-type", "application/json")
                 .body(bytes)
                 .send(),

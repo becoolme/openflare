@@ -10,6 +10,7 @@ use crate::manifest::ManifestApplier;
 use crate::pod::PodChannel;
 use crate::retry::RetryPlan;
 use crate::source::{DesiredSource, HttpDesiredSource};
+use crate::token::SharedTokenProvider;
 use crate::verify::CellVerifier;
 use serde::Deserialize;
 use snapshot_protocol::TrustedKey;
@@ -482,15 +483,22 @@ pub fn load_config(path: &str) -> Result<ProdConfig, String> {
     Ok(config)
 }
 
-/// HTTP source + ack sink pair for the configured control plane.
-/// The token is read once at boot; it is never logged (Debug off).
+/// Open the process-wide reloadable cell-token provider. The initial file
+/// must be present and valid; later rotation is picked up lazily by every
+/// plane client that shares the returned provider.
+pub fn token_provider(config: &ProdConfig) -> Result<SharedTokenProvider, String> {
+    let provider: SharedTokenProvider =
+        crate::token::FileTokenProvider::open(&config.token_file)?;
+    Ok(provider)
+}
+
+/// HTTP source + ack sink pair for the configured control plane. Both share
+/// the process-wide token provider, so a rotated token is used on the next
+/// request without restarting the controller.
 pub fn http_deps(
     config: &ProdConfig,
+    token: SharedTokenProvider,
 ) -> Result<(Arc<dyn DesiredSource>, Arc<dyn AckSink>), String> {
-    let token = std::fs::read_to_string(&config.token_file)
-        .map_err(|e| format!("read token_file: {e}"))?
-        .trim()
-        .to_string();
     let base = config.control_plane_url.trim_end_matches('/');
     let desired_url = format!("{base}/api/internal/clusters/{}/of/desired", config.cell_id);
     let ack_url = format!("{desired_url}/ack");
