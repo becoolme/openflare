@@ -262,7 +262,7 @@ or minor releases and are called out explicitly.
 
 ### Added
 
-- Added a pinned workerd binary for macOS arm64.
+- Added the macOS arm64 workerd download pin and digest.
 
 ### Fixed
 

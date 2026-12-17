@@ -30,8 +30,9 @@ governs the runtime, CLI, cell components, contracts and documentation in
 - `blocked` means the issue is not ready for implementation because a
   decision or dependency is missing. Do not claim a `blocked` issue.
 - `claimed` means an agent or contributor is actively working on the issue.
-  Claim by adding the label and assigning yourself; skip issues that already
-  have it.
+  Claim by adding the label when you have permission; otherwise state that
+  you are starting work in the issue. Maintainers may assign the issue, but
+  the label is the signal. Skip issues that already have it.
 - Maintainers may close an issue as `wontfix` or `invalid` with a reason. A
   disagreement about direction is resolved by a maintainer decision recorded
   in the issue, not by merging conflicting implementations.
@@ -76,8 +77,9 @@ governs the runtime, CLI, cell components, contracts and documentation in
   workflow checks that the newest release entry matches the release tag before
   it starts the build matrix, so a tag cannot silently omit the changelog.
 - Every release evaluates the conformance gate before artifacts are built.
-  A green exact or recent conformance run is required unless an
-  operator-approved override is recorded in the release manifest and notes.
+  A green exact or recent conformance run is required unless a maintainer
+  uses the manual-dispatch override recorded in the release manifest and
+  notes.
 - Release notes describe installation, verification and conformance evidence.
   User-visible changes, upgrade steps and known limitations belong in the
   changelog. Security fixes may be described without reproducing an exploit.
@@ -88,8 +90,8 @@ governs the runtime, CLI, cell components, contracts and documentation in
 
 ## Security advisories
 
-- Reports arrive through GitHub Security Advisories and are acknowledged
-  within 72 hours.
+- Reports arrive through GitHub Security Advisories; we aim to acknowledge
+  a report within 72 hours.
 - A maintainer triages severity, prepares a fix privately when needed and
   coordinates disclosure with the reporter. Reporters are credited unless
   they ask otherwise.

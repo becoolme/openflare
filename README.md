@@ -26,7 +26,8 @@ The standalone mode runs the whole stack with one `docker compose up`.
 - [GOVERNANCE.md](GOVERNANCE.md) explains how decisions, reviews, releases
   and security reports are handled.
 - [AI-DECLARATION.md](AI-DECLARATION.md) discloses where AI assistance is
-  used and which human review and release checks apply.
+  used, how maintainer accountability is enforced and which release checks
+  apply.
 
 ## Deployment modes
 
