@@ -191,18 +191,459 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          components: clippy
+          components: clippy, rustfmt
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      # The only clippy gate: every production `unsafe` block carries a
-      # `// SAFETY:` comment. Other clippy lints stay warnings so a
-      # toolchain bump cannot fail the job on style.
-      - name: Clippy (unsafe blocks are documented)
+      # rustfmt's output for the default configuration is stable across
+      # toolchain versions, so this style gate will not fail on a stable bump.
+      - name: Rust formatting
+        run: cargo fmt --all -- --check
+      # Every production `unsafe` block carries a `// SAFETY:` comment, and
+      # warning counts are ratcheted shrink-only against
+      # scripts/clippy-baseline.json. Every clippy lint in the default
+      # `clippy::all` group that was at zero when the ratchet was introduced is
+      # individually denied below so it can never start warning again. Lints
+      # absent from the baseline (new toolchain lints) are reported as
+      # `unknown-lints` without failing the job, keeping a floating stable
+      # toolchain green. Regenerate the baseline deliberately after shrinking
+      # counts with `node scripts/check-clippy-ratchet.mjs --write <clippy-json>`.
+      - name: Clippy (unsafe blocks, zero-count denials, warning ratchet)
         env:
           CARGO_INCREMENTAL: '0'
           CARGO_PROFILE_DEV_DEBUG: '0'
         run: |
-          cargo clippy --locked --workspace --lib --bins -- \
-            -D clippy::undocumented_unsafe_blocks
+          set -euo pipefail
+          cargo clippy --locked --workspace --lib --bins --message-format=json -- \
+            -D clippy::undocumented_unsafe_blocks \
+            -D clippy::absurd_extreme_comparisons \
+            -D clippy::almost_complete_range \
+            -D clippy::almost_swapped \
+            -D clippy::approx_constant \
+            -D clippy::arc_with_non_send_sync \
+            -D clippy::assertions_on_constants \
+            -D clippy::assign_op_pattern \
+            -D clippy::async_yields_async \
+            -D clippy::await_holding_invalid_type \
+            -D clippy::await_holding_lock \
+            -D clippy::await_holding_refcell_ref \
+            -D clippy::bad_bit_mask \
+            -D clippy::bind_instead_of_map \
+            -D clippy::blanket_clippy_restriction_lints \
+            -D clippy::blocks_in_conditions \
+            -D clippy::bool_assert_comparison \
+            -D clippy::bool_comparison \
+            -D clippy::borrow_deref_ref \
+            -D clippy::borrow_interior_mutable_const \
+            -D clippy::borrowed_box \
+            -D clippy::box_collection \
+            -D clippy::box_default \
+            -D clippy::boxed_local \
+            -D clippy::builtin_type_shadow \
+            -D clippy::byte_char_slices \
+            -D clippy::bytes_count_to_len \
+            -D clippy::bytes_nth \
+            -D clippy::cast_abs_to_unsigned \
+            -D clippy::cast_enum_constructor \
+            -D clippy::cast_enum_truncation \
+            -D clippy::cast_nan_to_int \
+            -D clippy::cast_slice_different_sizes \
+            -D clippy::cast_slice_from_raw_parts \
+            -D clippy::char_indices_as_byte_indices \
+            -D clippy::char_lit_as_u8 \
+            -D clippy::chars_last_cmp \
+            -D clippy::chars_next_cmp \
+            -D clippy::clone_on_copy \
+            -D clippy::cloned_ref_to_slice_refs \
+            -D clippy::cmp_null \
+            -D clippy::cmp_owned \
+            -D clippy::collapsible_else_if \
+            -D clippy::collapsible_str_replace \
+            -D clippy::comparison_to_empty \
+            -D clippy::confusing_method_to_numeric_cast \
+            -D clippy::const_is_empty \
+            -D clippy::crate_in_macro_def \
+            -D clippy::crosspointer_transmute \
+            -D clippy::declare_interior_mutable_const \
+            -D clippy::default_constructed_unit_structs \
+            -D clippy::default_instead_of_iter_empty \
+            -D clippy::deprecated_cfg_attr \
+            -D clippy::deprecated_clippy_cfg_attr \
+            -D clippy::deprecated_semver \
+            -D clippy::deref_addrof \
+            -D clippy::derive_ord_xor_partial_ord \
+            -D clippy::derived_hash_with_manual_eq \
+            -D clippy::disallowed_macros \
+            -D clippy::disallowed_methods \
+            -D clippy::disallowed_names \
+            -D clippy::disallowed_types \
+            -D clippy::diverging_sub_expression \
+            -D clippy::doc_nested_refdefs \
+            -D clippy::doc_suspicious_footnotes \
+            -D clippy::double_comparisons \
+            -D clippy::double_ended_iterator_last \
+            -D clippy::double_must_use \
+            -D clippy::double_parens \
+            -D clippy::drain_collect \
+            -D clippy::drop_non_drop \
+            -D clippy::duplicate_mod \
+            -D clippy::duplicate_underscore_argument \
+            -D clippy::duplicated_attributes \
+            -D clippy::duration_subsec \
+            -D clippy::eager_transmute \
+            -D clippy::empty_docs \
+            -D clippy::empty_line_after_outer_attr \
+            -D clippy::empty_loop \
+            -D clippy::enum_clike_unportable_variant \
+            -D clippy::eq_op \
+            -D clippy::erasing_op \
+            -D clippy::err_expect \
+            -D clippy::excessive_nesting \
+            -D clippy::excessive_precision \
+            -D clippy::expect_fun_call \
+            -D clippy::explicit_auto_deref \
+            -D clippy::explicit_counter_loop \
+            -D clippy::explicit_write \
+            -D clippy::extend_with_drain \
+            -D clippy::extra_unused_lifetimes \
+            -D clippy::extra_unused_type_parameters \
+            -D clippy::filter_map_bool_then \
+            -D clippy::filter_map_identity \
+            -D clippy::flat_map_identity \
+            -D clippy::float_equality_without_abs \
+            -D clippy::fn_to_numeric_cast \
+            -D clippy::fn_to_numeric_cast_with_truncation \
+            -D clippy::for_kv_map \
+            -D clippy::forget_non_drop \
+            -D clippy::format_in_format_args \
+            -D clippy::four_forward_slashes \
+            -D clippy::from_over_into \
+            -D clippy::from_raw_with_void_ptr \
+            -D clippy::from_str_radix_10 \
+            -D clippy::get_first \
+            -D clippy::get_last_with_len \
+            -D clippy::identity_op \
+            -D clippy::if_let_mutex \
+            -D clippy::ifs_same_cond \
+            -D clippy::impl_hash_borrow_with_str_and_bytes \
+            -D clippy::implicit_saturating_add \
+            -D clippy::implicit_saturating_sub \
+            -D clippy::implied_bounds_in_impls \
+            -D clippy::impossible_comparisons \
+            -D clippy::incompatible_msrv \
+            -D clippy::ineffective_bit_mask \
+            -D clippy::ineffective_open_options \
+            -D clippy::infallible_destructuring_match \
+            -D clippy::infallible_try_from \
+            -D clippy::infinite_iter \
+            -D clippy::inherent_to_string \
+            -D clippy::inherent_to_string_shadow_display \
+            -D clippy::init_numbered_fields \
+            -D clippy::inline_fn_without_body \
+            -D clippy::inspect_for_each \
+            -D clippy::into_iter_on_ref \
+            -D clippy::invalid_regex \
+            -D clippy::inverted_saturating_sub \
+            -D clippy::invisible_characters \
+            -D clippy::is_digit_ascii_radix \
+            -D clippy::items_after_test_module \
+            -D clippy::iter_cloned_collect \
+            -D clippy::iter_count \
+            -D clippy::iter_next_loop \
+            -D clippy::iter_next_slice \
+            -D clippy::iter_nth \
+            -D clippy::iter_nth_zero \
+            -D clippy::iter_out_of_bounds \
+            -D clippy::iter_overeager_cloned \
+            -D clippy::iter_skip_next \
+            -D clippy::iter_skip_zero \
+            -D clippy::iterator_step_by_zero \
+            -D clippy::join_absolute_paths \
+            -D clippy::just_underscores_and_digits \
+            -D clippy::large_const_arrays \
+            -D clippy::legacy_numeric_constants \
+            -D clippy::len_zero \
+            -D clippy::let_and_return \
+            -D clippy::let_underscore_future \
+            -D clippy::let_underscore_lock \
+            -D clippy::let_unit_value \
+            -D clippy::let_with_type_underscore \
+            -D clippy::lines_filter_map_ok \
+            -D clippy::lint_groups_priority \
+            -D clippy::macro_metavars_in_unsafe \
+            -D clippy::main_recursion \
+            -D clippy::manual_abs_diff \
+            -D clippy::manual_async_fn \
+            -D clippy::manual_bits \
+            -D clippy::manual_c_str_literals \
+            -D clippy::manual_clamp \
+            -D clippy::manual_dangling_ptr \
+            -D clippy::manual_filter \
+            -D clippy::manual_filter_map \
+            -D clippy::manual_find \
+            -D clippy::manual_find_map \
+            -D clippy::manual_flatten \
+            -D clippy::manual_hash_one \
+            -D clippy::manual_ignore_case_cmp \
+            -D clippy::manual_inspect \
+            -D clippy::manual_is_ascii_check \
+            -D clippy::manual_is_finite \
+            -D clippy::manual_is_infinite \
+            -D clippy::manual_main_separator_str \
+            -D clippy::manual_map \
+            -D clippy::manual_memcpy \
+            -D clippy::manual_next_back \
+            -D clippy::manual_non_exhaustive \
+            -D clippy::manual_ok_err \
+            -D clippy::manual_ok_or \
+            -D clippy::manual_option_as_slice \
+            -D clippy::manual_pattern_char_comparison \
+            -D clippy::manual_range_contains \
+            -D clippy::manual_range_patterns \
+            -D clippy::manual_rem_euclid \
+            -D clippy::manual_repeat_n \
+            -D clippy::manual_retain \
+            -D clippy::manual_rotate \
+            -D clippy::manual_saturating_arithmetic \
+            -D clippy::manual_slice_fill \
+            -D clippy::manual_slice_size_calculation \
+            -D clippy::manual_split_once \
+            -D clippy::manual_str_repeat \
+            -D clippy::manual_strip \
+            -D clippy::manual_swap \
+            -D clippy::manual_try_fold \
+            -D clippy::manual_unwrap_or \
+            -D clippy::manual_unwrap_or_default \
+            -D clippy::manual_while_let_some \
+            -D clippy::map_all_any_identity \
+            -D clippy::map_collect_result_unit \
+            -D clippy::map_entry \
+            -D clippy::map_identity \
+            -D clippy::match_as_ref \
+            -D clippy::match_like_matches_macro \
+            -D clippy::match_overlapping_arm \
+            -D clippy::match_ref_pats \
+            -D clippy::match_result_ok \
+            -D clippy::match_str_case_mismatch \
+            -D clippy::mem_replace_option_with_none \
+            -D clippy::mem_replace_option_with_some \
+            -D clippy::mem_replace_with_default \
+            -D clippy::mem_replace_with_uninit \
+            -D clippy::min_max \
+            -D clippy::misnamed_getters \
+            -D clippy::misrefactored_assign_op \
+            -D clippy::missing_const_for_thread_local \
+            -D clippy::missing_enforced_import_renames \
+            -D clippy::missing_safety_doc \
+            -D clippy::missing_spin_loop \
+            -D clippy::missing_transmute_annotations \
+            -D clippy::mistyped_literal_suffixes \
+            -D clippy::mixed_attributes_style \
+            -D clippy::mixed_case_hex_literals \
+            -D clippy::module_inception \
+            -D clippy::modulo_one \
+            -D clippy::multi_assignments \
+            -D clippy::multiple_bound_locations \
+            -D clippy::must_use_unit \
+            -D clippy::mut_from_ref \
+            -D clippy::mut_mutex_lock \
+            -D clippy::mut_range_bound \
+            -D clippy::mutable_key_type \
+            -D clippy::needless_arbitrary_self_type \
+            -D clippy::needless_as_bytes \
+            -D clippy::needless_bool \
+            -D clippy::needless_bool_assign \
+            -D clippy::needless_borrowed_reference \
+            -D clippy::needless_character_iteration \
+            -D clippy::needless_doctest_main \
+            -D clippy::needless_else \
+            -D clippy::needless_ifs \
+            -D clippy::needless_late_init \
+            -D clippy::needless_lifetimes \
+            -D clippy::needless_match \
+            -D clippy::needless_maybe_sized \
+            -D clippy::needless_option_take \
+            -D clippy::needless_parens_on_range_literals \
+            -D clippy::needless_pub_self \
+            -D clippy::needless_range_loop \
+            -D clippy::needless_return_with_question_mark \
+            -D clippy::needless_splitn \
+            -D clippy::needless_update \
+            -D clippy::neg_cmp_op_on_partial_ord \
+            -D clippy::neg_multiply \
+            -D clippy::never_loop \
+            -D clippy::new_ret_no_self \
+            -D clippy::new_without_default \
+            -D clippy::no_effect \
+            -D clippy::no_effect_replace \
+            -D clippy::non_canonical_clone_impl \
+            -D clippy::non_canonical_partial_ord_impl \
+            -D clippy::non_minimal_cfg \
+            -D clippy::non_octal_unix_permissions \
+            -D clippy::nonsensical_open_options \
+            -D clippy::not_unsafe_ptr_arg_deref \
+            -D clippy::obfuscated_if_else \
+            -D clippy::octal_escapes \
+            -D clippy::ok_expect \
+            -D clippy::only_used_in_recursion \
+            -D clippy::op_ref \
+            -D clippy::option_as_ref_deref \
+            -D clippy::option_env_unwrap \
+            -D clippy::option_filter_map \
+            -D clippy::option_map_or_none \
+            -D clippy::option_map_unit_fn \
+            -D clippy::or_then_unwrap \
+            -D clippy::out_of_bounds_indexing \
+            -D clippy::overly_complex_bool_expr \
+            -D clippy::owned_cow \
+            -D clippy::panicking_overflow_checks \
+            -D clippy::panicking_unwrap \
+            -D clippy::partialeq_ne_impl \
+            -D clippy::partialeq_to_none \
+            -D clippy::path_ends_with_ext \
+            -D clippy::permissions_set_readonly_false \
+            -D clippy::pointers_in_nomem_asm_block \
+            -D clippy::possible_missing_comma \
+            -D clippy::possible_missing_else \
+            -D clippy::precedence \
+            -D clippy::print_in_format_impl \
+            -D clippy::print_literal \
+            -D clippy::println_empty_string \
+            -D clippy::ptr_arg \
+            -D clippy::ptr_eq \
+            -D clippy::ptr_offset_with_cast \
+            -D clippy::range_zip_with_len \
+            -D clippy::rc_clone_in_vec_init \
+            -D clippy::read_line_without_trim \
+            -D clippy::readonly_write_lock \
+            -D clippy::recursive_format_impl \
+            -D clippy::redundant_allocation \
+            -D clippy::redundant_as_str \
+            -D clippy::redundant_async_block \
+            -D clippy::redundant_at_rest_pattern \
+            -D clippy::redundant_comparisons \
+            -D clippy::redundant_field_names \
+            -D clippy::redundant_iter_cloned \
+            -D clippy::redundant_pattern \
+            -D clippy::redundant_pattern_matching \
+            -D clippy::redundant_slicing \
+            -D clippy::redundant_static_lifetimes \
+            -D clippy::regex_creation_in_loops \
+            -D clippy::repeat_once \
+            -D clippy::repeat_vec_with_capacity \
+            -D clippy::replace_box \
+            -D clippy::repr_packed_without_abi \
+            -D clippy::reserve_after_initialization \
+            -D clippy::result_filter_map \
+            -D clippy::result_map_or_into_option \
+            -D clippy::result_map_unit_fn \
+            -D clippy::reversed_empty_ranges \
+            -D clippy::same_item_push \
+            -D clippy::search_is_some \
+            -D clippy::seek_from_current \
+            -D clippy::seek_to_start_instead_of_rewind \
+            -D clippy::self_assignment \
+            -D clippy::self_named_constructors \
+            -D clippy::serde_api_misuse \
+            -D clippy::short_circuit_statement \
+            -D clippy::should_implement_trait \
+            -D clippy::single_char_add_str \
+            -D clippy::single_component_path_imports \
+            -D clippy::single_element_loop \
+            -D clippy::single_match \
+            -D clippy::single_range_in_vec_init \
+            -D clippy::size_of_in_element_count \
+            -D clippy::size_of_ref \
+            -D clippy::skip_while_next \
+            -D clippy::sliced_string_as_bytes \
+            -D clippy::slow_vector_initialization \
+            -D clippy::string_extend_chars \
+            -D clippy::string_from_utf8_as_bytes \
+            -D clippy::strlen_on_c_strings \
+            -D clippy::suspicious_arithmetic_impl \
+            -D clippy::suspicious_assignment_formatting \
+            -D clippy::suspicious_command_arg_space \
+            -D clippy::suspicious_doc_comments \
+            -D clippy::suspicious_else_formatting \
+            -D clippy::suspicious_map \
+            -D clippy::suspicious_op_assign_impl \
+            -D clippy::suspicious_splitn \
+            -D clippy::suspicious_to_owned \
+            -D clippy::suspicious_unary_op_formatting \
+            -D clippy::swap_ptr_to_ref \
+            -D clippy::swap_with_temporary \
+            -D clippy::tabs_in_doc_comments \
+            -D clippy::temporary_assignment \
+            -D clippy::test_attr_in_doctest \
+            -D clippy::to_digit_is_some \
+            -D clippy::to_string_in_format_args \
+            -D clippy::to_string_trait_impl \
+            -D clippy::toplevel_ref_arg \
+            -D clippy::transmute_bytes_to_str \
+            -D clippy::transmute_int_to_bool \
+            -D clippy::transmute_int_to_non_zero \
+            -D clippy::transmute_null_to_fn \
+            -D clippy::transmute_ptr_to_ref \
+            -D clippy::transmutes_expressible_as_ptr_casts \
+            -D clippy::transmuting_null \
+            -D clippy::trim_split_whitespace \
+            -D clippy::type_id_on_box \
+            -D clippy::unbuffered_bytes \
+            -D clippy::unconditional_recursion \
+            -D clippy::uninit_assumed_init \
+            -D clippy::uninit_vec \
+            -D clippy::unit_arg \
+            -D clippy::unit_cmp \
+            -D clippy::unit_hash \
+            -D clippy::unit_return_expecting_ord \
+            -D clippy::unnecessary_clippy_cfg \
+            -D clippy::unnecessary_fallible_conversions \
+            -D clippy::unnecessary_filter_map \
+            -D clippy::unnecessary_find_map \
+            -D clippy::unnecessary_first_then_check \
+            -D clippy::unnecessary_fold \
+            -D clippy::unnecessary_get_then_check \
+            -D clippy::unnecessary_literal_unwrap \
+            -D clippy::unnecessary_map_on_constructor \
+            -D clippy::unnecessary_min_or_max \
+            -D clippy::unnecessary_operation \
+            -D clippy::unnecessary_option_map_or_else \
+            -D clippy::unnecessary_owned_empty_strings \
+            -D clippy::unnecessary_result_map_or_else \
+            -D clippy::unnecessary_sort_by \
+            -D clippy::unnecessary_to_owned \
+            -D clippy::unneeded_struct_pattern \
+            -D clippy::unneeded_wildcard_pattern \
+            -D clippy::unsafe_removed_from_name \
+            -D clippy::unsound_collection_transmute \
+            -D clippy::unused_enumerate_index \
+            -D clippy::unused_format_specs \
+            -D clippy::unused_io_amount \
+            -D clippy::unused_unit \
+            -D clippy::unusual_byte_groupings \
+            -D clippy::upper_case_acronyms \
+            -D clippy::useless_asref \
+            -D clippy::useless_attribute \
+            -D clippy::useless_concat \
+            -D clippy::useless_nonzero_new_unchecked \
+            -D clippy::useless_transmute \
+            -D clippy::useless_vec \
+            -D clippy::vec_box \
+            -D clippy::vec_init_then_push \
+            -D clippy::vec_resize_to_zero \
+            -D clippy::waker_clone_wake \
+            -D clippy::while_immutable_condition \
+            -D clippy::while_let_loop \
+            -D clippy::wildcard_in_or_patterns \
+            -D clippy::write_literal \
+            -D clippy::write_with_newline \
+            -D clippy::writeln_empty_string \
+            -D clippy::wrong_transmute \
+            -D clippy::zero_divided_by_zero \
+            -D clippy::zero_prefixed_literal \
+            -D clippy::zero_ptr \
+            -D clippy::zero_repeat_side_effects \
+            -D clippy::zombie_processes \
+            -D clippy::zst_offset \
+            | node scripts/check-clippy-ratchet.mjs
 
   # The repo never downloads workerd for build/runtime images (README
   # "Quick start": you supply the pinned binary yourself). This job is
@@ -395,6 +836,22 @@ jobs:
           path: .ci/logs
           if-no-files-found: ignore
           retention-days: 14
+
+  # Always runs (no `changes` gate): it only reads the lockfiles, and a
+  # required check must report on every PR and merge group.
+  dependency-scan:
+    name: Rust dependency scan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny
+      - name: Check RustSec advisories (root workspace)
+        run: cargo deny --locked check advisories
+      - name: Check RustSec advisories (of-bundler)
+        run: cargo deny --manifest-path of-bundler/Cargo.toml --config deny.toml --locked check advisories
 
   runtime-alerts:
     needs: changes

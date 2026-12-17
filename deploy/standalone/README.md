@@ -57,6 +57,8 @@ live on one device, so this quick-start stack passes
 into the standalone stack without exposing the real Docker socket to workerd:
 
 ```sh
+# On Linux read the host socket group; on Docker Desktop/Orbstack use 0.
+OF_DOCKER_SOCKET_GID=$(stat -Lc %g /var/run/docker.sock) \
 OF_CONTAINER_INTERCEPTOR_IMAGE=example/proxy@sha256:<64 hex> \
 WORKERD_SOURCE=file WORKERD_SHA256=$WORKERD_SHA256 \
 docker compose \
@@ -143,9 +145,15 @@ This is development wiring, not production isolation: the default container
 runtime is `runc` because Docker Desktop/Orbstack does not install `runsc`;
 the overlay passes `--allow-runc-dev` as an explicit development acknowledgement.
 Set `OF_CONTAINER_RUNTIME=runsc` only on a host where runsc is installed;
-production must use runsc or fail closed. On Linux set
-`OF_DOCKER_SOCKET_GID` to the host docker socket group instead of the
-Orbstack/Desktop root-group default. The interceptor image must be pinned by
+production must use runsc or fail closed. `OF_DOCKER_SOCKET_GID` is required
+by the overlay: it is the gid that can access `/var/run/docker.sock` inside
+the agent container. On Linux the bind mount preserves the host socket group
+(usually `docker`, readable with `stat -Lc %g /var/run/docker.sock`), while
+Docker Desktop/Orbstack present the mounted socket as root:root 0660, so the
+container-visible gid is `0` there. Raw `docker compose` fails fast when the
+variable is unset; `up.sh`, `e2e-containers.sh` and
+`e2e-private-registry-pull.sh` derive it when unset.
+The interceptor image must be pinned by
 digest; the supervisor derives the bare policy digest from the same full
 reference at process start so the two authorities cannot diverge.
 

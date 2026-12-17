@@ -11,13 +11,6 @@ live; with serve down they open the root directly (the writer lock
 serializes against a running serve). Secret values come from stdin only
 — never argv.
 
-The CLI rejects options placed before the command path and any option or
-extra positional argument that the selected command does not accept,
-before it reaches the command handler. A close option spelling gets a
-suggestion (`--proflie` -> `--profile`). `--` ends option parsing so keys,
-values and file names that begin with a hyphen still pass through as
-operands.
-
 `of doctor` is mode-aware. With `--root <dir>` or an existing `.of/`
 directory it runs the standalone checks (workerd pin, root/key permissions,
 disk, ports, facade, services, project config). Otherwise it checks the
@@ -25,6 +18,63 @@ selected control-plane profile's config file permissions, plane reachability,
 and credential introspection (the same probe as `of whoami`), and prints
 sign-in guidance when no profile is configured; a missing `.of/` root is not
 reported as a failure in that mode.
+
+## Machine-readable output
+
+The catalog below has a JSON output column. A command marked `--json` accepts
+that flag; a command marked `exempt:` is outside the JSON contract for now,
+and the reason code is also available as `jsonExemption` on the same command
+in `of __catalog --json`. The exemption table is part of the CLI contract, so
+a new command without `--json` fails the contract test until it either
+supports the flag or records a reason.
+
+For a command that accepts `--json`:
+
+- a successful invocation writes exactly one JSON document to stdout. Many
+  control-plane commands are already machine-first and print that document
+  without the flag; for them `--json` is an explicit no-op for scripts that
+  pass it consistently.
+- a failed invocation writes one JSON document to stderr instead of the plain
+  `of: ...` line, and the failure is never written as text to stdout.
+- `--json` after the `--` end-of-options marker is a positional value, not an
+  output-mode flag.
+- `r2 object get` refuses `--json` together with `--pipe` or a `-` output
+  target, because those modes keep stdout as the raw object bytes.
+- local `of logs --json` is JSON Lines: one JSON record per line, including
+  with `--follow`. The control-plane `of logs --json` prints one snapshot
+  document. This pre-existing shape is kept for compatibility.
+
+The error shape is:
+
+```json
+{"error":{"code":"OF_FORBIDDEN","message":"missing scope workers:write","details":{"status":403}}}
+```
+
+`code` is stable for a given failure class. Plane HTTP errors propagate the
+plane's error code when it has a safe shape, otherwise they use `PLANE_API`;
+transport failures use `PLANE_UNREACHABLE`, usage-prefixed command-line errors
+use `USAGE`, and other client-side failures use `CLI_ERROR`. `details` is optional; plane
+errors include the HTTP `status`. `message` is terminal-control sanitized and
+is safe to print.
+
+The current JSON pass covers read-only list, get, info, stats, status,
+inspection and diagnostic commands. Commands that already accepted `--json`
+before this pass (`artifact verify`, `build`, `check`, `deploy`, `doctor` and
+`logs`) keep their existing shapes. The exemption reason codes are:
+
+- `write-command-pending`: the command mutates state or has a dual-use
+  operator action. These commands are the next JSON pass.
+- `long-running`: `dev` and `serve` keep running and own the terminal.
+- `interactive`: `login` drives a browser or prompt flow.
+- `streaming-output`: `tail` and `containers builds logs` stream records.
+- `payload-output`: `d1 export` emits a SQL payload and `metrics` emits
+  Prometheus text; neither is a JSON document.
+
+Command JSON documents are additive contracts: adding a field is compatible,
+while removing, renaming, or changing the meaning of a field requires a new
+flag or a versioned shape. The catalog schema version stays `1`; adding
+`jsonExemption`, flags, commands, and JSON object fields is additive, and
+removing a field or changing its meaning requires a schema version bump.
 
 ## Socket relocation (deep project paths)
 
@@ -56,160 +106,160 @@ well inside the budget).
 _Generated from the `of` usage table. Do not edit by hand; run_
 _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block._
 
-| Command | Flags |
-| --- | --- |
-| `of analytics query` | `--file <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) |
-| `of artifact verify` | `--json` |
-| `of build` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--format <openflare-artifact>` `--json` `--name <value>` `--output <value>` `--tag <value>` `--var <value>` |
-| `of check` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--json` `--tag <value>` `--var <value>` |
-| `of containers build-env delete` (destructive) | `--profile <value>` `--yes` |
-| `of containers build-env list` | `--profile <value>` |
-| `of containers build-env set` | `--profile <value>` `--secret` |
-| `of containers builds` | `--limit <value>` `--profile <value>` |
-| `of containers builds logs` | `--follow` `--profile <value>` |
-| `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--file <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret-file <value>` `--var <value>` `--volume <value>` |
-| `of containers delete` (destructive) | `--profile <value>` `--purge-volumes` `--yes` |
-| `of containers deployments` | `--profile <value>` |
-| `of containers info` | `--profile <value>` |
-| `of containers list` | `--profile <value>` |
-| `of containers logs` | `--level <value>` `--limit <value>` `--profile <value>` `--q <value>` |
-| `of containers restart` | `--profile <value>` |
-| `of containers rollback` | `--deployment <value>` `--profile <value>` |
-| `of containers source connect` | `--branch <value>` `--build-arg <value>` `--dockerfile <value>` `--installation <value>` `--profile <value>` `--repo <value>` `--root <value>` `--target <value>` |
-| `of containers source disconnect` | `--profile <value>` |
-| `of containers source show` | `--profile <value>` |
-| `of containers templates` | `--profile <value>` |
-| `of d1 create` | `--profile <value>` |
-| `of d1 delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of d1 execute` | `--command <value>` `--database-id <value>` `--file <value>` `--params <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) |
-| `of d1 export` | `--database-id <value>` `--mode <full\|schema\|data>` (default: `full`) `--output <value>` `--profile <value>` `--table <value>` `--wait-ms <value>` (default: `10000`) |
-| `of d1 import` (destructive) | `--database-id <value>` `--file <value>` `--format <sql\|csv>` (default: `sql`) `--null-empty` `--null-value <value>` `--profile <value>` `--table <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of d1 info` | `--database-id <value>` `--profile <value>` |
-| `of d1 list` | `--profile <value>` |
-| `of d1 migrations apply` (destructive) | `--config <value>` `--database-id <value>` `--env <value>` `--file <value>` `--migration <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of d1 migrations create` | `--config <value>` `--env <value>` `--profile <value>` |
-| `of d1 migrations list` | `--database-id <value>` `--profile <value>` |
-| `of d1 migrations status` | `--database-id <value>` `--profile <value>` |
-| `of d1 promote` | `--database-id <value>` `--expected-epoch <value>` `--expected-lsn <value>` `--generation <value>` `--profile <value>` `--reason <value>` `--wait-ms <value>` (default: `10000`) `--writer-addr <value>` |
-| `of d1 promotions` | `--database-id <value>` `--profile <value>` |
-| `of d1 query` | `--command <value>` `--database-id <value>` `--file <value>` `--params <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) |
-| `of d1 stats` | `--database-id <value>` `--profile <value>` |
-| `of d1 time-travel` (destructive) | `--at <value>` `--bookmark <value>` `--database-id <value>` `--dry-run` `--profile <value>` `--timestamp <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of delete` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` |
-| `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` |
-| `of dev` | `--allow-unpinned-workerd` `--env <value>` `--facade-dist <value>` `--listen <value>` `--no-color` `--no-logs` `--no-watch` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--stub` `--test` `--var <value>` `--verbose` `--workerd <value>` |
-| `of do-failover-fence` | `--class <value>` `--expect-epoch <value>` `--reserved-for <value>` `--root <value>` `--tenant <value>` `--worker <value>` |
-| `of do-key` | `--root <value>` |
-| `of do-migrate` | `--class <value>` `--root <value>` `--target-epoch <value>` `--tenant <value>` `--worker <value>` |
-| `of do-snapshot` | `--class <value>` `--root <value>` `--tenant <value>` `--worker <value>` |
-| `of doctor` | `--env <value>` `--json` `--root <value>` `--strict` |
-| `of durable-objects delete` (destructive) | `--class <value>` `--profile <value>` `--worker <value>` `--yes` |
-| `of durable-objects instances` | `--profile <value>` |
-| `of durable-objects list` | `--profile <value>` `--worker <value>` |
-| `of durable-objects rename` (destructive) | `--from <value>` `--profile <value>` `--to <value>` `--worker <value>` `--yes` |
-| `of durable-objects stats` | `--profile <value>` |
-| `of durable-objects transfer` (destructive) | `--from <value>` `--from-script <value>` `--profile <value>` `--to <value>` `--worker <value>` `--yes` |
-| `of flagship delete` (destructive) | `--profile <value>` `--yes` |
-| `of flagship get` | `--profile <value>` |
-| `of flagship list` | `--profile <value>` |
-| `of flagship publish` | `--profile <value>` |
-| `of flagship put` | `--profile <value>` |
-| `of health` | `--root <value>` |
-| `of hostnames add` | `--profile <value>` `--root <value>` `--worker <value>` |
-| `of hostnames ls` | `--profile <value>` `--root <value>` `--worker <value>` |
-| `of hostnames rm` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` |
-| `of hyperdrive create` | `--no-caching` `--origin <value>` `--profile <value>` `--user <value>` |
-| `of hyperdrive credential` | `--profile <value>` `--user <value>` |
-| `of hyperdrive delete` (destructive) | `--profile <value>` `--yes` |
-| `of hyperdrive get` | `--profile <value>` |
-| `of hyperdrive list` | `--profile <value>` |
-| `of init` | `--cell <value>` `--container-egress-interceptor-image <value>` `--control-listen <value>` `--dev-allow-same-device-durability` `--enable-containers` `--facade-dist <value>` `--ingress-listen <value>` `--metrics-listen <value>` `--mode <capnp\|stub>` `--of-sql-addr <value>` `--of-sql-listen <value>` `--of-sql-metrics-listen <value>` `--provider-metrics-listen <value>` `--reconfigure` `--root <value>` `--tenant <value>` `--workerd <value>` |
-| `of k2 ack` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` |
-| `of k2 config` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of k2 configure` | `--profile <value>` `--retention-seconds <value>` `--wait-ms <value>` (default: `10000`) |
-| `of k2 consume` | `--max-records <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` |
-| `of k2 create` | `--profile <value>` |
-| `of k2 delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of k2 extend` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` |
-| `of k2 get` | `--profile <value>` |
-| `of k2 list` | `--profile <value>` |
-| `of k2 nack` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` |
-| `of k2 subscribe` | `--profile <value>` `--start-at <earliest\|latest>` `--wait-ms <value>` (default: `10000`) |
-| `of k2 subscriptions` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of k2 unsubscribe` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of key` | `--root <value>` |
-| `of kv bulk delete` (destructive) | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of kv bulk put` | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of kv key delete` (destructive) | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of kv key get` | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of kv key list` | `--cursor <value>` `--limit <value>` `--namespace <value>` `--namespace-id <value>` `--prefix <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of kv key put` | `--expiration <value>` `--expiration-ttl <value>` `--metadata <value>` `--namespace <value>` `--namespace-id <value>` `--path <value>` `--profile <value>` `--ttl <value>` `--wait-ms <value>` (default: `10000`) |
-| `of kv namespace create` | `--profile <value>` |
-| `of kv namespace delete` (destructive) | `--profile <value>` `--yes` |
-| `of kv namespace list` | `--profile <value>` |
-| `of login` | `--browser` `--cell <value>` `--console-url <value>` `--profile <value>` `--site <value>` `--team <value>` `--token-file <value>` `--url <value>` |
-| `of logout` | `--profile <value>` |
-| `of logs` | `--follow` `--json` `--level <value>` `--limit <value>` (default: `100`) `--profile <value>` `--root <value>` `--since <value>` `--worker <value>` |
-| `of metrics` | `--root <value>` |
-| `of pg create` | `--endpoint <value>` `--profile <value>` `--read-only` `--tenant-slug <value>` |
-| `of pg credential` | `--profile <value>` |
-| `of pg delete` (destructive) | `--profile <value>` `--yes` |
-| `of pg get` | `--profile <value>` |
-| `of pg list` | `--profile <value>` |
-| `of pg update` | `--endpoint <value>` `--profile <value>` `--read-only` `--read-write` `--tenant-slug <value>` |
-| `of probe` | `--dir-sockets <value>` `--file <value>` `--url <value>` |
-| `of profiles` | - |
-| `of promote` | `--root <value>` `--worker <value>` |
-| `of queue-metrics` | `--queue-id <value>` `--queue-name <value>` `--root <value>` `--tenant <value>` |
-| `of queues ack` | `--file <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of queues consumer http add` | `--dead-letter-queue <value>` `--max-retries <value>` (default: `3`) `--message-retries <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of queues consumer http remove` | `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of queues create` | `--delivery-delay-seconds <value>` `--delivery-delay-secs <value>` `--profile <value>` |
-| `of queues delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of queues list` | `--profile <value>` |
-| `of queues pull` | `--batch-size <value>` (default: `5`) `--profile <value>` `--visibility-timeout-ms <value>` (default: `30000`) `--wait-ms <value>` (default: `10000`) |
-| `of queues send` | `--content-type <text\|json\|bytes>` (default: `text`) `--delay-secs <value>` `--file <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of queues stats` | `--profile <value>` |
-| `of queues update` | `--delivery-delay-seconds <value>` `--delivery-delay-secs <value>` `--profile <value>` |
-| `of r2 bucket create` | `--profile <value>` |
-| `of r2 bucket delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of r2 bucket list` | `--profile <value>` |
-| `of r2 object delete` (destructive) | `--bucket <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of r2 object get` | `--bucket <value>` `--file <value>` `--output <value>` `--pipe` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of r2 object head` | `--bucket <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of r2 object list` | `--bucket <value>` `--cursor <value>` `--delimiter <value>` `--limit <value>` `--prefix <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of r2 object put` | `--bucket <value>` `--content-type <value>` `--file <value>` `--metadata <value>` `--pipe` `--profile <value>` `--wait-ms <value>` (default: `10000`) |
-| `of renew` | `--root <value>` |
-| `of rollback` | `--profile <value>` `--root <value>` `--worker <value>` |
-| `of secret bulk` | `--format <json\|dotenv>` `--profile <value>` `--worker <value>` |
-| `of secret ls` | `--profile <value>` `--root <value>` `--worker <value>` |
-| `of secret put` | `--profile <value>` `--root <value>` `--worker <value>` |
-| `of secret rm` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` |
-| `of secrets-store delete` (destructive) | `--profile <value>` `--yes` |
-| `of secrets-store list` | `--profile <value>` |
-| `of secrets-store publish` | `--profile <value>` |
-| `of secrets-store put` | `--profile <value>` |
-| `of serve` | `--mgmt-tcp-listen <value>` `--mgmt-tcp-token-file <value>` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--supervise` |
-| `of status` | `--profile <value>` `--root <value>` `--worker <value>` |
-| `of tail` | `--format <json\|pretty>` `--level <value>` `--profile <value>` `--search <value>` `--status <value>` |
-| `of upgrade` | `--check` `--force` |
-| `of vectorize create` | `--dimensions <value>` `--metric <cosine\|euclidean\|dot-product>` `--profile <value>` |
-| `of vectorize delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` |
-| `of vectorize list` | `--profile <value>` |
-| `of versions` | `--root <value>` |
-| `of versions list` | `--profile <value>` `--root <value>` `--worker <value>` |
-| `of versions prune` (destructive) | `--dry-run` `--max-age-days <value>` `--max-count <value>` `--root <value>` `--yes` |
-| `of versions retention` | `--auto` `--max-age-days <value>` `--max-count <value>` `--no-auto` `--root <value>` |
-| `of versions share` | `--root <value>` `--ttl-seconds <value>` (default: `86400`) `--worker <value>` |
-| `of wfop` | `--action <value>` `--event-type <value>` `--instance <value>` `--op <value>` `--params <value>` `--payload <value>` `--profile <value>` `--root <value>` `--tenant <value>` `--worker <value>` `--workflow <value>` |
-| `of whoami` | `--profile <value>` |
-| `of worker-id` | `--root <value>` |
-| `of workflows` | `--root <value>` |
-| `of workflows delete` (destructive) | `--profile <value>` `--worker <value>` `--yes` |
-| `of workflows instances` | `--profile <value>` |
-| `of workflows list` | `--profile <value>` `--worker <value>` |
-| `of workflows stats` | `--profile <value>` `--worker <value>` |
-| `of workflows upsert` | `--binding <value>` `--class-name <value>` `--limits-steps <value>` `--profile <value>` `--script-name <value>` `--worker <value>` |
+| Command | Flags | JSON output |
+| --- | --- | --- |
+| `of analytics query` | `--file <value>` `--json` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
+| `of artifact verify` | `--json` | `--json` |
+| `of build` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--format <openflare-artifact>` `--json` `--name <value>` `--output <value>` `--tag <value>` `--var <value>` | `--json` |
+| `of check` | `--config-sandbox <node\|worker>` (default: `node`) `--env <value>` `--json` `--tag <value>` `--var <value>` | `--json` |
+| `of containers build-env delete` (destructive) | `--profile <value>` `--yes` | exempt: `write-command-pending` |
+| `of containers build-env list` | `--json` `--profile <value>` | `--json` |
+| `of containers build-env set` | `--profile <value>` `--secret` | exempt: `write-command-pending` |
+| `of containers builds` | `--json` `--limit <value>` `--profile <value>` | `--json` |
+| `of containers builds logs` | `--follow` `--profile <value>` | exempt: `streaming-output` |
+| `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--file <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret-file <value>` `--var <value>` `--volume <value>` | exempt: `write-command-pending` |
+| `of containers delete` (destructive) | `--profile <value>` `--purge-volumes` `--yes` | exempt: `write-command-pending` |
+| `of containers deployments` | `--json` `--profile <value>` | `--json` |
+| `of containers info` | `--json` `--profile <value>` | `--json` |
+| `of containers list` | `--json` `--profile <value>` | `--json` |
+| `of containers logs` | `--json` `--level <value>` `--limit <value>` `--profile <value>` `--q <value>` | `--json` |
+| `of containers restart` | `--profile <value>` | exempt: `write-command-pending` |
+| `of containers rollback` | `--deployment <value>` `--profile <value>` | exempt: `write-command-pending` |
+| `of containers source connect` | `--branch <value>` `--build-arg <value>` `--dockerfile <value>` `--installation <value>` `--profile <value>` `--repo <value>` `--root <value>` `--target <value>` | exempt: `write-command-pending` |
+| `of containers source disconnect` | `--profile <value>` | exempt: `write-command-pending` |
+| `of containers source show` | `--json` `--profile <value>` | `--json` |
+| `of containers templates` | `--json` `--profile <value>` | `--json` |
+| `of d1 create` | `--profile <value>` | exempt: `write-command-pending` |
+| `of d1 delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of d1 execute` | `--command <value>` `--database-id <value>` `--file <value>` `--params <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of d1 export` | `--database-id <value>` `--mode <full\|schema\|data>` (default: `full`) `--output <value>` `--profile <value>` `--table <value>` `--wait-ms <value>` (default: `10000`) | exempt: `payload-output` |
+| `of d1 import` (destructive) | `--database-id <value>` `--file <value>` `--format <sql\|csv>` (default: `sql`) `--null-empty` `--null-value <value>` `--profile <value>` `--table <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of d1 info` | `--database-id <value>` `--json` `--profile <value>` | `--json` |
+| `of d1 list` | `--json` `--profile <value>` | `--json` |
+| `of d1 migrations apply` (destructive) | `--config <value>` `--database-id <value>` `--env <value>` `--file <value>` `--migration <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of d1 migrations create` | `--config <value>` `--env <value>` `--profile <value>` | exempt: `write-command-pending` |
+| `of d1 migrations list` | `--database-id <value>` `--json` `--profile <value>` | `--json` |
+| `of d1 migrations status` | `--database-id <value>` `--json` `--profile <value>` | `--json` |
+| `of d1 promote` | `--database-id <value>` `--expected-epoch <value>` `--expected-lsn <value>` `--generation <value>` `--profile <value>` `--reason <value>` `--wait-ms <value>` (default: `10000`) `--writer-addr <value>` | exempt: `write-command-pending` |
+| `of d1 promotions` | `--database-id <value>` `--json` `--profile <value>` | `--json` |
+| `of d1 query` | `--command <value>` `--database-id <value>` `--file <value>` `--params <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of d1 stats` | `--database-id <value>` `--json` `--profile <value>` | `--json` |
+| `of d1 time-travel` (destructive) | `--at <value>` `--bookmark <value>` `--database-id <value>` `--dry-run` `--profile <value>` `--timestamp <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of delete` (destructive) | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` | `--json` |
+| `of dev` | `--allow-unpinned-workerd` `--env <value>` `--facade-dist <value>` `--listen <value>` `--no-color` `--no-logs` `--no-watch` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--stub` `--test` `--var <value>` `--verbose` `--workerd <value>` | exempt: `long-running` |
+| `of do-failover-fence` | `--class <value>` `--expect-epoch <value>` `--reserved-for <value>` `--root <value>` `--tenant <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of do-key` | `--json` `--root <value>` | `--json` |
+| `of do-migrate` | `--class <value>` `--root <value>` `--target-epoch <value>` `--tenant <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of do-snapshot` | `--class <value>` `--root <value>` `--tenant <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of doctor` | `--env <value>` `--json` `--root <value>` `--strict` | `--json` |
+| `of durable-objects delete` (destructive) | `--class <value>` `--profile <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of durable-objects instances` | `--json` `--profile <value>` | `--json` |
+| `of durable-objects list` | `--json` `--profile <value>` `--worker <value>` | `--json` |
+| `of durable-objects rename` (destructive) | `--from <value>` `--profile <value>` `--to <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of durable-objects stats` | `--json` `--profile <value>` | `--json` |
+| `of durable-objects transfer` (destructive) | `--from <value>` `--from-script <value>` `--profile <value>` `--to <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of flagship delete` (destructive) | `--profile <value>` `--yes` | exempt: `write-command-pending` |
+| `of flagship get` | `--json` `--profile <value>` | `--json` |
+| `of flagship list` | `--json` `--profile <value>` | `--json` |
+| `of flagship publish` | `--profile <value>` | exempt: `write-command-pending` |
+| `of flagship put` | `--profile <value>` | exempt: `write-command-pending` |
+| `of health` | `--json` `--root <value>` | `--json` |
+| `of hostnames add` | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of hostnames ls` | `--json` `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
+| `of hostnames rm` (destructive) | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of hyperdrive create` | `--no-caching` `--origin <value>` `--profile <value>` `--user <value>` | exempt: `write-command-pending` |
+| `of hyperdrive credential` | `--profile <value>` `--user <value>` | exempt: `write-command-pending` |
+| `of hyperdrive delete` (destructive) | `--profile <value>` `--yes` | exempt: `write-command-pending` |
+| `of hyperdrive get` | `--json` `--profile <value>` | `--json` |
+| `of hyperdrive list` | `--json` `--profile <value>` | `--json` |
+| `of init` | `--cell <value>` `--container-egress-interceptor-image <value>` `--control-listen <value>` `--dev-allow-same-device-durability` `--enable-containers` `--facade-dist <value>` `--ingress-listen <value>` `--metrics-listen <value>` `--mode <capnp\|stub>` `--of-sql-addr <value>` `--of-sql-listen <value>` `--of-sql-metrics-listen <value>` `--provider-metrics-listen <value>` `--reconfigure` `--root <value>` `--tenant <value>` `--workerd <value>` | exempt: `write-command-pending` |
+| `of k2 ack` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` | exempt: `write-command-pending` |
+| `of k2 config` | `--json` `--profile <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
+| `of k2 configure` | `--profile <value>` `--retention-seconds <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of k2 consume` | `--max-records <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` | exempt: `write-command-pending` |
+| `of k2 create` | `--profile <value>` | exempt: `write-command-pending` |
+| `of k2 delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of k2 extend` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` | exempt: `write-command-pending` |
+| `of k2 get` | `--json` `--profile <value>` | `--json` |
+| `of k2 list` | `--json` `--profile <value>` | `--json` |
+| `of k2 nack` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` | exempt: `write-command-pending` |
+| `of k2 subscribe` | `--profile <value>` `--start-at <earliest\|latest>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of k2 subscriptions` | `--json` `--profile <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
+| `of k2 unsubscribe` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of key` | `--json` `--root <value>` | `--json` |
+| `of kv bulk delete` (destructive) | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of kv bulk put` | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of kv key delete` (destructive) | `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of kv key get` | `--json` `--namespace <value>` `--namespace-id <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
+| `of kv key list` | `--cursor <value>` `--json` `--limit <value>` `--namespace <value>` `--namespace-id <value>` `--prefix <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
+| `of kv key put` | `--expiration <value>` `--expiration-ttl <value>` `--metadata <value>` `--namespace <value>` `--namespace-id <value>` `--path <value>` `--profile <value>` `--ttl <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of kv namespace create` | `--profile <value>` | exempt: `write-command-pending` |
+| `of kv namespace delete` (destructive) | `--profile <value>` `--yes` | exempt: `write-command-pending` |
+| `of kv namespace list` | `--json` `--profile <value>` | `--json` |
+| `of login` | `--browser` `--cell <value>` `--console-url <value>` `--profile <value>` `--site <value>` `--team <value>` `--token-file <value>` `--url <value>` | exempt: `interactive` |
+| `of logout` | `--profile <value>` | exempt: `write-command-pending` |
+| `of logs` | `--follow` `--json` `--level <value>` `--limit <value>` (default: `100`) `--name <value>` `--profile <value>` `--root <value>` `--since <value>` `--worker <value>` | `--json` |
+| `of metrics` | `--root <value>` | exempt: `payload-output` |
+| `of pg create` | `--endpoint <value>` `--profile <value>` `--read-only` `--tenant-slug <value>` | exempt: `write-command-pending` |
+| `of pg credential` | `--profile <value>` | exempt: `write-command-pending` |
+| `of pg delete` (destructive) | `--profile <value>` `--yes` | exempt: `write-command-pending` |
+| `of pg get` | `--json` `--profile <value>` | `--json` |
+| `of pg list` | `--json` `--profile <value>` | `--json` |
+| `of pg update` | `--endpoint <value>` `--profile <value>` `--read-only` `--read-write` `--tenant-slug <value>` | exempt: `write-command-pending` |
+| `of probe` | `--dir-sockets <value>` `--file <value>` `--json` `--url <value>` | `--json` |
+| `of profiles` | `--json` | `--json` |
+| `of promote` | `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of queue-metrics` | `--json` `--queue-id <value>` `--queue-name <value>` `--root <value>` `--tenant <value>` | `--json` |
+| `of queues ack` | `--file <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of queues consumer http add` | `--dead-letter-queue <value>` `--max-retries <value>` (default: `3`) `--message-retries <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of queues consumer http remove` | `--profile <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of queues create` | `--delivery-delay-seconds <value>` `--delivery-delay-secs <value>` `--profile <value>` | exempt: `write-command-pending` |
+| `of queues delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of queues list` | `--json` `--profile <value>` | `--json` |
+| `of queues pull` | `--batch-size <value>` (default: `5`) `--profile <value>` `--visibility-timeout-ms <value>` (default: `30000`) `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of queues send` | `--content-type <text\|json\|bytes>` (default: `text`) `--delay-secs <value>` `--file <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of queues stats` | `--json` `--profile <value>` | `--json` |
+| `of queues update` | `--delivery-delay-seconds <value>` `--delivery-delay-secs <value>` `--profile <value>` | exempt: `write-command-pending` |
+| `of r2 bucket create` | `--profile <value>` | exempt: `write-command-pending` |
+| `of r2 bucket delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of r2 bucket list` | `--json` `--profile <value>` | `--json` |
+| `of r2 object delete` (destructive) | `--bucket <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of r2 object get` | `--bucket <value>` `--file <value>` `--json` `--output <value>` `--pipe` `--profile <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
+| `of r2 object head` | `--bucket <value>` `--json` `--profile <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
+| `of r2 object list` | `--bucket <value>` `--cursor <value>` `--delimiter <value>` `--json` `--limit <value>` `--prefix <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
+| `of r2 object put` | `--bucket <value>` `--content-type <value>` `--file <value>` `--metadata <value>` `--pipe` `--profile <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
+| `of renew` | `--root <value>` | exempt: `write-command-pending` |
+| `of rollback` | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of secret bulk` | `--format <json\|dotenv>` `--name <value>` `--profile <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of secret ls` | `--json` `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
+| `of secret put` | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of secret rm` (destructive) | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of secrets-store delete` (destructive) | `--profile <value>` `--yes` | exempt: `write-command-pending` |
+| `of secrets-store list` | `--json` `--profile <value>` | `--json` |
+| `of secrets-store publish` | `--profile <value>` | exempt: `write-command-pending` |
+| `of secrets-store put` | `--profile <value>` | exempt: `write-command-pending` |
+| `of serve` | `--mgmt-tcp-listen <value>` `--mgmt-tcp-token-file <value>` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--supervise` | exempt: `long-running` |
+| `of status` | `--json` `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
+| `of tail` | `--format <json\|pretty>` `--level <value>` `--profile <value>` `--search <value>` `--status <value>` | exempt: `streaming-output` |
+| `of upgrade` | `--check` `--force` | exempt: `write-command-pending` |
+| `of vectorize create` | `--dimensions <value>` `--metric <cosine\|euclidean\|dot-product>` `--profile <value>` | exempt: `write-command-pending` |
+| `of vectorize delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
+| `of vectorize list` | `--json` `--profile <value>` | `--json` |
+| `of versions` | `--json` `--root <value>` | `--json` |
+| `of versions list` | `--json` `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
+| `of versions prune` (destructive) | `--dry-run` `--max-age-days <value>` `--max-count <value>` `--root <value>` `--yes` | exempt: `write-command-pending` |
+| `of versions retention` | `--auto` `--max-age-days <value>` `--max-count <value>` `--no-auto` `--root <value>` | exempt: `write-command-pending` |
+| `of versions share` | `--root <value>` `--ttl-seconds <value>` (default: `86400`) `--worker <value>` | exempt: `write-command-pending` |
+| `of wfop` | `--action <value>` `--event-type <value>` `--instance <value>` `--op <value>` `--params <value>` `--payload <value>` `--profile <value>` `--root <value>` `--tenant <value>` `--worker <value>` `--workflow <value>` | exempt: `write-command-pending` |
+| `of whoami` | `--json` `--profile <value>` | `--json` |
+| `of worker-id` | `--json` `--root <value>` | `--json` |
+| `of workflows` | `--json` `--root <value>` | `--json` |
+| `of workflows delete` (destructive) | `--profile <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of workflows instances` | `--json` `--profile <value>` | `--json` |
+| `of workflows list` | `--json` `--profile <value>` `--worker <value>` | `--json` |
+| `of workflows stats` | `--json` `--profile <value>` `--worker <value>` | `--json` |
+| `of workflows upsert` | `--binding <value>` `--class-name <value>` `--limits-steps <value>` `--profile <value>` `--script-name <value>` `--worker <value>` | exempt: `write-command-pending` |
 <!-- END OF CLI CATALOG -->
 
 ## Control-plane login and profiles
@@ -250,7 +300,8 @@ never cross a network boundary in plaintext. Three ways to authenticate:
 
   The key plaintext is returned once, at creation.
 - **`--token-file <path>`** or piped **stdin** for non-interactive use.
-  Token files must be mode `0600`.
+  Token files must be regular files owned by the effective user with mode
+  `0600`; a symlink leaf is rejected.
 - **`of login --browser`** opens the console approval page (loopback +
   PKCE, like `wrangler login`). Approval mints a revocable `ofk_` key
   with `*` scope and a 90-day expiry; the CLI never sees the master
@@ -314,7 +365,7 @@ this order:
 | Field | Explicit override | Profile default |
 | --- | --- | --- |
 | Plane API origin | `--site <url>` | `url` |
-| Bearer credential | `--token-file <path>` (mode `0600`) | `token` |
+| Bearer credential | `--token-file <path>` (same token-file rules as login) | `token` |
 | Cell | `--cell <id>` | `cellId` |
 | Team | `--team <id>` | `teamId` |
 
@@ -348,9 +399,10 @@ Deploy authentication and authorization errors are distinct:
   check the site/network before retrying.
 
 Credential values are never printed in these errors. Plane token files
-use the plane token format (32-256 printable ASCII characters); the
-64-hex token rule applies only to the standalone `--url` management
-endpoint.
+use the plane token format (32-256 printable ASCII characters). The file
+type, ownership, mode and symlink rules are the same for both token
+kinds; the 64-hex token rule applies only to the standalone `--url`
+management endpoint.
 
 Control-plane `status --worker` returns the plane worker detail document, including worker metadata, active version, versions, vars keys/values, secret keys, and hostnames. Secret values are never included.
 

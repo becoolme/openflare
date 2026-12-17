@@ -156,6 +156,40 @@ pub enum LaunchError {
     /// OS-level spawn/pipe/fd failure.
     #[error("spawn failed: {0}")]
     Io(#[source] io::Error),
+    /// A configured and successfully initialized cgroup could not
+    /// prepare or receive this generation.
+    #[error("cgroup placement failed: {0}")]
+    Cgroup(#[source] crate::cgroup::CgroupError),
+}
+
+/// Removes a prepared cgroup leaf when the launch future is dropped
+/// before the child is spawned and the leaf is registered. The spawn
+/// request can outlive a cancelled `launch` future, so cleanup cannot
+/// rely on the normal post-spawn path alone.
+struct PendingCgroupLeaf {
+    cgroup: Arc<crate::cgroup::CgroupRuntime>,
+    leaf: Option<crate::cgroup::CgroupLeaf>,
+}
+
+impl PendingCgroupLeaf {
+    fn new(cgroup: Arc<crate::cgroup::CgroupRuntime>, leaf: crate::cgroup::CgroupLeaf) -> Self {
+        Self {
+            cgroup,
+            leaf: Some(leaf),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.leaf = None;
+    }
+}
+
+impl Drop for PendingCgroupLeaf {
+    fn drop(&mut self) {
+        if let Some(leaf) = self.leaf.take() {
+            self.cgroup.remove_leaf_now(&leaf);
+        }
+    }
 }
 
 /// Spawn-side launcher abstraction.
@@ -170,9 +204,21 @@ pub trait WorkerdLauncher: Send + Sync {
 /// The same code path launches `of-stub-workerd` in tests — the binary
 /// is a spec input, so no stub-specific branch exists here.
 #[derive(Debug, Default)]
-pub struct ProcessWorkerdLauncher;
+pub struct ProcessWorkerdLauncher {
+    /// Initialized delegated cgroup root. `None` is the default and
+    /// also the documented degradation when the host has no delegated
+    /// cgroup v2 subtree.
+    cgroup: Option<Arc<crate::cgroup::CgroupRuntime>>,
+}
 
 impl ProcessWorkerdLauncher {
+    /// Launcher with optional cgroup placement. Initialization is
+    /// deliberately outside this type so a delegation failure can be
+    /// logged once at startup and degrade to `None`.
+    pub fn with_cgroup(cgroup: Option<Arc<crate::cgroup::CgroupRuntime>>) -> Self {
+        Self { cgroup }
+    }
+
     /// Fixed positional/flag arguments. `serve <config> --control-fd=3`
     /// first, then `--external-addr`, then caller extras. Secrets are
     /// impossible here by construction — nothing in argv is derived from
@@ -251,12 +297,42 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                 Ok(())
             });
         }
+        // T13/M2 fail closed: applying a uid/gid identity requires
+        // euid 0 (setgroups/setgid/setuid). If isolation is demanded
+        // and we cannot apply it, refuse the launch rather than run
+        // the tenant with host privileges.
+        of_config::isolation::ensure_can_apply(spec.isolation).map_err(LaunchError::Spec)?;
+        // With an initialized delegated cgroup, prepare this
+        // generation's leaf before fork so the kernel object and its
+        // limits exist before the process can start. Delegation itself
+        // was probed once at startup; a leaf failure here is not a
+        // silent degrade — it means the configured boundary is broken.
+        let cgroup_leaf = match &self.cgroup {
+            Some(cgroup) => Some(
+                cgroup
+                    .prepare_leaf(&spec.tenant_id, spec.generation)
+                    .map_err(LaunchError::Cgroup)?,
+            ),
+            None => None,
+        };
+        // Attach in the child before the credential drop: cgroup.procs
+        // is normally writable only with the launcher's credentials.
+        // The hook itself uses raw libc calls suitable for pre-exec.
+        if let Some(leaf) = &cgroup_leaf {
+            crate::cgroup::attach_pre_exec(&mut std_cmd, leaf);
+        }
+        let mut pending_leaf = match (&self.cgroup, &cgroup_leaf) {
+            (Some(cgroup), Some(leaf)) => {
+                Some(PendingCgroupLeaf::new(Arc::clone(cgroup), leaf.clone()))
+            }
+            _ => None,
+        };
         // T13/M2: the child environment is cleared and populated only
         // from `spec.base_env` + `spec.env`; with a `TenantIsolation`
         // the child drops privileges (setgroups → setgid → setuid),
         // and always gets RLIMIT_CORE=0 + no_new_privs + dumpable=0.
         // The shared helper is the single definition of that isolation.
-        of_config::isolation::apply(
+        of_config::isolation::apply_with_rlimits(
             &mut std_cmd,
             spec.isolation,
             spec.base_env
@@ -270,6 +346,7 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                         .iter()
                         .map(|(name, value)| (name.as_str(), value.expose())),
                 ),
+            spec.limits.rlimits,
         );
         // T34f2/R3: captured for the post-prctl reparent race check —
         // if of-host dies between fork and pre_exec, `getppid()`
@@ -314,11 +391,6 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         // frame cannot close it while the spawn is still queued.
         // SAFETY: the fd is a freshly created socketpair end that has not been wrapped or closed; from_raw_fd takes sole ownership, so it closes exactly once.
         let child_owned = unsafe { OwnedFd::from_raw_fd(child_end.into_raw_fd()) };
-        // T13/M2 fail closed: applying a uid/gid identity requires
-        // euid 0 (setgroups/setgid/setuid). If isolation is demanded
-        // and we cannot apply it, refuse the launch rather than run
-        // the tenant with host privileges.
-        of_config::isolation::ensure_can_apply(spec.isolation).map_err(LaunchError::Spec)?;
         // T34f2/R3: spawn on the resident spawner thread — see
         // spawn_on_resident_thread for why `Command::spawn` may not
         // run on an arbitrary tokio worker (pdeathsig's parent thread
@@ -326,11 +398,27 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         // Handle is entered inside the thread so tokio's SIGCHLD/
         // orphan plumbing still registers on the real driver.
         let mut child =
-            spawn_on_resident_thread(cmd, child_owned, tokio::runtime::Handle::current())
+            match spawn_on_resident_thread(cmd, child_owned, tokio::runtime::Handle::current())
                 .await
-                .map_err(LaunchError::Io)?;
+            {
+                Ok(child) => child,
+                // `pending_leaf` removes the empty leaf on this return
+                // and on cancellation while the spawn request is queued.
+                Err(error) => return Err(LaunchError::Io(error)),
+            };
 
-        let pid = child.id().ok_or(LaunchError::Spec("pid"))?;
+        if let (Some(cgroup), Some(leaf)) = (&self.cgroup, &cgroup_leaf) {
+            cgroup.track_leaf(leaf);
+        }
+        if let Some(pending) = &mut pending_leaf {
+            pending.disarm();
+        }
+        let pid = match child.id() {
+            Some(pid) => pid,
+            // The leaf is registered already; the cleaner removes it
+            // after the child exit is reaped.
+            None => return Err(LaunchError::Spec("pid")),
+        };
         // T34f: pidfile `<workerd_pid> <host_pid>` — the STARTUP
         // reaper only kills a verified workerd whose owning host is
         // dead, so a live instance's generations can never be
@@ -693,6 +781,11 @@ struct SpawnTestGate {
 #[cfg(test)]
 static SPAWN_TEST_GATE: std::sync::Mutex<Option<Arc<SpawnTestGate>>> = std::sync::Mutex::new(None);
 
+/// The gate is process-global and consumed by the next matching spawn.
+/// Tests that install one must not overlap.
+#[cfg(test)]
+static SPAWN_TEST_GATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 impl SpawnTestGate {
     fn install(expected_program: std::path::PathBuf) -> Arc<Self> {
@@ -838,10 +931,16 @@ mod launch_security_tests {
     use super::*;
     use crate::endpoint::WorkerEndpoint;
     use std::collections::BTreeMap;
-    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
+
+    mod write_executable {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-support/write_executable.rs"
+        ));
+    }
 
     struct KillGroupOnDrop(Option<u32>);
     impl Drop for KillGroupOnDrop {
@@ -853,12 +952,7 @@ mod launch_security_tests {
     }
 
     fn write_executable_script(path: &Path, contents: &str) {
-        std::fs::write(path, contents).expect("write script");
-        let mut permissions = std::fs::metadata(path)
-            .expect("script metadata")
-            .permissions();
-        permissions.set_mode(0o755);
-        std::fs::set_permissions(path, permissions).expect("script permissions");
+        write_executable::write_executable_script(path, contents, 0o755);
     }
 
     fn cancellation_spec(dir: &Path) -> TenantLaunchSpec {
@@ -899,6 +993,9 @@ mod launch_security_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelled_queued_launch_keeps_control_fd_and_reaps_child() {
+        let _gate_lock = SPAWN_TEST_GATE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let dir = tempfile::tempdir().expect("tempdir");
         let spec = cancellation_spec(dir.path());
         let gate = SpawnTestGate::install(spec.binary.clone());
@@ -909,7 +1006,7 @@ mod launch_security_tests {
             }
         }
         let _release_on_drop = ReleaseOnDrop(gate.clone());
-        let launcher = ProcessWorkerdLauncher;
+        let launcher = ProcessWorkerdLauncher::default();
         let launch = tokio::spawn(async move { launcher.launch(&spec).await });
 
         let mut entered = false;
@@ -1020,6 +1117,300 @@ mod launch_security_tests {
             reaped,
             "unreceived spawn response must kill leader {leader_pid} and helper {helper_pid}"
         );
+        kill_group_on_drop.0 = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_limit(body: &str, label: &str) -> Option<(u64, u64)> {
+        let line = body.lines().find(|line| line.starts_with(label))?;
+        let rest = line.strip_prefix(label)?;
+        let mut fields = rest.split_whitespace();
+        let soft = fields.next()?.parse().ok()?;
+        let hard = fields.next()?.parse().ok()?;
+        Some((soft, hard))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inherited_hard_is_at_least(label: &str, needed: u64) -> bool {
+        let Ok(body) = std::fs::read_to_string("/proc/self/limits") else {
+            return false;
+        };
+        let Some(line) = body.lines().find(|line| line.starts_with(label)) else {
+            return false;
+        };
+        let mut fields = line
+            .strip_prefix(label)
+            .unwrap_or_default()
+            .split_whitespace();
+        let _soft = fields.next();
+        match fields.next() {
+            Some("unlimited") => true,
+            Some(value) => value.parse::<u64>().is_ok_and(|hard| hard >= needed),
+            None => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_probe_script(path: &Path) {
+        write_executable_script(
+            path,
+            "#!/bin/sh\n\
+             out=\"$OF_LIMIT_PROBE_OUT\"\n\
+             : > \"$out\" || exit 9\n\
+             while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$out\"; done < /proc/self/limits\n\
+             printf '%s\\n' '--cgroup--' >> \"$out\"\n\
+             while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$out\"; done < /proc/self/cgroup\n\
+             printf '%s\\n' '--done--' >> \"$out\"\n\
+             IFS= read -r _ <&3\n",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_probe_output(path: &Path) -> String {
+        for _ in 0..200 {
+            if let Ok(body) = std::fs::read_to_string(path) {
+                if body.contains("--done--") {
+                    return body;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("probe output did not appear at {}", path.display());
+    }
+
+    /// A fake workerd observes the exact configured rlimits in
+    /// `/proc/self/limits`. The spec has no per-tenant identity, so the
+    /// per-uid RLIMIT_NPROC stays inherited from the launcher.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fake_workerd_reports_configured_rlimits() {
+        for (label, needed) in [
+            ("Max open files", 64),
+            ("Max processes", 64),
+            ("Max file size", 1024 * 1024),
+        ] {
+            if !inherited_hard_is_at_least(label, needed) {
+                eprintln!("skipping: inherited hard limit for {label} is below {needed}");
+                return;
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut spec = cancellation_spec(dir.path());
+        let binary = dir.path().join("probe-workerd.sh");
+        write_probe_script(&binary);
+        let output = dir.path().join("probe.out");
+        spec.binary = binary;
+        spec.base_env.insert(
+            "OF_LIMIT_PROBE_OUT".to_string(),
+            output.display().to_string(),
+        );
+        spec.limits.rlimits = of_config::isolation::ProcessRlimits {
+            max_open_files: Some(64),
+            max_processes: Some(64),
+            max_file_size_bytes: Some(1024 * 1024),
+        };
+        let launched = ProcessWorkerdLauncher::default()
+            .launch(&spec)
+            .await
+            .expect("launch probe");
+        let mut kill_group_on_drop = KillGroupOnDrop(Some(launched.pid));
+        let mut child = launched.child;
+
+        let body = wait_probe_output(&output).await;
+        assert_eq!(
+            proc_limit(&body, "Max open files"),
+            Some((64, 64)),
+            "{body}"
+        );
+        let inherited = std::fs::read_to_string("/proc/self/limits").expect("own limits");
+        assert_eq!(
+            proc_limit(&body, "Max processes"),
+            proc_limit(&inherited, "Max processes"),
+            "{body}"
+        );
+        assert_eq!(
+            proc_limit(&body, "Max file size"),
+            Some((1024 * 1024, 1024 * 1024)),
+            "{body}"
+        );
+        terminate_child(&mut child, launched.pid, Duration::from_millis(500)).await;
+        kill_group_on_drop.0 = None;
+    }
+
+    /// Delegated-cgroup acceptance coverage. The environment variable
+    /// must name a dedicated empty cgroup v2 directory whose parent has
+    /// delegated memory/pids/cpu into it. CI and ordinary dev machines
+    /// normally do not hand out such a subtree, so absence of the
+    /// variable skips this environment-dependent integration test.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delegated_cgroup_leaf_contains_fake_workerd() {
+        let Ok(root) = std::env::var("OF_TEST_CGROUP_ROOT") else {
+            eprintln!("skipping: OF_TEST_CGROUP_ROOT is not set");
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let limits = crate::spec::TenantCgroupLimits {
+            memory_max_bytes: Some(64 * 1024 * 1024),
+            pids_max: Some(64),
+            cpu_quota_us: Some(50_000),
+            cpu_period_us: 100_000,
+        };
+        let runtime = crate::cgroup::CgroupRuntime::initialize(&root, limits)
+            .expect("OF_TEST_CGROUP_ROOT must be a delegated cgroup v2 root");
+        let launcher = ProcessWorkerdLauncher::with_cgroup(Some(runtime.clone()));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut spec = cancellation_spec(dir.path());
+        let binary = dir.path().join("probe-workerd.sh");
+        write_probe_script(&binary);
+        let output = dir.path().join("probe.out");
+        spec.binary = binary;
+        spec.tenant_id = "cgroup-probe".to_string();
+        spec.generation = 77;
+        spec.base_env.insert(
+            "OF_LIMIT_PROBE_OUT".to_string(),
+            output.display().to_string(),
+        );
+        let launched = launcher.launch(&spec).await.expect("launch cgroup probe");
+        let mut kill_group_on_drop = KillGroupOnDrop(Some(launched.pid));
+        let mut child = launched.child;
+
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"cgroup-probe"));
+        let prefix = format!("of-{}-g77-", &digest[..16]);
+        let leaf = std::fs::read_dir(&root)
+            .expect("read cgroup root")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .expect("generation leaf exists");
+        let body = wait_probe_output(&output).await;
+        let leaf_name = leaf.file_name().expect("leaf name").to_string_lossy();
+        assert!(
+            body.lines()
+                .any(|line| line.starts_with("0::/") && line.contains(leaf_name.as_ref())),
+            "child must run in the generation leaf {leaf_name}: {body}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.max"))
+                .expect("memory.max")
+                .trim(),
+            (64 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("pids.max"))
+                .expect("pids.max")
+                .trim(),
+            "64"
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("cpu.max"))
+                .expect("cpu.max")
+                .trim(),
+            "50000 100000"
+        );
+
+        terminate_child(&mut child, launched.pid, Duration::from_millis(500)).await;
+        let mut removed = false;
+        for _ in 0..100 {
+            if !leaf.exists() {
+                removed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(removed, "empty generation leaf must be cleaned up");
+        kill_group_on_drop.0 = None;
+
+        // A cancelled launch drops its future while the spawn request is
+        // still queued. The prepared leaf must not survive that path.
+        let _gate_lock = SPAWN_TEST_GATE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let cancelled_dir = tempfile::tempdir().expect("tempdir");
+        let mut cancelled_spec = cancellation_spec(cancelled_dir.path());
+        let cancelled_binary = cancelled_dir.path().join("cancelled-probe.sh");
+        write_executable_script(&cancelled_binary, "#!/bin/sh\nexec /bin/sleep 3600\n");
+        cancelled_spec.binary = cancelled_binary.clone();
+        cancelled_spec.tenant_id = "cgroup-cancelled".to_string();
+        cancelled_spec.generation = 78;
+        let gate = SpawnTestGate::install(cancelled_binary);
+        struct ReleaseOnDrop(Arc<SpawnTestGate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _release_on_drop = ReleaseOnDrop(gate.clone());
+        let launcher = ProcessWorkerdLauncher::with_cgroup(Some(runtime));
+        let launch = tokio::spawn(async move { launcher.launch(&cancelled_spec).await });
+        let mut entered = false;
+        for _ in 0..1000 {
+            if gate.snapshot().entered {
+                entered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            entered,
+            "spawner did not receive the cancelled cgroup launch"
+        );
+        launch.abort();
+        assert!(
+            launch.await.is_err(),
+            "the queued cgroup launch must be cancelled"
+        );
+        gate.release();
+        let mut finished = false;
+        for _ in 0..1000 {
+            if gate.snapshot().finished {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            finished,
+            "spawner did not finish the cancelled cgroup launch"
+        );
+        let state = gate.snapshot();
+        let mut kill_group_on_drop = KillGroupOnDrop(state.child_pid);
+        if let Some(pid) = state.child_pid {
+            for _ in 0..1000 {
+                if !pid_alive(pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !pid_alive(pid),
+                "cancelled cgroup child {pid} must be reaped"
+            );
+        }
+        let cancelled_digest =
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"cgroup-cancelled"));
+        let cancelled_prefix = format!("of-{}-g78-", &cancelled_digest[..16]);
+        let mut cleaned = false;
+        for _ in 0..100 {
+            let present = std::fs::read_dir(&root)
+                .expect("read cgroup root")
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .any(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(&cancelled_prefix))
+                });
+            if !present {
+                cleaned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(cleaned, "a cancelled launch must not leak its cgroup leaf");
         kill_group_on_drop.0 = None;
     }
 

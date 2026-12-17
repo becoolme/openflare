@@ -19,6 +19,9 @@ use std::fmt;
 use std::io::Read;
 use std::path::Path;
 
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
+
 /// Hard upper bound on the file size.
 pub const SECRET_MAX_BYTES: u64 = 4096;
 /// Minimum length for HMAC key material.
@@ -108,15 +111,20 @@ impl From<SecretError> for std::io::Error {
 }
 
 /// Validated secret bytes. `Debug` is redacted; there is no `Display`.
-#[derive(Clone, PartialEq, Eq)]
+///
+/// The buffer is overwritten with zeros (using `zeroize`) on drop.
+/// `Clone` makes a second copy that is also zeroized when it drops;
+/// `PartialEq` compares in constant time.
 pub struct ServiceSecret(Vec<u8>);
 
 impl ServiceSecret {
     pub fn as_bytes(&self) -> &[u8] {
         &self.0
     }
-    pub fn into_bytes(self) -> Vec<u8> {
-        self.0
+    /// Move the secret bytes into a buffer that zeroizes on drop. The
+    /// original allocation is moved, not copied.
+    pub fn into_bytes(mut self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(std::mem::take(&mut self.0))
     }
     pub fn len(&self) -> usize {
         self.0.len()
@@ -126,10 +134,53 @@ impl ServiceSecret {
     }
 }
 
+impl Clone for ServiceSecret {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl PartialEq for ServiceSecret {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.as_slice().ct_eq(other.0.as_slice()).into()
+    }
+}
+
+impl Eq for ServiceSecret {}
+
+// Test-only observation point: records whether the buffer was all zero
+// right after `Drop` wiped it, while the allocation is still live.
+#[cfg(test)]
+thread_local! {
+    static DROP_WAS_ZEROED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+impl Drop for ServiceSecret {
+    fn drop(&mut self) {
+        self.0.zeroize();
+        #[cfg(test)]
+        DROP_WAS_ZEROED.with(|observed| {
+            observed.set(Some(self.0.iter().all(|byte| *byte == 0)));
+        });
+    }
+}
+
 impl fmt::Debug for ServiceSecret {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("ServiceSecret(<redacted>)")
     }
+}
+
+fn contains_ascii_case_insensitive(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|window| {
+        window
+            .iter()
+            .zip(needle)
+            .all(|(left, right)| left.eq_ignore_ascii_case(right))
+    })
 }
 
 /// Validate raw secret text (file body or env var value) and return the
@@ -157,8 +208,10 @@ pub fn parse_service_secret(
     // Credentials are dictated by the remote (any real access key id is
     // fine); placeholder/low-entropy checks apply to HMAC key material.
     if purpose == SecretPurpose::ServiceHmac {
-        let lower = String::from_utf8_lossy(body).to_ascii_lowercase();
-        if PLACEHOLDER_MARKERS.iter().any(|m| lower.contains(m)) {
+        if PLACEHOLDER_MARKERS
+            .iter()
+            .any(|marker| contains_ascii_case_insensitive(body, marker.as_bytes()))
+        {
             return Err(SecretError::Placeholder);
         }
         if body.iter().all(|b| *b == body[0]) {
@@ -191,7 +244,7 @@ pub fn load_service_secret(
     if meta.len() > SECRET_MAX_BYTES {
         return Err(SecretError::TooLarge);
     }
-    let mut raw = Vec::with_capacity(meta.len() as usize);
+    let mut raw = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
     // Bounded read: never pull more than limit+1 bytes even if the file grew.
     file.take(SECRET_MAX_BYTES + 1)
         .read_to_end(&mut raw)
@@ -313,5 +366,27 @@ mod tests {
         let e = parse_service_secret(format!("{GOOD}\n").as_bytes(), SecretPurpose::ServiceHmac)
             .unwrap();
         assert_eq!(f, e);
+    }
+
+    #[test]
+    fn drop_zeroizes_secret_and_clones() {
+        let secret = parse_service_secret(GOOD.as_bytes(), SecretPurpose::ServiceHmac).unwrap();
+        let cloned = secret.clone();
+        assert_eq!(secret, cloned);
+
+        DROP_WAS_ZEROED.with(|observed| observed.set(None));
+        drop(cloned);
+        assert_eq!(DROP_WAS_ZEROED.with(|observed| observed.get()), Some(true));
+
+        DROP_WAS_ZEROED.with(|observed| observed.set(None));
+        drop(secret);
+        assert_eq!(DROP_WAS_ZEROED.with(|observed| observed.get()), Some(true));
+    }
+
+    #[test]
+    fn into_bytes_returns_zeroizing_buffer() {
+        let secret = parse_service_secret(GOOD.as_bytes(), SecretPurpose::ServiceHmac).unwrap();
+        let bytes: Zeroizing<Vec<u8>> = secret.into_bytes();
+        assert_eq!(bytes.as_slice(), GOOD.as_bytes());
     }
 }

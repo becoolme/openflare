@@ -1098,7 +1098,7 @@ async fn isolation_launch_requires_root() {
         uid: 60_001,
         gid: 60_001,
     });
-    let launcher = of_host::launch::ProcessWorkerdLauncher;
+    let launcher = of_host::launch::ProcessWorkerdLauncher::default();
     match of_host::launch::WorkerdLauncher::launch(&launcher, &spec).await {
         Err(e) => assert!(format!("{e}").contains("euid 0"), "{e}"),
         Ok(_) => panic!("isolation launch must fail closed on non-root host"),

@@ -59,7 +59,7 @@ pub fn resolve_config_path(args: &[String]) -> Result<Option<PathBuf>, String> {
 /// one trailing newline stripped, no internal whitespace, ≥32 bytes, no
 /// placeholder/uniform values. Byte-identical to what of-sql and
 /// cell-controller derive from the same file.
-pub fn load_cursor_secret(path: &std::path::Path) -> io::Result<Vec<u8>> {
+pub fn load_cursor_secret(path: &std::path::Path) -> io::Result<of_securefs::Zeroizing<Vec<u8>>> {
     Ok(
         of_securefs::load_service_secret(path, of_securefs::SecretPurpose::ServiceHmac)?
             .into_bytes(),
@@ -68,7 +68,7 @@ pub fn load_cursor_secret(path: &std::path::Path) -> io::Result<Vec<u8>> {
 
 /// Same validation for a secret delivered through an environment
 /// variable (platform mode).
-pub fn parse_cursor_secret_env(value: &str) -> io::Result<Vec<u8>> {
+pub fn parse_cursor_secret_env(value: &str) -> io::Result<of_securefs::Zeroizing<Vec<u8>>> {
     Ok(of_securefs::parse_service_secret(
         value.as_bytes(),
         of_securefs::SecretPurpose::ServiceHmac,

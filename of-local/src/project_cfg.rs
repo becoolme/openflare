@@ -5513,6 +5513,14 @@ mod tests {
     use super::*;
     use std::fs;
 
+    mod write_executable {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-support/write_executable.rs"
+        ));
+    }
+    use write_executable::write_executable_script;
+
     #[test]
     fn config_sandbox_defaults_to_node_and_parses_cli_values() {
         assert_eq!(ConfigSandbox::default(), ConfigSandbox::Node);
@@ -6477,7 +6485,6 @@ console.log("after the payload");
 
     #[cfg(unix)]
     fn fake_node_project(version: &str) -> (tempfile::TempDir, EnvVarGuard, EnvVarGuard) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("src.js"), "export default {}").unwrap();
         fs::write(
@@ -6486,16 +6493,13 @@ console.log("after the payload");
         )
         .unwrap();
         let node = dir.path().join("fake-node");
-        fs::write(
+        write_executable_script(
             &node,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo {version}\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > node-args\nprintf '%s\\n' '{{\"raw\":{{\"name\":\"fake\",\"main\":\"src.js\",\"compatibility_date\":\"2025-01-01\",\"no_bundle\":true}}}}'\n"
             ),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&node).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&node, perms).unwrap();
+            0o755,
+        );
         let loader_guard = EnvVarGuard::remove(WRANGLER_CONFIG_LOADER_ENV);
         let guard = EnvVarGuard::set(CF_NODE_ENV, node.to_str().unwrap());
         (dir, loader_guard, guard)
@@ -6551,7 +6555,6 @@ console.log("after the payload");
     #[cfg(unix)]
     #[test]
     fn wrangler_config_node_probe_uses_the_project_working_directory() {
-        use std::os::unix::fs::PermissionsExt;
         let _lock = cf_env_lock();
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("src.js"), "export default {}").unwrap();
@@ -6564,7 +6567,7 @@ export default cfg;
         )
         .unwrap();
         let node = dir.path().join("cwd-shim-node");
-        fs::write(
+        write_executable_script(
             &node,
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -6577,11 +6580,8 @@ if [ "$1" = "--version" ]; then
 fi
 printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"2025-01-01","no_bundle":true}}'
 "#,
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&node).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&node, perms).unwrap();
+            0o755,
+        );
         let _loader = EnvVarGuard::remove(WRANGLER_CONFIG_LOADER_ENV);
         let _node = EnvVarGuard::set(CF_NODE_ENV, node.to_str().unwrap());
 

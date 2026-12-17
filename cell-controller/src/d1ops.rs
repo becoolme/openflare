@@ -19,6 +19,7 @@
 //! - **one-shot**: each op executes each statement once per pull;
 //!   MIGRATIONS_APPLY stops at the first failing statement.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -1381,7 +1382,7 @@ fn migration_failed(op: &D1Op, name: &str, applied: &[String], error: &str) -> D
 pub struct HttpD1OpsSource {
     http: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl std::fmt::Debug for HttpD1OpsSource {
@@ -1396,7 +1397,7 @@ impl HttpD1OpsSource {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -1410,7 +1411,7 @@ impl HttpD1OpsSource {
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
-            token,
+            token: token.into_token_provider(),
         })
     }
 
@@ -1422,7 +1423,7 @@ impl HttpD1OpsSource {
         let resp = self
             .http
             .get(&self.url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .query(&[("limit", limit.to_string())])
             .send()
             .await
@@ -1447,14 +1448,14 @@ impl HttpD1OpsSource {
 pub struct HttpD1OpsAckSink {
     http: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl HttpD1OpsAckSink {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -1468,7 +1469,7 @@ impl HttpD1OpsAckSink {
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
-            token,
+            token: token.into_token_provider(),
         })
     }
 
@@ -1480,7 +1481,7 @@ impl HttpD1OpsAckSink {
         let resp = self
             .http
             .post(&self.url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .header("content-type", "application/json")
             .body(body)
             .send()
@@ -3217,10 +3218,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t".into(), Duration::from_secs(2)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t".into(), Duration::from_secs(2)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
         let mut executed = crate::execset::ExecutedSet::memory();
         for (i, id) in ids.iter().enumerate() {
             executed.record(
@@ -3435,10 +3434,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t".into(), Duration::from_secs(2)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t".into(), Duration::from_secs(2)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
         let journal_path = dir.path().join("d1-executed.json");
 
         // Tick 1 — execute once, journal, ack.
@@ -3514,10 +3511,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t".into(), Duration::from_secs(2)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t".into(), Duration::from_secs(2)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
         let mut seen = SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
         // Pre-block the pulled op itself (per-op keying — W4-r3):
@@ -3686,10 +3681,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t".into(), Duration::from_secs(5)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t".into(), Duration::from_secs(5)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
         let mut seen = SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
         let guard = D1OrderGuard::default();
@@ -3790,10 +3783,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t".into(), Duration::from_secs(5)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t".into(), Duration::from_secs(5)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
         let mut seen = SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
         let guard = D1OrderGuard::default();
@@ -3857,20 +3848,12 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src = crate::wfops::HttpCellOpsSource::new(
-            &base,
-            "cell-1",
-            "t".into(),
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        let sink = crate::wfops::HttpCellOpsAckSink::new(
-            &base,
-            "cell-1",
-            "t".into(),
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        let src =
+            crate::wfops::HttpCellOpsSource::new(&base, "cell-1", "t", Duration::from_secs(5))
+                .unwrap();
+        let sink =
+            crate::wfops::HttpCellOpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(5))
+                .unwrap();
         let mut seen = SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
         let guard = D1OrderGuard::default();
@@ -3992,7 +3975,7 @@ mod tests {
         let src = HttpD1OpsSource::new(
             &format!("http://127.0.0.1:{port}"),
             "cell-1",
-            "t".into(),
+            "t",
             Duration::from_secs(15),
         )
         .unwrap();
@@ -4040,20 +4023,12 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src = crate::wfops::HttpCellOpsSource::new(
-            &base,
-            "cell-1",
-            "t".into(),
-            Duration::from_secs(2),
-        )
-        .unwrap();
-        let sink = crate::wfops::HttpCellOpsAckSink::new(
-            &base,
-            "cell-1",
-            "t".into(),
-            Duration::from_secs(2),
-        )
-        .unwrap();
+        let src =
+            crate::wfops::HttpCellOpsSource::new(&base, "cell-1", "t", Duration::from_secs(2))
+                .unwrap();
+        let sink =
+            crate::wfops::HttpCellOpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2))
+                .unwrap();
         let mut seen = crate::execset::SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
 
@@ -4207,11 +4182,15 @@ const TRANSFER_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 fn valid_transfer_artifact_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 64
-        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 fn valid_digest_hex(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
 /// Tenant attribution the control plane attested on the cell-op row. It is
@@ -4225,9 +4204,9 @@ fn valid_transfer_tenant(id: &str) -> bool {
         && id != "."
         && id != ".."
         && id.len() <= 128
-        && id.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':')
-        })
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
 }
 
 fn transfer_op_tenant(op: &D1Op) -> Result<String, String> {
@@ -4313,7 +4292,7 @@ async fn stream_response_to_file(
 pub struct D1TransferPlane {
     base_url: String,
     cell_id: String,
-    token: String,
+    token: SharedTokenProvider,
     http: reqwest::Client,
 }
 
@@ -4321,7 +4300,7 @@ impl D1TransferPlane {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         reqwest::Url::parse(base_url).map_err(|e| format!("d1 transfer base: {e}"))?;
@@ -4344,7 +4323,7 @@ impl D1TransferPlane {
         Ok(Self {
             base_url: base_url.trim_end_matches('/').to_string(),
             cell_id: cell_id.to_string(),
-            token,
+            token: token.into_token_provider(),
             http,
         })
     }
@@ -4370,7 +4349,7 @@ impl D1TransferPlane {
         let resp = self
             .http
             .put(url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .header(TRANSFER_SHA256_HEADER, sha256)
             .header(TRANSFER_BYTES_HEADER, bytes.to_string())
@@ -4404,7 +4383,7 @@ impl D1TransferPlane {
         let resp = self
             .http
             .get(url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .send()
             .await
             .map_err(|e| format!("transfer artifact download transport: {e}"))?;
@@ -4474,11 +4453,7 @@ impl D1OpsExecutor {
 
     /// Poll a transfer job until terminal, bounded exactly like the
     /// time-travel restore poll: the op's own dispatch deadline, capped.
-    async fn transfer_poll(
-        &self,
-        op: &D1Op,
-        poll_path: &str,
-    ) -> Result<serde_json::Value, String> {
+    async fn transfer_poll(&self, op: &D1Op, poll_path: &str) -> Result<serde_json::Value, String> {
         let cap = std::time::Instant::now() + std::time::Duration::from_secs(20 * 60);
         let deadline = op
             .expires_at
@@ -4555,9 +4530,10 @@ impl D1OpsExecutor {
             if list.is_empty() || list.len() > 256 {
                 return Err("export tables must be 1-256 entries".into());
             }
-            if list.iter().any(|t| {
-                t.as_str().map_or(true, |s| s.is_empty() || s.len() > 256)
-            }) {
+            if list
+                .iter()
+                .any(|t| t.as_str().map_or(true, |s| s.is_empty() || s.len() > 256))
+            {
                 return Err("export table names must be strings of 1-256 bytes".into());
             }
             body["tables"] = tables.clone();
@@ -4636,7 +4612,9 @@ impl D1OpsExecutor {
         }
         // Bytes to the plane BEFORE the ack — the ack only carries the
         // digest-checked reference (the plane verifies it independently).
-        plane.upload_export(&op.id, spool.path(), &sha256, bytes).await?;
+        plane
+            .upload_export(&op.id, spool.path(), &sha256, bytes)
+            .await?;
         Ok(serde_json::json!({
             "bytes": bytes,
             "sha256": sha256,
@@ -4765,7 +4743,11 @@ mod temp_spool_security_tests {
     fn temp_spool_uses_private_directory_and_unique_path() {
         let a = TempSpool::create("op-123", "export").unwrap();
         let b = TempSpool::create("op-123", "export").unwrap();
-        assert_ne!(a.path(), b.path(), "spool paths must not be predictable/colliding");
+        assert_ne!(
+            a.path(),
+            b.path(),
+            "spool paths must not be predictable/colliding"
+        );
         let parent = a.path().parent().unwrap();
         assert_ne!(
             parent,

@@ -1007,7 +1007,7 @@ mod tests {
         crate::wfops::HttpCellOpsAckSink::new(
             "http://127.0.0.1:1",
             "cell-1",
-            "t".into(),
+            "t",
             std::time::Duration::from_secs(1),
         )
         .unwrap()

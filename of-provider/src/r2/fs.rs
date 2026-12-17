@@ -2084,7 +2084,9 @@ mod tests {
     #[test]
     fn unknown_multipart_uploads_do_not_allocate_upload_locks() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue667-unknown-upload-lock")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue667-unknown-upload-lock")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2126,7 +2128,9 @@ mod tests {
     #[test]
     fn refused_existing_upload_drops_upload_lock() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue667-expired-upload-lock")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue667-expired-upload-lock")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2157,7 +2161,9 @@ mod tests {
     #[test]
     fn upload_lock_map_is_capped() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue667-upload-lock-cap")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue667-upload-lock-cap")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2203,7 +2209,9 @@ mod tests {
         use crate::r2::wire::R2EtagMatch;
         use crate::r2::R2Provider as _;
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue620-conditional-put-race")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue620-conditional-put-race")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2343,7 +2351,9 @@ mod tests {
     #[test]
     fn object_lock_map_is_capped_and_drains_when_idle() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue620-object-lock-cap")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue620-object-lock-cap")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2403,7 +2413,9 @@ mod tests {
     #[test]
     fn create_inline_reap_skips_locked_expired_upload() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-w5r3")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-w5r3")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2463,7 +2475,9 @@ mod tests {
     #[tokio::test]
     async fn purge_drops_idle_tenant_lock_only() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue400-r2lock")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue400-r2lock")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2516,7 +2530,9 @@ mod tests {
     #[test]
     fn purge_waits_for_registered_writer_and_refuses_new_writers() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue593-purge-gate")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue593-purge-gate")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2624,7 +2640,9 @@ mod tests {
     async fn put_and_multipart_writers_are_refused_during_purge() {
         use crate::r2::R2Provider as _;
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue593-purge-put")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue593-purge-put")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2807,7 +2825,9 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn purge_waits_for_writer_in_another_process() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue593-xproc")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue593-xproc")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -2938,7 +2958,9 @@ mod tests {
     async fn delete_and_abort_are_refused_while_purge_lock_held_in_another_process() {
         use crate::r2::R2Provider as _;
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue593-xproc-delete")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue593-xproc-delete")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -3059,7 +3081,9 @@ mod tests {
     #[test]
     fn purge_drain_timeout_releases_gate_without_completion() {
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue908-purge-timeout")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue908-purge-timeout")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -3114,7 +3138,9 @@ mod tests {
     async fn get_rejects_oversized_or_mismatched_object_bodies() {
         use crate::r2::R2Provider as _;
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue904-read-cap")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue904-read-cap")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");
@@ -3177,7 +3203,9 @@ mod tests {
         use crate::r2::wire::R2EtagMatch;
         use crate::r2::R2Provider as _;
         let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../target/tmp-issue605-conditional-get")
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue605-conditional-get")
             .join(uuid::Uuid::now_v7().hyphenated().to_string());
         std::fs::create_dir_all(&base).unwrap();
         let root = base.join("r2");

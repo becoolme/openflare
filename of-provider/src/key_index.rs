@@ -280,10 +280,7 @@ fn backup_path(path: &Path) -> io::Result<PathBuf> {
     let name = path.file_name().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "entry path has no file name")
     })?;
-    Ok(path.with_file_name(format!(
-        ".{}.index-backup",
-        name.to_string_lossy()
-    )))
+    Ok(path.with_file_name(format!(".{}.index-backup", name.to_string_lossy())))
 }
 
 /// Hardlink the current target aside, returning the backup path and
@@ -1219,9 +1216,7 @@ mod tests {
     fn upsert_restores_the_previous_entry_when_the_row_insert_fails() {
         let dir = tempfile::tempdir().unwrap();
         let parse = |_path: &std::path::Path| Ok(None);
-        let mut index = Index::open_with(dir.path(), &parse, None)
-            .unwrap()
-            .unwrap();
+        let mut index = Index::open_with(dir.path(), &parse, None).unwrap().unwrap();
         let target = dir.path().join("entry");
         index
             .upsert_with(b"key", Some(1_000), &target, || {
@@ -1272,9 +1267,7 @@ mod tests {
     fn upsert_removes_a_new_entry_when_the_row_insert_fails() {
         let dir = tempfile::tempdir().unwrap();
         let parse = |_path: &std::path::Path| Ok(None);
-        let mut index = Index::open_with(dir.path(), &parse, None)
-            .unwrap()
-            .unwrap();
+        let mut index = Index::open_with(dir.path(), &parse, None).unwrap().unwrap();
         index
             .conn
             .execute_batch(
@@ -1312,9 +1305,7 @@ mod tests {
     fn upsert_restores_the_previous_entry_when_the_commit_fails() {
         let dir = tempfile::tempdir().unwrap();
         let parse = |_path: &std::path::Path| Ok(None);
-        let mut index = Index::open_with(dir.path(), &parse, None)
-            .unwrap()
-            .unwrap();
+        let mut index = Index::open_with(dir.path(), &parse, None).unwrap().unwrap();
         let target = dir.path().join("entry");
         index
             .upsert_with(b"key", Some(1_000), &target, || {
@@ -1361,9 +1352,7 @@ mod tests {
     fn remove_restores_the_entry_when_the_row_delete_fails() {
         let dir = tempfile::tempdir().unwrap();
         let parse = |_path: &std::path::Path| Ok(None);
-        let mut index = Index::open_with(dir.path(), &parse, None)
-            .unwrap()
-            .unwrap();
+        let mut index = Index::open_with(dir.path(), &parse, None).unwrap().unwrap();
         let target = dir.path().join("entry");
         index
             .upsert_with(b"key", None, &target, || {

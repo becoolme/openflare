@@ -9,6 +9,10 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
+# shellcheck source=./docker-socket-gid.sh
+. "$HERE/docker-socket-gid.sh"
+resolve_docker_socket_gid
+
 PROJECT="of-containers-e2e-$$"
 # The deterministic workerd session is derived from the tenant. Give every
 # e2e invocation its own tenant so concurrent/failed runs cannot adopt or

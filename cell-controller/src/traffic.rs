@@ -34,6 +34,7 @@
 //! - **Fail soft on the request path.** Nothing here touches tenant traffic;
 //!   failures only move counters.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -1061,14 +1062,14 @@ impl TrafficSource for HttpTrafficSource {
 pub struct HttpTrafficSink {
     http: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl HttpTrafficSink {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -1083,7 +1084,7 @@ impl HttpTrafficSink {
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
-            token,
+            token: token.into_token_provider(),
         })
     }
 }
@@ -1095,7 +1096,7 @@ impl TrafficSink for HttpTrafficSink {
         let resp = self
             .http
             .post(&self.url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .header("content-type", "application/json")
             .body(body)
             .send()

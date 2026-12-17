@@ -8,6 +8,10 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
+# shellcheck source=./docker-socket-gid.sh
+. "$HERE/docker-socket-gid.sh"
+resolve_docker_socket_gid
+
 PROJECT="of-private-pull-e2e-$$"
 TENANT="privatepull$$"
 REGISTRY_CONTAINER="$PROJECT-registry"
