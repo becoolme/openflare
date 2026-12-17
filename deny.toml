@@ -1,0 +1,32 @@
+# cargo-deny configuration for the CI "Rust dependency scan" job.
+#
+# The job runs `cargo deny check advisories` against the root workspace and
+# of-bundler (which has its own Cargo.lock). It fails on any RustSec
+# vulnerability advisory that is not listed in `ignore` below.
+#
+# Every ignore must name the dependency path and what upgrade removes it.
+# Remove the entry in the same change that performs that upgrade.
+
+[graph]
+all-features = true
+
+[advisories]
+db-urls = ["https://github.com/rustsec/advisory-db"]
+# Unmaintained crates are reported but do not fail the job: most come in
+# through third-party crates we cannot swap without upstream changes.
+unmaintained = "none"
+yanked = "warn"
+ignore = [
+  # curve25519-dalek 4.x via x25519-dalek 2 via age 0.11 (of-container-agent).
+  # The fixed release is curve25519-dalek 5.1, which needs an age release on
+  # x25519-dalek 3.
+  { id = "RUSTSEC-2026-0620", reason = "pinned by age 0.11; remove when age moves to curve25519-dalek 5.1+" },
+  # libsqlite3-sys 0.38 (bundled SQLite) via rusqlite 0.40. The fix needs
+  # rusqlite 0.41 / libsqlite3-sys 0.39 across of-sql, of-host, of-provider
+  # and cell-controller.
+  { id = "RUSTSEC-2026-0459", reason = "needs the rusqlite 0.41 upgrade; remove with it" },
+  # thrift 0.17 via parquet 56 via datafusion 50 (cell-controller). Our
+  # direct parquet dependency is already on 59; the fix needs datafusion on
+  # parquet 57+.
+  { id = "RUSTSEC-2026-0435", reason = "pinned by datafusion 50; remove with the datafusion upgrade" },
+]
