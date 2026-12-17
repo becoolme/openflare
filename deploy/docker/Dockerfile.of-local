@@ -15,11 +15,9 @@
 #                         (never a silent stub). Compose must not use it.
 # Unknown WORKERD_SOURCE values fail the build (no such stage).
 #
-# Toolchain floor: the main workspace's Cargo.lock declares rust-version
-# 1.89 at most (uuid 1.28.0 and friends), but the `of-bundler` helper's
-# own lock is higher — rolldown 1.3.2 / oxc 0.158 declare 1.97. ONE
-# toolchain builds both trees, so the pin follows the higher floor; CI
-# and release.yml already build with current stable.
+# The standalone image compiles two independent Cargo workspaces.
+# of-bundler locks oxc 0.162, which requires Rust 1.98 or newer.
+# Keep this pin aligned with the other service builders.
 #
 # `of` bundles worker projects by shelling out to the `of-bundler`
 # helper (rolldown, its own cargo workspace). Release binaries embed
@@ -27,7 +25,7 @@
 # it next to `of` in /usr/local/bin, which is the documented resolution
 # order's last step. Nothing at runtime may depend on a host build
 # directory or an OF_BUNDLER override.
-ARG RUST_IMAGE=rust:1.97.0-bookworm@sha256:8fa55b2f3ddf97471ab6a767bfa3f37e6bad0986ba823e75fea57e2a2a5c3073
+ARG RUST_IMAGE=rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85
 ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG WORKERD_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG WORKERD_SOURCE=stub
