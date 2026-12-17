@@ -407,6 +407,12 @@ fn validate_strict_args(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     };
+    // Secret guards must win over generic option errors: they carry the
+    // actionable replacement, and the generic error would echo the token
+    // (`--secret=KEY=value`) back to the terminal.
+    if spec.command == "containers create" {
+        reject_container_create_argv_secret(&args[1..])?;
+    }
     let operands = scan_strict_args(args, spec, path_len)?;
     if let Some(max) = spec.max_positionals {
         if let Some(extra) = operands.get(max) {
@@ -9880,6 +9886,20 @@ mod tests {
 
     #[test]
     fn strict_args_reject_unknown_flags_and_suggest() {
+        for secret in ["--secret", "--secret=TOKEN=strict-leak-check"] {
+            let err = validate_strict_args(&argv(&[
+                "containers",
+                "create",
+                "web",
+                "--image",
+                "nginx",
+                secret,
+                "TOKEN=strict-leak-check",
+            ]))
+            .unwrap_err();
+            assert!(err.contains("must not be passed in argv"), "{err}");
+            assert!(!err.contains("strict-leak-check"), "{err}");
+        }
         let err = validate_strict_args(&argv(&["profiles", "--bogus-flag-xyz"])).unwrap_err();
         assert!(err.contains("--bogus-flag-xyz"), "{err}");
         assert!(err.contains("usage:"), "{err}");
