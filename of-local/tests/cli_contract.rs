@@ -123,6 +123,174 @@ fn catalog_is_a_single_json_document() {
 }
 
 #[test]
+fn catalog_classifies_every_command_for_json_output() {
+    let sandbox = Sandbox::new();
+    let catalog = catalog_json(&sandbox);
+    let commands = catalog["commands"].as_array().expect("commands");
+    let reasons = [
+        "interactive",
+        "long-running",
+        "payload-output",
+        "streaming-output",
+        "write-command-pending",
+    ];
+    let mut json_commands = 0;
+    for command in commands {
+        let name = command["command"].as_str().expect("command name");
+        let has_json = command["flags"]
+            .as_array()
+            .expect("flags")
+            .iter()
+            .any(|flag| flag["name"] == "--json");
+        let exemption = command["jsonExemption"].as_str();
+        assert!(
+            has_json ^ exemption.is_some(),
+            "{name} must declare --json or exactly one jsonExemption (flags={}, exemption={exemption:?})",
+            command["flags"]
+        );
+        if let Some(reason) = exemption {
+            assert!(
+                reasons.contains(&reason),
+                "{name} has unknown exemption {reason}"
+            );
+        } else {
+            json_commands += 1;
+        }
+    }
+    assert!(
+        json_commands >= 60,
+        "the read-only JSON pass unexpectedly shrank to {json_commands} commands"
+    );
+    for name in [
+        "analytics query",
+        "containers logs",
+        "d1 list",
+        "health",
+        "kv key get",
+        "profiles",
+        "probe",
+        "r2 object get",
+        "status",
+        "versions list",
+        "whoami",
+        "workflows instances",
+    ] {
+        let command = commands
+            .iter()
+            .find(|entry| entry["command"] == name)
+            .unwrap_or_else(|| panic!("{name} missing from catalog"));
+        assert!(
+            command["jsonExemption"].is_null(),
+            "{name} should accept --json: {command}"
+        );
+    }
+}
+
+#[test]
+fn json_failures_write_structured_stderr_without_stdout() {
+    let sandbox = Sandbox::new();
+    let out =
+        run_with_isolated_plane_env(&sandbox, &["no-such-command-1167".into(), "--json".into()]);
+    assert!(!out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "failed --json command wrote to stdout: {}",
+        text(&out.stdout)
+    );
+    let error: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("structured error on stderr");
+    assert_eq!(error["error"]["code"], "USAGE", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown command")),
+        "{error}"
+    );
+    assert!(
+        !text(&out.stderr).starts_with("of: "),
+        "plain error prefix leaked into JSON mode"
+    );
+}
+
+#[test]
+fn plane_failures_keep_the_plane_error_code_in_json_mode() {
+    let sandbox = Sandbox::new();
+    let plane = fixed_plane(
+        "403 Forbidden",
+        r#"{"error":{"code":"OF_FORBIDDEN","message":"missing scope d1:read"}}"#,
+    );
+    save_doctor_profile(&sandbox, &plane);
+    let out = run_with_isolated_plane_env(&sandbox, &["d1".into(), "list".into(), "--json".into()]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "{}", text(&out.stdout));
+    let error: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("structured error on stderr");
+    assert_eq!(error["error"]["code"], "OF_FORBIDDEN", "{error}");
+    assert_eq!(error["error"]["details"]["status"], 403, "{error}");
+}
+
+#[test]
+fn profiles_json_is_one_document_even_when_empty() {
+    let sandbox = Sandbox::new();
+    let out = run_with_isolated_plane_env(&sandbox, &["profiles".into(), "--json".into()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("profiles JSON document");
+    assert!(value["currentProfile"].is_null(), "{value}");
+    assert_eq!(value["profiles"], serde_json::json!([]));
+}
+
+#[test]
+fn probe_json_reports_the_checked_file() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.path().join("ready");
+    std::fs::write(&file, b"x").expect("probe file");
+    let out = run_with_isolated_plane_env(
+        &sandbox,
+        &[
+            "probe".into(),
+            "--file".into(),
+            file.display().to_string(),
+            "--json".into(),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("probe JSON document");
+    assert_eq!(value["file"], file.display().to_string());
+    assert_eq!(value["bytes"], 1);
+}
+
+#[test]
+fn r2_json_rejects_raw_stdout_output() {
+    let sandbox = Sandbox::new();
+    let out = run_with_isolated_plane_env(
+        &sandbox,
+        &[
+            "r2".into(),
+            "object".into(),
+            "get".into(),
+            "key".into(),
+            "--bucket".into(),
+            "bucket".into(),
+            "--pipe".into(),
+            "--json".into(),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "{}", text(&out.stdout));
+    let error: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("structured error on stderr");
+    assert_eq!(error["error"]["code"], "CLI_ERROR", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("raw object output")),
+        "{error}"
+    );
+}
+
+#[test]
 fn docs_catalog_matches_the_binary() {
     let out = run(
         &["__catalog".into(), "--markdown".into()],
@@ -506,6 +674,34 @@ fn whoami_transport_error_is_short_and_does_not_echo_reqwest_internals() {
         stderr.lines().all(|line| line.len() <= 180),
         "transport error should stay one short human line: {stderr:?}"
     );
+}
+
+/// Minimal control-plane stand-in that answers every request with one fixed
+/// error response, so tests can exercise plane-error formatting.
+fn fixed_plane(status: &'static str, body: &'static str) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    origin
 }
 
 /// Minimal control-plane stand-in for `of doctor`: answers health, identity,
@@ -908,7 +1104,15 @@ fn json_mode_writes_one_json_document_to_stdout() {
     let report: serde_json::Value =
         serde_json::from_slice(&doctor.stdout).expect("doctor stdout is one JSON document");
     assert!(report.get("checks").is_some());
-    assert!(text(&doctor.stderr).contains("of: "));
+    let error: serde_json::Value =
+        serde_json::from_slice(&doctor.stderr).expect("doctor stderr is one JSON error");
+    assert_eq!(error["error"]["code"], "CLI_ERROR", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("one or more checks failed")),
+        "{error}"
+    );
 
     let root = sandbox.path().join("root");
     OfLocal::init(
@@ -1146,6 +1350,33 @@ fn credentials_resolve_to_the_selected_profile_for_the_whole_invocation() {
             args.join(" ")
         );
     }
+}
+
+#[test]
+fn destructive_json_without_yes_is_a_structured_error() {
+    let sandbox = Sandbox::new();
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "kv".into(),
+            "namespace".into(),
+            "delete".into(),
+            "name".into(),
+            "--json".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "{}", text(&out.stdout));
+    let error: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("structured error on stderr");
+    assert_eq!(error["error"]["code"], "CLI_ERROR", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--yes")),
+        "{error}"
+    );
 }
 
 #[test]
