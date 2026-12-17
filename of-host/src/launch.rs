@@ -156,6 +156,10 @@ pub enum LaunchError {
     /// OS-level spawn/pipe/fd failure.
     #[error("spawn failed: {0}")]
     Io(#[source] io::Error),
+    /// A configured and successfully initialized cgroup could not
+    /// prepare or receive this generation.
+    #[error("cgroup placement failed: {0}")]
+    Cgroup(#[source] crate::cgroup::CgroupError),
 }
 
 /// Spawn-side launcher abstraction.
@@ -170,9 +174,21 @@ pub trait WorkerdLauncher: Send + Sync {
 /// The same code path launches `of-stub-workerd` in tests — the binary
 /// is a spec input, so no stub-specific branch exists here.
 #[derive(Debug, Default)]
-pub struct ProcessWorkerdLauncher;
+pub struct ProcessWorkerdLauncher {
+    /// Initialized delegated cgroup root. `None` is the default and
+    /// also the documented degradation when the host has no delegated
+    /// cgroup v2 subtree.
+    cgroup: Option<Arc<crate::cgroup::CgroupRuntime>>,
+}
 
 impl ProcessWorkerdLauncher {
+    /// Launcher with optional cgroup placement. Initialization is
+    /// deliberately outside this type so a delegation failure can be
+    /// logged once at startup and degrade to `None`.
+    pub fn with_cgroup(cgroup: Option<Arc<crate::cgroup::CgroupRuntime>>) -> Self {
+        Self { cgroup }
+    }
+
     /// Fixed positional/flag arguments. `serve <config> --control-fd=3`
     /// first, then `--external-addr`, then caller extras. Secrets are
     /// impossible here by construction — nothing in argv is derived from
@@ -251,12 +267,36 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                 Ok(())
             });
         }
+        // T13/M2 fail closed: applying a uid/gid identity requires
+        // euid 0 (setgroups/setgid/setuid). If isolation is demanded
+        // and we cannot apply it, refuse the launch rather than run
+        // the tenant with host privileges.
+        of_config::isolation::ensure_can_apply(spec.isolation).map_err(LaunchError::Spec)?;
+        // With an initialized delegated cgroup, prepare this
+        // generation's leaf before fork so the kernel object and its
+        // limits exist before the process can start. Delegation itself
+        // was probed once at startup; a leaf failure here is not a
+        // silent degrade — it means the configured boundary is broken.
+        let cgroup_leaf = match &self.cgroup {
+            Some(cgroup) => Some(
+                cgroup
+                    .prepare_leaf(&spec.tenant_id, spec.generation)
+                    .map_err(LaunchError::Cgroup)?,
+            ),
+            None => None,
+        };
+        // Attach in the child before the credential drop: cgroup.procs
+        // is normally writable only with the launcher's credentials.
+        // The hook itself uses raw libc calls suitable for pre-exec.
+        if let Some(leaf) = &cgroup_leaf {
+            crate::cgroup::attach_pre_exec(&mut std_cmd, leaf);
+        }
         // T13/M2: the child environment is cleared and populated only
         // from `spec.base_env` + `spec.env`; with a `TenantIsolation`
         // the child drops privileges (setgroups → setgid → setuid),
         // and always gets RLIMIT_CORE=0 + no_new_privs + dumpable=0.
         // The shared helper is the single definition of that isolation.
-        of_config::isolation::apply(
+        of_config::isolation::apply_with_rlimits(
             &mut std_cmd,
             spec.isolation,
             spec.base_env
@@ -270,6 +310,7 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                         .iter()
                         .map(|(name, value)| (name.as_str(), value.expose())),
                 ),
+            spec.limits.rlimits,
         );
         // T34f2/R3: captured for the post-prctl reparent race check —
         // if of-host dies between fork and pre_exec, `getppid()`
@@ -314,11 +355,6 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         // frame cannot close it while the spawn is still queued.
         // SAFETY: the fd is a freshly created socketpair end that has not been wrapped or closed; from_raw_fd takes sole ownership, so it closes exactly once.
         let child_owned = unsafe { OwnedFd::from_raw_fd(child_end.into_raw_fd()) };
-        // T13/M2 fail closed: applying a uid/gid identity requires
-        // euid 0 (setgroups/setgid/setuid). If isolation is demanded
-        // and we cannot apply it, refuse the launch rather than run
-        // the tenant with host privileges.
-        of_config::isolation::ensure_can_apply(spec.isolation).map_err(LaunchError::Spec)?;
         // T34f2/R3: spawn on the resident spawner thread — see
         // spawn_on_resident_thread for why `Command::spawn` may not
         // run on an arbitrary tokio worker (pdeathsig's parent thread
@@ -326,11 +362,30 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         // Handle is entered inside the thread so tokio's SIGCHLD/
         // orphan plumbing still registers on the real driver.
         let mut child =
-            spawn_on_resident_thread(cmd, child_owned, tokio::runtime::Handle::current())
+            match spawn_on_resident_thread(cmd, child_owned, tokio::runtime::Handle::current())
                 .await
-                .map_err(LaunchError::Io)?;
+            {
+                Ok(child) => child,
+                Err(error) => {
+                    if let (Some(cgroup), Some(leaf)) = (&self.cgroup, &cgroup_leaf) {
+                        cgroup.remove_leaf_now(leaf);
+                    }
+                    return Err(LaunchError::Io(error));
+                }
+            };
 
-        let pid = child.id().ok_or(LaunchError::Spec("pid"))?;
+        if let (Some(cgroup), Some(leaf)) = (&self.cgroup, &cgroup_leaf) {
+            cgroup.track_leaf(leaf);
+        }
+        let pid = match child.id() {
+            Some(pid) => pid,
+            None => {
+                if let (Some(cgroup), Some(leaf)) = (&self.cgroup, &cgroup_leaf) {
+                    cgroup.remove_leaf_now(leaf);
+                }
+                return Err(LaunchError::Spec("pid"));
+            }
+        };
         // T34f: pidfile `<workerd_pid> <host_pid>` — the STARTUP
         // reaper only kills a verified workerd whose owning host is
         // dead, so a live instance's generations can never be
@@ -909,7 +964,7 @@ mod launch_security_tests {
             }
         }
         let _release_on_drop = ReleaseOnDrop(gate.clone());
-        let launcher = ProcessWorkerdLauncher;
+        let launcher = ProcessWorkerdLauncher::default();
         let launch = tokio::spawn(async move { launcher.launch(&spec).await });
 
         let mut entered = false;
@@ -1020,6 +1075,207 @@ mod launch_security_tests {
             reaped,
             "unreceived spawn response must kill leader {leader_pid} and helper {helper_pid}"
         );
+        kill_group_on_drop.0 = None;
+    }
+
+    #[cfg(target_os = "linux")]
+    fn proc_limit(body: &str, label: &str) -> Option<(u64, u64)> {
+        let line = body.lines().find(|line| line.starts_with(label))?;
+        let rest = line.strip_prefix(label)?;
+        let mut fields = rest.split_whitespace();
+        let soft = fields.next()?.parse().ok()?;
+        let hard = fields.next()?.parse().ok()?;
+        Some((soft, hard))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inherited_hard_is_at_least(label: &str, needed: u64) -> bool {
+        let Ok(body) = std::fs::read_to_string("/proc/self/limits") else {
+            return false;
+        };
+        let Some(line) = body.lines().find(|line| line.starts_with(label)) else {
+            return false;
+        };
+        let mut fields = line
+            .strip_prefix(label)
+            .unwrap_or_default()
+            .split_whitespace();
+        let _soft = fields.next();
+        match fields.next() {
+            Some("unlimited") => true,
+            Some(value) => value.parse::<u64>().is_ok_and(|hard| hard >= needed),
+            None => false,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn write_probe_script(path: &Path) {
+        write_executable_script(
+            path,
+            "#!/bin/sh\n\
+             out=\"$OF_LIMIT_PROBE_OUT\"\n\
+             : > \"$out\" || exit 9\n\
+             while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$out\"; done < /proc/self/limits\n\
+             printf '%s\\n' '--cgroup--' >> \"$out\"\n\
+             while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$out\"; done < /proc/self/cgroup\n\
+             IFS= read -r _ <&3\n",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn wait_probe_output(path: &Path) -> String {
+        for _ in 0..200 {
+            if let Ok(body) = std::fs::read_to_string(path) {
+                if body.contains("--cgroup--") {
+                    return body;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("probe output did not appear at {}", path.display());
+    }
+
+    /// A fake workerd observes the exact configured rlimits in
+    /// `/proc/self/limits`. The shell uses builtins only after exec:
+    /// even the deliberately small RLIMIT_NPROC cannot make the probe
+    /// depend on the host uid's existing process count.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fake_workerd_reports_configured_rlimits() {
+        for (label, needed) in [
+            ("Max open files", 64),
+            ("Max processes", 64),
+            ("Max file size", 1024 * 1024),
+        ] {
+            if !inherited_hard_is_at_least(label, needed) {
+                eprintln!("skipping: inherited hard limit for {label} is below {needed}");
+                return;
+            }
+        }
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut spec = cancellation_spec(dir.path());
+        let binary = dir.path().join("probe-workerd.sh");
+        write_probe_script(&binary);
+        let output = dir.path().join("probe.out");
+        spec.binary = binary;
+        spec.base_env.insert(
+            "OF_LIMIT_PROBE_OUT".to_string(),
+            output.display().to_string(),
+        );
+        spec.limits.rlimits = of_config::isolation::ProcessRlimits {
+            max_open_files: Some(64),
+            max_processes: Some(64),
+            max_file_size_bytes: Some(1024 * 1024),
+        };
+        let launched = ProcessWorkerdLauncher::default()
+            .launch(&spec)
+            .await
+            .expect("launch probe");
+        let mut kill_group_on_drop = KillGroupOnDrop(Some(launched.pid));
+        let mut child = launched.child;
+
+        let body = wait_probe_output(&output).await;
+        assert_eq!(
+            proc_limit(&body, "Max open files"),
+            Some((64, 64)),
+            "{body}"
+        );
+        assert_eq!(proc_limit(&body, "Max processes"), Some((64, 64)), "{body}");
+        assert_eq!(
+            proc_limit(&body, "Max file size"),
+            Some((1024 * 1024, 1024 * 1024)),
+            "{body}"
+        );
+        terminate_child(&mut child, launched.pid, Duration::from_millis(500)).await;
+        kill_group_on_drop.0 = None;
+    }
+
+    /// Delegated-cgroup acceptance coverage. The environment variable
+    /// must name a dedicated empty cgroup v2 directory whose parent has
+    /// delegated memory/pids/cpu into it. CI and ordinary dev machines
+    /// normally do not hand out such a subtree, so absence of the
+    /// variable skips this environment-dependent integration test.
+    #[cfg(target_os = "linux")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn delegated_cgroup_leaf_contains_fake_workerd() {
+        let Ok(root) = std::env::var("OF_TEST_CGROUP_ROOT") else {
+            eprintln!("skipping: OF_TEST_CGROUP_ROOT is not set");
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let limits = crate::spec::TenantCgroupLimits {
+            memory_max_bytes: Some(64 * 1024 * 1024),
+            pids_max: Some(64),
+            cpu_quota_us: Some(50_000),
+            cpu_period_us: 100_000,
+        };
+        let runtime = crate::cgroup::CgroupRuntime::initialize(&root, limits)
+            .expect("OF_TEST_CGROUP_ROOT must be a delegated cgroup v2 root");
+        let launcher = ProcessWorkerdLauncher::with_cgroup(Some(runtime));
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut spec = cancellation_spec(dir.path());
+        let binary = dir.path().join("probe-workerd.sh");
+        write_probe_script(&binary);
+        let output = dir.path().join("probe.out");
+        spec.binary = binary;
+        spec.tenant_id = "cgroup-probe".to_string();
+        spec.generation = 77;
+        spec.base_env.insert(
+            "OF_LIMIT_PROBE_OUT".to_string(),
+            output.display().to_string(),
+        );
+        let launched = launcher.launch(&spec).await.expect("launch cgroup probe");
+        let mut kill_group_on_drop = KillGroupOnDrop(Some(launched.pid));
+        let mut child = launched.child;
+
+        let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"cgroup-probe"));
+        let prefix = format!("of-{}-g77-", &digest[..16]);
+        let leaf = std::fs::read_dir(&root)
+            .expect("read cgroup root")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .find(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.starts_with(&prefix))
+            })
+            .expect("generation leaf exists");
+        let body = wait_probe_output(&output).await;
+        let leaf_name = leaf.file_name().expect("leaf name").to_string_lossy();
+        assert!(
+            body.lines()
+                .any(|line| line.starts_with("0::/") && line.contains(leaf_name.as_ref())),
+            "child must run in the generation leaf {leaf_name}: {body}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("memory.max"))
+                .expect("memory.max")
+                .trim(),
+            (64 * 1024 * 1024).to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("pids.max"))
+                .expect("pids.max")
+                .trim(),
+            "64"
+        );
+        assert_eq!(
+            std::fs::read_to_string(leaf.join("cpu.max"))
+                .expect("cpu.max")
+                .trim(),
+            "50000 100000"
+        );
+
+        terminate_child(&mut child, launched.pid, Duration::from_millis(500)).await;
+        let mut removed = false;
+        for _ in 0..100 {
+            if !leaf.exists() {
+                removed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(removed, "empty generation leaf must be cleaned up");
         kill_group_on_drop.0 = None;
     }
 

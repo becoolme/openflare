@@ -126,7 +126,7 @@ async fn launch_stderr_tail_redacts_seven_byte_secret_from_child_env() {
         do_storage: None,
     };
 
-    let mut launched = ProcessWorkerdLauncher
+    let mut launched = ProcessWorkerdLauncher::default()
         .launch(&spec)
         .await
         .expect("launch dummy tenant");
