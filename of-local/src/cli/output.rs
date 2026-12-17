@@ -106,6 +106,9 @@ mod tests {
         let value = error_json("plane API HTTP 500 [not safe]: boom");
         assert_eq!(value["error"]["code"], "PLANE_API");
         assert_eq!(value["error"]["details"]["status"], 500);
+        let uncoded = error_json("plane API HTTP 502: bad gateway");
+        assert_eq!(uncoded["error"]["code"], "PLANE_API");
+        assert_eq!(uncoded["error"]["details"]["status"], 502);
     }
 
     #[test]

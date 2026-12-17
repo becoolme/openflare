@@ -40,6 +40,9 @@ For a command that accepts `--json`:
   output-mode flag.
 - `r2 object get` refuses `--json` together with `--pipe` or a `-` output
   target, because those modes keep stdout as the raw object bytes.
+- local `of logs --json` is JSON Lines: one JSON record per line, including
+  with `--follow`. The control-plane `of logs --json` prints one snapshot
+  document. This pre-existing shape is kept for compatibility.
 
 The error shape is:
 
