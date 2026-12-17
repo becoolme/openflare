@@ -463,8 +463,7 @@ fn match_pattern(source: &str, path: &str) -> Option<Vec<(String, String)>> {
         let head = &source[..star];
         let tail = &source[star + 1..];
         let mut captures = Vec::new();
-        let consumed;
-        if head.ends_with('/') {
+        let consumed = if head.ends_with('/') {
             // Segment-aligned head (`/`, `/static/`, `/users/:id/`):
             // match whole segments, capturing placeholders as we go.
             if !path.starts_with('/') {
@@ -485,14 +484,14 @@ fn match_pattern(source: &str, path: &str) -> Option<Vec<(String, String)>> {
                 }
                 rest = &rest[end + 1..];
             }
-            consumed = path.len() - rest.len();
+            path.len() - rest.len()
         } else {
             // Placeholder-free head, e.g. `/foo*bar.jpg`.
             if !path.starts_with(head) {
                 return None;
             }
-            consumed = head.len();
-        }
+            head.len()
+        };
         if path.len() < consumed + tail.len() || !path[consumed..].ends_with(tail) {
             return None;
         }
