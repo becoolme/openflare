@@ -2424,6 +2424,27 @@ fn new_pkce_verifier_challenge() -> Result<(String, String), String> {
     Ok((verifier, challenge))
 }
 
+/// Answer the loopback client and close without a TCP reset: half-close the
+/// write side, then briefly drain unread request bytes so the peer can read
+/// the response before the socket is dropped.
+async fn close_loopback_with_response(sock: &mut tokio::net::TcpStream, response: &[u8]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = sock.write_all(response).await;
+    let _ = sock.shutdown().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut discard = [0u8; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, sock.read(&mut discard)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(_)) => continue,
+        }
+    }
+}
+
 /// Browser-login implementation with the opener seam separated so tests
 /// can drive the loopback callback without starting a desktop browser.
 async fn browser_login_with_opener<F>(
@@ -2515,14 +2536,51 @@ where
     let code = tokio::time::timeout(std::time::Duration::from_secs(approval_wait_seconds), async {
         loop {
             let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
-            let mut buf = vec![0u8; 8192];
-            let n = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf)).await {
-                Ok(Ok(n)) => n,
-                _ => continue,
+            let bad_request = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let head = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut buf = vec![0u8; 8192];
+                let mut filled = 0usize;
+                loop {
+                    if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                        return Ok(Some(buf[..filled].to_vec()));
+                    }
+                    if filled == buf.len() {
+                        return Ok(None);
+                    }
+                    match sock.read(&mut buf[filled..]).await {
+                        Ok(0) => return Ok(None),
+                        Ok(n) => filled += n,
+                        Err(_) => return Err(()),
+                    }
+                }
+            })
+            .await;
+            let head = match head {
+                Ok(Ok(Some(head))) => head,
+                Ok(Ok(None)) | Err(_) => {
+                    close_loopback_with_response(&mut sock, bad_request).await;
+                    continue;
+                }
+                Ok(Err(())) => continue,
             };
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
-            let Ok(u) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else { continue };
+            let req = String::from_utf8_lossy(&head);
+            let request_line = req.split("\r\n").next().unwrap_or("");
+            let mut parts = request_line.split(' ');
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let version = parts.next().unwrap_or("");
+            if parts.next().is_some()
+                || method.is_empty()
+                || !target.starts_with('/')
+                || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            {
+                close_loopback_with_response(&mut sock, bad_request).await;
+                continue;
+            }
+            let Ok(u) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else {
+                close_loopback_with_response(&mut sock, bad_request).await;
+                continue;
+            };
             if u.path() != "/callback" {
                 let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
                 continue;
@@ -2538,7 +2596,10 @@ where
             }
             if let Some(err) = q.get("error") {
                 let _ = sock.write_all(respond(CallbackPage::Denied).as_bytes()).await;
-                return Err(format!("login denied in browser ({err})"));
+                return Err(format!(
+                    "login denied in browser ({})",
+                    sanitize_terminal_text(err)
+                ));
             }
             if let Some(code) = q.get("code") {
                 let _ = sock.write_all(respond(CallbackPage::Approved).as_bytes()).await;
@@ -9888,13 +9949,30 @@ mod tests {
         String::from_utf8_lossy(&response).into_owned()
     }
 
+    async fn send_raw_request(port: u16, request: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        socket.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
     /// Drive the real browser-login state machine: capture the console URL
-    /// instead of opening a browser, then complete the loopback callback on
-    /// the port present in the successful registration body.
-    async fn complete_mock_browser_login(
+    /// instead of opening a browser, then run `callback` with the registered
+    /// loopback port and the real callback state.
+    async fn drive_mock_browser_login<C, Fut, R>(
         plane_url: &str,
         state: MockBrowserPlaneState,
-    ) -> (Result<String, String>, reqwest::Url) {
+        callback: C,
+    ) -> (Result<String, String>, reqwest::Url, R)
+    where
+        C: FnOnce(u16, String) -> Fut,
+        Fut: std::future::Future<Output = R>,
+    {
         let args = argv(&["--console-url", plane_url]);
         let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel();
         let completed = state.completed_registrations.clone();
@@ -9918,20 +9996,37 @@ mod tests {
                 )
             };
             let callback_state = assert_mock_auth_url(&auth_url, &expected_id);
-            let wrong_state = send_browser_callback(port, "wrong-state").await;
-            assert!(
-                wrong_state.contains("Sign-in not completed"),
-                "forged state was not rejected: {wrong_state}"
-            );
-            let response = send_browser_callback(port, &callback_state).await;
-            assert!(response.contains("200 OK"), "{response}");
-            auth_url
+            let result = callback(port, callback_state).await;
+            (auth_url, result)
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(login, callback)
-        })
-        .await
-        .expect("browser-login mock plane test timed out")
+        let (login_result, (auth_url, result)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(login, callback)
+            })
+            .await
+            .expect("browser-login mock plane test timed out");
+        (login_result, auth_url, result)
+    }
+
+    /// Drive the real browser-login state machine: capture the console URL
+    /// instead of opening a browser, then complete the loopback callback on
+    /// the port present in the successful registration body.
+    async fn complete_mock_browser_login(
+        plane_url: &str,
+        state: MockBrowserPlaneState,
+    ) -> (Result<String, String>, reqwest::Url) {
+        let (login_result, auth_url, ()) =
+            drive_mock_browser_login(plane_url, state, |port, callback_state| async move {
+                let wrong_state = send_browser_callback(port, "wrong-state").await;
+                assert!(
+                    wrong_state.contains("Sign-in not completed"),
+                    "forged state was not rejected: {wrong_state}"
+                );
+                let response = send_browser_callback(port, &callback_state).await;
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        (login_result, auth_url)
     }
 
     fn assert_exchange_matches_registration(
@@ -10066,6 +10161,76 @@ mod tests {
         assert!(err.contains("login request expires"), "{err}");
         assert!(err.contains("run `of login` again"), "{err}");
         assert!(plane.state.exchanges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_completes_split_callback_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _, ()) =
+            drive_mock_browser_login(&plane.plane_url, state, |port, callback_state| async move {
+                let request = format!(
+                    "GET /callback?state={callback_state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n"
+                );
+                let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                for chunk in request.as_bytes().chunks(16) {
+                    socket.write_all(chunk).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let mut response = Vec::new();
+                socket.read_to_end(&mut response).await.unwrap();
+                let response = String::from_utf8_lossy(&response);
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        assert_eq!(login_result.unwrap(), MOCK_CLI_AUTH_TOKEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_rejects_oversized_callback_request_head() {
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _, ()) =
+            drive_mock_browser_login(&plane.plane_url, state, |port, callback_state| async move {
+                let mut request = format!(
+                    "GET /callback?state={callback_state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nx-pad: "
+                );
+                while request.len() <= 8192 {
+                    request.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                }
+                request.push_str("\r\n\r\n");
+                let response = send_raw_request(port, request.as_bytes()).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 400 Bad Request"),
+                    "oversized request head was not rejected: {response}"
+                );
+                let response = send_browser_callback(port, &callback_state).await;
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        assert_eq!(login_result.unwrap(), MOCK_CLI_AUTH_TOKEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_rejects_malformed_callback_request() {
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _, ()) =
+            drive_mock_browser_login(&plane.plane_url, state, |port, callback_state| async move {
+                let response = send_raw_request(port, b"GARBAGE\r\n\r\n").await;
+                assert!(
+                    response.starts_with("HTTP/1.1 400 Bad Request"),
+                    "malformed request was not rejected: {response}"
+                );
+                let response = send_browser_callback(port, &callback_state).await;
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        assert_eq!(login_result.unwrap(), MOCK_CLI_AUTH_TOKEN);
     }
 
     struct RedirectTarget {
