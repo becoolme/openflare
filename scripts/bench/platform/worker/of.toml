@@ -1,0 +1,10 @@
+# Benchmark worker for `of dev`. The harness copies this directory to a
+# throwaway location, so `.of/` state never lands in the checkout.
+name = "bench"
+mainModule = "worker.js"
+compatibilityDate = "2024-09-25"
+hostnames = ["bench.of.local"]
+
+[bindings]
+kv = { CACHE = "bench-kv" }
+d1 = { DB = "bench-db" }

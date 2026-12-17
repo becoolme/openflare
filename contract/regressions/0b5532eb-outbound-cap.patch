@@ -1,0 +1,10 @@
+--- a/snapshot-protocol/src/compute_desired.rs
++++ b/snapshot-protocol/src/compute_desired.rs
+@@ -120,7 +120,7 @@
+ /// of 1000") — a declared 1001..1024 previously passed our validation and
+ /// then failed the workerd config check at generation install, so the
+ /// protocol bound matches the binary's.
+-pub const MAX_OUTBOUND_CONNECTIONS: u32 = 1000;
++pub const MAX_OUTBOUND_CONNECTIONS: u32 = 1024;
+ 
+ /// Platform default CPU budget (ms) — the value a worker that never

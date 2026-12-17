@@ -1,0 +1,136 @@
+name: Conformance diff vs Cloudflare
+
+# Differential conformance: run the binding cases against the standalone
+# openflare stack AND against real Cloudflare (workers.dev), then
+# deep-diff the observed responses field-by-field.
+#
+# Manual-only: the Cloudflare pass provisions real account resources
+# (workers, KV namespaces, R2 buckets, D1 databases, queues — all
+# conf-*-named) and spends account quota. cf-deploy.mjs records
+# everything it creates in a ledger and cf-teardown.mjs deletes it in
+# `if: always()`, even when the run fails.
+#
+# Secrets required: CF_API_TOKEN (Workers + KV/R2/D1/queues edit),
+# CF_ACCOUNT_ID. Add a `schedule:` trigger once the diff is trusted —
+# it is intentionally not scheduled yet.
+
+on:
+  workflow_dispatch:
+  schedule:
+    # Weekly credential-dependent differential. The fail-fast step below makes
+    # missing CF_API_TOKEN/CF_ACCOUNT_ID an explicit red scheduled job rather
+    # than silently pretending external evidence exists.
+    - cron: "17 5 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  diff:
+    name: openflare vs Cloudflare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.22.1"
+      - name: Fail fast when Cloudflare credentials are not configured
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+        run: |
+          if [ -z "$CLOUDFLARE_API_TOKEN" ] || [ -z "$CLOUDFLARE_ACCOUNT_ID" ]; then
+            echo "::error::CF_API_TOKEN and CF_ACCOUNT_ID secrets are required for the Cloudflare pass"
+            exit 1
+          fi
+      - name: Install wrangler
+        # The committed lockfile pins the whole dependency tree. Install-time
+        # code stays disabled, and this step deliberately receives no account
+        # credentials.
+        run: npm ci --prefix conformance/cf-tooling --ignore-scripts --no-audit --no-fund
+      - name: Read the pinned workerd version and digest
+        id: lock
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const lock = JSON.parse(fs.readFileSync("deploy/docker/workerd.lock", "utf8"));
+            const art = lock.artifacts && lock.artifacts["linux-x64"];
+            if (!lock.version || !art || !art.binarySha256) {
+              console.error("workerd.lock has no linux-x64.binarySha256 — update the lock and retry");
+              process.exit(1);
+            }
+            fs.appendFileSync(process.env.GITHUB_OUTPUT,
+              `version=${lock.version}\nsha256=${art.binarySha256}\n`);
+          '
+      - name: Cache workerd binary
+        id: cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .ci/workerd
+          key: workerd-linux-x64-${{ steps.lock.outputs.sha256 }}
+      - name: Fetch the pinned workerd binary
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/fetch-workerd.sh --out .ci/workerd --platform linux-x64
+      - name: Verify the binary and stage it for the compose build
+        run: |
+          set -euo pipefail
+          echo "${{ steps.lock.outputs.sha256 }}  .ci/workerd/workerd" | sha256sum -c -
+          .ci/workerd/workerd --version
+          cp .ci/workerd/workerd deploy/standalone/workerd
+          chmod +x deploy/standalone/workerd
+      - name: Build and start the standalone stack
+        env:
+          WORKERD_SOURCE: file
+          WORKERD_SHA256: ${{ steps.lock.outputs.sha256 }}
+        run: docker compose -f deploy/standalone/docker-compose.yml up --build --wait
+      - name: Record the openflare pass
+        run: |
+          node conformance/run.mjs \
+            --url http://127.0.0.1:8080 \
+            --deploy-cmd ./conformance/deploy-standalone.sh \
+            --record \
+            --results conformance/results/openflare
+      # requests hit the CF edge at workers.dev; the deploy hook reports
+      # each case's <worker>.<sub>.workers.dev Host via OF_CASE_HOSTNAME.
+      # --no-restart: real Cloudflare cannot be restarted by the suite.
+      - name: Record the Cloudflare pass
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          WRANGLER: ./conformance/cf-tooling/node_modules/.bin/wrangler
+        run: |
+          node conformance/run.mjs \
+            --url https://workers.dev \
+            --target cloudflare \
+            --deploy-cmd ./conformance/deploy-cloudflare.sh \
+            --no-restart \
+            --record \
+            --results conformance/results/cloudflare
+      - name: Diff the recordings
+        run: |
+          node conformance/diff.mjs \
+            --a conformance/results/openflare/latest.json \
+            --b conformance/results/cloudflare/latest.json \
+            --out conformance/results/diff
+      - name: Stack logs on failure
+        if: failure()
+        run: |
+          docker compose -f deploy/standalone/docker-compose.yml logs \
+            --no-color --tail 500
+      - name: Tear down Cloudflare resources
+        if: always()
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CF_ACCOUNT_ID }}
+          WRANGLER: ./conformance/cf-tooling/node_modules/.bin/wrangler
+        run: node conformance/cf-teardown.mjs
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: conformance-diff-report
+          path: conformance/results/
+          if-no-files-found: warn
+          retention-days: 30

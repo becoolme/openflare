@@ -1,0 +1,34 @@
+{
+  "invocationId": "inv-1",
+  "kind": "outcome",
+  "level": "info",
+  "message": "GET https://example.com/?token=[REDACTED]",
+  "meta": {
+    "batchSize": null,
+    "clientIp": "203.0.113.7",
+    "colo": "cell-a",
+    "cpuMs": 3,
+    "cron": null,
+    "entrypoint": "default",
+    "geo": {
+      "country": "US"
+    },
+    "headers": {
+      "user-agent": "ua"
+    },
+    "method": "GET",
+    "outcome": "ok",
+    "queue": null,
+    "scriptVersion": "version-1",
+    "status": 200,
+    "trigger": "fetch",
+    "url": "https://example.com/?token=[REDACTED]",
+    "wallMs": 8
+  },
+  "outcome": "ok",
+  "seq": 7,
+  "status": 200,
+  "truncated": false,
+  "tsMs": 1700000000123,
+  "workerId": "team:worker"
+}

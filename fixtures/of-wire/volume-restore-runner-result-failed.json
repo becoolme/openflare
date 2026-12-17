@@ -1,0 +1,10 @@
+{
+  "code": "E_VOLUME_RESTORE_CONFLICT",
+  "durationMs": 12,
+  "message": "target volume is in use by a running container",
+  "opId": "op_restore_01",
+  "phase": "apply",
+  "restoreId": "vres_01",
+  "stageId": "ofrestore-stage-01",
+  "status": "FAILED"
+}

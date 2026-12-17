@@ -1,0 +1,11 @@
+--- a/vrt-local/src/worker_pkg.rs
++++ b/vrt-local/src/worker_pkg.rs
+@@ -1646,7 +1646,7 @@
+                 permissions: read_write.clone(),
+             }));
+         }
+-        for (binding, database_tenant) in &b.hyperdrive {
++        for (binding, database_tenant) in b.hyperdrive.iter().take(0) {
+             let binding_id = format!("vrthd:{tenant_id}:{binding}");
+             let digest = hex::encode(sha2::Sha256::digest(binding_id.as_bytes()));
+             bindings.push(BindingDesired::Hyperdrive(HyperdriveBinding {

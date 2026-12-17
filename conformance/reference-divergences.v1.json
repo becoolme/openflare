@@ -1,0 +1,49 @@
+{
+  "schemaVersion": 1,
+  "id": "bundled-workerd-reference-divergences-v1",
+  "purpose": "Keep observed OpenFlare-vs-bundled-workerd differences visible with source-backed classification. These records are not passes and do not weaken conformance assertions.",
+  "divergences": [
+    {
+      "id": "d1-dump-endpoint-not-served-by-bundled-reference",
+      "caseId": "d1-dump-raw",
+      "steps": ["s02-dump-of-an-empty-database-is-just-the-le", "s05-dump-is-restorable-sql-with-exact-escapi"],
+      "observedBundled": "D1_DUMP_ERROR: Status + 404",
+      "classification": "reference-harness/upstream-bundled limitation",
+      "sourceEvidence": [
+        "cloudflare/workerd PR #8486 says the new bundled D1 module serves query() RPC plus POST /query and /execute; it does not list /dump.",
+        "The same PR says PRAGMA miniflare_d1_export is the local export path for wrangler d1 export --local, while cloudflare-internal:d1-api still implements deprecated dump() by POSTing /dump."
+      ],
+      "targetContract": "OpenFlare keeps the Workers D1 dump() compatibility behavior asserted by d1-dump-raw. The bundled workerd reference cannot currently adjudicate those steps because its bundled service returns 404 for /dump.",
+      "status": "visible-reference-limitation",
+      "owner": "runtime-contract"
+    },
+    {
+      "id": "d1-large-result-crosses-reference-rpc-cap-before-d1-limit",
+      "caseId": "d1-dump-raw",
+      "steps": ["s06-a-result-above-50-mb-fails-with-the-docu"],
+      "observedBundled": "Serialized RPC arguments or return values are limited to 32MiB",
+      "classification": "reference-transport limitation",
+      "sourceEvidence": [
+        "The observed error is emitted before the documented D1 50 MB query-result error and names workerd RPC serialization, not D1 result validation.",
+        "cloudflare/workerd PR #8486 explicitly says D1 size limits are not included in the initial bundled implementation."
+      ],
+      "targetContract": "OpenFlare's target remains the documented D1 50 MB query-result error. This bundled-reference result is not evidence that OpenFlare is wrong or right; Cloudflare edge differential evidence is required.",
+      "status": "visible-reference-limitation",
+      "owner": "runtime-contract"
+    },
+    {
+      "id": "kv-validation-error-envelope-differs-in-bundled-reference",
+      "caseId": "kv-basic",
+      "steps": ["s15-put-expirationttl-60-rejected", "s16-list-limit-1000-rejected", "s17-key-512b-rejected"],
+      "observedBundled": "name Error with service-envelope messages such as KV PUT failed: 400 Invalid expiration_ttl...",
+      "classification": "unresolved target-contract divergence",
+      "sourceEvidence": [
+        "cloudflare/workerd PR #8172 says built-in KV adds no change to the API surface Workers see.",
+        "workers-sdk Miniflare tests expect Error objects with the same upstream KV PUT failed service message, while OpenFlare conformance expects Workers-facing TypeError plus stable KV_INVALID_OPTIONS/KV_KEY_TOO_LARGE codes."
+      ],
+      "targetContract": "Until real Cloudflare differential evidence is recorded, do not treat the bundled Error envelope as authoritative for the OpenFlare facade and do not treat OpenFlare's TypeError/code contract as proven correct. The mismatch remains a required visible diff.",
+      "status": "open-requires-cloudflare-edge-or-source-contract-evidence",
+      "owner": "runtime-contract"
+    }
+  ]
+}

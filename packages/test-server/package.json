@@ -1,0 +1,23 @@
+{
+  "name": "@openflare/test-server",
+  "version": "0.1.0",
+  "description": "Programmatic integration-test server for Workers on the OpenFlare runtime (of dev --test)",
+  "type": "module",
+  "license": "MIT",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "default": "./index.js"
+    }
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "README.md"
+  ]
+}
