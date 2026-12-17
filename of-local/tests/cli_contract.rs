@@ -238,6 +238,42 @@ fn catalog_documents_resource_and_control_plane_flags() {
 }
 
 #[test]
+fn vectorize_data_plane_commands_report_the_missing_plane_api() {
+    let sandbox = Sandbox::new();
+    for action in [
+        "insert",
+        "upsert",
+        "query",
+        "get-by-ids",
+        "delete-vectors",
+        "create-metadata-index",
+        "delete-metadata-index",
+        "list-metadata-index",
+    ] {
+        let args = vec![
+            "vectorize".to_string(),
+            action.to_string(),
+            "docs-index".to_string(),
+        ];
+        let out = run_with_isolated_plane_env(&sandbox, &args);
+        assert!(!out.status.success(), "{action} unexpectedly succeeded");
+        let stderr = text(&out.stderr);
+        assert!(
+            stderr.contains(&format!("of vectorize {action} is not available")),
+            "{action}: {stderr}"
+        );
+        assert!(
+            stderr.contains("control plane has no Vectorize data-plane API"),
+            "{action}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("not signed in"),
+            "{action} must fail before profile resolution: {stderr}"
+        );
+    }
+}
+
+#[test]
 fn containers_help_lists_build_env_commands() {
     let out = run(
         &["containers".into(), "--help".into()],

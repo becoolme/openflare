@@ -872,7 +872,11 @@ See [Secrets Store](bindings/secrets-store.md#control-plane-deploy-and-secret-ma
 Control-plane Vectorize deploys resolve `index_name` to existing
 server-minted plane indexes and fail closed on missing or immutable-spec
 mismatches. `of vectorize list|create|delete` manages those indexes; delete
-waits for the plane's `STORAGE_PURGE` cell operation. See
+waits for the plane's `STORAGE_PURGE` cell operation. Data-plane commands
+(`insert`, `upsert`, `query`, `get-by-ids`, `delete-vectors`) and
+metadata-index commands are not exposed yet: the control plane has no
+Vectorize data-plane API, so they are blocked on plane API design and the CLI
+reports that explicitly rather than calling nonexistent routes. See
 [Vectorize](bindings/vectorize.md#control-plane-deploy-and-index-management).
 
 Control-plane Workflows declarations are mutable plane rows rather than
