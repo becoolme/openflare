@@ -66,6 +66,18 @@ fn network(s: &str) -> Option<Cidr> {
     }
 }
 
+// Host equality has one wildcard form: `*.example.org` matches subdomains
+// at any depth, but not the apex. Prefix and contains are always literal
+// string operators, even when the value starts with `*.`.
+fn host_equals(host: &str, value: &str) -> bool {
+    if let Some(suffix) = value.strip_prefix("*.") {
+        return host
+            .strip_suffix(suffix)
+            .is_some_and(|prefix| prefix.ends_with('.'));
+    }
+    host == value
+}
+
 pub struct Visitor<'a> {
     pub ip: Option<IpAddr>,
     pub country: Option<&'a str>,
@@ -93,10 +105,8 @@ impl Visitor<'_> {
             }),
             Field::Country => self.country.map(|s| s == value),
             Field::Asn => self.asn.map(|n| Some(n) == value.parse().ok()),
-            Field::Host => Some(if let Some(suffix) = value.strip_prefix("*.") {
-                self.host
-                    .strip_suffix(suffix)
-                    .is_some_and(|p| p.ends_with('.'))
+            Field::Host => Some(if matches!(c.op, Op::Is | Op::Not) {
+                host_equals(self.host, value)
             } else {
                 text(self.host)
             }),
@@ -319,6 +329,81 @@ mod tests {
         for f in [Field::Country, Field::Asn, Field::Ip] {
             assert!(check(f, Op::Missing, ""));
             assert!(!check(f, Op::Not, "unknown"));
+        }
+    }
+
+    #[test]
+    fn edge_security_host_operators_are_explicit_for_wildcards_and_literals() {
+        let req = Request::new(axum::body::Body::empty());
+        let policy = Compiled::new(&Policy {
+            rules: vec![],
+            lists: Default::default(),
+        })
+        .unwrap();
+        let matches = |host: &str, op: &str, value: &str| {
+            let condition: Condition = serde_json::from_value(serde_json::json!({
+                "field": "host",
+                "op": op,
+                "value": value,
+                "name": ""
+            }))
+            .unwrap();
+            Visitor {
+                req: &req,
+                ip: None,
+                country: None,
+                asn: None,
+                host,
+            }
+            .matches(&condition, &policy)
+        };
+        let cases: &[(&str, &str, &str, bool)] = &[
+            // A wildcard host pattern matches subdomains at any depth, but
+            // never the apex. `not` is the exact inverse of `is`.
+            ("example.org", "is", "*.example.org", false),
+            ("example.org", "not", "*.example.org", true),
+            ("example.org", "prefix", "*.example.org", false),
+            ("example.org", "contains", "*.example.org", false),
+            ("www.example.org", "is", "*.example.org", true),
+            ("www.example.org", "not", "*.example.org", false),
+            ("www.example.org", "prefix", "*.example.org", false),
+            ("www.example.org", "contains", "*.example.org", false),
+            ("deep.www.example.org", "is", "*.example.org", true),
+            ("deep.www.example.org", "not", "*.example.org", false),
+            ("deep.www.example.org", "prefix", "*.example.org", false),
+            ("deep.www.example.org", "contains", "*.example.org", false),
+            ("badexample.org", "is", "*.example.org", false),
+            ("badexample.org", "not", "*.example.org", true),
+            ("badexample.org", "prefix", "*.example.org", false),
+            ("badexample.org", "contains", "*.example.org", false),
+            ("unrelated.org", "is", "*.example.org", false),
+            ("unrelated.org", "not", "*.example.org", true),
+            ("unrelated.org", "prefix", "*.example.org", false),
+            ("unrelated.org", "contains", "*.example.org", false),
+            // Ordinary values keep ordinary string-operator semantics.
+            ("example.org", "is", "example.org", true),
+            ("example.org", "not", "example.org", false),
+            ("example.org", "prefix", "example.org", true),
+            ("example.org", "contains", "example.org", true),
+            ("www.example.org", "is", "example.org", false),
+            ("www.example.org", "not", "example.org", true),
+            ("www.example.org", "prefix", "example.org", false),
+            ("www.example.org", "contains", "example.org", true),
+            ("example.org.evil.net", "is", "example.org", false),
+            ("example.org.evil.net", "not", "example.org", true),
+            ("example.org.evil.net", "prefix", "example.org", true),
+            ("example.org.evil.net", "contains", "example.org", true),
+            ("unrelated.org", "is", "example.org", false),
+            ("unrelated.org", "not", "example.org", true),
+            ("unrelated.org", "prefix", "example.org", false),
+            ("unrelated.org", "contains", "example.org", false),
+        ];
+        for (host, op, value, expected) in cases {
+            assert_eq!(
+                matches(host, op, value),
+                *expected,
+                "host {host:?}, op {op:?}, value {value:?}"
+            );
         }
     }
 
