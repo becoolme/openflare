@@ -340,7 +340,14 @@ mod tests {
             lists: Default::default(),
         })
         .unwrap();
-        let matches = |host: &str, op: Op, value: &str| {
+        let matches = |host: &str, op: &str, value: &str| {
+            let condition: Condition = serde_json::from_value(serde_json::json!({
+                "field": "host",
+                "op": op,
+                "value": value,
+                "name": ""
+            }))
+            .unwrap();
             Visitor {
                 req: &req,
                 ip: None,
@@ -348,52 +355,52 @@ mod tests {
                 asn: None,
                 host,
             }
-            .matches(
-                &Condition {
-                    field: Field::Host,
-                    op,
-                    value: value.into(),
-                    name: String::new(),
-                },
-                &policy,
-            )
+            .matches(&condition, &policy)
         };
-        let cases: &[(&str, Op, &str, bool)] = &[
+        let cases: &[(&str, &str, &str, bool)] = &[
             // A wildcard host pattern matches subdomains at any depth, but
             // never the apex. `not` is the exact inverse of `is`.
-            ("example.org", Op::Is, "*.example.org", false),
-            ("example.org", Op::Not, "*.example.org", true),
-            ("example.org", Op::Prefix, "*.example.org", false),
-            ("example.org", Op::Contains, "*.example.org", false),
-            ("www.example.org", Op::Is, "*.example.org", true),
-            ("www.example.org", Op::Not, "*.example.org", false),
-            ("www.example.org", Op::Prefix, "*.example.org", false),
-            ("www.example.org", Op::Contains, "*.example.org", false),
-            ("deep.www.example.org", Op::Is, "*.example.org", true),
-            ("deep.www.example.org", Op::Not, "*.example.org", false),
-            ("deep.www.example.org", Op::Prefix, "*.example.org", false),
-            ("deep.www.example.org", Op::Contains, "*.example.org", false),
-            ("unrelated.org", Op::Is, "*.example.org", false),
-            ("unrelated.org", Op::Not, "*.example.org", true),
-            ("unrelated.org", Op::Prefix, "*.example.org", false),
-            ("unrelated.org", Op::Contains, "*.example.org", false),
+            ("example.org", "is", "*.example.org", false),
+            ("example.org", "not", "*.example.org", true),
+            ("example.org", "prefix", "*.example.org", false),
+            ("example.org", "contains", "*.example.org", false),
+            ("www.example.org", "is", "*.example.org", true),
+            ("www.example.org", "not", "*.example.org", false),
+            ("www.example.org", "prefix", "*.example.org", false),
+            ("www.example.org", "contains", "*.example.org", false),
+            ("deep.www.example.org", "is", "*.example.org", true),
+            ("deep.www.example.org", "not", "*.example.org", false),
+            ("deep.www.example.org", "prefix", "*.example.org", false),
+            ("deep.www.example.org", "contains", "*.example.org", false),
+            ("badexample.org", "is", "*.example.org", false),
+            ("badexample.org", "not", "*.example.org", true),
+            ("badexample.org", "prefix", "*.example.org", false),
+            ("badexample.org", "contains", "*.example.org", false),
+            ("unrelated.org", "is", "*.example.org", false),
+            ("unrelated.org", "not", "*.example.org", true),
+            ("unrelated.org", "prefix", "*.example.org", false),
+            ("unrelated.org", "contains", "*.example.org", false),
             // Ordinary values keep ordinary string-operator semantics.
-            ("example.org", Op::Is, "example.org", true),
-            ("example.org", Op::Not, "example.org", false),
-            ("example.org", Op::Prefix, "example.org", true),
-            ("example.org", Op::Contains, "example.org", true),
-            ("www.example.org", Op::Is, "example.org", false),
-            ("www.example.org", Op::Not, "example.org", true),
-            ("www.example.org", Op::Prefix, "example.org", false),
-            ("www.example.org", Op::Contains, "example.org", true),
-            ("unrelated.org", Op::Is, "example.org", false),
-            ("unrelated.org", Op::Not, "example.org", true),
-            ("unrelated.org", Op::Prefix, "example.org", false),
-            ("unrelated.org", Op::Contains, "example.org", false),
+            ("example.org", "is", "example.org", true),
+            ("example.org", "not", "example.org", false),
+            ("example.org", "prefix", "example.org", true),
+            ("example.org", "contains", "example.org", true),
+            ("www.example.org", "is", "example.org", false),
+            ("www.example.org", "not", "example.org", true),
+            ("www.example.org", "prefix", "example.org", false),
+            ("www.example.org", "contains", "example.org", true),
+            ("example.org.evil.net", "is", "example.org", false),
+            ("example.org.evil.net", "not", "example.org", true),
+            ("example.org.evil.net", "prefix", "example.org", true),
+            ("example.org.evil.net", "contains", "example.org", true),
+            ("unrelated.org", "is", "example.org", false),
+            ("unrelated.org", "not", "example.org", true),
+            ("unrelated.org", "prefix", "example.org", false),
+            ("unrelated.org", "contains", "example.org", false),
         ];
         for (host, op, value, expected) in cases {
             assert_eq!(
-                matches(host, *op, value),
+                matches(host, op, value),
                 *expected,
                 "host {host:?}, op {op:?}, value {value:?}"
             );
