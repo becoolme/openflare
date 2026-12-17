@@ -349,7 +349,7 @@ pub fn read_private_file_nofollow(
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 
-    let read_limit = max_bytes.checked_add(1).unwrap_or(u64::MAX);
+    let read_limit = max_bytes.saturating_add(1);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
