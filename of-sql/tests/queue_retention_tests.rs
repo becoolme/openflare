@@ -139,6 +139,31 @@ async fn configured_retention_applies_to_http_pull_reads() {
 }
 
 #[tokio::test]
+async fn delivery_delay_does_not_extend_configured_retention() {
+    let tmp = TempDir::new().unwrap();
+    let be = backend(&tmp);
+    let q = qid("l");
+    be.configure_message_retention(&q, MESSAGE_RETENTION_MIN_MS)
+        .await
+        .unwrap();
+    let mut delayed = msg("delayed");
+    delayed.delay_secs = 120;
+    be.send(&q, &[delayed], NOW).await.unwrap();
+
+    let boundary = NOW + MESSAGE_RETENTION_MIN_MS;
+    assert_eq!(be.backlog(&q, boundary).await.unwrap(), 0);
+    assert_eq!(be.metrics(&q, boundary).await.unwrap().backlog_count, 0);
+    let claimed = be
+        .claim(&q, "test", 300_000, 10, None, 60_000, boundary)
+        .await
+        .unwrap();
+    assert!(
+        claimed.messages.is_empty(),
+        "the row expires from enqueue time even while its delivery delay is still pending"
+    );
+}
+
+#[tokio::test]
 async fn reducing_retention_hides_newly_expired_rows_immediately() {
     let tmp = TempDir::new().unwrap();
     let be = backend(&tmp);

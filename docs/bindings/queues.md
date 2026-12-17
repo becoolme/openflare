@@ -89,8 +89,13 @@ standalone `of serve` loop (1 s cadence).
   configure a value. The runtime accepts whole-second values from 60 seconds
   through 1,209,600 seconds (14 days), persisted in the queue database. A
   normal row expires when its age from `created_at` reaches the configured
-  value; a dead-letter row has an independent clock starting at `dead_at`.
-  Delivery delay and HTTP-pull visibility time do not extend retention.
+  value. `created_at` is the server enqueue time, not the client timestamp
+  and not the first time the row becomes visible; a delayed row can therefore
+  expire before its delay elapses. A row forwarded into a dead-letter queue is
+  a new normal row there and starts that queue's clock at forwarding time. A
+  row in the local dead-message audit table has an independent clock starting
+  at `dead_at`, the time it left the live queue. Delivery delay and HTTP-pull
+  visibility time do not extend retention.
   Expired rows are purged lazily by `send`, `claim` and `metrics` in the
   same transaction (bounded to 2,000 rows per call), and every read path
   also filters by the retention cutoff, so reducing retention hides newly
