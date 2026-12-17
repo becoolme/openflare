@@ -5,9 +5,8 @@
 
 use of_host::launch::{LogTail, LOG_TAIL_CAP};
 
-mod write_executable {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
-}
+#[path = "../../test-support/write_executable.rs"]
+mod write_executable;
 
 // ---------- L16: LogTail ----------
 

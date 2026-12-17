@@ -10,9 +10,8 @@ use std::process::Output;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-mod write_executable {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
-}
+#[path = "../../test-support/write_executable.rs"]
+mod write_executable;
 
 struct Fixture {
     root: tempfile::TempDir,

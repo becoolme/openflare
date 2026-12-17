@@ -11,9 +11,8 @@ use std::net::{TcpListener, TcpStream};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-mod write_executable {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
-}
+#[path = "../../test-support/write_executable.rs"]
+mod write_executable;
 
 fn free_port() -> u16 {
     let l = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral");

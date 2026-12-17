@@ -5,9 +5,8 @@
 use of_local::{DeployOverrides, InitParams, LocalError, OfLocal};
 use std::path::{Path, PathBuf};
 
-mod write_executable {
-    include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
-}
+#[path = "../../test-support/write_executable.rs"]
+mod write_executable;
 
 /// T37b: drop guard — unique top-level dir per test; parallel tests
 /// never share a parent on cleanup.

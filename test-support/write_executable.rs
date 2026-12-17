@@ -1,3 +1,8 @@
+// Shared writer for executable test fixtures.
+//
+// Integration tests include this file with `#[path]`; nested unit-test
+// modules use `include!` so both forms share one implementation.
+
 use std::path::Path;
 
 /// Write `contents` to `path` through a separate `sh` process and mark it
@@ -20,18 +25,19 @@ pub fn write_executable_script(path: &Path, contents: &str, mode: u32) {
         .stdin(std::process::Stdio::piped())
         .spawn()
         .unwrap_or_else(|error| panic!("spawn script writer for {}: {error}", path.display()));
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(contents.as_bytes())
-        .unwrap_or_else(|error| panic!("write script {}: {error}", path.display()));
+    let write_result = {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(contents.as_bytes())
+    };
+    let status = child
+        .wait()
+        .unwrap_or_else(|error| panic!("wait for script writer for {}: {error}", path.display()));
+    if let Err(error) = write_result {
+        panic!("write script {}: {error}", path.display());
+    }
     assert!(
-        child
-            .wait()
-            .unwrap_or_else(|error| panic!("wait for script writer for {}: {error}", path.display()))
-            .success(),
-        "writing executable script {} failed",
+        status.success(),
+        "writing executable script {} failed with {status}",
         path.display()
     );
 }
