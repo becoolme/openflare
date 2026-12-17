@@ -710,18 +710,24 @@ impl FsR2Inner {
         Ok(lock)
     }
 
-    /// Drop the object-lock entry iff the caller is its last user:
-    /// the map's `Arc` plus the caller's clone are the only two
-    /// references (`strong_count == 2`), checked under the map lock
-    /// so no clone can slip in between check and removal. A
-    /// concurrent waiter keeps the entry alive and the last finisher
-    /// removes it, so entries never accumulate per distinct key.
-    fn drop_object_lock_if_last(&self, path: &std::path::Path, lock: &Arc<Mutex<()>>) {
+    /// Drop the object-lock entry iff the caller is its last user.
+    /// The caller's clone is taken by value and dropped under the map
+    /// lock before the refcount is checked, so two back-to-back
+    /// finishers cannot both count their own clone and both keep the
+    /// entry. Holding the map lock across the check means no new clone
+    /// can slip in before removal; a concurrent waiter holds its own
+    /// reference and keeps the entry alive for that waiter to remove
+    /// when it finishes.
+    fn drop_object_lock_if_last(&self, path: &std::path::Path, lock: Arc<Mutex<()>>) {
         let key = format!("{}", path.display());
         let mut map = self.object_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.get(&key).is_some_and(|held| Arc::ptr_eq(held, &lock)) {
+            return;
+        }
+        drop(lock);
         if map
             .get(&key)
-            .is_some_and(|held| Arc::ptr_eq(held, lock) && Arc::strong_count(lock) == 2)
+            .is_some_and(|held| Arc::strong_count(held) == 1)
         {
             map.remove(&key);
         }
@@ -745,7 +751,7 @@ impl FsR2Inner {
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             f()
         };
-        self.drop_object_lock_if_last(path, &lock);
+        self.drop_object_lock_if_last(path, lock);
         result
     }
 
@@ -2339,6 +2345,38 @@ mod tests {
         assert!(
             provider.inner.object_locks.lock().unwrap().is_empty(),
             "per-object lock entries must not accumulate per distinct key"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Issue #1228 regression: when two operations finish back to
+    /// back, each one still owns its lock clone at entry-drop time.
+    /// The last finisher, not neither finisher, must remove the map
+    /// entry once both clones are gone.
+    #[test]
+    fn concurrent_object_lock_finishers_remove_entry() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("crate dir has a workspace parent")
+            .join("target/tmp-issue1228-object-lock-finishers")
+            .join(uuid::Uuid::now_v7().hyphenated().to_string());
+        std::fs::create_dir_all(&base).unwrap();
+        let root = base.join("r2");
+        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
+        let inner = &provider.inner;
+        let bdir = root
+            .join(of_securefs::segment_encode("t1"))
+            .join(of_securefs::segment_encode("b1"));
+        let path = object_path(&bdir, "shared-key");
+        let first = inner.object_lock(&path).unwrap();
+        let second = first.clone();
+
+        inner.drop_object_lock_if_last(&path, first);
+        inner.drop_object_lock_if_last(&path, second);
+
+        assert!(
+            inner.object_locks.lock().unwrap().is_empty(),
+            "last object-lock finisher must remove the idle map entry"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
