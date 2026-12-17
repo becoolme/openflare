@@ -244,6 +244,16 @@ async fn run_async(
         config.desired.trusted_keys.clone(),
         config.desired.grace_versions,
     );
+    let store = match &config.desired.fence_file {
+        Some(fence_file) => match store.with_fence_file(fence_file) {
+            Ok(store) => store,
+            Err(error) => {
+                tracing::error!(%error, "revision fence unreadable; refusing to start");
+                return Err(ExitCode::from(2));
+            }
+        },
+        None => store,
+    };
     // Absent file = the cell-controller has not delivered the first
     // snapshot yet (start race / cell without a publication): wait
     // in-process, bounded, NOT ready. Present-but-untrusted = refuse.

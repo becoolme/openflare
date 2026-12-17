@@ -2,6 +2,11 @@
 //! `compute.desired` envelope from disk through `snapshot-protocol`
 //! verification. Reload failures keep the previous snapshot until it
 //! expires; lookups then fail closed.
+//!
+//! When a durable fence file is configured (see
+//! [`FileDesiredStore::with_fence_file`]), the accepted revision watermark
+//! survives restarts: an older signed snapshot is rejected after a
+//! restart just as it is within one process.
 
 use crate::desired::{build_views, DesiredStore, DesiredUnavailable, StoreState, TenantView};
 use chrono::{DateTime, Utc};
@@ -9,9 +14,19 @@ use snapshot_protocol::compute_desired::{
     verify_compute_desired, ComputeDesired, ComputeDesiredError,
 };
 use snapshot_protocol::envelope::{RevisionGuard, TrustedKey, MAX_SNAPSHOT_BYTES};
+use snapshot_protocol::fence::{FenceError, FenceStore, FileFenceStore};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+/// Revision fence plus the last watermark durably persisted to the optional
+/// fence file. Both live under one lock so persistence order matches
+/// verification order.
+#[derive(Debug)]
+struct FenceState {
+    guard: RevisionGuard,
+    persisted: Option<(u64, String)>,
+}
 
 /// Desired-store backed by a signed snapshot file.
 ///
@@ -26,7 +41,8 @@ pub struct FileDesiredStore {
     path: PathBuf,
     cell_id: String,
     trusted_keys: Vec<TrustedKey>,
-    guard: Mutex<RevisionGuard>,
+    guard: Mutex<FenceState>,
+    fence: Option<FileFenceStore>,
     state: Mutex<Option<StoreState>>,
     grace_cap: usize,
 }
@@ -44,22 +60,74 @@ impl FileDesiredStore {
             path: path.into(),
             cell_id: cell_id.into(),
             trusted_keys,
-            guard: Mutex::new(RevisionGuard::new()),
+            guard: Mutex::new(FenceState {
+                guard: RevisionGuard::new(),
+                persisted: None,
+            }),
+            fence: None,
             state: Mutex::new(None),
             grace_cap,
         }
     }
 
+    /// Restore the revision fence from `fence_file` and persist every later
+    /// accepted watermark there atomically.
+    ///
+    /// A missing file is a first boot (empty fence). An existing file that
+    /// cannot be read, parsed or validated fails closed with [`FenceError`]
+    /// so a corrupt watermark never silently resets the fence.
+    pub fn with_fence_file(mut self, fence_file: impl Into<PathBuf>) -> Result<Self, FenceError> {
+        let fence = FileFenceStore::new(fence_file);
+        let restored = match fence.load()? {
+            Some((revision, envelope_digest)) => {
+                let guard = RevisionGuard::restore(revision, &envelope_digest)
+                    .ok_or_else(|| FenceError("revision fence restore rejected".into()))?;
+                Some((guard, (revision, envelope_digest)))
+            }
+            None => None,
+        };
+        let mut state = self.guard.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((guard, persisted)) = restored {
+            state.guard = guard;
+            state.persisted = Some(persisted);
+        } else {
+            state.guard = RevisionGuard::new();
+            state.persisted = None;
+        }
+        drop(state);
+        self.fence = Some(fence);
+        Ok(self)
+    }
+
     /// Verify and install one snapshot document. Fails closed: any
-    /// verification error leaves the previous snapshot in place.
-    pub fn load_bytes(&self, raw: &[u8], now: DateTime<Utc>) -> Result<u64, ComputeDesiredError> {
+    /// verification or fence-persistence error leaves the previous snapshot
+    /// in place.
+    pub fn load_bytes(&self, raw: &[u8], now: DateTime<Utc>) -> Result<u64, FileLoadError> {
         // The guard lock serializes loaders (revision fencing order);
         // tenant authorizations only need the state lock, so the
         // expensive view build below must not hold it.
         let mut guard = self.guard.lock().unwrap_or_else(|e| e.into_inner());
-        let verified =
-            verify_compute_desired(raw, &self.cell_id, &self.trusted_keys, &mut guard, now)?;
+        let verified = verify_compute_desired(
+            raw,
+            &self.cell_id,
+            &self.trusted_keys,
+            &mut guard.guard,
+            now,
+        )
+        .map_err(FileLoadError::Verify)?;
         let revision = verified.payload.revision;
+        if let Some(fence) = &self.fence {
+            let current = (
+                guard.guard.last_accepted(),
+                guard.guard.last_envelope_digest().to_string(),
+            );
+            if guard.persisted.as_ref() != Some(&current) {
+                fence
+                    .store(current.0, &current.1)
+                    .map_err(FileLoadError::Fence)?;
+                guard.persisted = Some(current);
+            }
+        }
         // Unchanged snapshot (the steady-state reload tick): the
         // verified revision, payload digest, and expiry match what is
         // already serving, so the views are identical by construction
@@ -117,7 +185,7 @@ impl FileDesiredStore {
                 "snapshot file exceeds the maximum size",
             )));
         }
-        self.load_bytes(&raw, now).map_err(FileLoadError::Verify)
+        self.load_bytes(&raw, now)
     }
 
     /// Path this store watches.
@@ -183,7 +251,8 @@ impl DesiredStore for FileDesiredStore {
     }
 }
 
-/// [`FileDesiredStore::reload`] failure modes.
+/// [`FileDesiredStore::load_bytes`] / [`FileDesiredStore::reload`] failure
+/// modes.
 #[derive(Debug, thiserror::Error)]
 pub enum FileLoadError {
     /// Snapshot file could not be read, or exceeds the size cap.
@@ -192,6 +261,9 @@ pub enum FileLoadError {
     /// Snapshot verification failed.
     #[error("verify snapshot: {0}")]
     Verify(#[source] ComputeDesiredError),
+    /// Verified snapshot could not be persisted to the revision-fence file.
+    #[error("persist revision fence: {0}")]
+    Fence(#[source] FenceError),
 }
 
 /// Minimum spacing between repeated warnings for the same reload

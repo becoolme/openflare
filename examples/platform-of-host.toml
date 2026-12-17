@@ -18,6 +18,7 @@ allowLocalDurability = true # RV-R66: dev example, single-copy DO state
 path = "__OF_ROOT__/pods/pod-0/envelope.json"          # written by FileEnvelopePodChannel
 podId = "pod-0"                                         # bound to assignment.podId
 assignmentFile = "__OF_ROOT__/pods/pod-0/assignment.json"
+fenceFile = "__OF_ROOT__/pods/pod-0/fence.json"          # durable revision fence (required in pod mode)
 trustedKeys = [
   { keyId = "__OF_KEY_ID__", publicKey = "__OF_PUBKEY__" },  # rendered at deploy time
 ]
