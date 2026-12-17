@@ -1010,5 +1010,9 @@ default Node loader; it needs `OF_WORKERD_BIN` and fails closed without
 one. In Node mode `of` prints a stderr warning before evaluating an
 executable config because project code can access files and the network
 with the invoking user's privileges; never run `of check` on untrusted pull
-requests in Node mode. Static wrangler files and `of.toml` are read as
-before. See [config-sandbox-spike.md](config-sandbox-spike.md).
+requests in Node mode. Independently of the config sandbox, a static
+`[build] command` also runs through `sh -c` where the custom-build hook
+applies, before `of check`, `of build`, `of deploy` and `of dev`, so
+those commands must not run on untrusted checkouts either. Static wrangler
+files and `of.toml` are otherwise read as before. See
+[config-sandbox-spike.md](config-sandbox-spike.md).

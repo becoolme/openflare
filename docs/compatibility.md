@@ -27,6 +27,7 @@ in [`docs/wrangler-config.md`](wrangler-config.md).
 | R2 | Partial | [bindings/r2.md](bindings/r2.md) |
 | D1 | Partial | [bindings/d1.md](bindings/d1.md) |
 | Durable Objects | Partial | [bindings/durable-objects.md](bindings/durable-objects.md) |
+| Containers | Partial | [bindings/containers.md](bindings/containers.md) |
 | Queues | Partial | [bindings/queues.md](bindings/queues.md) |
 | Cron Triggers | Drop-in | [bindings/cron-triggers.md](bindings/cron-triggers.md) |
 | Workflows | Partial | [bindings/workflows.md](bindings/workflows.md) |
@@ -49,7 +50,7 @@ in [`docs/wrangler-config.md`](wrangler-config.md).
 | Browser Rendering | Partial | [bindings/browser.md](bindings/browser.md) |
 | Version metadata | Drop-in | [bindings/version-metadata.md](bindings/version-metadata.md) |
 | PG (of-native typed SQL) | of-native | [bindings/pg.md](bindings/pg.md) |
-| Workers AI, AI Search, Pipelines, mTLS, Workers for Platforms/dispatch, Containers | Unsupported | [wrangler-config.md](wrangler-config.md) |
+| Workers AI, AI Search, Pipelines, mTLS, Workers for Platforms/dispatch | Unsupported | [wrangler-config.md](wrangler-config.md) |
 
 ## Known platform differences
 
@@ -72,7 +73,7 @@ These are not tied to one binding.
   `service` targets resolve inside the same tenant only.
 - **No edge network.** One `of-host` is one ingress — no Cloudflare
   global anycast, no edge cache tier for `cacheTtl`, no Smart Placement
-  (`placement` is ignored).
+  (`placement` is an accepted but unapplied hint).
 - **`request.cf` is a whitelist, synthesized from two sources.**
   Inbound `cf-*` headers are stripped and re-injected only when the
   request arrived through the trusted proxy → Cloudflare edge;
@@ -180,7 +181,11 @@ These are not tied to one binding.
   script needs to be installed. Node mode prints a stderr warning naming
   the executable config file and warns that project code can access files
   and the network under the invoking user; never run `of check` or
-  `of deploy` on untrusted pull requests in Node mode.
+  `of deploy` on untrusted pull requests in Node mode. Independently of
+  the config sandbox, a static `[build] command` also runs through `sh -c`
+  where the custom-build hook applies, before `of check`, `of build`,
+  `of deploy` and `of dev`, so those commands must not run on untrusted
+  checkouts either.
   `--config-sandbox=worker` optionally moves both `cloudflare.config.*`
   and `wrangler.config.*` evaluation into a workerd dynamic worker (no
   host FS, no network, 5 s wall-clock deadline) with the same result;
@@ -196,8 +201,7 @@ Any unrecognized wrangler key fails the deploy with
 Notable Cloudflare features with no OpenFlare counterpart: Workers AI
 (`ai`), AI Search (`ai_search`,
 `ai_search_namespaces`), Pipelines, dispatch namespaces
-(`dispatch_namespaces`), `mtls_certificates`,
-`containers` (runtime render plumbing exists; wrangler-facing support remains closed pending agent lifecycle, identity, and image supply-chain wiring), and the legacy
+(`dispatch_namespaces`), `mtls_certificates`, and the legacy
 `wasm_modules`/`text_blobs`/`data_blobs` upload keys (their modern
 replacement — `rules` module typing with `Text`/`Data`/`CompiledWasm`
 + full-tree module discovery — is supported).

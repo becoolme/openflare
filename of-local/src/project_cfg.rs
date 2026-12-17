@@ -3320,10 +3320,10 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             "containers" => {
                 // Strict container subset: registry references must already be
                 // digest-pinned at pack time. Default-policy static sizing is
-                // normalized here; build contexts/vars, max-instance policy,
-                // rollout and mutable operational semantics are meaningful CF
-                // intent but have no truthful runtime implementation yet, so
-                // they fail closed here rather than being silently dropped.
+                // normalized here; build contexts/vars, rollout and mutable
+                // operational semantics are meaningful CF intent but have no
+                // truthful runtime implementation yet, so they fail closed
+                // here rather than being silently dropped.
                 let entries = table_list(value, "containers")?;
                 let mut arr = Vec::new();
                 for (i, e) in entries.iter().enumerate() {
@@ -4151,10 +4151,10 @@ fn normalize_limits(value: &Value) -> Result<Value, ProjectConfigError> {
 /// wins); `host` registers an extra hostname for the session and must
 /// satisfy the same hostname rule a desired-state route does, so a
 /// bad value fails here instead of at publish. Keys that declare dev
-/// behavior the standalone does not implement — `upstream_protocol`,
-/// `inspector_*`, `remote`/`experimental_remote`, `enable_containers`,
-/// `container_engine`, `generate_types` — fail closed; `local_protocol`
-/// is a no-op only when `http` (the sole mode of dev serves).
+/// behavior the standalone does not implement — non-http `upstream_protocol`,
+/// `inspector_*` and `remote`/`experimental_remote` — fail closed.
+/// `enable_containers`, `container_engine` and `generate_types` are accepted
+/// as no-ops; `local_protocol` is a no-op only when `http` (the sole dev mode).
 pub(crate) fn parse_dev_table(
     value: &Value,
 ) -> Result<crate::worker_pkg::DevToml, ProjectConfigError> {
@@ -4216,11 +4216,10 @@ pub(crate) fn parse_dev_table(
             }
             // Machine-generated defaults rather than divergent intent:
             // the vite plugin emits `enable_containers`/`generate_types`
-            // boilerplate into every build's `dev` table. Neither has
-            // runtime effect here — containers fail closed at their own
-            // declaration site, typegen is an editor side effect — so
-            // accept and drop them. `container_engine` likewise only
-            // matters once containers exist.
+            // boilerplate into every build's `dev` table. Neither selects
+            // behavior here: `of dev` never wires the container data plane,
+            // typegen is an editor side effect, and there is no
+            // container-engine choice.
             "enable_containers" | "container_engine" | "generate_types" => {}
             "upstream_protocol" => {
                 let s = v
@@ -7915,9 +7914,9 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
         }
 
         // Machine-generated vite-plugin defaults are accepted and
-        // dropped: they carry no runtime effect here (containers fail
-        // at their own declaration site; typegen is an editor side
-        // effect; `upstream_protocol = "http"` is the sole serve mode).
+        // dropped: they select no behavior here (`of dev` never wires the
+        // container data plane; typegen is an editor side effect;
+        // `upstream_protocol = "http"` is the sole serve mode).
         for input in [
             serde_json::json!({"generate_types": false}),
             serde_json::json!({"enable_containers": true}),

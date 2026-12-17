@@ -155,9 +155,11 @@ invoking user's privileges. Only run `cloudflare.config.*` or
 stderr naming the config file and stating that project code can access
 files and the network with the invoking user's privileges. **Never run
 `of check` (or `of deploy`, `of build`, `of dev`, `of doctor`) on an
-untrusted project or pull request in Node mode**; use
-`--config-sandbox=worker` for untrusted code, and treat `of check` as an
-offline gate only for trusted trees in Node mode.
+untrusted project or pull request in Node mode**. `--config-sandbox=worker`
+confines executable config evaluation, but it does not sandbox a static
+`[build] command` where that hook applies; inspect or remove such a hook
+before running these commands on an untrusted checkout, and treat `of check`
+as an offline gate only for trusted trees.
 
 ### Worker sandbox (`--config-sandbox=worker`)
 
@@ -252,14 +254,32 @@ Node.
 
 ## Behaviors
 
-- **supported** — parsed, validated, carried to the signed snapshot.
-- **accepted and ignored** — parsed (type-checked where noted) then
-  dropped; mirrors wrangler's own `IGNORED_TOP_LEVEL`
-  (`project_cfg.rs:31`).
-- **rejected** — `OF_CONFIG_UNSUPPORTED_FIELD` (or
+- **supported / partial** — a normalized setting: parsed, validated, and
+  carried into the signed worker-version input or the documented
+  dev/artifact pipeline. Partial means the documented strict subset only.
+- **CLI build effect** — read by CLI orchestration rather than carried
+  as a runtime field. It can execute local commands or decide which
+  files are packed, so it is never equivalent to "ignored".
+- **accepted but unapplied hint** — accepted for wrangler compatibility
+  and then dropped without CLI, scheduling, or runtime effects.
+- **rejected / unsupported field** — `OF_CONFIG_UNSUPPORTED_FIELD` (or
   `OF_CONFIG_INVALID` where marked); the deploy fails.
 
-## Top-level keys
+## Migration classification at a glance
+
+| Field | Class | Current behavior |
+| --- | --- | --- |
+| `build` | CLI build effect | `[build] command` is omitted from the normalized runtime config, but the CLI reads it from a static `wrangler.toml`/`wrangler.json`/`wrangler.jsonc` and runs it through `sh -c` before `of check`, `of build`, `of deploy`, and the initial `of dev` deploy for a non-vite project; `of dev` can run it again for watched rebuilds. `of check` is therefore not side-effect-free for such a project. `cwd` selects an in-project command directory and `watch_dir` scopes dev rebuilds. |
+| `placement`, including `placement.mode` | accepted but unapplied hint | accepted and dropped as a whole. Smart Placement and region hints have no scheduling effect and do not change the normalized bundle input. |
+| `containers` | normalized runtime setting (partial) | the strict digest-pinned subset is normalized and projected into the worker-version input. This is packaging validation, not proof of a live container deployment or control-plane rollout of this form; see [Containers](bindings/containers.md). |
+| `containers[].name`, `containers[].image_build_context`, `containers[].image_vars`, `containers[].rollout`, `containers[].constraints`, `containers[].ssh` | unsupported fields | fail closed with `OF_CONFIG_UNSUPPORTED_FIELD`; nested image build keys do the same. |
+
+## Normalized runtime settings
+
+These top-level keys parse into the normalized worker configuration.
+Runtime rows are carried into the signed worker-version input; rows marked
+dev-only or bundle-shaping affect only that documented pipeline. "Partial"
+means the documented strict subset.
 
 | Key | Behavior | Code location |
 | --- | --- | --- |
@@ -290,6 +310,7 @@ Node.
 | `ai` | partial — Workers AI binding; table keys `binding` (required) and `remote` (accepted and ignored — inference always relays to the cell's configured upstream). `env.<binding>` is the `Ai` class (`.run(model, inputs)`): chat + embeddings relay to the operator-configured OpenAI-compatible upstream with true SSE streaming. Renders `wrapped` → `cloudflare-internal:ai-api` → `facade-ai` → provider. See [Workers AI](bindings/ai.md) | `project_cfg.rs` `ai` arm |
 | `durable_objects` | supported — see [Durable Objects](bindings/durable-objects.md); `bindings[]` with `name`, `class_name`, `script_name` | `project_cfg.rs:1003` |
 | `migrations` | supported — `tag`, `new_classes`, `new_sqlite_classes`, `renamed_classes` (`{from,to}`), `deleted_classes`; **`transferred_classes` rejected** | `project_cfg.rs:1062` |
+| `containers` | partial — strict digest-pinned subset attached to same-worker SQLite Durable Object classes; see [Containers](bindings/containers.md) and the section below. Image builds, tag-only mutable references, rollout policy, constraints and SSH fail closed | `project_cfg.rs` `containers` arm; `worker_pkg.rs` container assembly |
 | `triggers` | supported — `crons` only; see [Cron Triggers](bindings/cron-triggers.md) | `project_cfg.rs:1179` |
 | `route` / `routes` | supported — pattern strings or `{ pattern }` → `routeHostnames`; `{ pattern, custom_domain = true }` → `customDomains` (bare FQDN claim, `enabled = false` drops it); `zone_name`/`zone_id`/`previews_enabled` accepted and ignored; `route` and `routes` are mutually exclusive (`OF_CONFIG_INVALID`) | `project_cfg.rs:1591`, `route_to_hostname` `:555` |
 | `assets` | supported — see [Static assets](bindings/static-assets.md); `directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`, `base_path` | `project_cfg.rs:1235` |
@@ -297,7 +318,7 @@ Node.
 | `tail_consumers` | supported — see [Tail Workers](bindings/tail-workers.md); `service` table or legacy string entries; distinct same-tenant already-deployed consumers, deduped, max 16; empty list valid | `project_cfg.rs:1352` |
 | `streaming_tail_consumers` | supported — Streaming Tail Workers; per-entry key `service` only; same same-tenant resolution as `tail_consumers`, rendered as workerd `streamingTails` designators so the consumer's `tailStream()` receives the event stream; one channel per consumer | `project_cfg.rs` `streaming_tail_consumers` |
 | `limits` | supported — see [Per-worker quotas](quotas.md); `cpu_ms` (1..300000) and `subrequests` (0..10000); other keys rejected | `project_cfg.rs:1393` |
-| `dev` | supported (dev-only) — `ip` (loopback only; `localhost` normalizes to `127.0.0.1`, `::1` binds as `[::1]:port`), `port` (1..65535), `host` (extra route hostname registered for the session via `DeployOverrides.hostnames`; must satisfy the route hostname rule), `local_protocol = "http"` no-op. The deploy-facing projection accepts and drops the table, so dev-only keys never fail `of deploy`; `of dev` validates strictly at session start (`parse_dev_table`) where `inspector_*`, `upstream_protocol`, `remote`/`experimental_remote`, `enable_containers`, `container_engine`, `generate_types` are rejected | `project_cfg.rs` `parse_dev_table`, `dev.rs` `DevPorts::alloc` |
+| `dev` | supported (dev-only) — `ip` (loopback only; `localhost` normalizes to `127.0.0.1`, `::1` binds as `[::1]:port`), `port` (1..65535), `host` (extra route hostname registered for the session via `DeployOverrides.hostnames`; must satisfy the route hostname rule), `local_protocol = "http"` no-op. The deploy-facing projection accepts and drops the table, so dev-only keys never fail `of deploy`; `of dev` validates strictly at session start (`parse_dev_table`) where `inspector_*`, `remote`/`experimental_remote` and unknown keys are rejected, `upstream_protocol` must be `http`, and `enable_containers`, `container_engine` and `generate_types` are accepted as no-ops | `project_cfg.rs` `parse_dev_table`, `dev.rs` `DevPorts::alloc` |
 | `env` | supported — environment blocks resolved before normalization | `project_cfg.rs:1349`, env resolution earlier in the file |
 | `rules` | supported — ordered `{ type, globs, fallthrough? }` module-typing rules (wrangler `Rule` shape, `additionalProperties: false`). Types: `ESModule`, `CommonJS`, `CompiledWasm`, `Text`, `Data`; `PythonModule`/`PythonRequirement` fail closed (no Python runtime). At pack time every gathered file under the rule root evaluates rules in order — user rules first, then the wrangler built-ins (`Text: **/*.txt,html,sql`, `Data: **/*.bin`, `CompiledWasm: **/*.wasm[?module]`), then the extension fallback; a matched non-`fallthrough` rule prunes every LATER rule of the same type (wrangler `parseRules`). The entrypoint is never retyped by a rule | `project_cfg.rs` `normalize_module_rules`; `worker_pkg.rs` `effective_module_rules` |
 | `base_dir` | supported — the directory rule globs evaluate against (wrangler `moduleRoot`; default = the `main` directory). Files outside the root are not rule candidates and keep extension-fallback typing. Must be a clean relative dir inside the project (no absolute/traversal/`\\`/`:`) | `project_cfg.rs` `validate_base_dir`; `worker_pkg.rs` `module_root` |
@@ -309,31 +330,14 @@ Node.
 | `define` | supported — `{ IDENT: "<js expression>" }` identifier replacement at bundle time; values are code snippets, never secrets | `project_cfg.rs`; `bundle.rs` |
 | `jsx_factory`, `jsx_fragment` | supported — classic JSX pragma forwarded to the transform (wrangler/esbuild semantics; without them the transform keeps automatic-runtime JSX) | `bundle.rs` |
 
-## Accepted and ignored
+### Nested keys with runtime or deploy effects
 
-Mirrors wrangler's own ignore list — present keys do not fail the deploy
-but change nothing (`IGNORED_TOP_LEVEL`, `project_cfg.rs:31–57`):
+These nested keys are accepted because they change the normalized binding,
+route, or deploy input. They are not unapplied hints:
 
-`account_id`, `workers_dev`, `send_metrics`, `keep_vars`, `build`,
-`tsconfig`, `preserve_file_names`, `upload_source_maps`,
-`cwd`, `config`, `placement`.
-
-`preserve_file_names` stays ignored deliberately: wire modules keep
-deterministic project-relative names — there is no content-hash naming
-step for the knob to steer. `tsconfig` is accepted but not yet wired
-into the bundler's transform.
-
-Also type-checked then dropped inside supported blocks:
-
-- `hyperdrive[].id` — accepted, never used as an identity
-  (`project_cfg.rs:641`).
-- `hyperdrive[].localConnectionString`, `hyperdrive[].remote` —
-  dev-only keys, dropped by normalization.
-- `kv_namespaces[].id`, `.preview_id`, `.remote` — `id` becomes the
-  local namespace identifier; `preview_id`/`remote` are dropped.
-- `d1_databases[].preview_database_id`, `.remote` — dropped.
-- `analytics_engine_datasets[].remote` — accepted metadata; remote
-  semantics unimplemented, dropped.
+- `kv_namespaces[].id` — carried as the local namespace identifier.
+- `d1_databases[].database_id`, `.database_name` — carried as user-side
+  identifiers; server-side ids remain server-derived.
 - `services[].entrypoint` — becomes the `{ service, entrypoint }` table
   form of `[bindings.service]`; the name is validated at pack
   (`worker_pkg.rs`; see [Service bindings](bindings/service-bindings.md)).
@@ -351,7 +355,121 @@ Also type-checked then dropped inside supported blocks:
   hostname is also claimable. The remote/standalone wire remains the
   historical merged `hostnames` shape.
 
-## Rejected
+### Containers
+
+`[[containers]]` is a partial normalized runtime setting, not an
+unsupported key. The minimum declaration accepted by the standalone
+packaging path is a digest-pinned image attached to a same-worker
+SQLite Durable Object class with a same-worker binding and the isolated
+PID-namespace compatibility semantics:
+
+```toml
+name = "container-demo"
+main = "main.js"
+compatibility_date = "2026-04-01"
+
+[durable_objects]
+bindings = [{ name = "CONTAINER_ACTOR", class_name = "ContainerActor" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ContainerActor"]
+
+[[containers]]
+class_name = "ContainerActor"
+image = "nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae"
+```
+
+The full field matrix, runtime boundary, and unsupported rollout/build
+options are documented in [Containers](bindings/containers.md). In
+short: `class_name` is required; the default scheduling policy requires
+a digest-pinned `image` and accepts static `instance_type` /
+`max_instances`; `scheduling_policy = "durable_object"` instead carries
+digest-pinned named `[containers.images]` entries. `name`,
+`image_build_context`, `image_vars`, `rollout`, `constraints`, `ssh`,
+nested image `dockerfile` / `build_context` / `build_vars`, mutable tag-only
+references, and unknown fields fail closed.
+
+`of check` validating this shape means the declaration packed into the
+signed version input. It does not pull an image, start a container, or
+prove control-plane rollout support for this form. Control-plane deploys and
+`of build --format openflare-artifact` currently reject the declaration
+rather than omitting it.
+
+## CLI build effects
+
+`[build]` is a CLI orchestration table, not a runtime setting. The
+strict normalizer omits it from the signed worker-version input, but
+that omission does **not** mean the CLI ignores it. For a plain or
+framework project with a static `wrangler.toml`, `wrangler.json`, or
+`wrangler.jsonc` that is not already handled by the vite-plugin path,
+`of check`, `of build`, `of deploy` and the initial `of dev` deploy run
+the command. During a watched `of dev` session it can run again for each
+rebuild triggered inside `watch_dir` (or anywhere in the project when
+`watch_dir` is omitted):
+
+```toml
+[build]
+command = "npm run build"
+# cwd = "subdir"          # optional, must stay inside the project
+# watch_dir = ["src"]     # optional, only used by of dev rebuilds
+```
+
+The command runs through `sh -c` with the invoking user's rights before
+the rest of validation or packing finishes. In particular, `of check`
+can execute project code and write files even though it does not publish
+a deployment. Treat a custom build exactly like running the
+project's build script yourself; do not run these commands on untrusted
+checkouts. `--config-sandbox=worker` evaluates executable configuration
+files in a sandbox; it does not sandbox this shell command. A failing
+command fails the CLI command. Vite-plugin projects take precedence and do
+not use this hook.
+
+The orchestration hook is read directly from the top-level table in those
+static files; an env-scoped `[env.<name>.build]` table is not executed by
+this hook. A `build` table produced only by `cloudflare.config.*` or
+`wrangler.config.*` is normalized away like any other `build` key, but this
+path does not execute it as a shell command.
+
+`command` text itself has no runtime representation. It can affect the
+artifact only by changing the files subsequently gathered for the pack.
+
+## Accepted but unapplied hints and ignored metadata
+
+The keys in this section do not fail the deploy, but they do not enter
+the normalized runtime config or the signed worker-version input either.
+Unlike `build`, they have no CLI orchestration effect.
+
+Accepted but unapplied hints:
+
+- `placement`, including `placement.mode` — Cloudflare Smart Placement
+  and region hints. The table is dropped as a whole; OpenFlare has no
+  placement scheduling semantics for it, and adding or removing it does
+  not change the normalized bundle input.
+- `tsconfig` — accepted, but not yet wired into the bundler's transform.
+- `preserve_file_names` — wire modules keep deterministic
+  project-relative names; there is no content-hash naming step for the
+  knob to steer.
+- `upload_source_maps` — the bundler emits no sourcemap upload for the
+  knob to steer.
+
+Ignored metadata and transport fields:
+
+`account_id`, `workers_dev`, `send_metrics`, `keep_vars`,
+`cwd`, `config`, `$schema`, `configPath`, `userConfigPath`,
+`topLevelName`, `definedEnvironments`.
+
+Also accepted and then dropped inside supported blocks:
+
+- `hyperdrive[].id` — accepted, never used as an identity.
+- `hyperdrive[].localConnectionString`, `hyperdrive[].remote` —
+  dev-only keys, dropped by normalization.
+- `kv_namespaces[].preview_id`, `.remote` — dropped.
+- `d1_databases[].preview_database_id`, `.remote` — dropped.
+- `analytics_engine_datasets[].remote` — accepted metadata; remote
+  semantics unimplemented, dropped.
+
+## Rejected / unsupported fields
 
 Any other top-level key → `OF_CONFIG_UNSUPPORTED_FIELD`
 (`project_cfg.rs:1355`):
@@ -363,8 +481,7 @@ Any other top-level key → `OF_CONFIG_UNSUPPORTED_FIELD`
 That includes, non-exhaustively: `ai_search`,
 `ai_search_namespaces`,
 `mtls_certificates`, `pipelines`, `dispatch_namespaces`,
-`containers` (internal typed render support exists, but user-facing wrangler deploys remain closed until agent lifecycle, signed identity, and image pinning are wired), `wasm_modules`, `text_blobs`, `data_blobs`,
-`migrations_pattern`,
+`wasm_modules`, `text_blobs`, `data_blobs`, `migrations_pattern`,
 `logpush`, `site`, `preview_id` (top level),
 `node_compat`. Inside `routes[]` objects, CF carries `custom_domain`,
 `enabled`, `previews_enabled` and zone refs — all handled above;
@@ -383,6 +500,15 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 
 ## Changelog
 
+- 2026-12-17: split migration classification into CLI build effects,
+  normalized runtime settings, accepted-but-unapplied hints, and
+  unsupported fields. Documented that `[build] command` can execute
+  during `of check`, that `placement` is an unapplied hint, and the
+  strict digest-pinned `[[containers]]` packaging subset. Control-plane
+  deploys and `of build --format openflare-artifact` now reject that
+  declaration rather than omitting it. Also corrected nested-key and
+  dev-table classifications that were lumped into the wrong dropped/rejected
+  buckets.
 - 2026-12-16: `--config-sandbox=worker` now evaluates `wrangler.config.ts`
   / `.js` in the workerd sandbox instead of rejecting it; Node mode emits a
   stderr warning naming the executable config file before evaluation, and

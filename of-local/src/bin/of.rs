@@ -1987,10 +1987,11 @@ async fn cmd_logs(args: &[String]) -> Result<(), String> {
 
 /// `of check [--env <name>] [--var K:V]… [--tag <t>] <worker_dir>` —
 /// offline "can this deploy" gate: same normalization/pack/desired
-/// validation a real deploy runs, nothing written, no state needed.
-/// Exit 0 + JSON report on pass; typed error on any deploy-blocking
-/// violation. Unverifiable-offline checks (service-binding targets,
-/// secret values, cell capabilities) stay server-side.
+/// validation a real deploy runs; `of` itself writes no deployment, artifact,
+/// or OpenFlare state. An applicable project `[build] command` still runs
+/// first and may write files. Exit 0 + JSON report on pass; typed error on any
+/// deploy-blocking violation. Unverifiable-offline checks (service-binding
+/// targets, secret values, cell capabilities) stay server-side.
 fn cmd_check(args: &[String]) -> Result<(), String> {
     cmd_check_as(args, OfflineValidationMode::Check)
 }
@@ -7921,12 +7922,15 @@ async fn cmd_deploy_plane_inner(
         overrides.config_sandbox,
     )
     .map_err(|e| e.to_string())?;
+    let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
+    if meta.get("containers").and_then(|c| c.get(0)).is_some() {
+        return Err("control-plane deploy does not support worker container declarations".into());
+    }
     if dry_run {
         let s = of_local::worker_pkg::summarize(&g, overrides).map_err(|e| e.to_string())?;
         println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
         return Ok(());
     }
-    let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
     let (config_hostnames, route_hostnames, custom_domains) =
         g.meta.control_plane_hostname_inputs();
     let hostname_plan =
