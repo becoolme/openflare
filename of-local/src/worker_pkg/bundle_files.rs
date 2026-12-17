@@ -169,6 +169,7 @@ pub(crate) fn resolve_bundle_aliases(
             }
         }
         let mut found = None;
+        let mut saw_directory = false;
         for candidate in &candidates {
             let full = worker_dir.join(candidate);
             let Ok(meta) = std::fs::symlink_metadata(&full) else {
@@ -180,6 +181,7 @@ pub(crate) fn resolve_bundle_aliases(
                 )));
             }
             if meta.is_dir() {
+                saw_directory = true;
                 continue;
             }
             if !meta.is_file() {
@@ -208,9 +210,12 @@ pub(crate) fn resolve_bundle_aliases(
             break;
         }
         let Some(path) = found else {
-            return Err(alias_err(&format!(
-                "target `{target}` does not exist in the project"
-            )));
+            let what = if saw_directory {
+                format!("target `{target}` is a directory, not a regular file")
+            } else {
+                format!("target `{target}` does not exist in the project")
+            };
+            return Err(alias_err(&what));
         };
         // Rolldown's `$` suffix selects exact-key matching, matching
         // wrangler's exact `alias[args.path]` lookup (not prefix/subpaths).

@@ -159,9 +159,9 @@ fn copy_module_alias_fixture() -> tempfile::TempDir {
 
 fn write_alias_config(dir: &Path, main: &str, alias: Option<&str>, no_bundle: bool) {
     let mut fields = vec![
-        format!("\"name\": \"alias-check\""),
+        "\"name\": \"alias-check\"".to_string(),
         format!("\"main\": \"{main}\""),
-        format!("\"compatibility_date\": \"2025-01-01\""),
+        "\"compatibility_date\": \"2025-01-01\"".to_string(),
     ];
     if no_bundle {
         fields.push("\"no_bundle\": true".to_string());
