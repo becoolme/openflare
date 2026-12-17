@@ -26,10 +26,11 @@ SRC = pathlib.Path(__file__).parent / "compatibility-date.capnp"
 LOCK = pathlib.Path(__file__).parent.parent.parent / "deploy" / "docker" / "workerd.lock"
 
 # RV-R83 provenance. Keep the vendored source release equal to
-# workerd.lock's `upstream.version`. This generator never downloads; a
-# workerd bump requires a human to re-vendor
-# src/workerd/io/compatibility-date.capnp from the pinned upstream commit
-# (the lock records it as `upstream.commit`):
+# workerd.lock's `upstream.version`. This generator never downloads: the
+# pin workflow fetches src/workerd/io/compatibility-date.capnp from the
+# pinned upstream commit (the lock records it as `upstream.commit`) and
+# runs scripts/vendor-workerd-compat.mjs before this generator. A manual
+# bump follows the same steps:
 # https://raw.githubusercontent.com/cloudflare/workerd/<upstream.commit>/src/workerd/io/compatibility-date.capnp
 # The fork release's own `workerd.capnp` asset is the config schema, NOT
 # this list — vendoring it would drop every `$compatEnableFlag`.

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Fast pre-commit feedback for the Rust file-size budget. The full-tree
+# check in the clippy CI job is the enforcement of record; this hook only
+# checks Rust files staged in this commit.
+#
+# Enable once per clone:
+#   git config core.hooksPath .githooks
+set -eu
+
+root=$(git rev-parse --show-toplevel)
+
+# Do not pay for Node startup when this commit stages no Rust source.
+if ! git diff --cached --name-only --diff-filter=ACMR -- '*.rs' | grep -q .; then
+  exit 0
+fi
+
+if ! command -v node >/dev/null 2>&1; then
+  echo "check-file-size: node not found; skipping pre-commit check (CI still enforces it)" >&2
+  exit 0
+fi
+
+exec node "$root/scripts/check-file-size.mjs" --staged --root "$root"

@@ -1,32 +1,80 @@
 # cargo-deny configuration for the CI "Rust dependency scan" job.
 #
-# The job runs `cargo deny check advisories` against the root workspace and
-# of-bundler (which has its own Cargo.lock). It fails on any RustSec
-# vulnerability advisory that is not listed in `ignore` below.
+# The job runs the advisory, ban, licence and source checks against the root
+# workspace and of-bundler (which has its own Cargo.lock). Vulnerabilities,
+# yanked crates, disallowed licences, banned TLS crates and unknown dependency
+# sources fail the job.
 #
-# Every ignore must name the dependency path and what upgrade removes it.
-# Remove the entry in the same change that performs that upgrade.
+# Every advisory ignore must name the dependency path and what upgrade removes
+# it. The expiry date is the review deadline: remove or renew the entry before
+# it expires, ideally in the same change that performs the upgrade.
 
 [graph]
 all-features = true
 
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# Unmaintained crates are reported but do not fail the job: most come in
-# through third-party crates we cannot swap without upstream changes.
-unmaintained = "none"
-yanked = "warn"
+# Unmaintained advisories fail when they reach a crate the workspace depends
+# on directly. The current chrono exception is explicit below; vulnerability
+# and unsound advisories still fail unless explicitly ignored.
+unmaintained = "workspace"
+yanked = "deny"
+patched = "deny"
 ignore = [
+  # chrono 0.4 is a direct dependency across the runtime and also comes
+  # through arrow/datafusion. Replacing it with jiff or time is a dedicated
+  # migration, not a semver-compatible upgrade.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is used directly across the runtime and through arrow/datafusion; replacement needs a dedicated jiff/time migration", expiry = "2027-03-17" },
   # curve25519-dalek 4.x via x25519-dalek 2 via age 0.11 (of-container-agent).
   # The fixed release is curve25519-dalek 5.1, which needs an age release on
   # x25519-dalek 3.
-  { id = "RUSTSEC-2026-0620", reason = "pinned by age 0.11; remove when age moves to curve25519-dalek 5.1+" },
+  { id = "RUSTSEC-2026-0620", reason = "pinned by age 0.11; remove when age moves to curve25519-dalek 5.1+", expiry = "2027-03-17" },
   # libsqlite3-sys 0.38 (bundled SQLite) via rusqlite 0.40. The fix needs
   # rusqlite 0.41 / libsqlite3-sys 0.39 across of-sql, of-host, of-provider
   # and cell-controller.
-  { id = "RUSTSEC-2026-0459", reason = "needs the rusqlite 0.41 upgrade; remove with it" },
+  { id = "RUSTSEC-2026-0459", reason = "needs the rusqlite 0.41 upgrade; remove with it", expiry = "2027-03-17" },
   # thrift 0.17 via parquet 56 via datafusion 50 (cell-controller). Our
   # direct parquet dependency is already on 59; the fix needs datafusion on
   # parquet 57+.
-  { id = "RUSTSEC-2026-0435", reason = "pinned by datafusion 50; remove with the datafusion upgrade" },
+  { id = "RUSTSEC-2026-0435", reason = "pinned by datafusion 50; remove with the datafusion upgrade", expiry = "2027-03-17" },
 ]
+
+[bans]
+# Duplicate versions are expected while datafusion 50 keeps part of the arrow
+# tree on arrow/parquet 56 next to the direct arrow/parquet 59 dependencies.
+# Reporting them here adds noise without changing that upstream constraint.
+multiple-versions = "allow"
+# Network-facing crates in this repository use rustls. Keep OpenSSL and the
+# platform native-tls stack out of the dependency graph unless a change
+# explicitly reconsiders that policy.
+deny = [
+  { crate = "openssl", use-instead = "rustls" },
+  { crate = "openssl-sys", use-instead = "rustls" },
+  { crate = "native-tls", use-instead = "rustls" },
+]
+
+[licenses]
+# The same configuration serves both workspaces, and not every licence appears
+# in both graphs. Unused entries in this deliberately small allow list are not
+# diagnostics.
+unused-allowed-license = "allow"
+# publish = false helper crates (xtask and of-bundler) are internal build
+# tooling and do not carry package licence metadata.
+private = { ignore = true }
+allow = [
+  "Apache-2.0",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "Unicode-3.0",
+  "Zlib",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

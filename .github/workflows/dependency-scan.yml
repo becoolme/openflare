@@ -1,0 +1,33 @@
+name: Rust dependency scan nightly
+
+# The required CI job scans every pull request and merge group. This separate
+# scheduled run uses the same commands so a newly published RustSec advisory
+# for an already locked dependency becomes a visible failure without waiting
+# for the next pull request.
+on:
+  schedule:
+    # Nightly at 04:23 UTC, offset from the other overnight workflows.
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-dependency-scan
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    name: Rust dependency scan (nightly)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        with:
+          tool: cargo-deny@0.22.3
+      - name: Check Rust dependencies (root workspace)
+        run: cargo deny --locked check advisories bans licenses sources
+      - name: Check Rust dependencies (of-bundler)
+        run: cargo deny --manifest-path of-bundler/Cargo.toml --config deny.toml --locked check -A advisory-not-detected advisories bans licenses sources

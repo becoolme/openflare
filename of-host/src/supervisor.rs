@@ -2302,7 +2302,7 @@ pub struct DoSnapCtx {
 impl Default for SupervisorDeps {
     fn default() -> Self {
         Self {
-            launcher: Arc::new(crate::launch::ProcessWorkerdLauncher),
+            launcher: Arc::new(crate::launch::ProcessWorkerdLauncher::default()),
             probe_factory: Arc::new(|| Box::new(JsonLineControlParser::new())),
             sampler: Arc::new(crate::monitor::OsSampler),
             assembler: None,
@@ -10114,6 +10114,7 @@ fn preflight_isolation(
     of_config::check::CheckIsolation {
         required,
         identity: spec.isolation,
+        rlimits: spec.limits.rlimits,
         env: Some(
             spec.base_env
                 .iter()

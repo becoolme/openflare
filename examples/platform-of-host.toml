@@ -67,6 +67,21 @@ failWindowMs = 120000
 [limits]
 # maxRssBytes = 268435456
 # maxFds = 1024
+# Kernel-enforced before workerd exec (0 = inherit):
+# rlimitNofile = 4096
+# rlimitNproc = 4096        # per-tenant uid only; inherited in shared-uid mode
+# rlimitFsizeBytes = 4294967296
+# Optional cgroup v2 placement on Linux. The root must already exist,
+# be empty, be dedicated to this of-host instance, and have the needed
+# controllers delegated into it; without that delegation of-host logs a
+# warning and launches tenants with no memory/pids/CPU cgroup caps.
+# [limits.cgroup]
+# enabled = true
+# root = "/sys/fs/cgroup/openflare"
+# memoryMaxBytes = 268435456
+# pidsMax = 256
+# cpuQuotaUs = 100000
+# cpuPeriodUs = 100000
 
 [ingress]
 requestTimeoutMs = 30000
