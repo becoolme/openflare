@@ -25,6 +25,17 @@ test("dependabot covers every lockfile and image ecosystem", () => {
   assert.ok(dependabot, ".github/dependabot.yml must exist");
   assert.match(dependabot, /^version: 2\n/m);
   assert.equal(dependabot.match(/^  - package-ecosystem:/gm)?.length, 5);
+  for (const path of [
+    "Cargo.lock",
+    "of-bundler/Cargo.lock",
+    "pnpm-lock.yaml",
+    "site/package-lock.json",
+    "conformance/cf-tooling/package-lock.json",
+    "deploy/docker/Dockerfile.of-local",
+    "deploy/standalone/docker-compose.yml",
+  ]) {
+    assert.ok(existsSync(new URL(`../../${path}`, import.meta.url)), `${path} must exist`);
+  }
 
   const cargo = updateEntry(dependabot, "cargo");
   for (const directory of ['- "/"', '- "/of-bundler"']) {
@@ -90,7 +101,9 @@ test("cargo-deny gates vulnerabilities, yanked crates, licences, bans, and sourc
   for (const section of ["[advisories]", "[bans]", "[licenses]", "[sources]"]) {
     assert.ok(deny.includes(section), `deny.toml is missing ${section}`);
   }
+  assert.match(deny, /^unmaintained = "workspace"$/m);
   assert.match(deny, /^yanked = "deny"$/m);
+  assert.match(deny, /^patched = "deny"$/m);
   assert.match(deny, /^unknown-registry = "deny"$/m);
   assert.match(deny, /^unknown-git = "deny"$/m);
   for (const license of [
@@ -108,6 +121,11 @@ test("cargo-deny gates vulnerabilities, yanked crates, licences, bans, and sourc
     assert.ok(deny.includes(`"${license}"`), `licence allow list is missing ${license}`);
   }
 
+  assert.doesNotMatch(
+    deny,
+    /^\s*"RUSTSEC-[^"]+"\s*,?\s*(?:#.*)?$/m,
+    "advisory ignores must be objects so the reason and review expiry are explicit",
+  );
   const ignores = [...deny.matchAll(/\{ id = "(RUSTSEC-[^"]+)"[^}]+\}/g)];
   for (const [entry, id] of ignores) {
     assert.ok(entry.includes("reason = "), `${id} has no reason`);

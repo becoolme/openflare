@@ -24,7 +24,7 @@ fn dockerfile_stage_start(df: &str, stage: &str) -> usize {
         }
         offset += line.len();
     }
-    panic!("Dockerfile stage {stage} exists")
+    panic!("Dockerfile stage {stage} missing")
 }
 
 #[test]
