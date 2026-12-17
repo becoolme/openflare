@@ -54,10 +54,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("{e}");
         std::process::exit(2);
     });
-    let (source, ack) = cell_controller::prod::http_deps(&config).unwrap_or_else(|e| {
-        eprintln!("{e}");
+    let token_provider = cell_controller::prod::token_provider(&config).unwrap_or_else(|e| {
+        tracing::error!(error = %e, "token_file unusable");
+        eprintln!("token_file unusable: {e}");
         std::process::exit(2);
     });
+    let (source, ack) = cell_controller::prod::http_deps(&config, token_provider.clone())
+        .unwrap_or_else(|e| {
+            eprintln!("{e}");
+            std::process::exit(2);
+        });
     // T14/B1: `[[pods]]` config → FileEnvelopePodChannel; absent →
     // Unavailable channel (fails loud → PARTIAL, never fake APPLIED).
     let channel = cell_controller::prod::pod_channel(&config).unwrap_or_else(|e| {
@@ -194,19 +200,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     // The artifact side channel uses the same scoped cell token as
                     // desired/op pull. If it cannot be constructed the executor still
                     // serves inline results and truthfully fails oversized ones.
-                    if let Ok(token) = std::fs::read_to_string(&config.token_file) {
-                        match cell_controller::browserops::HttpBrowserRunArtifactSink::new(
-                            &config.control_plane_url,
-                            &config.cell_id,
-                            token.trim().to_string(),
-                            std::time::Duration::from_secs(30),
-                        ) {
-                            Ok(sink) => {
-                                e = e.with_artifact_sink(std::sync::Arc::new(sink));
-                            }
-                            Err(error) => {
-                                tracing::error!(%error, "browser artifact sink init failed")
-                            }
+                    match cell_controller::browserops::HttpBrowserRunArtifactSink::new(
+                        &config.control_plane_url,
+                        &config.cell_id,
+                        token_provider.clone(),
+                        std::time::Duration::from_secs(30),
+                    ) {
+                        Ok(sink) => {
+                            e = e.with_artifact_sink(std::sync::Arc::new(sink));
+                        }
+                        Err(error) => {
+                            tracing::error!(%error, "browser artifact sink init failed")
                         }
                     }
                     Some(std::sync::Arc::new(
@@ -238,10 +242,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // legacy plane_d1_ops table.
     let d1_transfer_plane: Option<std::sync::Arc<cell_controller::d1ops::D1TransferPlane>> =
         if d1_capability {
-            let token = std::fs::read_to_string(&config.token_file)
-                .expect("token_file unreadable")
-                .trim()
-                .to_string();
+            let token = token_provider.clone();
             match cell_controller::d1ops::D1TransferPlane::new(
                 &config.control_plane_url,
                 &config.cell_id,
@@ -264,10 +265,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::sync::Arc<cell_controller::volume_backup::VolumeBackupExecutor>,
     > = match config.standalone.as_ref().filter(|s| s.volume_backup) {
         Some(standalone) => {
-            let token = std::fs::read_to_string(&config.token_file)
-                .expect("token_file unreadable")
-                .trim()
-                .to_string();
+            let token = token_provider.clone();
             cell_controller::volume_backup::BackupPlane::new(
                 &config.control_plane_url,
                 &config.cell_id,
@@ -303,10 +301,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         std::sync::Arc<cell_controller::volume_restore::VolumeRestoreExecutor>,
     > = match config.standalone.as_ref().filter(|s| s.volume_restore) {
         Some(standalone) => {
-            let token = std::fs::read_to_string(&config.token_file)
-                .expect("token_file unreadable")
-                .trim()
-                .to_string();
+            let token = token_provider.clone();
             cell_controller::volume_restore::RestorePlane::new(
                 &config.control_plane_url,
                 &config.cell_id,
@@ -549,10 +544,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // never tears down what the host already has (stale inputs keep
     // old generations serving).
     let render_inputs = config.render_inputs_dir.as_ref().map(|dir| {
-        let token = std::fs::read_to_string(&config.token_file)
-            .expect("token_file unreadable")
-            .trim()
-            .to_string();
+        let token = token_provider.clone();
         (
             cell_controller::render_inputs::HttpRenderInputsSource::new(
                 &config.control_plane_url,
@@ -583,10 +575,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let d1_order = d1_order_shared.clone();
         let cp = config.control_plane_url.clone();
         let cell = config.cell_id.clone();
-        let token = std::fs::read_to_string(&config.token_file)
-            .expect("token_file unreadable")
-            .trim()
-            .to_string();
+        let token = token_provider.clone();
         tokio::spawn(async move {
             let timeout = std::time::Duration::from_secs(d1cfg.timeout_secs.max(1));
             let exec = match cell_controller::d1ops::D1OpsExecutor::new(&d1cfg) {
@@ -663,10 +652,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // control plane republishes the signed desired after the report.
     if let Some(d1cfg) = config.d1sql.as_ref() {
         if !d1cfg.auto_failover.is_empty() {
-            let token = std::fs::read_to_string(&config.token_file)
-                .expect("token_file unreadable")
-                .trim()
-                .to_string();
+            let token = token_provider.clone();
             let secret = match of_securefs::load_service_secret(
                 std::path::Path::new(&d1cfg.auth_secret_file),
                 of_securefs::SecretPurpose::ServiceHmac,
@@ -734,10 +720,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let cp = config.control_plane_url.clone();
         let cell = config.cell_id.clone();
-        let token = std::fs::read_to_string(&config.token_file)
-            .expect("token_file unreadable")
-            .trim()
-            .to_string();
+        let token = token_provider.clone();
         let pods: Vec<(String, String)> = config
             .pods
             .iter()
@@ -962,10 +945,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !config.pods.is_empty() {
         let cp = config.control_plane_url.clone();
         let cell = config.cell_id.clone();
-        let token = std::fs::read_to_string(&config.token_file)
-            .expect("token_file unreadable")
-            .trim()
-            .to_string();
+        let token = token_provider.clone();
         let pods: Vec<(String, String)> = config
             .pods
             .iter()
@@ -1014,10 +994,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if !config.pods.is_empty() || !config.meter_sources.is_empty() {
         let cp = config.control_plane_url.clone();
         let cell = config.cell_id.clone();
-        let token = std::fs::read_to_string(&config.token_file)
-            .expect("token_file unreadable")
-            .trim()
-            .to_string();
+        let token = token_provider.clone();
         let timeout = std::time::Duration::from_secs(10);
         let tick_every = std::time::Duration::from_secs(10);
         match (
@@ -1072,10 +1049,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .iter()
             .map(|p| (p.id.clone(), p.readyz.clone()))
             .collect();
-        let token = std::fs::read_to_string(&config.token_file)
-            .expect("token_file unreadable")
-            .trim()
-            .to_string();
+        let token = token_provider.clone();
         let timeout = std::time::Duration::from_millis(traffic_cfg.timeout_ms);
         let tick_every = std::time::Duration::from_secs(traffic_cfg.interval_secs.max(5));
         match (
@@ -1133,10 +1107,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // the `[standalone]` delivery dir to the control plane (design §4.7).
     // Observational only — decoupled from the desired/ack channel.
     if let Some(standalone) = config.standalone.as_ref() {
-        let token = std::fs::read_to_string(&config.token_file)
-            .expect("token_file unreadable")
-            .trim()
-            .to_string();
+        let token = token_provider.clone();
         let timeout = std::time::Duration::from_secs(10);
         let tick_every = std::time::Duration::from_secs(5);
         match cell_controller::container_status::HttpStatusSink::new(
@@ -1174,10 +1145,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         // Container stdout/stderr: the runner spools it under `<dir>/logs`,
         // this ships it through the Worker log pipeline.
-        let token = std::fs::read_to_string(&config.token_file)
-            .expect("token_file unreadable")
-            .trim()
-            .to_string();
+        let token = token_provider.clone();
         match cell_controller::logs::HttpLogSink::new(
             &config.control_plane_url,
             &config.cell_id,
@@ -1213,10 +1181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // report on; `[report] enabled = false` opts out.
     let report_cfg = config.report.clone().unwrap_or_default();
     if report_cfg.enabled && (!config.pods.is_empty() || config.d1sql.is_some()) {
-        let token = std::fs::read_to_string(&config.token_file)
-            .expect("token_file unreadable")
-            .trim()
-            .to_string();
+        let token = token_provider.clone();
         let pods: Vec<(String, String)> = config
             .pods
             .iter()

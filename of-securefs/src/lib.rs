@@ -8,6 +8,9 @@
 //! - [`validate_secure_dir`]/[`ensure_secure_dir`]: private-directory
 //!   checks (real dir, owned by our euid, mode `0700`), walked with
 //!   `openat(2)`/`O_NOFOLLOW` so a planted symlink is never followed.
+//! - [`read_private_file_nofollow`]: one-open reads of owner-only secret
+//!   files, with `fstat(2)` validation of the opened object rather than a
+//!   separate path lookup.
 //! - [`socket_path`]: `<dir>/<enc(segment)>.sock` helper shared by the
 //!   provider listener layout and of-host's per-tenant socket naming.
 //! - [`UidRegistry`]: persistent, collision-free tenant -> uid allocation
@@ -253,6 +256,119 @@ pub fn check_socket_path_len(path: &Path) -> io::Result<()> {
 pub fn validate_ancestors(dir: &Path) -> io::Result<()> {
     let fd = open_dir_chain(dir, None)?;
     ensure_safe_ancestor(&fd)
+}
+
+/// Failure of [`read_private_file_nofollow`]. I/O errors are kept as
+/// errors; validation failures are fixed variants and never include file
+/// contents.
+#[derive(Debug)]
+pub enum PrivateFileError {
+    /// Path lookup or `open(2)` failed. A symlink leaf is rejected here by
+    /// `O_NOFOLLOW` with the platform's open error (usually `ELOOP`).
+    Open(io::Error),
+    /// `fstat(2)` on the opened handle failed.
+    Stat(io::Error),
+    /// The opened object is not a regular file.
+    NotRegularFile,
+    /// Permission or special bits are not exactly `0600` (the payload is
+    /// the observed `st_mode & 0o7777`).
+    BadMode(u32),
+    /// The opened file belongs to a uid other than the effective uid.
+    BadOwner,
+    /// The file exceeded the caller's byte limit, either at `fstat(2)` or
+    /// because it grew while being read.
+    TooLarge,
+    /// Reading the already validated handle failed.
+    Read(io::Error),
+}
+
+impl std::fmt::Display for PrivateFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PrivateFileError::Open(error) => write!(f, "open private file: {error}"),
+            PrivateFileError::Stat(error) => write!(f, "stat private file: {error}"),
+            PrivateFileError::NotRegularFile => f.write_str("private file is not a regular file"),
+            PrivateFileError::BadMode(mode) => {
+                write!(f, "private file must be mode 0600 (got {mode:03o})")
+            }
+            PrivateFileError::BadOwner => {
+                f.write_str("private file is owned by a uid other than the effective uid")
+            }
+            PrivateFileError::TooLarge => f.write_str("private file exceeds the byte limit"),
+            PrivateFileError::Read(error) => write!(f, "read private file: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PrivateFileError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            PrivateFileError::Open(error)
+            | PrivateFileError::Stat(error)
+            | PrivateFileError::Read(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+fn check_private_file_meta(
+    is_file: bool,
+    uid: u32,
+    mode: u32,
+    expected_uid: u32,
+) -> Result<(), PrivateFileError> {
+    if !is_file {
+        return Err(PrivateFileError::NotRegularFile);
+    }
+    if uid != expected_uid {
+        return Err(PrivateFileError::BadOwner);
+    }
+    if mode != 0o600 {
+        return Err(PrivateFileError::BadMode(mode));
+    }
+    Ok(())
+}
+
+/// Read an owner-only `0600` regular file through one opened handle.
+///
+/// The leaf is opened with `O_NOFOLLOW`, so a symlink at `path` is
+/// rejected. `O_NONBLOCK` makes the same true for a FIFO: it is `fstat`ed
+/// and rejected instead of blocking in `open(2)` waiting for a writer.
+/// Type, owner and mode all come from `fstat(2)` on the returned handle,
+/// and the bytes are read from that same handle. This removes the
+/// metadata-check/read reopen race of path-based `metadata` + `read`.
+///
+/// Ancestor symlinks are still resolved by the operating system. That is
+/// deliberate: platform temporary roots such as macOS `/var` are symlinks,
+/// while the security boundary for these owner-only files is the leaf
+/// object and its owner/mode. The read is bounded to `max_bytes` even when
+/// the file grows after `fstat(2)`.
+pub fn read_private_file_nofollow(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, PrivateFileError> {
+    use std::io::Read;
+    use std::os::unix::fs::MetadataExt;
+
+    let read_limit = max_bytes.checked_add(1).unwrap_or(u64::MAX);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(PrivateFileError::Open)?;
+    let meta = file.metadata().map_err(PrivateFileError::Stat)?;
+    check_private_file_meta(meta.is_file(), meta.uid(), meta.mode() & 0o7777, euid())?;
+    if meta.len() > max_bytes {
+        return Err(PrivateFileError::TooLarge);
+    }
+    let mut raw = Vec::with_capacity(meta.len().min(4096) as usize);
+    file.take(read_limit)
+        .read_to_end(&mut raw)
+        .map_err(PrivateFileError::Read)?;
+    if raw.len() as u64 > max_bytes {
+        return Err(PrivateFileError::TooLarge);
+    }
+    Ok(raw)
 }
 
 fn euid() -> u32 {
@@ -1123,6 +1239,171 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         assert!(validate_secure_dir(&file).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct PrivateFileTestDir(PathBuf);
+
+    impl Drop for PrivateFileTestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn private_file_dir(name: &str) -> PrivateFileTestDir {
+        let dir = unique_test_dir(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        PrivateFileTestDir(dir)
+    }
+
+    #[test]
+    fn read_private_file_nofollow_reads_valid_file_and_rejects_bad_mode() {
+        let dir = private_file_dir("private-file-valid");
+        let path = dir.0.join("token");
+        atomic_write(&path, b"secret-bytes", 0o600).unwrap();
+        assert_eq!(
+            read_private_file_nofollow(&path, 4096).unwrap(),
+            b"secret-bytes"
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            read_private_file_nofollow(&path, 4096),
+            Err(PrivateFileError::BadMode(0o644))
+        ));
+    }
+
+    #[test]
+    fn read_private_file_nofollow_rejects_symlink_directory_and_oversize() {
+        let dir = private_file_dir("private-file-types");
+        let target = dir.0.join("target");
+        atomic_write(&target, b"secret-bytes", 0o600).unwrap();
+        let link = dir.0.join("token-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(matches!(
+            read_private_file_nofollow(&link, 4096),
+            Err(PrivateFileError::Open(_))
+        ));
+        assert!(matches!(
+            read_private_file_nofollow(&dir.0, 4096),
+            Err(PrivateFileError::NotRegularFile)
+        ));
+        assert!(matches!(
+            read_private_file_nofollow(&target, 4),
+            Err(PrivateFileError::TooLarge)
+        ));
+    }
+
+    #[test]
+    fn read_private_file_nofollow_rejects_fifo_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = private_file_dir("private-file-fifo");
+        let fifo = dir.0.join("token-fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path string and 0o600
+        // is a valid mode for mkfifo(2); no memory is shared.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", io::Error::last_os_error());
+
+        let (tx, rx) = mpsc::channel();
+        let fifo_in_thread = fifo.clone();
+        let worker = std::thread::spawn(move || {
+            let result = read_private_file_nofollow(&fifo_in_thread, 4096);
+            let _ = tx.send(matches!(result, Err(PrivateFileError::NotRegularFile)));
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(rejected) => assert!(rejected, "FIFO must be rejected as non-regular"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // A regression to a blocking open is unblocked by adding a
+                // writer, so the test can report instead of hanging forever.
+                // O_NONBLOCK keeps this recovery open itself non-blocking
+                // when no reader is waiting.
+                let _writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo);
+                let _ = rx.recv_timeout(Duration::from_secs(2));
+                let _ = worker.join();
+                panic!("FIFO open blocked until a writer arrived");
+            }
+            Err(e) => panic!("FIFO worker channel: {e}"),
+        }
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn private_file_rules_reject_foreign_owner_and_special_bits() {
+        assert!(matches!(
+            check_private_file_meta(true, 1001, 0o600, 1000),
+            Err(PrivateFileError::BadOwner)
+        ));
+        assert!(matches!(
+            check_private_file_meta(true, 1000, 0o4600, 1000),
+            Err(PrivateFileError::BadMode(0o4600))
+        ));
+        assert!(matches!(
+            check_private_file_meta(false, 1000, 0o600, 1000),
+            Err(PrivateFileError::NotRegularFile)
+        ));
+    }
+
+    #[test]
+    fn read_private_file_nofollow_rejects_foreign_owner_when_chown_is_available() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = private_file_dir("private-file-owner");
+        let path = dir.0.join("token");
+        atomic_write(&path, b"secret-bytes", 0o600).unwrap();
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: getegid(2) has no preconditions and cannot fail.
+        let gid = unsafe { libc::getegid() };
+        // SAFETY: `c_path` is a valid NUL-terminated path string; chown(2)
+        // only changes file metadata and shares no memory.
+        let rc = unsafe { libc::chown(c_path.as_ptr(), euid() + 1, gid) };
+        if rc != 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() == io::ErrorKind::PermissionDenied {
+                eprintln!("SKIP: chown to another uid is not permitted ({error})");
+                return;
+            }
+            panic!("chown to another uid: {error}");
+        }
+        match read_private_file_nofollow(&path, 4096) {
+            Err(PrivateFileError::BadOwner) => {}
+            Err(PrivateFileError::Open(error))
+                if error.kind() == io::ErrorKind::PermissionDenied => {}
+            other => panic!("foreign-owned file must be rejected: {other:?}"),
+        }
+    }
+
+    /// A foreign-owned but world-readable system file exercises the owner
+    /// check even for an unprivileged test user that cannot chown(2). The
+    /// file is only opened, never read beyond the validation failure. When
+    /// the test itself runs as that owner (for example as root), there is
+    /// nothing foreign to test and the case is skipped.
+    #[test]
+    fn read_private_file_nofollow_rejects_foreign_owned_system_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = Path::new("/etc/passwd");
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            eprintln!("SKIP: /etc/passwd is unavailable");
+            return;
+        };
+        if !meta.is_file() {
+            eprintln!("SKIP: /etc/passwd is not a regular file");
+            return;
+        }
+        if meta.uid() == euid() {
+            eprintln!("SKIP: /etc/passwd is owned by the test user");
+            return;
+        }
+        assert!(matches!(
+            read_private_file_nofollow(path, 4096),
+            Err(PrivateFileError::BadOwner)
+        ));
     }
 
     /// Parent carries setgid (k8s emptyDir / local-path roots): children

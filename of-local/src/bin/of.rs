@@ -7,11 +7,11 @@
 //! serializes against a running serve). Secret values come from stdin
 //! only — never argv (shell history / ps).
 
-use of_local::cli::args::{arg, num_flag, positional, positional_with_bare};
+use of_local::cli::args::{arg, is_bare_flag, num_flag, positional, positional_with_bare};
 use of_local::cli::durable_objects::cmd_durable_objects_plane;
 use of_local::cli::hyperdrive::cmd_hyperdrive;
 use of_local::cli::k2::cmd_k2;
-use of_local::cli::output::print_json;
+use of_local::cli::output::{json_mode, print_error_json, print_json};
 use of_local::cli::pg::cmd_pg;
 use of_local::cli::plane::{
     cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, plane_unreachable_message,
@@ -66,31 +66,33 @@ USAGE:
            (approve in the browser, like `wrangler login`; admin only; OF_CONSOLE_URL works too;
             the plane API defaults to the console origin unless --url or OF_PLANE_URL is set)
   of logout [--profile <name>]
-  of profiles
-  of whoami [--profile <name>]
+  of profiles [--json]
+  of whoami [--profile <name>] [--json]
   of delete [--profile <name> | --root <dir>] --worker <name>  (control plane or standalone root)
-  of kv namespace list [--profile <name>]
+  of kv namespace list [--profile <name>] [--json]
   of kv namespace create <title> [--profile <name>]
   of kv namespace delete <title|namespace-id> [--profile <name>]
-  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>] [--profile <name>]
-  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
+  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>] [--profile <name>] [--json]
+  of kv key get <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>] [--json]
+  of kv key delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
   of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
                                   [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
                                   [--wait-ms <n>] [--profile <name>]
   of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
-  of r2 bucket list|create <name> [--profile <name>]
+  of r2 bucket list [--profile <name>] [--json]
+  of r2 bucket create <name> [--profile <name>]
   of r2 bucket delete <name> [--wait-ms <n>] [--profile <name>]
-  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>] [--profile <name>]
-  of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
-  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>] [--profile <name>]
+  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>] [--profile <name>] [--json]
+  of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>] [--json]
+  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>] [--profile <name>] [--json]
   of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
                                    [--content-type <type>] [--metadata <json>] [--wait-ms <n>] [--profile <name>]
   of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
-  of d1 list [--profile <name>]
+  of d1 list [--profile <name>] [--json]
   of d1 create <name> [--profile <name>]
   of d1 delete <name|database-id> [--wait-ms <n>] [--profile <name>]
   of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>] [--wait-ms <n>] [--profile <name>]
-  of d1 migrations list|status (<name|database-id> | --database-id <id>) [--profile <name>]
+  of d1 migrations list|status (<name|database-id> | --database-id <id>) [--profile <name>] [--json]
   of d1 migrations apply (<name|database-id> | --database-id <id>)
                               [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
                               [--wait-ms <n>] [--profile <name>]
@@ -99,56 +101,56 @@ USAGE:
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
                [--wait-ms <n>] [--profile <name>]
   of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>] [--profile <name>]
-  of d1 promotions|stats (<name|database-id> | --database-id <id>) [--profile <name>]
-  of d1 info (<name|database-id> | --database-id <id>) [--profile <name>]   (metadata + live stats)
+  of d1 promotions|stats (<name|database-id> | --database-id <id>) [--profile <name>] [--json]
+  of d1 info (<name|database-id> | --database-id <id>) [--profile <name>] [--json]   (metadata + live stats)
   of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>] [--profile <name>]
   of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>] [--profile <name>]
-  of queues list [--profile <name>]
+  of queues list [--profile <name>] [--json]
   of queues create <name> [--delivery-delay-seconds|--delivery-delay-secs <n>] [--profile <name>]
   of queues delete <name|queue-id> [--wait-ms <n>] [--profile <name>]
   of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n> [--profile <name>]
   of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>] [--profile <name>]
-  of queues stats <name|queue-id> [--profile <name>]
-  of flagship list [--profile <name>]
-  of flagship get <app-id> [--profile <name>]
+  of queues stats <name|queue-id> [--profile <name>] [--json]
+  of flagship list [--profile <name>] [--json]
+  of flagship get <app-id> [--profile <name>] [--json]
   of flagship put <app-id> <config-file|-> [--profile <name>]
   of flagship delete <app-id> [--profile <name>]
   of flagship publish [--profile <name>]
-  of vectorize list [--profile <name>]
+  of vectorize list [--profile <name>] [--json]
   of vectorize create <name> --dimensions <n> --metric cosine|euclidean|dot-product [--profile <name>]
   of vectorize delete <name|index-id> [--wait-ms <n>] [--profile <name>]
-  of hyperdrive list [--profile <name>]
+  of hyperdrive list [--profile <name>] [--json]
   of hyperdrive create <name> --origin <url> --user <user> [--no-caching] [--profile <name>]
-  of hyperdrive get <name|id> [--profile <name>]
+  of hyperdrive get <name|id> [--profile <name>] [--json]
   of hyperdrive delete <name|id> [--profile <name>]
   of hyperdrive credential <name|id> --user <user> [--profile <name>]
-  of pg list [--profile <name>]
+  of pg list [--profile <name>] [--json]
   of pg create <name> --endpoint <url> --tenant-slug <slug> [--read-only] [--profile <name>]
-  of pg get <name|id> [--profile <name>]
+  of pg get <name|id> [--profile <name>] [--json]
   of pg update <name|id> [--endpoint <url>] [--tenant-slug <slug>] [--read-only|--read-write] [--profile <name>]
   of pg delete <name|id> [--profile <name>]
   of pg credential <name|id> [--profile <name>]
-  of k2 list [--profile <name>]
+  of k2 list [--profile <name>] [--json]
   of k2 create <stream> [--profile <name>]
-  of k2 get <name|stream-id> [--profile <name>]
+  of k2 get <name|stream-id> [--profile <name>] [--json]
   of k2 delete <name|stream-id> [--wait-ms <n>] [--profile <name>]
   of k2 subscribe <stream> <name> [--start-at earliest|latest] [--wait-ms <n>] [--profile <name>]
-  of k2 subscriptions <stream> [--wait-ms <n>] [--profile <name>]
+  of k2 subscriptions <stream> [--wait-ms <n>] [--profile <name>] [--json]
   of k2 unsubscribe <stream> <subscription-id> [--wait-ms <n>] [--profile <name>]
   of k2 consume <stream> <subscription-id> --worker <id> [--max-records <n>] [--wait-ms <n>] [--profile <name>]
   of k2 ack <stream> <subscription-id> <batch-id> [--worker <id>] [--wait-ms <n>] [--profile <name>]
   of k2 nack <stream> <subscription-id> <batch-id> [--worker <id>] [--wait-ms <n>] [--profile <name>]
   of k2 extend <stream> <subscription-id> <batch-id> --worker <id> [--wait-ms <n>] [--profile <name>]
-  of k2 config <stream> [--wait-ms <n>] [--profile <name>]
+  of k2 config <stream> [--wait-ms <n>] [--profile <name>] [--json]
   of k2 configure <stream> --retention-seconds <n> [--wait-ms <n>] [--profile <name>]
-  of secrets-store list [--profile <name>]
+  of secrets-store list [--profile <name>] [--json]
   of secrets-store put <store-id> <secret-name> [--profile <name>]
   of secrets-store delete <store-id> <secret-name> [--profile <name>]
   of secrets-store publish [--profile <name>]
-  of containers list [--profile <name>]
-  of containers info <name> [--profile <name>]
-  of containers templates [--profile <name>]
-  of containers build-env list <name> [--profile <name>]
+  of containers list [--profile <name>] [--json]
+  of containers info <name> [--profile <name>] [--json]
+  of containers templates [--profile <name>] [--json]
+  of containers build-env list <name> [--profile <name>] [--json]
   of containers build-env set <name> KEY=VALUE [--profile <name>]
   of containers build-env set <name> KEY --secret [--profile <name>]   (secret value on stdin)
   of containers build-env delete <name> KEY [--profile <name>]
@@ -160,15 +162,15 @@ USAGE:
   of containers delete <name> [--purge-volumes] [--profile <name>]
   of containers restart <name> [--profile <name>]
   of containers rollback <name> --deployment <id> [--profile <name>]
-  of containers deployments <name> [--profile <name>]
-  of containers logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>]
-  of containers builds <name> [--limit <n>] [--profile <name>]
+  of containers deployments <name> [--profile <name>] [--json]
+  of containers logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>] [--json]
+  of containers builds <name> [--limit <n>] [--profile <name>] [--json]
   of containers builds logs <name> <build-id> [--follow] [--profile <name>]
-  of containers source show <name> [--profile <name>]
+  of containers source show <name> [--profile <name>] [--json]
   of containers source connect <name> --installation <id> --repo <owner/name> --branch <b>
            [--root <dir>] [--dockerfile <path>] [--target <t>] [--build-arg K=V]... [--profile <name>]
   of containers source disconnect <name> [--profile <name>]
-  of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>]
+  of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>] [--json]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build --format openflare-artifact --output <dir> [--env <name>] [--var K:V]… [--tag <t>]
@@ -185,52 +187,53 @@ USAGE:
   of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
   of hostnames add --root <dir> <worker> <hostname>
   of hostnames rm  --root <dir> <worker> <hostname>
-  of hostnames ls  --root <dir> <worker>
-  of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
+  of hostnames ls  --root <dir> <worker> [--json]
+  of hostnames add|rm [--profile <p>] --worker <name> [hostname]   (control plane)
+  of hostnames ls [--profile <p>] --worker <name> [--json]   (control plane)
   of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
   of secret rm  --root <dir> <secret_ref>
-  of secret ls  --root <dir>
+  of secret ls  --root <dir> [--json]
   of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin)
   of secret bulk [--profile <p>] --worker <name> [file|-] [--format json|dotenv]
                                 (file or stdin: {\"KEY\":\"value\"} — null deletes — or dotenv)
   of secret rm  [--profile <p>] --worker <name> <KEY>
-  of secret ls  [--profile <p>] --worker <name>
-  of status  --root <dir>
-  of status [--profile <name>] --worker <name>                 (control plane)
-  of versions --root <dir> <worker>
-  of versions list --root <dir> <worker>
-  of versions list [--profile <p>] --worker <name>           (control plane)
+  of secret ls  [--profile <p>] --worker <name> [--json]
+  of status  --root <dir> [--json]
+  of status [--profile <name>] --worker <name> [--json]                 (control plane)
+  of versions --root <dir> <worker> [--json]
+  of versions list --root <dir> <worker> [--json]
+  of versions list [--profile <p>] --worker <name> [--json]           (control plane)
   of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>]
   of versions retention --root <dir> [--auto|--no-auto] [--max-age-days <n>] [--max-count <n>]
   of versions share --root <dir> [--worker <name|workerId>] [--ttl-seconds <n>] <version_id>
   of renew   --root <dir>
-  of key     --root <dir>                        (print trusted public key)
-  of health  --root <dir>                        (mgmt /healthz → exit code)
-  of probe   --url <http://host:port/path> | --file <path>
+  of key     --root <dir> [--json]                        (print trusted public key)
+  of health  --root <dir> [--json]                        (mgmt /healthz → exit code)
+  of probe   --url <http://host:port/path> | --file <path> [--json]
   of do-snapshot --root <dir> --worker <name> --class <uniqueKey> --tenant <id>
   of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --target-epoch <n>
   of do-failover-fence --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --expect-epoch <n> --reserved-for <holderId>
-  of worker-id --root <dir> <name|workerId>      (print workerId, one line)
-  of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
-  of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
-  of workflows list --worker <name> [--profile <name>]
+  of worker-id --root <dir> <name|workerId> [--json]      (print workerId, one line)
+  of do-key    --root <dir> <name|workerId> <className> [--json]  (print class uniqueKey)
+  of workflows --root <dir> <name|workerId> [--json]      (print declared workflows JSON)
+  of workflows list --worker <name> [--profile <name>] [--json]
   of workflows upsert <workflow> --worker <name> --class-name <class> --binding <env>
                    [--limits-steps <n>] [--script-name <worker>] [--profile <name>]
   of workflows delete <workflow> --worker <name> [--profile <name>]
-  of workflows stats <workflow> --worker <name> [--profile <name>]
-  of workflows instances <workflow> [--profile <name>]
-  of durable-objects list --worker <name> [--profile <name>]
+  of workflows stats <workflow> --worker <name> [--profile <name>] [--json]
+  of workflows instances <workflow> [--profile <name>] [--json]
+  of durable-objects list --worker <name> [--profile <name>] [--json]
   of durable-objects transfer --worker <name> --from-script <worker> --from <class> --to <class> [--profile <name>]
   of durable-objects rename --worker <name> --from <class> --to <class> [--profile <name>]
   of durable-objects delete --worker <name> --class <class> [--profile <name>]
-  of durable-objects stats <class> [--profile <name>]
-  of durable-objects instances <class> [--profile <name>]
+  of durable-objects stats <class> [--profile <name>] [--json]
+  of durable-objects instances <class> [--profile <name>] [--json]
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
   of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
   of metrics --root <dir>                        (Prometheus text off the mgmt socket)
-  of queue-metrics --root <dir> (--queue-id <26 chars> | --queue-name <name> [--tenant <id>])
+  of queue-metrics --root <dir> (--queue-id <26 chars> | --queue-name <name> [--tenant <id>]) [--json]
 ";
 
 /// `of` / `of --help`: the everyday commands only. The full reference
@@ -285,13 +288,16 @@ async fn main() -> ExitCode {
         )
         .init();
     let update = of_local::update_check::start(option_env!("OF_RELEASE_TAG"), &args);
+    let json_errors = json_mode(&args);
     let code = match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!(
-                "of: {}",
-                of_local::terminal_text::sanitize_terminal_text(&e)
-            );
+            let message = of_local::terminal_text::sanitize_terminal_text(&e);
+            if json_errors {
+                print_error_json(&message);
+            } else {
+                eprintln!("of: {message}");
+            }
             ExitCode::FAILURE
         }
     };
@@ -370,6 +376,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         return print_command_help(cmd);
     }
+    validate_subcommand_tokens(&args)?;
     confirm_destructive(&args)?;
     match cmd {
         "--version" | "-V" | "version" => {
@@ -588,7 +595,11 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .ok_or("worker name or workerId required")?
                 .clone();
             let wid = direct(&root, |l| l.resolve_worker_id(&q))?;
-            println!("{wid}");
+            if json_mode(&args[1..]) {
+                print_json(&serde_json::json!({"workerId": wid}));
+            } else {
+                println!("{wid}");
+            }
             Ok(())
         }
         "do-key" => {
@@ -600,7 +611,11 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .clone();
             let class = pos.get(1).ok_or("DO class name required")?.clone();
             let key = direct(&root, |l| l.do_class_key(&worker, &class))?;
-            println!("{key}");
+            if json_mode(&args[1..]) {
+                print_json(&serde_json::json!({"uniqueKey": key}));
+            } else {
+                println!("{key}");
+            }
             Ok(())
         }
         "workflows" => {
@@ -639,7 +654,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         "health" => {
             let root = root_of(&args[1..])?;
-            cmd_health(&root)
+            cmd_health(&root, json_mode(&args[1..]))
         }
         // T37b-r: dump the in-process dispatcher metrics (of_queue_*)
         // over the mgmt socket — e2e diag and operators read these
@@ -666,7 +681,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
                 _ => return Err("require exactly one of --queue-id | --queue-name".into()),
             };
-            cmd_queue_metrics(&root, &queue_id)
+            cmd_queue_metrics(&root, &queue_id, json_mode(&args[1..]))
         }
         "probe" => cmd_probe(&args[1..]),
         "do-snapshot" => cmd_do_admin(&args[1..], "snapshot"),
@@ -735,7 +750,7 @@ fn confirm_destructive(args: &[String]) -> Result<(), String> {
     {
         return Ok(());
     }
-    if !args.iter().any(|a| a == "--json") && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+    if !json_mode(args) && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         use std::io::Write;
         eprint!("of {command} is destructive; type 'yes' to continue: ");
         let _ = std::io::stderr().flush();
@@ -768,6 +783,191 @@ fn usage_commands() -> Vec<&'static str> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+#[derive(Default)]
+struct SubcommandNode {
+    terminal: bool,
+    children: Vec<(String, SubcommandNode)>,
+}
+
+impl SubcommandNode {
+    fn child_mut(&mut self, token: &str) -> &mut SubcommandNode {
+        let index = match self.children.iter().position(|(name, _)| name == token) {
+            Some(index) => index,
+            None => {
+                self.children
+                    .push((token.to_string(), SubcommandNode::default()));
+                self.children.len() - 1
+            }
+        };
+        &mut self.children[index].1
+    }
+
+    fn child(&self, token: &str) -> Option<&SubcommandNode> {
+        self.children
+            .iter()
+            .find(|(name, _)| name == token)
+            .map(|(_, child)| child)
+    }
+}
+
+fn subcommand_tree(family: &str) -> SubcommandNode {
+    let mut root = SubcommandNode::default();
+    for path in of_local::cli_catalog::command_paths_in_usage_order(USAGE) {
+        if path.first().map(String::as_str) != Some(family) {
+            continue;
+        }
+        let mut node = &mut root;
+        for token in path.iter().skip(1) {
+            node = node.child_mut(token);
+        }
+        node.terminal = true;
+    }
+    root
+}
+
+fn canonical_subcommand_family(cmd: &str) -> &str {
+    match cmd {
+        "ae" => "analytics",
+        "container" => "containers",
+        _ => cmd,
+    }
+}
+
+fn canonical_subcommand_token<'a>(
+    parent: &str,
+    token: &'a str,
+    node: &SubcommandNode,
+    root_mode: bool,
+) -> &'a str {
+    match (parent, token) {
+        ("kv", "namespaces") => "namespace",
+        ("r2", "buckets") => "bucket",
+        ("workflows", "create") => "upsert",
+        ("versions", "ls") if !root_mode => "list",
+        ("versions", "ls") => token,
+        (_, "ls") if node.child("list").is_some() => "list",
+        (_, "rm") if node.child("delete").is_some() => "delete",
+        _ => token,
+    }
+}
+
+fn family_option_names(family: &str) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut value_options = std::collections::BTreeSet::new();
+    let mut bare_options = std::collections::BTreeSet::new();
+    for command in of_local::cli_catalog::parse(USAGE).commands {
+        if command.path.first().map(String::as_str) != Some(family) {
+            continue;
+        }
+        for flag in command.flags {
+            if flag.takes_value {
+                value_options.insert(flag.name);
+            } else {
+                bare_options.insert(flag.name);
+            }
+        }
+    }
+    (value_options, bare_options)
+}
+
+fn subcommand_positional_prefix(
+    args: &[String],
+    value_options: &std::collections::BTreeSet<String>,
+    bare_options: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let token = &args[index];
+        if token == "--" {
+            out.extend(args[index + 1..].iter().cloned());
+            break;
+        }
+        if token.starts_with("--") {
+            let (name, inline_value) = split_resource_option(token);
+            if !inline_value && (bare_options.contains(name) || is_bare_flag(name)) {
+                index += 1;
+                continue;
+            }
+            if value_options.contains(name) {
+                if inline_value {
+                    index += 1;
+                    continue;
+                }
+                if args
+                    .get(index + 1)
+                    .is_some_and(|next| next != "--" && !next.starts_with("--"))
+                {
+                    index += 2;
+                    continue;
+                }
+            }
+            break;
+        }
+        out.push(token.clone());
+        index += 1;
+    }
+    out
+}
+
+fn token_must_be_subcommand(parent: &str, root_mode: bool, remaining: usize) -> bool {
+    match parent {
+        "versions" => !root_mode || remaining > 1,
+        "workflows" => !root_mode,
+        "containers builds" => remaining != 1,
+        _ => false,
+    }
+}
+
+fn validate_subcommand_tokens(args: &[String]) -> Result<(), String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Ok(());
+    };
+    let family = canonical_subcommand_family(cmd);
+    let tree = subcommand_tree(family);
+    if tree.children.is_empty() {
+        return Ok(());
+    }
+    let root_mode = args
+        .iter()
+        .any(|token| token == "--root" || token.starts_with("--root="));
+    let (value_options, bare_options) = family_option_names(family);
+    let pos = subcommand_positional_prefix(&args[1..], &value_options, &bare_options);
+    let mut node = &tree;
+    let mut parent = family.to_string();
+    for (index, raw_token) in pos.iter().enumerate() {
+        let token = canonical_subcommand_token(&parent, raw_token, node, root_mode);
+        if let Some(child) = node.child(token) {
+            parent.push(' ');
+            parent.push_str(token);
+            node = child;
+            continue;
+        }
+        if node.children.is_empty() {
+            return Ok(());
+        }
+        let remaining = pos.len() - index;
+        if node.terminal && !token_must_be_subcommand(&parent, root_mode, remaining) {
+            return Ok(());
+        }
+        let mut valid: Vec<&str> = node
+            .children
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if parent == "versions" && !root_mode {
+            valid.retain(|name| *name == "list");
+        }
+        if valid.is_empty() {
+            return Ok(());
+        }
+        return Err(unknown_subcommand(&parent, raw_token, &valid));
+    }
+    Ok(())
 }
 
 /// USAGE lines for one command: its `  of <cmd>` lines plus their
@@ -818,6 +1018,25 @@ fn unknown_command(cmd: &str) -> String {
             "unknown command '{cmd}' — did you mean `of {c}`?\n    run `of --help` to list commands"
         ),
         None => format!("unknown command '{cmd}'\n    run `of --help` to list commands"),
+    }
+}
+
+fn unknown_subcommand(parent: &str, token: &str, valid: &[&str]) -> String {
+    let near = valid
+        .iter()
+        .map(|candidate| (edit_distance(token, candidate), *candidate))
+        .filter(|(distance, candidate)| {
+            *distance <= 2.max(candidate.len() / 4) && *distance < candidate.len()
+        })
+        .min();
+    let alternatives = valid.join(", ");
+    match near {
+        Some((_, candidate)) => format!(
+            "unknown {parent} subcommand '{token}' \u{2014} did you mean '{candidate}'?\n    valid {parent} subcommands: {alternatives}"
+        ),
+        None => format!(
+            "unknown {parent} subcommand '{token}'\n    valid {parent} subcommands: {alternatives}"
+        ),
     }
 }
 
@@ -877,7 +1096,7 @@ fn host_status_view(root: &Path) -> serde_json::Value {
 
 /// `of health` — management /healthz over the unix socket; exit 0
 /// iff the control plane reports healthy. Compose healthcheck.
-fn cmd_health(root: &Path) -> Result<(), String> {
+fn cmd_health(root: &Path, json: bool) -> Result<(), String> {
     // Validate the (possibly relocated, shared-/tmp) socket base
     // BEFORE reading the management token, let alone sending it:
     // an unvalidated base may be another local user's squat with a
@@ -887,8 +1106,15 @@ fn cmd_health(root: &Path) -> Result<(), String> {
         std::fs::read(of_local::keys::mgmt_token_path(root)).map_err(|e| format!("token: {e}"))?;
     let token = String::from_utf8(token).map_err(|_| "token utf8")?;
     let (status, body) = unix_http(&sock, "GET", "/healthz", Some(&token), None)?;
-    print!("{body}");
+    if !json {
+        print!("{body}");
+    }
     if status == 200 {
+        if json {
+            let value = serde_json::from_str(&body)
+                .map_err(|e| format!("healthz returned a non-JSON body: {e}"))?;
+            print_json(&value);
+        }
         Ok(())
     } else {
         Err(format!("healthz status {status}"))
@@ -917,7 +1143,7 @@ fn cmd_metrics(root: &Path) -> Result<(), String> {
 /// via the provider's [ofSql] channel (same auth model as the
 /// dispatcher). Prints the raw JSON body — backlog split into
 /// visible/inFlight/delayed/dead for queue-stall diagnosis.
-fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
+fn cmd_queue_metrics(root: &Path, queue_id: &str, json: bool) -> Result<(), String> {
     if queue_id.len() != 26
         || !queue_id
             .bytes()
@@ -979,7 +1205,13 @@ fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
             sanitize_terminal_text(&body[..body.len().min(200)])
         ));
     }
-    println!("{}", sanitize_terminal_text(body));
+    if json {
+        let value = serde_json::from_str(body)
+            .map_err(|e| format!("queue-metrics returned a non-JSON body: {e}"))?;
+        print_json(&value);
+    } else {
+        println!("{}", sanitize_terminal_text(body));
+    }
     Ok(())
 }
 
@@ -1103,8 +1335,9 @@ fn cmd_wfop(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_probe(args: &[String]) -> Result<(), String> {
-    if let Some(url) = arg(args, "--url") {
-        let url = url
+    let json = json_mode(args);
+    if let Some(raw_url) = arg(args, "--url") {
+        let url = raw_url
             .strip_prefix("http://")
             .ok_or("probe supports http:// only")?;
         let (authority, path) = url
@@ -1130,6 +1363,9 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         if (200..300).contains(&status) {
+            if json {
+                print_json(&serde_json::json!({"url": raw_url, "status": status}));
+            }
             return Ok(());
         }
         return Err(format!("probe status {status}"));
@@ -1138,6 +1374,9 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
         let meta = std::fs::metadata(path).map_err(|e| format!("file: {e}"))?;
         if meta.len() == 0 {
             return Err("file empty".into());
+        }
+        if json {
+            print_json(&serde_json::json!({"file": path, "bytes": meta.len()}));
         }
         return Ok(());
     }
@@ -1159,6 +1398,9 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
         // any tenant yet (desired empty or reconcile broken).
         if count == 0 {
             return Err("no listener sockets".into());
+        }
+        if json {
+            print_json(&serde_json::json!({"dir": dir, "listeners": count}));
         }
         return Ok(());
     }
@@ -2192,14 +2434,29 @@ fn check_deploy_target_flag_mix(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn read_plane_token_file(path: &str) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|e| format!("stat token file: {e}"))?;
-    let mode = meta.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        return Err(format!("token file must be mode 0600 (got {mode:03o})"));
+fn plane_token_file_error(error: of_securefs::PrivateFileError) -> String {
+    use of_securefs::PrivateFileError;
+    match error {
+        PrivateFileError::Open(e) => format!("open token file: {e}"),
+        PrivateFileError::Stat(e) => format!("stat token file: {e}"),
+        PrivateFileError::Read(e) => format!("read token file: {e}"),
+        PrivateFileError::NotRegularFile => "token file must be a regular file".into(),
+        PrivateFileError::BadMode(mode) => {
+            format!("token file must be mode 0600 (got {mode:03o})")
+        }
+        PrivateFileError::BadOwner => "token file must be owned by the effective user".into(),
+        PrivateFileError::TooLarge => "token file is too large".into(),
     }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read token file: {e}"))?;
+}
+
+fn read_plane_token_file(path: &str) -> Result<String, String> {
+    const PLANE_TOKEN_FILE_MAX_BYTES: u64 = 4096;
+    let raw = of_securefs::read_private_file_nofollow(
+        std::path::Path::new(path),
+        PLANE_TOKEN_FILE_MAX_BYTES,
+    )
+    .map_err(plane_token_file_error)?;
+    let raw = String::from_utf8(raw).map_err(|e| format!("read token file: {e}"))?;
     let token = raw.trim().to_string();
     if token.is_empty() {
         return Err("token file is empty".into());
@@ -2424,6 +2681,27 @@ fn new_pkce_verifier_challenge() -> Result<(String, String), String> {
     Ok((verifier, challenge))
 }
 
+/// Answer the loopback client and close without a TCP reset: half-close the
+/// write side, then briefly drain unread request bytes so the peer can read
+/// the response before the socket is dropped.
+async fn close_loopback_with_response(sock: &mut tokio::net::TcpStream, response: &[u8]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = sock.write_all(response).await;
+    let _ = sock.shutdown().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut discard = [0u8; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, sock.read(&mut discard)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(_)) => continue,
+        }
+    }
+}
+
 /// Browser-login implementation with the opener seam separated so tests
 /// can drive the loopback callback without starting a desktop browser.
 async fn browser_login_with_opener<F>(
@@ -2515,14 +2793,51 @@ where
     let code = tokio::time::timeout(std::time::Duration::from_secs(approval_wait_seconds), async {
         loop {
             let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
-            let mut buf = vec![0u8; 8192];
-            let n = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf)).await {
-                Ok(Ok(n)) => n,
-                _ => continue,
+            let bad_request = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let head = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut buf = vec![0u8; 8192];
+                let mut filled = 0usize;
+                loop {
+                    if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                        return Ok(Some(buf[..filled].to_vec()));
+                    }
+                    if filled == buf.len() {
+                        return Ok(None);
+                    }
+                    match sock.read(&mut buf[filled..]).await {
+                        Ok(0) => return Ok(None),
+                        Ok(n) => filled += n,
+                        Err(_) => return Err(()),
+                    }
+                }
+            })
+            .await;
+            let head = match head {
+                Ok(Ok(Some(head))) => head,
+                Ok(Ok(None)) | Err(_) => {
+                    close_loopback_with_response(&mut sock, bad_request).await;
+                    continue;
+                }
+                Ok(Err(())) => continue,
             };
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
-            let Ok(u) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else { continue };
+            let req = String::from_utf8_lossy(&head);
+            let request_line = req.split("\r\n").next().unwrap_or("");
+            let mut parts = request_line.split(' ');
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let version = parts.next().unwrap_or("");
+            if parts.next().is_some()
+                || method.is_empty()
+                || !target.starts_with('/')
+                || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            {
+                close_loopback_with_response(&mut sock, bad_request).await;
+                continue;
+            }
+            let Ok(u) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else {
+                close_loopback_with_response(&mut sock, bad_request).await;
+                continue;
+            };
             if u.path() != "/callback" {
                 let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
                 continue;
@@ -2538,7 +2853,10 @@ where
             }
             if let Some(err) = q.get("error") {
                 let _ = sock.write_all(respond(CallbackPage::Denied).as_bytes()).await;
-                return Err(format!("login denied in browser ({err})"));
+                return Err(format!(
+                    "login denied in browser ({})",
+                    sanitize_terminal_text(err)
+                ));
             }
             if let Some(code) = q.get("code") {
                 let _ = sock.write_all(respond(CallbackPage::Approved).as_bytes()).await;
@@ -2991,6 +3309,26 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
         return Err("of profiles takes no positional arguments".into());
     }
     let cfg = load_plane_config()?;
+    if json_mode(args) {
+        let profiles: Vec<serde_json::Value> = cfg
+            .profiles
+            .iter()
+            .map(|(name, profile)| {
+                serde_json::json!({
+                    "name": name,
+                    "url": profile.url,
+                    "cellId": profile.cell_id,
+                    "teamId": profile.team_id,
+                    "current": cfg.current_profile.as_deref() == Some(name),
+                })
+            })
+            .collect();
+        print_json(&serde_json::json!({
+            "currentProfile": cfg.current_profile,
+            "profiles": profiles,
+        }));
+        return Ok(());
+    }
     if cfg.profiles.is_empty() {
         println!("no profiles configured; {}", of_local::plane::sign_in_hint());
         return Ok(());
@@ -4417,6 +4755,12 @@ async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    if output.as_deref() == Some("-") && json_mode(options) {
+        return Err(
+            "--json cannot be combined with raw object output (--output -, --file -, or --pipe)"
+                .into(),
+        );
+    }
     let (client, cell, _team) = plane_context(options).await?;
     let wait_ms = cell_op_wait_ms(options)?;
     match action {
@@ -6608,7 +6952,11 @@ async fn cmd_containers_build_env(args: &[String]) -> Result<(), String> {
     if !arity_ok {
         return Err("usage: of containers build-env list <name>|set <name> KEY=VALUE|set <name> KEY --secret|delete <name> KEY [--profile <name>]".into());
     }
-    let bare: &[&str] = if action == "set" { &["--secret"] } else { &[] };
+    let bare: &[&str] = match action {
+        "set" => &["--secret"],
+        "list" | "ls" => &["--json"],
+        _ => &[],
+    };
     validate_resource_option_syntax_repeatable(
         resource_option_args(args),
         &["--profile"],
@@ -6727,11 +7075,11 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         ),
         "delete" | "rm" => (&["--profile"], &["--purge-volumes"]),
         "rollback" => (&["--profile", "--deployment"], &[]),
-        "logs" => (&["--profile", "--limit", "--level", "--q"], &[]),
+        "logs" => (&["--profile", "--limit", "--level", "--q"], &["--json"]),
         "builds" if pos.get(1).map(String::as_str) == Some("logs") => {
             (&["--profile"], &["--follow"])
         }
-        "builds" => (&["--profile", "--limit"], &[]),
+        "builds" => (&["--profile", "--limit"], &["--json"]),
         "source" if pos.get(1).map(String::as_str) == Some("connect") => (
             &[
                 "--profile",
@@ -6745,7 +7093,9 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
             ],
             &[],
         ),
-        _ => (&["--profile"], &[]),
+        "source" if pos.get(1).map(String::as_str) == Some("show") => (&["--profile"], &["--json"]),
+        "source" if pos.get(1).map(String::as_str) == Some("disconnect") => (&["--profile"], &[]),
+        _ => (&["--profile"], &["--json"]),
     };
     validate_resource_option_syntax_repeatable(
         resource_option_args(args),
@@ -9241,6 +9591,137 @@ mod tests {
     }
 
     #[test]
+    fn every_catalogued_fixed_command_path_passes_subcommand_validation() {
+        for path in of_local::cli_catalog::command_paths_in_usage_order(USAGE) {
+            assert!(
+                validate_subcommand_tokens(&path).is_ok(),
+                "{} unexpectedly rejected",
+                path.join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_subcommand_names_token_and_lists_position_alternatives() {
+        let err = validate_subcommand_tokens(&argv(&["kv", "namspace", "list"])).unwrap_err();
+        assert!(err.contains("unknown kv subcommand 'namspace'"), "{err}");
+        assert!(err.contains("did you mean 'namespace'?"), "{err}");
+        assert!(
+            err.contains("valid kv subcommands: namespace, key, bulk"),
+            "{err}"
+        );
+
+        let nested = validate_subcommand_tokens(&argv(&[
+            "queues", "consumer", "htp", "add", "queue",
+        ]))
+        .unwrap_err();
+        assert!(
+            nested.contains("unknown queues consumer subcommand 'htp'"),
+            "{nested}"
+        );
+        assert!(nested.contains("did you mean 'http'?"), "{nested}");
+        assert!(
+            nested.contains("valid queues consumer subcommands: http"),
+            "{nested}"
+        );
+
+        let far = validate_subcommand_tokens(&argv(&["kv", "zzzzzz", "list"])).unwrap_err();
+        assert!(!far.contains("did you mean"), "{far}");
+        assert!(far.contains("valid kv subcommands:"), "{far}");
+    }
+
+    #[test]
+    fn subcommand_validation_keeps_aliases_and_dynamic_operands() {
+        let valid: &[&[&str]] = &[
+            &["kv", "namespaces", "ls"],
+            &["kv", "namespace", "rm", "cache"],
+            &["r2", "buckets", "ls"],
+            &["hostnames", "ls", "--root", "root", "worker"],
+            &["hostnames", "rm", "--root", "root", "worker", "example.com"],
+            &["secret", "ls", "--root", "root"],
+            &["secret", "rm", "--root", "root", "ref"],
+            &["workflows", "create", "workflow", "--worker", "worker"],
+            &["versions", "ls", "--worker", "worker"],
+            &["versions", "--root", "root", "worker"],
+            &["workflows", "--root", "root", "worker"],
+            &["containers", "builds", "web"],
+            &[
+                "containers",
+                "build-env",
+                "--secret",
+                "set",
+                "web",
+                "KEY",
+            ],
+        ];
+        for args in valid {
+            assert!(
+                validate_subcommand_tokens(&argv(args)).is_ok(),
+                "{} unexpectedly rejected",
+                args.join(" ")
+            );
+        }
+
+        let versions = validate_subcommand_tokens(&argv(&[
+            "versions", "lst", "worker", "--root", "root",
+        ]))
+        .unwrap_err();
+        assert!(versions.contains("did you mean 'list'?"), "{versions}");
+
+        let builds = validate_subcommand_tokens(&argv(&[
+            "containers", "builds", "log", "web", "build-id",
+        ]))
+        .unwrap_err();
+        assert!(
+            builds.contains("unknown containers builds subcommand 'log'"),
+            "{builds}"
+        );
+        assert!(builds.contains("did you mean 'logs'?"), "{builds}");
+    }
+
+    #[test]
+    fn subcommand_scanner_respects_interspersed_options_and_defers_unknown_options() {
+        let interspersed = validate_subcommand_tokens(&argv(&[
+            "kv", "--profile", "default", "namspace", "list",
+        ]))
+        .unwrap_err();
+        assert!(
+            interspersed.contains("unknown kv subcommand 'namspace'"),
+            "{interspersed}"
+        );
+
+        let bare = validate_subcommand_tokens(&argv(&[
+            "kv", "--json", "namspace", "list",
+        ]))
+        .unwrap_err();
+        assert!(bare.contains("unknown kv subcommand 'namspace'"), "{bare}");
+
+        assert!(
+            validate_subcommand_tokens(&argv(&["kv", "--wat", "namespace", "list"])).is_ok()
+        );
+        assert!(
+            validate_subcommand_tokens(&argv(&["kv", "--json=true", "namspace", "list"])).is_ok()
+        );
+        assert!(
+            validate_subcommand_tokens(&argv(&[
+                "kv", "--profile", "--json", "namspace", "list",
+            ]))
+            .is_ok()
+        );
+        assert!(
+            validate_subcommand_tokens(&argv(&[
+                "containers",
+                "build-env",
+                "--secret",
+                "set",
+                "web",
+                "KEY",
+            ]))
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn command_usage_is_scoped() {
         let u = command_usage("dev").unwrap();
         assert!(u.contains("--facade-dist"), "continuation lines kept");
@@ -9268,6 +9749,37 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn plane_token_file_accepts_valid_owner_only_file() {
+        let root = of_securefs::ShortRoot::new("of1137tok").unwrap();
+        let path = root.path().join("plane-token");
+        let token = "a".repeat(32);
+        of_securefs::atomic_write(&path, format!("{token}\n").as_bytes(), 0o600).unwrap();
+        assert_eq!(
+            read_plane_token_file(path.to_str().unwrap()).unwrap(),
+            token
+        );
+    }
+
+    #[test]
+    fn plane_token_file_rejects_symlink_leaf() {
+        let root = of_securefs::ShortRoot::new("of1137sym").unwrap();
+        let target = root.path().join("target");
+        let token = "a".repeat(32);
+        of_securefs::atomic_write(&target, token.as_bytes(), 0o600).unwrap();
+        let link = root.path().join("plane-token-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = read_plane_token_file(link.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("token file"), "{err}");
+    }
+
+    #[test]
+    fn plane_token_file_rejects_non_regular_file() {
+        let root = of_securefs::ShortRoot::new("of1137dir").unwrap();
+        let err = read_plane_token_file(root.path().to_str().unwrap()).unwrap_err();
+        assert_eq!(err, "token file must be a regular file");
     }
 
     #[test]
@@ -9888,13 +10400,30 @@ mod tests {
         String::from_utf8_lossy(&response).into_owned()
     }
 
+    async fn send_raw_request(port: u16, request: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        socket.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
     /// Drive the real browser-login state machine: capture the console URL
-    /// instead of opening a browser, then complete the loopback callback on
-    /// the port present in the successful registration body.
-    async fn complete_mock_browser_login(
+    /// instead of opening a browser, then run `callback` with the registered
+    /// loopback port and the real callback state.
+    async fn drive_mock_browser_login<C, Fut, R>(
         plane_url: &str,
         state: MockBrowserPlaneState,
-    ) -> (Result<String, String>, reqwest::Url) {
+        callback: C,
+    ) -> (Result<String, String>, reqwest::Url, R)
+    where
+        C: FnOnce(u16, String) -> Fut,
+        Fut: std::future::Future<Output = R>,
+    {
         let args = argv(&["--console-url", plane_url]);
         let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel();
         let completed = state.completed_registrations.clone();
@@ -9918,20 +10447,37 @@ mod tests {
                 )
             };
             let callback_state = assert_mock_auth_url(&auth_url, &expected_id);
-            let wrong_state = send_browser_callback(port, "wrong-state").await;
-            assert!(
-                wrong_state.contains("Sign-in not completed"),
-                "forged state was not rejected: {wrong_state}"
-            );
-            let response = send_browser_callback(port, &callback_state).await;
-            assert!(response.contains("200 OK"), "{response}");
-            auth_url
+            let result = callback(port, callback_state).await;
+            (auth_url, result)
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(login, callback)
-        })
-        .await
-        .expect("browser-login mock plane test timed out")
+        let (login_result, (auth_url, result)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(login, callback)
+            })
+            .await
+            .expect("browser-login mock plane test timed out");
+        (login_result, auth_url, result)
+    }
+
+    /// Drive the real browser-login state machine: capture the console URL
+    /// instead of opening a browser, then complete the loopback callback on
+    /// the port present in the successful registration body.
+    async fn complete_mock_browser_login(
+        plane_url: &str,
+        state: MockBrowserPlaneState,
+    ) -> (Result<String, String>, reqwest::Url) {
+        let (login_result, auth_url, ()) =
+            drive_mock_browser_login(plane_url, state, |port, callback_state| async move {
+                let wrong_state = send_browser_callback(port, "wrong-state").await;
+                assert!(
+                    wrong_state.contains("Sign-in not completed"),
+                    "forged state was not rejected: {wrong_state}"
+                );
+                let response = send_browser_callback(port, &callback_state).await;
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        (login_result, auth_url)
     }
 
     fn assert_exchange_matches_registration(
@@ -10066,6 +10612,76 @@ mod tests {
         assert!(err.contains("login request expires"), "{err}");
         assert!(err.contains("run `of login` again"), "{err}");
         assert!(plane.state.exchanges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_completes_split_callback_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _, ()) =
+            drive_mock_browser_login(&plane.plane_url, state, |port, callback_state| async move {
+                let request = format!(
+                    "GET /callback?state={callback_state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n"
+                );
+                let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                for chunk in request.as_bytes().chunks(16) {
+                    socket.write_all(chunk).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let mut response = Vec::new();
+                socket.read_to_end(&mut response).await.unwrap();
+                let response = String::from_utf8_lossy(&response);
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        assert_eq!(login_result.unwrap(), MOCK_CLI_AUTH_TOKEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_rejects_oversized_callback_request_head() {
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _, ()) =
+            drive_mock_browser_login(&plane.plane_url, state, |port, callback_state| async move {
+                let mut request = format!(
+                    "GET /callback?state={callback_state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nx-pad: "
+                );
+                while request.len() <= 8192 {
+                    request.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                }
+                request.push_str("\r\n\r\n");
+                let response = send_raw_request(port, request.as_bytes()).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 400 Bad Request"),
+                    "oversized request head was not rejected: {response}"
+                );
+                let response = send_browser_callback(port, &callback_state).await;
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        assert_eq!(login_result.unwrap(), MOCK_CLI_AUTH_TOKEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_rejects_malformed_callback_request() {
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _, ()) =
+            drive_mock_browser_login(&plane.plane_url, state, |port, callback_state| async move {
+                let response = send_raw_request(port, b"GARBAGE\r\n\r\n").await;
+                assert!(
+                    response.starts_with("HTTP/1.1 400 Bad Request"),
+                    "malformed request was not rejected: {response}"
+                );
+                let response = send_browser_callback(port, &callback_state).await;
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        assert_eq!(login_result.unwrap(), MOCK_CLI_AUTH_TOKEN);
     }
 
     struct RedirectTarget {
@@ -10960,7 +11576,7 @@ mod tests {
                 }
             }
         });
-        let err = cmd_health(&root).unwrap_err();
+        let err = cmd_health(&root, false).unwrap_err();
         stop.store(true, Ordering::SeqCst);
         let captured = server.join().unwrap();
         assert!(
@@ -11017,7 +11633,7 @@ mod tests {
             );
             String::from_utf8_lossy(&buf).into_owned()
         });
-        let result = cmd_health(&root);
+        let result = cmd_health(&root, false);
         let captured = server.join().unwrap();
         assert!(result.is_ok(), "{result:?}");
         assert!(captured.contains("/healthz"), "{captured}");

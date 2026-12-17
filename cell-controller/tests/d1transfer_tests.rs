@@ -182,7 +182,7 @@ async fn export_then_import_roundtrip_through_cell_and_plane() {
     let (sql_url, registry) = start_of_sql(&tmp).await;
     let (plane_url, plane_store) = start_plane().await;
     write_rows(&registry, DB1);
-    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token".into(), Duration::from_secs(30)).unwrap());
+    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap());
     let exec = make_executor(&sql_url, &tmp, plane);
 
     // EXPORT.
@@ -234,7 +234,7 @@ async fn import_digest_mismatch_fails_closed() {
     let (sql_url, registry) = start_of_sql(&tmp).await;
     let (plane_url, plane_store) = start_plane().await;
     write_rows(&registry, DB1);
-    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token".into(), Duration::from_secs(30)).unwrap());
+    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap());
     let exec = make_executor(&sql_url, &tmp, plane);
     // Plant an artifact, then claim a wrong digest.
     plane_store.artifacts.lock().unwrap().insert(
@@ -265,7 +265,7 @@ async fn export_payload_validation_is_strict() {
     let (sql_url, registry) = start_of_sql(&tmp).await;
     let (plane_url, _store) = start_plane().await;
     write_rows(&registry, DB1);
-    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token".into(), Duration::from_secs(30)).unwrap());
+    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap());
     let exec = make_executor(&sql_url, &tmp, plane);
     for (name, payload) in [
         ("bad mode", serde_json::json!({"mode": "everything"})),
@@ -294,7 +294,7 @@ async fn import_payload_validation_is_strict() {
     let tmp = TempDir::new().unwrap();
     let (sql_url, _) = start_of_sql(&tmp).await;
     let (plane_url, _store) = start_plane().await;
-    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token".into(), Duration::from_secs(30)).unwrap());
+    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap());
     let exec = make_executor(&sql_url, &tmp, plane);
     for payload in [
         serde_json::json!({"assetId": "../etc/passwd", "sha256": "a".repeat(64), "bytes": 10}),
@@ -314,7 +314,7 @@ async fn transfer_ops_require_control_plane_tenant_attribution() {
     // Neither endpoint is contacted: tenant validation must fail before any
     // artifact download/upload or of-sql submission.
     let plane = Arc::new(
-        D1TransferPlane::new("http://127.0.0.1:9", "cell-1", "token".into(), Duration::from_secs(1))
+        D1TransferPlane::new("http://127.0.0.1:9", "cell-1", "token", Duration::from_secs(1))
             .unwrap(),
     );
     let exec = make_executor("http://127.0.0.1:9", &tmp, plane);

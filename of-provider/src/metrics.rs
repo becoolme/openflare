@@ -3,10 +3,12 @@
 //! `worker_id` comes from the `x-open-compute-worker-id` header — the
 //! same header the [`crate::authorize::Authorizer`] verifies against
 //! the signed `compute.desired` snapshot before the binding executes.
-//! Malformed/absent headers fold to `_unknown`; cardinality is capped
+//! Malformed/absent headers fold to `_unknown`; cardinality is hard-capped
 //! per metric and folds every identity label (`tenant`, `worker_id`,
-//! `queue`, `bucket`) into `_overflow` past the cap. Fixed enum
-//! labels only — never paths, methods or tenant data. Series for a
+//! `queue`, `bucket`) into `_overflow` past the first cap. Fixed enum
+//! labels only — never paths, methods or tenant data; if one mistakenly
+//! carries dynamic values, the terminal all-`_overflow` ceiling still
+//! bounds the metric. Series for a
 //! tenant that leaves the desired set are removed via
 //! [`forget_tenant`] instead of leaking for the process lifetime.
 

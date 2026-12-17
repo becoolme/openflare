@@ -80,7 +80,7 @@ async fn http_auto_failover_promotes_and_reports() {
     let deps = cell_controller::d1_auto::HttpAutoDeps::new(
         &format!("http://{cp_addr}"),
         "cell-1",
-        "cell-token".into(),
+        "cell-token",
         b"secret".to_vec(),
     )
     .unwrap();

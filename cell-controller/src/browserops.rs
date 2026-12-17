@@ -21,6 +21,7 @@
 //! never pull the kind to a fake failure — it remains pending server-side
 //! until the control plane expires it.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -359,14 +360,14 @@ pub struct HttpBrowserRunArtifactSink {
     base_url: String,
     cell_id: String,
     http: reqwest::Client,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl HttpBrowserRunArtifactSink {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         reqwest::Url::parse(base_url).map_err(|e| format!("browser artifact base: {e}"))?;
@@ -382,7 +383,7 @@ impl HttpBrowserRunArtifactSink {
             base_url: base_url.trim_end_matches('/').to_string(),
             cell_id: cell_id.to_string(),
             http,
-            token,
+            token: token.into_token_provider(),
         })
     }
 
@@ -403,7 +404,7 @@ impl BrowserRunArtifactSink for HttpBrowserRunArtifactSink {
         let response = self
             .http
             .put(self.url(&artifact.op_id))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
             .header(ARTIFACT_SHA256_HEADER, artifact.sha256.as_str())
             .header(ARTIFACT_BYTES_HEADER, artifact.bytes.len().to_string())

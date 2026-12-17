@@ -1413,12 +1413,21 @@ pub async fn serve(
 
 type UpstreamBody = http_body_util::combinators::UnsyncBoxBody<Bytes, axum::Error>;
 
+/// Raw request host before normalization. RFC 9112 §3.2.2: when the
+/// request-target is absolute-form, the origin server MUST ignore the
+/// `Host` header and use the URI authority; origin-form requests
+/// (HTTP/1.1) carry the host in `Host`, and h2/h3 carry `:authority`
+/// which hyper exposes as `uri.authority()`.
 fn raw_request_host(req: &Request) -> Option<String> {
-    req.headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
+    req.uri()
+        .authority()
+        .map(|a| a.as_str().to_string())
+        .or_else(|| {
+            req.headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
 }
 
 fn request_host(req: &Request) -> Option<String> {
@@ -1773,10 +1782,9 @@ async fn proxy_inner(
     {
         panic!("ingress panic injection");
     }
-    // Host resolution: h1 carries `Host`; h2/h3 carry `:authority`,
-    // which hyper maps into `uri.authority()` (no Host header is
-    // synthesized). Per RFC 9110 §7.2 an explicit Host header wins
-    // when both are present.
+    // Host resolution: origin-form carries `Host`; absolute-form and
+    // h2/h3 `:authority` expose the target in `uri.authority()`, which
+    // wins over `Host` per RFC 9112 §3.2.2.
     let host = ingress_request_host(&state, &req).ok_or(IngressError::BadHost)?;
     let routes = state.routes.load();
     let target = routes
@@ -3519,6 +3527,41 @@ fn geoip_lookup_ip(
         .or_else(|| peer_is_untrusted_client.then(|| canon_ip(*peer)))
 }
 
+fn trim_ascii_ows(mut bytes: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = bytes {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = bytes {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// RFC 9110 §7.6.1: header names listed in an inbound `Connection`
+/// header are hop-by-hop and must not be forwarded. Parse every token
+/// across every `Connection` field, preserving raw bytes so a malformed
+/// value cannot hide a valid nominated name.
+fn connection_nominated_headers(inbound: &HeaderMap) -> Vec<&[u8]> {
+    let mut names = Vec::new();
+    for value in inbound.get_all(header::CONNECTION).iter() {
+        for token in value.as_bytes().split(|&b| b == b',') {
+            let token = trim_ascii_ows(token);
+            if !token.is_empty() {
+                names.push(token);
+            }
+        }
+    }
+    names
+}
+
 /// `worker`: the worker identity to inject (`x-of-*`, preview markers,
 /// cfBlob). `None` for a standalone-container target — the container is
 /// not workerd, so it gets only the rewritten forwarding / client-IP /
@@ -3536,9 +3579,15 @@ fn scrubbed_headers(
     ws_upgrade: bool,
 ) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(inbound.len() + 8);
+    let connection_nominated = connection_nominated_headers(inbound);
     for (name, value) in inbound {
         let lower = name.as_str();
-        if STRIP_REQUEST.contains(&lower) || STRIP_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        if STRIP_REQUEST.contains(&lower)
+            || STRIP_PREFIXES.iter().any(|p| lower.starts_with(p))
+            || connection_nominated
+                .iter()
+                .any(|nominated| nominated.eq_ignore_ascii_case(lower.as_bytes()))
+        {
             continue;
         }
         if name == header::HOST {
@@ -4800,6 +4849,73 @@ mod ws_tests {
             Version::HTTP_11,
             ws,
         )
+    }
+
+    #[test]
+    fn connection_nominated_headers_are_stripped_and_synthesized_survive() {
+        let inbound = hm(&[
+            ("connection", "close, x-foo, x-of-tenant-id"),
+            (
+                "connection",
+                "X-Forwarded-For,\tx-two , x-forwarded-proto, host",
+            ),
+            ("x-foo", "1"),
+            ("x-two", "2"),
+            ("x-keep", "kept"),
+            ("x-of-tenant-id", "evil"),
+            ("x-forwarded-for", "6.6.6.6"),
+            ("x-forwarded-proto", "https"),
+            ("host", "evil.example"),
+        ]);
+        let out = scrub(&inbound, false);
+        assert!(out.get("x-foo").is_none());
+        assert!(out.get("x-two").is_none());
+        assert_eq!(out.get("x-keep").unwrap(), "kept");
+        // Nominated fields this host re-synthesizes after the scrub stay.
+        assert_eq!(out.get("x-of-tenant-id").unwrap(), "t");
+        assert_eq!(out.get("x-forwarded-for").unwrap(), "203.0.113.9");
+        assert_eq!(out.get("x-forwarded-proto").unwrap(), "http");
+        assert_eq!(out.get(header::HOST).unwrap(), "app.example.com");
+    }
+
+    #[test]
+    fn connection_tokens_parse_around_non_utf8_bytes() {
+        let mut inbound = hm(&[("x-foo", "1"), ("x-keep", "kept")]);
+        inbound.append(
+            header::CONNECTION,
+            HeaderValue::from_bytes(b"x-foo, \xff").unwrap(),
+        );
+        let out = scrub(&inbound, false);
+        assert!(out.get("x-foo").is_none());
+        assert_eq!(out.get("x-keep").unwrap(), "kept");
+    }
+
+    fn request_with(uri: &str, host: Option<&str>) -> Request {
+        let mut b = Request::builder().uri(uri);
+        if let Some(host) = host {
+            b = b.header(header::HOST, host);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn request_host_prefers_uri_authority_over_host_header() {
+        // Absolute-form: the target URI authority wins (RFC 9112 §3.2.2).
+        let req = request_with("http://a.example/path", Some("b.example"));
+        assert_eq!(raw_request_host(&req).as_deref(), Some("a.example"));
+        assert_eq!(request_host(&req).as_deref(), Some("a.example"));
+
+        // Origin-form still uses Host, with normalization.
+        let origin = request_with("/path", Some("B.Example:8080"));
+        assert_eq!(request_host(&origin).as_deref(), Some("b.example"));
+
+        // h2/h3 authority-shaped request with no Host header.
+        let authority_only = request_with("https://c.example/", None);
+        assert_eq!(request_host(&authority_only).as_deref(), Some("c.example"));
+
+        // A malformed URI authority never falls back to a valid Host.
+        let invalid = request_with("http://a..example/", Some("app.example.com"));
+        assert_eq!(request_host(&invalid), None);
     }
 
     #[test]

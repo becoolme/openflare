@@ -1054,6 +1054,119 @@ async fn uri_authority_routes_when_host_header_absent() {
     handle.join().await;
 }
 
+/// #1138: RFC 9110 §7.6.1 — every header name listed in a `Connection`
+/// header is hop-by-hop and must not reach the worker. Fields the host
+/// re-synthesizes after the scrub are still emitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_nominated_headers_are_not_forwarded() {
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let handle = spawn(&rt, spec);
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+
+    let state = IngressState::new(
+        registry.clone(),
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    state.set_routes(RouteTable::from_desired(&desired_with_routes()));
+    let ig = start_ingress(&state).await;
+
+    let (status, _, body) = http_get(
+        ig.addr,
+        "app.example.com",
+        "/",
+        &[
+            (
+                "connection",
+                "x-foo, X-Bar, x-of-tenant-id, x-forwarded-for",
+            ),
+            ("x-foo", "1"),
+            ("x-bar", "2"),
+            ("x-keep", "kept"),
+            ("x-of-tenant-id", "evil"),
+            ("x-forwarded-for", "6.6.6.6"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!body.contains("hdr x-foo="), "body: {body}");
+    assert!(!body.contains("hdr x-bar="), "body: {body}");
+    assert!(body.contains("hdr x-keep=kept"), "body: {body}");
+    assert!(body.contains("hdr x-of-tenant-id=t1"), "body: {body}");
+    assert!(
+        body.contains("hdr x-forwarded-for=127.0.0.1"),
+        "body: {body}"
+    );
+    assert!(!body.contains("evil"), "body: {body}");
+    assert!(!body.contains("6.6.6.6"), "body: {body}");
+
+    drop(ig);
+    handle.send(SupervisorCmd::Stop).await;
+    wait_state(&rt, TenantState::Stopped, Duration::from_secs(8)).await;
+    handle.join().await;
+}
+
+/// #1138: an absolute-form request-target's authority wins over Host
+/// for routing (RFC 9112 §3.2.2), so of-host and an intermediary that
+/// routes by authority agree on the target host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn absolute_form_authority_wins_over_host_header() {
+    let registry = TenantRegistry::new();
+    let rt1 = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt1.clone());
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let handle = spawn(&rt1, spec);
+    wait_state(&rt1, TenantState::Ready, Duration::from_secs(8)).await;
+
+    let state = IngressState::new(
+        registry.clone(),
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    state.set_routes(RouteTable::from_desired(&desired_with_routes()));
+    let ig = start_ingress(&state).await;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn raw(addr: std::net::SocketAddr, request: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    // Authority a.example (routable worker) with Host b.example (dead
+    // tenant t2 in `desired_with_routes`): must route to a.example.
+    let text = raw(
+        ig.addr,
+        "GET http://app.example.com/ HTTP/1.1\r\nhost: b.example.com\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("stub ok"), "{text}");
+
+    // The reverse: authority b.example (not serving) with Host
+    // app.example must not route to app.example.
+    let text = raw(
+        ig.addr,
+        "GET http://b.example.com/ HTTP/1.1\r\nhost: app.example.com\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(!text.starts_with("HTTP/1.1 200"), "{text}");
+
+    drop(ig);
+    handle.send(SupervisorCmd::Stop).await;
+    wait_state(&rt1, TenantState::Stopped, Duration::from_secs(8)).await;
+    handle.join().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn b12_metrics_count_requests_and_stay_off_facade() {
     // Registry is process-global — unique worker/tenant ids keep the

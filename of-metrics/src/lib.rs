@@ -7,14 +7,24 @@
 //!   [`MAX_SERIES_PER_METRIC`] distinct label sets — beyond that every
 //!   identity label ([`IDENTITY_LABELS`]: `tenant`, `worker_id`,
 //!   `queue`, ...) in the label set folds to `_overflow` while bounded
-//!   enum labels (e.g. `reason`) are preserved, so the overflow series
-//!   stay bounded by the enum product. A label set with no identity
-//!   label folds *every* value to `_overflow`, so no label name can
-//!   bypass the cap. The process overflow counter increments once per
-//!   folded series creation. Folding is a pure function of the label
-//!   set, so repeated overflow calls resolve their folded series under
-//!   the read lock (per-metric counts are maintained incrementally —
-//!   no registry-wide scan, no write lock, no unbounded alias cache).
+//!   enum labels (e.g. `reason`) are preserved. That overflow layer is
+//!   itself capped at [`MAX_OVERFLOW_SERIES`] series, including one
+//!   terminal series whose every label value folds to `_overflow`, so a
+//!   metric never exceeds [`MAX_TOTAL_SERIES_PER_METRIC`] even when a
+//!   supposedly bounded enum label carries dynamic values. A label set
+//!   with no identity label folds *every* value to `_overflow`, so no
+//!   label name can bypass the cap. The process overflow counter
+//!   increments once per folded series creation and, once the hard
+//!   ceiling is reached, once per observation that has to fold into the
+//!   terminal series (or be dropped because its label shape has no
+//!   terminal series). A metric is expected to use one label-name
+//!   shape; mixed shapes still cannot grow memory, but an observation
+//!   whose shape has no terminal series at the hard ceiling is dropped
+//!   after being counted. Folding is a pure function of the label set
+//!   and the metric's current series count, so repeated overflow calls
+//!   resolve their folded series under the read lock (per-metric counts
+//!   are maintained incrementally — no registry-wide scan, no write
+//!   lock, no unbounded alias cache).
 //! - **Series removal**: [`Registry::remove_series`],
 //!   [`Registry::remove_matching`] and
 //!   [`Registry::remove_label_value`] delete stale series (deleted
@@ -35,6 +45,16 @@ use std::sync::{RwLock, RwLockReadGuard};
 /// Distinct series allowed per metric name before folding to
 /// `_overflow` (per B12 cardinality budget).
 pub const MAX_SERIES_PER_METRIC: usize = 1024;
+
+/// Overflow series allowed per metric name beyond
+/// [`MAX_SERIES_PER_METRIC`]. The terminal all-`_overflow` series is
+/// one of these slots, so dynamically valued non-identity labels cannot
+/// grow overflow series without bound.
+pub const MAX_OVERFLOW_SERIES: usize = 64;
+
+/// Hard ceiling on live series for one metric name, including exact,
+/// folded and terminal all-`_overflow` series.
+pub const MAX_TOTAL_SERIES_PER_METRIC: usize = MAX_SERIES_PER_METRIC + MAX_OVERFLOW_SERIES;
 
 /// Label value every identity label folds to once a metric hits
 /// [`MAX_SERIES_PER_METRIC`].
@@ -253,7 +273,8 @@ pub struct Registry {
     decls: RwLock<HashMap<&'static str, MetricMeta>>,
     /// Live series keyed by (metric, sorted labels), with counts.
     series: RwLock<SeriesState>,
-    /// `<overflow_metric>` count — folded series creations.
+    /// `<overflow_metric>` count — folded series creations, plus
+    /// terminally folded or dropped observations at the hard ceiling.
     overflow: AtomicU64,
     /// Name of the overflow counter metric (e.g.
     /// `of_host_series_overflow_total`).
@@ -379,7 +400,23 @@ impl Registry {
         }
     }
 
-    /// Fetch-or-create a series; enforces the per-name cap.
+    /// Fold every label value, including bounded enums, to `_overflow`.
+    /// This terminal shape is used when the overflow budget is
+    /// exhausted, so unbounded non-identity values cannot bypass the
+    /// hard ceiling.
+    fn hard_folded(key: &Key) -> Key {
+        Key {
+            metric: key.metric,
+            labels: key
+                .labels
+                .iter()
+                .map(|(k, _)| (k.clone(), OVERFLOW_LABEL_VALUE.to_string()))
+                .collect(),
+        }
+    }
+
+    /// Fetch-or-create a series; enforces the per-name soft cap and
+    /// hard ceiling.
     fn series_or<F: FnOnce() -> Series>(&self, key: Key, make: F) -> SeriesRef<'_> {
         // Fast path: read lock. A hit on the original key — or, once
         // the metric is at cap, on its folded key — returns here, so
@@ -390,7 +427,14 @@ impl Registry {
             if state.series.contains_key(&key) {
                 return SeriesRef::Read(state, key);
             }
-            if state.counts.get(&key.metric).copied().unwrap_or(0) >= MAX_SERIES_PER_METRIC {
+            let count = state.counts.get(&key.metric).copied().unwrap_or(0);
+            if count >= MAX_TOTAL_SERIES_PER_METRIC {
+                let hard = Self::hard_folded(&key);
+                if state.series.contains_key(&hard) {
+                    self.overflow.fetch_add(1, Ordering::Relaxed);
+                    return SeriesRef::Read(state, hard);
+                }
+            } else if count >= MAX_SERIES_PER_METRIC {
                 let folded = Self::folded(&key);
                 if folded != key && state.series.contains_key(&folded) {
                     return SeriesRef::Read(state, folded);
@@ -402,11 +446,35 @@ impl Registry {
             let count = state.counts.get(&key.metric).copied().unwrap_or(0);
             let key = if count >= MAX_SERIES_PER_METRIC {
                 let folded = Self::folded(&key);
-                if !state.series.contains_key(&folded) {
+                if count < MAX_TOTAL_SERIES_PER_METRIC && state.series.contains_key(&folded) {
+                    folded
+                } else if count >= MAX_TOTAL_SERIES_PER_METRIC {
+                    let hard = Self::hard_folded(&key);
+                    // Series creation is already counted below the
+                    // ceiling; at the ceiling every observation is
+                    // counted because terminal folding is lossy. If a
+                    // metric mixes label shapes, this shape's terminal
+                    // series may not exist and no slot remains to create
+                    // it; returning that absent key deliberately drops
+                    // the observation after counting it here.
+                    self.overflow.fetch_add(1, Ordering::Relaxed);
+                    hard
+                } else if count >= MAX_TOTAL_SERIES_PER_METRIC - 1
+                    && !state.series.contains_key(&Self::hard_folded(&key))
+                {
+                    // When the terminal series does not exist yet, the
+                    // final overflow slot is reserved for it. Reserving
+                    // that slot is what keeps a later insertion from
+                    // crossing the hard ceiling.
+                    let hard = Self::hard_folded(&key);
+                    state.insert(hard.clone(), make());
+                    self.overflow.fetch_add(1, Ordering::Relaxed);
+                    hard
+                } else {
                     state.insert(folded.clone(), make());
                     self.overflow.fetch_add(1, Ordering::Relaxed);
+                    folded
                 }
-                folded
             } else {
                 state.insert(key.clone(), make());
                 key
@@ -559,7 +627,7 @@ impl Registry {
         }
         let _ = writeln!(
             out,
-            "# HELP {0} Series folded into an `_overflow` label value after the per-metric cardinality cap.\n# TYPE {0} counter\n{0}{2} {1}",
+            "# HELP {0} Series folded into an `_overflow` label value after the per-metric cardinality cap, plus terminally folded observations at the hard ceiling.\n# TYPE {0} counter\n{0}{2} {1}",
             self.overflow_metric,
             self.overflow.load(Ordering::Relaxed),
             render_labels(&self.merged_labels(&[])),
@@ -635,6 +703,18 @@ pub const DURATION_BUCKETS: &[f64] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overflow_value(out: &str) -> u64 {
+        out.lines()
+            .find_map(|line| line.strip_prefix("of_test_overflow_total "))
+            .expect("overflow counter line")
+            .parse()
+            .expect("overflow counter value")
+    }
+
+    fn has_rendered_line(out: &str, expected: &str) -> bool {
+        out.lines().any(|line| line == expected)
+    }
 
     #[test]
     fn counter_renders_sorted_labels_and_escapes() {
@@ -721,6 +801,175 @@ mod tests {
                 .contains(&format!("tenant=\"_overflow\"}} {}", overflowed + 2)),
             "{}",
             r.render()
+        );
+    }
+
+    #[test]
+    fn dynamic_non_identity_overflow_hits_hard_ceiling() {
+        // One identity label plus a mistakenly dynamic non-identity
+        // label must not multiply overflow series without bound. The
+        // first overflow series preserve `reason`; the final overflow
+        // slot is the terminal all-`_overflow` series.
+        let r = Registry::new("of_test_overflow_total");
+        r.declare_counter("of_dynamic_overflow_total", "d");
+        for i in 0..10_000 {
+            r.inc(
+                "of_dynamic_overflow_total",
+                &[("tenant", "t"), ("reason", &format!("r{i}"))],
+                1.0,
+            );
+        }
+        assert_eq!(
+            r.series_count("of_dynamic_overflow_total"),
+            MAX_TOTAL_SERIES_PER_METRIC
+        );
+        let first_terminal = MAX_SERIES_PER_METRIC + MAX_OVERFLOW_SERIES - 1;
+        let terminal_events = 10_000 - first_terminal;
+        let out = r.render();
+        assert!(
+            has_rendered_line(
+                &out,
+                &format!(
+                    "of_dynamic_overflow_total{{reason=\"_overflow\",tenant=\"_overflow\"}} {terminal_events}"
+                )
+            ),
+            "{out}"
+        );
+        let last_preserved = first_terminal - 1;
+        assert!(
+            has_rendered_line(
+                &out,
+                &format!(
+                    "of_dynamic_overflow_total{{reason=\"r{last_preserved}\",tenant=\"_overflow\"}} 1"
+                )
+            ),
+            "{out}"
+        );
+        assert!(
+            !out.contains(&format!("reason=\"r{first_terminal}\"")),
+            "{out}"
+        );
+        assert!(!out.contains("reason=\"r9999\""), "{out}");
+        // Every overflow series creation is counted. The first terminal
+        // observation is the terminal series creation; every following
+        // observation at the hard ceiling is counted as an event.
+        let overflow_count = (MAX_OVERFLOW_SERIES + terminal_events - 1) as u64;
+        assert_eq!(overflow_value(&out), overflow_count, "{out}");
+
+        // Once the terminal series exists, repeat traffic resolves it
+        // without growing the metric.
+        r.inc(
+            "of_dynamic_overflow_total",
+            &[("tenant", "t"), ("reason", "r9999")],
+            2.0,
+        );
+        assert_eq!(
+            r.series_count("of_dynamic_overflow_total"),
+            MAX_TOTAL_SERIES_PER_METRIC
+        );
+        assert!(
+            has_rendered_line(
+                &r.render(),
+                &format!(
+                    "of_dynamic_overflow_total{{reason=\"_overflow\",tenant=\"_overflow\"}} {}",
+                    terminal_events + 2
+                )
+            ),
+            "{}",
+            r.render()
+        );
+        assert_eq!(overflow_value(&r.render()), overflow_count + 1);
+    }
+
+    #[test]
+    fn existing_terminal_allows_final_partial_slot_after_removal() {
+        // Once the terminal series exists, a removed exact series frees
+        // a slot that may hold one more enum-preserving overflow series.
+        // The hard ceiling still includes that terminal series.
+        let r = Registry::new("of_test_overflow_total");
+        r.declare_counter("of_removal_overflow_total", "d");
+        for i in 0..MAX_TOTAL_SERIES_PER_METRIC {
+            r.inc(
+                "of_removal_overflow_total",
+                &[("tenant", "t"), ("reason", &format!("r{i}"))],
+                1.0,
+            );
+        }
+        assert_eq!(
+            r.series_count("of_removal_overflow_total"),
+            MAX_TOTAL_SERIES_PER_METRIC
+        );
+        assert!(r.remove_series(
+            "of_removal_overflow_total",
+            &[("tenant", "t"), ("reason", "r0")]
+        ));
+        assert_eq!(
+            r.series_count("of_removal_overflow_total"),
+            MAX_TOTAL_SERIES_PER_METRIC - 1
+        );
+
+        r.inc(
+            "of_removal_overflow_total",
+            &[("tenant", "t"), ("reason", "r-extra")],
+            2.0,
+        );
+        assert_eq!(
+            r.series_count("of_removal_overflow_total"),
+            MAX_TOTAL_SERIES_PER_METRIC
+        );
+        let out = r.render();
+        assert!(
+            has_rendered_line(
+                &out,
+                "of_removal_overflow_total{reason=\"r-extra\",tenant=\"_overflow\"} 2"
+            ),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn mixed_label_shapes_stay_capped_and_count_drops() {
+        // Metrics are expected to use one label-name shape. If a caller
+        // violates that after the ceiling is full, the registry cannot
+        // create a differently shaped terminal series without breaking
+        // the ceiling, so it drops the observation and counts the loss.
+        let r = Registry::new("of_test_overflow_total");
+        r.declare_counter("of_mixed_overflow_total", "d");
+        for i in 0..MAX_TOTAL_SERIES_PER_METRIC {
+            r.inc(
+                "of_mixed_overflow_total",
+                &[("tenant", "t"), ("reason", &format!("r{i}"))],
+                1.0,
+            );
+        }
+        assert_eq!(
+            r.series_count("of_mixed_overflow_total"),
+            MAX_TOTAL_SERIES_PER_METRIC
+        );
+        assert_eq!(overflow_value(&r.render()), MAX_OVERFLOW_SERIES as u64);
+
+        r.inc(
+            "of_mixed_overflow_total",
+            &[("tenant", "t"), ("path", "/dynamic")],
+            5.0,
+        );
+        assert_eq!(
+            r.series_count("of_mixed_overflow_total"),
+            MAX_TOTAL_SERIES_PER_METRIC
+        );
+        let out = r.render();
+        assert!(!out.contains("path=\"/dynamic\""), "{out}");
+        assert!(
+            has_rendered_line(
+                &out,
+                "of_mixed_overflow_total{reason=\"_overflow\",tenant=\"_overflow\"} 1"
+            ),
+            "{out}"
+        );
+        assert_eq!(
+            overflow_value(&out),
+            MAX_OVERFLOW_SERIES as u64 + 1,
+            "{out}"
         );
     }
 
@@ -880,6 +1129,50 @@ mod tests {
         }
         let out = r.render();
         assert!(out.contains("of_c_total{worker_id=\"w1\"} 8000"), "{out}");
+    }
+
+    #[test]
+    fn concurrent_dynamic_overflow_never_exceeds_hard_ceiling() {
+        const THREADS: usize = 4;
+        const PER_THREAD: usize = 512;
+
+        let r = std::sync::Arc::new(Registry::new("of_test_overflow_total"));
+        r.declare_counter("of_concurrent_overflow_total", "c");
+        let mut hs = Vec::new();
+        for t in 0..THREADS {
+            let r = r.clone();
+            hs.push(std::thread::spawn(move || {
+                for i in 0..PER_THREAD {
+                    r.inc(
+                        "of_concurrent_overflow_total",
+                        &[("tenant", "t"), ("reason", &format!("r{t}-{i}"))],
+                        1.0,
+                    );
+                }
+            }));
+        }
+        for h in hs {
+            h.join().unwrap();
+        }
+
+        assert_eq!(
+            r.series_count("of_concurrent_overflow_total"),
+            MAX_TOTAL_SERIES_PER_METRIC
+        );
+        let first_terminal = MAX_SERIES_PER_METRIC + MAX_OVERFLOW_SERIES - 1;
+        let terminal_events = THREADS * PER_THREAD - first_terminal;
+        let overflow_count = (MAX_OVERFLOW_SERIES + terminal_events - 1) as u64;
+        let out = r.render();
+        assert!(
+            has_rendered_line(
+                &out,
+                &format!(
+                    "of_concurrent_overflow_total{{reason=\"_overflow\",tenant=\"_overflow\"}} {terminal_events}"
+                )
+            ),
+            "{out}"
+        );
+        assert_eq!(overflow_value(&out), overflow_count, "{out}");
     }
 
     /// Soak scale: `OF_SOAK_OPS` overrides the default iteration count
