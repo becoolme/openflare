@@ -1,0 +1,35 @@
+{
+  "schemaVersion": 1,
+  "id": "cron-basic",
+  "binding": "cron",
+  "title": "Cron trigger delivers scheduled() with controller.cron/scheduledTime",
+  "requiresWorkerd": true,
+  "evidence": [
+    "https://developers.cloudflare.com/workers/runtime-apis/handlers/scheduled/ (ScheduledController: cron, scheduledTime, noRetry(); it has no type field)",
+    "examples/standalone-cron/main.js + comments (standalone CronRunner ticks every 30 s; fires via facade-cron \u2192 Fetcher.scheduled)"
+  ],
+  "readyTimeoutMs": 180000,
+  "steps": [
+    {
+      "name": "scheduled() fires within one tick",
+      "request": {
+        "path": "/hits"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "fired": true,
+          "first": {
+            "cron": "* * * * *"
+          }
+        },
+        "bodyMatches": "\"scheduled_ms\":[1-9]"
+      },
+      "retry": {
+        "timeoutMs": 150000,
+        "intervalMs": 5000
+      },
+      "id": "s01-scheduled-fires-within-one-tick"
+    }
+  ]
+}

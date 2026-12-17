@@ -1,0 +1,63 @@
+{
+  "schemaVersion": 1,
+  "id": "k2-basic",
+  "binding": "k2",
+  "title": "K2 produce binding send() success, batch success, and oversize-record refusal through the real shim/facade/provider/of-sql chain",
+  "requiresWorkerd": true,
+  "evidence": [
+    "https://developers.cloudflare.com/k2/features/produce/ (worker binding send(records); records {content <=1MiB, headers map<string,string>}; batches are atomic)",
+    "facade/facade-k2.ts + facade/k2-wire.ts (cloudflare-internal:k2 shim emits /send; the facade forwards to the provider's {bindingId}/send route and relays the typed envelope)",
+    "of-provider/src/k2.rs (record <=1MB, batch <=5MB and <=10k records, headers shape enforced at ingress)",
+    "of-sql/src/k2.rs (produce + consume core: subscriptions, leases, ack/nack/extend — the storage half of the consume path, exercised by of-sql/tests/k2_tests.rs)",
+    "apps/plane/src/admin/services/k2.ts in becoolme/openflare-control (subscription/consume management API over K2_OP cell ops; consume itself is covered there, not by a worker binding, matching Cloudflare)"
+  ],
+  "steps": [
+    {
+      "name": "send one record with headers",
+      "request": {
+        "method": "POST",
+        "path": "/send"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "ok": true,
+          "hasError": false,
+          "threw": false
+        }
+      },
+      "id": "s01-send-one-record-with-headers"
+    },
+    {
+      "name": "send a two-record batch",
+      "request": {
+        "method": "POST",
+        "path": "/send-batch"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "ok": true,
+          "hasError": false,
+          "threw": false
+        }
+      },
+      "id": "s02-send-a-two-record-batch"
+    },
+    {
+      "name": "oversize record is refused",
+      "request": {
+        "method": "POST",
+        "path": "/send-err"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "refused": true,
+          "ok": false
+        }
+      },
+      "id": "s03-oversize-record-is-refused"
+    }
+  ]
+}

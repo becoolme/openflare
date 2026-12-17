@@ -1,0 +1,25 @@
+// Conformance case: queue-level delivery_delay inheritance and
+// per-message delaySeconds precedence. Q carries delivery_delay=5;
+// QNOWRAP has no queue-level default and verifies the fallback.
+{
+  "name": "conf-queues-binding-delay",
+  "main": "worker.js",
+  "compatibility_date": "2024-09-25",
+  "routes": ["conf-queues-binding-delay.vrt.local/*"],
+  "queues": {
+    "producers": [
+      { "binding": "Q", "queue": "conf-q-binding-delay", "delivery_delay": 5 },
+      { "binding": "QNODEFAULT", "queue": "conf-q-binding-delay" }
+    ],
+    "consumers": [
+      { "queue": "conf-q-binding-delay", "max_batch_size": 10, "max_batch_timeout": 1 }
+    ]
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "conf-queues-binding-delay-db",
+      "database_id": "conf-queues-binding-delay"
+    }
+  ]
+}

@@ -1,0 +1,11 @@
+# Example worker for @openflare/test-server — see worker.test.mjs
+# in this directory and docs/testing.md in the repository root.
+name = "test-server-example"
+main = "main.js"
+compatibility_date = "2024-09-25"
+
+[vars]
+GREETING = "hello from config"
+
+[[kv_namespaces]]
+binding = "KV"

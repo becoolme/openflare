@@ -1,0 +1,62 @@
+{
+  "appliedAt": "2026-01-01T00:00:00Z",
+  "capabilities": {
+    "ai": true,
+    "analyticsEngine": true,
+    "assets": true,
+    "browser": true,
+    "cache": true,
+    "containerInstanceTypes": true,
+    "containerMaxInstances": true,
+    "containerRegistryCredentials": true,
+    "containers": true,
+    "cron": true,
+    "d1": true,
+    "d1CellOps": true,
+    "email": true,
+    "flagship": true,
+    "images": true,
+    "jsonBindings": true,
+    "k2": true,
+    "observability": true,
+    "queue": true,
+    "queueDeliveryDelay": true,
+    "queueHttpDlq": true,
+    "queueHttpPull": true,
+    "quotas": true,
+    "quotasOutboundConnections": true,
+    "secretsStore": true,
+    "serviceEntrypoint": true,
+    "serviceProps": true,
+    "storagePurge": true,
+    "streamingTailConsumers": true,
+    "unsafeEval": true,
+    "vectorize": true,
+    "versionMetadata": true,
+    "workerLoader": true,
+    "workflows": true,
+    "workflowsCrossWorker": true,
+    "workflowsOps": true
+  },
+  "envelopeDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+  "fenceRevision": 5,
+  "payloadDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "reason": "tenant-failed",
+  "revision": 7,
+  "status": "PARTIAL",
+  "tenantFailures": [
+    {
+      "code": "config-load",
+      "detail": "top-level error",
+      "tenant": "team-a",
+      "workerIds": [
+        "w-bad",
+        "w-also-bad"
+      ]
+    },
+    {
+      "code": "switch-failed",
+      "tenant": "team-b"
+    }
+  ]
+}

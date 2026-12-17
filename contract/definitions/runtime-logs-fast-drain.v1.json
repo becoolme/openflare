@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime.logs.fastDrain",
+  "version": 1,
+  "owner": "cell-controller",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "cell-controller/src/logs.rs#parse_fast_drain_response"
+  },
+  "adapter": "runtime-log-push-response-fast-drain",
+  "evidenceTest": "cell-controller/tests/wire_fixtures.rs#runtime_log_fast_drain_fixture",
+  "cases": [
+    {
+      "id": "direct-response",
+      "input": {
+        "fastDrain": [
+          "team:worker"
+        ]
+      },
+      "accept": true,
+      "value": [
+        "team:worker"
+      ],
+      "expectFixture": "runtime-log-push-fast-drain.json"
+    },
+    {
+      "id": "envelope-response",
+      "input": {
+        "data": {
+          "fastDrain": [
+            "team:worker"
+          ]
+        }
+      },
+      "accept": true,
+      "value": [
+        "team:worker"
+      ]
+    },
+    {
+      "id": "absent",
+      "input": {
+        "data": {}
+      },
+      "accept": true,
+      "value": null,
+      "expect": "legacy fixed-cadence behavior"
+    },
+    {
+      "id": "wrong-type",
+      "input": {
+        "fastDrain": "team:worker"
+      },
+      "accept": false,
+      "expect": "ignored as absent; the accepted push is never retried because advisory metadata is malformed"
+    }
+  ]
+}

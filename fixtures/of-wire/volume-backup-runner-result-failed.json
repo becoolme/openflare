@@ -1,0 +1,8 @@
+{
+  "code": "E_VOLUME_BACKUP_NO_SPACE",
+  "durationMs": 12,
+  "message": "need 2147483648 bytes, 1073741824 free",
+  "opId": "op_01",
+  "status": "FAILED",
+  "stoppedContainer": false
+}

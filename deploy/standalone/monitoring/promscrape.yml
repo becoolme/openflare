@@ -1,0 +1,19 @@
+# B12: standalone monitoring scrape config — internal metrics ports
+# only (never published to the host). 30s interval matches the
+# platform's vmagent cadence.
+scrape_configs:
+  - job_name: of-host
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["of-host:9494"]
+        labels: { component: of-host }
+  - job_name: of-provider
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["of-provider:9493"]
+        labels: { component: of-provider }
+  - job_name: of-sql
+    scrape_interval: 30s
+    static_configs:
+      - targets: ["of-sql:9492"]
+        labels: { component: of-sql }
