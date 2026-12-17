@@ -625,20 +625,12 @@ async fn journaled_redelivery_replays_ack_without_refiring_trigger() {
     let (cron_exec, _lease) = executor(&host);
     let plane_op = wire_op("op-journal", CRON_RUN_KIND, json!({"scheduleId": "c1"}));
     let (plane, plane_acks) = plane_server(vec![plane_op]).await;
-    let src = crate::wfops::HttpCellOpsSource::new(
-        &plane,
-        "cell-1",
-        "token",
-        Duration::from_secs(2),
-    )
-    .unwrap();
-    let sink = crate::wfops::HttpCellOpsAckSink::new(
-        &plane,
-        "cell-1",
-        "token",
-        Duration::from_secs(2),
-    )
-    .unwrap();
+    let src =
+        crate::wfops::HttpCellOpsSource::new(&plane, "cell-1", "token", Duration::from_secs(2))
+            .unwrap();
+    let sink =
+        crate::wfops::HttpCellOpsAckSink::new(&plane, "cell-1", "token", Duration::from_secs(2))
+            .unwrap();
     let dir = tempfile::tempdir().unwrap();
     let journal_path = dir.path().join("ops-executed.json");
     let order = crate::d1ops::D1OrderGuard::default();
@@ -723,20 +715,12 @@ async fn unknown_future_kind_is_left_pending_even_when_workflow_executor_exists(
             .unwrap();
     let plane_op = wire_op("op-future", "FUTURE_KIND", json!({}));
     let (plane, plane_acks) = plane_server(vec![plane_op]).await;
-    let src = crate::wfops::HttpCellOpsSource::new(
-        &plane,
-        "cell-1",
-        "token",
-        Duration::from_secs(2),
-    )
-    .unwrap();
-    let sink = crate::wfops::HttpCellOpsAckSink::new(
-        &plane,
-        "cell-1",
-        "token",
-        Duration::from_secs(2),
-    )
-    .unwrap();
+    let src =
+        crate::wfops::HttpCellOpsSource::new(&plane, "cell-1", "token", Duration::from_secs(2))
+            .unwrap();
+    let sink =
+        crate::wfops::HttpCellOpsAckSink::new(&plane, "cell-1", "token", Duration::from_secs(2))
+            .unwrap();
     let mut seen: SeenSet = Default::default();
     let mut executed = ExecutedSet::memory();
     let order = crate::d1ops::D1OrderGuard::default();

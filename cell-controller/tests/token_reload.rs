@@ -1,7 +1,7 @@
 //! Acceptance coverage for issue #1129: a plane client must pick up a
 //! rewritten cell-token file on its next request without a process restart.
 
-use axum::{Router, extract::State, http::HeaderMap, response::IntoResponse, routing::get};
+use axum::{extract::State, http::HeaderMap, response::IntoResponse, routing::get, Router};
 use cell_controller::retry::RetryPlan;
 use cell_controller::source::{DesiredSource, HttpDesiredSource};
 use cell_controller::token::FileTokenProvider;
@@ -69,8 +69,8 @@ async fn desired_fetch_uses_rewritten_token_without_restart() {
     );
 }
 
-#[test]
-fn unreadable_token_at_startup_exits_nonzero_with_clean_error() {
+#[tokio::test]
+async fn unreadable_token_at_startup_exits_nonzero_with_clean_error() {
     let dir = tempfile::tempdir().unwrap();
     let missing_token = dir.path().join("missing-token");
     let config_path = dir.path().join("cell-controller.toml");
@@ -89,12 +89,22 @@ fn unreadable_token_at_startup_exits_nonzero_with_clean_error() {
     )
     .unwrap();
 
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cell-controller"))
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cell-controller"));
+    command
         .arg(&config_path)
-        .output()
+        .env_remove("RUST_LOG")
+        .kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        .await
+        .expect("cell-controller startup did not exit within 10 seconds")
         .unwrap();
 
     assert_eq!(output.status.code(), Some(2));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("token_file unusable"),
+        "stdout missing structured startup error: {stdout}"
+    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         stderr.contains("token_file unusable"),

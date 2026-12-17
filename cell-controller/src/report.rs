@@ -16,8 +16,8 @@
 //! `apps/console/app/pages/kit/api.vue`; see `fixtures/of-wire/cell-report.json`.
 
 use crate::alarm_index::{AlarmClass, AlarmIndex, AlarmObservation, AlarmSnapshot};
-use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use crate::assign::PodAssignment;
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use serde::{Deserialize, Serialize};
 use snapshot_protocol::compute_desired::{BindingDesired, ComputeDesired};
 use std::collections::{BTreeMap, BTreeSet};
@@ -2480,10 +2480,7 @@ impl ReportIo for HttpReportIo {
             self.timeout,
             self.http
                 .post(&url)
-                .header(
-                    "authorization",
-                    format!("Bearer {}", self.token.token()),
-                )
+                .header("authorization", format!("Bearer {}", self.token.token()))
                 .header("content-type", "application/json")
                 .body(bytes)
                 .send(),

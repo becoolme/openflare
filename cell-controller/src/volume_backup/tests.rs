@@ -297,18 +297,10 @@ impl Harness {
         seen: &mut crate::execset::SeenSet,
         executed: &mut crate::execset::ExecutedSet,
     ) -> Result<usize, String> {
-        let src = crate::wfops::HttpCellOpsSource::new(
-            &self.base,
-            CELL,
-            TOKEN,
-            Duration::from_secs(2),
-        )?;
-        let sink = crate::wfops::HttpCellOpsAckSink::new(
-            &self.base,
-            CELL,
-            TOKEN,
-            Duration::from_secs(2),
-        )?;
+        let src =
+            crate::wfops::HttpCellOpsSource::new(&self.base, CELL, TOKEN, Duration::from_secs(2))?;
+        let sink =
+            crate::wfops::HttpCellOpsAckSink::new(&self.base, CELL, TOKEN, Duration::from_secs(2))?;
         let order = crate::d1ops::D1OrderGuard::default();
         crate::wfops::wfops_tick(
             &src,

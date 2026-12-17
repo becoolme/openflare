@@ -1184,20 +1184,10 @@ mod tests {
             }
         });
         let base = format!("http://127.0.0.1:{port}");
-        let src = HttpCellOpsSource::new(
-            &base,
-            "cell-1",
-            "t",
-            std::time::Duration::from_secs(2),
-        )
-        .unwrap();
-        let sink = HttpCellOpsAckSink::new(
-            &base,
-            "cell-1",
-            "t",
-            std::time::Duration::from_secs(2),
-        )
-        .unwrap();
+        let src = HttpCellOpsSource::new(&base, "cell-1", "t", std::time::Duration::from_secs(2))
+            .unwrap();
+        let sink = HttpCellOpsAckSink::new(&base, "cell-1", "t", std::time::Duration::from_secs(2))
+            .unwrap();
         let spawner = crate::ae_query::AeQuerySpawner::new(store, sink.clone());
         let mut seen = crate::execset::SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();

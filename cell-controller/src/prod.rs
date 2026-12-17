@@ -487,8 +487,7 @@ pub fn load_config(path: &str) -> Result<ProdConfig, String> {
 /// must be present and valid; later rotation is picked up lazily by every
 /// plane client that shares the returned provider.
 pub fn token_provider(config: &ProdConfig) -> Result<SharedTokenProvider, String> {
-    let provider: SharedTokenProvider =
-        crate::token::FileTokenProvider::open(&config.token_file)?;
+    let provider: SharedTokenProvider = crate::token::FileTokenProvider::open(&config.token_file)?;
     Ok(provider)
 }
 

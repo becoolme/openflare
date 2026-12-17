@@ -3218,10 +3218,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
         let mut executed = crate::execset::ExecutedSet::memory();
         for (i, id) in ids.iter().enumerate() {
             executed.record(
@@ -3436,10 +3434,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
         let journal_path = dir.path().join("d1-executed.json");
 
         // Tick 1 — execute once, journal, ack.
@@ -3515,10 +3511,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2)).unwrap();
         let mut seen = SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
         // Pre-block the pulled op itself (per-op keying — W4-r3):
@@ -3687,10 +3681,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
         let mut seen = SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
         let guard = D1OrderGuard::default();
@@ -3791,10 +3783,8 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src =
-            HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
-        let sink =
-            HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
+        let src = HttpD1OpsSource::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
+        let sink = HttpD1OpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(5)).unwrap();
         let mut seen = SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
         let guard = D1OrderGuard::default();
@@ -3858,20 +3848,12 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src = crate::wfops::HttpCellOpsSource::new(
-            &base,
-            "cell-1",
-            "t",
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        let sink = crate::wfops::HttpCellOpsAckSink::new(
-            &base,
-            "cell-1",
-            "t",
-            Duration::from_secs(5),
-        )
-        .unwrap();
+        let src =
+            crate::wfops::HttpCellOpsSource::new(&base, "cell-1", "t", Duration::from_secs(5))
+                .unwrap();
+        let sink =
+            crate::wfops::HttpCellOpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(5))
+                .unwrap();
         let mut seen = SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
         let guard = D1OrderGuard::default();
@@ -4041,20 +4023,12 @@ mod tests {
             auto_failover: Vec::new(),
         })
         .unwrap();
-        let src = crate::wfops::HttpCellOpsSource::new(
-            &base,
-            "cell-1",
-            "t",
-            Duration::from_secs(2),
-        )
-        .unwrap();
-        let sink = crate::wfops::HttpCellOpsAckSink::new(
-            &base,
-            "cell-1",
-            "t",
-            Duration::from_secs(2),
-        )
-        .unwrap();
+        let src =
+            crate::wfops::HttpCellOpsSource::new(&base, "cell-1", "t", Duration::from_secs(2))
+                .unwrap();
+        let sink =
+            crate::wfops::HttpCellOpsAckSink::new(&base, "cell-1", "t", Duration::from_secs(2))
+                .unwrap();
         let mut seen = crate::execset::SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();
 
