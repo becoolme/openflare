@@ -319,11 +319,11 @@ fn check_private_file_meta(
     if !is_file {
         return Err(PrivateFileError::NotRegularFile);
     }
-    if mode != 0o600 {
-        return Err(PrivateFileError::BadMode(mode));
-    }
     if uid != expected_uid {
         return Err(PrivateFileError::BadOwner);
+    }
+    if mode != 0o600 {
+        return Err(PrivateFileError::BadMode(mode));
     }
     Ok(())
 }
@@ -349,7 +349,7 @@ pub fn read_private_file_nofollow(
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
 
-    let read_limit = max_bytes.checked_add(1).ok_or(PrivateFileError::TooLarge)?;
+    let read_limit = max_bytes.checked_add(1).unwrap_or(u64::MAX);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
@@ -1235,6 +1235,7 @@ mod tests {
     fn private_file_dir(name: &str) -> PrivateFileTestDir {
         let dir = unique_test_dir(name);
         std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         PrivateFileTestDir(dir)
     }
 
@@ -1291,7 +1292,7 @@ mod tests {
 
         let (tx, rx) = mpsc::channel();
         let fifo_in_thread = fifo.clone();
-        std::thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             let result = read_private_file_nofollow(&fifo_in_thread, 4096);
             let _ = tx.send(matches!(result, Err(PrivateFileError::NotRegularFile)));
         });
@@ -1300,12 +1301,19 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // A regression to a blocking open is unblocked by adding a
                 // writer, so the test can report instead of hanging forever.
-                let _writer = std::fs::OpenOptions::new().write(true).open(&fifo);
+                // O_NONBLOCK keeps this recovery open itself non-blocking
+                // when no reader is waiting.
+                let _writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&fifo);
                 let _ = rx.recv_timeout(Duration::from_secs(2));
+                let _ = worker.join();
                 panic!("FIFO open blocked until a writer arrived");
             }
             Err(e) => panic!("FIFO worker channel: {e}"),
         }
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1345,8 +1353,34 @@ mod tests {
             }
             panic!("chown to another uid: {error}");
         }
+        match read_private_file_nofollow(&path, 4096) {
+            Err(PrivateFileError::BadOwner) => {}
+            Err(PrivateFileError::Open(error))
+                if error.kind() == io::ErrorKind::PermissionDenied => {}
+            other => panic!("foreign-owned file must be rejected: {other:?}"),
+        }
+    }
+
+    /// A foreign-owned but world-readable system file exercises the owner
+    /// check even for an unprivileged test user that cannot chown(2). The
+    /// file is only opened, never read beyond the validation failure. When
+    /// the test itself runs as that owner (for example as root), there is
+    /// nothing foreign to test and the case is skipped.
+    #[test]
+    fn read_private_file_nofollow_rejects_foreign_owned_system_file() {
+        use std::os::unix::fs::MetadataExt;
+
+        let path = Path::new("/etc/passwd");
+        let Ok(meta) = std::fs::metadata(path) else {
+            eprintln!("SKIP: /etc/passwd is unavailable");
+            return;
+        };
+        if meta.uid() == euid() {
+            eprintln!("SKIP: /etc/passwd is owned by the test user");
+            return;
+        }
         assert!(matches!(
-            read_private_file_nofollow(&path, 4096),
+            read_private_file_nofollow(path, 4096),
             Err(PrivateFileError::BadOwner)
         ));
     }

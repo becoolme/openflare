@@ -168,9 +168,9 @@ pub fn load_mgmt_token(root: &std::path::Path) -> Result<Vec<u8>, LocalError> {
 /// Load a bearer-token file at an arbitrary path — the TCP
 /// management listener uses a SEPARATE token (`--token-file`) from
 /// the unix socket's `mgmt/token` so an exposed TCP credential never
-/// doubles as the local one. Same rules either way: `0600`,
-/// owner-only, exactly 64 lowercase-or-uppercase hex chars —
-/// anything else fails closed.
+/// doubles as the local one. Same rules either way: regular file
+/// (a symlink leaf is rejected), `0600`, owner-only, exactly 64
+/// lowercase-or-uppercase hex chars — anything else fails closed.
 pub fn load_token_file(path: &std::path::Path) -> Result<Vec<u8>, LocalError> {
     use of_securefs::PrivateFileError;
     const TOKEN_FILE_MAX_BYTES: u64 = 4096;
