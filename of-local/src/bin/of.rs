@@ -370,6 +370,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         return print_command_help(cmd);
     }
+    validate_subcommand_tokens(&args)?;
     confirm_destructive(&args)?;
     match cmd {
         "--version" | "-V" | "version" => {
@@ -770,6 +771,127 @@ fn usage_commands() -> Vec<&'static str> {
     v
 }
 
+#[derive(Default)]
+struct SubcommandNode {
+    terminal: bool,
+    children: Vec<(String, SubcommandNode)>,
+}
+
+impl SubcommandNode {
+    fn child_mut(&mut self, token: &str) -> &mut SubcommandNode {
+        let index = match self.children.iter().position(|(name, _)| name == token) {
+            Some(index) => index,
+            None => {
+                self.children
+                    .push((token.to_string(), SubcommandNode::default()));
+                self.children.len() - 1
+            }
+        };
+        &mut self.children[index].1
+    }
+
+    fn child(&self, token: &str) -> Option<&SubcommandNode> {
+        self.children
+            .iter()
+            .find(|(name, _)| name == token)
+            .map(|(_, child)| child)
+    }
+}
+
+fn subcommand_tree(family: &str) -> SubcommandNode {
+    let mut root = SubcommandNode::default();
+    for path in of_local::cli_catalog::command_paths_in_usage_order(USAGE) {
+        if path.first().map(String::as_str) != Some(family) {
+            continue;
+        }
+        let mut node = &mut root;
+        for token in path.iter().skip(1) {
+            node = node.child_mut(token);
+        }
+        node.terminal = true;
+    }
+    root
+}
+
+fn canonical_subcommand_family(cmd: &str) -> &str {
+    match cmd {
+        "ae" => "analytics",
+        "container" => "containers",
+        _ => cmd,
+    }
+}
+
+fn canonical_subcommand_token<'a>(
+    parent: &str,
+    token: &'a str,
+    node: &SubcommandNode,
+) -> &'a str {
+    match (parent, token) {
+        ("kv", "namespaces") => "namespace",
+        ("r2", "buckets") => "bucket",
+        ("workflows", "create") => "upsert",
+        ("versions", "ls") => token,
+        (_, "ls") if node.child("list").is_some() => "list",
+        (_, "rm") if node.child("delete").is_some() => "delete",
+        _ => token,
+    }
+}
+
+fn token_must_be_subcommand(parent: &str, root_mode: bool, remaining: usize) -> bool {
+    match parent {
+        "versions" => !root_mode || remaining > 1,
+        "workflows" => !root_mode,
+        "containers builds" => remaining != 1,
+        _ => false,
+    }
+}
+
+fn validate_subcommand_tokens(args: &[String]) -> Result<(), String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Ok(());
+    };
+    let family = canonical_subcommand_family(cmd);
+    let tree = subcommand_tree(family);
+    if tree.children.is_empty() {
+        return Ok(());
+    }
+    let root_mode = args
+        .iter()
+        .any(|token| token == "--root" || token.starts_with("--root="));
+    let pos = positional_with_bare(&args[1..], &["--secret"]);
+    let mut node = &tree;
+    let mut parent = family.to_string();
+    for (index, raw_token) in pos.iter().enumerate() {
+        let token = canonical_subcommand_token(&parent, raw_token, node);
+        if let Some(child) = node.child(token) {
+            parent.push(' ');
+            parent.push_str(token);
+            node = child;
+            continue;
+        }
+        if node.children.is_empty() {
+            return Ok(());
+        }
+        let remaining = pos.len() - index;
+        if node.terminal && !token_must_be_subcommand(&parent, root_mode, remaining) {
+            return Ok(());
+        }
+        let mut valid: Vec<&str> = node
+            .children
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if parent == "versions" && !root_mode {
+            valid.retain(|name| *name == "list");
+        }
+        if valid.is_empty() {
+            return Ok(());
+        }
+        return Err(unknown_subcommand(&parent, raw_token, &valid));
+    }
+    Ok(())
+}
+
 /// USAGE lines for one command: its `  of <cmd>` lines plus their
 /// indented continuations.
 fn command_usage(cmd: &str) -> Option<String> {
@@ -818,6 +940,25 @@ fn unknown_command(cmd: &str) -> String {
             "unknown command '{cmd}' — did you mean `of {c}`?\n    run `of --help` to list commands"
         ),
         None => format!("unknown command '{cmd}'\n    run `of --help` to list commands"),
+    }
+}
+
+fn unknown_subcommand(parent: &str, token: &str, valid: &[&str]) -> String {
+    let near = valid
+        .iter()
+        .map(|candidate| (edit_distance(token, candidate), *candidate))
+        .filter(|(distance, candidate)| {
+            *distance <= 2.max(candidate.len() / 4) && *distance < candidate.len()
+        })
+        .min();
+    let alternatives = valid.join(", ");
+    match near {
+        Some((_, candidate)) => format!(
+            "unknown {parent} subcommand '{token}' \u{2014} did you mean '{candidate}'?\n    valid {parent} subcommands: {alternatives}"
+        ),
+        None => format!(
+            "unknown {parent} subcommand '{token}'\n    valid {parent} subcommands: {alternatives}"
+        ),
     }
 }
 
@@ -9238,6 +9379,83 @@ mod tests {
         assert!(!unknown_command("zzzzzz").contains("did you mean"));
         assert_eq!(edit_distance("deplyo", "deploy"), 2);
         assert!(usage_commands().contains(&"dev"));
+    }
+
+    #[test]
+    fn unknown_subcommand_names_token_and_lists_position_alternatives() {
+        let err = validate_subcommand_tokens(&argv(&["kv", "namspace", "list"])).unwrap_err();
+        assert!(err.contains("unknown kv subcommand 'namspace'"), "{err}");
+        assert!(err.contains("did you mean 'namespace'?"), "{err}");
+        assert!(
+            err.contains("valid kv subcommands: namespace, key, bulk"),
+            "{err}"
+        );
+
+        let nested = validate_subcommand_tokens(&argv(&[
+            "queues", "consumer", "htp", "add", "queue",
+        ]))
+        .unwrap_err();
+        assert!(
+            nested.contains("unknown queues consumer subcommand 'htp'"),
+            "{nested}"
+        );
+        assert!(nested.contains("did you mean 'http'?"), "{nested}");
+        assert!(
+            nested.contains("valid queues consumer subcommands: http"),
+            "{nested}"
+        );
+
+        let far = validate_subcommand_tokens(&argv(&["kv", "zzzzzz", "list"])).unwrap_err();
+        assert!(!far.contains("did you mean"), "{far}");
+        assert!(far.contains("valid kv subcommands:"), "{far}");
+    }
+
+    #[test]
+    fn subcommand_validation_keeps_aliases_and_dynamic_operands() {
+        let valid: &[&[&str]] = &[
+            &["kv", "namespaces", "ls"],
+            &["kv", "namespace", "rm", "cache"],
+            &["r2", "buckets", "ls"],
+            &["hostnames", "ls", "--root", "root", "worker"],
+            &["hostnames", "rm", "--root", "root", "worker", "example.com"],
+            &["secret", "ls", "--root", "root"],
+            &["secret", "rm", "--root", "root", "ref"],
+            &["workflows", "create", "workflow", "--worker", "worker"],
+            &["versions", "--root", "root", "worker"],
+            &["workflows", "--root", "root", "worker"],
+            &["containers", "builds", "web"],
+            &[
+                "containers",
+                "build-env",
+                "--secret",
+                "set",
+                "web",
+                "KEY",
+            ],
+        ];
+        for args in valid {
+            assert!(
+                validate_subcommand_tokens(&argv(args)).is_ok(),
+                "{} unexpectedly rejected",
+                args.join(" ")
+            );
+        }
+
+        let versions = validate_subcommand_tokens(&argv(&[
+            "versions", "lst", "worker", "--root", "root",
+        ]))
+        .unwrap_err();
+        assert!(versions.contains("did you mean 'list'?"), "{versions}");
+
+        let builds = validate_subcommand_tokens(&argv(&[
+            "containers", "builds", "log", "web", "build-id",
+        ]))
+        .unwrap_err();
+        assert!(
+            builds.contains("unknown containers builds subcommand 'log'"),
+            "{builds}"
+        );
+        assert!(builds.contains("did you mean 'logs'?"), "{builds}");
     }
 
     #[test]
