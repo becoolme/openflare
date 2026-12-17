@@ -30,6 +30,10 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+#[path = "of/strict_args.rs"]
+mod strict_args;
+use strict_args::{edit_distance, has_option, normalize_cli_args, validate_strict_args};
+
 // Dev-only opt-out for the of-sql fs-persistence durability guard
 // (persistence.allowSameDeviceDurability). Passed by the
 // `deploy/standalone` dev/CI compose stack; a production deployment
@@ -48,11 +52,13 @@ USAGE:
   of queues ack <name|id> --file <json|-> [--wait-ms <n>] [--profile <name>]
   of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
            [--facade-dist <dir>] [--workerd <path>] [--ingress-listen <addr>]
+           [--control-listen <addr>] [--metrics-listen <addr>] [--provider-metrics-listen <addr>]
+           [--of-sql-addr <url>] [--of-sql-listen <addr>] [--of-sql-metrics-listen <addr>]
            [--enable-containers --container-egress-interceptor-image <ref@sha256:...>]
-           [--dev-allow-same-device-durability]
+           [--dev-allow-same-device-durability] [--reconfigure]
   of serve --root <dir> [--supervise] [--of-host-bin <p>] [--of-provider-bin <p>]
            [--of-sql-bin <p>] [--mgmt-tcp-listen <addr> --mgmt-tcp-token-file <p>]
-  of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs] [--verbose]
+  of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs] [--verbose|-v]
            [--workerd <p>] [--stub] [--allow-unpinned-workerd]
            [--of-host-bin <p>] [--of-provider-bin <p>] [--of-sql-bin <p>]
            [--facade-dist <dir>] [--var K:V]... [--test [--root <dir>]]
@@ -209,7 +215,7 @@ USAGE:
   of renew   --root <dir>
   of key     --root <dir> [--json]                        (print trusted public key)
   of health  --root <dir> [--json]                        (mgmt /healthz → exit code)
-  of probe   --url <http://host:port/path> | --file <path> [--json]
+  of probe   --url <http://host:port/path> | --file <path> | --dir-sockets <dir> [--json]
   of do-snapshot --root <dir> --worker <name> --class <uniqueKey> --tenant <id>
   of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --target-epoch <n>
   of do-failover-fence --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --expect-epoch <n> --reserved-for <holderId>
@@ -377,6 +383,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         return print_command_help(cmd);
     }
     validate_subcommand_tokens(&args)?;
+    validate_strict_args(&args)?;
     confirm_destructive(&args)?;
     match cmd {
         "--version" | "-V" | "version" => {
@@ -732,8 +739,9 @@ fn cmd_catalog(args: &[String]) -> Result<(), String> {
 /// answers an interactive prompt. Non-TTY stdin and `--json` never imply
 /// consent. A read-only `--dry-run` of prune/time-travel stays allowed.
 fn confirm_destructive(args: &[String]) -> Result<(), String> {
-    let Some(command) = of_local::cli_catalog::destructive_command(args) else {
-        if args.iter().any(|a| a == "--yes")
+    let normalized = normalize_cli_args(args);
+    let Some(command) = of_local::cli_catalog::destructive_command(&normalized) else {
+        if has_option(args, "--yes")
             && args
                 .first()
                 .is_some_and(|cmd| usage_commands().contains(&cmd.as_str()))
@@ -742,10 +750,10 @@ fn confirm_destructive(args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     };
-    if args.iter().any(|a| a == "--yes") {
+    if has_option(args, "--yes") {
         return Ok(());
     }
-    if args.iter().any(|a| a == "--dry-run")
+    if has_option(args, "--dry-run")
         && matches!(command.as_str(), "versions prune" | "d1 time-travel")
     {
         return Ok(());
@@ -1040,20 +1048,6 @@ fn unknown_subcommand(parent: &str, token: &str, valid: &[&str]) -> String {
             "unknown {parent} subcommand '{token}'\n    valid {parent} subcommands: {alternatives}"
         ),
     }
-}
-
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let sub = prev[j] + usize::from(ca != *cb);
-            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
-        }
-        prev = cur;
-    }
-    prev[b.len()]
 }
 
 /// Open the root and run one library op. The writer lock inside every
