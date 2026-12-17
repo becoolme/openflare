@@ -3,10 +3,11 @@
 //! Startup sequence (fail closed at every step):
 //! 1. `--config <toml>` → validated [`HostConfig`].
 //! 2. Secure-directory checks on `work_dir` / `cache_dir` (0700, owned).
-//! 3. `FileDesiredStore` loads + verifies the `compute.desired` snapshot
+//! 3. `FileDesiredStore` restores the durable revision fence (when configured)
+//!    and loads + verifies the `compute.desired` snapshot
 //!    (signature/revision/scope/expiry — verification lives in
-//!    `snapshot-protocol`, never re-implemented here). A host with no
-//!    valid snapshot refuses to start.
+//!    `snapshot-protocol`, never re-implemented here). A corrupt fence or a
+//!    host with no valid snapshot refuses to start.
 //! 4. Assembler + `SupervisorHost` converge tenants; each tenant's
 //!    ingress routes go live only once its generation is ready (a
 //!    switching or `SwitchFailed` tenant keeps its previous routes).

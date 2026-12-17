@@ -75,7 +75,8 @@ impl FileDesiredStore {
     ///
     /// A missing file is a first boot (empty fence). An existing file that
     /// cannot be read, parsed or validated fails closed with [`FenceError`]
-    /// so a corrupt watermark never silently resets the fence.
+    /// so a corrupt watermark never silently resets the fence. Call this
+    /// before loading any snapshot.
     pub fn with_fence_file(mut self, fence_file: impl Into<PathBuf>) -> Result<Self, FenceError> {
         let fence = FileFenceStore::new(fence_file);
         let restored = match fence.load()? {
@@ -90,9 +91,6 @@ impl FileDesiredStore {
         if let Some((guard, persisted)) = restored {
             state.guard = guard;
             state.persisted = Some(persisted);
-        } else {
-            state.guard = RevisionGuard::new();
-            state.persisted = None;
         }
         drop(state);
         self.fence = Some(fence);

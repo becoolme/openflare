@@ -449,6 +449,16 @@ fn fence_persist_failure_keeps_previous_snapshot_unapplied() {
         "fence persist failure must surface as Fence error: {err:?}"
     );
     assert!(store.snapshot(test_now()).is_err());
+
+    // Once the disk path recovers, retrying the same snapshot persists the
+    // watermark (the guard advanced in memory) and applies it.
+    std::fs::remove_file(dir.path().join("blocker")).unwrap();
+    assert_eq!(store.reload(test_now()).unwrap(), 5);
+    assert_eq!(
+        FileFenceStore::new(&fence_path).load().unwrap().unwrap().0,
+        5
+    );
+    assert!(store.snapshot(test_now()).is_ok());
 }
 
 #[test]

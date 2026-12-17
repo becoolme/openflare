@@ -2468,6 +2468,14 @@ impl HostConfig {
         if self.desired.trusted_keys.is_empty() {
             return Err(ConfigError::NoKeys);
         }
+        if self
+            .desired
+            .fence_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(ConfigError::Invalid("desired.fenceFile"));
+        }
         if !self.workerd_binary.is_absolute() || !self.workerd_binary.is_file() {
             return Err(ConfigError::BadBinary);
         }
@@ -4820,6 +4828,15 @@ paramsFile = "{}"
         let cfg: HostConfig = toml::from_str(&with).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.desired.fence_file.as_deref(), Some(fence.as_path()));
+
+        // An empty path is never a usable fence file.
+        let empty = host_toml(dir.path(), "fenceFile = \"\"");
+        let err = toml::from_str::<HostConfig>(&empty)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("desired.fenceFile"), "{err}");
 
         // snake_case is not part of the config contract.
         let bad = host_toml(dir.path(), "fence_file = \"/tmp/fence.json\"");
