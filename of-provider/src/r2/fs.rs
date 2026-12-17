@@ -714,10 +714,10 @@ impl FsR2Inner {
     /// The caller's clone is taken by value and dropped under the map
     /// lock before the refcount is checked, so two back-to-back
     /// finishers cannot both count their own clone and both keep the
-    /// entry. Holding the map lock across the check means no new clone
-    /// can slip in before removal; a concurrent waiter holds its own
-    /// reference and keeps the entry alive for that waiter to remove
-    /// when it finishes.
+    /// entry. Holding the map lock across the check means no
+    /// `object_lock` caller can clone the map entry before removal; a
+    /// concurrent waiter already holds its own reference and keeps the
+    /// entry alive for that waiter to remove when it finishes.
     fn drop_object_lock_if_last(&self, path: &std::path::Path, lock: Arc<Mutex<()>>) {
         let key = format!("{}", path.display());
         let mut map = self.object_locks.lock().unwrap_or_else(|e| e.into_inner());
@@ -2372,6 +2372,15 @@ mod tests {
         let second = first.clone();
 
         inner.drop_object_lock_if_last(&path, first);
+        assert!(
+            inner
+                .object_locks
+                .lock()
+                .unwrap()
+                .get(&format!("{}", path.display()))
+                .is_some_and(|held| Arc::ptr_eq(held, &second)),
+            "first finisher must keep the entry while another reference lives"
+        );
         inner.drop_object_lock_if_last(&path, second);
 
         assert!(
