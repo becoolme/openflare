@@ -5202,8 +5202,8 @@ mod limits_config_tests {
                 "memory below range",
             ),
             (
-                "enabled = true\nroot = \"/sys/fs/cgroup/of\"\npidsMax = 0",
-                "pids zero",
+                "enabled = true\nroot = \"/sys/fs/cgroup/of\"\npidsMax = 1",
+                "pids below range",
             ),
             (
                 "enabled = true\nroot = \"/sys/fs/cgroup/of\"\ncpuQuotaUs = 999",
@@ -5219,6 +5219,15 @@ mod limits_config_tests {
         )
         .unwrap();
         enabled.validate().unwrap();
+        let zero_pids: CgroupConfig = toml::from_str(
+            "enabled = true\nroot = \"/sys/fs/cgroup/of\"\nmemoryMaxBytes = 16777216\npidsMax = 0\n",
+        )
+        .unwrap();
+        zero_pids.validate().unwrap();
+        assert_eq!(
+            zero_pids.runtime().expect("cgroup runtime").1.pids_max,
+            None
+        );
         let (root, limits) = enabled.runtime().expect("enabled cgroup runtime");
         assert_eq!(root, Path::new("/sys/fs/cgroup/of"));
         assert_eq!(limits.memory_max_bytes, Some(16 * 1024 * 1024));

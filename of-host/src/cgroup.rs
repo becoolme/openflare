@@ -372,8 +372,16 @@ mod imp {
 
         fn start_cleaner(self: &Arc<Self>) {
             if !self.cleaner_started.swap(true, Ordering::SeqCst) {
+                // A launch future may be dropped outside the runtime
+                // (or while it is shutting down). Keep the leaf
+                // registered for the next runtime-backed registration
+                // instead of panicking in `Drop`.
+                let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                    self.cleaner_started.store(false, Ordering::SeqCst);
+                    return;
+                };
                 let runtime = Arc::clone(self);
-                tokio::spawn(cleaner_loop(runtime));
+                handle.spawn(cleaner_loop(runtime));
             }
         }
 
@@ -655,9 +663,7 @@ mod tests {
             limits(),
             |path| {
                 if path.ends_with("cgroup.controllers") {
-                    Ok("cpu memory pids
-"
-                    .to_string())
+                    Ok("cpu memory pids\n".to_string())
                 } else {
                     Ok(String::new())
                 }

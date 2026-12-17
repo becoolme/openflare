@@ -1491,6 +1491,26 @@ echo 'No tests found!' >&2",
         Some((soft, hard))
     }
 
+    #[cfg(target_os = "linux")]
+    fn inherited_hard_is_at_least(label: &str, needed: u64) -> bool {
+        let Ok(body) = std::fs::read_to_string("/proc/self/limits") else {
+            return false;
+        };
+        let Some(line) = body.lines().find(|line| line.starts_with(label)) else {
+            return false;
+        };
+        let mut fields = line
+            .strip_prefix(label)
+            .unwrap_or_default()
+            .split_whitespace();
+        let _soft = fields.next();
+        match fields.next() {
+            Some("unlimited") => true,
+            Some(value) => value.parse::<u64>().is_ok_and(|hard| hard >= needed),
+            None => false,
+        }
+    }
+
     /// The preflight path applies the explicit rlimit policy it was
     /// given. The probe uses shell builtins only, so the deliberately
     /// small process limit does not make the test depend on how many
@@ -1498,6 +1518,16 @@ echo 'No tests found!' >&2",
     #[cfg(target_os = "linux")]
     #[test]
     fn check_child_reports_configured_rlimits() {
+        for (label, needed) in [
+            ("Max open files", 128),
+            ("Max processes", 64),
+            ("Max file size", 1024 * 1024),
+        ] {
+            if !inherited_hard_is_at_least(label, needed) {
+                eprintln!("skipping: inherited hard limit for {label} is below {needed}");
+                return;
+            }
+        }
         let dir = tmpdir("iso-rlimits");
         let out = dir.join("probe.out");
         let script = format!(

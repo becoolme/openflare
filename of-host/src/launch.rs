@@ -162,6 +162,36 @@ pub enum LaunchError {
     Cgroup(#[source] crate::cgroup::CgroupError),
 }
 
+/// Removes a prepared cgroup leaf when the launch future is dropped
+/// before the child is spawned and the leaf is registered. The spawn
+/// request can outlive a cancelled `launch` future, so cleanup cannot
+/// rely on the normal post-spawn path alone.
+struct PendingCgroupLeaf {
+    cgroup: Arc<crate::cgroup::CgroupRuntime>,
+    leaf: Option<crate::cgroup::CgroupLeaf>,
+}
+
+impl PendingCgroupLeaf {
+    fn new(cgroup: Arc<crate::cgroup::CgroupRuntime>, leaf: crate::cgroup::CgroupLeaf) -> Self {
+        Self {
+            cgroup,
+            leaf: Some(leaf),
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.leaf = None;
+    }
+}
+
+impl Drop for PendingCgroupLeaf {
+    fn drop(&mut self) {
+        if let Some(leaf) = self.leaf.take() {
+            self.cgroup.remove_leaf_now(&leaf);
+        }
+    }
+}
+
 /// Spawn-side launcher abstraction.
 #[async_trait::async_trait]
 pub trait WorkerdLauncher: Send + Sync {
@@ -291,6 +321,12 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
         if let Some(leaf) = &cgroup_leaf {
             crate::cgroup::attach_pre_exec(&mut std_cmd, leaf);
         }
+        let mut pending_leaf = match (&self.cgroup, &cgroup_leaf) {
+            (Some(cgroup), Some(leaf)) => {
+                Some(PendingCgroupLeaf::new(Arc::clone(cgroup), leaf.clone()))
+            }
+            _ => None,
+        };
         // T13/M2: the child environment is cleared and populated only
         // from `spec.base_env` + `spec.env`; with a `TenantIsolation`
         // the child drops privileges (setgroups → setgid → setuid),
@@ -366,25 +402,22 @@ impl WorkerdLauncher for ProcessWorkerdLauncher {
                 .await
             {
                 Ok(child) => child,
-                Err(error) => {
-                    if let (Some(cgroup), Some(leaf)) = (&self.cgroup, &cgroup_leaf) {
-                        cgroup.remove_leaf_now(leaf);
-                    }
-                    return Err(LaunchError::Io(error));
-                }
+                // `pending_leaf` removes the empty leaf on this return
+                // and on cancellation while the spawn request is queued.
+                Err(error) => return Err(LaunchError::Io(error)),
             };
 
         if let (Some(cgroup), Some(leaf)) = (&self.cgroup, &cgroup_leaf) {
             cgroup.track_leaf(leaf);
         }
+        if let Some(pending) = &mut pending_leaf {
+            pending.disarm();
+        }
         let pid = match child.id() {
             Some(pid) => pid,
-            None => {
-                if let (Some(cgroup), Some(leaf)) = (&self.cgroup, &cgroup_leaf) {
-                    cgroup.remove_leaf_now(leaf);
-                }
-                return Err(LaunchError::Spec("pid"));
-            }
+            // The leaf is registered already; the cleaner removes it
+            // after the child exit is reaped.
+            None => return Err(LaunchError::Spec("pid")),
         };
         // T34f: pidfile `<workerd_pid> <host_pid>` — the STARTUP
         // reaper only kills a verified workerd whose owning host is
@@ -748,6 +781,11 @@ struct SpawnTestGate {
 #[cfg(test)]
 static SPAWN_TEST_GATE: std::sync::Mutex<Option<Arc<SpawnTestGate>>> = std::sync::Mutex::new(None);
 
+/// The gate is process-global and consumed by the next matching spawn.
+/// Tests that install one must not overlap.
+#[cfg(test)]
+static SPAWN_TEST_GATE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(test)]
 impl SpawnTestGate {
     fn install(expected_program: std::path::PathBuf) -> Arc<Self> {
@@ -954,6 +992,9 @@ mod launch_security_tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn cancelled_queued_launch_keeps_control_fd_and_reaps_child() {
+        let _gate_lock = SPAWN_TEST_GATE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         let dir = tempfile::tempdir().expect("tempdir");
         let spec = cancellation_spec(dir.path());
         let gate = SpawnTestGate::install(spec.binary.clone());
@@ -1211,7 +1252,7 @@ mod launch_security_tests {
         };
         let runtime = crate::cgroup::CgroupRuntime::initialize(&root, limits)
             .expect("OF_TEST_CGROUP_ROOT must be a delegated cgroup v2 root");
-        let launcher = ProcessWorkerdLauncher::with_cgroup(Some(runtime));
+        let launcher = ProcessWorkerdLauncher::with_cgroup(Some(runtime.clone()));
 
         let dir = tempfile::tempdir().expect("tempdir");
         let mut spec = cancellation_spec(dir.path());
@@ -1276,6 +1317,94 @@ mod launch_security_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         assert!(removed, "empty generation leaf must be cleaned up");
+        kill_group_on_drop.0 = None;
+
+        // A cancelled launch drops its future while the spawn request is
+        // still queued. The prepared leaf must not survive that path.
+        let _gate_lock = SPAWN_TEST_GATE_LOCK
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let cancelled_dir = tempfile::tempdir().expect("tempdir");
+        let mut cancelled_spec = cancellation_spec(cancelled_dir.path());
+        let cancelled_binary = cancelled_dir.path().join("cancelled-probe.sh");
+        write_executable_script(&cancelled_binary, "#!/bin/sh\nexec /bin/sleep 3600\n");
+        cancelled_spec.binary = cancelled_binary.clone();
+        cancelled_spec.tenant_id = "cgroup-cancelled".to_string();
+        cancelled_spec.generation = 78;
+        let gate = SpawnTestGate::install(cancelled_binary);
+        struct ReleaseOnDrop(Arc<SpawnTestGate>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
+            }
+        }
+        let _release_on_drop = ReleaseOnDrop(gate.clone());
+        let launcher = ProcessWorkerdLauncher::with_cgroup(Some(runtime));
+        let launch = tokio::spawn(async move { launcher.launch(&cancelled_spec).await });
+        let mut entered = false;
+        for _ in 0..1000 {
+            if gate.snapshot().entered {
+                entered = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            entered,
+            "spawner did not receive the cancelled cgroup launch"
+        );
+        launch.abort();
+        assert!(
+            launch.await.is_err(),
+            "the queued cgroup launch must be cancelled"
+        );
+        gate.release();
+        let mut finished = false;
+        for _ in 0..1000 {
+            if gate.snapshot().finished {
+                finished = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            finished,
+            "spawner did not finish the cancelled cgroup launch"
+        );
+        let state = gate.snapshot();
+        let mut kill_group_on_drop = KillGroupOnDrop(state.child_pid);
+        if let Some(pid) = state.child_pid {
+            for _ in 0..1000 {
+                if !pid_alive(pid) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                !pid_alive(pid),
+                "cancelled cgroup child {pid} must be reaped"
+            );
+        }
+        let cancelled_digest =
+            hex::encode(<sha2::Sha256 as sha2::Digest>::digest(b"cgroup-cancelled"));
+        let cancelled_prefix = format!("of-{}-g78-", &cancelled_digest[..16]);
+        let mut cleaned = false;
+        for _ in 0..100 {
+            let present = std::fs::read_dir(&root)
+                .expect("read cgroup root")
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .any(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with(&cancelled_prefix))
+                });
+            if !present {
+                cleaned = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(cleaned, "a cancelled launch must not leak its cgroup leaf");
         kill_group_on_drop.0 = None;
     }
 
