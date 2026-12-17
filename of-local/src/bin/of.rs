@@ -380,6 +380,25 @@ fn validate_strict_args(args: &[String]) -> Result<(), String> {
     let catalog = of_local::cli_catalog::parse(USAGE);
     let normalized = normalize_cli_args(args);
     let Some((spec, path_len)) = matching_command(&catalog, &normalized) else {
+        if let Some(top) = normalized.first() {
+            if usage_commands().contains(&top.as_str()) {
+                if let Some(token) = args
+                    .iter()
+                    .skip(1)
+                    .take_while(|argument| {
+                        argument.as_str() != "--"
+                            && argument.as_str() != "-"
+                            && argument.starts_with('-')
+                    })
+                    .next()
+                {
+                    return Err(format!(
+                        "option '{token}' must follow the command path for `of {top}`\n\nusage:\n{}",
+                        strict_usage(top)
+                    ));
+                }
+            }
+        }
         return Ok(());
     };
     let operands = scan_strict_args(args, spec, path_len)?;
@@ -9517,6 +9536,14 @@ mod tests {
         assert!(err.contains("--env requires a value"), "{err}");
         let err = validate_strict_args(&argv(&["deploy", "--json=true"])).unwrap_err();
         assert!(err.contains("--json does not take a value"), "{err}");
+    }
+
+    #[test]
+    fn strict_args_reject_options_before_the_command_path() {
+        let err = validate_strict_args(&argv(&["kv", "--profile", "p", "namespace", "list"]))
+            .unwrap_err();
+        assert!(err.contains("must follow the command path"), "{err}");
+        assert!(err.contains("of kv"), "{err}");
     }
 
     #[test]

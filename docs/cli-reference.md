@@ -11,11 +11,12 @@ live; with serve down they open the root directly (the writer lock
 serializes against a running serve). Secret values come from stdin only
 — never argv.
 
-The CLI rejects options and extra positional arguments that the selected
-command does not accept, before it reaches the command handler. A close
-option spelling gets a suggestion (`--proflie` -> `--profile`), and `--`
-ends option parsing so keys, values and file names that begin with a
-hyphen still pass through as operands.
+The CLI rejects options placed before the command path and any option or
+extra positional argument that the selected command does not accept,
+before it reaches the command handler. A close option spelling gets a
+suggestion (`--proflie` -> `--profile`). `--` ends option parsing so keys,
+values and file names that begin with a hyphen still pass through as
+operands.
 
 `of doctor` is mode-aware. With `--root <dir>` or an existing `.of/`
 directory it runs the standalone checks (workerd pin, root/key permissions,
