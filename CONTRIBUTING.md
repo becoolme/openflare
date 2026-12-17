@@ -7,3 +7,8 @@ Every `unsafe` block in production code (`--lib --bins`) must have a
 preconditions hold. CI enforces it with
 `cargo clippy --workspace --lib --bins -- -D clippy::undocumented_unsafe_blocks`;
 run the same command locally before pushing.
+
+Clippy warning counts are ratcheted shrink-only against
+`scripts/clippy-baseline.json`: fix new warnings instead of growing the
+baseline. Regenerate the baseline deliberately after reducing counts with
+`node scripts/check-clippy-ratchet.mjs --write <clippy-json>`.

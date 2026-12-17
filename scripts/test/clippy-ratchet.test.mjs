@@ -210,6 +210,18 @@ test("CLI writes, accepts, shrinks, ignores new lints and rejects regressions", 
   }
 });
 
+test("CLI refuses to write a baseline from empty clippy output", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "clippy-ratchet-empty-"));
+  const baselinePath = path.join(dir, "baseline.json");
+  try {
+    const result = runCli(["--write", "--baseline", baselinePath], "");
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /refusing to write a baseline from empty clippy output/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("checked-in clippy baseline has a purpose header and positive counts", () => {
   const baseline = loadBaseline(DEFAULT_BASELINE_PATH);
   assert.match(baseline.purpose, /never grow/i);
