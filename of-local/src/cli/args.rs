@@ -63,6 +63,10 @@ const BARE_FLAGS: &[&str] = &[
     "--purge-volumes",
 ];
 
+pub fn is_bare_flag(flag: &str) -> bool {
+    BARE_FLAGS.contains(&flag)
+}
+
 /// Positional args (everything not consumed as a `--flag value` pair
 /// or listed as a bare flag).
 pub fn positional(args: &[String]) -> Vec<String> {

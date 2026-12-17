@@ -105,12 +105,24 @@ pub fn destructive_command(args: &[String]) -> Option<String> {
     candidate
 }
 
-/// Parse the usage banner into a deterministic command catalog.
-pub fn parse(usage: &str) -> Catalog {
+fn parse_unsorted(usage: &str) -> Vec<CommandSpec> {
     let mut commands: Vec<CommandSpec> = Vec::new();
     for line in logical_lines(usage) {
         parse_line(&line, &mut commands);
     }
+    commands
+}
+
+pub fn command_paths_in_usage_order(usage: &str) -> Vec<Vec<String>> {
+    parse_unsorted(usage)
+        .into_iter()
+        .map(|command| command.path)
+        .collect()
+}
+
+/// Parse the usage banner into a deterministic command catalog.
+pub fn parse(usage: &str) -> Catalog {
+    let mut commands: Vec<CommandSpec> = parse_unsorted(usage);
     commands.sort_by(|a, b| a.command.cmp(&b.command));
     for command in &mut commands {
         if is_destructive(&command.command)

@@ -287,6 +287,191 @@ fn catalog_is_hidden_from_user_help() {
 }
 
 #[test]
+fn subcommand_typos_name_the_token_and_suggest_corrections() {
+    let cases: &[(&[&str], &str, &str)] = &[
+        (
+            &["kv", "namspace", "list"],
+            "unknown kv subcommand 'namspace' \u{2014} did you mean 'namespace'?",
+            "valid kv subcommands: namespace, key, bulk",
+        ),
+        (
+            &["r2", "buckt", "list"],
+            "unknown r2 subcommand 'buckt' \u{2014} did you mean 'bucket'?",
+            "valid r2 subcommands: bucket, object",
+        ),
+        (
+            &["d1", "migratios", "list", "cli-db"],
+            "unknown d1 subcommand 'migratios' \u{2014} did you mean 'migrations'?",
+            "valid d1 subcommands: list, create, delete, query, execute, migrations, promote, time-travel, promotions, stats, info, export, import",
+        ),
+        (
+            &["d1", "migrations", "appl", "cli-db"],
+            "unknown d1 migrations subcommand 'appl' \u{2014} did you mean 'apply'?",
+            "valid d1 migrations subcommands: list, status, apply, create",
+        ),
+        (
+            &["queues", "sed", "queue", "body"],
+            "unknown queues subcommand 'sed' \u{2014} did you mean 'send'?",
+            "valid queues subcommands: consumer, pull, ack, list, create, delete, update, send, stats",
+        ),
+        (
+            &["queues", "consumer", "htp", "add", "queue"],
+            "unknown queues consumer subcommand 'htp' \u{2014} did you mean 'http'?",
+            "valid queues consumer subcommands: http",
+        ),
+        (
+            &["vectorize", "lst"],
+            "unknown vectorize subcommand 'lst' \u{2014} did you mean 'list'?",
+            "valid vectorize subcommands: list, create, delete",
+        ),
+        (
+            &["hyperdrive", "lst"],
+            "unknown hyperdrive subcommand 'lst' \u{2014} did you mean 'list'?",
+            "valid hyperdrive subcommands: list, create, get, delete, credential",
+        ),
+        (
+            &["pg", "lst"],
+            "unknown pg subcommand 'lst' \u{2014} did you mean 'list'?",
+            "valid pg subcommands: list, create, get, update, delete, credential",
+        ),
+        (
+            &["k2", "crete", "stream"],
+            "unknown k2 subcommand 'crete' \u{2014} did you mean 'create'?",
+            "valid k2 subcommands: list, create, get, delete, subscribe, subscriptions, unsubscribe, consume, ack, nack, extend, config, configure",
+        ),
+        (
+            &["containers", "creat", "web"],
+            "unknown containers subcommand 'creat' \u{2014} did you mean 'create'?",
+            "valid containers subcommands: list, info, templates, build-env, create, delete, restart, rollback, deployments, logs, builds, source",
+        ),
+        (
+            &["containers", "build-env", "lst", "web"],
+            "unknown containers build-env subcommand 'lst' \u{2014} did you mean 'list'?",
+            "valid containers build-env subcommands: list, set, delete",
+        ),
+        (
+            &["containers", "source", "shw", "web"],
+            "unknown containers source subcommand 'shw' \u{2014} did you mean 'show'?",
+            "valid containers source subcommands: show, connect, disconnect",
+        ),
+        (
+            &["containers", "builds", "log", "web", "build-id"],
+            "unknown containers builds subcommand 'log' \u{2014} did you mean 'logs'?",
+            "valid containers builds subcommands: logs",
+        ),
+        (
+            &["durable-objects", "stts", "MyClass"],
+            "unknown durable-objects subcommand 'stts' \u{2014} did you mean 'stats'?",
+            "valid durable-objects subcommands: list, transfer, rename, delete, stats, instances",
+        ),
+        (
+            &["workflows", "lst", "--worker", "worker"],
+            "unknown workflows subcommand 'lst' \u{2014} did you mean 'list'?",
+            "valid workflows subcommands: list, upsert, delete, stats, instances",
+        ),
+        (
+            &["secrets-store", "lst"],
+            "unknown secrets-store subcommand 'lst' \u{2014} did you mean 'list'?",
+            "valid secrets-store subcommands: list, put, delete, publish",
+        ),
+        (
+            &["flagship", "lst"],
+            "unknown flagship subcommand 'lst' \u{2014} did you mean 'list'?",
+            "valid flagship subcommands: list, get, put, delete, publish",
+        ),
+        (
+            &["versions", "lst", "--worker", "worker"],
+            "unknown versions subcommand 'lst' \u{2014} did you mean 'list'?",
+            "valid versions subcommands: list",
+        ),
+        (
+            &["hostnames", "ad", "example.com", "--worker", "worker"],
+            "unknown hostnames subcommand 'ad' \u{2014} did you mean 'add'?",
+            "valid hostnames subcommands: add, rm, ls",
+        ),
+        (
+            &["secret", "pt", "--worker", "worker", "KEY"],
+            "unknown secret subcommand 'pt' \u{2014} did you mean 'put'?",
+            "valid secret subcommands: put, rm, ls, bulk",
+        ),
+        (
+            &["analytics", "qery", "dataset"],
+            "unknown analytics subcommand 'qery' \u{2014} did you mean 'query'?",
+            "valid analytics subcommands: query",
+        ),
+        (
+            &["artifact", "verfy", "artifact-dir"],
+            "unknown artifact subcommand 'verfy' \u{2014} did you mean 'verify'?",
+            "valid artifact subcommands: verify",
+        ),
+    ];
+    for (parts, error, alternatives) in cases {
+        let args = parts
+            .iter()
+            .map(|part| part.to_string())
+            .collect::<Vec<_>>();
+        let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
+        assert!(
+            !out.status.success(),
+            "of {} unexpectedly succeeded",
+            parts.join(" ")
+        );
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains(error), "of {} stderr:\n{stderr}", parts.join(" "));
+        assert!(
+            stderr.contains(alternatives),
+            "of {} stderr:\n{stderr}",
+            parts.join(" ")
+        );
+    }
+}
+
+#[test]
+fn unknown_options_are_not_misreported_as_subcommand_typos() {
+    let args = ["kv", "--wat", "namespace", "list"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("unknown kv option '--wat'"), "{stderr}");
+    assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
+
+    let args = ["kv", "--json=true", "namspace", "list"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("--json does not take a value"), "{stderr}");
+    assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
+
+    let args = ["kv", "--profile", "--json", "namspace", "list"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("--profile requires a value"), "{stderr}");
+    assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
+
+    let args = ["kv", "--profile", "default", "namspace", "list"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(
+        stderr.contains("unknown kv subcommand 'namspace'"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn invalid_enum_values_fail_with_the_accepted_set() {
     let sandbox = Sandbox::new();
     let good = sandbox.worker("good", "main.js", "export default {}\n");

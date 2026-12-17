@@ -7,7 +7,7 @@
 //! serializes against a running serve). Secret values come from stdin
 //! only — never argv (shell history / ps).
 
-use of_local::cli::args::{arg, num_flag, positional, positional_with_bare};
+use of_local::cli::args::{arg, is_bare_flag, num_flag, positional, positional_with_bare};
 use of_local::cli::durable_objects::cmd_durable_objects_plane;
 use of_local::cli::hyperdrive::cmd_hyperdrive;
 use of_local::cli::k2::cmd_k2;
@@ -370,6 +370,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         return print_command_help(cmd);
     }
+    validate_subcommand_tokens(&args)?;
     confirm_destructive(&args)?;
     match cmd {
         "--version" | "-V" | "version" => {
@@ -770,6 +771,191 @@ fn usage_commands() -> Vec<&'static str> {
     v
 }
 
+#[derive(Default)]
+struct SubcommandNode {
+    terminal: bool,
+    children: Vec<(String, SubcommandNode)>,
+}
+
+impl SubcommandNode {
+    fn child_mut(&mut self, token: &str) -> &mut SubcommandNode {
+        let index = match self.children.iter().position(|(name, _)| name == token) {
+            Some(index) => index,
+            None => {
+                self.children
+                    .push((token.to_string(), SubcommandNode::default()));
+                self.children.len() - 1
+            }
+        };
+        &mut self.children[index].1
+    }
+
+    fn child(&self, token: &str) -> Option<&SubcommandNode> {
+        self.children
+            .iter()
+            .find(|(name, _)| name == token)
+            .map(|(_, child)| child)
+    }
+}
+
+fn subcommand_tree(family: &str) -> SubcommandNode {
+    let mut root = SubcommandNode::default();
+    for path in of_local::cli_catalog::command_paths_in_usage_order(USAGE) {
+        if path.first().map(String::as_str) != Some(family) {
+            continue;
+        }
+        let mut node = &mut root;
+        for token in path.iter().skip(1) {
+            node = node.child_mut(token);
+        }
+        node.terminal = true;
+    }
+    root
+}
+
+fn canonical_subcommand_family(cmd: &str) -> &str {
+    match cmd {
+        "ae" => "analytics",
+        "container" => "containers",
+        _ => cmd,
+    }
+}
+
+fn canonical_subcommand_token<'a>(
+    parent: &str,
+    token: &'a str,
+    node: &SubcommandNode,
+    root_mode: bool,
+) -> &'a str {
+    match (parent, token) {
+        ("kv", "namespaces") => "namespace",
+        ("r2", "buckets") => "bucket",
+        ("workflows", "create") => "upsert",
+        ("versions", "ls") if !root_mode => "list",
+        ("versions", "ls") => token,
+        (_, "ls") if node.child("list").is_some() => "list",
+        (_, "rm") if node.child("delete").is_some() => "delete",
+        _ => token,
+    }
+}
+
+fn family_option_names(family: &str) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut value_options = std::collections::BTreeSet::new();
+    let mut bare_options = std::collections::BTreeSet::new();
+    for command in of_local::cli_catalog::parse(USAGE).commands {
+        if command.path.first().map(String::as_str) != Some(family) {
+            continue;
+        }
+        for flag in command.flags {
+            if flag.takes_value {
+                value_options.insert(flag.name);
+            } else {
+                bare_options.insert(flag.name);
+            }
+        }
+    }
+    (value_options, bare_options)
+}
+
+fn subcommand_positional_prefix(
+    args: &[String],
+    value_options: &std::collections::BTreeSet<String>,
+    bare_options: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let token = &args[index];
+        if token == "--" {
+            out.extend(args[index + 1..].iter().cloned());
+            break;
+        }
+        if token.starts_with("--") {
+            let (name, inline_value) = split_resource_option(token);
+            if !inline_value && (bare_options.contains(name) || is_bare_flag(name)) {
+                index += 1;
+                continue;
+            }
+            if value_options.contains(name) {
+                if inline_value {
+                    index += 1;
+                    continue;
+                }
+                if args
+                    .get(index + 1)
+                    .is_some_and(|next| next != "--" && !next.starts_with("--"))
+                {
+                    index += 2;
+                    continue;
+                }
+            }
+            break;
+        }
+        out.push(token.clone());
+        index += 1;
+    }
+    out
+}
+
+fn token_must_be_subcommand(parent: &str, root_mode: bool, remaining: usize) -> bool {
+    match parent {
+        "versions" => !root_mode || remaining > 1,
+        "workflows" => !root_mode,
+        "containers builds" => remaining != 1,
+        _ => false,
+    }
+}
+
+fn validate_subcommand_tokens(args: &[String]) -> Result<(), String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Ok(());
+    };
+    let family = canonical_subcommand_family(cmd);
+    let tree = subcommand_tree(family);
+    if tree.children.is_empty() {
+        return Ok(());
+    }
+    let root_mode = args
+        .iter()
+        .any(|token| token == "--root" || token.starts_with("--root="));
+    let (value_options, bare_options) = family_option_names(family);
+    let pos = subcommand_positional_prefix(&args[1..], &value_options, &bare_options);
+    let mut node = &tree;
+    let mut parent = family.to_string();
+    for (index, raw_token) in pos.iter().enumerate() {
+        let token = canonical_subcommand_token(&parent, raw_token, node, root_mode);
+        if let Some(child) = node.child(token) {
+            parent.push(' ');
+            parent.push_str(token);
+            node = child;
+            continue;
+        }
+        if node.children.is_empty() {
+            return Ok(());
+        }
+        let remaining = pos.len() - index;
+        if node.terminal && !token_must_be_subcommand(&parent, root_mode, remaining) {
+            return Ok(());
+        }
+        let mut valid: Vec<&str> = node
+            .children
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if parent == "versions" && !root_mode {
+            valid.retain(|name| *name == "list");
+        }
+        if valid.is_empty() {
+            return Ok(());
+        }
+        return Err(unknown_subcommand(&parent, raw_token, &valid));
+    }
+    Ok(())
+}
+
 /// USAGE lines for one command: its `  of <cmd>` lines plus their
 /// indented continuations.
 fn command_usage(cmd: &str) -> Option<String> {
@@ -818,6 +1004,25 @@ fn unknown_command(cmd: &str) -> String {
             "unknown command '{cmd}' — did you mean `of {c}`?\n    run `of --help` to list commands"
         ),
         None => format!("unknown command '{cmd}'\n    run `of --help` to list commands"),
+    }
+}
+
+fn unknown_subcommand(parent: &str, token: &str, valid: &[&str]) -> String {
+    let near = valid
+        .iter()
+        .map(|candidate| (edit_distance(token, candidate), *candidate))
+        .filter(|(distance, candidate)| {
+            *distance <= 2.max(candidate.len() / 4) && *distance < candidate.len()
+        })
+        .min();
+    let alternatives = valid.join(", ");
+    match near {
+        Some((_, candidate)) => format!(
+            "unknown {parent} subcommand '{token}' \u{2014} did you mean '{candidate}'?\n    valid {parent} subcommands: {alternatives}"
+        ),
+        None => format!(
+            "unknown {parent} subcommand '{token}'\n    valid {parent} subcommands: {alternatives}"
+        ),
     }
 }
 
@@ -9314,6 +9519,137 @@ mod tests {
         assert!(!unknown_command("zzzzzz").contains("did you mean"));
         assert_eq!(edit_distance("deplyo", "deploy"), 2);
         assert!(usage_commands().contains(&"dev"));
+    }
+
+    #[test]
+    fn every_catalogued_fixed_command_path_passes_subcommand_validation() {
+        for path in of_local::cli_catalog::command_paths_in_usage_order(USAGE) {
+            assert!(
+                validate_subcommand_tokens(&path).is_ok(),
+                "{} unexpectedly rejected",
+                path.join(" ")
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_subcommand_names_token_and_lists_position_alternatives() {
+        let err = validate_subcommand_tokens(&argv(&["kv", "namspace", "list"])).unwrap_err();
+        assert!(err.contains("unknown kv subcommand 'namspace'"), "{err}");
+        assert!(err.contains("did you mean 'namespace'?"), "{err}");
+        assert!(
+            err.contains("valid kv subcommands: namespace, key, bulk"),
+            "{err}"
+        );
+
+        let nested = validate_subcommand_tokens(&argv(&[
+            "queues", "consumer", "htp", "add", "queue",
+        ]))
+        .unwrap_err();
+        assert!(
+            nested.contains("unknown queues consumer subcommand 'htp'"),
+            "{nested}"
+        );
+        assert!(nested.contains("did you mean 'http'?"), "{nested}");
+        assert!(
+            nested.contains("valid queues consumer subcommands: http"),
+            "{nested}"
+        );
+
+        let far = validate_subcommand_tokens(&argv(&["kv", "zzzzzz", "list"])).unwrap_err();
+        assert!(!far.contains("did you mean"), "{far}");
+        assert!(far.contains("valid kv subcommands:"), "{far}");
+    }
+
+    #[test]
+    fn subcommand_validation_keeps_aliases_and_dynamic_operands() {
+        let valid: &[&[&str]] = &[
+            &["kv", "namespaces", "ls"],
+            &["kv", "namespace", "rm", "cache"],
+            &["r2", "buckets", "ls"],
+            &["hostnames", "ls", "--root", "root", "worker"],
+            &["hostnames", "rm", "--root", "root", "worker", "example.com"],
+            &["secret", "ls", "--root", "root"],
+            &["secret", "rm", "--root", "root", "ref"],
+            &["workflows", "create", "workflow", "--worker", "worker"],
+            &["versions", "ls", "--worker", "worker"],
+            &["versions", "--root", "root", "worker"],
+            &["workflows", "--root", "root", "worker"],
+            &["containers", "builds", "web"],
+            &[
+                "containers",
+                "build-env",
+                "--secret",
+                "set",
+                "web",
+                "KEY",
+            ],
+        ];
+        for args in valid {
+            assert!(
+                validate_subcommand_tokens(&argv(args)).is_ok(),
+                "{} unexpectedly rejected",
+                args.join(" ")
+            );
+        }
+
+        let versions = validate_subcommand_tokens(&argv(&[
+            "versions", "lst", "worker", "--root", "root",
+        ]))
+        .unwrap_err();
+        assert!(versions.contains("did you mean 'list'?"), "{versions}");
+
+        let builds = validate_subcommand_tokens(&argv(&[
+            "containers", "builds", "log", "web", "build-id",
+        ]))
+        .unwrap_err();
+        assert!(
+            builds.contains("unknown containers builds subcommand 'log'"),
+            "{builds}"
+        );
+        assert!(builds.contains("did you mean 'logs'?"), "{builds}");
+    }
+
+    #[test]
+    fn subcommand_scanner_respects_interspersed_options_and_defers_unknown_options() {
+        let interspersed = validate_subcommand_tokens(&argv(&[
+            "kv", "--profile", "default", "namspace", "list",
+        ]))
+        .unwrap_err();
+        assert!(
+            interspersed.contains("unknown kv subcommand 'namspace'"),
+            "{interspersed}"
+        );
+
+        let bare = validate_subcommand_tokens(&argv(&[
+            "kv", "--json", "namspace", "list",
+        ]))
+        .unwrap_err();
+        assert!(bare.contains("unknown kv subcommand 'namspace'"), "{bare}");
+
+        assert!(
+            validate_subcommand_tokens(&argv(&["kv", "--wat", "namespace", "list"])).is_ok()
+        );
+        assert!(
+            validate_subcommand_tokens(&argv(&["kv", "--json=true", "namspace", "list"])).is_ok()
+        );
+        assert!(
+            validate_subcommand_tokens(&argv(&[
+                "kv", "--profile", "--json", "namspace", "list",
+            ]))
+            .is_ok()
+        );
+        assert!(
+            validate_subcommand_tokens(&argv(&[
+                "containers",
+                "build-env",
+                "--secret",
+                "set",
+                "web",
+                "KEY",
+            ]))
+            .is_ok()
+        );
     }
 
     #[test]
