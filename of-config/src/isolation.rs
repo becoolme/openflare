@@ -200,13 +200,13 @@ fn set_capped_rlimit(resource: RlimitResource, requested: u64) -> std::io::Resul
         if libc::getrlimit(resource, &mut current) != 0 {
             return Err(io::Error::last_os_error());
         }
-        let type_max = libc::rlim_t::MAX as u64;
-        let requested = requested.min(type_max);
-        let hard = if current.rlim_max == libc::RLIM_INFINITY {
+        // `rlim_t` is `u64` on every supported Unix target, so the
+        // requested value needs no narrowing before the comparison.
+        let hard: libc::rlim_t = if current.rlim_max == libc::RLIM_INFINITY {
             requested
         } else {
-            requested.min(current.rlim_max as u64)
-        } as libc::rlim_t;
+            requested.min(current.rlim_max)
+        };
         let limit = libc::rlimit {
             rlim_cur: hard,
             rlim_max: hard,
