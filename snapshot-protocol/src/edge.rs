@@ -210,6 +210,12 @@ mod tests {
                 }]
             }))
             .unwrap();
+            let condition = &policy.rules[0].groups[0][0];
+            assert_eq!(
+                serde_json::to_value(condition).unwrap()["op"],
+                serde_json::json!(op),
+                "host operator {op} did not round trip"
+            );
             assert!(policy.valid(), "host operator {op} rejected");
         }
     }
