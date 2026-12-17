@@ -1933,6 +1933,9 @@ impl LimitsConfig {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct IngressConfig {
+    /// Exact direct peers that authenticate and overwrite X-Openflare-Identity.
+    #[serde(default)]
+    pub identity_proxies: Vec<std::net::IpAddr>,
     /// Whole request→response-head timeout.
     #[serde(default = "default_req_timeout_ms")]
     pub request_timeout_ms: u64,
@@ -2534,6 +2537,7 @@ fn valid_dev_allowed_host(host: &str) -> bool {
 impl Default for IngressConfig {
     fn default() -> Self {
         Self {
+            identity_proxies: Vec::new(),
             request_timeout_ms: default_req_timeout_ms(),
             connect_timeout_ms: default_conn_timeout_ms(),
             max_body_bytes: default_max_body(),

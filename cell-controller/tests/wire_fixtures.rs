@@ -574,6 +574,7 @@ fn desired_ack_fixture() {
             container_max_instances: true,
             container_registry_credentials: true,
             edge_security: false,
+            edge_security_v2: false,
             standalone_containers: false,
             container_tcp_ports: false,
             standalone_containers_public_tcp: None,
@@ -599,6 +600,13 @@ fn desired_ack_fixture() {
             container_stopped_volume_archive: false,
         }),
     };
+    let mut edge = report.capabilities.clone().unwrap();
+    assert!(serde_json::to_value(&edge)
+        .unwrap()
+        .get("edgeSecurityV2")
+        .is_none());
+    edge.edge_security_v2 = true;
+    assert_eq!(serde_json::to_value(&edge).unwrap()["edgeSecurityV2"], true);
     check(
         "desired-ack-partial.json",
         serde_json::to_value(&report).unwrap(),

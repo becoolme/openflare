@@ -895,8 +895,10 @@ impl TrafficAnalytics {
             windows.push(export_window(&old));
         }
         windows.sort_by_key(|w| w.minute_start);
+        let (security_events, security_counts) = self.security.drain();
         TrafficCollection {
-            security_events: self.security.drain(),
+            security_events,
+            security_counts,
             version: 1,
             collected_at: now,
             windows,
@@ -1059,6 +1061,8 @@ pub struct MinuteWindow {
 pub struct TrafficCollection {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub security_events: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub security_counts: Vec<serde_json::Value>,
     pub version: u32,
     pub collected_at: u64,
     pub windows: Vec<MinuteWindow>,

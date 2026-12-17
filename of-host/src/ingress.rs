@@ -163,6 +163,54 @@ pub enum ForwardedProto {
     TrustedHeader { trusted: Vec<of_config::Cidr> },
 }
 
+fn take_edge_identity(
+    req: &mut axum::extract::Request,
+    peer: std::net::IpAddr,
+    proxies: &[std::net::IpAddr],
+) -> Option<String> {
+    if proxies.is_empty() {
+        return None;
+    }
+    const HEADER: &str = "x-openflare-identity";
+    let unique = req.headers().get_all(HEADER).iter().count() == 1;
+    let value = req.headers_mut().remove(HEADER)?;
+    if !unique || !proxies.contains(&peer.to_canonical()) {
+        return None;
+    }
+    let v = value.to_str().ok()?.trim();
+    // Some intermediaries coalesce duplicate header lines into a single list.
+    (!v.is_empty() && v.len() <= 256 && !v.contains(',')).then(|| v.to_owned())
+}
+
+#[test]
+fn identity_requires_a_trusted_direct_peer_and_unique_header() {
+    let trusted = "192.0.2.1".parse().unwrap();
+    for value in ["alice, bob", "   ", &"x".repeat(257)] {
+        let mut req = axum::extract::Request::new(axum::body::Body::empty());
+        req.headers_mut()
+            .insert("x-openflare-identity", value.parse().unwrap());
+        assert_eq!(take_edge_identity(&mut req, trusted, &[trusted]), None);
+        assert!(!req.headers().contains_key("x-openflare-identity"));
+    }
+    for (ip, n, expected) in [
+        (trusted, 1, Some("alice")),
+        (trusted, 2, None),
+        ("192.0.2.2".parse().unwrap(), 1, None),
+    ] {
+        let mut req = axum::extract::Request::new(axum::body::Body::empty());
+        req.headers_mut()
+            .insert("x-forwarded-for", "192.0.2.1".parse().unwrap());
+        for _ in 0..n {
+            req.headers_mut()
+                .append("x-openflare-identity", "alice".parse().unwrap());
+        }
+        assert_eq!(
+            take_edge_identity(&mut req, ip, &[trusted]).as_deref(),
+            expected
+        );
+        assert!(!req.headers().contains_key("x-openflare-identity"));
+    }
+}
 impl ForwardedProto {
     /// Whether `peer` may supply the trusted `x-forwarded-*` values.
     fn peer_is_trusted(&self, peer: &std::net::IpAddr) -> bool {
@@ -751,6 +799,7 @@ pub struct IngressState {
     /// MIG-7: trusted-source policy for the forwarded scheme.
     forwarded_proto: ForwardedProto,
     /// MIG-9: typed upstream client-IP trust (`cf-connecting-ip`).
+    identity_proxies: Vec<std::net::IpAddr>,
     client_ip: ClientIpPolicy,
     /// Local GeoIP database for `request.cf` geo/ASN fields —
     /// `None` disables lookups (config `geoip.enabled = false`).
@@ -836,6 +885,7 @@ impl IngressState {
             forwarded_proto: ForwardedProto::FixedHttp,
             // MIG-9 fail closed: `none` until config proves a trusted
             // source — `cf-connecting-ip` is never forged for clients.
+            identity_proxies: vec![],
             client_ip: ClientIpPolicy::None,
             geoip: None,
             ws_idle_timeout: WS_DEFAULT_IDLE_TIMEOUT,
@@ -958,6 +1008,7 @@ impl IngressState {
             switch_hold_max_reqs: max_reqs,
             switch_hold_max_bytes: max_bytes,
             forwarded_proto: self.forwarded_proto.clone(),
+            identity_proxies: self.identity_proxies.clone(),
             client_ip: self.client_ip.clone(),
             geoip: self.geoip.clone(),
             ws_idle_timeout: self.ws_idle_timeout,
@@ -999,6 +1050,7 @@ impl IngressState {
             switch_hold_max_reqs: self.switch_hold_max_reqs,
             switch_hold_max_bytes: self.switch_hold_max_bytes,
             forwarded_proto: policy,
+            identity_proxies: self.identity_proxies.clone(),
             client_ip: self.client_ip.clone(),
             geoip: self.geoip.clone(),
             ws_idle_timeout: self.ws_idle_timeout,
@@ -1030,6 +1082,14 @@ impl IngressState {
     /// `[ingress.clientIp]` config (rebuild pattern, same as
     /// [`Self::with_forwarded_proto`]).
     pub fn with_client_ip(self: &Arc<Self>, policy: ClientIpPolicy) -> Arc<Self> {
+        self.with_client_ip_and_identity_proxies(policy, self.identity_proxies.clone())
+    }
+
+    pub fn with_client_ip_and_identity_proxies(
+        self: &Arc<Self>,
+        policy: ClientIpPolicy,
+        identity_proxies: Vec<std::net::IpAddr>,
+    ) -> Arc<Self> {
         Arc::new(IngressState {
             routes: ArcSwap::new(self.routes.load_full()),
             registry: self.registry.clone(),
@@ -1040,6 +1100,7 @@ impl IngressState {
             switch_hold_max_reqs: self.switch_hold_max_reqs,
             switch_hold_max_bytes: self.switch_hold_max_bytes,
             forwarded_proto: self.forwarded_proto.clone(),
+            identity_proxies,
             client_ip: policy,
             geoip: self.geoip.clone(),
             ws_idle_timeout: self.ws_idle_timeout,
@@ -1082,6 +1143,7 @@ impl IngressState {
             switch_hold_max_reqs: self.switch_hold_max_reqs,
             switch_hold_max_bytes: self.switch_hold_max_bytes,
             forwarded_proto: self.forwarded_proto.clone(),
+            identity_proxies: self.identity_proxies.clone(),
             client_ip: self.client_ip.clone(),
             geoip: geo,
             ws_idle_timeout: self.ws_idle_timeout,
@@ -1130,6 +1192,7 @@ impl IngressState {
             switch_hold_max_reqs: self.switch_hold_max_reqs,
             switch_hold_max_bytes: self.switch_hold_max_bytes,
             forwarded_proto: self.forwarded_proto.clone(),
+            identity_proxies: self.identity_proxies.clone(),
             client_ip: self.client_ip.clone(),
             geoip: self.geoip.clone(),
             ws_idle_timeout: at_least(idle_timeout),
@@ -2002,6 +2065,9 @@ async fn proxy_inner(
         None => None,
     };
 
+    // Only an explicitly configured direct identity proxy may assert this
+    // value. XFF trust by itself never authenticates a user.
+    let identity = take_edge_identity(&mut req, peer.ip(), &state.identity_proxies);
     if let Some(policy) = routes.security_for(target) {
         let ip = geoip_lookup_ip(&state.client_ip, &peer.ip(), req.headers());
         let record = ip.and_then(|ip| state.geoip.as_ref()?.lookup(ip));
@@ -2010,6 +2076,7 @@ async fn proxy_inner(
             cf.merge_geo(r);
         }
         let visitor = crate::edge_security::Visitor {
+            identity: identity.as_deref(),
             ip,
             country: cf.country.as_deref(),
             asn: cf.asn,

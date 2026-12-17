@@ -2,6 +2,8 @@
 use crate::route::RouteTarget;
 use axum::extract::Request;
 use of_config::Cidr;
+use sha2::{Digest, Sha256};
+use snapshot_protocol::edge::CountBy;
 use snapshot_protocol::edge::{Action, Condition, Field, Op, Policy, Rule};
 use std::{
     collections::{HashMap, VecDeque},
@@ -14,7 +16,7 @@ use std::{
 pub struct CompileError;
 impl std::fmt::Display for CompileError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("invalid network in edge security policy")
+        f.write_str("invalid edge security policy")
     }
 }
 impl std::error::Error for CompileError {}
@@ -27,6 +29,9 @@ pub struct Compiled {
 }
 impl Compiled {
     pub fn new(policy: &Policy) -> Result<Self, CompileError> {
+        if !policy.valid() {
+            return Err(CompileError);
+        }
         let mut nets = HashMap::new();
         for (name, values) in &policy.lists {
             let mut parsed = Vec::with_capacity(values.len());
@@ -46,9 +51,12 @@ impl Compiled {
                 }
             }
         }
+        let mut policy = policy.clone();
+        // Stable ordering preserves the v1 firewall-before-limits contract.
+        policy.rules.sort_by_key(Rule::order);
         Ok(Self {
             inline,
-            policy: policy.clone(),
+            policy,
             nets,
         })
     }
@@ -79,6 +87,7 @@ fn host_equals(host: &str, value: &str) -> bool {
 }
 
 pub struct Visitor<'a> {
+    pub identity: Option<&'a str>,
     pub ip: Option<IpAddr>,
     pub country: Option<&'a str>,
     pub asn: Option<u32>,
@@ -86,6 +95,35 @@ pub struct Visitor<'a> {
     pub req: &'a Request,
 }
 impl Visitor<'_> {
+    fn dimension(&self, rule: &Rule) -> Dimension {
+        let by = rule.count_by.unwrap_or_default();
+        let mut ip = self.ip;
+        let hash = match by {
+            CountBy::Ip => None,
+            CountBy::Identity => self.identity.map(|value| {
+                ip = None;
+                Sha256::digest(value.as_bytes()).into()
+            }),
+            _ => {
+                let mut digest = Sha256::new();
+                if matches!(by, CountBy::IpHost | CountBy::IpHostPath) {
+                    digest.update(self.host.as_bytes());
+                }
+                digest.update([0]);
+                if matches!(by, CountBy::IpPath | CountBy::IpHostPath) {
+                    digest.update(self.req.uri().path().as_bytes());
+                }
+                Some(digest.finalize().into())
+            }
+        };
+        Dimension {
+            by,
+            ip,
+            hash,
+            cooldown: rule.mitigation_seconds.unwrap_or_default(),
+        }
+    }
+
     fn matches(&self, c: &Condition, policy: &Compiled) -> bool {
         let value = c.value.as_str();
         let text = |s: &str| match c.op {
@@ -137,16 +175,23 @@ impl Visitor<'_> {
 }
 #[derive(Default)]
 struct Buckets {
-    map: HashMap<Key, (Instant, f64)>,
+    map: HashMap<Key, (Instant, f64, Option<Instant>)>,
     // Global and per-team bounds. Overflow only recycles the inserting
     // team's oldest bucket while it is over its own allocation.
     order: HashMap<String, VecDeque<Key>>,
     teams: VecDeque<String>,
 }
-type Key = (String, String, String, Option<IpAddr>, bool, u32, u32, u32);
+#[derive(Clone, Copy, Default, Debug, Hash, Eq, PartialEq)]
+struct Dimension {
+    by: CountBy,
+    ip: Option<IpAddr>,
+    hash: Option<[u8; 32]>,
+    cooldown: u32,
+}
+type Key = (String, String, String, Dimension, bool, u32, u32, u32);
 impl Buckets {
     fn take(&mut self, key: Key, now: Instant) -> bool {
-        let (_, _, _, _, _, rate, period, burst) = key;
+        let (_, _, _, dimension, _, rate, period, burst) = key;
         if !self.map.contains_key(&key) {
             let team = &key.0;
             if self.order.get(team).is_some_and(|q| q.len() >= 10_000) {
@@ -175,12 +220,26 @@ impl Buckets {
                 })
                 .push_back(key.clone());
         }
-        let (last, tokens) = self.map.entry(key).or_insert((now, burst as f64));
+        let (last, tokens, blocked_until) =
+            self.map.entry(key).or_insert((now, burst as f64, None));
+        if let Some(until) = *blocked_until {
+            if now < until {
+                return false;
+            }
+            // The configured penalty is fixed. Traffic during it cannot extend it.
+            *blocked_until = None;
+            *tokens = burst as f64;
+            *last = now;
+        }
         *tokens = (*tokens
             + now.saturating_duration_since(*last).as_secs_f64() * rate as f64 / period as f64)
             .min(burst as f64);
         *last = now;
         if *tokens < 1.0 {
+            if dimension.cooldown > 0 {
+                *blocked_until =
+                    now.checked_add(std::time::Duration::from_secs(dimension.cooldown.into()));
+            }
             return false;
         }
         *tokens -= 1.0;
@@ -188,13 +247,46 @@ impl Buckets {
     }
 }
 #[derive(Default)]
+struct Observations {
+    samples: Vec<serde_json::Value>,
+    totals: HashMap<Series, i32>,
+}
+#[derive(Hash, PartialEq, Eq)]
+struct Series {
+    team: String,
+    resource: String,
+    host: String,
+    rule: String,
+    action: Action,
+    simulate: bool,
+    country: Option<String>,
+    asn: Option<u32>,
+    minute: u64,
+}
+impl Series {
+    fn event(&self, time: u64) -> serde_json::Value {
+        serde_json::json!({"team":self.team,"resource":self.resource,"host":self.host,"rule":self.rule,
+           "action":self.action,"simulate":self.simulate,"country":self.country,"asn":self.asn,"time":time})
+    }
+}
+#[derive(Default)]
 pub struct Engine {
     buckets: Mutex<Buckets>,
-    events: Mutex<Vec<serde_json::Value>>,
+    events: Mutex<Observations>,
 }
 impl Engine {
-    pub fn drain(&self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut *self.events.lock().unwrap())
+    pub fn drain(&self) -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+        let observations = std::mem::take(&mut *self.events.lock().unwrap());
+        let totals = observations
+            .totals
+            .into_iter()
+            .map(|(key, count)| {
+                let mut event = key.event(key.minute * 60000);
+                event["count"] = count.into();
+                event
+            })
+            .collect();
+        (observations.samples, totals)
     }
     pub fn check(&self, p: &Compiled, t: &RouteTarget, v: Visitor<'_>) -> Option<u16> {
         let team = t.tenant_id();
@@ -207,49 +299,67 @@ impl Engine {
                 "",
             ),
         };
-        // An enforced deny takes precedence over throttling, regardless of creation order.
-        for limit in [false, true] {
-            for r in &p.policy.rules {
-                if (r.action == Action::Limit) != limit || !applies(r, resource, port, v.host) {
+        let mut skipped = std::collections::HashSet::new();
+        for r in &p.policy.rules {
+            if skipped.contains(&r.id) || !applies(r, resource, port, v.host) {
+                continue;
+            }
+            let limit = r.action == Action::Limit;
+            if !r.groups.is_empty() && !r.groups.iter().any(|g| g.iter().all(|c| v.matches(c, p))) {
+                continue;
+            }
+            if limit {
+                // Hash paths and identities outside the shared bucket lock.
+                let key = (
+                    team.into(),
+                    resource.into(),
+                    r.id.clone(),
+                    v.dimension(r),
+                    r.simulate,
+                    r.rate,
+                    r.period,
+                    r.burst,
+                );
+                if self.buckets.lock().unwrap().take(key, Instant::now()) {
                     continue;
                 }
-                if !r.groups.is_empty()
-                    && !r.groups.iter().any(|g| g.iter().all(|c| v.matches(c, p)))
-                {
-                    continue;
-                }
-                if limit
-                    && self.buckets.lock().unwrap().take(
-                        (
-                            team.into(),
-                            resource.into(),
-                            r.id.clone(),
-                            v.ip,
-                            r.simulate,
-                            r.rate,
-                            r.period,
-                            r.burst,
-                        ),
-                        Instant::now(),
-                    )
-                {
-                    continue;
-                }
+            }
+            let time = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let series = Series {
+                team: team.into(),
+                resource: resource.into(),
+                host: v.host.into(),
+                rule: r.id.clone(),
+                action: r.action,
+                simulate: r.simulate,
+                country: v.country.map(str::to_owned),
+                asn: v.asn,
+                minute: time / 60000,
+            };
+            {
                 let mut events = self.events.lock().unwrap();
-                if events.len() < 512 {
-                    let time = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_millis() as u64;
-                    events.push(serde_json::json!({
-                        "team":team,"resource":resource,"host":v.host,"rule":r.id,
-                        "action":r.action,"simulate":r.simulate,"country":v.country,"asn":v.asn,
-                        "time":time
-                    }));
+                if events.samples.len() < 512 {
+                    events.samples.push(series.event(time));
                 }
-                if !r.simulate && r.action != Action::Log {
-                    return Some(if limit { 429 } else { 403 });
+                // Keep counting known series after the distinct-series cap.
+                // Stay within the signed 32-bit wire bound even on stalled collection.
+                if let Some(count) = events.totals.get_mut(&series) {
+                    *count = count.saturating_add(1);
+                } else if events.totals.len() < 2048 {
+                    events.totals.insert(series, 1);
                 }
+            }
+            if r.simulate {
+                continue;
+            }
+            match r.action {
+                Action::Log => {}
+                Action::Skip => skipped.extend(r.skip_rules.iter()),
+                Action::Limit => return Some(429),
+                Action::Block => return Some(403),
             }
         }
         None
@@ -272,7 +382,7 @@ mod tests {
             "t".into(),
             "app".into(),
             "rule".into(),
-            None,
+            Dimension::default(),
             false,
             60,
             60,
@@ -295,6 +405,7 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         let visitor = Visitor {
+            identity: None,
             req: &req,
             ip: None,
             country: None,
@@ -349,6 +460,7 @@ mod tests {
             }))
             .unwrap();
             Visitor {
+                identity: None,
                 req: &req,
                 ip: None,
                 country: None,
@@ -415,7 +527,7 @@ mod tests {
             "other".into(),
             "w".into(),
             "r".into(),
-            None,
+            Dimension::default(),
             false,
             1,
             60,
@@ -428,7 +540,10 @@ mod tests {
                     "busy".into(),
                     "w".into(),
                     "r".into(),
-                    Some(IpAddr::V4(n.into())),
+                    Dimension {
+                        ip: Some(IpAddr::V4(n.into())),
+                        ..Default::default()
+                    },
                     false,
                     1,
                     60,
@@ -444,7 +559,7 @@ mod tests {
     #[test]
     fn edge_security_scope_and_geo() {
         let mut p:Policy=serde_json::from_value(serde_json::json!({"lists":{"office":["192.0.2.0/24"]},"rules":[{
- "id":"a","action":"block","resource":"app","port":"web","host":"example.com","rate":1,"period":1,"burst":1,"simulate":false,
+ "id":"a","action":"block","resource":"app","port":"","host":"example.com","rate":1,"period":1,"burst":1,"simulate":false,
  "groups":[[{"field":"list","name":"","op":"is","value":"office"},{"field":"asn","name":"","op":"is","value":"123"},{"field":"country","name":"","op":"not","value":"US"}]]}]})).unwrap();
         let t = RouteTarget::Container(crate::route::ContainerRoute {
             tenant_id: "t".into(),
@@ -458,6 +573,7 @@ mod tests {
                 &Compiled::new(p).unwrap(),
                 &t,
                 Visitor {
+                    identity: None,
                     req: &req,
                     ip: "192.0.2.5".parse().ok(),
                     host,
@@ -471,8 +587,8 @@ mod tests {
         assert_eq!(check(&p, Some("CA"), "example.com"), Some(403));
         p.rules[0].simulate = true;
         assert_eq!(check(&p, Some("CA"), "example.com"), None);
-        assert_eq!(engine.drain().len(), 2);
-        assert!(engine.drain().is_empty());
+        assert_eq!(engine.drain().0.len(), 2);
+        assert!(engine.drain().0.is_empty());
     }
 
     fn ip_policy(list: &[&str], inline: Option<&str>) -> Policy {
@@ -485,7 +601,7 @@ mod tests {
             }),
         };
         serde_json::from_value(serde_json::json!({
-            "lists": {"office": list},
+            "lists": if list.is_empty(){serde_json::json!({})}else{serde_json::json!({"office": list})},
             "rules": [{
                 "id": "r", "action": "block", "resource": "", "port": "", "host": "",
                 "rate": 1, "period": 60, "burst": 1, "simulate": false,
@@ -506,6 +622,7 @@ mod tests {
             &Compiled::new(policy).unwrap(),
             &target,
             Visitor {
+                identity: None,
                 req: &req,
                 ip: Some(ip.parse().unwrap()),
                 country: None,
@@ -566,5 +683,149 @@ mod tests {
         }))
         .unwrap();
         assert!(Compiled::new(&missing).is_ok());
+    }
+
+    fn test_policy(action: &str) -> Policy {
+        serde_json::from_value(serde_json::json!({"lists":{},"rules":[{"id":"base","resource":"app","host":"","port":"","rate":1,"period":60,"burst":1,"groups":[],"simulate":false,"action":action}]})).unwrap()
+    }
+    fn hit(
+        engine: &Engine,
+        p: &Policy,
+        host: &str,
+        path: &str,
+        identity: Option<&str>,
+    ) -> Option<u16> {
+        let target = RouteTarget::Container(crate::route::ContainerRoute {
+            tenant_id: "t".into(),
+            container_id: "app".into(),
+            port_name: "web".into(),
+        });
+        let mut req = Request::new(axum::body::Body::empty());
+        *req.uri_mut() = path.parse().unwrap();
+        engine.check(
+            &Compiled::new(p).unwrap(),
+            &target,
+            Visitor {
+                identity,
+                ip: "192.0.2.1".parse().ok(),
+                country: None,
+                asn: None,
+                host,
+                req: &req,
+            },
+        )
+    }
+    #[test]
+    fn dimensions_ignore_queries_and_fall_back_to_ip() {
+        for (by, other_host, other_path) in [
+            (CountBy::Ip, Some(429), Some(429)),
+            (CountBy::IpHost, None, Some(429)),
+            (CountBy::IpPath, Some(429), None),
+            (CountBy::IpHostPath, None, None),
+        ] {
+            let mut p = test_policy("limit");
+            p.rules[0].count_by = Some(by);
+            let e = Engine::default();
+            assert_eq!(hit(&e, &p, "a", "/one", None), None);
+            assert_eq!(hit(&e, &p, "a", "/one?q=2", None), Some(429));
+            assert_eq!(hit(&e, &p, "b", "/one", None), other_host);
+            assert_eq!(hit(&e, &p, "a", "/two", None), other_path);
+        }
+        let mut p = test_policy("limit");
+        p.rules[0].count_by = Some(CountBy::Identity);
+        let e = Engine::default();
+        for who in [Some("alice"), Some("bob"), None] {
+            assert_eq!(hit(&e, &p, "a", "/", who), None);
+            assert_eq!(hit(&e, &p, "b", "/other", who), Some(429));
+        }
+        assert!(!format!("{:?}", e.drain()).contains("alice"));
+    }
+    #[test]
+    fn fixed_cooldown_does_not_slide() {
+        let key: Key = (
+            "t".into(),
+            "app".into(),
+            "r".into(),
+            Dimension {
+                cooldown: 10,
+                ..Default::default()
+            },
+            false,
+            100,
+            1,
+            1,
+        );
+        let mut buckets = Buckets::default();
+        let start = Instant::now();
+        for (seconds, accepted) in [(0, true), (0, false), (1, false), (9, false), (10, true)] {
+            assert_eq!(
+                buckets.take(key.clone(), start + std::time::Duration::from_secs(seconds)),
+                accepted
+            );
+        }
+    }
+    #[test]
+    fn skip_only_affects_selected_later_rules_when_enforced() {
+        let mut p = test_policy("block");
+        let skip = serde_json::json!({"id":"skip","resource":"app","action":"skip","skipRules":["base"],"priority":5,"host":"","port":"","rate":1,"period":60,"burst":1,"simulate":false,"groups":[[{"field":"path","name":"","op":"is","value":"/ok"}]]});
+        p.rules.push(serde_json::from_value(skip).unwrap());
+        let e = Engine::default();
+        assert_eq!(hit(&e, &p, "a", "/ok", None), None);
+        assert_eq!(hit(&e, &p, "a", "/other", None), Some(403));
+        p.rules[1].simulate = true;
+        assert_eq!(hit(&e, &p, "a", "/ok", None), Some(403));
+        p.rules[1].simulate = false;
+        p.rules[0].priority = Some(5);
+        assert!(Compiled::new(&p).is_err());
+        p.rules[0].priority = None;
+        p.rules[1].resource.clear();
+        assert!(Compiled::new(&p).is_err());
+        p.rules[1].resource = "app".into();
+        let mut limit = test_policy("limit").rules.remove(0);
+        limit.id = "quota".into();
+        limit.priority = Some(0);
+        p.rules.push(limit);
+        assert_eq!(hit(&e, &p, "a", "/ok", None), None);
+        assert_eq!(hit(&e, &p, "a", "/ok", None), Some(429));
+        p.rules[1].skip_rules.push("quota".into());
+        assert_eq!(hit(&e, &p, "a", "/ok", None), None);
+    }
+    #[test]
+    fn saturated_series_remains_reportable() {
+        let engine = Engine::default();
+        let p = test_policy("block");
+        hit(&engine, &p, "a", "/", None);
+        *engine
+            .events
+            .lock()
+            .unwrap()
+            .totals
+            .values_mut()
+            .next()
+            .unwrap() = i32::MAX;
+        hit(&engine, &p, "a", "/", None);
+        let counts = engine.drain().1;
+        assert!(counts.iter().any(|row| row["count"] == i32::MAX));
+        assert!(counts
+            .iter()
+            .all(|row| row["count"].as_i64().unwrap() <= i32::MAX as i64));
+    }
+    #[test]
+    fn aggregates_continue_when_samples_are_full() {
+        let e = Engine::default();
+        let p = test_policy("block");
+        for _ in 0..600 {
+            assert_eq!(hit(&e, &p, "a", "/", None), Some(403));
+        }
+        let (samples, counts) = e.drain();
+        assert_eq!(samples.len(), 512);
+        assert_eq!(
+            counts
+                .iter()
+                .map(|x| x["count"].as_u64().unwrap())
+                .sum::<u64>(),
+            600
+        );
+        assert!(e.drain().1.is_empty());
     }
 }

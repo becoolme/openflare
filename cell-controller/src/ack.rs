@@ -90,6 +90,8 @@ pub struct AckReport {
 pub struct AckCapabilities {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge_security: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edge_security_v2: bool,
     /// Cron delivery wired (pods + single-replica lease).
     pub cron: bool,
     /// ASSETS materialization available (host asset sync + provider).
