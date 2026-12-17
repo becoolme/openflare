@@ -366,6 +366,23 @@ explicitly then:
 node scripts/update-workerd-lock.mjs --manifest manifest.json --upstream-version 1.20261120.1
 ```
 
+A manual bump also refreshes the compat table, because
+`of-config/compat/gen_compat_flags.py` pins its vendored snapshot to the lock's
+`upstream.version`:
+
+```sh
+commit="$(node -p 'JSON.parse(require("fs").readFileSync("deploy/docker/workerd.lock","utf8")).upstream.commit')"
+curl -fsSL "https://raw.githubusercontent.com/cloudflare/workerd/$commit/src/workerd/io/compatibility-date.capnp" -o compat.capnp
+node scripts/vendor-workerd-compat.mjs --capnp compat.capnp
+python3 of-config/compat/gen_compat_flags.py
+python3 of-config/compat/gen_compat_flags.py --check
+```
+
+`.github/workflows/pin-workerd.yml` does the same for an automated pin PR and
+lists the flag-list change in the PR body. The generator itself never
+downloads, so `--check` fails on a stale snapshot instead of following
+upstream.
+
 `conformance/` holds the binding-layer conformance suite: declarative
 golden-behavior cases (worker + HTTP steps + expectations citing
 Cloudflare docs) executed against a running stack — see

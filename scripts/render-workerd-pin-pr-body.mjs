@@ -5,8 +5,13 @@
 // needs (which release, which upstream workerd, every digest), and it has to be derived from the
 // lock itself so the table can never disagree with the committed pin.
 //
+// The compat table is re-vendored on the same branch, so the body also carries the flag-list
+// change (`render-workerd-compat-diff.mjs` writes it) for a reviewer to read without diffing the
+// generated Rust.
+//
 //   node scripts/render-workerd-pin-pr-body.mjs --lock deploy/docker/workerd.lock \
-//     --tag of-20261121-abc1234 --previous of-20261120-2d52b58 --upstream-version 1.20261120.1
+//     --tag of-20261121-abc1234 --previous of-20261120-2d52b58 --upstream-version 1.20261120.1 \
+//     --compat "$RUNNER_TEMP/pin/compat-diff.json"
 
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -17,10 +22,47 @@ function fail(message) {
   throw new Error(message);
 }
 
+function compatSection(compat, commit) {
+  if (compat == null) return [];
+  const keys = ["newlyStable", "graduated", "demoted", "retired"];
+  for (const key of keys) {
+    if (!Array.isArray(compat[key]) || compat[key].some((flag) => typeof flag !== "string" || !flag)) {
+      fail(`compat.${key} must be an array of compatibility flag names`);
+    }
+  }
+  const list = (flags) => (flags.length ? flags.map((flag) => `\`${flag}\``).join(", ") : "_none_");
+  const unchanged = keys.every((key) => compat[key].length === 0);
+  return [
+    "### Compatibility surface",
+    "",
+    "The vendored `of-config/compat/compatibility-date.capnp` was fetched from",
+    `\`cloudflare/workerd\` at \`${commit.slice(0, 12)}\` and \`of-config/src/compat_flags.rs\``,
+    "regenerated on this branch; `gen_compat_flags.py --check` passes, so the generated flag",
+    "lists match the pin.",
+    "",
+    `- Newly stable: ${list(compat.newlyStable)}`,
+    `- Graduated from experimental: ${list(compat.graduated)}`,
+    `- Moved to experimental: ${list(compat.demoted)}`,
+    `- Retired: ${list(compat.retired)}`,
+    "",
+    ...(unchanged
+      ? ["The pinned commit's compat table adds no tenant-visible flag change.", ""]
+      : []),
+  ];
+}
+
 /**
  * Render the PR body for `lock`. Pure: every digest comes from the lock it will ship.
  */
-export function renderBody({ lock, tag, previousVersion, upstreamVersion, upstreamCommit, repo }) {
+export function renderBody({
+  lock,
+  tag,
+  previousVersion,
+  upstreamVersion,
+  upstreamCommit,
+  repo,
+  compat,
+}) {
   if (!lock?.artifacts?.["linux-x64"]) fail("lock has no linux-x64 artifact");
   if (lock.version !== tag) fail(`lock.version ${lock.version} does not match ${tag}`);
   const fork = repo ?? FORK_REPO;
@@ -55,6 +97,7 @@ export function renderBody({ lock, tag, previousVersion, upstreamVersion, upstre
     "",
     `\`workerd.capnp\` sha256: \`${capnp}\``,
     "",
+    ...compatSection(compat, commit),
     "### Verification",
     "",
     "- `real-workerd` re-downloads both release assets, re-checks the archive and binary digests,",
@@ -95,7 +138,9 @@ function parseArgs(argv) {
     else if (arg === "--upstream-version") args.upstreamVersion = argv[++i];
     else if (arg.startsWith("--upstream-version=")) {
       args.upstreamVersion = arg.slice("--upstream-version=".length);
-    } else fail(`unknown argument: ${arg}`);
+    } else if (arg === "--compat") args.compat = argv[++i];
+    else if (arg.startsWith("--compat=")) args.compat = arg.slice("--compat=".length);
+    else fail(`unknown argument: ${arg}`);
   }
   if (!args.tag) fail("--tag <of-tag> is required");
   if (!args.previous) fail("--previous <of-tag> is required");
@@ -105,12 +150,14 @@ function parseArgs(argv) {
 function main(argv) {
   const args = parseArgs(argv);
   const lock = JSON.parse(readFileSync(args.lock, "utf8"));
+  const compat = args.compat ? JSON.parse(readFileSync(args.compat, "utf8")) : null;
   process.stdout.write(
     renderBody({
       lock,
       tag: args.tag,
       previousVersion: args.previous,
       upstreamVersion: args.upstreamVersion,
+      compat,
     }),
   );
 }
