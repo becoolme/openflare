@@ -43,6 +43,7 @@ max_bytes = 33554432                        # 32 MiB (same as the upload limit)
 path = "/var/lib/of/pods/pod-0/delivery/envelope.json"
 assignment_file = "/var/lib/of/pods/pod-0/delivery/assignment.json"
 pod_id = "pod-0"
+fence_file = "/var/lib/of/pods/pod-0/state/revision-fence.json"
 reload_ms = 500
 grace_versions = 1
 [[desired.trusted_keys]]
