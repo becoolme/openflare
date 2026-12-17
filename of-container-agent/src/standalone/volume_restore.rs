@@ -423,7 +423,7 @@ pub fn load_identity(
     let path = identity_dir.join(recipient_public_key);
     let secret = of_securefs::load_service_secret(&path, of_securefs::SecretPurpose::Credential)
         .map_err(|_| "restore identity for recipientPublicKey is not provisioned".to_string())?;
-    let text = String::from_utf8(secret.into_bytes())
+    let text = std::str::from_utf8(secret.as_bytes())
         .map_err(|_| "restore identity is not valid UTF-8".to_string())?;
     let identity = age::x25519::Identity::from_str(text.trim())
         .map_err(|_| "restore identity is not an age x25519 identity".to_string())?;

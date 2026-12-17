@@ -521,7 +521,10 @@ async fn container_exec_canonicalizes_symlinked_paths() {
         Some(exec::E_FORBIDDEN),
         "{forbidden:?}"
     );
-    assert_eq!(forbidden.stdout_base64, None, "secret bytes crossed mediation");
+    assert_eq!(
+        forbidden.stdout_base64, None,
+        "secret bytes crossed mediation"
+    );
 
     write_request(
         "op_allowed_link",
@@ -825,7 +828,8 @@ async fn stopped_volume_archives_without_a_business_instance() {
     for _ in 0..240 {
         runner.tick(std::time::Instant::now()).await;
         for instance in live_instances(&socket, &names) {
-            if let Ok(value) = docker_stdout(&socket, &["exec", &instance, "cat", "/data/known.txt"])
+            if let Ok(value) =
+                docker_stdout(&socket, &["exec", &instance, "cat", "/data/known.txt"])
             {
                 if value.as_bytes() == &known[..] {
                     seeded = true;
@@ -896,9 +900,7 @@ async fn stopped_volume_archives_without_a_business_instance() {
     for _ in 0..120 {
         runner.tick_backups(std::time::Instant::now()).await;
         if let Ok(bytes) = std::fs::read(&result_path) {
-            result = Some(
-                serde_json::from_slice::<volume_backup::BackupResult>(&bytes).unwrap(),
-            );
+            result = Some(serde_json::from_slice::<volume_backup::BackupResult>(&bytes).unwrap());
             break;
         }
         sleep(Duration::from_millis(500)).await;
@@ -939,7 +941,9 @@ async fn stopped_volume_archives_without_a_business_instance() {
         }
         let name_end = header[..100].iter().position(|b| *b == 0).unwrap_or(100);
         let name = String::from_utf8_lossy(&header[..name_end]).to_string();
-        let size_text = String::from_utf8_lossy(&header[124..135]).trim().to_string();
+        let size_text = String::from_utf8_lossy(&header[124..135])
+            .trim()
+            .to_string();
         let size = usize::from_str_radix(size_text.trim_end_matches('\0'), 8).unwrap_or(0);
         let body_start = offset + 512;
         if name.ends_with("known.txt") {

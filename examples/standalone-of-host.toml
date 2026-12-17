@@ -133,10 +133,24 @@ __OF_GEOIP_MMDB__
 # maxSpoolBytes = 268435456                          # per-tenant spool cap (503 backpressure over it)
 # flushIntervalSecs = 60                             # spool→Parquet cadence, clamped 10..3600
 
+[limits]
+# maxRssBytes = 268435456
+# maxFds = 1024
+# Kernel-enforced before workerd exec (0 = inherit):
+# rlimitNofile = 4096
+# rlimitNproc = 4096        # per-tenant uid only; inherited in shared-uid mode
+# rlimitFsizeBytes = 4294967296
+# Optional Linux cgroup v2 placement; see platform-of-host.toml for the
+# delegated-root contract and the [limits.cgroup] fields.
+
 [ingress]
 requestTimeoutMs = 30000
 connectTimeoutMs = 500
 maxBodyBytes = 1048576
+# HTTP/1 request-head read deadline (new and idle keep-alive connections).
+# headerReadTimeoutMs = 30000   # 100..=300000
+# Concurrent ingress TCP connections; over-cap connections close immediately.
+# maxConnections = 4096        # 1..=65536
 # Request hold during a Durable Object redeploy switch (defaults shown;
 # see docs/bindings/durable-objects.md "Redeploys and the switch hold").
 # switchHoldMs = 10000

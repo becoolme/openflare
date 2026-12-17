@@ -677,11 +677,8 @@ fn advance_counters(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<(), E
     let c = read_counters(tx)?.expect("ensure_counters installs the row");
     if now_ms == c.as_of_ms {
         if c.now_ms != now_ms {
-            tx.execute(
-                "UPDATE _of_q_counters SET now_ms=?1 WHERE id=1",
-                [now_ms],
-            )
-            .map_err(EngineError::Sqlite)?;
+            tx.execute("UPDATE _of_q_counters SET now_ms=?1 WHERE id=1", [now_ms])
+                .map_err(EngineError::Sqlite)?;
         }
         return Ok(());
     }
@@ -1882,10 +1879,9 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
     // Subtract the expired prefix only -- an indexed range over
     // `created_at <= cutoff` via the metrics covering index -- instead of
     // scanning the retained backlog (which is exactly the overload case).
-    let (exp_count, exp_bytes, exp_visible, exp_inflight, exp_delayed): (
-        i64, i64, i64, i64, i64,
-    ) = tx.query_row(
-        "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0), \
+    let (exp_count, exp_bytes, exp_visible, exp_inflight, exp_delayed): (i64, i64, i64, i64, i64) =
+        tx.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(LENGTH(body)),0), \
          COALESCE(SUM(CASE WHEN visible_at<=?1 AND (lease_id IS NULL OR lease_expiry<=?1) \
            THEN 1 ELSE 0 END),0), \
          COALESCE(SUM(CASE WHEN lease_id IS NOT NULL AND lease_expiry>?1 \
@@ -1893,9 +1889,9 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
          COALESCE(SUM(CASE WHEN visible_at>?1 AND (lease_id IS NULL OR lease_expiry<=?1) \
            THEN 1 ELSE 0 END),0) \
          FROM _of_q_messages WHERE created_at<=?2",
-        params![now_ms, cutoff],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-    )?;
+            params![now_ms, cutoff],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
     let dead_expired: i64 = if queue_table_exists(tx, "_of_q_dead")? {
         tx.query_row(
             "SELECT COUNT(*) FROM _of_q_dead WHERE dead_at<=?1",
@@ -1925,7 +1921,10 @@ fn metrics_of(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetric
 
 /// Retained-window aggregate scans (the original `metrics_of` body), kept
 /// for databases whose counters have not been installed yet.
-fn metrics_of_scan(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> Result<QueueMetrics, EngineError> {
+fn metrics_of_scan(
+    tx: &rusqlite::Transaction<'_>,
+    now_ms: i64,
+) -> Result<QueueMetrics, EngineError> {
     purge_expired(tx, now_ms)?;
     let cutoff = retention_cutoff(now_ms);
     let (backlog_count, backlog_bytes, oldest): (i64, i64, Option<i64>) = tx
@@ -2740,11 +2739,11 @@ mod http_retention_tests {
         let engine = be.engine(q).await.unwrap();
         let ctx = be.ctx(&engine);
         run_internal(engine, ctx, |tx| {
-            Ok(tx.query_row(
-                "SELECT COUNT(*) FROM _of_q_http_transfers",
-                [],
-                |r| r.get(0),
-            )?)
+            Ok(
+                tx.query_row("SELECT COUNT(*) FROM _of_q_http_transfers", [], |r| {
+                    r.get(0)
+                })?,
+            )
         })
         .await
         .unwrap()
@@ -3653,9 +3652,14 @@ mod counters_tests {
         let now = 1_800_000_000_000i64;
 
         // Delayed -> visible transition driven purely by the clock.
-        be.send(&q, &[msg("delayed".into(), 10)], now).await.unwrap();
+        be.send(&q, &[msg("delayed".into(), 10)], now)
+            .await
+            .unwrap();
         let m = be.metrics(&q, now).await.unwrap();
-        assert_eq!((m.backlog_count, m.visible_count, m.delayed_count), (1, 0, 1));
+        assert_eq!(
+            (m.backlog_count, m.visible_count, m.delayed_count),
+            (1, 0, 1)
+        );
         let m = be.metrics(&q, now + 10_000).await.unwrap();
         assert_eq!(
             (m.backlog_count, m.visible_count, m.delayed_count),

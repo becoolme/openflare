@@ -427,7 +427,9 @@ async fn stats_collection_is_deadline_bounded_with_per_id_timeouts() {
         "unfinished databases must report a typed timeout: {body}"
     );
     assert!(
-        queues.iter().any(|q| q["error"]["code"] == "OF_SQL_TIMEOUT"),
+        queues
+            .iter()
+            .any(|q| q["error"]["code"] == "OF_SQL_TIMEOUT"),
         "unfinished queues must report a typed timeout: {body}"
     );
 }

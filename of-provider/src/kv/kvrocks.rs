@@ -1394,10 +1394,9 @@ mod tests {
             !progress.cursors.contains_key("of:kx:t:n000"),
             "the least recently used cursor is evicted"
         );
-        assert!(progress.cursors.contains_key(&format!(
-            "of:kx:t:n{:03}",
-            MIGRATION_PROGRESS_CAP + 7
-        )));
+        assert!(progress
+            .cursors
+            .contains_key(&format!("of:kx:t:n{:03}", MIGRATION_PROGRESS_CAP + 7)));
 
         progress.record("of:kx:t:n900", Some(b"cursor".to_vec()));
         let (_, cursor) = progress.lookup("of:kx:t:n900");

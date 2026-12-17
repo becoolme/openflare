@@ -20,7 +20,7 @@ fn ctx() -> TxnCtx {
         deadline: Instant::now() + Duration::from_secs(30),
         dedup: None,
         query_source: of_sql::qstats::QuerySource::Internal,
-}
+    }
 }
 
 fn state(root: &std::path::Path) -> (AppState, EngineRegistry) {
@@ -33,7 +33,9 @@ fn state(root: &std::path::Path) -> (AppState, EngineRegistry) {
 }
 
 fn write(registry: &EngineRegistry, sqls: &[&str]) {
-    let engine = registry.get_until(D1, DB, Instant::now() + Duration::from_secs(10)).unwrap();
+    let engine = registry
+        .get_until(D1, DB, Instant::now() + Duration::from_secs(10))
+        .unwrap();
     let stmts: Vec<SqlStmt> = sqls
         .iter()
         .map(|s| SqlStmt {
@@ -56,7 +58,9 @@ async fn post(app: &axum::Router, uri: &str, body: axum::body::Body) -> (u16, se
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status().as_u16();
-    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
@@ -69,7 +73,9 @@ async fn get(app: &axum::Router, uri: &str) -> (u16, serde_json::Value) {
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status().as_u16();
-    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
@@ -83,7 +89,9 @@ async fn get_bytes(app: &axum::Router, uri: &str) -> (u16, axum::http::HeaderMap
     let res = app.clone().oneshot(req).await.unwrap();
     let status = res.status().as_u16();
     let headers = res.headers().clone();
-    let bytes = axum::body::to_bytes(res.into_body(), 8 << 20).await.unwrap();
+    let bytes = axum::body::to_bytes(res.into_body(), 8 << 20)
+        .await
+        .unwrap();
     (status, headers, bytes.to_vec())
 }
 
@@ -131,10 +139,7 @@ fn seed_transfer_job(
             fingerprint: "seed".into(),
             tenant: tenant.into(),
             charge_bytes,
-            spool_path: st
-                .transfer_spool
-                .join(db)
-                .join(format!("{job}.export.sql")),
+            spool_path: st.transfer_spool.join(db).join(format!("{job}.export.sql")),
             terminal_at: if running { None } else { Some(now_secs()) },
         },
     );
@@ -162,7 +167,9 @@ async fn post_export(
         .await
         .unwrap();
     let status = res.status().as_u16();
-    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+    let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
@@ -183,7 +190,12 @@ async fn export_job_spools_and_downloads_a_digest_matching_artifact() {
     );
     let app = wire::app(st.clone());
     let body = serde_json::json!({"jobId": "job-1"}).to_string();
-    let (status, v) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    let (status, v) = post(
+        &app,
+        &format!("/internal/dbs/{DB}/export"),
+        axum::body::Body::from(body),
+    )
+    .await;
     assert_eq!(status, 202, "{v}");
     let done = wait_job(&app, &export_uri("job-1")).await;
     assert_eq!(done["status"], "done", "{done}");
@@ -207,18 +219,31 @@ async fn export_job_spools_and_downloads_a_digest_matching_artifact() {
     assert_eq!(hex::encode(sha2::Sha256::digest(&data)), sha);
     assert_eq!(headers.get("x-of-export-sha256").unwrap(), &sha);
     let text = String::from_utf8(data).unwrap();
-    assert!(text.starts_with("PRAGMA defer_foreign_keys=TRUE;"), "{text}");
+    assert!(
+        text.starts_with("PRAGMA defer_foreign_keys=TRUE;"),
+        "{text}"
+    );
     assert!(text.contains("INSERT INTO \"t\""), "{text}");
     assert!(text.contains("alpha"), "{text}");
 
     // Idempotent start: replaying the same job id returns the terminal state.
     let body = serde_json::json!({"jobId": "job-1"}).to_string();
-    let (status, v) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    let (status, v) = post(
+        &app,
+        &format!("/internal/dbs/{DB}/export"),
+        axum::body::Body::from(body),
+    )
+    .await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(v["status"], "done");
     // A replay with different input fails closed.
     let body = serde_json::json!({"jobId": "job-1", "mode": "schema"}).to_string();
-    let (status, _) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    let (status, _) = post(
+        &app,
+        &format!("/internal/dbs/{DB}/export"),
+        axum::body::Body::from(body),
+    )
+    .await;
     assert_eq!(status, 409);
 }
 
@@ -230,7 +255,12 @@ async fn export_subset_validation_and_missing_table_failure() {
     let app = wire::app(st);
     // Missing table -> the job fails closed, never an empty artifact.
     let body = serde_json::json!({"jobId": "bad-subset", "tables": ["real", "ghost"]}).to_string();
-    let (status, _) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    let (status, _) = post(
+        &app,
+        &format!("/internal/dbs/{DB}/export"),
+        axum::body::Body::from(body),
+    )
+    .await;
     assert_eq!(status, 202);
     let done = wait_job(&app, &export_uri("bad-subset")).await;
     assert_eq!(done["status"], "failed", "{done}");
@@ -240,7 +270,12 @@ async fn export_subset_validation_and_missing_table_failure() {
     assert_eq!(status, 409);
     // Valid subset succeeds.
     let body = serde_json::json!({"jobId": "good-subset", "tables": ["real"]}).to_string();
-    let (status, _) = post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    let (status, _) = post(
+        &app,
+        &format!("/internal/dbs/{DB}/export"),
+        axum::body::Body::from(body),
+    )
+    .await;
     assert_eq!(status, 202);
     let done = wait_job(&app, &export_uri("good-subset")).await;
     assert_eq!(done["status"], "done", "{done}");
@@ -250,7 +285,10 @@ async fn export_subset_validation_and_missing_table_failure() {
 async fn import_job_executes_and_dedups_by_seq() {
     let tmp = TempDir::new().unwrap();
     let (st, registry) = state(tmp.path());
-    write(&registry, &["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"]);
+    write(
+        &registry,
+        &["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"],
+    );
     let app = wire::app(st.clone());
     let script = "INSERT INTO t VALUES (1, 'one');\nINSERT INTO t VALUES (2, 'two');";
     // Dedup headers are mandatory.
@@ -286,7 +324,9 @@ async fn import_job_executes_and_dedups_by_seq() {
     );
 
     // The rows really landed.
-    let engine = registry.get_until(D1, DB, Instant::now() + Duration::from_secs(10)).unwrap();
+    let engine = registry
+        .get_until(D1, DB, Instant::now() + Duration::from_secs(10))
+        .unwrap();
     let out = engine
         .query_batch_sync(
             &[SqlStmt {
@@ -344,7 +384,10 @@ async fn import_job_executes_and_dedups_by_seq() {
             ResultsFormat::ArrayOfObjects,
         )
         .unwrap();
-    assert_eq!(out[0].results[0]["c"], 2, "ledger replay must not double-apply");
+    assert_eq!(
+        out[0].results[0]["c"], 2,
+        "ledger replay must not double-apply"
+    );
 
     // Same dedup seq with a DIFFERENT script fails closed (collision).
     let req = axum::http::Request::builder()
@@ -352,13 +395,21 @@ async fn import_job_executes_and_dedups_by_seq() {
         .uri(format!("/internal/dbs/{DB}/import?jobId=imp-3"))
         .header("x-of-epoch", "1")
         .header("x-of-seq", "4242")
-        .body(axum::body::Body::from("INSERT INTO t VALUES (9, 'nine');".to_string()))
+        .body(axum::body::Body::from(
+            "INSERT INTO t VALUES (9, 'nine');".to_string(),
+        ))
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status().as_u16(), 202);
     let done = wait_job(&app, &format!("/internal/dbs/{DB}/import/imp-3")).await;
     assert_eq!(done["status"], "failed", "{done}");
-    assert!(done["error"].as_str().unwrap().contains("dedup key collision"), "{done}");
+    assert!(
+        done["error"]
+            .as_str()
+            .unwrap()
+            .contains("dedup key collision"),
+        "{done}"
+    );
 }
 
 #[tokio::test]
@@ -374,7 +425,12 @@ async fn export_import_roundtrip_through_the_wire() {
     );
     let app = wire::app(st);
     let body = serde_json::json!({"jobId": "rt"}).to_string();
-    post(&app, &format!("/internal/dbs/{DB}/export"), axum::body::Body::from(body)).await;
+    post(
+        &app,
+        &format!("/internal/dbs/{DB}/export"),
+        axum::body::Body::from(body),
+    )
+    .await;
     let done = wait_job(&app, &export_uri("rt")).await;
     assert_eq!(done["status"], "done");
     let (_, _, data) = get_bytes(&app, &format!("{}/data", export_uri("rt"))).await;
@@ -394,7 +450,9 @@ async fn export_import_roundtrip_through_the_wire() {
     assert_eq!(res.status().as_u16(), 202);
     let done = wait_job(&app, &format!("/internal/dbs/{DB2}/import/rt-import")).await;
     assert_eq!(done["status"], "done", "{done}");
-    let engine = registry.get_until(D1, DB2, Instant::now() + Duration::from_secs(10)).unwrap();
+    let engine = registry
+        .get_until(D1, DB2, Instant::now() + Duration::from_secs(10))
+        .unwrap();
     let out = engine
         .query_batch_sync(
             &[SqlStmt {
@@ -447,7 +505,10 @@ fn spool_file_count(root: &std::path::Path) -> usize {
 async fn open_ended_request(
     uri: &str,
     first_chunk: &[u8],
-) -> (axum::http::Request<axum::body::Body>, tokio::io::DuplexStream) {
+) -> (
+    axum::http::Request<axum::body::Body>,
+    tokio::io::DuplexStream,
+) {
     use tokio::io::AsyncWriteExt as _;
     let (mut tx, rx) = tokio::io::duplex(8192);
     tx.write_all(first_chunk).await.unwrap();
@@ -514,7 +575,11 @@ async fn import_streaming_past_the_cap_without_content_length_fails_closed() {
         .expect("streamed cap did not abort before EOF")
         .unwrap();
     assert_eq!(res.status().as_u16(), 413);
-    assert_eq!(spool_file_count(&spool), 0, "over-cap temp spool must be removed");
+    assert_eq!(
+        spool_file_count(&spool),
+        0,
+        "over-cap temp spool must be removed"
+    );
     let (status, _) = get(&app, &format!("/internal/dbs/{DB}/import/chunked-big")).await;
     assert_eq!(status, 404, "refused import must not register a job");
 }
@@ -526,7 +591,10 @@ async fn import_authenticates_the_streamed_digest_and_cleans_up_on_refusal() {
     // correctly signed script executes exactly as before.
     let tmp = TempDir::new().unwrap();
     let (st0, registry) = state(tmp.path());
-    write(&registry, &["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"]);
+    write(
+        &registry,
+        &["CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)"],
+    );
     let spool = tmp.path().join("spool");
     let auth = of_sql::service::ServiceAuth::new(b"import-test-secret".to_vec());
     let mut st = st0;
@@ -546,8 +614,14 @@ async fn import_authenticates_the_streamed_digest_and_cleans_up_on_refusal() {
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
     assert_eq!(res.status().as_u16(), 401);
-    assert_eq!(spool_file_count(&spool), 0, "unauthenticated spool must be removed");
-    let engine = registry.get_until(D1, DB, Instant::now() + Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        spool_file_count(&spool),
+        0,
+        "unauthenticated spool must be removed"
+    );
+    let engine = registry
+        .get_until(D1, DB, Instant::now() + Duration::from_secs(10))
+        .unwrap();
     let out = engine
         .query_batch_sync(
             &[SqlStmt {
@@ -558,12 +632,21 @@ async fn import_authenticates_the_streamed_digest_and_cleans_up_on_refusal() {
             ResultsFormat::ArrayOfObjects,
         )
         .unwrap();
-    assert_eq!(out[0].results[0]["c"], 0, "unauthenticated import must not execute");
+    assert_eq!(
+        out[0].results[0]["c"], 0,
+        "unauthenticated import must not execute"
+    );
 
     // Signed for this exact body: digest verification accepts and the job runs.
     // Authenticated transfers also carry the signed tenant attribution.
-    let token =
-        auth.sign_with_tenant("POST", &uri, script.as_bytes(), Some(1), Some(99), Some("tenant-a"));
+    let token = auth.sign_with_tenant(
+        "POST",
+        &uri,
+        script.as_bytes(),
+        Some(1),
+        Some(99),
+        Some("tenant-a"),
+    );
     let req = axum::http::Request::builder()
         .method("POST")
         .uri(&uri)
@@ -588,7 +671,9 @@ async fn import_authenticates_the_streamed_digest_and_cleans_up_on_refusal() {
             .body(axum::body::Body::empty())
             .unwrap();
         let res = app.clone().oneshot(req).await.unwrap();
-        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20).await.unwrap();
+        let bytes = axum::body::to_bytes(res.into_body(), 1 << 20)
+            .await
+            .unwrap();
         done = serde_json::from_slice(&bytes).unwrap_or_default();
         match done.get("status").and_then(|s| s.as_str()) {
             Some("done") | Some("failed") => break,
@@ -697,29 +782,37 @@ async fn transfer_job_quotas_are_enforced_per_database_and_tenant() {
     // Four running jobs are the per-database ceiling. A fifth is refused
     // before it is inserted, even when it belongs to a different tenant.
     for i in 0..4 {
-        seed_transfer_job(&st, DB, &format!("db-job-{i}"), &format!("tenant-{i}"), 1, true);
+        seed_transfer_job(
+            &st,
+            DB,
+            &format!("db-job-{i}"),
+            &format!("tenant-{i}"),
+            1,
+            true,
+        );
     }
     let (status, v) = post_export(&app, DB, "db-extra", Some("tenant-new"), 1024).await;
     assert_eq!(status, 429, "{v}");
-    assert!(
-        v["error"].as_str().unwrap().contains("database"),
-        "{v}"
-    );
+    assert!(v["error"].as_str().unwrap().contains("database"), "{v}");
     assert_eq!(st.transfer_jobs.lock().unwrap().len(), 4);
     assert!(st.registry.diagnostics().is_empty());
 
     // The tenant ceiling counts running jobs across database ids. Eight
     // seeded jobs on other databases therefore refuse a ninth for tenant-a.
     for i in 0..8 {
-        seed_transfer_job(&st, &test_db(i), &format!("tenant-job-{i}"), "tenant-a", 1, true);
+        seed_transfer_job(
+            &st,
+            &test_db(i),
+            &format!("tenant-job-{i}"),
+            "tenant-a",
+            1,
+            true,
+        );
     }
     let db = test_db(20);
     let (status, v) = post_export(&app, &db, "tenant-extra", Some("tenant-a"), 1024).await;
     assert_eq!(status, 429, "{v}");
-    assert!(
-        v["error"].as_str().unwrap().contains("tenant"),
-        "{v}"
-    );
+    assert!(v["error"].as_str().unwrap().contains("tenant"), "{v}");
     assert_eq!(st.transfer_jobs.lock().unwrap().len(), 12);
     assert!(st.registry.diagnostics().is_empty());
 }
@@ -738,7 +831,10 @@ async fn transfer_byte_quotas_are_enforced_before_allocation() {
     let (status, v) = post_export(&app, DB, "db-bytes-extra", Some("tenant-b"), 1024).await;
     assert_eq!(status, 429, "{v}");
     assert!(
-        v["error"].as_str().unwrap().contains("database transfer byte quota"),
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("database transfer byte quota"),
         "{v}"
     );
     assert_eq!(st.transfer_jobs.lock().unwrap().len(), 1);
@@ -752,7 +848,10 @@ async fn transfer_byte_quotas_are_enforced_before_allocation() {
     let (status, v) = post_export(&app, &db, "tenant-bytes-extra", Some("tenant-a"), 1024).await;
     assert_eq!(status, 429, "{v}");
     assert!(
-        v["error"].as_str().unwrap().contains("tenant transfer byte quota"),
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("tenant transfer byte quota"),
         "{v}"
     );
     assert_eq!(st.transfer_jobs.lock().unwrap().len(), 2);
@@ -778,11 +877,11 @@ async fn retained_export_does_not_block_reexport_or_import_of_the_database() {
     // database (an import-sized reservation) still fits the database quota.
     let (status, v) = post_export(&app, DB, "while-running", Some("tenant-a"), 1024).await;
     assert_eq!(status, 202, "{v}");
-    assert!(st
-        .transfer_jobs
-        .lock()
-        .unwrap()
-        .contains_key(&(DB.to_string(), "export", "finished-export".to_string())));
+    assert!(st.transfer_jobs.lock().unwrap().contains_key(&(
+        DB.to_string(),
+        "export",
+        "finished-export".to_string()
+    )));
 }
 
 #[tokio::test]
@@ -851,11 +950,11 @@ async fn running_transfer_holds_a_writer_permit_until_terminal() {
     let (status, v) = post_export(&app, DB, "permit-extra", Some("tenant-x"), 1024).await;
     assert_eq!(status, 429, "{v}");
     assert!(v["error"].as_str().unwrap().contains("overloaded"), "{v}");
-    assert!(!st
-        .transfer_jobs
-        .lock()
-        .unwrap()
-        .contains_key(&(DB.to_string(), "export", "permit-extra".to_string())));
+    assert!(!st.transfer_jobs.lock().unwrap().contains_key(&(
+        DB.to_string(),
+        "export",
+        "permit-extra".to_string()
+    )));
 
     let done = wait_job(&app, &format!("/internal/dbs/{DB}/import/permit-holder")).await;
     assert_eq!(done["status"], "done", "{done}");
@@ -906,7 +1005,14 @@ async fn authenticated_transfer_requires_a_signed_tenant_header() {
     );
 
     // The correctly signed tenant is accepted.
-    let signed = auth.sign_with_tenant("POST", &path, &body, Some(0), Some(0), Some("team.alpha:01"));
+    let signed = auth.sign_with_tenant(
+        "POST",
+        &path,
+        &body,
+        Some(0),
+        Some(0),
+        Some("team.alpha:01"),
+    );
     let req = axum::http::Request::builder()
         .method("POST")
         .uri(&path)
@@ -945,10 +1051,7 @@ async fn quota_refusal_does_not_evict_terminal_artifacts() {
     // another tenant's artifact; evicting it would not make room within
     // tenant-a's own byte quota.
     let victim_db = test_db(0);
-    let victim_path = st
-        .transfer_spool
-        .join(&victim_db)
-        .join("oldest.export.sql");
+    let victim_path = st.transfer_spool.join(&victim_db).join("oldest.export.sql");
     std::fs::create_dir_all(victim_path.parent().unwrap()).unwrap();
     std::fs::write(&victim_path, b"artifact").unwrap();
     seed_transfer_job(&st, &victim_db, "oldest", "tenant-z", unit, false);
@@ -986,7 +1089,10 @@ async fn quota_refusal_does_not_evict_terminal_artifacts() {
     let (status, v) = post_export(&app, &db, "tenant-a-extra", Some("tenant-a"), 1024).await;
     assert_eq!(status, 429, "{v}");
     assert!(
-        v["error"].as_str().unwrap().contains("tenant transfer byte quota"),
+        v["error"]
+            .as_str()
+            .unwrap()
+            .contains("tenant transfer byte quota"),
         "{v}"
     );
     assert_eq!(
@@ -1005,10 +1111,7 @@ async fn global_spool_pressure_evicts_oldest_terminal_after_quota_passes() {
     let unit = st.transfer_max_bytes as u64;
 
     let victim_db = test_db(0);
-    let victim_path = st
-        .transfer_spool
-        .join(&victim_db)
-        .join("oldest.export.sql");
+    let victim_path = st.transfer_spool.join(&victim_db).join("oldest.export.sql");
     std::fs::create_dir_all(victim_path.parent().unwrap()).unwrap();
     std::fs::write(&victim_path, b"artifact").unwrap();
     seed_transfer_job(&st, &victim_db, "oldest", "tenant-z", unit, false);
@@ -1031,7 +1134,14 @@ async fn global_spool_pressure_evicts_oldest_terminal_after_quota_passes() {
         .terminal_at = Some(now_secs() - 60);
 
     let db = test_db(30);
-    let (status, v) = post_export(&app, &db, "admitted-after-eviction", Some("tenant-new"), 1024).await;
+    let (status, v) = post_export(
+        &app,
+        &db,
+        "admitted-after-eviction",
+        Some("tenant-new"),
+        1024,
+    )
+    .await;
     assert_eq!(status, 202, "{v}");
     assert!(
         !st.transfer_jobs.lock().unwrap().contains_key(&victim_key),

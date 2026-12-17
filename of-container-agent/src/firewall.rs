@@ -608,6 +608,14 @@ fn command_error(operation: &str, output: &std::process::Output) -> io::Error {
 mod tests {
     use super::*;
 
+    mod write_executable {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-support/write_executable.rs"
+        ));
+    }
+    use write_executable::write_executable_script;
+
     fn interfaces() -> BTreeSet<String> {
         BTreeSet::from(["br-0123456789ab".to_string()])
     }
@@ -827,8 +835,6 @@ mod tests {
     /// every surplus copy is deleted through `iptables-restore`.
     #[tokio::test]
     async fn reconcile_removes_leaked_duplicates_without_reinserting() {
-        use std::os::unix::fs::PermissionsExt;
-
         let dir = tempfile::tempdir().unwrap();
         let interfaces = interfaces();
         let copies = 3;
@@ -866,8 +872,7 @@ mod tests {
 
         let write_script = |name: &str, body: String| {
             let path = dir.path().join(name);
-            std::fs::write(&path, body).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable_script(&path, &body, 0o755);
             path
         };
         let root = dir.path().display().to_string();

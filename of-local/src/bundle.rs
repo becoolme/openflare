@@ -127,8 +127,8 @@ fn private_bundler_cache_dir() -> Result<PathBuf, LocalError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let meta = std::fs::symlink_metadata(&dir)
-            .map_err(|_| LocalError::Worker("of-bundler cache"))?;
+        let meta =
+            std::fs::symlink_metadata(&dir).map_err(|_| LocalError::Worker("of-bundler cache"))?;
         if meta.file_type().is_symlink() || !meta.is_dir() || meta.uid() != uid {
             return Err(LocalError::Worker("of-bundler cache dir unsafe"));
         }

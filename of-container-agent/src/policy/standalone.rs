@@ -12,7 +12,7 @@ use std::net::Ipv4Addr;
 
 use serde_json::{Map, Value};
 
-use super::{PolicyError, reject_case_insensitive_duplicates, reject_host_path_binds};
+use super::{reject_case_insensitive_duplicates, reject_host_path_binds, PolicyError};
 
 /// Capabilities a standalone container may hold (everything else dropped).
 pub const STANDALONE_CAP_ADD: [&str; 7] = [

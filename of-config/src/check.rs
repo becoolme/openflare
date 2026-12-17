@@ -92,6 +92,10 @@ pub struct CheckIsolation {
     /// uid/gid the child drops to — the same identity the live launch
     /// uses. `Some` on a non-root host rejects (cannot be applied).
     pub identity: Option<ProcessIdentity>,
+    /// Kernel-enforced rlimits the check child gets before exec. The
+    /// default is the platform baseline; of-host passes the live
+    /// launch's configured values so the two executions cannot drift.
+    pub rlimits: crate::isolation::ProcessRlimits,
     /// `Some`: the child environment is cleared and set to exactly
     /// these pairs (the live launch allowlist). `None`: inherit.
     pub env: Option<Vec<(String, String)>>,
@@ -652,7 +656,7 @@ fn run_check(
         crate::isolation::apply_env(&mut cmd, env.iter().map(|(k, v)| (k, v)));
     }
     #[cfg(unix)]
-    crate::isolation::apply_pre_exec(&mut cmd, isolation.identity);
+    crate::isolation::apply_pre_exec_with_rlimits(&mut cmd, isolation.identity, isolation.rlimits);
     let mut child = cmd
         .spawn()
         .map_err(|e| CheckFailure::rejected(format!("spawn: {e}")))?;
@@ -810,6 +814,14 @@ fn sanitize_tail(raw: &str, needles: &[String]) -> String {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    mod write_executable {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-support/write_executable.rs"
+        ));
+    }
+    use write_executable::write_executable_script;
 
     fn tmpdir(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -1031,31 +1043,8 @@ mod tests {
     }
 
     fn fake_workerd(dir: &Path, script: &str, code: i32) -> PathBuf {
-        // Written by a separate `sh` process, never by this test process:
-        // if this process held the write fd, a sibling test thread forking
-        // at that moment would inherit it (CLOEXEC only drops it at exec),
-        // and our own spawn of the script would fail with ETXTBSY
-        // ("Text file busy"). A child's write fd cannot leak that way.
-        use std::io::Write;
         let bin = dir.join("workerd");
-        let mut child = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg("cat > \"$1\" && chmod 755 \"$1\"")
-            .arg("sh")
-            .arg(&bin)
-            .stdin(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("#!/bin/sh\n{script}\nexit {code}\n").as_bytes())
-            .unwrap();
-        assert!(
-            child.wait().unwrap().success(),
-            "writing fake workerd failed"
-        );
+        write_executable_script(&bin, &format!("#!/bin/sh\n{script}\nexit {code}\n"), 0o755);
         bin
     }
 
@@ -1266,16 +1255,11 @@ echo 'No tests found!' >&2",
         let mut guards = Vec::new();
         let mut marks = Vec::new();
         let mut bins = Vec::new();
-        use std::os::unix::fs::PermissionsExt;
         // Release gate: saturating children hold their slot until the
         // test creates this file (hard cap 60 s so a panicking test
         // never strands them) — the hold is event-driven, not a
         // wall-clock `sleep` the assertion has to race.
         let release = dir.join("release");
-        // Write EVERY script before spawning any check thread: a
-        // concurrent fork() in another thread can briefly inherit a
-        // still-open write fd of a script and make its exec fail
-        // with ETXTBSY.
         for i in 0..MAX_CONCURRENT_CHECKS {
             // Each saturating child drops a marker WHEN it starts —
             // that is the proof its slot is really held (the permit
@@ -1283,43 +1267,30 @@ echo 'No tests found!' >&2",
             // tests' checks transiently occupying slots.
             let m = dir.join(format!("started-{i}"));
             let bin = dir.join(format!("workerd-{i}"));
-            std::fs::write(
+            write_executable_script(
                 &bin,
-                format!(
+                &format!(
                     "#!/bin/sh\necho started > {}\nn=0\nwhile [ ! -e {} ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done\n",
                     m.display(),
                     release.display()
                 ),
-            )
-            .unwrap();
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+                0o755,
+            );
             marks.push(m);
             bins.push(bin);
         }
         for bin in bins {
             let c = cfgp.clone();
             guards.push(std::thread::spawn(move || {
-                // A foreign test's fork can still race the exec
-                // (ETXTBSY) — retry only that spawn failure so the
-                // slot is really taken; any other verdict is final.
-                for _ in 0..20 {
-                    let r = check_workerd_loads_bounded(
-                        &bin,
-                        &c,
-                        &[],
-                        &[],
-                        &[],
-                        &CheckIsolation::default(),
-                        Duration::from_secs(30),
-                    );
-                    match &r {
-                        Err(e) if e.kind == CheckKind::Rejected && e.detail.contains("busy") => {
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        _ => return r,
-                    }
-                }
-                Err(CheckFailure::rejected("ETXTBSY retries exhausted"))
+                check_workerd_loads_bounded(
+                    &bin,
+                    &c,
+                    &[],
+                    &[],
+                    &[],
+                    &CheckIsolation::default(),
+                    Duration::from_secs(30),
+                )
             }));
         }
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1448,6 +1419,7 @@ echo 'No tests found!' >&2",
         let iso = CheckIsolation {
             required: false,
             identity: None,
+            rlimits: Default::default(),
             env: Some(launch_env()),
         };
         check_workerd_loads_bounded(
@@ -1476,6 +1448,98 @@ echo 'No tests found!' >&2",
         );
     }
 
+    #[cfg(target_os = "linux")]
+    fn proc_limit(body: &str, label: &str) -> Option<(u64, u64)> {
+        let line = body.lines().find(|line| line.starts_with(label))?;
+        let rest = line.strip_prefix(label)?;
+        let mut fields = rest.split_whitespace();
+        let soft = fields.next()?.parse().ok()?;
+        let hard = fields.next()?.parse().ok()?;
+        Some((soft, hard))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn inherited_hard_is_at_least(label: &str, needed: u64) -> bool {
+        let Ok(body) = std::fs::read_to_string("/proc/self/limits") else {
+            return false;
+        };
+        let Some(line) = body.lines().find(|line| line.starts_with(label)) else {
+            return false;
+        };
+        let mut fields = line
+            .strip_prefix(label)
+            .unwrap_or_default()
+            .split_whitespace();
+        let _soft = fields.next();
+        match fields.next() {
+            Some("unlimited") => true,
+            Some(value) => value.parse::<u64>().is_ok_and(|hard| hard >= needed),
+            None => false,
+        }
+    }
+
+    /// The preflight path applies the explicit rlimit policy it was
+    /// given. Without a per-tenant identity the per-uid process limit
+    /// stays inherited, so the probe sees this test process's value.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn check_child_reports_configured_rlimits() {
+        for (label, needed) in [
+            ("Max open files", 128),
+            ("Max processes", 64),
+            ("Max file size", 1024 * 1024),
+        ] {
+            if !inherited_hard_is_at_least(label, needed) {
+                eprintln!("skipping: inherited hard limit for {label} is below {needed}");
+                return;
+            }
+        }
+        let dir = tmpdir("iso-rlimits");
+        let out = dir.join("probe.out");
+        let script = format!(
+            "while IFS= read -r line; do echo \"$line\"; done < /proc/self/limits > {}\necho 'No tests found!'",
+            out.display()
+        );
+        let bin = fake_workerd(&dir, &script, 1);
+        let iso = CheckIsolation {
+            required: false,
+            identity: None,
+            rlimits: crate::isolation::ProcessRlimits {
+                max_open_files: Some(128),
+                max_processes: Some(64),
+                max_file_size_bytes: Some(1024 * 1024),
+            },
+            env: Some(launch_env()),
+        };
+        check_workerd_loads_bounded(
+            &bin,
+            &cfg(&dir),
+            &[],
+            &[],
+            &[],
+            &iso,
+            Duration::from_secs(10),
+        )
+        .expect("probe reports a loadable config");
+        let probe = std::fs::read_to_string(&out).expect("probe output");
+        assert_eq!(
+            proc_limit(&probe, "Max open files"),
+            Some((128, 128)),
+            "{probe}"
+        );
+        let inherited = std::fs::read_to_string("/proc/self/limits").expect("own limits");
+        assert_eq!(
+            proc_limit(&probe, "Max processes"),
+            proc_limit(&inherited, "Max processes"),
+            "{probe}"
+        );
+        assert_eq!(
+            proc_limit(&probe, "Max file size"),
+            Some((1024 * 1024, 1024 * 1024)),
+            "{probe}"
+        );
+    }
+
     /// Fail closed: an isolating host that supplies no tenant identity
     /// is rejected before anything is spawned.
     #[test]
@@ -1490,6 +1554,7 @@ echo 'No tests found!' >&2",
         let iso = CheckIsolation {
             required: true,
             identity: None,
+            rlimits: Default::default(),
             env: Some(launch_env()),
         };
         let err = check_workerd_loads_bounded(
@@ -1530,6 +1595,7 @@ echo 'No tests found!' >&2",
                 uid: 65_534,
                 gid: 65_534,
             }),
+            rlimits: Default::default(),
             env: Some(launch_env()),
         };
         let err = check_workerd_loads_bounded(
@@ -1574,6 +1640,7 @@ echo 'No tests found!' >&2",
                 uid: 65_534,
                 gid: 65_534,
             }),
+            rlimits: Default::default(),
             env: Some(launch_env()),
         };
         check_workerd_loads_bounded(&bin, &config, &[], &[], &[], &iso, Duration::from_secs(10))

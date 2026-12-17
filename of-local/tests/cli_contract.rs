@@ -585,7 +585,11 @@ fn subcommand_typos_name_the_token_and_suggest_corrections() {
             parts.join(" ")
         );
         let stderr = text(&out.stderr);
-        assert!(stderr.contains(error), "of {} stderr:\n{stderr}", parts.join(" "));
+        assert!(
+            stderr.contains(error),
+            "of {} stderr:\n{stderr}",
+            parts.join(" ")
+        );
         assert!(
             stderr.contains(alternatives),
             "of {} stderr:\n{stderr}",
@@ -807,7 +811,11 @@ fn unconfigured_plane_commands_print_sign_in_guidance_without_network_probe() {
             "of {} did not print an actionable sign-in hint: {stderr}",
             args.join(" ")
         );
-        for noisy in ["error sending request", "cannot reach the plane", "127.0.0.1:9871"] {
+        for noisy in [
+            "error sending request",
+            "cannot reach the plane",
+            "127.0.0.1:9871",
+        ] {
             assert!(
                 !stderr.contains(noisy),
                 "of {} leaked a transport probe detail ({noisy}): {stderr}",
@@ -1188,16 +1196,12 @@ fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
         names
     };
     let before = entries();
-    let direct = of_local::check::check_worker(
-        &worker,
-        &of_local::worker_pkg::DeployOverrides::default(),
-    )
-    .expect("direct check report");
+    let direct =
+        of_local::check::check_worker(&worker, &of_local::worker_pkg::DeployOverrides::default())
+            .expect("direct check report");
 
-    let check = run_with_isolated_plane_env(
-        &sandbox,
-        &["check".into(), worker.display().to_string()],
-    );
+    let check =
+        run_with_isolated_plane_env(&sandbox, &["check".into(), worker.display().to_string()]);
     assert!(check.status.success(), "{}", text(&check.stderr));
     let check_stdout = text(&check.stdout);
     assert!(
@@ -1210,20 +1214,15 @@ fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
     );
     assert!(!check_stdout.contains("in-memory bundle"), "{check_stdout}");
 
-    let build = run_with_isolated_plane_env(
-        &sandbox,
-        &["build".into(), worker.display().to_string()],
-    );
+    let build =
+        run_with_isolated_plane_env(&sandbox, &["build".into(), worker.display().to_string()]);
     assert!(build.status.success(), "{}", text(&build.stderr));
     let build_stdout = text(&build.stdout);
     assert!(
         build_stdout.contains("clarity build passed (1 file)"),
         "{build_stdout}"
     );
-    assert!(
-        build_stdout.contains("bundle digest"),
-        "{build_stdout}"
-    );
+    assert!(build_stdout.contains("bundle digest"), "{build_stdout}");
     assert!(build_stdout.contains("in-memory only"), "{build_stdout}");
     assert!(
         build_stdout.contains("no artifact file written"),
@@ -1939,9 +1938,8 @@ fn k2_deploy_plane(worker: &'static str) -> (String, SharedK2DeployPlane) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let origin = format!("http://{}", listener.local_addr().expect("addr"));
-    let state: SharedK2DeployPlane = std::sync::Arc::new(std::sync::Mutex::new(
-        K2DeployPlaneState::default(),
-    ));
+    let state: SharedK2DeployPlane =
+        std::sync::Arc::new(std::sync::Mutex::new(K2DeployPlaneState::default()));
     let server_state = state.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -1974,8 +1972,7 @@ fn k2_deploy_plane(worker: &'static str) -> (String, SharedK2DeployPlane) {
             let worker_path = format!("/api/v1/cells/local/teams/local/workers/{worker}");
             let workflows_path = format!("{worker_path}/workflows");
             let deploy_path = format!("{worker_path}/deploy-source");
-            let binding_path =
-                format!("/api/v1/cells/local/k2/streams/{K2_STREAM_ID}/binding");
+            let binding_path = format!("/api/v1/cells/local/k2/streams/{K2_STREAM_ID}/binding");
             let bad_target = || {
                 (
                     "400 Bad Request".to_string(),
@@ -2243,8 +2240,7 @@ fn plane_deploy_still_refuses_irreproducible_active_version_features() {
 
 /// Plane stand-in for deploy validation ordering: lists are empty and the
 /// KV create endpoint works, so a write would be visible if ordering regressed.
-fn deploy_validation_plane()
--> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+fn deploy_validation_plane() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let origin = format!("http://{}", listener.local_addr().expect("addr"));
@@ -2360,7 +2356,10 @@ fn plane_deploy_validates_before_provisioning_and_dry_run_is_read_only() {
         .expect("run of deploy");
     let stderr = text(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("bucket 'missing-bucket' not found"), "{stderr}");
+    assert!(
+        stderr.contains("bucket 'missing-bucket' not found"),
+        "{stderr}"
+    );
     let requests = hits.lock().unwrap().clone();
     assert!(
         !requests
@@ -2431,7 +2430,9 @@ fn plane_deploy_validates_before_provisioning_and_dry_run_is_read_only() {
         "{requests:?}"
     );
     assert!(
-        !requests.iter().any(|request| request.starts_with("DELETE ")),
+        !requests
+            .iter()
+            .any(|request| request.starts_with("DELETE ")),
         "{requests:?}"
     );
 

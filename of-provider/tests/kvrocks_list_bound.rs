@@ -189,8 +189,8 @@ fn fake_redis_with_corrupt_page(corrupt_page: bool) -> FakeRedis {
             let mut queued: Vec<Vec<Vec<u8>>> = Vec::new();
             while let Some(args) = read_command(&mut reader) {
                 seen2.lock().unwrap().push(args.clone());
-                let cmd = String::from_utf8_lossy(args.first().map_or(b"", |a| a))
-                    .to_ascii_uppercase();
+                let cmd =
+                    String::from_utf8_lossy(args.first().map_or(b"", |a| a)).to_ascii_uppercase();
                 if cmd == "MULTI" {
                     in_multi = true;
                     queued.clear();
@@ -350,7 +350,11 @@ async fn list_skips_a_corrupt_member_and_removes_it_from_both_indexes() {
             panic!("list failed with {e:?}; commands: {seen:?}");
         }
     };
-    assert_eq!(page.rows.len(), 1, "one corrupt member must not poison the page");
+    assert_eq!(
+        page.rows.len(),
+        1,
+        "one corrupt member must not poison the page"
+    );
     assert_eq!(page.rows[0].key, b"good");
     assert!(page.complete);
 
@@ -373,9 +377,13 @@ async fn list_skips_a_corrupt_member_and_removes_it_from_both_indexes() {
         seen.windows(4).any(|window| {
             window[0].first().is_some_and(|a| a == b"MULTI")
                 && window[1].first().is_some_and(|a| a == b"ZREM")
-                && window[1].get(1).is_some_and(|a| a == b"of:kx:team-1:ns-9f8e7d6c")
+                && window[1]
+                    .get(1)
+                    .is_some_and(|a| a == b"of:kx:team-1:ns-9f8e7d6c")
                 && window[2].first().is_some_and(|a| a == b"ZREM")
-                && window[2].get(1).is_some_and(|a| a == b"of:ke:team-1:ns-9f8e7d6c")
+                && window[2]
+                    .get(1)
+                    .is_some_and(|a| a == b"of:ke:team-1:ns-9f8e7d6c")
                 && window[3].first().is_some_and(|a| a == b"EXEC")
         }),
         "both index removals are inside one MULTI/EXEC transaction"

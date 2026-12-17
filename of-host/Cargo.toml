@@ -26,8 +26,8 @@ hex = "0.4"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1", "server"] }
-hyper-util = { version = "0.1", features = ["tokio"] }
+hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
+hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 libc = "0.2"
 maxminddb = "0.33"
 parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
@@ -40,6 +40,7 @@ snapshot-protocol = { path = "../snapshot-protocol" }
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
+tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 of-config = { path = "../of-config" }
@@ -67,7 +68,6 @@ required-features = ["dev-stub"]
 
 of-local = { path = "../of-local" }
 base64 = "0.22"
-tower = { version = "0.5", features = ["util"] }
 tempfile = "3"
 # Self dev-dependency: integration tests always build the library with
 # `dev-stub` (stub bin + TCP endpoints). `cargo build`/`cargo check`
