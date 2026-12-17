@@ -243,7 +243,8 @@ never cross a network boundary in plaintext. Three ways to authenticate:
 
   The key plaintext is returned once, at creation.
 - **`--token-file <path>`** or piped **stdin** for non-interactive use.
-  Token files must be mode `0600`.
+  Token files must be regular files owned by the effective user with mode
+  `0600`; a symlink leaf is rejected.
 - **`of login --browser`** opens the console approval page (loopback +
   PKCE, like `wrangler login`). Approval mints a revocable `ofk_` key
   with `*` scope and a 90-day expiry; the CLI never sees the master

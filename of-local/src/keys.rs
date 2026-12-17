@@ -172,16 +172,25 @@ pub fn load_mgmt_token(root: &std::path::Path) -> Result<Vec<u8>, LocalError> {
 /// owner-only, exactly 64 lowercase-or-uppercase hex chars —
 /// anything else fails closed.
 pub fn load_token_file(path: &std::path::Path) -> Result<Vec<u8>, LocalError> {
-    let meta = std::fs::metadata(path).map_err(|_| LocalError::Layout("token missing"))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        // SAFETY: geteuid(2) has no preconditions and cannot fail.
-        if meta.mode() & 0o777 != 0o600 || meta.uid() != unsafe { libc::geteuid() } {
-            return Err(LocalError::Layout("token mode"));
-        }
-    }
-    let raw = std::fs::read(path)?;
+    use of_securefs::PrivateFileError;
+    const TOKEN_FILE_MAX_BYTES: u64 = 4096;
+
+    let raw =
+        of_securefs::read_private_file_nofollow(path, TOKEN_FILE_MAX_BYTES).map_err(|error| {
+            match error {
+                PrivateFileError::Open(e)
+                | PrivateFileError::Stat(e)
+                | PrivateFileError::Read(e) => match e.kind() {
+                    std::io::ErrorKind::NotFound => LocalError::Layout("token missing"),
+                    std::io::ErrorKind::PermissionDenied => LocalError::Layout("token mode"),
+                    _ => LocalError::Io(e),
+                },
+                PrivateFileError::NotRegularFile
+                | PrivateFileError::BadMode(_)
+                | PrivateFileError::BadOwner => LocalError::Layout("token mode"),
+                PrivateFileError::TooLarge => LocalError::Layout("token malformed"),
+            }
+        })?;
     if raw.len() != 64 || !raw.iter().all(|b| b.is_ascii_hexdigit()) {
         return Err(LocalError::Layout("token malformed"));
     }
@@ -234,4 +243,70 @@ pub fn write_sql_secrets(root: &std::path::Path) -> Result<(), LocalError> {
             .map_err(|_| LocalError::Layout("sql secret write"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn test_dir(tag: &str) -> TestDir {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "of-keys-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        TestDir(dir)
+    }
+
+    fn write_token(dir: &std::path::Path, name: &str) -> PathBuf {
+        let path = dir.join(name);
+        let token = "0123456789abcdef".repeat(4);
+        of_securefs::atomic_write(&path, token.as_bytes(), 0o600).unwrap();
+        path
+    }
+
+    #[test]
+    fn load_token_file_accepts_valid_owner_only_file() {
+        let dir = test_dir("valid");
+        let path = write_token(&dir.0, "token");
+        let got = load_token_file(&path).unwrap();
+        assert_eq!(got, "0123456789abcdef".repeat(4).into_bytes());
+    }
+
+    #[test]
+    fn load_token_file_rejects_symlink_leaf() {
+        let dir = test_dir("symlink");
+        let target = write_token(&dir.0, "target");
+        let link = dir.0.join("token-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(load_token_file(&link).is_err());
+    }
+
+    #[test]
+    fn load_token_file_rejects_fifo_and_directory_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = test_dir("fifo");
+        assert!(load_token_file(&dir.0).is_err());
+        let fifo = dir.0.join("token-fifo");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: `c_path` is a valid NUL-terminated path string and 0o600
+        // is a valid mode for mkfifo(2); no memory is shared.
+        let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
+        assert!(load_token_file(&fifo).is_err());
+    }
 }
