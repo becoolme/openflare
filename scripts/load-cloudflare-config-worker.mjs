@@ -417,8 +417,17 @@ async function bundle({ projectDir, configFile, format, bundler, workDir }) {
       error: `config bundle exceeds ${MAX_BUNDLE_BYTES} bytes`,
     };
   }
+  // Packages such as @cloudflare/config document the attribute in JSDoc
+  // (`* import x from "./w.ts" with { type: "cf-worker" }`), and the bundler
+  // keeps those comments. Only code may trip the check, so drop block
+  // comments and whole-line `//` comments before scanning.
+  const withoutComments = (code) =>
+    code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^[ \t]*\/\/.*$/gm, "");
   const survivingAttribute = [bundled.main_source, ...chunkList.map((chunk) => chunk?.[1])]
-    .some((code) => typeof code === "string" && /type\s*:\s*["']cf-worker["']/.test(code));
+    .some(
+      (code) =>
+        typeof code === "string" && /type\s*:\s*["']cf-worker["']/.test(withoutComments(code)),
+    );
   if (survivingAttribute) {
     return {
       ok: false,
