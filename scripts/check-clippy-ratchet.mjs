@@ -212,10 +212,11 @@ function parseArgs(argv) {
     const arg = argv[index];
     if (arg === "--write") {
       options.write = true;
-    } else if (arg === "--baseline") {
-      options.baseline = path.resolve(argv[++index] ?? "");
-    } else if (arg === "--input") {
-      options.input = argv[++index] ?? "";
+    } else if (arg === "--baseline" || arg === "--input") {
+      const value = argv[++index];
+      if (value === undefined) throw new Error(`${arg} requires a value`);
+      if (arg === "--baseline") options.baseline = path.resolve(value);
+      else options.input = value;
     } else if (arg.startsWith("-")) {
       throw new Error(`unknown option: ${arg}`);
     } else if (options.input === null) {
@@ -224,7 +225,6 @@ function parseArgs(argv) {
       throw new Error(`unexpected argument: ${arg}`);
     }
   }
-  if (options.baseline === "") throw new Error("--baseline requires a path");
   return options;
 }
 
