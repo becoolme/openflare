@@ -479,6 +479,26 @@ async fn run_async(
         }
     };
     let mut deps = SupervisorDeps::default();
+    // Optional per-generation cgroup placement. The configuration is
+    // explicit; a host without a usable delegated cgroup v2 subtree
+    // degrades to uncgrouped launches with one startup warning rather
+    // than refusing every tenant. Once initialization succeeds, the
+    // launcher itself fails a generation whose leaf/attach breaks.
+    let cgroup = config.limits.cgroup.runtime().and_then(|(root, limits)| {
+        match of_host::cgroup::CgroupRuntime::initialize(root, limits) {
+            Ok(runtime) => Some(runtime),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    root = %root.display(),
+                    "tenant cgroups configured but unavailable; launching without cgroup placement"
+                );
+                None
+            }
+        }
+    });
+    deps.launcher =
+        std::sync::Arc::new(of_host::launch::ProcessWorkerdLauncher::with_cgroup(cgroup));
     deps.cache = cache_service;
     deps.ae = ae_service.clone();
     // Issue #400: same hub the assembler registers workers into —
