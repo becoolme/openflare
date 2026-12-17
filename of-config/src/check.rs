@@ -230,10 +230,12 @@ fn benign(line: &str) -> bool {
 /// (created here), so loading the config can create sqlite files
 /// only inside the check's own scratch space.
 ///
-/// Both literal classes are emit-confined: `unix:` occurs only as a
-/// socket address (external service addresses travel via
-/// `--external-addr` argv), and `disk = (path =` occurs only in the
-/// `do-storage-<workerId>` services (capnp.rs DO emission).
+/// The rewrites are emit-confined: socket addresses occur in the
+/// `sockets` block and `socketPath` fields (external service addresses
+/// travel via `--external-addr` argv), and `disk = (path =` occurs only
+/// in the `do-storage-<workerId>` services (capnp.rs DO emission).
+/// Tenant binding values are neither rewritten nor rejected: they may
+/// contain any text, including a `unix:` prefix.
 pub fn isolated_variant(text: &str, scratch: &Path) -> Result<String, std::io::Error> {
     // Twin paths must be ABSOLUTE: the check runs with cwd = the
     // config's dir, so a relative scratch would resolve to
@@ -265,13 +267,42 @@ pub fn isolated_variant(text: &str, scratch: &Path) -> Result<String, std::io::E
         }
         scan = &inner[e..];
     }
-    if out.contains("\"unix:") {
+    if has_unrewritten_unix_socket(&out) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "isolated variant: unrewritten unix socket",
         ));
     }
     Ok(out)
+}
+
+/// Residual guard for the socket rewriters. Scan only the places those
+/// rewriters own: the `sockets = [` block and the emitted `address` /
+/// `socketPath` structural fields. Tenant-controlled binding values are
+/// emitted into the same config text and may legitimately contain a
+/// `unix:` prefix (for example `SOCKET=unix:/run/app.sock`), so a global
+/// `"unix:` scan would reject a valid config.
+fn has_unrewritten_unix_socket(text: &str) -> bool {
+    const BLOCK_START: &str = "  sockets = [\n";
+    const BLOCK_END: &str = "  ],\n";
+    if let Some(start) = text.find(BLOCK_START) {
+        let after = &text[start + BLOCK_START.len()..];
+        match after.find(BLOCK_END) {
+            Some(end_rel) => {
+                if after[..end_rel].contains("\"unix:") {
+                    return true;
+                }
+            }
+            // Unterminated block: format drift or truncation. Fail
+            // closed on anything left in the remainder.
+            None if after.contains("\"unix:") => return true,
+            None => {}
+        }
+    }
+    // Structural forms cannot collide with tenant values: capnp_text
+    // escapes embedded quotes, so a var/json value cannot produce the
+    // unescaped sequence `= "unix:`.
+    text.contains("address = \"unix:") || text.contains("socketPath = \"unix:")
 }
 
 /// The container engine's Docker endpoint is not a listener socket, but it is
@@ -808,6 +839,74 @@ mod tests {
         assert!(scratch.join("disk-0").is_dir() && scratch.join("disk-1").is_dir());
         // localDisk still names the disk SERVICE — unchanged.
         assert!(out.contains("localDisk = \"ds\""));
+    }
+
+    #[test]
+    fn isolated_variant_keeps_unix_binding_values_unchanged() {
+        let dir = tmpdir("iso-bindings");
+        let scratch = dir.join("scratch");
+        let text = SAMPLE.replace(
+            "        durableObjectStorage = (localDisk = \"ds\"),\n",
+            concat!(
+                "        durableObjectStorage = (localDisk = \"ds\"),\n",
+                "        bindings = [\n",
+                "          (name = \"SOCKET\", text = \"unix:/x\"),\n",
+                "          (name = \"CONFIG\", json = \"unix:/x\"),\n",
+                "          (name = \"JSON_STRING\", json = \"\\\"unix:/x\\\"\"),\n",
+                "        ],\n",
+            ),
+        );
+        let out = isolated_variant(&text, &scratch).unwrap();
+        assert!(
+            out.contains("(name = \"SOCKET\", text = \"unix:/x\")"),
+            "{out}"
+        );
+        assert!(
+            out.contains("(name = \"CONFIG\", json = \"unix:/x\")"),
+            "{out}"
+        );
+        assert!(
+            out.contains("(name = \"JSON_STRING\", json = \"\\\"unix:/x\\\"\")"),
+            "{out}"
+        );
+        assert!(!out.contains("unix:sock"), "{out}");
+    }
+
+    #[test]
+    fn isolated_variant_rejects_residual_socket_address() {
+        let dir = tmpdir("iso-addr");
+        let scratch = dir.join("scratch");
+        // Unterminated sockets block (format drift): the rewriter leaves
+        // the address untouched, so the residual guard must reject it.
+        let text = concat!(
+            "const config :Workerd.Config = (\n",
+            "  services = [\n",
+            "    ( name = \"w1\", worker = () ),\n",
+            "  ],\n",
+            "  sockets = [\n",
+            "    ( name = \"http\", address = \"unix:sock/w1.sock\", http = (), service = \"w1\" ),\n",
+        );
+        let err = isolated_variant(text, &scratch).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unrewritten unix socket"), "{err}");
+    }
+
+    #[test]
+    fn isolated_variant_rejects_residual_socket_path() {
+        let dir = tmpdir("iso-sockpath");
+        let scratch = dir.join("scratch");
+        let text = concat!(
+            "const config :Workerd.Config = (\n",
+            "  services = [\n",
+            "    ( name = \"wc\", worker = ( containerEngine = (localDocker = (socketPath = \"unix:/data/container-agent/sockets/local.sock\")) ) ),\n",
+            "  ],\n",
+            "  sockets = [\n",
+            "  ],\n",
+            ");\n",
+        );
+        let err = isolated_variant(text, &scratch).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert!(err.to_string().contains("unrewritten unix socket"), "{err}");
     }
 
     #[test]
