@@ -48,7 +48,8 @@ const EXCLUDED_PREFIXES = [
 
 function isExcluded(relPath) {
   if (EXCLUDED_FILES.has(relPath)) return true;
-  return EXCLUDED_PREFIXES.some((prefix) => relPath.startsWith(prefix));
+  if (EXCLUDED_PREFIXES.some((prefix) => relPath.startsWith(prefix))) return true;
+  return relPath.split("/").some((segment) => SKIPPED_DIRS.has(segment));
 }
 
 function countLines(data) {

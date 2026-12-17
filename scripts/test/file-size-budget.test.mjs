@@ -194,6 +194,14 @@ test("--staged only checks staged Rust files from the index", () => {
     let result = runCheck(["--staged", "--root", root]);
     assert.equal(result.status, 0, result.stderr);
 
+    // Force-staged files under ignored build/dependency trees stay excluded.
+    writeLines(join(root, "target", "ignored_big.rs"), THRESHOLD + 1);
+    assert.equal(git(root, ["add", "-f", "target/ignored_big.rs"]).status, 0);
+    result = runCheck(["--staged", "--root", root]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(git(root, ["reset", "-q", "HEAD", "target/ignored_big.rs"]).status, 0);
+    rmSync(join(root, "target"), { recursive: true, force: true });
+
     // A new staged file over the threshold fails.
     writeLines(join(root, "src", "new_big.rs"), THRESHOLD + 1);
     assert.equal(git(root, ["add", "src/new_big.rs"]).status, 0);
