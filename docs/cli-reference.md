@@ -243,7 +243,8 @@ never cross a network boundary in plaintext. Three ways to authenticate:
 
   The key plaintext is returned once, at creation.
 - **`--token-file <path>`** or piped **stdin** for non-interactive use.
-  Token files must be mode `0600`.
+  Token files must be regular files owned by the effective user with mode
+  `0600`; a symlink leaf is rejected.
 - **`of login --browser`** opens the console approval page (loopback +
   PKCE, like `wrangler login`). Approval mints a revocable `ofk_` key
   with `*` scope and a 90-day expiry; the CLI never sees the master
@@ -307,7 +308,7 @@ this order:
 | Field | Explicit override | Profile default |
 | --- | --- | --- |
 | Plane API origin | `--site <url>` | `url` |
-| Bearer credential | `--token-file <path>` (mode `0600`) | `token` |
+| Bearer credential | `--token-file <path>` (same token-file rules as login) | `token` |
 | Cell | `--cell <id>` | `cellId` |
 | Team | `--team <id>` | `teamId` |
 
@@ -341,9 +342,10 @@ Deploy authentication and authorization errors are distinct:
   check the site/network before retrying.
 
 Credential values are never printed in these errors. Plane token files
-use the plane token format (32-256 printable ASCII characters); the
-64-hex token rule applies only to the standalone `--url` management
-endpoint.
+use the plane token format (32-256 printable ASCII characters). The file
+type, ownership, mode and symlink rules are the same for both token
+kinds; the 64-hex token rule applies only to the standalone `--url`
+management endpoint.
 
 Control-plane `status --worker` returns the plane worker detail document, including worker metadata, active version, versions, vars keys/values, secret keys, and hostnames. Secret values are never included.
 

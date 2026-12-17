@@ -2192,14 +2192,29 @@ fn check_deploy_target_flag_mix(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn read_plane_token_file(path: &str) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|e| format!("stat token file: {e}"))?;
-    let mode = meta.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        return Err(format!("token file must be mode 0600 (got {mode:03o})"));
+fn plane_token_file_error(error: of_securefs::PrivateFileError) -> String {
+    use of_securefs::PrivateFileError;
+    match error {
+        PrivateFileError::Open(e) => format!("open token file: {e}"),
+        PrivateFileError::Stat(e) => format!("stat token file: {e}"),
+        PrivateFileError::Read(e) => format!("read token file: {e}"),
+        PrivateFileError::NotRegularFile => "token file must be a regular file".into(),
+        PrivateFileError::BadMode(mode) => {
+            format!("token file must be mode 0600 (got {mode:03o})")
+        }
+        PrivateFileError::BadOwner => "token file must be owned by the effective user".into(),
+        PrivateFileError::TooLarge => "token file is too large".into(),
     }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read token file: {e}"))?;
+}
+
+fn read_plane_token_file(path: &str) -> Result<String, String> {
+    const PLANE_TOKEN_FILE_MAX_BYTES: u64 = 4096;
+    let raw = of_securefs::read_private_file_nofollow(
+        std::path::Path::new(path),
+        PLANE_TOKEN_FILE_MAX_BYTES,
+    )
+    .map_err(plane_token_file_error)?;
+    let raw = String::from_utf8(raw).map_err(|e| format!("read token file: {e}"))?;
     let token = raw.trim().to_string();
     if token.is_empty() {
         return Err("token file is empty".into());
@@ -9329,6 +9344,37 @@ mod tests {
 
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn plane_token_file_accepts_valid_owner_only_file() {
+        let root = of_securefs::ShortRoot::new("of1137tok").unwrap();
+        let path = root.path().join("plane-token");
+        let token = "a".repeat(32);
+        of_securefs::atomic_write(&path, format!("{token}\n").as_bytes(), 0o600).unwrap();
+        assert_eq!(
+            read_plane_token_file(path.to_str().unwrap()).unwrap(),
+            token
+        );
+    }
+
+    #[test]
+    fn plane_token_file_rejects_symlink_leaf() {
+        let root = of_securefs::ShortRoot::new("of1137sym").unwrap();
+        let target = root.path().join("target");
+        let token = "a".repeat(32);
+        of_securefs::atomic_write(&target, token.as_bytes(), 0o600).unwrap();
+        let link = root.path().join("plane-token-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = read_plane_token_file(link.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("token file"), "{err}");
+    }
+
+    #[test]
+    fn plane_token_file_rejects_non_regular_file() {
+        let root = of_securefs::ShortRoot::new("of1137dir").unwrap();
+        let err = read_plane_token_file(root.path().to_str().unwrap()).unwrap_err();
+        assert_eq!(err, "token file must be a regular file");
     }
 
     #[test]
