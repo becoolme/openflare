@@ -25,6 +25,7 @@ pub use secret::{
     load_service_secret, parse_service_secret, SecretError, SecretPurpose, ServiceSecret,
 };
 pub use uid_registry::{UidAllocation, UidRegistry};
+pub use zeroize::Zeroizing;
 
 use std::ffi::CStr;
 use std::io;
@@ -673,10 +674,12 @@ fn not_a_directory(leaf: bool) -> io::Error {
 
 /// Walk `path` from its root, one component at a time, refusing every
 /// symlink except the root-owned platform roots described on
-/// [`open_component`]. With `create_mode`, missing components are created
-/// with that exact mode through `mkdirat(2)` in the already-validated parent
-/// descriptor and then re-opened and re-validated, so an `EEXIST` race never
-/// adopts a foreign directory or follows a raced symlink.
+/// [`open_component`]. Any `..` component is rejected as invalid input
+/// before a directory is opened or created. With `create_mode`, missing
+/// components are created with that exact mode through `mkdirat(2)` in the
+/// already-validated parent descriptor and then re-opened and re-validated,
+/// so an `EEXIST` race never adopts a foreign directory or follows a raced
+/// symlink.
 fn open_dir_chain(path: &Path, create_mode: Option<libc::mode_t>) -> io::Result<DirFd> {
     open_dir_chain_with(path, create_mode, AncestorPolicy::Strict)
 }
@@ -688,6 +691,16 @@ fn open_private_dir_chain(path: &Path, create_mode: Option<libc::mode_t>) -> io:
     open_dir_chain_with(path, create_mode, AncestorPolicy::PinnedByOwnedChild)
 }
 
+fn reject_parent_dir(path: &Path) -> io::Result<()> {
+    if path
+        .components()
+        .any(|component| matches!(component, Component::ParentDir))
+    {
+        return Err(invalid_input("path contains a parent-directory component"));
+    }
+    Ok(())
+}
+
 fn open_dir_chain_with(
     path: &Path,
     create_mode: Option<libc::mode_t>,
@@ -696,6 +709,7 @@ fn open_dir_chain_with(
     if path.as_os_str().is_empty() {
         return Err(invalid_input("path is empty"));
     }
+    reject_parent_dir(path)?;
     let fd = DirFd::open_base(path.is_absolute())?;
     open_dir_chain_from(fd, path, create_mode, policy)
 }
@@ -710,6 +724,7 @@ fn open_dir_chain_from(
     create_mode: Option<libc::mode_t>,
     policy: AncestorPolicy,
 ) -> io::Result<DirFd> {
+    reject_parent_dir(path)?;
     let check = |dir: &DirFd| -> io::Result<AncestorCheck> {
         match (check_ancestor(dir)?, policy) {
             (AncestorCheck::Writable(message), AncestorPolicy::Strict) => Err(denied(message)),
@@ -721,7 +736,9 @@ fn open_dir_chain_from(
     for component in path.components() {
         match component {
             Component::RootDir | Component::CurDir | Component::Prefix(_) => {}
-            Component::ParentDir => names.push(std::ffi::OsString::from("..")),
+            Component::ParentDir => {
+                return Err(invalid_input("path contains a parent-directory component"))
+            }
             Component::Normal(name) => names.push(name.to_os_string()),
         }
     }
@@ -1651,6 +1668,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn secure_dir_helpers_reject_parent_dir_components_without_creating() {
+        let root = unique_test_dir("parent-dir");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for path in [
+            root.join("x/.."),
+            root.join("x/../y"),
+            root.join("a/b/../c"),
+        ] {
+            for result in [
+                ensure_secure_dir(&path),
+                ensure_private_dir(&path),
+                ensure_socket_dir(&path, false),
+                ensure_socket_dir_exact(&path, false),
+                validate_secure_dir(&path),
+                validate_ancestors(&path),
+            ] {
+                let err = result.unwrap_err();
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{path:?}: {err}");
+            }
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn open_dir_chain_from_rejects_parent_dir_before_walking() {
+        fn open_base(path: &Path) -> DirFd {
+            let path = path_cstring(path);
+            // SAFETY: `path` is a valid NUL-terminated path and the flags are
+            // valid for open(2); the result is checked before use.
+            let fd = unsafe {
+                libc::open(
+                    path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            assert!(fd >= 0, "open test base: {}", io::Error::last_os_error());
+            DirFd(fd)
+        }
+
+        let root = unique_test_dir("parent-dir-from");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        for relative in ["..", "x/..", "x/../y"] {
+            let err = match open_dir_chain_from(
+                open_base(&root),
+                Path::new(relative),
+                Some(0o700),
+                AncestorPolicy::PinnedByOwnedChild,
+            ) {
+                Ok(_) => panic!("{relative} accepted by open_dir_chain_from"),
+                Err(err) => err,
+            };
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{relative}: {err}");
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// `ensure_private_dir` (host-owned data dirs) narrows an existing
     /// wider dir instead of failing — the upgrade path from a release
     /// that created data dirs with `create_dir_all` (0755 under the
@@ -2214,9 +2292,10 @@ mod tests {
     }
 
     fn unique_test_dir(name: &str) -> PathBuf {
-        let dir = std::env::current_dir()
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
             .unwrap()
-            .join("../target/of-securefs-tests")
+            .join("target/of-securefs-tests")
             .join(format!("{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
