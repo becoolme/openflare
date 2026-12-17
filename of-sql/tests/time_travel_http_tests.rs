@@ -248,7 +248,10 @@ async fn online_restore_end_to_end_over_http() {
         }
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert_eq!(undo_outcome["dryRun"], false, "never completed: {undo_outcome}");
+    assert_eq!(
+        undo_outcome["dryRun"], false,
+        "never completed: {undo_outcome}"
+    );
 
     // The writer cold-opens the undo-restored head: 99 is back, 100 is gone.
     let e = fx.registry.get(D1, DB).unwrap();
@@ -257,9 +260,7 @@ async fn online_restore_end_to_end_over_http() {
         .query_row("SELECT count(*) FROM t WHERE v = 99", [], |r| r.get(0))
         .unwrap();
     let n100: i64 = conn
-        .query_row("SELECT count(*) FROM t WHERE v = 100", [], |r| {
-            r.get(0)
-        })
+        .query_row("SELECT count(*) FROM t WHERE v = 100", [], |r| r.get(0))
         .unwrap();
     assert_eq!((n99, n100, row_count(&fx.persister)), (1, 0, 17));
     drop(conn);

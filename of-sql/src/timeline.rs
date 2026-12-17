@@ -199,9 +199,15 @@ mod tests {
         assert_eq!(parse_chunk_lsn(&key), Some(0x1234));
         assert_eq!(chunk_prefix(ResourceKind::Queue, "abc"), "q/abc/timeline/");
         // Snapshot sidecars and foreign keys are not timeline chunks.
-        assert_eq!(parse_chunk_lsn("db/abc/0000000000000001/snap-0000000000000001.json"), None);
+        assert_eq!(
+            parse_chunk_lsn("db/abc/0000000000000001/snap-0000000000000001.json"),
+            None
+        );
         assert_eq!(parse_chunk_lsn("db/abc/timeline/nothex.json"), None);
-        assert_eq!(parse_chunk_lsn("db/abc/timeline/000000000000002a.json.bak"), None);
+        assert_eq!(
+            parse_chunk_lsn("db/abc/timeline/000000000000002a.json.bak"),
+            None
+        );
     }
 
     #[test]

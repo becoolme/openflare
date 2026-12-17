@@ -2881,11 +2881,7 @@ async fn ai_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body
         .and_then(|v| v.parse::<usize>().ok())
         .is_some_and(|n| n > crate::ai::AI_MAX_BODY_BYTES)
     {
-        return wire(&crate::ai::AiError::new(
-            413,
-            5001,
-            "ai request too large",
-        ));
+        return wire(&crate::ai::AiError::new(413, 5001, "ai request too large"));
     }
     let identity = match parse_request_identity(&binding_id, request.headers()) {
         Ok(identity) => identity,
@@ -2897,19 +2893,20 @@ async fn ai_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body
             ));
         }
     };
-    let ctx = match svc
-        .authorizer
-        .authorize(&svc.tenant_id, &identity, &binding_id, ResourceKind::Ai)
-    {
-        Ok(ctx) => ctx,
-        Err(err) => {
-            return wire(&crate::ai::AiError::new(
-                err.status().as_u16(),
-                5001,
-                "authorization denied",
-            ));
-        }
-    };
+    let ctx =
+        match svc
+            .authorizer
+            .authorize(&svc.tenant_id, &identity, &binding_id, ResourceKind::Ai)
+        {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                return wire(&crate::ai::AiError::new(
+                    err.status().as_u16(),
+                    5001,
+                    "authorization denied",
+                ));
+            }
+        };
     // Inference is a non-mutating upstream relay — the `read` grant.
     if !ctx.permissions().read {
         return wire(&crate::ai::AiError::new(

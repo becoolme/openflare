@@ -657,7 +657,15 @@ impl ServiceAuth {
             .and_then(|v| v.to_str().ok());
         let actual = mac(
             &self.secret,
-            &Self::message(ts, method.as_str(), path_query, body_sha256_hex, epoch, seq, tenant),
+            &Self::message(
+                ts,
+                method.as_str(),
+                path_query,
+                body_sha256_hex,
+                epoch,
+                seq,
+                tenant,
+            ),
         );
         let mut diff = 0u8;
         for (a, b) in actual.iter().zip(expected.iter()) {

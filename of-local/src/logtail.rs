@@ -579,10 +579,7 @@ mod tests {
         let colored = format_record(&r, true);
         assert!(colored.contains("\x1b[31m"));
         let json = serde_json::to_value(&r).unwrap();
-        assert_eq!(
-            json["invocationId"],
-            "123e4567-e89b-42d3-a456-426614174000"
-        );
+        assert_eq!(json["invocationId"], "123e4567-e89b-42d3-a456-426614174000");
     }
 
     #[test]

@@ -121,10 +121,7 @@ pub type SeenSet = std::collections::BTreeMap<String, ()>;
 /// `budget` is always its own batch: it cannot be split across POSTs,
 /// and every executor caps its results well below the ack caps its
 /// channel posts under.
-pub fn ack_batches<T: serde::Serialize>(
-    acks: &[T],
-    budget: usize,
-) -> Vec<std::ops::Range<usize>> {
+pub fn ack_batches<T: serde::Serialize>(acks: &[T], budget: usize) -> Vec<std::ops::Range<usize>> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut used = 0usize;

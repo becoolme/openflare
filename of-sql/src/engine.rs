@@ -1192,11 +1192,8 @@ impl RusqliteEngine {
                         ));
                     }
                     publish_ck = crate::wal::wal_cksum(be, publish_ck, &fbuf[..8]);
-                    publish_ck = crate::wal::wal_cksum(
-                        be,
-                        publish_ck,
-                        &fbuf[crate::wal::WAL_FRAME_HDR..],
-                    );
+                    publish_ck =
+                        crate::wal::wal_cksum(be, publish_ck, &fbuf[crate::wal::WAL_FRAME_HDR..]);
                     let stored_ck = (
                         u32::from_be_bytes(fbuf[16..20].try_into().unwrap()),
                         u32::from_be_bytes(fbuf[20..24].try_into().unwrap()),
@@ -1209,8 +1206,8 @@ impl RusqliteEngine {
                     frames.push(crate::seg::SegFrame {
                         page_no: u32::from_be_bytes(fbuf[0..4].try_into().unwrap()),
                         commit_db_size: u32::from_be_bytes(fbuf[4..8].try_into().unwrap()),
-                        data: fbuf[crate::wal::WAL_FRAME_HDR
-                            ..crate::wal::WAL_FRAME_HDR + ps as usize]
+                        data: fbuf
+                            [crate::wal::WAL_FRAME_HDR..crate::wal::WAL_FRAME_HDR + ps as usize]
                             .to_vec(),
                     });
                 }
@@ -1397,12 +1394,7 @@ impl RusqliteEngine {
         self.flush_timeline_impl(inner, None, true);
     }
 
-    fn flush_timeline_impl(
-        &self,
-        inner: &mut EngineInner,
-        deadline: Option<Instant>,
-        force: bool,
-    ) {
+    fn flush_timeline_impl(&self, inner: &mut EngineInner, deadline: Option<Instant>, force: bool) {
         if inner.timeline.is_empty() {
             return;
         }
@@ -2100,7 +2092,11 @@ impl RusqliteEngine {
     /// user SQL (the internal bypass is raised only around `_of_dedup`
     /// ledger reads/writes): `_of_*` tables are unreachable and write
     /// pragmas stay forbidden inside an import.
-    pub fn import_sql_sync(&self, script: &str, ctx: &TxnCtx) -> Result<ImportOutcome, EngineError> {
+    pub fn import_sql_sync(
+        &self,
+        script: &str,
+        ctx: &TxnCtx,
+    ) -> Result<ImportOutcome, EngineError> {
         if self.dropped.load(Ordering::SeqCst) {
             return Err(EngineError::Dropped);
         }
@@ -2358,9 +2354,7 @@ impl RusqliteEngine {
         .map_err(EngineError::Sqlite)?;
         conn.busy_timeout(std::time::Duration::from_millis(500))
             .map_err(EngineError::Sqlite)?;
-        let tx = conn
-            .unchecked_transaction()
-            .map_err(EngineError::Sqlite)?;
+        let tx = conn.unchecked_transaction().map_err(EngineError::Sqlite)?;
         security::arm_deadline(&tx, ctx.deadline);
         // Subset validation inside the SAME snapshot as the generation: a
         // named table that does not exist as a user table must fail the
@@ -4448,12 +4442,11 @@ mod stats_deadline_tests {
             e.stats_sync_until(Some(std::time::Instant::now())),
             Err(EngineError::DeadlineExceeded)
         ));
-        assert!(
-            e.stats_sync_until(Some(
+        assert!(e
+            .stats_sync_until(Some(
                 std::time::Instant::now() + std::time::Duration::from_secs(5)
             ))
-            .is_ok()
-        );
+            .is_ok());
         assert!(e.stats_sync().is_ok());
     }
 }

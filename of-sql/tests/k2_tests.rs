@@ -1273,7 +1273,11 @@ async fn reap_chunks_large_backlogs_and_cleans_coverage() {
         "first reap must stop at its bounded chunk budget"
     );
     let second = be.reap(&s).await.unwrap();
-    assert_eq!(second, (1, 0), "the leftover record must converge next round");
+    assert_eq!(
+        second,
+        (1, 0),
+        "the leftover record must converge next round"
+    );
 }
 
 #[tokio::test]

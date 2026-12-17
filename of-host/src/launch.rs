@@ -843,7 +843,10 @@ mod launch_security_tests {
     use std::sync::Arc;
 
     mod write_executable {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-support/write_executable.rs"
+        ));
     }
 
     struct KillGroupOnDrop(Option<u32>);

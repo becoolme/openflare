@@ -95,8 +95,14 @@ fn tenant_signer_output_verifies_against_of_sql() {
     h.insert(SQL_AUTH_HEADER, HeaderValue::from_str(&token).unwrap());
     h.insert(SQL_EPOCH_HEADER, HeaderValue::from_static("0"));
     h.insert(SQL_SEQ_HEADER, HeaderValue::from_static("0"));
-    h.insert(SQL_TRANSFER_TENANT_HEADER, HeaderValue::from_static("tenant-a"));
+    h.insert(
+        SQL_TRANSFER_TENANT_HEADER,
+        HeaderValue::from_static("tenant-a"),
+    );
     assert!(verifier.verify(&h, &Method::POST, pq, body));
-    h.insert(SQL_TRANSFER_TENANT_HEADER, HeaderValue::from_static("tenant-b"));
+    h.insert(
+        SQL_TRANSFER_TENANT_HEADER,
+        HeaderValue::from_static("tenant-b"),
+    );
     assert!(!verifier.verify(&h, &Method::POST, pq, body));
 }

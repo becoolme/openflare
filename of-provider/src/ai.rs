@@ -177,7 +177,10 @@ pub fn detect_task(inputs: &Map<String, Value>) -> Result<AiTask, AiError> {
 
 /// Resolve the upstream model id: exact `[ai.models]` alias match,
 /// then the `*` wildcard, then pass-through verbatim.
-pub fn resolve_model<'a>(map: &'a std::collections::BTreeMap<String, String>, model: &'a str) -> &'a str {
+pub fn resolve_model<'a>(
+    map: &'a std::collections::BTreeMap<String, String>,
+    model: &'a str,
+) -> &'a str {
     if let Some(target) = map.get(model) {
         return target;
     }
@@ -212,10 +215,7 @@ pub fn build_chat_payload(
             json!([{"role": "user", "content": prompt}]),
         );
     }
-    let stream = out
-        .get("stream")
-        .and_then(|s| s.as_bool())
-        .unwrap_or(false);
+    let stream = out.get("stream").and_then(|s| s.as_bool()).unwrap_or(false);
     if stream && include_usage && !out.contains_key("stream_options") {
         out.insert("stream_options".into(), json!({"include_usage": true}));
     }
@@ -629,7 +629,9 @@ impl AiBackend for LogBackend {
                         json!({"index": i, "object": "embedding", "embedding": [0.0, 0.0, 0.0]})
                     })
                     .collect();
-                Ok(UpstreamResult::Json(json!({"object": "list", "data": data})))
+                Ok(UpstreamResult::Json(
+                    json!({"object": "list", "data": data}),
+                ))
             }
             _ => Err(AiError::upstream("log backend: unknown path")),
         }
@@ -806,9 +808,8 @@ pub fn adapter_from_config(
             }
         }
     }
-    let env_secret = |name: &str| -> Option<String> {
-        std::env::var(name).ok().filter(|v| !v.is_empty())
-    };
+    let env_secret =
+        |name: &str| -> Option<String> { std::env::var(name).ok().filter(|v| !v.is_empty()) };
     let backend: Arc<dyn AiBackend> = match cfg.backend.as_str() {
         "log" => {
             if cfg.endpoint.is_some() {
@@ -822,7 +823,11 @@ pub fn adapter_from_config(
                 "openrouter" => Some("https://openrouter.ai/api/v1"),
                 _ => None,
             };
-            let endpoint = match cfg.endpoint.clone().or_else(|| default_endpoint.map(str::to_string)) {
+            let endpoint = match cfg
+                .endpoint
+                .clone()
+                .or_else(|| default_endpoint.map(str::to_string))
+            {
                 Some(e) => e,
                 None => {
                     return Err(format!(
@@ -841,14 +846,13 @@ pub fn adapter_from_config(
                 ));
             }
             Arc::new(
-                OpenAiCompatBackend::new(endpoint, key, headers_timeout)
-                    .map_err(|e| e.message)?,
+                OpenAiCompatBackend::new(endpoint, key, headers_timeout).map_err(|e| e.message)?,
             )
         }
         other => {
             return Err(format!(
-                "ai backend `{other}` invalid (log|openai|openrouter|cf-ai-gateway|openai-compatible)"
-            ))
+            "ai backend `{other}` invalid (log|openai|openrouter|cf-ai-gateway|openai-compatible)"
+        ))
         }
     };
     Ok((backend, idle))
@@ -911,11 +915,16 @@ pub async fn run(
         }
         AiTask::Embeddings => {
             let payload = build_embeddings_payload(&input.inputs, upstream_model)?;
-            match backend.invoke("embeddings", &Value::Object(payload)).await? {
+            match backend
+                .invoke("embeddings", &Value::Object(payload))
+                .await?
+            {
                 UpstreamResult::Json(value) => {
                     Ok(AiOutcome::Json(translate_embeddings_json(&value)?))
                 }
-                UpstreamResult::Sse(_) => Err(AiError::upstream("upstream embeddings reply was SSE")),
+                UpstreamResult::Sse(_) => {
+                    Err(AiError::upstream("upstream embeddings reply was SSE"))
+                }
             }
         }
     }

@@ -90,8 +90,6 @@ fn row_count(path: &std::path::Path) -> i64 {
         .unwrap()
 }
 
-
-
 /// Object-store wrapper that fails timeline chunk uploads while `fail` is set
 /// and counts every attempt. Segment and manifest writes use the real backend,
 /// isolating the commit-ack tax described by the timeline retry regression.
@@ -175,11 +173,7 @@ fn timeline_upload_respects_the_caller_deadline() {
 
     let started = Instant::now();
     let err = p
-        .upload_timeline_until(
-            DB,
-            &entries,
-            Some(started + Duration::from_millis(100)),
-        )
+        .upload_timeline_until(DB, &entries, Some(started + Duration::from_millis(100)))
         .unwrap_err();
     assert!(of_sql::persist::is_deadline(&err), "{err:?}");
     assert!(
@@ -1073,7 +1067,9 @@ fn same_holder_restore_chain_survives_a_release_failure() {
         "a failed release must be reported on the outcome, not swallowed (issue #957)"
     );
     assert!(
-        outcome.lease_release_expires_at_ms.is_some_and(|exp| exp > f.store.clock.now_ms()),
+        outcome
+            .lease_release_expires_at_ms
+            .is_some_and(|exp| exp > f.store.clock.now_ms()),
         "the pending expiry must name when the next writer can take over"
     );
 
@@ -1662,8 +1658,7 @@ fn gc_collects_old_timeline_chunks_keeping_the_straddler() {
     let p = persister(store.clone() as Arc<dyn ObjectStore>, clock, root, 0);
     // Two snapshots: newest two are kept, so protected_lsn = 10.
     for lsn in [10u64, 20] {
-        of_objstore::block_on_store(store.put(&seg::snap_key(D1, DB, 1, lsn), b"snap"))
-            .unwrap();
+        of_objstore::block_on_store(store.put(&seg::snap_key(D1, DB, 1, lsn), b"snap")).unwrap();
     }
     for last in [5u64, 10, 15, 20, 25] {
         let entry = of_sql::timeline::TimelineEntry {
@@ -1672,19 +1667,21 @@ fn gc_collects_old_timeline_chunks_keeping_the_straddler() {
             committed_at_ms: last * 10,
         };
         let key = of_sql::timeline::chunk_key(D1, DB, last);
-        of_objstore::block_on_store(store.put(
-            &key,
-            &of_sql::timeline::encode_chunk(DB, &[entry]),
-        ))
-        .unwrap();
+        of_objstore::block_on_store(store.put(&key, &of_sql::timeline::encode_chunk(DB, &[entry])))
+            .unwrap();
     }
-    let chain = vec![EpochSpan { epoch: 1, first_lsn: 1 }];
+    let chain = vec![EpochSpan {
+        epoch: 1,
+        first_lsn: 1,
+    }];
     let rep = p.gc_orphans(DB, 25, &chain, 20);
     assert!(rep.deleted >= 1, "expected the stale chunk to be collected");
-    let chunk_present = |last: u64| {
-        store_get(&store, &of_sql::timeline::chunk_key(D1, DB, last)).is_some()
-    };
-    assert!(!chunk_present(5), "chunk below the straddler must be collected");
+    let chunk_present =
+        |last: u64| store_get(&store, &of_sql::timeline::chunk_key(D1, DB, last)).is_some();
+    assert!(
+        !chunk_present(5),
+        "chunk below the straddler must be collected"
+    );
     assert!(chunk_present(10), "the straddler chunk must be kept");
     assert!(chunk_present(15));
     assert!(chunk_present(20));
