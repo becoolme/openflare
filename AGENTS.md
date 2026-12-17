@@ -118,7 +118,7 @@ main is protected (becoolme/openflare-control#326). The settings are:
   `Detect code changes`, `No CJK in tracked files`, `Rust tests`,
   `Contract matrix and binding inventory`, `Unsafe blocks are documented`,
   `Real-workerd tests`, `runtime-alerts`, `Persistence fuzz (repeated kill -9)`,
-  `Facade and contract checks`.
+  `Facade and contract checks`, `Rust dependency scan`.
 - PRs merge through the GitHub merge queue (ruleset "main merge queue").
   The branch does not need to be up to date with main: the queue tests each
   PR on top of main and the entries ahead of it. Once the PR's checks are
