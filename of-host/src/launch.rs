@@ -541,7 +541,7 @@ async fn spawn_on_resident_thread(
             Command,
             OwnedFd,
             tokio::runtime::Handle,
-            tokio::sync::oneshot::Sender<io::Result<Child>>,
+            tokio::sync::oneshot::Sender<io::Result<SpawnedChildGuard>>,
         ),
     }
     static TX: OnceLock<Sender<Req>> = OnceLock::new();
@@ -559,7 +559,7 @@ async fn spawn_on_resident_thread(
                     }
                     let spawned = {
                         let _guard = handle.enter();
-                        cmd.spawn()
+                        cmd.spawn().map(SpawnedChildGuard::new)
                     };
                     // The raw fd number captured by `pre_exec` is owned by
                     // this request until `spawn()` returns. Only after the
@@ -569,7 +569,7 @@ async fn spawn_on_resident_thread(
                     #[cfg(test)]
                     let spawn_ok = spawned.is_ok();
                     #[cfg(test)]
-                    let child_pid = spawned.as_ref().ok().and_then(|child| child.id());
+                    let child_pid = spawned.as_ref().ok().and_then(|child| child.pid);
                     if let Err(returned) = resp.send(spawned) {
                         // The requester was cancelled while this spawn was
                         // queued or in progress. `kill_on_drop` would signal
@@ -577,7 +577,7 @@ async fn spawn_on_resident_thread(
                         // explicitly kill the process group and synchronously
                         // collect the leader before servicing another launch.
                         if let Ok(child) = returned {
-                            kill_reap_unclaimed_child(child);
+                            kill_reap_unclaimed_child(child.into_inner());
                         }
                     }
                     #[cfg(test)]
@@ -595,6 +595,42 @@ async fn spawn_on_resident_thread(
     resp_rx
         .await
         .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "workerd spawner response lost"))?
+        .map(SpawnedChildGuard::into_inner)
+}
+
+/// A child while it is still inside the spawner response channel.
+/// `oneshot::Sender::send` succeeds once the value is stored, but the
+/// requester can still be cancelled before it polls the receiver. If that
+/// unreceived response is dropped, `kill_on_drop` alone would signal only
+/// the leader; this guard first signals the process group. Successful
+/// receipt disarms the guard before the caller takes ownership.
+struct SpawnedChildGuard {
+    child: Option<Child>,
+    pid: Option<u32>,
+}
+
+impl SpawnedChildGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id();
+        Self {
+            child: Some(child),
+            pid,
+        }
+    }
+
+    fn into_inner(mut self) -> Child {
+        self.child.take().expect("spawned child guard")
+    }
+}
+
+impl Drop for SpawnedChildGuard {
+    fn drop(&mut self) {
+        if self.child.is_some() {
+            if let Some(pid) = self.pid {
+                signal_process_group(pid, libc::SIGKILL);
+            }
+        }
+    }
 }
 
 /// Long enough for a SIGKILLed child to become reaped in every normal
@@ -807,14 +843,27 @@ mod launch_security_tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::Arc;
 
-    fn cancellation_spec(dir: &Path) -> TenantLaunchSpec {
-        let binary = dir.join("sleeper.sh");
-        std::fs::write(&binary, "#!/bin/sh\nexec /bin/sleep 3600\n").expect("write sleeper");
-        let mut permissions = std::fs::metadata(&binary)
-            .expect("sleeper metadata")
+    struct KillGroupOnDrop(Option<u32>);
+    impl Drop for KillGroupOnDrop {
+        fn drop(&mut self) {
+            if let Some(pid) = self.0 {
+                signal_process_group(pid, libc::SIGKILL);
+            }
+        }
+    }
+
+    fn write_executable_script(path: &Path, contents: &str) {
+        std::fs::write(path, contents).expect("write script");
+        let mut permissions = std::fs::metadata(path)
+            .expect("script metadata")
             .permissions();
         permissions.set_mode(0o755);
-        std::fs::set_permissions(&binary, permissions).expect("sleeper permissions");
+        std::fs::set_permissions(path, permissions).expect("script permissions");
+    }
+
+    fn cancellation_spec(dir: &Path) -> TenantLaunchSpec {
+        let binary = dir.join("sleeper.sh");
+        write_executable_script(&binary, "#!/bin/sh\nexec /bin/sleep 3600\n");
         let config_path = dir.join("config.json");
         std::fs::write(&config_path, "{}\n").expect("write config");
         let mut worker_endpoints = BTreeMap::new();
@@ -891,14 +940,6 @@ mod launch_security_tests {
         }
         assert!(finished, "spawner did not finish the cancelled launch");
         let state = gate.snapshot();
-        struct KillGroupOnDrop(Option<u32>);
-        impl Drop for KillGroupOnDrop {
-            fn drop(&mut self) {
-                if let Some(pid) = self.0 {
-                    signal_process_group(pid, libc::SIGKILL);
-                }
-            }
-        }
         // A regression must not leave the 3600-second sleeper behind
         // when an assertion fails.
         let mut kill_group_on_drop = KillGroupOnDrop(state.child_pid);
@@ -920,6 +961,64 @@ mod launch_security_tests {
         assert!(
             !pid_alive(pid),
             "abandoned child {pid} must be killed and reaped"
+        );
+        kill_group_on_drop.0 = None;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn unreceived_spawn_response_kills_whole_process_group() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let binary = dir.path().join("grouped-sleeper.sh");
+        write_executable_script(
+            &binary,
+            "#!/bin/sh\n/bin/sleep 3600 &\necho $! > \"$1\"\nwait\n",
+        );
+        let helper_pid_path = dir.path().join("helper.pid");
+        let mut cmd = Command::new(&binary);
+        cmd.arg(&helper_pid_path);
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        cmd.process_group(0);
+        cmd.kill_on_drop(true);
+        let child = cmd.spawn().expect("spawn grouped sleeper");
+        let leader_pid = child.id().expect("spawned child pid");
+
+        let mut helper_pid = None;
+        for _ in 0..1000 {
+            if let Ok(contents) = std::fs::read_to_string(&helper_pid_path) {
+                if let Ok(pid) = contents.trim().parse::<u32>() {
+                    helper_pid = Some(pid);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let helper_pid = helper_pid.expect("grouped sleeper did not start its helper");
+        // A regression must not leave the helper behind when an assertion fails.
+        let mut kill_group_on_drop = KillGroupOnDrop(Some(leader_pid));
+
+        // This is the linearizable cancellation case: the response was sent
+        // successfully, but the requester is dropped before receiving it. A
+        // leader-only kill would leave the shell's helper running.
+        let (resp_tx, resp_rx) = tokio::sync::oneshot::channel::<io::Result<SpawnedChildGuard>>();
+        assert!(
+            resp_tx.send(Ok(SpawnedChildGuard::new(child))).is_ok(),
+            "response receiver is still present"
+        );
+        drop(resp_rx);
+
+        let mut reaped = false;
+        for _ in 0..1000 {
+            if !pid_alive(leader_pid) && !pid_alive(helper_pid) {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            reaped,
+            "unreceived spawn response must kill leader {leader_pid} and helper {helper_pid}"
         );
         kill_group_on_drop.0 = None;
     }
