@@ -2154,6 +2154,7 @@ image="nginx@sha256:${'a'.repeat(64)}"
   assert.equal(deployBodies.length, deployBodiesBeforeBadTag)
   const requestsBeforeContainerDeploy = requests.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'containersw')]), /does not support worker container declarations/)
+  assert.match(await runErr(['deploy', '--profile', 'e2e', '--dry-run', join(tmp, 'containersw')]), /does not support worker container declarations/)
   assert.equal(requests.length, requestsBeforeContainerDeploy)
   assert.equal(workers.has('e2e:containers-worker'), false)
   const rb = JSON.parse(await run(['rollback', '--profile', 'e2e', '--worker', 'e2e', release7.versionId]))

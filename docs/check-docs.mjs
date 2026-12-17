@@ -40,7 +40,7 @@ const REQUIRED_SECTIONS = [
 
 // Repo-relative path prefixes worth existence-checking.
 const PATH_RE =
-  /`((?:examples|of-[a-z]+|cell-controller|facade|snapshot-protocol|shared|third_party|deploy|docs|site)\/[\w./-]+?)`/g;
+  /`((?:examples|of-[a-z]+|cell-controller|facade|snapshot-protocol|shared|third_party|deploy|docs|site|scripts)\/[\w./-]+?)`/g;
 
 function checkPaths(file, text) {
   for (const m of text.matchAll(PATH_RE)) {
@@ -191,6 +191,8 @@ if (!existsSync(containersPath)) {
     "compatibility_date = \"2026-04-01\"",
     "new_sqlite_classes",
     "containers_pid_namespace",
+    "`max_instances` is an optional integer in `0..=1024`",
+    "`of dev` never wires the container data plane",
     "image_build_context",
     "rollout",
     "of check` performs offline packaging",

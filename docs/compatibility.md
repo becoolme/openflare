@@ -183,8 +183,9 @@ These are not tied to one binding.
   and the network under the invoking user; never run `of check` or
   `of deploy` on untrusted pull requests in Node mode. Independently of
   the config sandbox, a static `[build] command` also runs through `sh -c`
-  before `of check`, `of build`, `of deploy` and `of dev`, so those
-  commands must not run on untrusted checkouts either.
+  where the custom-build hook applies, before `of check`, `of build`,
+  `of deploy` and `of dev`, so those commands must not run on untrusted
+  checkouts either.
   `--config-sandbox=worker` optionally moves both `cloudflare.config.*`
   and `wrangler.config.*` evaluation into a workerd dynamic worker (no
   host FS, no network, 5 s wall-clock deadline) with the same result;

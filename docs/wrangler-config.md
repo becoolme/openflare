@@ -505,8 +505,9 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   during `of check`, that `placement` is an unapplied hint, and the
   strict digest-pinned `[[containers]]` packaging subset. Control-plane
   deploys and `of build --format openflare-artifact` now reject that
-  declaration rather than omitting it. Also corrected nested-key and dev-table classifications
-  that were lumped into the wrong dropped/rejected buckets.
+  declaration rather than omitting it. Also corrected nested-key and
+  dev-table classifications that were lumped into the wrong dropped/rejected
+  buckets.
 - 2026-12-16: `--config-sandbox=worker` now evaluates `wrangler.config.ts`
   / `.js` in the workerd sandbox instead of rejecting it; Node mode emits a
   stderr warning naming the executable config file before evaluation, and

@@ -35,7 +35,9 @@ Every container declaration must satisfy all of these packaging rules:
 - `class_name` names a same-worker SQLite Durable Object class in the
   migration-derived class set. On the first deploy that introduces the class,
   declare it through `new_sqlite_classes` as shown; `new_classes` does not
-  qualify. The class name must be an ASCII JavaScript identifier of at most
+  qualify. Migrations are cumulative: keep that introducing migration in
+  later deploys rather than repeating the same class under another tag. The
+  class name must be an ASCII JavaScript identifier of at most
   64 bytes, container class names cannot repeat within the worker, and one
   worker can declare at most 32 containers.
 - The same class has a Durable Object binding that resolves to the same
@@ -90,6 +92,8 @@ implemented.
   container support and a digest-pinned egress interceptor image. The
   executable acceptance path is `deploy/standalone/e2e-containers.sh`, which
   deploys `examples/standalone-container` and fetches through the container.
+- `of dev` never wires the container data plane. Use a standalone deployment
+  for live container behavior.
 - `of check` performs offline packaging and desired-state validation only. It
   does not pull the image, contact Docker, start a container, or prove that the
   local host is wired for containers.

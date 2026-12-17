@@ -4217,9 +4217,9 @@ pub(crate) fn parse_dev_table(
             // Machine-generated defaults rather than divergent intent:
             // the vite plugin emits `enable_containers`/`generate_types`
             // boilerplate into every build's `dev` table. Neither selects
-            // behavior here: container availability is governed by the
-            // declaration and host provisioning, typegen is an editor side
-            // effect, and `of dev` exposes no container-engine choice.
+            // behavior here: `of dev` never wires the container data plane,
+            // typegen is an editor side effect, and there is no
+            // container-engine choice.
             "enable_containers" | "container_engine" | "generate_types" => {}
             "upstream_protocol" => {
                 let s = v
@@ -7914,9 +7914,9 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
         }
 
         // Machine-generated vite-plugin defaults are accepted and
-        // dropped: they select no behavior here (container availability is
-        // governed by the declaration and host provisioning; typegen is an
-        // editor side effect; `upstream_protocol = "http"` is the sole mode).
+        // dropped: they select no behavior here (`of dev` never wires the
+        // container data plane; typegen is an editor side effect;
+        // `upstream_protocol = "http"` is the sole serve mode).
         for input in [
             serde_json::json!({"generate_types": false}),
             serde_json::json!({"enable_containers": true}),

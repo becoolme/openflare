@@ -1988,8 +1988,8 @@ async fn cmd_logs(args: &[String]) -> Result<(), String> {
 /// `of check [--env <name>] [--var K:V]… [--tag <t>] <worker_dir>` —
 /// offline "can this deploy" gate: same normalization/pack/desired
 /// validation a real deploy runs; `of` itself writes no deployment, artifact,
-/// or OpenFlare state. A project `[build] command` still runs first and may
-/// write files. Exit 0 + JSON report on pass; typed error on any
+/// or OpenFlare state. An applicable project `[build] command` still runs
+/// first and may write files. Exit 0 + JSON report on pass; typed error on any
 /// deploy-blocking violation. Unverifiable-offline checks (service-binding
 /// targets, secret values, cell capabilities) stay server-side.
 fn cmd_check(args: &[String]) -> Result<(), String> {
@@ -7923,7 +7923,7 @@ async fn cmd_deploy_plane_inner(
     )
     .map_err(|e| e.to_string())?;
     let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
-    if meta.pointer("/containers/0").is_some() {
+    if meta.get("containers").and_then(|c| c.get(0)).is_some() {
         return Err("control-plane deploy does not support worker container declarations".into());
     }
     if dry_run {
