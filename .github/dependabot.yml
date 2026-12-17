@@ -1,0 +1,99 @@
+version: 2
+
+# Weekly grouped version updates keep the dependency PR backlog bounded.
+# Minor and patch Cargo/npm/action updates share one PR per ecosystem; major
+# updates remain individual because they usually need a dedicated migration
+# review. Image updates are grouped per image ecosystem because digest-only
+# refreshes do not have a semantic-version level.
+updates:
+  - package-ecosystem: "cargo"
+    directories:
+      - "/"
+      - "/of-bundler"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:00"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      minor-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: "npm"
+    directories:
+      - "/"
+      - "/site"
+      - "/conformance/cf-tooling"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:10"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      minor-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:20"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      minor-patch:
+        applies-to: version-updates
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  # deploy/docker holds the production Dockerfiles. Their base images are
+  # digest-pinned, so even a digest refresh for the same tag is worth grouping.
+  - package-ecosystem: "docker"
+    directory: "/deploy/docker"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:30"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      all-images:
+        applies-to: version-updates
+        patterns: ["*"]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]
+
+  # deploy/standalone/Dockerfile is only a pointer to deploy/docker, but the
+  # compose files pin the third-party observability and ingress images.
+  - package-ecosystem: "docker-compose"
+    directory: "/deploy/standalone"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "04:40"
+      timezone: "Etc/UTC"
+    open-pull-requests-limit: 5
+    groups:
+      all-images:
+        applies-to: version-updates
+        patterns: ["*"]
+      security:
+        applies-to: security-updates
+        patterns: ["*"]

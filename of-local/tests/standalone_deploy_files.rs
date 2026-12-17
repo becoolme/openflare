@@ -15,6 +15,16 @@ fn read(rel: &str) -> String {
     std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()))
 }
 
+fn dockerfile_stage_start(df: &str, stage: &str) -> usize {
+    let marker = format!(" AS {stage}\n");
+    let marker_pos = df
+        .find(&marker)
+        .unwrap_or_else(|| panic!("Dockerfile stage {stage} exists"));
+    df[..marker_pos]
+        .rfind("FROM ")
+        .unwrap_or_else(|| panic!("Dockerfile stage {stage} has a FROM line"))
+}
+
 #[test]
 fn dockerfile_stage_selection_and_security() {
     // T24/K2: the canonical file lives at deploy/docker — the
@@ -344,8 +354,8 @@ fn t25_stub_overlay_builds_devstub_host_distinct_tag() {
     assert!(df.contains("FROM runtime AS runtime-stub"));
     assert!(df.contains("/out/of-host-devstub"));
     // The prod runtime stage must NOT install the devstub host.
-    let runtime_seg = &df[df.find("FROM ${DEBIAN_IMAGE} AS runtime").unwrap()
-        ..df.find("FROM runtime AS runtime-stub").unwrap()];
+    let runtime_seg = &df
+        [dockerfile_stage_start(&df, "runtime")..df.find("FROM runtime AS runtime-stub").unwrap()];
     assert!(
         !runtime_seg.contains("of-host-devstub"),
         "prod runtime never carries dev-stub"
@@ -356,7 +366,7 @@ fn t25_stub_overlay_builds_devstub_host_distinct_tag() {
 fn t25_dockerfile_installs_ca_certificates() {
     // L14: workerd outbound TLS fails at startup without CA roots.
     let df = read("deploy/docker/Dockerfile.of-local");
-    let rt_seg = &df[df.find("FROM ${DEBIAN_IMAGE} AS runtime").unwrap()..];
+    let rt_seg = &df[dockerfile_stage_start(&df, "runtime")..];
     assert!(
         rt_seg.contains("ca-certificates"),
         "runtime stage installs ca-certificates"
@@ -371,7 +381,7 @@ fn container_agent_image_installs_standalone_firewall_tools() {
     // there, so both firewall implementations it execs must exist AND carry
     // the file capability that makes cap_add NET_ADMIN usable after exec.
     let df = read("deploy/docker/Dockerfile.of-local");
-    let start = df.find("FROM ${DEBIAN_IMAGE} AS runtime").unwrap();
+    let start = dockerfile_stage_start(&df, "runtime");
     let end = df.find("FROM runtime AS runtime-stub").unwrap();
     let runtime = &df[start..end];
     assert!(
@@ -398,7 +408,7 @@ fn container_agent_image_grants_gateway_bind_capability() {
     // with cap_drop ALL plus cap_add NET_BIND_SERVICE. That runtime capability
     // only survives exec when the binary carries the matching file capability.
     let df = read("deploy/docker/Dockerfile.of-local");
-    let start = df.find("FROM ${DEBIAN_IMAGE} AS runtime").unwrap();
+    let start = dockerfile_stage_start(&df, "runtime");
     let end = df.find("FROM runtime AS runtime-stub").unwrap();
     let runtime = &df[start..end];
     assert!(

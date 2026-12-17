@@ -17,8 +17,6 @@
 # or all four deduplicated in one build graph via bake — see the release
 # workflow, which compiles the rust workspace exactly once per release.
 
-ARG RUST_IMAGE=rust:1.93.0-bookworm@sha256:d0a4aa3ca2e1088ac0c81690914a0d810f2eee188197034edf366ed010a2b382
-ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG WORKERD_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG WORKERD_SOURCE=none
 
@@ -30,7 +28,7 @@ ARG CARGO_CHEF_VERSION=0.1.78
 ARG CARGO_CHEF_SHA256_AMD64=aca691abfbfbbe00d482e0ed2249eec3091b65e96a0ce92947fb5b254d48b16d
 ARG CARGO_CHEF_SHA256_ARM64=cd59b90fce5fa84c4189648fec33404ec5491791eebdb812df5e7fca8336408d
 
-FROM ${RUST_IMAGE} AS chef
+FROM rust:1.93.0-bookworm@sha256:d0a4aa3ca2e1088ac0c81690914a0d810f2eee188197034edf366ed010a2b382 AS chef
 ARG CARGO_CHEF_VERSION
 ARG CARGO_CHEF_SHA256_AMD64
 ARG CARGO_CHEF_SHA256_ARM64
@@ -70,7 +68,7 @@ RUN set -eux; \
 
 # ---- workerd acquisition for of-host (unchanged semantics from the
 # ---- per-image Dockerfile: file or image source, arch-verified) ----
-FROM ${DEBIAN_IMAGE} AS workerd-file
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS workerd-file
 ARG WORKERD_SHA256
 ARG TARGETARCH
 COPY deploy/docker/workerd /workerd
@@ -85,7 +83,7 @@ RUN set -eux; \
     esac; \
     install -D -m 0755 /workerd /opt/of/workerd
 
-FROM ${DEBIAN_IMAGE} AS workerd-none
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS workerd-none
 RUN install -d /opt/of
 
 FROM ${WORKERD_IMAGE} AS workerd-image
@@ -101,7 +99,7 @@ RUN set -eux; \
 
 # ---- shared runtime base: user + dirs, replicated per target because the
 # final images must each be self-contained ----
-FROM ${DEBIAN_IMAGE} AS runtime-base
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime-base
 ARG OF_UID=10001
 ARG OF_GID=10001
 RUN set -eux; \

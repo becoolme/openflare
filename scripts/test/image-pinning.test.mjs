@@ -6,26 +6,23 @@ import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..", "..");
 
-const pins = {
-  "traefik:v3.3": "sha256:2cd5cc75530c8d07ae0587c743d23eb30cae2436d07017a5ff78498b1a43d09f",
-  "victoriametrics/victoria-metrics:v1.108.0":
-    "sha256:6a0455ed68c1877cd6d9a81b12f51ca1855ee92d34ff4645cd9d9d2a403deb32",
-  "prom/alertmanager:v0.28.1":
-    "sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba",
-  "victoriametrics/vmalert:v1.108.0":
-    "sha256:54676dc11dfe323d8b015a6fa8730b7e24bf8ba5a49b0fd8ad80212602e7fc9b",
-};
+// The inventories assert image coverage, not exact digests. Dependabot must
+// be able to merge a digest or tag update without also editing this test.
+const composeImageRepositories = [
+  "traefik",
+  "victoriametrics/victoria-metrics",
+  "prom/alertmanager",
+  "victoriametrics/vmalert",
+];
 
-const dockerfilePins = {
-  "debian:bookworm-slim":
-    "sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e",
-  "rust:1.93.0-bookworm":
-    "sha256:d0a4aa3ca2e1088ac0c81690914a0d810f2eee188197034edf366ed010a2b382",
-  "rust:1.97.0-bookworm":
-    "sha256:8fa55b2f3ddf97471ab6a767bfa3f37e6bad0986ba823e75fea57e2a2a5c3073",
-  "docker:29.10-dind":
-    "sha256:4dda1d83098d4c558ba4699e172b396c85b8c1f93e2f7bd8ad58ab266d902b34",
-};
+const dockerfileImageRepositories = ["debian", "rust", "docker"];
+
+function imageRepository(reference) {
+  const noDigest = reference.split("@")[0];
+  const lastSlash = noDigest.lastIndexOf("/");
+  const lastColon = noDigest.lastIndexOf(":");
+  return lastColon > lastSlash ? noDigest.slice(0, lastColon) : noDigest;
+}
 
 function imageBasename(reference) {
   const noDigest = reference.split("@")[0];
@@ -121,10 +118,10 @@ test("every compose third-party image default is digest-pinned", () => {
     }
   }
 
-  for (const [reference, digest] of Object.entries(pins)) {
+  for (const repository of composeImageRepositories) {
     assert.ok(
-      seen.some((image) => image === `${reference}@${digest}`),
-      `compose inventory lost the exact pin ${reference}@${digest}`,
+      seen.some((image) => imageRepository(image) === repository),
+      `compose inventory lost the pinned ${repository} image`,
     );
   }
 });
@@ -166,6 +163,12 @@ test("production dockerfile base image defaults are digest-pinned", () => {
     const froms = [];
 
     for (const [index, line] of lines.entries()) {
+      assert.doesNotMatch(
+        line,
+        /^FROM\s+\$\{(?:RUST|DEBIAN|DIND)_IMAGE\}/,
+        `${displayPath}:${index + 1} hides a pinned base image behind an ARG; ` +
+          "Dependabot only updates literal FROM references",
+      );
       const arg = line.match(/^ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(\S+)\s*(?:#.*)?$/);
       if (arg) args.set(arg[1], arg[2]);
       const from = parseFromLine(line);
@@ -211,10 +214,10 @@ test("production dockerfile base image defaults are digest-pinned", () => {
     }
   }
 
-  for (const [reference, digest] of Object.entries(dockerfilePins)) {
+  for (const repository of dockerfileImageRepositories) {
     assert.ok(
-      seen.some((image) => image === `${reference}@${digest}`),
-      `Dockerfile inventory lost the exact pin ${reference}@${digest}`,
+      seen.some((image) => imageRepository(image) === repository),
+      `Dockerfile inventory lost the pinned ${repository} image`,
     );
   }
 });
@@ -243,10 +246,8 @@ test("compose build image defaults are digest-pinned", () => {
     }
   }
 
-  const reference = "debian:bookworm-slim";
-  const digest = dockerfilePins[reference];
   assert.ok(
-    seen.some((image) => image === `${reference}@${digest}`),
-    `compose build inventory lost the exact pin ${reference}@${digest}`,
+    seen.some((image) => imageRepository(image) === "debian"),
+    "compose build inventory lost the pinned debian image",
   );
 });

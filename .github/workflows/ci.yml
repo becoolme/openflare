@@ -401,16 +401,16 @@ jobs:
   dependency-scan:
     name: Rust dependency scan
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: cargo-deny
-      - name: Check RustSec advisories (root workspace)
-        run: cargo deny --locked check advisories
-      - name: Check RustSec advisories (of-bundler)
-        run: cargo deny --manifest-path of-bundler/Cargo.toml --config deny.toml --locked check advisories
+          tool: cargo-deny@0.22.3
+      - name: Check Rust dependencies (root workspace)
+        run: cargo deny --locked check advisories bans licenses sources
+      - name: Check Rust dependencies (of-bundler)
+        run: cargo deny --manifest-path of-bundler/Cargo.toml --config deny.toml --locked check advisories bans licenses sources
 
   runtime-alerts:
     needs: changes
