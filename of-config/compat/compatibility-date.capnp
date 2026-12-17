@@ -567,8 +567,8 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
     $experimental;
   # Enables Python Workers and uses the bundle from the Pyodide source directory directly. For testing only.
   #
-  # Note that the baseline snapshot hash here refers to the one used in
-  # `baseline-from-gcs.ew-test-bin.c++`. We don't intend to ever load it in production.
+  # Note that the baseline snapshot hash here refers to one used only in tests. We don't intend to
+  # ever load it in production.
 
   nodeJsZlib @59 :Bool
       $compatEnableFlag("nodejs_zlib")
@@ -783,8 +783,20 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
 
   abortSignalRpc @88 :Bool
       $compatEnableFlag("enable_abortsignal_rpc")
-      $experimental;
-  # Enables experimental support for passing AbortSignal over RPC.
+      $compatDisableFlag("disable_abortsignal_rpc")
+      $compatEnableDate("2027-01-12");
+  # Lets an AbortSignal be passed over JS RPC, on its own or inside a value or a `Request`. The
+  # receiver gets a signal of its own that aborts, with the sender's reason, when the sender's
+  # signal does, including after the call has returned. Holding the signal doesn't keep either
+  # side's request open. Without the flag, sending a signal throws a `DataCloneError`, and so does
+  # sending a `Request` that has one. The signal of an incoming request is dropped from a `Request`
+  # being sent, with or without the flag, unless `request_signal_passthrough` is on.
+  #
+  # To cancel a call that is in flight, disposing its promise (`rpc_dispose_cancels_call`) is
+  # usually the better tool: it ends the callee's request and cancels its pending I/O with no
+  # code in the callee. A signal is for work the callee has to stop itself, such as a Durable
+  # Object method, whose I/O outlives a canceled call, or work that continues after the call
+  # returns.
 
   allowEvalDuringStartup @89 :Bool
       $compatEnableFlag("allow_eval_during_startup")
@@ -878,7 +890,7 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
       $compatEnableFlag("set_forwardable_email_full_headers")
       $compatDisableFlag("set_forwardable_email_single_headers")
       $compatEnableDate("2025-08-01");
-  # The original version of the headers sent to edgeworker were truncated to a single
+  # The original version of the headers sent to the runtime were truncated to a single
   # value for specific header names, such as To and Cc. With this compat flag we will send
   # the full header values to the worker script.
 
@@ -967,12 +979,10 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
   # stored inside the resulting WorkerBundle of the Worker. The snapshot will be taken after the
   # top-level execution of the Worker.
 
-  typescriptStripTypes @111 :Bool
+  obsolete111 @111 :Bool
     $compatEnableFlag("typescript_strip_types")
     $experimental;
-  # Strips all Typescript types from loaded files.
-  # If loaded files contain unsupported typescript construct beyond type annotations (e.g. enums),
-  # or is not a syntactically valid Typescript, the worker will fail to load.
+  # Experimental TypeScript type stripping was removed. Has no effect.
 
   enableNodeJsHttp2Module @112 :Bool
     $compatEnableFlag("enable_nodejs_http2_module")
@@ -1684,7 +1694,8 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
       $compatEnableFlag("webcrypto_modern_algorithms");
   # Enables opt-in WebCrypto modern algorithm support. This currently exposes the subset of
   # the evolving WICG Modern Algorithms draft implemented by workerd: ML-KEM, ML-DSA,
-  # ChaCha20-Poly1305, MLKEM768-X25519, SHA-3 digests, related key encapsulation helpers,
+  # ChaCha20-Poly1305, MLKEM768-X25519, SHA-3, cSHAKE256 (SHAKE256 only), and TurboSHAKE256
+  # (default domain separation only) digests, related key encapsulation helpers,
   # getPublicKey(), SubtleCrypto.supports(), and AKP JWK support. It is explicitly gated because
   # the draft is still changing and workerd does not implement the full proposal. The API may
   # change as the draft evolves.
@@ -1803,7 +1814,8 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
 
   rpcDisposeCancelsCall @204 :Bool
       $compatEnableFlag("rpc_dispose_cancels_call")
-      $experimental;
+      $compatDisableFlag("no_rpc_dispose_cancels_call")
+      $compatEnableDate("2027-01-12");
   # Disposing the promise returned by a JSRPC call while the call is still in flight cancels the
   # call, and the promise rejects with an `AbortError`. Without the flag, disposing a pending
   # promise only disposes its result once the call completes.
@@ -1828,15 +1840,15 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
   exposeSerializationTestClass @205 :Bool
       $compatEnableFlag("expose_serialization_test_class")
       $experimental;
-  # Exposes the internal CloneableTestBox and CloneableTestError classes on globalThis: classes
-  # implemented in the per-isolate bootstrap that are structured cloneable, for testing the
-  # protocol by which such classes are serialized (src/per_isolate/serialization.ts), such as over
-  # RPC. This flag is intended for internal testing only and may never have its experimental
-  # annotation removed.
+  # Exposes the internal CloneableTestBox class on globalThis: a class implemented in the
+  # per-isolate bootstrap that is structured cloneable, for testing the protocol by which such
+  # classes are serialized (src/per_isolate/serialization.ts), such as over RPC. This flag is
+  # intended for internal testing only and may never have its experimental annotation removed.
 
   pythonDedicatedSnapshotKeepImportCaches @206 :Bool
       $compatEnableFlag("python_dedicated_snapshot_keep_import_caches")
-      $compatDisableFlag("no_python_dedicated_snapshot_keep_import_caches");
+      $compatDisableFlag("no_python_dedicated_snapshot_keep_import_caches")
+      $impliedByAfterDate(name = "pythonWorkers", date = "2026-12-10");
   # When enabled, a Python Worker restored from a dedicated memory snapshot keeps the import system's
   # caches as the snapshot recorded them, instead of invalidating them at startup. The snapshot is
   # collected with the Worker's files and packages already in place, so the caches still describe
@@ -1852,6 +1864,8 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
   # rules rather than by the KJ URL parser alone, which follows neither those nor RFC 3986. Relative
   # URLs still throw a SyntaxError, because a Worker has no base URL. Once the connection is open,
   # `protocol` and `extensions` are the empty string when the server selected none, not null.
+  # Protocols passed to the constructor are compared case-insensitively, so `["echo", "Echo"]`
+  # throws a SyntaxError as repeated values.
 
   fetchInvalidResponseTypeError @208 :Bool
       $compatEnableFlag("fetch_invalid_response_type_error")
@@ -1877,4 +1891,54 @@ struct CompatibilityFlags @0x8f8c1b68151b6cef {
   # it carries plaintext between the peer and the handler. A handler that returns, throws or
   # closes its socket before calling accept() fails the connection, and the peer's `opened`
   # rejects. Without the flag, such connections are refused before the handler runs.
+
+  udpIngress @210 :Bool
+      $compatEnableFlag("udp_ingress")
+      $compatDisableFlag("no_udp_ingress")
+      $compatEnableDate("2026-12-16");
+  # Enables delivery of UDP flows to the Worker's connect() handler and exposes
+  # Socket.prototype.protocol. The protocol reports "tcp" or "udp".
+
+  fetchRedirectError @211 :Bool
+      $compatEnableFlag("fetch_redirect_error")
+      $compatDisableFlag("no_fetch_redirect_error")
+      $compatEnableDate("2026-12-22");
+  # Accepts redirect: "error" on a Request. Fetch rejects with a TypeError on a redirect status,
+  # even without a Location header, and never follows it. Without the flag, constructing the
+  # Request throws before a request is sent.
+
+  webCryptoEd25519SpecVerify @212 :Bool
+      $compatEnableFlag("webcrypto_ed25519_spec_verify")
+      $compatDisableFlag("no_webcrypto_ed25519_spec_verify")
+      $compatEnableDate("2027-01-12");
+  # `crypto.subtle.verify()` with an Ed25519 key, including one imported under the legacy
+  # "NODE-ED25519" name, returns false, as the Web Crypto spec requires, when the signature is not
+  # 64 bytes long, or when the public key or the first half of the signature (R) encodes a point of
+  # small order. Without the flag, a wrong-length signature rejects with an `OperationError`, and
+  # small-order points are accepted, so one signature from a small-order public key can verify for
+  # several different messages.
+
+  internalNewHttpClient @213 :Bool
+      $compatEnableFlag("internal_new_http_client")
+      $experimental;
+  # Exposes `internalNewHttpClient()` from `cloudflare:sockets`, which turns a connected Socket
+  # into a single-use Fetcher that sends HTTP requests over that connection. The API is internal
+  # and may change; this flag identifies the Workers that use it. The `experimental` flag also
+  # exposes it.
+
+  importDefer @214 :Bool
+      $compatEnableFlag("import_defer")
+      $experimental;
+  # Enables `import defer * as ns from "..."` and `import.defer("...")`, from the TC39 Deferred
+  # Module Evaluation proposal, with the new module registry; with the original registry the flag
+  # has no effect. A deferred module is linked, but its code runs only when a property of its
+  # namespace is first read, which can be while handling a request. Without the flag, a module
+  # using either form fails to compile or import with a SyntaxError.
+  #
+  # With the flag, only the evaluation of the Worker's main module drains the microtask queue to
+  # settle a top-level await. Modules the runtime loads afterwards, such as built-ins, are not
+  # drained, which is safe because they are synchronous.
+  #
+  # A Worker whose top level leaves a deferred module unevaluated starts without a startup
+  # snapshot: the module stays suspended in V8 until it is evaluated.
 }
