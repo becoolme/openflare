@@ -10,6 +10,15 @@ use std::{
     time::Instant,
 };
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompileError;
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid network in edge security policy")
+    }
+}
+impl std::error::Error for CompileError {}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Compiled {
     policy: Policy,
@@ -17,33 +26,43 @@ pub struct Compiled {
     inline: HashMap<String, Cidr>,
 }
 impl Compiled {
-    pub fn new(policy: &Policy) -> Self {
+    pub fn new(policy: &Policy) -> Result<Self, CompileError> {
         let mut nets = HashMap::new();
         for (name, values) in &policy.lists {
-            nets.insert(
-                name.clone(),
-                values.iter().filter_map(|s| network(s)).collect(),
-            );
+            let mut parsed = Vec::with_capacity(values.len());
+            for value in values {
+                parsed.push(network(value).ok_or(CompileError)?);
+            }
+            nets.insert(name.clone(), parsed);
         }
-        let inline = policy
-            .rules
-            .iter()
-            .flat_map(|r| r.groups.iter().flatten())
-            .filter(|c| c.field == Field::Ip)
-            .filter_map(|c| Some((c.value.clone(), network(&c.value)?)))
-            .collect();
-        Self {
+        let mut inline = HashMap::new();
+        for rule in &policy.rules {
+            for group in &rule.groups {
+                for condition in group {
+                    if condition.field == Field::Ip && condition.op != Op::Missing {
+                        let cidr = network(&condition.value).ok_or(CompileError)?;
+                        inline.insert(condition.value.clone(), cidr);
+                    }
+                }
+            }
+        }
+        Ok(Self {
             inline,
             policy: policy.clone(),
             nets,
-        }
+        })
     }
 }
 fn network(s: &str) -> Option<Cidr> {
-    if let Ok(ip) = s.parse::<IpAddr>() {
-        Cidr::parse(&format!("{}/{}", ip, if ip.is_ipv4() { 32 } else { 128 })).ok()
-    } else {
+    let addr = s.split_once('/').map_or(s, |(a, _)| a);
+    let ip = addr.parse::<IpAddr>().ok()?;
+    if ip.to_canonical() != ip {
+        return None;
+    }
+    if s.contains('/') {
         Cidr::parse(s).ok()
+    } else {
+        Cidr::parse(&format!("{}/{}", ip, if ip.is_ipv4() { 32 } else { 128 })).ok()
     }
 }
 
@@ -275,7 +294,8 @@ mod tests {
         let p = Compiled::new(&Policy {
             rules: vec![],
             lists: Default::default(),
-        });
+        })
+        .unwrap();
         let check = |field, op, value: &str| {
             visitor.matches(
                 &Condition {
@@ -350,7 +370,7 @@ mod tests {
         let engine = Engine::default();
         let check = |p: &Policy, country, host| {
             engine.check(
-                &Compiled::new(p),
+                &Compiled::new(p).unwrap(),
                 &t,
                 Visitor {
                     req: &req,
@@ -368,5 +388,98 @@ mod tests {
         assert_eq!(check(&p, Some("CA"), "example.com"), None);
         assert_eq!(engine.drain().len(), 2);
         assert!(engine.drain().is_empty());
+    }
+
+    fn ip_policy(list: &[&str], inline: Option<&str>) -> Policy {
+        let condition = match inline {
+            Some(value) => serde_json::json!({
+                "field": "ip", "name": "", "op": "is", "value": value
+            }),
+            None => serde_json::json!({
+                "field": "list", "name": "", "op": "is", "value": "office"
+            }),
+        };
+        serde_json::from_value(serde_json::json!({
+            "lists": {"office": list},
+            "rules": [{
+                "id": "r", "action": "block", "resource": "", "port": "", "host": "",
+                "rate": 1, "period": 60, "burst": 1, "simulate": false,
+                "groups": [[condition]]
+            }]
+        }))
+        .unwrap()
+    }
+
+    fn blocked(policy: &Policy, ip: &str) -> bool {
+        let target = RouteTarget::Container(crate::route::ContainerRoute {
+            tenant_id: "t".into(),
+            container_id: "app".into(),
+            port_name: "web".into(),
+        });
+        let req = Request::new(axum::body::Body::empty());
+        Engine::default().check(
+            &Compiled::new(policy).unwrap(),
+            &target,
+            Visitor {
+                req: &req,
+                ip: Some(ip.parse().unwrap()),
+                country: None,
+                asn: None,
+                host: "app.example.com",
+            },
+        ) == Some(403)
+    }
+
+    #[test]
+    fn edge_security_matches_canonical_cidrs_and_rejects_invalid_ones() {
+        let valid_inline = ip_policy(&[], Some("192.0.2.0/24"));
+        assert!(blocked(&valid_inline, "192.0.2.5"));
+        assert!(!blocked(&valid_inline, "192.0.3.5"));
+        let valid_list = ip_policy(&["192.0.2.0/24"], None);
+        assert!(blocked(&valid_list, "192.0.2.5"));
+        let valid_v6_inline = ip_policy(&[], Some("2001:db8::/32"));
+        assert!(blocked(&valid_v6_inline, "2001:db8::5"));
+        let valid_v6_list = ip_policy(&["2001:db8::/32"], None);
+        assert!(blocked(&valid_v6_list, "2001:db8::5"));
+        for bad in [
+            "192.0.2.5/24",
+            "2001:db8::1/64",
+            "2001:db8::/129",
+            "::ffff:192.0.2.0/120",
+            "::ffff:192.0.2.1",
+        ] {
+            assert!(
+                Compiled::new(&ip_policy(&[bad], None)).is_err(),
+                "list compiled {bad}"
+            );
+            assert!(
+                Compiled::new(&ip_policy(&["192.0.2.0/24", bad], None)).is_err(),
+                "mixed list compiled {bad}"
+            );
+            assert!(
+                Compiled::new(&ip_policy(&[], Some(bad))).is_err(),
+                "inline compiled {bad}"
+            );
+            let mut mixed = ip_policy(&[], Some("192.0.2.0/24"));
+            let extra: Condition = serde_json::from_value(serde_json::json!({
+                "field": "ip", "name": "", "op": "is", "value": bad
+            }))
+            .unwrap();
+            mixed.rules[0].groups[0].push(extra);
+            assert!(
+                Compiled::new(&mixed).is_err(),
+                "mixed inline compiled {bad}"
+            );
+        }
+        let missing: Policy = serde_json::from_value(serde_json::json!({
+            "lists": {},
+            "rules": [{
+                "id": "r", "action": "block", "resource": "", "port": "", "host": "",
+                "rate": 1, "period": 60, "burst": 1, "simulate": false,
+                "groups": [[{"field": "ip", "name": "", "op": "missing", "value": ""}]]
+            }]
+        }))
+        .unwrap();
+        assert!(Compiled::new(&missing).is_ok());
     }
 }

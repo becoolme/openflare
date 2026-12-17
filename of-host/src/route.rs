@@ -6,7 +6,7 @@
 //! matching, no wildcard, no cross-tenant fallback.
 
 use snapshot_protocol::compute_desired::ComputeDesired;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Where a hostname routes.
@@ -98,6 +98,9 @@ pub struct RouteTable {
     pub(crate) security: HashMap<String, Arc<crate::edge_security::Compiled>>,
     // Workers can be held on the previous generation while App routes advance.
     held_security: HashMap<String, Arc<crate::edge_security::Compiled>>,
+    // Tenants whose policy from `next` failed to compile; publishing keeps
+    // their previously applied policy rather than silently dropping it.
+    rejected_security: HashSet<String>,
     map: Arc<HashMap<String, RouteTarget>>,
     /// Dev-only catch-all target — populated when the desired doc
     /// contains exactly ONE worker (the `of dev` shape). The ingress
@@ -308,20 +311,30 @@ impl RouteTable {
                 }
             }
         }
+        let mut security = HashMap::new();
+        let mut rejected_security = HashSet::new();
+        for tenant in &verified.tenants {
+            let Some(policy) = &tenant.edge_security else {
+                continue;
+            };
+            match crate::edge_security::Compiled::new(policy) {
+                Ok(compiled) => {
+                    security.insert(tenant.tenant_id.clone(), Arc::new(compiled));
+                }
+                Err(err) => {
+                    rejected_security.insert(tenant.tenant_id.clone());
+                    tracing::error!(
+                        tenant = %tenant.tenant_id,
+                        error = %err,
+                        "refusing edge security policy with invalid CIDR"
+                    );
+                }
+            }
+        }
         Self {
             held_security: HashMap::new(),
-            security: verified
-                .tenants
-                .iter()
-                .filter_map(|t| {
-                    Some((
-                        t.tenant_id.clone(),
-                        Arc::new(crate::edge_security::Compiled::new(
-                            t.edge_security.as_ref()?,
-                        )),
-                    ))
-                })
-                .collect(),
+            security,
+            rejected_security,
             map: Arc::new(map),
             catch_all: (worker_count == 1)
                 .then_some(only_target)
@@ -408,9 +421,20 @@ impl RouteTable {
                 }
             }
         }
+        let mut security = next.security;
+        for team in &next.rejected_security {
+            if let Some(policy) = previous
+                .held_security
+                .get(team)
+                .or_else(|| previous.security.get(team))
+            {
+                security.insert(team.clone(), policy.clone());
+            }
+        }
         Self {
             held_security,
-            security: next.security,
+            security,
+            rejected_security: next.rejected_security,
             map: Arc::new(map),
             catch_all,
         }
@@ -538,8 +562,10 @@ mod tests {
             .tenant_id()
             .to_owned();
         let policy = serde_json::from_str(r#"{"lists":{},"rules":[]}"#).unwrap();
-        old.security
-            .insert(team, Arc::new(crate::edge_security::Compiled::new(&policy)));
+        old.security.insert(
+            team,
+            Arc::new(crate::edge_security::Compiled::new(&policy).unwrap()),
+        );
         for _ in 0..2 {
             old = RouteTable::publish_when_ready(&old, RouteTable::default(), |_| true);
             assert!(old
@@ -554,6 +580,36 @@ mod tests {
         assert!(ready
             .security_for(ready.lookup("api.example.com").unwrap())
             .is_none());
+    }
+
+    #[test]
+    fn edge_security_invalid_policy_is_not_silently_applied() {
+        let policy = |cidr: &str| {
+            serde_json::from_value(serde_json::json!({
+                "lists": {},
+                "rules": [{
+                    "id": "r", "action": "block", "resource": "", "port": "", "host": "",
+                    "rate": 1, "period": 60, "burst": 1, "simulate": false,
+                    "groups": [[{"field": "ip", "name": "", "op": "is", "value": cidr}]]
+                }]
+            }))
+            .unwrap()
+        };
+        let valid = policy("192.0.2.0/24");
+        let invalid = policy("192.0.2.5/24");
+        let mut desired = preview_desired();
+        desired.tenants[0].edge_security = Some(valid);
+        let previous = RouteTable::from_desired(&desired);
+        let applied = previous.security.get("t1").cloned().unwrap();
+
+        let mut desired = preview_desired();
+        desired.tenants[0].edge_security = Some(invalid);
+        let next = RouteTable::from_desired(&desired);
+        assert!(next
+            .security_for(next.lookup("api.example.com").unwrap())
+            .is_none());
+        let published = RouteTable::publish_when_ready(&previous, next, |_| false);
+        assert_eq!(published.security.get("t1"), Some(&applied));
     }
 
     fn preview_desired() -> ComputeDesired {
