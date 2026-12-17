@@ -1637,8 +1637,9 @@ pub struct LimitsConfig {
     #[serde(default = "default_rlimit_nofile")]
     pub rlimit_nofile: u64,
     /// `RLIMIT_NPROC` applied before exec. 0 inherits. On Linux this is
-    /// per real uid, so it is a per-tenant cap when `[isolation]` gives
-    /// every tenant its own uid. Default 4096.
+    /// per real uid, so it applies only when `[isolation]` gives every
+    /// tenant its own uid; in shared-uid mode it stays inherited.
+    /// Default 4096.
     #[serde(default = "default_rlimit_nproc")]
     pub rlimit_nproc: u64,
     /// `RLIMIT_FSIZE` in bytes applied before exec. 0 inherits.

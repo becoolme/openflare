@@ -36,9 +36,11 @@ pub struct ProcessIdentity {
 /// and hard limit are set to the requested value, capped at the hard
 /// limit the child already inherited: this code never raises a hard
 /// limit, so a container or parent supervisor can always impose a
-/// tighter ceiling. `RLIMIT_NPROC` is per real uid on Linux — with
-/// per-tenant uids it is a per-tenant cap; in shared-uid dev mode it
-/// necessarily accounts every process of that uid.
+/// tighter ceiling. `RLIMIT_NPROC` is per real uid on Linux, so it is
+/// applied only together with a per-tenant [`ProcessIdentity`]: in
+/// shared-uid mode the counter would include the host and every other
+/// tenant, turning a per-tenant cap into a cross-tenant starvation
+/// vector, so that axis stays inherited there.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ProcessRlimits {
     /// `RLIMIT_NOFILE` — maximum open file descriptor number + 1.
@@ -245,7 +247,12 @@ fn drop_privileges(
         if let Some(limit) = rlimits.max_open_files {
             set_capped_rlimit(libc::RLIMIT_NOFILE, limit)?;
         }
-        if let Some(limit) = rlimits.max_processes {
+        // RLIMIT_NPROC counts every process of the real uid. Without a
+        // per-tenant identity the child shares the host's uid, so the
+        // cap would be shared by the host and all tenants; leave it
+        // inherited there. Keep this after setuid: the kernel checks
+        // NPROC at execve against the limit in force when setuid ran.
+        if let (Some(limit), Some(_)) = (rlimits.max_processes, identity) {
             set_capped_rlimit(libc::RLIMIT_NPROC, limit)?;
         }
         if let Some(limit) = rlimits.max_file_size_bytes {

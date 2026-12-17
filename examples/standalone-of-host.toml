@@ -138,7 +138,7 @@ __OF_GEOIP_MMDB__
 # maxFds = 1024
 # Kernel-enforced before workerd exec (0 = inherit):
 # rlimitNofile = 4096
-# rlimitNproc = 4096
+# rlimitNproc = 4096        # per-tenant uid only; inherited in shared-uid mode
 # rlimitFsizeBytes = 4294967296
 # Optional Linux cgroup v2 placement; see platform-of-host.toml for the
 # delegated-root contract and the [limits.cgroup] fields.

@@ -1178,9 +1178,8 @@ mod launch_security_tests {
     }
 
     /// A fake workerd observes the exact configured rlimits in
-    /// `/proc/self/limits`. The shell uses builtins only after exec:
-    /// even the deliberately small RLIMIT_NPROC cannot make the probe
-    /// depend on the host uid's existing process count.
+    /// `/proc/self/limits`. The spec has no per-tenant identity, so the
+    /// per-uid RLIMIT_NPROC stays inherited from the launcher.
     #[cfg(target_os = "linux")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fake_workerd_reports_configured_rlimits() {
@@ -1222,7 +1221,12 @@ mod launch_security_tests {
             Some((64, 64)),
             "{body}"
         );
-        assert_eq!(proc_limit(&body, "Max processes"), Some((64, 64)), "{body}");
+        let inherited = std::fs::read_to_string("/proc/self/limits").expect("own limits");
+        assert_eq!(
+            proc_limit(&body, "Max processes"),
+            proc_limit(&inherited, "Max processes"),
+            "{body}"
+        );
         assert_eq!(
             proc_limit(&body, "Max file size"),
             Some((1024 * 1024, 1024 * 1024)),

@@ -1512,9 +1512,8 @@ echo 'No tests found!' >&2",
     }
 
     /// The preflight path applies the explicit rlimit policy it was
-    /// given. The probe uses shell builtins only, so the deliberately
-    /// small process limit does not make the test depend on how many
-    /// processes the shared development uid already owns.
+    /// given. Without a per-tenant identity the per-uid process limit
+    /// stays inherited, so the probe sees this test process's value.
     #[cfg(target_os = "linux")]
     #[test]
     fn check_child_reports_configured_rlimits() {
@@ -1561,9 +1560,10 @@ echo 'No tests found!' >&2",
             Some((128, 128)),
             "{probe}"
         );
+        let inherited = std::fs::read_to_string("/proc/self/limits").expect("own limits");
         assert_eq!(
             proc_limit(&probe, "Max processes"),
-            Some((64, 64)),
+            proc_limit(&inherited, "Max processes"),
             "{probe}"
         );
         assert_eq!(
