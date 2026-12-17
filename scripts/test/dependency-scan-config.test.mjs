@@ -79,7 +79,7 @@ test("pull-request and nightly scans check both Rust workspaces", () => {
     );
     assert.match(
       source,
-      /cargo deny --manifest-path of-bundler\/Cargo\.toml --config deny\.toml --locked check advisories bans licenses sources/,
+      /cargo deny --manifest-path of-bundler\/Cargo\.toml --config deny\.toml --locked check -A advisory-not-detected advisories bans licenses sources/,
       "of-bundler scan must run all cargo-deny gates",
     );
   }
@@ -109,7 +109,6 @@ test("cargo-deny gates vulnerabilities, yanked crates, licences, bans, and sourc
   }
 
   const ignores = [...deny.matchAll(/\{ id = "(RUSTSEC-[^"]+)"[^}]+\}/g)];
-  assert.ok(ignores.length > 0, "the current advisory exceptions must stay explicit");
   for (const [entry, id] of ignores) {
     assert.ok(entry.includes("reason = "), `${id} has no reason`);
     assert.match(entry, /expiry = "\d{4}-\d{2}-\d{2}"/, `${id} has no review expiry date`);

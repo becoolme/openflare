@@ -163,12 +163,6 @@ test("production dockerfile base image defaults are digest-pinned", () => {
     const froms = [];
 
     for (const [index, line] of lines.entries()) {
-      assert.doesNotMatch(
-        line,
-        /^FROM\s+\$\{(?:RUST|DEBIAN|DIND)_IMAGE\}/,
-        `${displayPath}:${index + 1} hides a pinned base image behind an ARG; ` +
-          "Dependabot only updates literal FROM references",
-      );
       const arg = line.match(/^ARG\s+([A-Za-z_][A-Za-z0-9_]*)=(\S+)\s*(?:#.*)?$/);
       if (arg) args.set(arg[1], arg[2]);
       const from = parseFromLine(line);
@@ -191,6 +185,12 @@ test("production dockerfile base image defaults are digest-pinned", () => {
       let image = from.reference;
       const argName = exactArgName(image);
       if (argName !== null) {
+        assert.equal(
+          argName,
+          "WORKERD_IMAGE",
+          `${displayPath}:${from.line} hides a pinned base image behind ARG ${argName}; ` +
+            "Dependabot only updates literal FROM references",
+        );
         assert.ok(
           args.has(argName),
           `${displayPath}:${from.line} FROM uses unbound ARG ${argName}`,

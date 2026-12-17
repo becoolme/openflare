@@ -14,13 +14,17 @@ all-features = true
 
 [advisories]
 db-urls = ["https://github.com/rustsec/advisory-db"]
-# Unmaintained crates do not fail the job: chrono comes in through the
-# arrow/datafusion tree and currently has no semver-compatible replacement.
-# Vulnerability and unsound advisories still fail unless explicitly ignored.
-unmaintained = "none"
+# Unmaintained advisories fail when they reach a crate the workspace depends
+# on directly. The current chrono exception is explicit below; vulnerability
+# and unsound advisories still fail unless explicitly ignored.
+unmaintained = "workspace"
 yanked = "deny"
 patched = "deny"
 ignore = [
+  # chrono 0.4 is a direct dependency across the runtime and also comes
+  # through arrow/datafusion. Replacing it with jiff or time is a dedicated
+  # migration, not a semver-compatible upgrade.
+  { id = "RUSTSEC-2026-0543", reason = "chrono is used directly across the runtime and through arrow/datafusion; replacement needs a dedicated jiff/time migration", expiry = "2027-03-17" },
   # curve25519-dalek 4.x via x25519-dalek 2 via age 0.11 (of-container-agent).
   # The fixed release is curve25519-dalek 5.1, which needs an age release on
   # x25519-dalek 3.
@@ -40,9 +44,6 @@ ignore = [
 # tree on arrow/parquet 56 next to the direct arrow/parquet 59 dependencies.
 # Reporting them here adds noise without changing that upstream constraint.
 multiple-versions = "allow"
-# Workspace path dependencies intentionally omit versions. They are resolved
-# and locked as workspace members, not as registry wildcard dependencies.
-wildcards = "allow"
 # Network-facing crates in this repository use rustls. Keep OpenSSL and the
 # platform native-tls stack out of the dependency graph unless a change
 # explicitly reconsiders that policy.

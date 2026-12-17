@@ -30,4 +30,4 @@ jobs:
       - name: Check Rust dependencies (root workspace)
         run: cargo deny --locked check advisories bans licenses sources
       - name: Check Rust dependencies (of-bundler)
-        run: cargo deny --manifest-path of-bundler/Cargo.toml --config deny.toml --locked check advisories bans licenses sources
+        run: cargo deny --manifest-path of-bundler/Cargo.toml --config deny.toml --locked check -A advisory-not-detected advisories bans licenses sources

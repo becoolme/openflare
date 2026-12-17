@@ -16,13 +16,15 @@ fn read(rel: &str) -> String {
 }
 
 fn dockerfile_stage_start(df: &str, stage: &str) -> usize {
-    let marker = format!(" AS {stage}\n");
-    let marker_pos = df
-        .find(&marker)
-        .unwrap_or_else(|| panic!("Dockerfile stage {stage} exists"));
-    df[..marker_pos]
-        .rfind("FROM ")
-        .unwrap_or_else(|| panic!("Dockerfile stage {stage} has a FROM line"))
+    let suffix = format!(" AS {stage}");
+    let mut offset = 0;
+    for line in df.split_inclusive('\n') {
+        if line.starts_with("FROM ") && line.trim_end().ends_with(&suffix) {
+            return offset;
+        }
+        offset += line.len();
+    }
+    panic!("Dockerfile stage {stage} exists")
 }
 
 #[test]
