@@ -45,7 +45,7 @@
     "of-host::clippy::useless_format": 1,
     "of-host::deprecated": 2,
     "of-host::unused_assignments": 1,
-    "of-host::unused_imports": 2,
+    "of-host::unused_imports": 1,
     "of-host::unused_variables": 1,
     "of-local::clippy::collapsible_if": 1,
     "of-local::clippy::derivable_impls": 1,
