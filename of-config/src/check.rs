@@ -651,6 +651,15 @@ fn run_check(
     if let Some(env) = &isolation.env {
         crate::isolation::apply_env(&mut cmd, env.iter().map(|(k, v)| (k, v)));
     }
+    // The child runs from the config's directory, so an inherited
+    // `PWD` names a different directory. workerd's kj filesystem layer
+    // logs a "PWD environment variable doesn't match current
+    // directory" record for that mismatch, which the verdict would
+    // reject as non-benign output. Drop it (after the allowlist is
+    // applied) so kj falls back to getcwd().
+    if config.parent().is_some() {
+        cmd.env_remove("PWD");
+    }
     #[cfg(unix)]
     crate::isolation::apply_pre_exec(&mut cmd, isolation.identity);
     let mut child = cmd
@@ -1441,6 +1450,46 @@ echo 'No tests found!' >&2",
                 .any(|l| l.starts_with("NoNewPrivs:") && l.trim_end().ends_with('1')),
             "{probe}"
         );
+    }
+
+    /// The check runs from the config's directory, so a `PWD` inherited
+    /// from the caller (or carried by the launch allowlist) would be
+    /// stale; newer workerd logs that mismatch, which the verdict
+    /// rejects. The child must not see `PWD` at all. The probe is an
+    /// awk script so no shell can rewrite `PWD` before it is read.
+    #[test]
+    fn check_child_does_not_inherit_stale_pwd() {
+        let dir = tmpdir("pwd");
+        let bin = dir.join("workerd");
+        write_executable_script(
+            &bin,
+            concat!(
+                "#!/usr/bin/awk -f\n",
+                "BEGIN {\n",
+                "  if (\"PWD\" in ENVIRON) { print \"PWD inherited: \" ENVIRON[\"PWD\"] > \"/dev/stderr\"; exit 2 }\n",
+                "  print \"No tests found!\" > \"/dev/stderr\"; exit 1\n",
+                "}\n",
+            ),
+            0o755,
+        );
+        let iso = CheckIsolation {
+            required: false,
+            identity: None,
+            env: Some(vec![
+                ("PATH".to_string(), "/usr/bin:/bin".to_string()),
+                ("PWD".to_string(), "/of-stale-pwd".to_string()),
+            ]),
+        };
+        check_workerd_loads_bounded(
+            &bin,
+            &cfg(&dir),
+            &[],
+            &[],
+            &[],
+            &iso,
+            Duration::from_secs(10),
+        )
+        .expect("stale PWD must not reach the check child");
     }
 
     /// Fail closed: an isolating host that supplies no tenant identity
