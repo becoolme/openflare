@@ -634,9 +634,10 @@ test("CI clippy job pins the toolchain and denies zero-count lints without denyi
   assert.ok(jobStart > 0, "clippy job not found");
   const jobEnd = workflow.indexOf("\n  # The repo never downloads workerd", jobStart);
   const job = workflow.slice(jobStart, jobEnd);
-  const toolchain = job.match(/toolchain:\s*["']?([^"'\s]+)["']?/);
+  const toolchain = job.match(/^\s+toolchain:\s*["']?([^"'\s]+)["']?/m);
   assert.ok(toolchain, "clippy job must pin an explicit toolchain version");
   assert.match(toolchain[1], /^\d+\.\d+\.\d+$/, "clippy toolchain must be a version, not a channel");
+  assert.match(job, /components:\s*clippy\b/, "clippy job must install the clippy component");
   const denied = [...job.matchAll(/-D (clippy::[a-z0-9_]+)/g)].map(
     (match) => match[1],
   );
