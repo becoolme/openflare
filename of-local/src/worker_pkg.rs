@@ -61,6 +61,8 @@ pub(crate) const ASSETS_ONLY_MAIN: &str = "_of_assets_only.mjs";
 pub(crate) const ASSETS_ONLY_SOURCE: &str =
     "export default { fetch() { return new Response(null, { status: 404 }) } }\n";
 
+pub(crate) mod bundle_files;
+
 use crate::module_path::{
     dot_file_path_allowed, dot_roots_for_main, under_dot_root, NEVER_SCANNED_DOT_DIRS,
 };
@@ -244,6 +246,9 @@ pub(crate) struct BundleToml {
     pub(crate) jsx_factory: Option<String>,
     #[serde(default)]
     pub(crate) jsx_fragment: Option<String>,
+    /// Wrangler module aliasing: exact specifier -> project-relative file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) alias: BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -261,6 +266,7 @@ impl Default for BundleToml {
             define: BTreeMap::new(),
             jsx_factory: None,
             jsx_fragment: None,
+            alias: BTreeMap::new(),
         }
     }
 }
@@ -1461,6 +1467,7 @@ fn gather_dir_with(
         _meta_source,
         crate::project_cfg::MetaSource::Wrangler(_)
     ));
+    crate::worker_pkg::bundle_files::ensure_alias_bundling(meta.bundle.as_ref())?;
     if bundle_on {
         files = gather_bundled(worker_dir, &mut meta, files, &mut skipped)?;
     }
@@ -1498,6 +1505,8 @@ fn gather_bundled(
         format!("{root}/")
     };
     let dot_roots = dot_roots(meta);
+    let alias =
+        crate::worker_pkg::bundle_files::resolve_bundle_aliases(worker_dir, &b.alias, &dot_roots)?;
     let rule_globs: Vec<String> = rules
         .iter()
         .flat_map(|(_, globs)| globs.iter().cloned())
@@ -1549,7 +1558,7 @@ fn gather_bundled(
                 .any(|f| f == "nodejs_compat"),
             compatibility_date: meta.compatibility_date.clone(),
             compatibility_flags: meta.compatibility_flags.clone(),
-            alias: BTreeMap::new(),
+            alias,
         },
     )?;
     let mut out = BTreeMap::new();
@@ -1567,7 +1576,9 @@ fn gather_bundled(
             Some(b) => b,
             // External resolved inside a scan-excluded tree
             // (`node_modules/`) — reject symlinks and paths escaping worker_dir.
-            None => read_confined_external(worker_dir, &rel, &dot_roots)?,
+            None => crate::worker_pkg::bundle_files::read_confined_external(
+                worker_dir, &rel, &dot_roots,
+            )?,
         };
         // Two different files emitted under the same specifier would
         // silently overwrite — fail closed instead.
@@ -1587,44 +1598,6 @@ fn gather_bundled(
     // `main`'s name).
     meta.modules.insert(main, "esModule".into());
     Ok(out)
-}
-
-/// Read an external module resolved inside `worker_dir` (e.g. `node_modules/`),
-/// refusing symlinks, hidden trees the module scan skips, and any path that
-/// escapes the canonicalized `worker_dir`. Both the lexical project-relative
-/// path and its canonical resolution are checked: a visible-looking
-/// `node_modules` path must not resolve through `.git` or `.of`.
-fn read_confined_external(
-    worker_dir: &Path,
-    rel: &str,
-    dot_roots: &[String],
-) -> Result<Vec<u8>, LocalError> {
-    if !dot_file_path_allowed(rel, dot_roots) {
-        return Err(LocalError::Worker("external module hidden"));
-    }
-    let root_canon =
-        std::fs::canonicalize(worker_dir).map_err(|_| LocalError::Worker("external module"))?;
-    let full = worker_dir.join(rel);
-    let meta =
-        std::fs::symlink_metadata(&full).map_err(|_| LocalError::Worker("external module"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(LocalError::Worker("external module symlink forbidden"));
-    }
-    let canon = std::fs::canonicalize(&full).map_err(|_| LocalError::Worker("external module"))?;
-    if !canon.starts_with(&root_canon) {
-        return Err(LocalError::Worker("external module escapes project root"));
-    }
-    let canon_rel = canon
-        .strip_prefix(&root_canon)
-        .map_err(|_| LocalError::Worker("external module escapes project root"))?
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().replace('\\', "/"))
-        .collect::<Vec<_>>()
-        .join("/");
-    if !dot_file_path_allowed(&canon_rel, dot_roots) {
-        return Err(LocalError::Worker("external module hidden"));
-    }
-    std::fs::read(&canon).map_err(|_| LocalError::Worker("external module"))
 }
 
 /// `flagship.json` cap — a standalone flag store stays small;
@@ -4598,6 +4571,7 @@ mod vectorize_tests {
 
 #[cfg(test)]
 mod dot_dir_scan_tests {
+    use super::bundle_files::read_confined_external;
     use super::*;
 
     fn meta_with_main(main: &str) -> WorkerToml {

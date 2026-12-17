@@ -228,7 +228,6 @@ const IGNORED_TOP_LEVEL: &[&str] = &[
     "send_metrics",
     "keep_vars",
     "build",
-    "alias",
     "tsconfig",
     // `preserve_file_names`/`upload_source_maps` are upload-detail
     // knobs: additional modules keep their project-relative names in
@@ -4035,6 +4034,7 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     "internal error — resolve environments before normalize",
                 ))
             }
+            "alias" => crate::worker_pkg::bundle_files::apply_alias(obj, &mut bundle)?,
             _ => {
                 if !IGNORED_TOP_LEVEL.contains(&key.as_str()) {
                     return Err(unsupported(key, None));

@@ -138,9 +138,16 @@ pub fn safe_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
+/// Classic age X25519 recipient (`age1…`). age 0.13 deprecates it in favour
+/// of post-quantum recipients; volume backups keep X25519 so operator keys and
+/// existing archives stay compatible. Moving to `age::pq` is a separate
+/// backup-format decision, so the deprecation is acknowledged here once.
+#[allow(deprecated)]
+pub type X25519Recipient = age::x25519::Recipient;
+
 /// x25519 age recipients only (`age1…`); anything else (ssh keys, plugins)
 /// is refused.
-pub fn parse_recipients(values: &[String]) -> Result<Vec<age::x25519::Recipient>, String> {
+pub fn parse_recipients(values: &[String]) -> Result<Vec<X25519Recipient>, String> {
     if values.is_empty() {
         return Err("no age recipients".into());
     }
@@ -150,7 +157,7 @@ pub fn parse_recipients(values: &[String]) -> Result<Vec<age::x25519::Recipient>
             if !value.starts_with("age1") {
                 return Err("recipient is not an age x25519 recipient".to_string());
             }
-            age::x25519::Recipient::from_str(value)
+            X25519Recipient::from_str(value)
                 .map_err(|_| "recipient is not a valid age x25519 recipient".to_string())
         })
         .collect()
@@ -266,7 +273,7 @@ impl<W: Write> Write for HashingWriter<W> {
 /// it only when the producer finished cleanly.
 pub fn encode_to_file(
     mut rx: tokio::sync::mpsc::Receiver<Vec<u8>>,
-    recipients: Vec<age::x25519::Recipient>,
+    recipients: Vec<X25519Recipient>,
     partial: &Path,
     free: FreeSpace,
 ) -> io::Result<(u64, String)> {
@@ -414,7 +421,7 @@ pub async fn archive<D: DockerApi>(
     docker: D,
     instance: String,
     mount_path: String,
-    recipients: Vec<age::x25519::Recipient>,
+    recipients: Vec<X25519Recipient>,
     dir: PathBuf,
     op_id: String,
     free: FreeSpace,
@@ -425,7 +432,7 @@ pub async fn archive<D: DockerApi>(
 pub async fn archive_with_helper<D: DockerApi>(
     mut docker: D,
     helper: HelperArchive,
-    recipients: Vec<age::x25519::Recipient>,
+    recipients: Vec<X25519Recipient>,
     dir: PathBuf,
     op_id: String,
     free: FreeSpace,
@@ -467,7 +474,7 @@ async fn archive_stream<D: DockerApi>(
     mut docker: D,
     instance: String,
     mount_path: String,
-    recipients: Vec<age::x25519::Recipient>,
+    recipients: Vec<X25519Recipient>,
     dir: PathBuf,
     op_id: String,
     free: FreeSpace,

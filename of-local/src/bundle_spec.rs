@@ -50,7 +50,8 @@ pub struct BundleOptsSpec {
     /// ends in `$`, otherwise a prefix match (rolldown/oxc
     /// `resolve.alias` semantics). Values are absolute file paths — the
     /// config sandbox uses this to swap `@cloudflare/config` for a
-    /// Workers-safe `./public` shim. Empty in every deploy path.
+    /// Workers-safe `./public` shim; wrangler module aliases are
+    /// likewise resolved to exact `$` keys at pack time.
     #[serde(default)]
     pub alias: BTreeMap<String, String>,
 }

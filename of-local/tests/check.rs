@@ -4,10 +4,10 @@
 //! wrangler custom build still runs first and may write files.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use of_local::check::check_worker;
-use of_local::worker_pkg::DeployOverrides;
+use of_local::worker_pkg::{gather_dir, DeployOverrides};
 
 fn worker(dir: &Path, toml: &str) {
     fs::create_dir_all(dir).unwrap();
@@ -233,4 +233,212 @@ fn check_runs_cell_validate_not_just_parse() {
     let e = check_worker(&dir, &DeployOverrides::default()).unwrap_err();
     assert!(!e.to_string().is_empty());
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn copy_module_alias_fixture() -> tempfile::TempDir {
+    fn copy_tree(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for entry in fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let target = to.join(entry.file_name());
+            if entry.file_type().unwrap().is_dir() {
+                copy_tree(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).unwrap();
+            }
+        }
+    }
+    let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/module-alias");
+    let dir = tempfile::tempdir().unwrap();
+    copy_tree(&source, dir.path());
+    dir
+}
+
+fn write_alias_config(dir: &Path, main: &str, alias: Option<&str>, no_bundle: bool) {
+    let mut fields = vec![
+        "\"name\": \"alias-check\"".to_string(),
+        format!("\"main\": \"{main}\""),
+        "\"compatibility_date\": \"2025-01-01\"".to_string(),
+    ];
+    if no_bundle {
+        fields.push("\"no_bundle\": true".to_string());
+    }
+    if let Some(alias) = alias {
+        fields.push(format!("\"alias\": {alias}"));
+    }
+    fs::write(
+        dir.join("wrangler.json"),
+        format!("{{\n  {}\n}}\n", fields.join(",\n  ")),
+    )
+    .unwrap();
+}
+
+#[test]
+fn module_alias_replaces_direct_and_transitive_imports() {
+    // Both the original dependency and the replacement file exist in
+    // the fixture; the alias must select the replacement for a direct
+    // import and for an import reached through a local module.
+    for (entry, alias_target) in [
+        ("src/direct.js", "./replacement.js"),
+        ("src/transitive.js", "./replacement"),
+    ] {
+        let dir = copy_module_alias_fixture();
+        let alias = format!("{{\"demo-lib\": \"{alias_target}\"}}");
+        write_alias_config(dir.path(), entry, Some(&alias), false);
+        let aliased = gather_dir(dir.path()).unwrap();
+        let aliased_source = std::str::from_utf8(aliased.files.get(entry).unwrap()).unwrap();
+        assert!(
+            aliased_source.contains("alias-replacement"),
+            "{entry}: {aliased_source}"
+        );
+        assert!(
+            !aliased_source.contains("demo-original"),
+            "{entry}: {aliased_source}"
+        );
+        let aliased_report = check_worker(dir.path(), &DeployOverrides::default()).unwrap();
+        let deploy = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+            .args(["deploy", "--root", "/nonexistent-of-root", "--dry-run"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(
+            deploy.status.success(),
+            "of deploy --dry-run failed: {}",
+            String::from_utf8_lossy(&deploy.stderr)
+        );
+        let summary: serde_json::Value = serde_json::from_slice(&deploy.stdout).unwrap();
+        assert_eq!(
+            summary["bundleDigest"], aliased_report.bundle_digest,
+            "{entry}: deploy dry-run must bundle the alias replacement"
+        );
+
+        // Without `alias` the same project still bundles the original
+        // dependency byte-for-byte on the unchanged code path.
+        write_alias_config(dir.path(), entry, None, false);
+        let baseline = gather_dir(dir.path()).unwrap();
+        let baseline_source = std::str::from_utf8(baseline.files.get(entry).unwrap()).unwrap();
+        assert!(
+            baseline_source.contains("demo-original"),
+            "{entry}: {baseline_source}"
+        );
+        assert!(
+            !baseline_source.contains("alias-replacement"),
+            "{entry}: {baseline_source}"
+        );
+        let baseline_report = check_worker(dir.path(), &DeployOverrides::default()).unwrap();
+        assert_ne!(
+            aliased_report.bundle_digest, baseline_report.bundle_digest,
+            "{entry}: alias must change the emitted bundle"
+        );
+    }
+}
+
+#[test]
+fn module_alias_invalid_targets_are_field_specific() {
+    let dir = copy_module_alias_fixture();
+    write_alias_config(
+        dir.path(),
+        "src/direct.js",
+        Some("{\"demo-lib\": \"./missing.js\"}"),
+        false,
+    );
+    let missing = check_worker(dir.path(), &DeployOverrides::default())
+        .unwrap_err()
+        .to_string();
+    assert!(missing.contains("OF_CONFIG_INVALID"), "{missing}");
+    assert!(missing.contains("alias.demo-lib"), "{missing}");
+
+    write_alias_config(
+        dir.path(),
+        "src/direct.js",
+        Some("{\"demo-lib\": \"../outside.js\"}"),
+        false,
+    );
+    let escape = check_worker(dir.path(), &DeployOverrides::default())
+        .unwrap_err()
+        .to_string();
+    assert!(escape.contains("OF_CONFIG_INVALID"), "{escape}");
+    assert!(escape.contains("alias.demo-lib"), "{escape}");
+
+    write_alias_config(
+        dir.path(),
+        "src/direct.js",
+        Some("{\"demo-lib\": \"./replacement.js\"}"),
+        true,
+    );
+    let disabled = check_worker(dir.path(), &DeployOverrides::default())
+        .unwrap_err()
+        .to_string();
+    assert!(disabled.contains("OF_CONFIG_INVALID"), "{disabled}");
+    assert!(disabled.contains("no_bundle"), "{disabled}");
+    assert!(disabled.contains("alias"), "{disabled}");
+
+    write_alias_config(
+        dir.path(),
+        "src/direct.js",
+        Some("{\"demo-lib\": \"./.git/config\"}"),
+        false,
+    );
+    let hidden = check_worker(dir.path(), &DeployOverrides::default())
+        .unwrap_err()
+        .to_string();
+    assert!(hidden.contains("alias.demo-lib"), "{hidden}");
+    assert!(hidden.contains("hidden"), "{hidden}");
+}
+
+#[cfg(unix)]
+#[test]
+fn module_alias_rejects_symlink_targets() {
+    let dir = copy_module_alias_fixture();
+    let outside = tempfile::tempdir().unwrap();
+    let secret = outside.path().join("secret.js");
+    fs::write(&secret, "export default 'outside';\n").unwrap();
+    let link = dir.path().join("node_modules/alias-link.js");
+    std::os::unix::fs::symlink(&secret, &link).unwrap();
+    write_alias_config(
+        dir.path(),
+        "src/direct.js",
+        Some("{\"demo-lib\": \"./node_modules/alias-link.js\"}"),
+        false,
+    );
+    let err = check_worker(dir.path(), &DeployOverrides::default())
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("alias.demo-lib"), "{err}");
+    assert!(err.contains("symlink"), "{err}");
+}
+
+#[test]
+fn check_json_alias_diagnostic_has_code_and_field() {
+    let dir = copy_module_alias_fixture();
+    write_alias_config(
+        dir.path(),
+        "src/direct.js",
+        Some("{\"demo-lib\": \"./missing.js\"}"),
+        false,
+    );
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_of"))
+        .args(["check", "--json"])
+        .arg(dir.path())
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let error: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("structured error on stderr");
+    assert_eq!(error["error"]["code"], "OF_CONFIG_INVALID", "{error}");
+    assert_eq!(
+        error["error"]["details"]["field"], "alias.demo-lib",
+        "{error}"
+    );
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("missing.js")),
+        "{error}"
+    );
 }
