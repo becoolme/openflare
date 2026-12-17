@@ -210,7 +210,6 @@ fn remove_leaf_if_empty_with(
 #[cfg(target_os = "linux")]
 mod imp {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
 
     /// Shared cgroup root plus the leaf registry. The cleaner is one
@@ -221,7 +220,7 @@ mod imp {
         root: PathBuf,
         limits: TenantCgroupLimits,
         leaves: Mutex<BTreeSet<PathBuf>>,
-        cleaner_started: AtomicBool,
+        cleaner_started: Mutex<bool>,
     }
 
     impl std::fmt::Debug for CgroupRuntime {
@@ -251,7 +250,7 @@ mod imp {
                 root: root.to_path_buf(),
                 limits,
                 leaves: Mutex::new(BTreeSet::new()),
-                cleaner_started: AtomicBool::new(false),
+                cleaner_started: Mutex::new(false),
             });
             runtime.reap_stale_leaves();
             Ok(runtime)
@@ -371,18 +370,24 @@ mod imp {
         }
 
         fn start_cleaner(self: &Arc<Self>) {
-            if !self.cleaner_started.swap(true, Ordering::SeqCst) {
-                // A launch future may be dropped outside the runtime
-                // (or while it is shutting down). Keep the leaf
-                // registered for the next runtime-backed registration
-                // instead of panicking in `Drop`.
-                let Ok(handle) = tokio::runtime::Handle::try_current() else {
-                    self.cleaner_started.store(false, Ordering::SeqCst);
-                    return;
-                };
-                let runtime = Arc::clone(self);
-                handle.spawn(cleaner_loop(runtime));
+            let mut started = self
+                .cleaner_started
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            if *started {
+                return;
             }
+            // A launch future may be dropped outside the runtime (or
+            // while it is shutting down). Keep the leaf registered for
+            // the next runtime-backed registration instead of
+            // panicking in `Drop`.
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            *started = true;
+            drop(started);
+            let runtime = Arc::clone(self);
+            handle.spawn(cleaner_loop(runtime));
         }
 
         fn unregister_leaf(&self, path: &Path) {

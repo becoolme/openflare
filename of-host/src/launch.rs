@@ -1159,6 +1159,7 @@ mod launch_security_tests {
              while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$out\"; done < /proc/self/limits\n\
              printf '%s\\n' '--cgroup--' >> \"$out\"\n\
              while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$out\"; done < /proc/self/cgroup\n\
+             printf '%s\\n' '--done--' >> \"$out\"\n\
              IFS= read -r _ <&3\n",
         );
     }
@@ -1167,7 +1168,7 @@ mod launch_security_tests {
     async fn wait_probe_output(path: &Path) -> String {
         for _ in 0..200 {
             if let Ok(body) = std::fs::read_to_string(path) {
-                if body.contains("--cgroup--") {
+                if body.contains("--done--") {
                     return body;
                 }
             }
