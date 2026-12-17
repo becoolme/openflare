@@ -1959,6 +1959,132 @@
     "code": "OF_CONFIG_INVALID",
     "field": "browser"
    }
+  },
+  {
+   "name": "placement smart hint is accepted and dropped",
+   "files": {
+    "wrangler.toml": "name = \"svc\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2025-01-01\"\n\n[placement]\nmode = \"smart\"\n"
+   },
+   "expect": {
+    "ok": true,
+    "source": "wrangler.toml",
+    "config": {
+     "schemaVersion": 1,
+     "name": "svc",
+     "main": "src/index.ts",
+     "compatibilityDate": "2025-01-01"
+    }
+   }
+  },
+  {
+   "name": "containers strict default declaration normalized",
+   "files": {
+    "wrangler.toml": "name = \"svc\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2026-04-01\"\n\n[durable_objects]\nbindings = [{ name = \"CONTAINER_ACTOR\", class_name = \"ContainerActor\" }]\n\n[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"ContainerActor\"]\n\n[[containers]]\nclass_name = \"ContainerActor\"\nimage = \"registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\ninstance_type = \"dev\"\nmax_instances = 1\n"
+   },
+   "expect": {
+    "ok": true,
+    "source": "wrangler.toml",
+    "config": {
+     "schemaVersion": 1,
+     "name": "svc",
+     "main": "src/index.ts",
+     "compatibilityDate": "2026-04-01",
+     "durableObjectBindings": [
+      {
+       "name": "CONTAINER_ACTOR",
+       "className": "ContainerActor"
+      }
+     ],
+     "durableObjectMigrations": [
+      {
+       "tag": "v1",
+       "newSqliteClasses": [
+        "ContainerActor"
+       ]
+      }
+     ],
+     "containers": [
+      {
+       "className": "ContainerActor",
+       "image": "registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+       "maxInstances": 1,
+       "instanceType": "dev"
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "containers durable_object named images normalized",
+   "files": {
+    "wrangler.toml": "name = \"svc\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2026-04-01\"\n\n[durable_objects]\nbindings = [{ name = \"CONTAINER_ACTOR\", class_name = \"ContainerActor\" }]\n\n[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"ContainerActor\"]\n\n[[containers]]\nclass_name = \"ContainerActor\"\nscheduling_policy = \"durable_object\"\n\n[containers.images]\nweb = { image = \"registry.example/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\" }\n"
+   },
+   "expect": {
+    "ok": true,
+    "source": "wrangler.toml",
+    "config": {
+     "schemaVersion": 1,
+     "name": "svc",
+     "main": "src/index.ts",
+     "compatibilityDate": "2026-04-01",
+     "durableObjectBindings": [
+      {
+       "name": "CONTAINER_ACTOR",
+       "className": "ContainerActor"
+      }
+     ],
+     "durableObjectMigrations": [
+      {
+       "tag": "v1",
+       "newSqliteClasses": [
+        "ContainerActor"
+       ]
+      }
+     ],
+     "containers": [
+      {
+       "className": "ContainerActor",
+       "schedulingPolicy": "durable_object",
+       "images": {
+        "web": "registry.example/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+       }
+      }
+     ]
+    }
+   }
+  },
+  {
+   "name": "containers rollout key rejected",
+   "files": {
+    "wrangler.toml": "name = \"svc\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2026-04-01\"\n\n[durable_objects]\nbindings = [{ name = \"CONTAINER_ACTOR\", class_name = \"ContainerActor\" }]\n\n[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"ContainerActor\"]\n\n[[containers]]\nclass_name = \"ContainerActor\"\nimage = \"registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nrollout = { step_percentage = 25 }\n"
+   },
+   "expect": {
+    "ok": false,
+    "code": "OF_CONFIG_UNSUPPORTED_FIELD",
+    "field": "containers[0].rollout"
+   }
+  },
+  {
+   "name": "containers image_build_context rejected",
+   "files": {
+    "wrangler.toml": "name = \"svc\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2026-04-01\"\n\n[durable_objects]\nbindings = [{ name = \"CONTAINER_ACTOR\", class_name = \"ContainerActor\" }]\n\n[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"ContainerActor\"]\n\n[[containers]]\nclass_name = \"ContainerActor\"\nimage = \"registry.example/nginx@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nimage_build_context = \".\"\n"
+   },
+   "expect": {
+    "ok": false,
+    "code": "OF_CONFIG_UNSUPPORTED_FIELD",
+    "field": "containers[0].image_build_context"
+   }
+  },
+  {
+   "name": "containers nested image dockerfile rejected",
+   "files": {
+    "wrangler.toml": "name = \"svc\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2026-04-01\"\n\n[durable_objects]\nbindings = [{ name = \"CONTAINER_ACTOR\", class_name = \"ContainerActor\" }]\n\n[[migrations]]\ntag = \"v1\"\nnew_sqlite_classes = [\"ContainerActor\"]\n\n[[containers]]\nclass_name = \"ContainerActor\"\nscheduling_policy = \"durable_object\"\n\n[containers.images]\nweb = { dockerfile = \"Dockerfile\" }\n"
+   },
+   "expect": {
+    "ok": false,
+    "code": "OF_CONFIG_UNSUPPORTED_FIELD",
+    "field": "containers[0].images.web.dockerfile"
+   }
   }
  ]
 }
