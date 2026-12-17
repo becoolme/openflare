@@ -1296,6 +1296,25 @@ fn destructive_commands_require_explicit_confirmation() {
         );
     }
 
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "kv".into(),
+            "namespace".into(),
+            "rm".into(),
+            "n".into(),
+            "--profile".into(),
+            "missing".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("is destructive; pass --yes"),
+        "an alias of a destructive command bypassed confirmation: {}",
+        text(&out.stderr)
+    );
+
     let bypass: Vec<Vec<String>> = vec![
         vec![
             "delete".into(),

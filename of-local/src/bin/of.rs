@@ -976,7 +976,8 @@ fn has_option(args: &[String], name: &str) -> bool {
 /// answers an interactive prompt. Non-TTY stdin and `--json` never imply
 /// consent. A read-only `--dry-run` of prune/time-travel stays allowed.
 fn confirm_destructive(args: &[String]) -> Result<(), String> {
-    let Some(command) = of_local::cli_catalog::destructive_command(args) else {
+    let normalized = normalize_cli_args(args);
+    let Some(command) = of_local::cli_catalog::destructive_command(&normalized) else {
         if has_option(args, "--yes")
             && args
                 .first()
