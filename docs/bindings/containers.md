@@ -32,10 +32,13 @@ it.
 
 Every container declaration must satisfy all of these packaging rules:
 
-- `class_name` names a class declared in `new_sqlite_classes` for the same
-  worker. `new_classes` does not qualify.
-- The same class has a direct same-worker Durable Object binding. A binding
-  through `script_name` is not accepted for containers.
+- `class_name` names a same-worker SQLite Durable Object class in the
+  migration-derived class set. On the first deploy that introduces the class,
+  declare it through `new_sqlite_classes` as shown; `new_classes` does not
+  qualify.
+- The same class has a Durable Object binding that resolves to the same
+  worker. A binding that resolves to another worker through `script_name` is
+  not accepted for containers.
 - The worker uses isolated container PID-namespace semantics:
   `compatibility_date` `2026-04-01` or newer, or the
   `containers_pid_namespace` compatibility flag. The
@@ -50,8 +53,9 @@ With the default scheduling policy (`scheduling_policy` omitted or
 - `image` is required and must be digest-pinned.
 - `instance_type` is optional. Named values are `lite`, `dev`, `basic`,
   `standard`, and `standard-1` through `standard-4`; a table with `vcpu`,
-  `memory_mib`, and `disk_mb` is also accepted inside the platform bounds
-  (0.0625-4 vCPU, 256-12288 MiB memory, 2000-20000 MB disk).
+  `memory_mib`, and `disk_mb` is also accepted at micro-vCPU granularity
+  inside the platform bounds (0.0625-4 vCPU, 256-12288 MiB memory,
+  2000-20000 MB disk).
 - `max_instances` is an optional integer in `0..=1024`; the pack default is
   20.
 - Named `[containers.images]` entries are not valid for this policy.
@@ -67,9 +71,10 @@ scheduling_policy = "durable_object"
 web = { image = "registry.example/web@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" }
 ```
 
-Named images must be digest-pinned. This policy does not accept the top-level
-`image`, static `instance_type`, or `max_instances`; runtime-selected instance
-sizing is not implemented.
+Named images must be digest-pinned. At most 100 names are accepted; each
+non-empty name is capped at 128 bytes and cannot contain control characters.
+This policy does not accept the top-level `image`, static `instance_type`, or
+`max_instances`; runtime-selected instance sizing is not implemented.
 
 ## Where it runs
 

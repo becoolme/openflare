@@ -162,17 +162,22 @@ for (const line of readme.split("\n")) {
     fail("docs/bindings/README.md", `unsupported row still contains containers or placement: ${line}`);
   }
 }
-const containersPage = readFileSync(join(bindingsDir, "containers.md"), "utf8");
-for (const needle of [
-  "minimum declaration accepted by the standalone packaging path",
-  "compatibility_date = \"2026-04-01\"",
-  "new_sqlite_classes",
-  "image_build_context",
-  "rollout",
-  "of check` performs offline packaging",
-]) {
-  if (!containersPage.includes(needle)) {
-    fail("docs/bindings/containers.md", `missing container documentation text: ${needle}`);
+const containersPath = join(bindingsDir, "containers.md");
+if (!existsSync(containersPath)) {
+  fail("docs/bindings/containers.md", "missing containers binding page");
+} else {
+  const containersPage = readFileSync(containersPath, "utf8");
+  for (const needle of [
+    "minimum declaration accepted by the standalone packaging path",
+    "compatibility_date = \"2026-04-01\"",
+    "new_sqlite_classes",
+    "image_build_context",
+    "rollout",
+    "of check` performs offline packaging",
+  ]) {
+    if (!containersPage.includes(needle)) {
+      fail("docs/bindings/containers.md", `missing container documentation text: ${needle}`);
+    }
   }
 }
 const vectorFile = JSON.parse(readFileSync(join(root, "shared/of-project-config-vectors.json"), "utf8"));

@@ -4151,10 +4151,10 @@ fn normalize_limits(value: &Value) -> Result<Value, ProjectConfigError> {
 /// wins); `host` registers an extra hostname for the session and must
 /// satisfy the same hostname rule a desired-state route does, so a
 /// bad value fails here instead of at publish. Keys that declare dev
-/// behavior the standalone does not implement — `upstream_protocol`,
-/// `inspector_*`, `remote`/`experimental_remote`, `enable_containers`,
-/// `container_engine`, `generate_types` — fail closed; `local_protocol`
-/// is a no-op only when `http` (the sole mode of dev serves).
+/// behavior the standalone does not implement — non-http `upstream_protocol`,
+/// `inspector_*` and `remote`/`experimental_remote` — fail closed.
+/// `enable_containers`, `container_engine` and `generate_types` are accepted
+/// as no-ops; `local_protocol` is a no-op only when `http` (the sole dev mode).
 pub(crate) fn parse_dev_table(
     value: &Value,
 ) -> Result<crate::worker_pkg::DevToml, ProjectConfigError> {

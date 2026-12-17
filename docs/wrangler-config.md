@@ -314,7 +314,7 @@ signed worker-version input. "Partial" means the documented strict subset.
 | `tail_consumers` | supported — see [Tail Workers](bindings/tail-workers.md); `service` table or legacy string entries; distinct same-tenant already-deployed consumers, deduped, max 16; empty list valid | `project_cfg.rs:1352` |
 | `streaming_tail_consumers` | supported — Streaming Tail Workers; per-entry key `service` only; same same-tenant resolution as `tail_consumers`, rendered as workerd `streamingTails` designators so the consumer's `tailStream()` receives the event stream; one channel per consumer | `project_cfg.rs` `streaming_tail_consumers` |
 | `limits` | supported — see [Per-worker quotas](quotas.md); `cpu_ms` (1..300000) and `subrequests` (0..10000); other keys rejected | `project_cfg.rs:1393` |
-| `dev` | supported (dev-only) — `ip` (loopback only; `localhost` normalizes to `127.0.0.1`, `::1` binds as `[::1]:port`), `port` (1..65535), `host` (extra route hostname registered for the session via `DeployOverrides.hostnames`; must satisfy the route hostname rule), `local_protocol = "http"` no-op. The deploy-facing projection accepts and drops the table, so dev-only keys never fail `of deploy`; `of dev` validates strictly at session start (`parse_dev_table`) where `inspector_*`, `upstream_protocol`, `remote`/`experimental_remote`, `enable_containers`, `container_engine`, `generate_types` are rejected | `project_cfg.rs` `parse_dev_table`, `dev.rs` `DevPorts::alloc` |
+| `dev` | supported (dev-only) — `ip` (loopback only; `localhost` normalizes to `127.0.0.1`, `::1` binds as `[::1]:port`), `port` (1..65535), `host` (extra route hostname registered for the session via `DeployOverrides.hostnames`; must satisfy the route hostname rule), `local_protocol = "http"` no-op. The deploy-facing projection accepts and drops the table, so dev-only keys never fail `of deploy`; `of dev` validates strictly at session start (`parse_dev_table`) where `inspector_*`, `remote`/`experimental_remote` and unknown keys are rejected, `upstream_protocol` must be `http`, and `enable_containers`, `container_engine` and `generate_types` are accepted as no-ops | `project_cfg.rs` `parse_dev_table`, `dev.rs` `DevPorts::alloc` |
 | `env` | supported — environment blocks resolved before normalization | `project_cfg.rs:1349`, env resolution earlier in the file |
 | `rules` | supported — ordered `{ type, globs, fallthrough? }` module-typing rules (wrangler `Rule` shape, `additionalProperties: false`). Types: `ESModule`, `CommonJS`, `CompiledWasm`, `Text`, `Data`; `PythonModule`/`PythonRequirement` fail closed (no Python runtime). At pack time every gathered file under the rule root evaluates rules in order — user rules first, then the wrangler built-ins (`Text: **/*.txt,html,sql`, `Data: **/*.bin`, `CompiledWasm: **/*.wasm[?module]`), then the extension fallback; a matched non-`fallthrough` rule prunes every LATER rule of the same type (wrangler `parseRules`). The entrypoint is never retyped by a rule | `project_cfg.rs` `normalize_module_rules`; `worker_pkg.rs` `effective_module_rules` |
 | `base_dir` | supported — the directory rule globs evaluate against (wrangler `moduleRoot`; default = the `main` directory). Files outside the root are not rule candidates and keep extension-fallback typing. Must be a clean relative dir inside the project (no absolute/traversal/`\\`/`:`) | `project_cfg.rs` `validate_base_dir`; `worker_pkg.rs` `module_root` |
@@ -324,6 +324,31 @@ signed worker-version input. "Partial" means the documented strict subset.
 | `keep_names` | supported — forwarded to the bundler (default `true`, like wrangler) | `bundle.rs` |
 | `define` | supported — `{ IDENT: "<js expression>" }` identifier replacement at bundle time; values are code snippets, never secrets | `project_cfg.rs`; `bundle.rs` |
 | `jsx_factory`, `jsx_fragment` | supported — classic JSX pragma forwarded to the transform (wrangler/esbuild semantics; without them the transform keeps automatic-runtime JSX) | `bundle.rs` |
+
+### Nested keys with runtime or deploy effects
+
+These nested keys are accepted because they change the normalized binding,
+route, or deploy input. They are not unapplied hints:
+
+- `kv_namespaces[].id` — carried as the local namespace identifier.
+- `d1_databases[].database_id`, `.database_name` — carried as user-side
+  identifiers; server-side ids remain server-derived.
+- `services[].entrypoint` — becomes the `{ service, entrypoint }` table
+  form of `[bindings.service]`; the name is validated at pack
+  (`worker_pkg.rs`; see [Service bindings](bindings/service-bindings.md)).
+- `services[].props` — becomes the `{ service, props }` table form
+  (or joins `entrypoint`); must be a JSON object of at most 8 KiB and is
+  rendered into the signed workerd service designator as `ctx.props`.
+- `routes[].custom_domain` — merges into the worker's wire `hostnames`
+  (standalone: same as `of hostnames add`). Standalone has no DNS/TLS
+  pipeline: the operator must point the domain at the of-host listener
+  and terminate TLS in front (Caddy/nginx) or serve plain HTTP — same
+  responsibility CF assigns to a zone it does not manage. Control-plane
+  deploy additionally preserves the route provenance in process: custom
+  domains and native `hostnames` are auto-claimable, while plain pattern
+  routes must name an already attached `VERIFIED` hostname unless the same
+  hostname is also claimable. The remote/standalone wire remains the
+  historical merged `hostnames` shape.
 
 ### Containers
 
@@ -385,8 +410,10 @@ the rest of validation or packing finishes. In particular, `of check`
 can execute project code and write project files even though it does
 not publish a deployment. Treat a custom build exactly like running the
 project's build script yourself; do not run these commands on untrusted
-checkouts. A failing command fails the CLI command. Vite-plugin
-projects take precedence and do not use this hook.
+checkouts. `--config-sandbox=worker` evaluates executable configuration
+files in a sandbox; it does not sandbox this shell command. A failing
+command fails the CLI command. Vite-plugin projects take precedence and do
+not use this hook.
 
 The orchestration hook is read directly from those static files. A `build`
 table produced only by `cloudflare.config.*` or `wrangler.config.*` is
@@ -421,33 +448,15 @@ Ignored metadata and transport fields:
 `cwd`, `config`, `$schema`, `configPath`, `userConfigPath`,
 `topLevelName`, `definedEnvironments`.
 
-Also type-checked then dropped inside supported blocks:
+Also accepted and then dropped inside supported blocks:
 
-- `hyperdrive[].id` — accepted, never used as an identity
-  (`project_cfg.rs:641`).
+- `hyperdrive[].id` — accepted, never used as an identity.
 - `hyperdrive[].localConnectionString`, `hyperdrive[].remote` —
   dev-only keys, dropped by normalization.
-- `kv_namespaces[].id`, `.preview_id`, `.remote` — `id` becomes the
-  local namespace identifier; `preview_id`/`remote` are dropped.
+- `kv_namespaces[].preview_id`, `.remote` — dropped.
 - `d1_databases[].preview_database_id`, `.remote` — dropped.
 - `analytics_engine_datasets[].remote` — accepted metadata; remote
   semantics unimplemented, dropped.
-- `services[].entrypoint` — becomes the `{ service, entrypoint }` table
-  form of `[bindings.service]`; the name is validated at pack
-  (`worker_pkg.rs`; see [Service bindings](bindings/service-bindings.md)).
-- `services[].props` — becomes the `{ service, props }` table form
-  (or joins `entrypoint`); must be a JSON object of at most 8 KiB and is
-  rendered into the signed workerd service designator as `ctx.props`.
-- `routes[].custom_domain` — merges into the worker's wire `hostnames`
-  (standalone: same as `of hostnames add`). Standalone has no DNS/TLS
-  pipeline: the operator must point the domain at the of-host listener
-  and terminate TLS in front (Caddy/nginx) or serve plain HTTP — same
-  responsibility CF assigns to a zone it does not manage. Control-plane
-  deploy additionally preserves the route provenance in process: custom
-  domains and native `hostnames` are auto-claimable, while plain pattern
-  routes must name an already attached `VERIFIED` hostname unless the same
-  hostname is also claimable. The remote/standalone wire remains the
-  historical merged `hostnames` shape.
 
 ## Rejected / unsupported fields
 
@@ -484,7 +493,9 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
   normalized runtime settings, accepted-but-unapplied hints, and
   unsupported fields. Documented that `[build] command` can execute
   during `of check`, that `placement` is an unapplied hint, and the
-  strict digest-pinned `[[containers]]` packaging subset.
+  strict digest-pinned `[[containers]]` packaging subset. Also corrected
+  nested-key and dev-table classifications that were lumped into the wrong
+  dropped/rejected buckets.
 - 2026-12-16: `--config-sandbox=worker` now evaluates `wrangler.config.ts`
   / `.js` in the workerd sandbox instead of rejecting it; Node mode emits a
   stderr warning naming the executable config file before evaluation, and
