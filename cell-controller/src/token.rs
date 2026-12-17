@@ -8,6 +8,7 @@
 //! discards the last good token: secret rotation is often a symlink swap, so
 //! a transiently missing target must not break the data plane.
 
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -106,6 +107,44 @@ fn fingerprint(metadata: &std::fs::Metadata) -> TokenFileFingerprint {
     }
 }
 
+const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+
+fn validate_token_file_metadata(
+    path: &std::path::Path,
+    metadata: &std::fs::Metadata,
+) -> Result<(), String> {
+    if !metadata.is_file() {
+        return Err(format!(
+            "token file {} is not a regular file",
+            path.display()
+        ));
+    }
+    if metadata.len() > MAX_TOKEN_FILE_BYTES {
+        return Err(format!(
+            "token file {} exceeds {MAX_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+fn read_token_bounded(path: &std::path::Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| format!("open token file {}: {e}", path.display()))?;
+    let mut raw = String::new();
+    (&mut file)
+        .take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("read token file {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        return Err(format!(
+            "token file {} exceeds {MAX_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        ));
+    }
+    Ok(raw)
+}
+
 fn validate_token(token: &str) -> Result<(), String> {
     if token.is_empty() {
         return Err("token is empty".to_string());
@@ -126,14 +165,15 @@ fn validate_token(token: &str) -> Result<(), String> {
 /// caller keeps the last good token instead of trusting a mixed read.
 fn read_token_stable(path: &std::path::Path) -> Result<(String, TokenFileFingerprint), String> {
     for _ in 0..3 {
-        let before = std::fs::metadata(path)
-            .map(|metadata| fingerprint(&metadata))
+        let before_metadata = std::fs::metadata(path)
             .map_err(|e| format!("stat token file {}: {e}", path.display()))?;
-        let raw = std::fs::read_to_string(path)
-            .map_err(|e| format!("read token file {}: {e}", path.display()))?;
-        let after = std::fs::metadata(path)
-            .map(|metadata| fingerprint(&metadata))
+        validate_token_file_metadata(path, &before_metadata)?;
+        let before = fingerprint(&before_metadata);
+        let raw = read_token_bounded(path)?;
+        let after_metadata = std::fs::metadata(path)
             .map_err(|e| format!("stat token file {}: {e}", path.display()))?;
+        validate_token_file_metadata(path, &after_metadata)?;
+        let after = fingerprint(&after_metadata);
         if before == after {
             let token = raw.trim().to_string();
             validate_token(&token)
@@ -300,6 +340,21 @@ mod tests {
     }
 
     #[test]
+    fn file_provider_keeps_last_good_token_for_an_invalid_rewrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("token");
+        std::fs::write(&path, "good-token").unwrap();
+        let provider = FileTokenProvider::open(&path).unwrap();
+
+        rewrite_atomic(&path, "bad\ntoken");
+        assert_eq!(provider.token(), "good-token");
+        assert_eq!(provider.token(), "good-token");
+
+        rewrite_atomic(&path, "next-token");
+        assert_eq!(provider.token(), "next-token");
+    }
+
+    #[test]
     fn provider_debug_never_contains_the_token() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("token");
@@ -315,6 +370,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("missing");
         assert!(FileTokenProvider::open(&missing).is_err());
+
+        let oversized = dir.path().join("oversized");
+        std::fs::write(&oversized, "a".repeat(4097)).unwrap();
+        assert!(FileTokenProvider::open(&oversized).is_err());
+
+        #[cfg(unix)]
+        assert!(FileTokenProvider::open("/dev/null").is_err());
 
         for (name, contents) in [
             ("empty", ""),
