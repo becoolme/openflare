@@ -84,6 +84,14 @@ test("rejects a missing or wrong release link", async () => {
   );
 });
 
+test("rejects a non-UTF-8 changelog without a traceback", async () => {
+  await assert.rejects(runCheck("of-v0.1.22", Buffer.from([0xff])), (error) => {
+    assert.match(error.stderr, /not valid UTF-8/);
+    assert.doesNotMatch(error.stderr, /Traceback/);
+    return true;
+  });
+});
+
 test("rejects malformed release tags", async () => {
   for (const tag of ["v0.1.22", "of-v", "../of-v0.1.22", "of-v0.1.22\nref"]) {
     await rejection(tag, changelog(), /invalid release tag/);

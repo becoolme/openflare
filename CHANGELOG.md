@@ -3,6 +3,8 @@
 All notable changes to the OpenFlare runtime and the `of` CLI are documented
 in this file. Entries are concise release summaries, not exhaustive
 per-pull-request lists; every version links to its full GitHub release.
+The `of-v0.1.0` tag has no published GitHub release, so 0.1.1 is the
+first release listed here.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
@@ -15,7 +17,7 @@ or minor releases and are called out explicitly.
 
 ### Added
 
-- Defined the staged container volume restore protocol used by control-plane
+- Defined the staged container volume restore protocol for control-plane
   restore operations.
 
 ### Security
@@ -130,8 +132,9 @@ or minor releases and are called out explicitly.
 - **Breaking:** renamed the runtime crates, binaries, images, environment
   variables, headers, error codes, configuration files, database objects,
   metrics, state directory and data-identity strings from the old `vrt`
-  spelling to `of`. There is no compatibility fallback, and existing data
-  written under the old identities is not readable by this release.
+  spelling to `of`. There is no compatibility fallback or automatic
+  migration, and existing data written under the old identities is not
+  readable by this release.
 - Extended Vite project orchestration from `of dev` to `of check`,
   `of build` and `of deploy`.
 

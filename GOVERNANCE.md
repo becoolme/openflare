@@ -40,9 +40,9 @@ governs the runtime, CLI, cell components, contracts and documentation in
 
 - Contributor changes land through a pull request. Required CI checks must
   pass before merge; a maintainer may not bypass a failing security or
-  correctness gate without documenting why. A direct maintainer push, when
-  used, is limited to a small correction and does not waive review or
-  required checks for substantive work.
+  correctness gate without documenting why. A direct maintainer push is an
+  exceptional owner decision for a small correction; it is not the
+  contributor path and does not set a precedent for bypassing review.
 - Pull requests normally merge through the merge queue. Do not update a
   branch merely to catch up with `main`; update it to resolve a conflict or
   to pick up a change the pull request needs.
@@ -75,7 +75,8 @@ governs the runtime, CLI, cell components, contracts and documentation in
   version, its user-visible changes and any migration notes. The release
   workflow checks that the newest release entry matches the release tag before
   it starts the build matrix, so a tag cannot silently omit the changelog.
-- Every release passes the conformance gate before artifacts are built. An
+- Every release evaluates the conformance gate before artifacts are built.
+  A green exact or recent conformance run is required unless an
   operator-approved override is recorded in the release manifest and notes.
 - Release notes describe installation, verification and conformance evidence.
   User-visible changes, upgrade steps and known limitations belong in the

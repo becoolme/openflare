@@ -35,6 +35,8 @@ def main():
         text = path.read_text(encoding="utf-8")
     except OSError as exc:
         fail(f"cannot read {path}: {exc}")
+    except UnicodeDecodeError as exc:
+        fail(f"{path} is not valid UTF-8: {exc}")
 
     first_release = None
     for line in text.splitlines():
