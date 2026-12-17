@@ -45,7 +45,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Semaphore;
 
-use crate::execset::{CellOp, CellOpAck, truncate_utf16};
+use crate::execset::{truncate_utf16, CellOp, CellOpAck};
 
 pub const VOLUME_RESTORE_KIND: &str = "CONTAINER_VOLUME_RESTORE";
 
@@ -1225,15 +1225,13 @@ mod tests {
         assert!(RunnerRequest::from_payload(&prepare, &op, None, 1_767_225_600_000).is_err());
         let apply = payload("apply");
         RunnerRequest::from_payload(&apply, &op, None, 1_767_225_600_000).unwrap();
-        assert!(
-            RunnerRequest::from_payload(
-                &apply,
-                &op,
-                Some("op_restore_01.tar.zst.age".into()),
-                1_767_225_600_000,
-            )
-            .is_err()
-        );
+        assert!(RunnerRequest::from_payload(
+            &apply,
+            &op,
+            Some("op_restore_01.tar.zst.age".into()),
+            1_767_225_600_000,
+        )
+        .is_err());
     }
 
     async fn start_plane_and_object(object: Vec<u8>) -> String {

@@ -4744,7 +4744,9 @@ mod dot_dir_scan_tests {
         // Bundled externals from a pnpm install arrive as the resolver's
         // real path inside node_modules/.pnpm.
         let proj = tempfile::tempdir().unwrap();
-        let pkg = proj.path().join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
+        let pkg = proj
+            .path()
+            .join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
         std::fs::create_dir_all(pkg.join(".of")).unwrap();
         std::fs::write(pkg.join("x.wasm"), b"wasm").unwrap();
         std::fs::write(pkg.join(".of/x.wasm"), b"hidden").unwrap();

@@ -173,8 +173,7 @@ fn wait_ready(proc: &mut WorkerProc, ports: &[u16]) -> ListenWait {
             return ListenWait::Exited;
         }
         if ports.iter().all(|port| {
-            log_listening(&log, *port)
-                && std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok()
+            log_listening(&log, *port) && std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok()
         }) {
             return ListenWait::Ready;
         }
@@ -460,7 +459,10 @@ async fn real_workerd_cron_facade_and_trigger() {
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
     let RenderedProc {
-        proc, ingress, cron, ..
+        proc,
+        ingress,
+        cron,
+        ..
     } = spawn_rendered(&bin, &dir, true);
 
     // Ingress healthy.
@@ -611,7 +613,10 @@ async fn real_workerd_manual_cron_trigger_on_zero_cron_worker() {
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
     let RenderedProc {
-        proc, ingress, cron, ..
+        proc,
+        ingress,
+        cron,
+        ..
     } = spawn_rendered(&bin, &dir, false);
     let (st, body) = http(ingress["wok"], "/");
     assert_eq!(

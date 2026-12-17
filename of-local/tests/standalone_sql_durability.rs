@@ -13,11 +13,7 @@ fn fake_workerd(root: &Path) -> PathBuf {
         "fake-workerd-{}",
         root.file_name().unwrap().to_string_lossy()
     ));
-    write_executable::write_executable_script(
-        &fake,
-        "#!/bin/sh\necho 'workerd 2026.1.0'\n",
-        0o755,
-    );
+    write_executable::write_executable_script(&fake, "#!/bin/sh\necho 'workerd 2026.1.0'\n", 0o755);
     fake
 }
 

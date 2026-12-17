@@ -396,7 +396,7 @@ async fn boot_twin(bin: &str, tag: &str) -> TwinBoot {
     let live_config = gen_dir.join("config.live.capnp");
     of_securefs::atomic_write(&live_config, twin_text.as_bytes(), 0o600).unwrap();
     let spec = unix_spec(bin, &gen_dir, &sock_dir, &live_config, &tenant_dir);
-    let launched = ProcessWorkerdLauncher
+    let launched = ProcessWorkerdLauncher::default()
         .launch(&spec)
         .await
         .expect("warm workerd launches");

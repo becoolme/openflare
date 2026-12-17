@@ -18,7 +18,11 @@ fn inputs(v: Value) -> Map<String, Value> {
 #[test]
 fn parse_run_extracts_model_and_inputs() {
     let body = json!({"inputs": {"messages": []}, "options": {}});
-    let run = parse_run("@cf/meta/llama-3.1-8b-instruct", body.to_string().as_bytes()).unwrap();
+    let run = parse_run(
+        "@cf/meta/llama-3.1-8b-instruct",
+        body.to_string().as_bytes(),
+    )
+    .unwrap();
     assert_eq!(run.model, "@cf/meta/llama-3.1-8b-instruct");
     assert!(run.inputs.contains_key("messages"));
 }
@@ -46,7 +50,10 @@ fn parse_run_rejects_missing_model_and_bad_body() {
 #[test]
 fn detect_task_chat_and_embeddings() {
     assert_eq!(
-        detect_task(&inputs(json!({"messages": [{"role": "user", "content": "hi"}]}))).unwrap(),
+        detect_task(&inputs(
+            json!({"messages": [{"role": "user", "content": "hi"}]})
+        ))
+        .unwrap(),
         AiTask::Chat
     );
     assert_eq!(
@@ -110,12 +117,8 @@ fn chat_payload_passes_knobs_and_injects_model() {
 
 #[test]
 fn chat_payload_stream_injects_usage_once() {
-    let (payload, stream) = build_chat_payload(
-        &inputs(json!({"messages": [], "stream": true})),
-        "m",
-        true,
-    )
-    .unwrap();
+    let (payload, stream) =
+        build_chat_payload(&inputs(json!({"messages": [], "stream": true})), "m", true).unwrap();
     assert!(stream);
     assert_eq!(payload["stream_options"], json!({"include_usage": true}));
 
@@ -129,12 +132,8 @@ fn chat_payload_stream_injects_usage_once() {
     assert_eq!(payload["stream_options"], json!({"x": 1}));
 
     // include_usage disabled → nothing injected
-    let (payload, _) = build_chat_payload(
-        &inputs(json!({"messages": [], "stream": true})),
-        "m",
-        false,
-    )
-    .unwrap();
+    let (payload, _) =
+        build_chat_payload(&inputs(json!({"messages": [], "stream": true})), "m", false).unwrap();
     assert!(!payload.contains_key("stream_options"));
 }
 
@@ -181,7 +180,8 @@ fn chat_json_translates_response_and_usage() {
 
 #[test]
 fn chat_json_passes_tool_calls_verbatim() {
-    let calls = json!([{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
+    let calls =
+        json!([{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]);
     let upstream = json!({
         "choices": [{"message": {"role": "assistant", "content": null, "tool_calls": calls}}],
     });
@@ -230,12 +230,12 @@ fn embeddings_json_rejects_ragged_or_malformed() {
 #[test]
 fn sse_data_translates_content_deltas() {
     let mut out = Vec::new();
-    let done = translate_sse_data(
-        r#"{"choices":[{"delta":{"content":"hel"}}]}"#,
-        &mut out,
-    );
+    let done = translate_sse_data(r#"{"choices":[{"delta":{"content":"hel"}}]}"#, &mut out);
     assert!(!done);
-    assert_eq!(String::from_utf8(out).unwrap(), "data: {\"response\":\"hel\"}\n\n");
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "data: {\"response\":\"hel\"}\n\n"
+    );
 }
 
 #[test]
@@ -300,10 +300,8 @@ async fn sse_translate_stream_end_to_end() {
         "llo\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
         ": keepalive\n\ndata: [DONE]\n\n",
     ];
-    let chunks: std::collections::VecDeque<Result<bytes::Bytes, AiStreamError>> = raw
-        .into_iter()
-        .map(|s| Ok(bytes::Bytes::from(s)))
-        .collect();
+    let chunks: std::collections::VecDeque<Result<bytes::Bytes, AiStreamError>> =
+        raw.into_iter().map(|s| Ok(bytes::Bytes::from(s))).collect();
     let upstream: ByteStream = Box::pin(VecStream { chunks });
     let mut out = sse_translate(upstream, Duration::from_secs(5));
     let mut collected = Vec::new();
@@ -311,8 +309,14 @@ async fn sse_translate_stream_end_to_end() {
         collected.extend_from_slice(&item.unwrap());
     }
     let text = String::from_utf8(collected).unwrap();
-    assert!(text.contains("data: {\"response\":\"hello\"}\n\n"), "{text}");
-    assert!(text.contains("data: {\"response\":\" world\"}\n\n"), "{text}");
+    assert!(
+        text.contains("data: {\"response\":\"hello\"}\n\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("data: {\"response\":\" world\"}\n\n"),
+        "{text}"
+    );
     assert!(text.contains(": keepalive\n"), "{text}");
     assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
 }

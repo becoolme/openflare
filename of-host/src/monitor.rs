@@ -219,6 +219,7 @@ mod tests {
         let limits = ResourceLimits {
             max_rss_bytes: Some(1),
             max_fds: Some(1),
+            rlimits: Default::default(),
             runaway: None,
         };
         // All-unknown sample — a sampler failure is not a violation.

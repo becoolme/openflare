@@ -12,11 +12,11 @@
 //! claim attempt, dead-letter moves a row out of the backlog into the audit
 //! count, and restart preserves committed state.
 
+use of_sql::engine::EngineRegistry;
+use of_sql::queue::{IncomingMsg, QueueBackend, QueueError, QueueId, SqliteQueueBackend};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use of_sql::engine::EngineRegistry;
-use of_sql::queue::{IncomingMsg, QueueBackend, QueueError, QueueId, SqliteQueueBackend};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]

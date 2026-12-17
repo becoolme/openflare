@@ -16,3 +16,9 @@ the pinned toolchain only in a dedicated change that also regenerates the
 baseline with `node scripts/check-clippy-ratchet.mjs --write <clippy-json>`.
 Regenerate the baseline in the same change after reducing counts as well: a
 count that shrank below a stale baseline fails the check until it is refreshed.
+
+CI enforces Rust formatting with `cargo fmt --all -- --check` in the lint job.
+Run `cargo fmt` before pushing. Keep formatting-only changes free of semantic
+changes. Pull requests land as squash commits, so record a formatting-only
+change in `.git-blame-ignore-revs` after it reaches `main`, using the main
+commit, not the pull request branch commit.

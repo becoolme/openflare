@@ -2302,7 +2302,7 @@ pub struct DoSnapCtx {
 impl Default for SupervisorDeps {
     fn default() -> Self {
         Self {
-            launcher: Arc::new(crate::launch::ProcessWorkerdLauncher),
+            launcher: Arc::new(crate::launch::ProcessWorkerdLauncher::default()),
             probe_factory: Arc::new(|| Box::new(JsonLineControlParser::new())),
             sampler: Arc::new(crate::monitor::OsSampler),
             assembler: None,
@@ -3399,7 +3399,10 @@ impl Actor {
     /// DO dir (empty when the tenant dir is unknown or unreadable).
     fn worker_class_dirs(&self, worker_id: &str) -> Vec<String> {
         if !crate::wf_delete::is_single_component(worker_id) {
-            tracing::warn!(worker = worker_id, "refusing class scan for a non-component worker id");
+            tracing::warn!(
+                worker = worker_id,
+                "refusing class scan for a non-component worker id"
+            );
             return Vec::new();
         }
         let Some(dir) = &self.do_tenant_dir else {
@@ -10111,6 +10114,7 @@ fn preflight_isolation(
     of_config::check::CheckIsolation {
         required,
         identity: spec.isolation,
+        rlimits: spec.limits.rlimits,
         env: Some(
             spec.base_env
                 .iter()
@@ -11967,7 +11971,10 @@ mod tests {
     use of_objstore::ObjectStore as _;
 
     mod write_executable {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-support/write_executable.rs"
+        ));
     }
     use write_executable::write_executable_script;
 
@@ -16654,7 +16661,10 @@ mod tests {
         };
         let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
         host.converge(&desired, &asm);
-        assert!(root.exists(), "the tenant dir survives a `..` worker tombstone");
+        assert!(
+            root.exists(),
+            "the tenant dir survives a `..` worker tombstone"
+        );
         assert!(
             root.join("w1").join(&key).join("sqlite.db").exists(),
             "the worker data survives a `..` worker tombstone"
