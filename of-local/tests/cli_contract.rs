@@ -7,92 +7,9 @@ use std::process::{Command, Output, Stdio};
 
 use of_local::{InitParams, OfLocal};
 
-fn of() -> &'static str {
-    env!("CARGO_BIN_EXE_of")
-}
+mod cli_support;
 
-struct Sandbox {
-    dir: tempfile::TempDir,
-}
-
-impl Sandbox {
-    fn new() -> Self {
-        Self {
-            dir: tempfile::tempdir().expect("tempdir"),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.dir.path()
-    }
-
-    fn config_home(&self) -> PathBuf {
-        self.path().join("config")
-    }
-
-    fn worker(&self, name: &str, main: &str, main_body: &str) -> PathBuf {
-        let dir = self.path().join(name);
-        std::fs::create_dir_all(&dir).expect("worker dir");
-        std::fs::write(
-            dir.join("of.toml"),
-            format!(
-                "name = \"{name}\"\nmainModule = \"{main}\"\ncompatibilityDate = \"2024-09-25\"\n"
-            ),
-        )
-        .expect("of.toml");
-        if !main_body.is_empty() {
-            std::fs::write(dir.join(main), main_body).expect("main module");
-        }
-        dir
-    }
-}
-
-fn run(args: &[String], envs: &[(&str, &Path)]) -> Output {
-    let mut command = Command::new(of());
-    command.args(args).stdin(Stdio::null());
-    command.env(
-        "OF_CONFIG_HOME",
-        envs.first().map(|(_, p)| *p).unwrap_or(Path::new("")),
-    );
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    command.output().expect("run of")
-}
-
-fn run_with_config(sandbox: &Sandbox, args: &[String], stdin: &[u8]) -> Output {
-    use std::io::Write;
-    let mut child = Command::new(of())
-        .args(args)
-        .env("OF_CONFIG_HOME", sandbox.config_home())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn of");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(stdin)
-        .expect("write stdin");
-    child.wait_with_output().expect("wait of")
-}
-
-fn run_with_isolated_plane_env(sandbox: &Sandbox, args: &[String]) -> Output {
-    Command::new(of())
-        .args(args)
-        .env("OF_CONFIG_HOME", sandbox.config_home())
-        .env_remove("OF_PROFILE")
-        .env_remove("OF_PLANE_URL")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run of")
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
+use cli_support::*;
 
 fn catalog_json(sandbox: &Sandbox) -> serde_json::Value {
     let out = run(
@@ -452,195 +369,6 @@ fn catalog_is_hidden_from_user_help() {
         assert!(out.status.success());
         assert!(!text(&out.stdout).contains("__catalog"));
     }
-}
-
-#[test]
-fn subcommand_typos_name_the_token_and_suggest_corrections() {
-    let cases: &[(&[&str], &str, &str)] = &[
-        (
-            &["kv", "namspace", "list"],
-            "unknown kv subcommand 'namspace' \u{2014} did you mean 'namespace'?",
-            "valid kv subcommands: namespace, key, bulk",
-        ),
-        (
-            &["r2", "buckt", "list"],
-            "unknown r2 subcommand 'buckt' \u{2014} did you mean 'bucket'?",
-            "valid r2 subcommands: bucket, object",
-        ),
-        (
-            &["d1", "migratios", "list", "cli-db"],
-            "unknown d1 subcommand 'migratios' \u{2014} did you mean 'migrations'?",
-            "valid d1 subcommands: list, create, delete, query, execute, migrations, promote, time-travel, promotions, stats, info, export, import",
-        ),
-        (
-            &["d1", "migrations", "appl", "cli-db"],
-            "unknown d1 migrations subcommand 'appl' \u{2014} did you mean 'apply'?",
-            "valid d1 migrations subcommands: list, status, apply, create",
-        ),
-        (
-            &["queues", "sed", "queue", "body"],
-            "unknown queues subcommand 'sed' \u{2014} did you mean 'send'?",
-            "valid queues subcommands: consumer, pull, ack, list, create, delete, update, send, stats",
-        ),
-        (
-            &["queues", "consumer", "htp", "add", "queue"],
-            "unknown queues consumer subcommand 'htp' \u{2014} did you mean 'http'?",
-            "valid queues consumer subcommands: http",
-        ),
-        (
-            &["vectorize", "lst"],
-            "unknown vectorize subcommand 'lst' \u{2014} did you mean 'list'?",
-            "valid vectorize subcommands: list, create, delete",
-        ),
-        (
-            &["hyperdrive", "lst"],
-            "unknown hyperdrive subcommand 'lst' \u{2014} did you mean 'list'?",
-            "valid hyperdrive subcommands: list, create, get, delete, credential",
-        ),
-        (
-            &["pg", "lst"],
-            "unknown pg subcommand 'lst' \u{2014} did you mean 'list'?",
-            "valid pg subcommands: list, create, get, update, delete, credential",
-        ),
-        (
-            &["k2", "crete", "stream"],
-            "unknown k2 subcommand 'crete' \u{2014} did you mean 'create'?",
-            "valid k2 subcommands: list, create, get, delete, subscribe, subscriptions, unsubscribe, consume, ack, nack, extend, config, configure",
-        ),
-        (
-            &["containers", "creat", "web"],
-            "unknown containers subcommand 'creat' \u{2014} did you mean 'create'?",
-            "valid containers subcommands: list, info, templates, build-env, create, delete, restart, rollback, deployments, logs, builds, source",
-        ),
-        (
-            &["containers", "build-env", "lst", "web"],
-            "unknown containers build-env subcommand 'lst' \u{2014} did you mean 'list'?",
-            "valid containers build-env subcommands: list, set, delete",
-        ),
-        (
-            &["containers", "source", "shw", "web"],
-            "unknown containers source subcommand 'shw' \u{2014} did you mean 'show'?",
-            "valid containers source subcommands: show, connect, disconnect",
-        ),
-        (
-            &["containers", "builds", "log", "web", "build-id"],
-            "unknown containers builds subcommand 'log' \u{2014} did you mean 'logs'?",
-            "valid containers builds subcommands: logs",
-        ),
-        (
-            &["durable-objects", "stts", "MyClass"],
-            "unknown durable-objects subcommand 'stts' \u{2014} did you mean 'stats'?",
-            "valid durable-objects subcommands: list, transfer, rename, delete, stats, instances",
-        ),
-        (
-            &["workflows", "lst", "--worker", "worker"],
-            "unknown workflows subcommand 'lst' \u{2014} did you mean 'list'?",
-            "valid workflows subcommands: list, upsert, delete, stats, instances",
-        ),
-        (
-            &["secrets-store", "lst"],
-            "unknown secrets-store subcommand 'lst' \u{2014} did you mean 'list'?",
-            "valid secrets-store subcommands: list, put, delete, publish",
-        ),
-        (
-            &["flagship", "lst"],
-            "unknown flagship subcommand 'lst' \u{2014} did you mean 'list'?",
-            "valid flagship subcommands: list, get, put, delete, publish",
-        ),
-        (
-            &["versions", "lst", "--worker", "worker"],
-            "unknown versions subcommand 'lst' \u{2014} did you mean 'list'?",
-            "valid versions subcommands: list",
-        ),
-        (
-            &["hostnames", "ad", "example.com", "--worker", "worker"],
-            "unknown hostnames subcommand 'ad' \u{2014} did you mean 'add'?",
-            "valid hostnames subcommands: add, rm, ls",
-        ),
-        (
-            &["secret", "pt", "--worker", "worker", "KEY"],
-            "unknown secret subcommand 'pt' \u{2014} did you mean 'put'?",
-            "valid secret subcommands: put, rm, ls, bulk",
-        ),
-        (
-            &["analytics", "qery", "dataset"],
-            "unknown analytics subcommand 'qery' \u{2014} did you mean 'query'?",
-            "valid analytics subcommands: query",
-        ),
-        (
-            &["artifact", "verfy", "artifact-dir"],
-            "unknown artifact subcommand 'verfy' \u{2014} did you mean 'verify'?",
-            "valid artifact subcommands: verify",
-        ),
-    ];
-    for (parts, error, alternatives) in cases {
-        let args = parts
-            .iter()
-            .map(|part| part.to_string())
-            .collect::<Vec<_>>();
-        let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
-        assert!(
-            !out.status.success(),
-            "of {} unexpectedly succeeded",
-            parts.join(" ")
-        );
-        let stderr = text(&out.stderr);
-        assert!(
-            stderr.contains(error),
-            "of {} stderr:\n{stderr}",
-            parts.join(" ")
-        );
-        assert!(
-            stderr.contains(alternatives),
-            "of {} stderr:\n{stderr}",
-            parts.join(" ")
-        );
-    }
-}
-
-#[test]
-fn unknown_options_are_not_misreported_as_subcommand_typos() {
-    let args = ["kv", "--wat", "namespace", "list"]
-        .iter()
-        .map(|part| part.to_string())
-        .collect::<Vec<_>>();
-    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
-    assert!(!out.status.success());
-    let stderr = text(&out.stderr);
-    assert!(stderr.contains("unknown kv option '--wat'"), "{stderr}");
-    assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
-
-    let args = ["kv", "--json=true", "namspace", "list"]
-        .iter()
-        .map(|part| part.to_string())
-        .collect::<Vec<_>>();
-    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
-    assert!(!out.status.success());
-    let stderr = text(&out.stderr);
-    assert!(stderr.contains("--json does not take a value"), "{stderr}");
-    assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
-
-    let args = ["kv", "--profile", "--json", "namspace", "list"]
-        .iter()
-        .map(|part| part.to_string())
-        .collect::<Vec<_>>();
-    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
-    assert!(!out.status.success());
-    let stderr = text(&out.stderr);
-    assert!(stderr.contains("--profile requires a value"), "{stderr}");
-    assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
-
-    let args = ["kv", "--profile", "default", "namspace", "list"]
-        .iter()
-        .map(|part| part.to_string())
-        .collect::<Vec<_>>();
-    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
-    assert!(!out.status.success());
-    let stderr = text(&out.stderr);
-    assert!(
-        stderr.contains("unknown kv subcommand 'namspace'"),
-        "{stderr}"
-    );
 }
 
 #[test]
@@ -1594,8 +1322,7 @@ fn destructive_commands_require_explicit_confirmation() {
             "{command} does not advertise --yes"
         );
 
-        let mut args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
-        args.extend(["--profile".into(), "missing".into()]);
+        let args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
         let out = run_with_config(&sandbox, &args, b"");
         assert!(
             !out.status.success(),
@@ -1607,6 +1334,25 @@ fn destructive_commands_require_explicit_confirmation() {
             "`of {command}` did not fail with a --yes hint: {stderr}"
         );
     }
+
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "kv".into(),
+            "namespace".into(),
+            "rm".into(),
+            "n".into(),
+            "--profile".into(),
+            "missing".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("is destructive; pass --yes"),
+        "an alias of a destructive command bypassed confirmation: {}",
+        text(&out.stderr)
+    );
 
     let bypass: Vec<Vec<String>> = vec![
         vec![
@@ -1703,6 +1449,25 @@ fn destructive_commands_require_explicit_confirmation() {
     );
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("--yes only applies to destructive commands"));
+
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "secret".into(),
+            "rm".into(),
+            "--root".into(),
+            sandbox.path().join("missing-root").display().to_string(),
+            "--".into(),
+            "--yes".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("is destructive; pass --yes"),
+        "a --yes operand after `--` must not confirm deletion: {}",
+        text(&out.stderr)
+    );
 }
 
 /// Minimal plane stand-in: answers every request with 503 and records the

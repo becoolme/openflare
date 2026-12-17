@@ -51,7 +51,7 @@ jobs:
     steps:
       # This job only reads workflow runs, so actions stay pinned to full
       # commit SHAs to match the rest of the release workflow.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.1"
@@ -80,7 +80,7 @@ jobs:
     outputs:
       tag: ${{ steps.inputs.outputs.tag }}
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Validate release coordinates
         id: inputs
         env:
@@ -162,7 +162,7 @@ jobs:
       # action it runs is pinned to a full commit SHA instead of a mutable
       # tag: a retagged action could otherwise alter the release. Bump each
       # SHA and the ref comment together.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           targets: ${{ matrix.target }}
@@ -488,7 +488,7 @@ jobs:
       # gh resolves the repo via .git — without checkout every gh
       # call fails "not a git repository". The checkout also supplies the
       # pinned supply-chain installer scripts from the exact release commit.
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.1"

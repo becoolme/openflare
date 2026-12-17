@@ -33,6 +33,12 @@ pub struct CommandSpec {
     pub path: Vec<String>,
     pub flags: Vec<FlagSpec>,
     pub destructive: bool,
+    /// Maximum positional arguments after the command path, derived from the
+    /// usage line. `None` means the command accepts an unbounded number (a
+    /// `[key...]` style operand). This is internal: it drives strict argument
+    /// validation but is not part of the published catalog JSON.
+    #[serde(skip)]
+    pub max_positionals: Option<usize>,
     /// Why this command does not accept `--json`. Absent when it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub json_exemption: Option<String>,
@@ -44,6 +50,25 @@ pub struct Catalog {
     pub schema_version: u32,
     pub commands: Vec<CommandSpec>,
 }
+
+/// Control-plane worker commands that resolve their target through
+/// `plane_worker_name`, which accepts `--name <name>` as an alias of
+/// `--worker <name>` (matching the `of deploy --name` spelling). The banner
+/// documents only `--worker`, so the catalog adds the alias explicitly.
+const WORKER_NAME_ALIAS: &[&str] = &[
+    "delete",
+    "hostnames add",
+    "hostnames ls",
+    "hostnames rm",
+    "logs",
+    "rollback",
+    "secret bulk",
+    "secret ls",
+    "secret put",
+    "secret rm",
+    "status",
+    "versions list",
+];
 
 /// Commands that destroy or overwrite durable state. They require `--yes`
 /// outside an interactive terminal, and `--json` never counts as consent.
@@ -241,10 +266,39 @@ pub fn parse(usage: &str) -> Catalog {
                 default: None,
             });
         }
+        if WORKER_NAME_ALIAS.contains(&command.command.as_str())
+            && command.flags.iter().any(|flag| flag.name == "--worker")
+            && !command.flags.iter().any(|flag| flag.name == "--name")
+        {
+            command.flags.push(FlagSpec {
+                name: "--name".to_string(),
+                takes_value: true,
+                enum_values: Vec::new(),
+                default: None,
+            });
+        }
         for flag in &mut command.flags {
             flag.default = default_for(&command.command, &flag.name).map(str::to_string);
         }
         command.flags.sort_by(|a, b| a.name.cmp(&b.name));
+        match command.command.as_str() {
+            // `promote` also accepts the legacy positional worker form
+            // (`promote <worker> <version>`), which the usage line documents
+            // only through `--worker`.
+            "promote" => command.max_positionals = Some(2),
+            // The usage line spells both target forms in one group
+            // (`<key> --bucket ... | <bucket>/<key>`), so the automatic count
+            // sees two placeholders where one operand is valid.
+            "r2 object head" | "r2 object get" => command.max_positionals = Some(1),
+            "r2 object put" => command.max_positionals = Some(2),
+            "r2 object delete" => command.max_positionals = None,
+            // The banner groups `list|create <name>` and
+            // `add|rm|ls ... <hostname>` on one line, so the automatic count
+            // applies the other actions' operand to these read-only ones.
+            "r2 bucket list" => command.max_positionals = Some(0),
+            "hostnames ls" => command.max_positionals = Some(1),
+            _ => {}
+        }
         let has_json = command.flags.iter().any(|flag| flag.name == "--json");
         command.json_exemption = if has_json {
             None
@@ -365,11 +419,15 @@ fn logical_lines(usage: &str) -> Vec<String> {
             continue;
         };
         let trimmed = raw.trim();
-        if trimmed.is_empty() || trimmed.starts_with('(') {
+        if trimmed.is_empty() || (trimmed.starts_with('(') && !trimmed.starts_with("(or: of ")) {
             continue;
         }
         let start = raw.trim_start();
-        if start.starts_with('[') || start.starts_with("--") || start.starts_with('<') {
+        if start.starts_with('[')
+            || start.starts_with("--")
+            || start.starts_with('<')
+            || start.starts_with("(or: of ")
+        {
             line.push(' ');
             line.push_str(trimmed);
         } else {
@@ -390,23 +448,24 @@ fn push_logical(out: &mut Vec<String>, line: &str) {
     while let Some(index) = rest.find("(or: of ") {
         let inner = &rest[index + "(or: ".len()..];
         let end = inner.find(')').unwrap_or(inner.len());
-        let command = strip_note(&inner[..end]);
+        let command = strip_note(inner[..end].trim_start_matches("of "));
         if !command.is_empty() {
             out.push(expand_value_alias(command));
         }
         rest = &inner[end..];
     }
-    let command = strip_note(line);
+    let main = line.split("(or: of ").next().unwrap_or(line);
+    let command = strip_note(main);
     if !command.is_empty() {
         out.push(expand_value_alias(command));
     }
 }
 
-/// Drop a trailing prose note such as `   (control plane)` or
-/// `   (alias: of update; ...)`. Three spaces are the banner's separator.
+/// Drop a trailing prose note such as `  (control plane)` or
+/// `   (alias: of update; ...)`. Two or more spaces separate the note.
 fn strip_note(line: &str) -> String {
     let mut result = line;
-    if let Some(index) = result.find("   (") {
+    if let Some(index) = result.find("  (") {
         result = &result[..index];
     }
     result.trim().to_string()
@@ -459,20 +518,92 @@ fn parse_line(line: &str, commands: &mut Vec<CommandSpec>) {
     }
 
     let flags = parse_flags(&tokens[index..]);
+    let max_positionals = max_positionals(&tokens[index..]);
     for path in paths {
         let command = path.join(" ");
         if let Some(existing) = commands.iter_mut().find(|item| item.command == command) {
             merge_flags(&mut existing.flags, &flags);
+            existing.max_positionals = merge_positionals(existing.max_positionals, max_positionals);
         } else {
             commands.push(CommandSpec {
                 command: command.clone(),
                 path,
                 flags: flags.clone(),
                 destructive: is_destructive(&command),
+                max_positionals,
                 json_exemption: None,
             });
         }
     }
+}
+
+fn merge_positionals(left: Option<usize>, right: Option<usize>) -> Option<usize> {
+    match (left, right) {
+        (Some(left), Some(right)) => Some(left.max(right)),
+        _ => None,
+    }
+}
+
+/// Count the positional placeholders in a usage line, skipping option names
+/// and their values. `None` means an unbounded operand (`[key...]`).
+fn max_positionals(tokens: &[&str]) -> Option<usize> {
+    let mut count = 0usize;
+    let mut unbounded = false;
+    let mut index = 0;
+    while index < tokens.len() {
+        let raw = tokens[index];
+        let base = raw
+            .trim_start_matches(['[', '('])
+            .trim_end_matches([']', ')', ',']);
+        if base.starts_with("--") {
+            let closed = raw.trim_end_matches(',').ends_with(']');
+            let inline_value = base.contains('=');
+            let mut next_index = index + 1;
+            if !inline_value && !closed {
+                if let Some(next_raw) = tokens.get(index + 1) {
+                    let next = strip_token(next_raw);
+                    if next.starts_with('<') {
+                        next_index = index + 2;
+                        // A placeholder may contain a space, as in
+                        // `--queue-id <26 chars>`.
+                        if !next.contains('>') {
+                            while let Some(rest) = tokens.get(next_index) {
+                                next_index += 1;
+                                if rest.contains('>') {
+                                    break;
+                                }
+                            }
+                        }
+                    } else if !original_starts_value(next_raw)
+                        && *next_raw != "--"
+                        && !next.is_empty()
+                        && next != "]"
+                    {
+                        next_index = index + 2;
+                    }
+                }
+            }
+            index = next_index;
+            continue;
+        }
+        let token = strip_token(raw);
+        if token.is_empty()
+            || token == "|"
+            || token == "..."
+            || token == "\u{2026}"
+            || token == "same"
+            || token == "options"
+        {
+            index += 1;
+            continue;
+        }
+        if raw.contains("...") || raw.contains('\u{2026}') {
+            unbounded = true;
+        }
+        count += 1;
+        index += 1;
+    }
+    (!unbounded).then_some(count)
 }
 
 fn parse_flags(tokens: &[&str]) -> Vec<FlagSpec> {
@@ -628,6 +759,8 @@ USAGE:
   of kv bulk put|delete [json-file|-] [--wait-ms <n>]
   (all kv key/bulk commands accept [--wait-ms <n>] [--profile <name>])
   of delete [--profile <p>] --worker <name>
+  of containers create <name> --image <ref> [--profile <name>]
+           (or: of containers create <name> --file <json|-> [--profile <name>])
 ";
 
     #[test]
@@ -641,6 +774,7 @@ USAGE:
         assert_eq!(
             names,
             [
+                "containers create",
                 "delete",
                 "init",
                 "kv bulk delete",
@@ -662,6 +796,41 @@ USAGE:
             .unwrap();
         assert_eq!(mode.enum_values, ["capnp", "stub"]);
         assert!(mode.takes_value);
+
+        let create = catalog
+            .commands
+            .iter()
+            .find(|command| command.command == "containers create")
+            .unwrap();
+        assert!(create.flags.iter().any(|flag| flag.name == "--file"));
+        assert_eq!(create.max_positionals, Some(1));
+    }
+
+    #[test]
+    fn positional_limits_follow_the_usage_shape() {
+        let catalog = parse(
+            "USAGE:\n  of profiles\n  of deploy [same options] [<worker_dir>]\n  \
+             of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>)\n  \
+             of promote --root <dir> [--worker <name>] <version_id>\n  \
+             of r2 bucket list|create <name>\n  \
+             of hostnames add|rm|ls --root <dir> <worker> <hostname>\n",
+        );
+        let limit = |command: &str| {
+            catalog
+                .commands
+                .iter()
+                .find(|spec| spec.command == command)
+                .unwrap()
+                .max_positionals
+        };
+        assert_eq!(limit("profiles"), Some(0));
+        assert_eq!(limit("deploy"), Some(1));
+        assert_eq!(limit("r2 object delete"), None);
+        assert_eq!(limit("promote"), Some(2));
+        assert_eq!(limit("r2 bucket list"), Some(0));
+        assert_eq!(limit("r2 bucket create"), Some(1));
+        assert_eq!(limit("hostnames ls"), Some(1));
+        assert_eq!(limit("hostnames add"), Some(2));
     }
 
     #[test]
