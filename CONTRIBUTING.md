@@ -18,3 +18,25 @@ Run `cargo fmt` before pushing. Keep formatting-only changes free of semantic
 changes. Pull requests land as squash commits, so record a formatting-only
 change in `.git-blame-ignore-revs` after it reaches `main`, using the main
 commit, not the pull request branch commit.
+
+## File-size budget
+
+Rust source files (`*.rs`) have a shrink-only line-count budget. Existing
+files over 1,500 lines are recorded in `scripts/file-size-baseline.json`;
+their counts may only go down, and new files may not exceed 1,500 lines.
+Split oversized files rather than growing the baseline. The full-tree check
+runs in CI (`node scripts/check-file-size.mjs`); `--write` regenerates the
+baseline and is only for a deliberate, reviewed commit.
+
+For fast local feedback, enable the checked-in pre-commit hook once per
+clone:
+
+```sh
+git config core.hooksPath .githooks
+```
+
+The hook only checks staged `*.rs` files. It is a convenience, not the
+enforcement of record: CI still checks the whole tree even when the hook is
+not enabled. Vendored and generated Rust sources are excluded explicitly in
+`scripts/check-file-size.mjs`; Cap'n Proto files and other source types are
+outside this budget.

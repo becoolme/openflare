@@ -197,6 +197,10 @@ jobs:
       # toolchain versions, so this style gate will not fail on a stable bump.
       - name: Rust formatting
         run: cargo fmt --all -- --check
+      # Full-tree because line counts are global state, and it costs
+      # milliseconds. The pre-commit hook is only fast local feedback.
+      - name: Rust file-size budget
+        run: node scripts/check-file-size.mjs
       # Every production `unsafe` block carries a `// SAFETY:` comment, and
       # warning counts are ratcheted shrink-only against
       # scripts/clippy-baseline.json. Every clippy lint in the default
@@ -842,16 +846,16 @@ jobs:
   dependency-scan:
     name: Rust dependency scan
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
-          tool: cargo-deny
-      - name: Check RustSec advisories (root workspace)
-        run: cargo deny --locked check advisories
-      - name: Check RustSec advisories (of-bundler)
-        run: cargo deny --manifest-path of-bundler/Cargo.toml --config deny.toml --locked check advisories
+          tool: cargo-deny@0.22.3
+      - name: Check Rust dependencies (root workspace)
+        run: cargo deny --locked check advisories bans licenses sources
+      - name: Check Rust dependencies (of-bundler)
+        run: cargo deny --manifest-path of-bundler/Cargo.toml --config deny.toml --locked check -A advisory-not-detected advisories bans licenses sources
 
   runtime-alerts:
     needs: changes

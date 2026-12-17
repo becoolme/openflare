@@ -18,10 +18,7 @@
 # It also ships the standalone public TCP ingress (`of-tcp-ingress`,
 # containers-public-tcp-design). It runs as its own opt-in container on the
 # host network with no capabilities: the operator's port pool is >= 1024.
-ARG RUST_IMAGE=rust:1.93.0-bookworm@sha256:d0a4aa3ca2e1088ac0c81690914a0d810f2eee188197034edf366ed010a2b382
-ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-
-FROM ${RUST_IMAGE} AS builder
+FROM rust:1.93.0-bookworm@sha256:d0a4aa3ca2e1088ac0c81690914a0d810f2eee188197034edf366ed010a2b382 AS builder
 WORKDIR /build
 COPY . .
 RUN set -eux; \
@@ -34,7 +31,7 @@ RUN set -eux; \
     install -D -m 0755 target/release/of-container-gateway /out/of-container-gateway; \
     install -D -m 0755 target/release/of-tcp-ingress /out/of-tcp-ingress
 
-FROM ${DEBIAN_IMAGE} AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 ARG OF_UID=10001
 ARG OF_GID=10001
 RUN set -eux; \
