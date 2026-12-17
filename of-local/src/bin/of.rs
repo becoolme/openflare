@@ -875,13 +875,22 @@ fn subcommand_positional_prefix(
         }
         if token.starts_with("--") {
             let (name, inline_value) = split_resource_option(token);
-            if bare_options.contains(name) || is_bare_flag(name) {
+            if !inline_value && (bare_options.contains(name) || is_bare_flag(name)) {
                 index += 1;
                 continue;
             }
             if value_options.contains(name) {
-                index += if inline_value { 1 } else { 2 };
-                continue;
+                if inline_value {
+                    index += 1;
+                    continue;
+                }
+                if args
+                    .get(index + 1)
+                    .is_some_and(|next| next != "--" && !next.starts_with("--"))
+                {
+                    index += 2;
+                    continue;
+                }
             }
             break;
         }
@@ -9544,6 +9553,15 @@ mod tests {
 
         assert!(
             validate_subcommand_tokens(&argv(&["kv", "--wat", "namespace", "list"])).is_ok()
+        );
+        assert!(
+            validate_subcommand_tokens(&argv(&["kv", "--json=true", "namspace", "list"])).is_ok()
+        );
+        assert!(
+            validate_subcommand_tokens(&argv(&[
+                "kv", "--profile", "--json", "namspace", "list",
+            ]))
+            .is_ok()
         );
         assert!(
             validate_subcommand_tokens(&argv(&[

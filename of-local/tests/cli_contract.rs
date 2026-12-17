@@ -300,9 +300,19 @@ fn subcommand_typos_name_the_token_and_suggest_corrections() {
             "valid r2 subcommands: bucket, object",
         ),
         (
+            &["d1", "migratios", "list", "cli-db"],
+            "unknown d1 subcommand 'migratios' \u{2014} did you mean 'migrations'?",
+            "valid d1 subcommands: list, create, delete, query, execute, migrations, promote, time-travel, promotions, stats, info, export, import",
+        ),
+        (
             &["d1", "migrations", "appl", "cli-db"],
             "unknown d1 migrations subcommand 'appl' \u{2014} did you mean 'apply'?",
             "valid d1 migrations subcommands: list, status, apply, create",
+        ),
+        (
+            &["queues", "sed", "queue", "body"],
+            "unknown queues subcommand 'sed' \u{2014} did you mean 'send'?",
+            "valid queues subcommands: consumer, pull, ack, list, create, delete, update, send, stats",
         ),
         (
             &["queues", "consumer", "htp", "add", "queue"],
@@ -328,6 +338,11 @@ fn subcommand_typos_name_the_token_and_suggest_corrections() {
             &["k2", "crete", "stream"],
             "unknown k2 subcommand 'crete' \u{2014} did you mean 'create'?",
             "valid k2 subcommands: list, create, get, delete, subscribe, subscriptions, unsubscribe, consume, ack, nack, extend, config, configure",
+        ),
+        (
+            &["containers", "creat", "web"],
+            "unknown containers subcommand 'creat' \u{2014} did you mean 'create'?",
+            "valid containers subcommands: list, info, templates, build-env, create, delete, restart, rollback, deployments, logs, builds, source",
         ),
         (
             &["containers", "build-env", "lst", "web"],
@@ -421,6 +436,26 @@ fn unknown_options_are_not_misreported_as_subcommand_typos() {
     assert!(!out.status.success());
     let stderr = text(&out.stderr);
     assert!(stderr.contains("unknown kv option '--wat'"), "{stderr}");
+    assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
+
+    let args = ["kv", "--json=true", "namspace", "list"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("--json does not take a value"), "{stderr}");
+    assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
+
+    let args = ["kv", "--profile", "--json", "namspace", "list"]
+        .iter()
+        .map(|part| part.to_string())
+        .collect::<Vec<_>>();
+    let out = run(&args, &[("OF_CONFIG_HOME", Path::new(""))]);
+    assert!(!out.status.success());
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("--profile requires a value"), "{stderr}");
     assert!(!stderr.contains("unknown kv subcommand"), "{stderr}");
 
     let args = ["kv", "--profile", "default", "namspace", "list"]
