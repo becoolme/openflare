@@ -7,14 +7,14 @@
     "node": ">=24"
   },
   "devDependencies": {
-    "@cloudflare/config": "1.0.0-rc.3",
+    "@cloudflare/config": "1.1.1",
     "dotenv": "16.4.7",
-    "esbuild": "0.25.12",
+    "esbuild": "0.28.2",
     "glob-to-regexp": "0.4.1",
-    "miniflare": "5.20261207.1",
+    "miniflare": "5.20261208.1",
     "minimatch": "9.0.5",
-    "pg": "8.16.3",
-    "pg-cloudflare": "1.4.0"
+    "pg": "8.23.1",
+    "pg-cloudflare": "1.4.1"
   },
   "scripts": {
     "facade:build": "node facade/tools/gen-manifest.mjs",
