@@ -853,6 +853,7 @@ mod tests {
                 "          (name = \"SOCKET\", text = \"unix:/x\"),\n",
                 "          (name = \"CONFIG\", json = \"unix:/x\"),\n",
                 "          (name = \"JSON_STRING\", json = \"\\\"unix:/x\\\"\"),\n",
+                "          (name = \"LOOKALIKE\", text = \"address = \\\"unix:/x\\\" socketPath = \\\"unix:/y\\\"\"),\n",
                 "        ],\n",
             ),
         );
@@ -867,6 +868,12 @@ mod tests {
         );
         assert!(
             out.contains("(name = \"JSON_STRING\", json = \"\\\"unix:/x\\\"\")"),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "(name = \"LOOKALIKE\", text = \"address = \\\"unix:/x\\\" socketPath = \\\"unix:/y\\\"\")"
+            ),
             "{out}"
         );
         assert!(!out.contains("unix:sock"), "{out}");
