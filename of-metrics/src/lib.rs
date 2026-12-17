@@ -415,8 +415,8 @@ impl Registry {
         }
     }
 
-    /// Fetch-or-create a series; enforces the per-name cap and the
-    /// smaller hard ceiling for folded overflow series.
+    /// Fetch-or-create a series; enforces the per-name soft cap and
+    /// hard ceiling.
     fn series_or<F: FnOnce() -> Series>(&self, key: Key, make: F) -> SeriesRef<'_> {
         // Fast path: read lock. A hit on the original key — or, once
         // the metric is at cap, on its folded key — returns here, so
@@ -712,6 +712,10 @@ mod tests {
             .expect("overflow counter value")
     }
 
+    fn has_rendered_line(out: &str, expected: &str) -> bool {
+        out.lines().any(|line| line == expected)
+    }
+
     #[test]
     fn counter_renders_sorted_labels_and_escapes() {
         let r = Registry::new("of_test_overflow_total");
@@ -823,16 +827,22 @@ mod tests {
         let terminal_events = 10_000 - first_terminal;
         let out = r.render();
         assert!(
-            out.contains(&format!(
-                "of_dynamic_overflow_total{{reason=\"_overflow\",tenant=\"_overflow\"}} {terminal_events}"
-            )),
+            has_rendered_line(
+                &out,
+                &format!(
+                    "of_dynamic_overflow_total{{reason=\"_overflow\",tenant=\"_overflow\"}} {terminal_events}"
+                )
+            ),
             "{out}"
         );
         let last_preserved = first_terminal - 1;
         assert!(
-            out.contains(&format!(
-                "of_dynamic_overflow_total{{reason=\"r{last_preserved}\",tenant=\"_overflow\"}} 1"
-            )),
+            has_rendered_line(
+                &out,
+                &format!(
+                    "of_dynamic_overflow_total{{reason=\"r{last_preserved}\",tenant=\"_overflow\"}} 1"
+                )
+            ),
             "{out}"
         );
         assert!(
@@ -858,10 +868,13 @@ mod tests {
             MAX_TOTAL_SERIES_PER_METRIC
         );
         assert!(
-            r.render().contains(&format!(
-                "reason=\"_overflow\",tenant=\"_overflow\"}} {}",
-                terminal_events + 2
-            )),
+            has_rendered_line(
+                &r.render(),
+                &format!(
+                    "of_dynamic_overflow_total{{reason=\"_overflow\",tenant=\"_overflow\"}} {}",
+                    terminal_events + 2
+                )
+            ),
             "{}",
             r.render()
         );
@@ -906,7 +919,10 @@ mod tests {
         );
         let out = r.render();
         assert!(
-            out.contains("of_removal_overflow_total{reason=\"r-extra\",tenant=\"_overflow\"} 2"),
+            has_rendered_line(
+                &out,
+                "of_removal_overflow_total{reason=\"r-extra\",tenant=\"_overflow\"} 2"
+            ),
             "{out}"
         );
     }
@@ -944,7 +960,10 @@ mod tests {
         let out = r.render();
         assert!(!out.contains("path=\"/dynamic\""), "{out}");
         assert!(
-            out.contains("of_mixed_overflow_total{reason=\"_overflow\",tenant=\"_overflow\"} 1"),
+            has_rendered_line(
+                &out,
+                "of_mixed_overflow_total{reason=\"_overflow\",tenant=\"_overflow\"} 1"
+            ),
             "{out}"
         );
         assert_eq!(
@@ -1145,9 +1164,12 @@ mod tests {
         let overflow_count = (MAX_OVERFLOW_SERIES + terminal_events - 1) as u64;
         let out = r.render();
         assert!(
-            out.contains(&format!(
-                "of_concurrent_overflow_total{{reason=\"_overflow\",tenant=\"_overflow\"}} {terminal_events}"
-            )),
+            has_rendered_line(
+                &out,
+                &format!(
+                    "of_concurrent_overflow_total{{reason=\"_overflow\",tenant=\"_overflow\"}} {terminal_events}"
+                )
+            ),
             "{out}"
         );
         assert_eq!(overflow_value(&out), overflow_count, "{out}");
