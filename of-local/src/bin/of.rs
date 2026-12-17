@@ -11,7 +11,7 @@ use of_local::cli::args::{arg, is_bare_flag, num_flag, positional, positional_wi
 use of_local::cli::durable_objects::cmd_durable_objects_plane;
 use of_local::cli::hyperdrive::cmd_hyperdrive;
 use of_local::cli::k2::cmd_k2;
-use of_local::cli::output::print_json;
+use of_local::cli::output::{json_mode, print_error_json, print_json};
 use of_local::cli::pg::cmd_pg;
 use of_local::cli::plane::{
     cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, plane_unreachable_message,
@@ -66,31 +66,33 @@ USAGE:
            (approve in the browser, like `wrangler login`; admin only; OF_CONSOLE_URL works too;
             the plane API defaults to the console origin unless --url or OF_PLANE_URL is set)
   of logout [--profile <name>]
-  of profiles
-  of whoami [--profile <name>]
+  of profiles [--json]
+  of whoami [--profile <name>] [--json]
   of delete [--profile <name> | --root <dir>] --worker <name>  (control plane or standalone root)
-  of kv namespace list [--profile <name>]
+  of kv namespace list [--profile <name>] [--json]
   of kv namespace create <title> [--profile <name>]
   of kv namespace delete <title|namespace-id> [--profile <name>]
-  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>] [--profile <name>]
-  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
+  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>] [--profile <name>] [--json]
+  of kv key get <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>] [--json]
+  of kv key delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
   of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
                                   [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
                                   [--wait-ms <n>] [--profile <name>]
   of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
-  of r2 bucket list|create <name> [--profile <name>]
+  of r2 bucket list [--profile <name>] [--json]
+  of r2 bucket create <name> [--profile <name>]
   of r2 bucket delete <name> [--wait-ms <n>] [--profile <name>]
-  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>] [--profile <name>]
-  of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
-  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>] [--profile <name>]
+  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>] [--profile <name>] [--json]
+  of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>] [--json]
+  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>] [--profile <name>] [--json]
   of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
                                    [--content-type <type>] [--metadata <json>] [--wait-ms <n>] [--profile <name>]
   of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
-  of d1 list [--profile <name>]
+  of d1 list [--profile <name>] [--json]
   of d1 create <name> [--profile <name>]
   of d1 delete <name|database-id> [--wait-ms <n>] [--profile <name>]
   of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>] [--wait-ms <n>] [--profile <name>]
-  of d1 migrations list|status (<name|database-id> | --database-id <id>) [--profile <name>]
+  of d1 migrations list|status (<name|database-id> | --database-id <id>) [--profile <name>] [--json]
   of d1 migrations apply (<name|database-id> | --database-id <id>)
                               [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
                               [--wait-ms <n>] [--profile <name>]
@@ -99,56 +101,56 @@ USAGE:
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
                [--wait-ms <n>] [--profile <name>]
   of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>] [--profile <name>]
-  of d1 promotions|stats (<name|database-id> | --database-id <id>) [--profile <name>]
-  of d1 info (<name|database-id> | --database-id <id>) [--profile <name>]   (metadata + live stats)
+  of d1 promotions|stats (<name|database-id> | --database-id <id>) [--profile <name>] [--json]
+  of d1 info (<name|database-id> | --database-id <id>) [--profile <name>] [--json]   (metadata + live stats)
   of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>] [--profile <name>]
   of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>] [--profile <name>]
-  of queues list [--profile <name>]
+  of queues list [--profile <name>] [--json]
   of queues create <name> [--delivery-delay-seconds|--delivery-delay-secs <n>] [--profile <name>]
   of queues delete <name|queue-id> [--wait-ms <n>] [--profile <name>]
   of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n> [--profile <name>]
   of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>] [--profile <name>]
-  of queues stats <name|queue-id> [--profile <name>]
-  of flagship list [--profile <name>]
-  of flagship get <app-id> [--profile <name>]
+  of queues stats <name|queue-id> [--profile <name>] [--json]
+  of flagship list [--profile <name>] [--json]
+  of flagship get <app-id> [--profile <name>] [--json]
   of flagship put <app-id> <config-file|-> [--profile <name>]
   of flagship delete <app-id> [--profile <name>]
   of flagship publish [--profile <name>]
-  of vectorize list [--profile <name>]
+  of vectorize list [--profile <name>] [--json]
   of vectorize create <name> --dimensions <n> --metric cosine|euclidean|dot-product [--profile <name>]
   of vectorize delete <name|index-id> [--wait-ms <n>] [--profile <name>]
-  of hyperdrive list [--profile <name>]
+  of hyperdrive list [--profile <name>] [--json]
   of hyperdrive create <name> --origin <url> --user <user> [--no-caching] [--profile <name>]
-  of hyperdrive get <name|id> [--profile <name>]
+  of hyperdrive get <name|id> [--profile <name>] [--json]
   of hyperdrive delete <name|id> [--profile <name>]
   of hyperdrive credential <name|id> --user <user> [--profile <name>]
-  of pg list [--profile <name>]
+  of pg list [--profile <name>] [--json]
   of pg create <name> --endpoint <url> --tenant-slug <slug> [--read-only] [--profile <name>]
-  of pg get <name|id> [--profile <name>]
+  of pg get <name|id> [--profile <name>] [--json]
   of pg update <name|id> [--endpoint <url>] [--tenant-slug <slug>] [--read-only|--read-write] [--profile <name>]
   of pg delete <name|id> [--profile <name>]
   of pg credential <name|id> [--profile <name>]
-  of k2 list [--profile <name>]
+  of k2 list [--profile <name>] [--json]
   of k2 create <stream> [--profile <name>]
-  of k2 get <name|stream-id> [--profile <name>]
+  of k2 get <name|stream-id> [--profile <name>] [--json]
   of k2 delete <name|stream-id> [--wait-ms <n>] [--profile <name>]
   of k2 subscribe <stream> <name> [--start-at earliest|latest] [--wait-ms <n>] [--profile <name>]
-  of k2 subscriptions <stream> [--wait-ms <n>] [--profile <name>]
+  of k2 subscriptions <stream> [--wait-ms <n>] [--profile <name>] [--json]
   of k2 unsubscribe <stream> <subscription-id> [--wait-ms <n>] [--profile <name>]
   of k2 consume <stream> <subscription-id> --worker <id> [--max-records <n>] [--wait-ms <n>] [--profile <name>]
   of k2 ack <stream> <subscription-id> <batch-id> [--worker <id>] [--wait-ms <n>] [--profile <name>]
   of k2 nack <stream> <subscription-id> <batch-id> [--worker <id>] [--wait-ms <n>] [--profile <name>]
   of k2 extend <stream> <subscription-id> <batch-id> --worker <id> [--wait-ms <n>] [--profile <name>]
-  of k2 config <stream> [--wait-ms <n>] [--profile <name>]
+  of k2 config <stream> [--wait-ms <n>] [--profile <name>] [--json]
   of k2 configure <stream> --retention-seconds <n> [--wait-ms <n>] [--profile <name>]
-  of secrets-store list [--profile <name>]
+  of secrets-store list [--profile <name>] [--json]
   of secrets-store put <store-id> <secret-name> [--profile <name>]
   of secrets-store delete <store-id> <secret-name> [--profile <name>]
   of secrets-store publish [--profile <name>]
-  of containers list [--profile <name>]
-  of containers info <name> [--profile <name>]
-  of containers templates [--profile <name>]
-  of containers build-env list <name> [--profile <name>]
+  of containers list [--profile <name>] [--json]
+  of containers info <name> [--profile <name>] [--json]
+  of containers templates [--profile <name>] [--json]
+  of containers build-env list <name> [--profile <name>] [--json]
   of containers build-env set <name> KEY=VALUE [--profile <name>]
   of containers build-env set <name> KEY --secret [--profile <name>]   (secret value on stdin)
   of containers build-env delete <name> KEY [--profile <name>]
@@ -160,15 +162,15 @@ USAGE:
   of containers delete <name> [--purge-volumes] [--profile <name>]
   of containers restart <name> [--profile <name>]
   of containers rollback <name> --deployment <id> [--profile <name>]
-  of containers deployments <name> [--profile <name>]
-  of containers logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>]
-  of containers builds <name> [--limit <n>] [--profile <name>]
+  of containers deployments <name> [--profile <name>] [--json]
+  of containers logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>] [--json]
+  of containers builds <name> [--limit <n>] [--profile <name>] [--json]
   of containers builds logs <name> <build-id> [--follow] [--profile <name>]
-  of containers source show <name> [--profile <name>]
+  of containers source show <name> [--profile <name>] [--json]
   of containers source connect <name> --installation <id> --repo <owner/name> --branch <b>
            [--root <dir>] [--dockerfile <path>] [--target <t>] [--build-arg K=V]... [--profile <name>]
   of containers source disconnect <name> [--profile <name>]
-  of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>]
+  of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>] [--json]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build --format openflare-artifact --output <dir> [--env <name>] [--var K:V]… [--tag <t>]
@@ -185,52 +187,53 @@ USAGE:
   of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
   of hostnames add --root <dir> <worker> <hostname>
   of hostnames rm  --root <dir> <worker> <hostname>
-  of hostnames ls  --root <dir> <worker>
-  of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
+  of hostnames ls  --root <dir> <worker> [--json]
+  of hostnames add|rm [--profile <p>] --worker <name> [hostname]   (control plane)
+  of hostnames ls [--profile <p>] --worker <name> [--json]   (control plane)
   of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
   of secret rm  --root <dir> <secret_ref>
-  of secret ls  --root <dir>
+  of secret ls  --root <dir> [--json]
   of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin)
   of secret bulk [--profile <p>] --worker <name> [file|-] [--format json|dotenv]
                                 (file or stdin: {\"KEY\":\"value\"} — null deletes — or dotenv)
   of secret rm  [--profile <p>] --worker <name> <KEY>
-  of secret ls  [--profile <p>] --worker <name>
-  of status  --root <dir>
-  of status [--profile <name>] --worker <name>                 (control plane)
-  of versions --root <dir> <worker>
-  of versions list --root <dir> <worker>
-  of versions list [--profile <p>] --worker <name>           (control plane)
+  of secret ls  [--profile <p>] --worker <name> [--json]
+  of status  --root <dir> [--json]
+  of status [--profile <name>] --worker <name> [--json]                 (control plane)
+  of versions --root <dir> <worker> [--json]
+  of versions list --root <dir> <worker> [--json]
+  of versions list [--profile <p>] --worker <name> [--json]           (control plane)
   of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>]
   of versions retention --root <dir> [--auto|--no-auto] [--max-age-days <n>] [--max-count <n>]
   of versions share --root <dir> [--worker <name|workerId>] [--ttl-seconds <n>] <version_id>
   of renew   --root <dir>
-  of key     --root <dir>                        (print trusted public key)
-  of health  --root <dir>                        (mgmt /healthz → exit code)
-  of probe   --url <http://host:port/path> | --file <path>
+  of key     --root <dir> [--json]                        (print trusted public key)
+  of health  --root <dir> [--json]                        (mgmt /healthz → exit code)
+  of probe   --url <http://host:port/path> | --file <path> [--json]
   of do-snapshot --root <dir> --worker <name> --class <uniqueKey> --tenant <id>
   of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --target-epoch <n>
   of do-failover-fence --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --expect-epoch <n> --reserved-for <holderId>
-  of worker-id --root <dir> <name|workerId>      (print workerId, one line)
-  of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
-  of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
-  of workflows list --worker <name> [--profile <name>]
+  of worker-id --root <dir> <name|workerId> [--json]      (print workerId, one line)
+  of do-key    --root <dir> <name|workerId> <className> [--json]  (print class uniqueKey)
+  of workflows --root <dir> <name|workerId> [--json]      (print declared workflows JSON)
+  of workflows list --worker <name> [--profile <name>] [--json]
   of workflows upsert <workflow> --worker <name> --class-name <class> --binding <env>
                    [--limits-steps <n>] [--script-name <worker>] [--profile <name>]
   of workflows delete <workflow> --worker <name> [--profile <name>]
-  of workflows stats <workflow> --worker <name> [--profile <name>]
-  of workflows instances <workflow> [--profile <name>]
-  of durable-objects list --worker <name> [--profile <name>]
+  of workflows stats <workflow> --worker <name> [--profile <name>] [--json]
+  of workflows instances <workflow> [--profile <name>] [--json]
+  of durable-objects list --worker <name> [--profile <name>] [--json]
   of durable-objects transfer --worker <name> --from-script <worker> --from <class> --to <class> [--profile <name>]
   of durable-objects rename --worker <name> --from <class> --to <class> [--profile <name>]
   of durable-objects delete --worker <name> --class <class> [--profile <name>]
-  of durable-objects stats <class> [--profile <name>]
-  of durable-objects instances <class> [--profile <name>]
+  of durable-objects stats <class> [--profile <name>] [--json]
+  of durable-objects instances <class> [--profile <name>] [--json]
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
   of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
   of metrics --root <dir>                        (Prometheus text off the mgmt socket)
-  of queue-metrics --root <dir> (--queue-id <26 chars> | --queue-name <name> [--tenant <id>])
+  of queue-metrics --root <dir> (--queue-id <26 chars> | --queue-name <name> [--tenant <id>]) [--json]
 ";
 
 /// `of` / `of --help`: the everyday commands only. The full reference
@@ -285,13 +288,16 @@ async fn main() -> ExitCode {
         )
         .init();
     let update = of_local::update_check::start(option_env!("OF_RELEASE_TAG"), &args);
+    let json_errors = json_mode(&args);
     let code = match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!(
-                "of: {}",
-                of_local::terminal_text::sanitize_terminal_text(&e)
-            );
+            let message = of_local::terminal_text::sanitize_terminal_text(&e);
+            if json_errors {
+                print_error_json(&message);
+            } else {
+                eprintln!("of: {message}");
+            }
             ExitCode::FAILURE
         }
     };
@@ -589,7 +595,11 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .ok_or("worker name or workerId required")?
                 .clone();
             let wid = direct(&root, |l| l.resolve_worker_id(&q))?;
-            println!("{wid}");
+            if json_mode(&args[1..]) {
+                print_json(&serde_json::json!({"workerId": wid}));
+            } else {
+                println!("{wid}");
+            }
             Ok(())
         }
         "do-key" => {
@@ -601,7 +611,11 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .clone();
             let class = pos.get(1).ok_or("DO class name required")?.clone();
             let key = direct(&root, |l| l.do_class_key(&worker, &class))?;
-            println!("{key}");
+            if json_mode(&args[1..]) {
+                print_json(&serde_json::json!({"uniqueKey": key}));
+            } else {
+                println!("{key}");
+            }
             Ok(())
         }
         "workflows" => {
@@ -640,7 +654,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         "health" => {
             let root = root_of(&args[1..])?;
-            cmd_health(&root)
+            cmd_health(&root, json_mode(&args[1..]))
         }
         // T37b-r: dump the in-process dispatcher metrics (of_queue_*)
         // over the mgmt socket — e2e diag and operators read these
@@ -667,7 +681,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
                 _ => return Err("require exactly one of --queue-id | --queue-name".into()),
             };
-            cmd_queue_metrics(&root, &queue_id)
+            cmd_queue_metrics(&root, &queue_id, json_mode(&args[1..]))
         }
         "probe" => cmd_probe(&args[1..]),
         "do-snapshot" => cmd_do_admin(&args[1..], "snapshot"),
@@ -736,7 +750,7 @@ fn confirm_destructive(args: &[String]) -> Result<(), String> {
     {
         return Ok(());
     }
-    if !args.iter().any(|a| a == "--json") && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+    if !json_mode(args) && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         use std::io::Write;
         eprint!("of {command} is destructive; type 'yes' to continue: ");
         let _ = std::io::stderr().flush();
@@ -1082,7 +1096,7 @@ fn host_status_view(root: &Path) -> serde_json::Value {
 
 /// `of health` — management /healthz over the unix socket; exit 0
 /// iff the control plane reports healthy. Compose healthcheck.
-fn cmd_health(root: &Path) -> Result<(), String> {
+fn cmd_health(root: &Path, json: bool) -> Result<(), String> {
     // Validate the (possibly relocated, shared-/tmp) socket base
     // BEFORE reading the management token, let alone sending it:
     // an unvalidated base may be another local user's squat with a
@@ -1092,8 +1106,15 @@ fn cmd_health(root: &Path) -> Result<(), String> {
         std::fs::read(of_local::keys::mgmt_token_path(root)).map_err(|e| format!("token: {e}"))?;
     let token = String::from_utf8(token).map_err(|_| "token utf8")?;
     let (status, body) = unix_http(&sock, "GET", "/healthz", Some(&token), None)?;
-    print!("{body}");
+    if !json {
+        print!("{body}");
+    }
     if status == 200 {
+        if json {
+            let value = serde_json::from_str(&body)
+                .map_err(|e| format!("healthz returned a non-JSON body: {e}"))?;
+            print_json(&value);
+        }
         Ok(())
     } else {
         Err(format!("healthz status {status}"))
@@ -1122,7 +1143,7 @@ fn cmd_metrics(root: &Path) -> Result<(), String> {
 /// via the provider's [ofSql] channel (same auth model as the
 /// dispatcher). Prints the raw JSON body — backlog split into
 /// visible/inFlight/delayed/dead for queue-stall diagnosis.
-fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
+fn cmd_queue_metrics(root: &Path, queue_id: &str, json: bool) -> Result<(), String> {
     if queue_id.len() != 26
         || !queue_id
             .bytes()
@@ -1184,7 +1205,13 @@ fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
             sanitize_terminal_text(&body[..body.len().min(200)])
         ));
     }
-    println!("{}", sanitize_terminal_text(body));
+    if json {
+        let value = serde_json::from_str(body)
+            .map_err(|e| format!("queue-metrics returned a non-JSON body: {e}"))?;
+        print_json(&value);
+    } else {
+        println!("{}", sanitize_terminal_text(body));
+    }
     Ok(())
 }
 
@@ -1308,8 +1335,9 @@ fn cmd_wfop(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_probe(args: &[String]) -> Result<(), String> {
-    if let Some(url) = arg(args, "--url") {
-        let url = url
+    let json = json_mode(args);
+    if let Some(raw_url) = arg(args, "--url") {
+        let url = raw_url
             .strip_prefix("http://")
             .ok_or("probe supports http:// only")?;
         let (authority, path) = url
@@ -1335,6 +1363,9 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         if (200..300).contains(&status) {
+            if json {
+                print_json(&serde_json::json!({"url": raw_url, "status": status}));
+            }
             return Ok(());
         }
         return Err(format!("probe status {status}"));
@@ -1343,6 +1374,9 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
         let meta = std::fs::metadata(path).map_err(|e| format!("file: {e}"))?;
         if meta.len() == 0 {
             return Err("file empty".into());
+        }
+        if json {
+            print_json(&serde_json::json!({"file": path, "bytes": meta.len()}));
         }
         return Ok(());
     }
@@ -1364,6 +1398,9 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
         // any tenant yet (desired empty or reconcile broken).
         if count == 0 {
             return Err("no listener sockets".into());
+        }
+        if json {
+            print_json(&serde_json::json!({"dir": dir, "listeners": count}));
         }
         return Ok(());
     }
@@ -3272,6 +3309,26 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
         return Err("of profiles takes no positional arguments".into());
     }
     let cfg = load_plane_config()?;
+    if json_mode(args) {
+        let profiles: Vec<serde_json::Value> = cfg
+            .profiles
+            .iter()
+            .map(|(name, profile)| {
+                serde_json::json!({
+                    "name": name,
+                    "url": profile.url,
+                    "cellId": profile.cell_id,
+                    "teamId": profile.team_id,
+                    "current": cfg.current_profile.as_deref() == Some(name),
+                })
+            })
+            .collect();
+        print_json(&serde_json::json!({
+            "currentProfile": cfg.current_profile,
+            "profiles": profiles,
+        }));
+        return Ok(());
+    }
     if cfg.profiles.is_empty() {
         println!("no profiles configured; {}", of_local::plane::sign_in_hint());
         return Ok(());
@@ -4698,6 +4755,12 @@ async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    if output.as_deref() == Some("-") && json_mode(options) {
+        return Err(
+            "--json cannot be combined with raw object output (--output -, --file -, or --pipe)"
+                .into(),
+        );
+    }
     let (client, cell, _team) = plane_context(options).await?;
     let wait_ms = cell_op_wait_ms(options)?;
     match action {
@@ -6889,7 +6952,11 @@ async fn cmd_containers_build_env(args: &[String]) -> Result<(), String> {
     if !arity_ok {
         return Err("usage: of containers build-env list <name>|set <name> KEY=VALUE|set <name> KEY --secret|delete <name> KEY [--profile <name>]".into());
     }
-    let bare: &[&str] = if action == "set" { &["--secret"] } else { &[] };
+    let bare: &[&str] = match action {
+        "set" => &["--secret"],
+        "list" | "ls" => &["--json"],
+        _ => &[],
+    };
     validate_resource_option_syntax_repeatable(
         resource_option_args(args),
         &["--profile"],
@@ -7008,11 +7075,11 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         ),
         "delete" | "rm" => (&["--profile"], &["--purge-volumes"]),
         "rollback" => (&["--profile", "--deployment"], &[]),
-        "logs" => (&["--profile", "--limit", "--level", "--q"], &[]),
+        "logs" => (&["--profile", "--limit", "--level", "--q"], &["--json"]),
         "builds" if pos.get(1).map(String::as_str) == Some("logs") => {
             (&["--profile"], &["--follow"])
         }
-        "builds" => (&["--profile", "--limit"], &[]),
+        "builds" => (&["--profile", "--limit"], &["--json"]),
         "source" if pos.get(1).map(String::as_str) == Some("connect") => (
             &[
                 "--profile",
@@ -7026,7 +7093,9 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
             ],
             &[],
         ),
-        _ => (&["--profile"], &[]),
+        "source" if pos.get(1).map(String::as_str) == Some("show") => (&["--profile"], &["--json"]),
+        "source" if pos.get(1).map(String::as_str) == Some("disconnect") => (&["--profile"], &[]),
+        _ => (&["--profile"], &["--json"]),
     };
     validate_resource_option_syntax_repeatable(
         resource_option_args(args),
@@ -11507,7 +11576,7 @@ mod tests {
                 }
             }
         });
-        let err = cmd_health(&root).unwrap_err();
+        let err = cmd_health(&root, false).unwrap_err();
         stop.store(true, Ordering::SeqCst);
         let captured = server.join().unwrap();
         assert!(
@@ -11564,7 +11633,7 @@ mod tests {
             );
             String::from_utf8_lossy(&buf).into_owned()
         });
-        let result = cmd_health(&root);
+        let result = cmd_health(&root, false);
         let captured = server.join().unwrap();
         assert!(result.is_ok(), "{result:?}");
         assert!(captured.contains("/healthz"), "{captured}");
