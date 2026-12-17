@@ -308,7 +308,7 @@ this order:
 | Field | Explicit override | Profile default |
 | --- | --- | --- |
 | Plane API origin | `--site <url>` | `url` |
-| Bearer credential | `--token-file <path>` (mode `0600`) | `token` |
+| Bearer credential | `--token-file <path>` (same token-file rules as login) | `token` |
 | Cell | `--cell <id>` | `cellId` |
 | Team | `--team <id>` | `teamId` |
 
@@ -342,9 +342,10 @@ Deploy authentication and authorization errors are distinct:
   check the site/network before retrying.
 
 Credential values are never printed in these errors. Plane token files
-use the plane token format (32-256 printable ASCII characters); the
-64-hex token rule applies only to the standalone `--url` management
-endpoint.
+use the plane token format (32-256 printable ASCII characters). The file
+type, ownership, mode and symlink rules are the same for both token
+kinds; the 64-hex token rule applies only to the standalone `--url`
+management endpoint.
 
 Control-plane `status --worker` returns the plane worker detail document, including worker metadata, active version, versions, vars keys/values, secret keys, and hostnames. Secret values are never included.
 

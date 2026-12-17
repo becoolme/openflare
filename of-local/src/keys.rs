@@ -295,6 +295,33 @@ mod tests {
         assert!(load_token_file(&link).is_err());
     }
 
+    fn assert_fifo_rejected_without_blocking(fifo: &std::path::Path) {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let (tx, rx) = mpsc::channel();
+        let fifo_in_thread = fifo.to_path_buf();
+        let worker = std::thread::spawn(move || {
+            let _ = tx.send(load_token_file(&fifo_in_thread).is_err());
+        });
+        match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(rejected) => assert!(rejected, "FIFO must be rejected"),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                let _writer = std::fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(fifo);
+                if rx.recv_timeout(Duration::from_secs(2)).is_ok() {
+                    let _ = worker.join();
+                }
+                panic!("FIFO open blocked until a writer arrived");
+            }
+            Err(e) => panic!("FIFO worker channel: {e}"),
+        }
+        worker.join().unwrap();
+    }
+
     #[test]
     fn load_token_file_rejects_fifo_and_directory_without_blocking() {
         use std::os::unix::ffi::OsStrExt;
@@ -307,6 +334,6 @@ mod tests {
         // is a valid mode for mkfifo(2); no memory is shared.
         let rc = unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) };
         assert_eq!(rc, 0, "mkfifo: {}", std::io::Error::last_os_error());
-        assert!(load_token_file(&fifo).is_err());
+        assert_fifo_rejected_without_blocking(&fifo);
     }
 }

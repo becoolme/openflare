@@ -272,7 +272,7 @@ pub enum PrivateFileError {
     /// Permission or special bits are not exactly `0600` (the payload is
     /// the observed `st_mode & 0o7777`).
     BadMode(u32),
-    /// The opened file belongs to another effective uid.
+    /// The opened file belongs to a uid other than the effective uid.
     BadOwner,
     /// The file exceeded the caller's byte limit, either at `fstat(2)` or
     /// because it grew while being read.
@@ -291,7 +291,7 @@ impl std::fmt::Display for PrivateFileError {
                 write!(f, "private file must be mode 0600 (got {mode:03o})")
             }
             PrivateFileError::BadOwner => {
-                f.write_str("private file is owned by another effective uid")
+                f.write_str("private file is owned by a uid other than the effective uid")
             }
             PrivateFileError::TooLarge => f.write_str("private file exceeds the byte limit"),
             PrivateFileError::Read(error) => write!(f, "read private file: {error}"),
@@ -1296,7 +1296,7 @@ mod tests {
             let result = read_private_file_nofollow(&fifo_in_thread, 4096);
             let _ = tx.send(matches!(result, Err(PrivateFileError::NotRegularFile)));
         });
-        match rx.recv_timeout(Duration::from_secs(1)) {
+        match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(rejected) => assert!(rejected, "FIFO must be rejected as non-regular"),
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 // A regression to a blocking open is unblocked by adding a
@@ -1371,10 +1371,14 @@ mod tests {
         use std::os::unix::fs::MetadataExt;
 
         let path = Path::new("/etc/passwd");
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
             eprintln!("SKIP: /etc/passwd is unavailable");
             return;
         };
+        if !meta.is_file() {
+            eprintln!("SKIP: /etc/passwd is not a regular file");
+            return;
+        }
         if meta.uid() == euid() {
             eprintln!("SKIP: /etc/passwd is owned by the test user");
             return;
