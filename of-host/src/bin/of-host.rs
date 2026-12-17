@@ -249,7 +249,11 @@ async fn run_async(
         Some(fence_file) => match store.with_fence_file(fence_file) {
             Ok(store) => store,
             Err(error) => {
-                tracing::error!(%error, "revision fence unreadable; refusing to start");
+                tracing::error!(
+                    %error,
+                    path = %fence_file.display(),
+                    "revision fence unreadable; refusing to start"
+                );
                 return Err(ExitCode::from(2));
             }
         },
