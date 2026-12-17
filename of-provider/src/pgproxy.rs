@@ -1523,7 +1523,9 @@ mod tests {
         tokio::spawn(async move {
             let mut sql = b"SELECT ".to_vec();
             sql.extend(std::iter::repeat_n(b'1', 3_000));
-            let _ = c_tx.write_all(&sql_frame(&String::from_utf8_lossy(&sql))).await;
+            let _ = c_tx
+                .write_all(&sql_frame(&String::from_utf8_lossy(&sql)))
+                .await;
         });
         let outcome = tokio::time::timeout(
             Duration::from_secs(2),

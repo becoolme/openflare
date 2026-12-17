@@ -529,21 +529,24 @@ fn tail_worker_enriches_real_workerd_trace_items() {
         "/throw",
         &[("x-of-invocation-id", throwing_invocation_id)],
     );
-    assert_eq!(status, 500, "body: {body}\nworkerd log:\n{}", world.output());
+    assert_eq!(
+        status,
+        500,
+        "body: {body}\nworkerd log:\n{}",
+        world.output()
+    );
     assert!(
         body.contains("Internal Server Error"),
         "workerd exception body changed shape: {body}"
     );
     let seen = wait_for(sink_port, "the throwing invocation", |records| {
-        records.iter().any(|r| {
-            r["kind"] == "exception" && r["invocationId"] == throwing_invocation_id
-        })
+        records
+            .iter()
+            .any(|r| r["kind"] == "exception" && r["invocationId"] == throwing_invocation_id)
     });
     let exception_record = seen
         .iter()
-        .find(|r| {
-            r["kind"] == "exception" && r["invocationId"] == throwing_invocation_id
-        })
+        .find(|r| r["kind"] == "exception" && r["invocationId"] == throwing_invocation_id)
         .expect("exception record");
     assert!(
         exception_record["message"]

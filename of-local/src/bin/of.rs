@@ -14,9 +14,9 @@ use of_local::cli::k2::cmd_k2;
 use of_local::cli::output::{json_mode, print_error_json, print_json};
 use of_local::cli::pg::cmd_pg;
 use of_local::cli::plane::{
-    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, plane_unreachable_message,
-    plane_worker_base, plane_worker_name, resource_list, selected_plane_profile, wait_plane_op,
-    INVALID_CREDENTIAL_HINT,
+    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context,
+    plane_unreachable_message, plane_worker_base, plane_worker_name, resource_list,
+    selected_plane_profile, wait_plane_op, INVALID_CREDENTIAL_HINT,
 };
 use of_local::cli::secrets_store::cmd_secrets_store;
 use of_local::cli::vectorize::cmd_vectorize;
@@ -853,7 +853,9 @@ fn canonical_subcommand_token<'a>(
     }
 }
 
-fn family_option_names(family: &str) -> (
+fn family_option_names(
+    family: &str,
+) -> (
     std::collections::BTreeSet<String>,
     std::collections::BTreeSet<String>,
 ) {
@@ -1087,9 +1089,9 @@ fn host_status_view(root: &Path) -> serde_json::Value {
     match std::fs::read(&host_status) {
         Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
             .map(|v| serde_json::json!({"running": true, "status": v}))
-            .unwrap_or_else(|_| {
-                serde_json::json!({"running": false, "error": "host-status.json unreadable"})
-            }),
+            .unwrap_or_else(
+                |_| serde_json::json!({"running": false, "error": "host-status.json unreadable"}),
+            ),
         Err(_) => serde_json::json!({"running": false}),
     }
 }
@@ -3330,7 +3332,10 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     if cfg.profiles.is_empty() {
-        println!("no profiles configured; {}", of_local::plane::sign_in_hint());
+        println!(
+            "no profiles configured; {}",
+            of_local::plane::sign_in_hint()
+        );
         return Ok(());
     }
     for (name, profile) in &cfg.profiles {
@@ -8433,17 +8438,19 @@ async fn cmd_deploy_plane_inner(
     // create a worker the lookup above did not find; a redeploy goes straight
     // to deploy-source, which uploads and activates a new version.
     if !worker_exists {
-        deploy_step!(client
-            .post(
-                &format!("/api/v1/cells/{cell}/workers"),
-                serde_json::json!({
-                    "teamId": team,
-                    "name": name,
-                    "entrypoint": main_module,
-                    "compatibilityDate": body["compatibilityDate"],
-                }),
-            )
-            .await);
+        deploy_step!(
+            client
+                .post(
+                    &format!("/api/v1/cells/{cell}/workers"),
+                    serde_json::json!({
+                        "teamId": team,
+                        "name": name,
+                        "entrypoint": main_module,
+                        "compatibilityDate": body["compatibilityDate"],
+                    }),
+                )
+                .await
+        );
     }
     let mut hostnames_attached = 0usize;
     let mut hostnames_pending: Vec<&String> = hostnames_to_claim.iter().collect();
@@ -8452,12 +8459,14 @@ async fn cmd_deploy_plane_inner(
     // hostname conflict fails before the new version becomes live.
     if !worker_has_active_version {
         for hostname in hostnames_pending.drain(..) {
-            deploy_step!(client
-                .post(
-                    &format!("{worker_path}/hostnames"),
-                    serde_json::json!({"hostname": hostname}),
-                )
-                .await);
+            deploy_step!(
+                client
+                    .post(
+                        &format!("{worker_path}/hostnames"),
+                        serde_json::json!({"hostname": hostname}),
+                    )
+                    .await
+            );
             hostnames_attached += 1;
         }
     }
@@ -8484,55 +8493,65 @@ async fn cmd_deploy_plane_inner(
             objects.insert(digest.clone(), bytes);
         }
         for (digest, bytes) in objects {
-            deploy_step!(client
-                .put_bytes(
-                    &format!("/api/v1/cells/{cell}/teams/{team}/assets/objects/{digest}"),
-                    bytes,
-                    "application/octet-stream",
-                )
-                .await);
+            deploy_step!(
+                client
+                    .put_bytes(
+                        &format!("/api/v1/cells/{cell}/teams/{team}/assets/objects/{digest}"),
+                        bytes,
+                        "application/octet-stream",
+                    )
+                    .await
+            );
         }
-        deploy_step!(client
-            .put_bytes(
-                &format!(
-                    "/api/v1/cells/{cell}/teams/{team}/assets/manifests/{}",
-                    pending.manifest_digest
-                ),
-                &pending.manifest_bytes,
-                "application/json",
-            )
-            .await);
+        deploy_step!(
+            client
+                .put_bytes(
+                    &format!(
+                        "/api/v1/cells/{cell}/teams/{team}/assets/manifests/{}",
+                        pending.manifest_digest
+                    ),
+                    &pending.manifest_bytes,
+                    "application/json",
+                )
+                .await
+        );
     }
     if !secret_uploads.is_empty() {
         let secret_base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/secrets");
         for (key, value) in &secret_uploads {
             let segment = deploy_step!(of_local::plane::id_segment(key));
-            deploy_step!(client
-                .put(
-                    &format!("{secret_base}/{segment}"),
-                    serde_json::json!({"value": value}),
-                )
-                .await);
+            deploy_step!(
+                client
+                    .put(
+                        &format!("{secret_base}/{segment}"),
+                        serde_json::json!({"value": value}),
+                    )
+                    .await
+            );
         }
     }
-    let deployed = deploy_step!(client
-        .post(
-            &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
-            body,
-        )
-        .await);
+    let deployed = deploy_step!(
+        client
+            .post(
+                &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
+                body,
+            )
+            .await
+    );
     let urls: Vec<String> = hostname_plan
         .desired
         .iter()
         .map(|h| format!("https://{h}"))
         .collect();
     for hostname in hostnames_pending {
-        deploy_step!(client
-            .post(
-                &format!("{worker_path}/hostnames"),
-                serde_json::json!({"hostname": hostname}),
-            )
-            .await);
+        deploy_step!(
+            client
+                .post(
+                    &format!("{worker_path}/hostnames"),
+                    serde_json::json!({"hostname": hostname}),
+                )
+                .await
+        );
         hostnames_attached += 1;
     }
     if !args.iter().any(|a| a == "--json") {
@@ -9611,10 +9630,9 @@ mod tests {
             "{err}"
         );
 
-        let nested = validate_subcommand_tokens(&argv(&[
-            "queues", "consumer", "htp", "add", "queue",
-        ]))
-        .unwrap_err();
+        let nested =
+            validate_subcommand_tokens(&argv(&["queues", "consumer", "htp", "add", "queue"]))
+                .unwrap_err();
         assert!(
             nested.contains("unknown queues consumer subcommand 'htp'"),
             "{nested}"
@@ -9645,14 +9663,7 @@ mod tests {
             &["versions", "--root", "root", "worker"],
             &["workflows", "--root", "root", "worker"],
             &["containers", "builds", "web"],
-            &[
-                "containers",
-                "build-env",
-                "--secret",
-                "set",
-                "web",
-                "KEY",
-            ],
+            &["containers", "build-env", "--secret", "set", "web", "KEY"],
         ];
         for args in valid {
             assert!(
@@ -9662,16 +9673,14 @@ mod tests {
             );
         }
 
-        let versions = validate_subcommand_tokens(&argv(&[
-            "versions", "lst", "worker", "--root", "root",
-        ]))
-        .unwrap_err();
+        let versions =
+            validate_subcommand_tokens(&argv(&["versions", "lst", "worker", "--root", "root"]))
+                .unwrap_err();
         assert!(versions.contains("did you mean 'list'?"), "{versions}");
 
-        let builds = validate_subcommand_tokens(&argv(&[
-            "containers", "builds", "log", "web", "build-id",
-        ]))
-        .unwrap_err();
+        let builds =
+            validate_subcommand_tokens(&argv(&["containers", "builds", "log", "web", "build-id"]))
+                .unwrap_err();
         assert!(
             builds.contains("unknown containers builds subcommand 'log'"),
             "{builds}"
@@ -9681,44 +9690,39 @@ mod tests {
 
     #[test]
     fn subcommand_scanner_respects_interspersed_options_and_defers_unknown_options() {
-        let interspersed = validate_subcommand_tokens(&argv(&[
-            "kv", "--profile", "default", "namspace", "list",
-        ]))
-        .unwrap_err();
+        let interspersed =
+            validate_subcommand_tokens(&argv(&["kv", "--profile", "default", "namspace", "list"]))
+                .unwrap_err();
         assert!(
             interspersed.contains("unknown kv subcommand 'namspace'"),
             "{interspersed}"
         );
 
-        let bare = validate_subcommand_tokens(&argv(&[
-            "kv", "--json", "namspace", "list",
-        ]))
-        .unwrap_err();
+        let bare =
+            validate_subcommand_tokens(&argv(&["kv", "--json", "namspace", "list"])).unwrap_err();
         assert!(bare.contains("unknown kv subcommand 'namspace'"), "{bare}");
 
-        assert!(
-            validate_subcommand_tokens(&argv(&["kv", "--wat", "namespace", "list"])).is_ok()
-        );
+        assert!(validate_subcommand_tokens(&argv(&["kv", "--wat", "namespace", "list"])).is_ok());
         assert!(
             validate_subcommand_tokens(&argv(&["kv", "--json=true", "namspace", "list"])).is_ok()
         );
-        assert!(
-            validate_subcommand_tokens(&argv(&[
-                "kv", "--profile", "--json", "namspace", "list",
-            ]))
-            .is_ok()
-        );
-        assert!(
-            validate_subcommand_tokens(&argv(&[
-                "containers",
-                "build-env",
-                "--secret",
-                "set",
-                "web",
-                "KEY",
-            ]))
-            .is_ok()
-        );
+        assert!(validate_subcommand_tokens(&argv(&[
+            "kv",
+            "--profile",
+            "--json",
+            "namspace",
+            "list",
+        ]))
+        .is_ok());
+        assert!(validate_subcommand_tokens(&argv(&[
+            "containers",
+            "build-env",
+            "--secret",
+            "set",
+            "web",
+            "KEY",
+        ]))
+        .is_ok());
     }
 
     #[test]
@@ -10263,10 +10267,8 @@ mod tests {
     #[derive(Clone)]
     struct MockBrowserPlaneState {
         registration_attempts: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-        registration_attempt_times:
-            std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
-        completed_registrations:
-            std::sync::Arc<std::sync::Mutex<Vec<CompletedRegistration>>>,
+        registration_attempt_times: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+        completed_registrations: std::sync::Arc<std::sync::Mutex<Vec<CompletedRegistration>>>,
         exchanges: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         registration_responses:
             std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<MockPlaneResponse>>>,
@@ -10581,8 +10583,7 @@ mod tests {
         let attempt_times = state.registration_attempt_times.lock().unwrap();
         assert_eq!(attempt_times.len(), 2);
         assert!(
-            attempt_times[1].duration_since(attempt_times[0])
-                >= std::time::Duration::from_secs(1),
+            attempt_times[1].duration_since(attempt_times[0]) >= std::time::Duration::from_secs(1),
             "Retry-After was not honored"
         );
         drop(attempt_times);
@@ -10801,7 +10802,10 @@ mod tests {
         let CliAuthRegisterError::Failure(message) = err else {
             panic!("registration redirect did not fail as a plain error: {err:?}");
         };
-        assert!(message.contains("refusing to follow redirects"), "{message}");
+        assert!(
+            message.contains("refusing to follow redirects"),
+            "{message}"
+        );
         assert_eq!(
             rig.target_hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -11560,8 +11564,7 @@ mod tests {
             loop {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream
-                            .set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                         let mut buf = Vec::new();
                         let _ = stream.read_to_end(&mut buf);
                         return Some(String::from_utf8_lossy(&buf).into_owned());
@@ -11584,7 +11587,10 @@ mod tests {
             "squatted listener must receive nothing, got {captured:?}"
         );
         assert!(err.contains("socket runtime dir"), "{err}");
-        assert!(!err.contains(token), "token must not leak into error: {err}");
+        assert!(
+            !err.contains(token),
+            "token must not leak into error: {err}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 

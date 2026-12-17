@@ -609,7 +609,12 @@ fn promote_checked_rejects_stale_expected_values() {
     let p = promoter(store, clock, tmp.path().join("promoted"), "promoter");
 
     let err = f
-        .promote_checked(&p, Some(plan.expected_epoch), Some(plan.expected_lsn + 1), None)
+        .promote_checked(
+            &p,
+            Some(plan.expected_epoch),
+            Some(plan.expected_lsn + 1),
+            None,
+        )
         .unwrap_err();
     assert!(matches!(err, FollowerError::Corrupt(_)), "{err:?}");
     let err = f
@@ -668,7 +673,12 @@ fn successful_promotion_prunes_backup_images() {
     std::fs::write(&db_file, b"untrusted previous image").unwrap();
     std::fs::write(dir.join("db.sqlite.promote-backup-old"), b"old backup").unwrap();
 
-    let p = promoter(store.clone(), clock.clone(), writer_root.clone(), "promoter");
+    let p = promoter(
+        store.clone(),
+        clock.clone(),
+        writer_root.clone(),
+        "promoter",
+    );
     let out = f.promote(&p).unwrap();
     let backups: Vec<_> = std::fs::read_dir(dir)
         .unwrap()
@@ -687,7 +697,11 @@ fn successful_promotion_prunes_backup_images() {
     // than leaving a full database copy behind for the process lifetime.
     let mut handle = out.handle.clone();
     p.release(DB, &mut handle, clock.now_ms()).unwrap();
-    std::fs::write(dir.join("db.sqlite.promote-backup-crash"), b"crash leftover").unwrap();
+    std::fs::write(
+        dir.join("db.sqlite.promote-backup-crash"),
+        b"crash leftover",
+    )
+    .unwrap();
     let new_reg = writer(store, clock, writer_root, 0);
     let _new = new_reg.get(D1, DB).unwrap();
     assert!(
