@@ -322,9 +322,7 @@ fn pending_after_ack(
 ) -> Vec<PendingRecord> {
     records
         .into_iter()
-        .filter(|record| {
-            record.record.seq > acked.get(&record.boot_id).copied().unwrap_or(0)
-        })
+        .filter(|record| record.record.seq > acked.get(&record.boot_id).copied().unwrap_or(0))
         .collect()
 }
 

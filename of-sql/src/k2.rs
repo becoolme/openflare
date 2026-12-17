@@ -1218,10 +1218,7 @@ impl SqliteK2Backend {
             let mut records = 0u64;
             for _ in 0..K2_REAP_MAX_CHUNKS_PER_TABLE {
                 let n = tx
-                    .execute(
-                        K2_REAP_RECORD_CHUNK_DELETE_SQL,
-                        params![cutoff, chunk],
-                    )
+                    .execute(K2_REAP_RECORD_CHUNK_DELETE_SQL, params![cutoff, chunk])
                     .map_err(EngineError::Sqlite)? as u64;
                 records = records.saturating_add(n);
                 if n < chunk as u64 {

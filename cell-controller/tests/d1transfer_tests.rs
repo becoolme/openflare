@@ -41,51 +41,54 @@ async fn start_plane() -> (String, PlaneStore) {
     let store = PlaneStore::default();
     let st = store.clone();
     let st2 = store.clone();
-    let app = Router::new()
-        .route(
-            "/api/internal/clusters/{cell}/of/d1-transfer-artifacts/{id}",
-            axum::routing::put(
-                move |axum::extract::Path((_cell, id)): axum::extract::Path<(String, String)>,
-                      headers: axum::http::HeaderMap,
-                      body: axum::body::Bytes| {
-                    let st = st.clone();
-                    async move {
-                        let sha = headers
-                            .get(TRANSFER_SHA256_HEADER)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_string();
-                        let bytes: u64 = headers
-                            .get(TRANSFER_BYTES_HEADER)
-                            .and_then(|v| v.to_str().ok())
-                            .and_then(|v| v.parse().ok())
-                            .unwrap_or(0);
-                        use sha2::Digest;
-                        assert_eq!(hex::encode(sha2::Sha256::digest(&body)), sha, "plane digest check");
-                        assert_eq!(body.len() as u64, bytes);
-                        st.artifacts
-                            .lock()
-                            .unwrap()
-                            .insert(id, (body.to_vec(), sha, bytes));
-                        axum::Json(serde_json::json!({"ok": true}))
-                    }
-                },
-            )
-            .get(
-                move |axum::extract::Path((_cell, id)): axum::extract::Path<(String, String)>| {
-                    let st = st2.clone();
-                    async move {
-                        let map = st.artifacts.lock().unwrap();
-                        match map.get(&id) {
-                            Some((bytes, _, _)) => {
-                                (axum::http::StatusCode::OK, bytes.clone()).into_response()
-                            }
-                            None => axum::http::StatusCode::NOT_FOUND.into_response(),
+    let app = Router::new().route(
+        "/api/internal/clusters/{cell}/of/d1-transfer-artifacts/{id}",
+        axum::routing::put(
+            move |axum::extract::Path((_cell, id)): axum::extract::Path<(String, String)>,
+                  headers: axum::http::HeaderMap,
+                  body: axum::body::Bytes| {
+                let st = st.clone();
+                async move {
+                    let sha = headers
+                        .get(TRANSFER_SHA256_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let bytes: u64 = headers
+                        .get(TRANSFER_BYTES_HEADER)
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|v| v.parse().ok())
+                        .unwrap_or(0);
+                    use sha2::Digest;
+                    assert_eq!(
+                        hex::encode(sha2::Sha256::digest(&body)),
+                        sha,
+                        "plane digest check"
+                    );
+                    assert_eq!(body.len() as u64, bytes);
+                    st.artifacts
+                        .lock()
+                        .unwrap()
+                        .insert(id, (body.to_vec(), sha, bytes));
+                    axum::Json(serde_json::json!({"ok": true}))
+                }
+            },
+        )
+        .get(
+            move |axum::extract::Path((_cell, id)): axum::extract::Path<(String, String)>| {
+                let st = st2.clone();
+                async move {
+                    let map = st.artifacts.lock().unwrap();
+                    match map.get(&id) {
+                        Some((bytes, _, _)) => {
+                            (axum::http::StatusCode::OK, bytes.clone()).into_response()
                         }
+                        None => axum::http::StatusCode::NOT_FOUND.into_response(),
                     }
-                },
-            ),
-        );
+                }
+            },
+        ),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
@@ -182,11 +185,19 @@ async fn export_then_import_roundtrip_through_cell_and_plane() {
     let (sql_url, registry) = start_of_sql(&tmp).await;
     let (plane_url, plane_store) = start_plane().await;
     write_rows(&registry, DB1);
-    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap());
+    let plane = Arc::new(
+        D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap(),
+    );
     let exec = make_executor(&sql_url, &tmp, plane);
 
     // EXPORT.
-    let export_op = op("op-export-1", 100, D1OpKind::Export, DB1, serde_json::json!({}));
+    let export_op = op(
+        "op-export-1",
+        100,
+        D1OpKind::Export,
+        DB1,
+        serde_json::json!({}),
+    );
     let result = exec.transfer_export(&export_op).await.expect("export");
     let bytes = result["bytes"].as_u64().unwrap();
     let sha = result["sha256"].as_str().unwrap();
@@ -217,15 +228,28 @@ async fn export_then_import_roundtrip_through_cell_and_plane() {
         "sha256": sha,
         "bytes": bytes,
     });
-    let import_op = op("op-import-1", 200, D1OpKind::Import, DB2, import_payload.clone());
+    let import_op = op(
+        "op-import-1",
+        200,
+        D1OpKind::Import,
+        DB2,
+        import_payload.clone(),
+    );
     let outcome = exec.transfer_import(&import_op).await.expect("import");
     assert!(outcome["statements"].as_u64().unwrap() > 0);
     assert_eq!(count_rows(&registry, DB2), 3);
 
     // Redelivered import op: same op id + seq => engine dedup replays, no double-apply.
-    let outcome2 = exec.transfer_import(&import_op).await.expect("redelivered import");
+    let outcome2 = exec
+        .transfer_import(&import_op)
+        .await
+        .expect("redelivered import");
     assert!(outcome2["statements"].as_u64().unwrap() > 0);
-    assert_eq!(count_rows(&registry, DB2), 3, "dedup must prevent double-apply");
+    assert_eq!(
+        count_rows(&registry, DB2),
+        3,
+        "dedup must prevent double-apply"
+    );
 }
 
 #[tokio::test]
@@ -234,7 +258,9 @@ async fn import_digest_mismatch_fails_closed() {
     let (sql_url, registry) = start_of_sql(&tmp).await;
     let (plane_url, plane_store) = start_plane().await;
     write_rows(&registry, DB1);
-    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap());
+    let plane = Arc::new(
+        D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap(),
+    );
     let exec = make_executor(&sql_url, &tmp, plane);
     // Plant an artifact, then claim a wrong digest.
     plane_store.artifacts.lock().unwrap().insert(
@@ -265,13 +291,18 @@ async fn export_payload_validation_is_strict() {
     let (sql_url, registry) = start_of_sql(&tmp).await;
     let (plane_url, _store) = start_plane().await;
     write_rows(&registry, DB1);
-    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap());
+    let plane = Arc::new(
+        D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap(),
+    );
     let exec = make_executor(&sql_url, &tmp, plane);
     for (name, payload) in [
         ("bad mode", serde_json::json!({"mode": "everything"})),
         ("unknown field", serde_json::json!({"surprise": 1})),
         ("empty tables", serde_json::json!({"tables": []})),
-        ("huge tables", serde_json::json!({"tables": vec![serde_json::json!("x"); 300]})),
+        (
+            "huge tables",
+            serde_json::json!({"tables": vec![serde_json::json!("x"); 300]}),
+        ),
     ] {
         let export_op = op("op-bad", 400, D1OpKind::Export, DB1, payload);
         let err = exec.transfer_export(&export_op).await.unwrap_err();
@@ -294,7 +325,9 @@ async fn import_payload_validation_is_strict() {
     let tmp = TempDir::new().unwrap();
     let (sql_url, _) = start_of_sql(&tmp).await;
     let (plane_url, _store) = start_plane().await;
-    let plane = Arc::new(D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap());
+    let plane = Arc::new(
+        D1TransferPlane::new(&plane_url, "cell-1", "token", Duration::from_secs(30)).unwrap(),
+    );
     let exec = make_executor(&sql_url, &tmp, plane);
     for payload in [
         serde_json::json!({"assetId": "../etc/passwd", "sha256": "a".repeat(64), "bytes": 10}),
@@ -314,11 +347,22 @@ async fn transfer_ops_require_control_plane_tenant_attribution() {
     // Neither endpoint is contacted: tenant validation must fail before any
     // artifact download/upload or of-sql submission.
     let plane = Arc::new(
-        D1TransferPlane::new("http://127.0.0.1:9", "cell-1", "token", Duration::from_secs(1))
-            .unwrap(),
+        D1TransferPlane::new(
+            "http://127.0.0.1:9",
+            "cell-1",
+            "token",
+            Duration::from_secs(1),
+        )
+        .unwrap(),
     );
     let exec = make_executor("http://127.0.0.1:9", &tmp, plane);
-    let mut export_op = op("op-no-tenant", 600, D1OpKind::Export, DB1, serde_json::json!({}));
+    let mut export_op = op(
+        "op-no-tenant",
+        600,
+        D1OpKind::Export,
+        DB1,
+        serde_json::json!({}),
+    );
     export_op.tenant_id = None;
     let err = exec.transfer_export(&export_op).await.unwrap_err();
     assert!(err.contains("tenantId"), "{err}");

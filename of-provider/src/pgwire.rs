@@ -123,10 +123,7 @@ pub struct Ready {
 }
 
 fn allow_private_pg_origin() -> bool {
-    std::env::var("OF_ALLOW_PRIVATE_PG_ORIGIN")
-        .ok()
-        .as_deref()
-        == Some("1")
+    std::env::var("OF_ALLOW_PRIVATE_PG_ORIGIN").ok().as_deref() == Some("1")
 }
 
 async fn dial_tcp(host: &str, port: u16, enforce_public: bool) -> Result<TcpStream, WireError> {
@@ -187,11 +184,13 @@ async fn connect_inner(tcp: &PgTcpCredential, enforce_public: bool) -> Result<Pg
                 .await
                 .map_err(|f| f.error),
         },
-        SslMode::Prefer => match connect_ssl(tcp, Verify::EncryptionOnly, false, enforce_public).await {
-            Ok(conn) => Ok(conn),
-            Err(f) if f.retry_plaintext => connect_plain(tcp, enforce_public).await,
-            Err(f) => Err(f.error),
-        },
+        SslMode::Prefer => {
+            match connect_ssl(tcp, Verify::EncryptionOnly, false, enforce_public).await {
+                Ok(conn) => Ok(conn),
+                Err(f) if f.retry_plaintext => connect_plain(tcp, enforce_public).await,
+                Err(f) => Err(f.error),
+            }
+        }
         SslMode::Require => {
             // libpq backwards-compatibility rule: with a root CA file
             // present, `require` verifies the chain like `verify-ca`.
@@ -1980,7 +1979,13 @@ mod tests {
             }
         });
 
-        for host in ["127.0.0.1", "localhost", "::1", "169.254.169.254", "10.0.0.1"] {
+        for host in [
+            "127.0.0.1",
+            "localhost",
+            "::1",
+            "169.254.169.254",
+            "10.0.0.1",
+        ] {
             let mut c = cred(port, Some(SslMode::Disable), None);
             c.host = host.to_string();
             let err = connect(&c, Duration::from_millis(500)).await.err();

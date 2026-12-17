@@ -316,7 +316,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )
             })
             .map(std::sync::Arc::new)
-            .map_err(|e| tracing::error!(%e, "volume restore executor init failed — capability off"))
+            .map_err(
+                |e| tracing::error!(%e, "volume restore executor init failed — capability off"),
+            )
             .ok()
         }
         None => None,

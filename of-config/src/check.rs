@@ -812,7 +812,10 @@ mod tests {
     use std::path::PathBuf;
 
     mod write_executable {
-        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-support/write_executable.rs"
+        ));
     }
     use write_executable::write_executable_script;
 

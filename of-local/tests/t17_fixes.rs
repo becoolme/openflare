@@ -368,11 +368,7 @@ fn init_rejects_stub_mode_with_real_workerd() {
     let root = root().join("d5-mismatch");
     std::fs::create_dir_all(&root).unwrap();
     let fake = root.join("fake-workerd");
-    write_executable::write_executable_script(
-        &fake,
-        "#!/bin/sh\necho 'workerd 2025.1.0'\n",
-        0o755,
-    );
+    write_executable::write_executable_script(&fake, "#!/bin/sh\necho 'workerd 2025.1.0'\n", 0o755);
     let exe = env!("CARGO_BIN_EXE_of");
     let out = std::process::Command::new(exe)
         .args(["init", "--root"])
@@ -448,11 +444,7 @@ fn init_reconfigure_rejects_on_drift_and_rewrites() {
     // harmless fake so these invocations exercise config semantics.
     // (outside `root` — init requires an EMPTY root dir)
     let fake = root.parent().unwrap().join("d7-fake-workerd");
-    write_executable::write_executable_script(
-        &fake,
-        "#!/bin/sh\necho 'workerd 2026.1.0'\n",
-        0o755,
-    );
+    write_executable::write_executable_script(&fake, "#!/bin/sh\necho 'workerd 2026.1.0'\n", 0o755);
     let fake_s = fake.to_str().unwrap().to_string();
     let run = |args: &[&str]| std::process::Command::new(exe).args(args).output().unwrap();
     let w = fake_s.as_str();
