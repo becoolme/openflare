@@ -12,3 +12,7 @@ Clippy warning counts are ratcheted shrink-only against
 `scripts/clippy-baseline.json`: fix new warnings instead of growing the
 baseline. Regenerate the baseline deliberately after reducing counts with
 `node scripts/check-clippy-ratchet.mjs --write <clippy-json>`.
+
+CI enforces Rust formatting with `cargo fmt --all -- --check` in the lint job.
+Run `cargo fmt` before pushing. Keep formatting-only commits free of semantic
+changes and list their revisions in `.git-blame-ignore-revs`.
