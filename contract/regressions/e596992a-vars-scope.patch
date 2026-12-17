@@ -1,0 +1,13 @@
+--- a/vrt-config/src/capnp.rs
++++ b/vrt-config/src/capnp.rs
+@@ -3404,9 +3404,9 @@ pub fn resolve_var<'m>(
+     tenant_id: &str,
+     var_ref: &str,
+ ) -> Result<&'m str, ConfigError> {
+-    vars.get(tenant_id)
+-        .and_then(|m| m.get(var_ref))
++    vars.values()
++        .find_map(|m| m.get(var_ref))
+         .map(|v| v.as_str())
+         .ok_or(ConfigError::UnresolvedReference("varRef"))
+ }

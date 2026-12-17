@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "workerd-load-calibration-v1",
+  "description": "Mechanism B executable load calibration. Each case renders a minimal workerd capnp config and runs the pinned Linux workerd binary with `workerd test <config> __vrt_preflight_no_tests__`; the non-matching filter loads/compiles every service but executes no test handler. Expectations are independently approved here before execution.",
+  "subjects": {
+    "outboundConnections": {
+      "sourceBasis": "Pinned VRT workerd.capnp documents limits.outboundConnections as simultaneous outbound connections, with 0 meaning unlimited. The binary emits the exact maximum diagnostic for 1001. snapshot-protocol MAX_OUTBOUND_CONNECTIONS records the same 1000 boundary."
+    },
+    "cpuMemorySubrequests": {
+      "sourceBasis": "Pinned VRT workerd.capnp types cpuMs/memoryMb/subRequests as UInt32 and documents 0 as unlimited. No smaller binary upper bound is documented there; Control/runtime maxima are platform policy and are compared separately rather than assumed."
+    },
+    "compatibility": {
+      "sourceBasis": "workerd --version and its load diagnostics are the executable authority for the pinned binary. The generated repository constants come from of-config/compat/compatibility-date.capnp and are compared, not treated as the authority."
+    },
+    "unixSocketPath": {
+      "sourceBasis": "Linux Unix-domain socket sun_path limit: 108 bytes including the terminating NUL, so 107 pathname bytes is the final accepted length. The pinned binary emits `path must be shorter than SUN_LEN` at 108 bytes."
+    }
+  },
+  "cases": [
+    { "id": "baseline", "kind": "baseline", "expect": "accept" },
+
+    { "id": "outbound-zero-unlimited", "kind": "limit", "field": "outboundConnections", "value": 0, "expect": "accept" },
+    { "id": "outbound-one", "kind": "limit", "field": "outboundConnections", "value": 1, "expect": "accept" },
+    { "id": "outbound-max-1000", "kind": "limit", "field": "outboundConnections", "value": 1000, "expect": "accept" },
+    { "id": "outbound-above-max-1001", "kind": "limit", "field": "outboundConnections", "value": 1001, "expect": "reject", "diagnostic": "limits.outboundConnections is 1001, above the maximum of 1000" },
+
+    { "id": "cpu-zero-unlimited", "kind": "limit", "field": "cpuMs", "value": 0, "expect": "accept" },
+    { "id": "cpu-control-max-300000", "kind": "limit", "field": "cpuMs", "value": 300000, "expect": "accept" },
+    { "id": "cpu-above-control-max-300001", "kind": "limit", "field": "cpuMs", "value": 300001, "expect": "accept", "comparison": "control-platform-policy-stricter-than-workerd-load" },
+    { "id": "memory-zero-unlimited", "kind": "limit", "field": "memoryMb", "value": 0, "expect": "accept" },
+    { "id": "memory-control-max-4096", "kind": "limit", "field": "memoryMb", "value": 4096, "expect": "accept" },
+    { "id": "memory-above-control-max-4097", "kind": "limit", "field": "memoryMb", "value": 4097, "expect": "accept", "comparison": "control-platform-policy-stricter-than-workerd-load" },
+    { "id": "subrequests-zero-unlimited", "kind": "limit", "field": "subRequests", "value": 0, "expect": "accept" },
+    { "id": "subrequests-control-max-10000", "kind": "limit", "field": "subRequests", "value": 10000, "expect": "accept" },
+    { "id": "subrequests-above-control-max-10001", "kind": "limit", "field": "subRequests", "value": 10001, "expect": "accept", "comparison": "control-platform-policy-stricter-than-workerd-load" },
+
+    { "id": "compat-date-generated-max-2026-11-23", "kind": "compatDate", "value": "2026-11-23", "expect": "accept" },
+    { "id": "compat-date-after-generated-max-2026-11-24", "kind": "compatDate", "value": "2026-11-24", "expect": "accept", "comparison": "binary-newer-than-vendored-compat-table" },
+    { "id": "compat-date-binary-max-2026-11-30", "kind": "compatDate", "value": "2026-11-30", "expect": "accept" },
+    { "id": "compat-date-after-binary-max-2026-12-01", "kind": "compatDate", "value": "2026-12-01", "expect": "reject", "diagnostic": "newest date supported by this server binary is \"2026-11-30\"" },
+    { "id": "compat-flag-stable-no-date", "kind": "compatFlags", "value": ["queue_consumer_no_wait_for_wait_until"], "expect": "accept" },
+    { "id": "compat-flag-unknown", "kind": "compatFlags", "value": ["definitely_not_a_real_flag_z9"], "expect": "reject", "diagnostic": "No such compatibility flag: definitely_not_a_real_flag_z9" },
+    { "id": "compat-flag-empty", "kind": "compatFlags", "value": [""], "expect": "reject", "diagnostic": "No such compatibility flag" },
+    { "id": "compat-flag-unknown-len64", "kind": "compatFlags", "value": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "expect": "reject", "diagnostic": "No such compatibility flag" },
+    { "id": "compat-flag-unknown-len65", "kind": "compatFlags", "value": ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"], "expect": "reject", "diagnostic": "No such compatibility flag", "comparison": "workerd-rejects-unknown-semantic-before-repository-lexical-length-policy" },
+
+    { "id": "unix-path-106", "kind": "unixSocketPathLength", "value": 106, "expect": "accept" },
+    { "id": "unix-path-107-max", "kind": "unixSocketPathLength", "value": 107, "expect": "accept" },
+    { "id": "unix-path-108-above-max", "kind": "unixSocketPathLength", "value": 108, "expect": "reject", "diagnostic": "path must be shorter than SUN_LEN" },
+
+    { "id": "negative-unknown-worker-field", "kind": "rawExtraWorkerField", "value": "inventedFieldForCalibration = 1", "expect": "reject", "diagnostic": "inventedFieldForCalibration" },
+    { "id": "negative-malformed-capnp", "kind": "malformed", "expect": "reject", "diagnostic": "Parse error" }
+  ]
+}

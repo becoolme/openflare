@@ -1,0 +1,426 @@
+{
+  "schemaVersion": 1,
+  "id": "runtime.metrics.live-state",
+  "version": 1,
+  "owner": "runtime-metrics",
+  "basis": {
+    "kind": "pinned-protocol",
+    "ref": "of-config/system-workers/workflows/binding.of.worker.js#instanceStatusName"
+  },
+  "adapter": "runtime-live-state",
+  "evidenceTest": "of-host/tests/live_instance_metrics.rs;of-sql/tests/queue_delivered_metrics.rs",
+  "cases": [
+    {
+      "id": "queued",
+      "hex": "ff0f4900",
+      "state": 0,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      }
+    },
+    {
+      "id": "running",
+      "hex": "ff0f4902",
+      "state": 1,
+      "counts": {
+        "running": 1,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      }
+    },
+    {
+      "id": "paused",
+      "hex": "ff0f4904",
+      "state": 2,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      }
+    },
+    {
+      "id": "errored",
+      "hex": "ff0f4906",
+      "state": 3,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 1
+      }
+    },
+    {
+      "id": "terminated",
+      "hex": "ff0f4908",
+      "state": 4,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      }
+    },
+    {
+      "id": "complete",
+      "hex": "ff0f490a",
+      "state": 5,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 1,
+        "errored": 0
+      }
+    },
+    {
+      "id": "waitingForPause",
+      "hex": "ff0f490c",
+      "state": 6,
+      "counts": {
+        "running": 0,
+        "waiting": 0,
+        "completed": 0,
+        "errored": 0
+      }
+    },
+    {
+      "id": "waiting",
+      "hex": "ff0f490e",
+      "state": 7,
+      "counts": {
+        "running": 0,
+        "waiting": 1,
+        "completed": 0,
+        "errored": 0
+      }
+    },
+    {
+      "id": "truncated",
+      "hex": "ff0f49",
+      "reject": true
+    },
+    {
+      "id": "negative",
+      "hex": "ff0f4901",
+      "reject": true
+    },
+    {
+      "id": "unknown",
+      "hex": "ff0f4910",
+      "reject": true
+    },
+    {
+      "id": "version-drift",
+      "hex": "ff104902",
+      "reject": true
+    },
+    {
+      "id": "trailing",
+      "hex": "ff0f490200",
+      "reject": true
+    }
+  ],
+  "queueCases": [
+    {
+      "id": "ack-and-restart",
+      "steps": [
+        {
+          "op": "send",
+          "n": 2
+        },
+        {
+          "op": "claim",
+          "n": 2
+        },
+        {
+          "op": "ack",
+          "expected": 2
+        },
+        {
+          "op": "reopen",
+          "expected": 2
+        }
+      ]
+    },
+    {
+      "id": "retry-is-not-delivery",
+      "steps": [
+        {
+          "op": "send",
+          "n": 1
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "retry",
+          "expected": 0
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "ack",
+          "expected": 1
+        }
+      ]
+    },
+    {
+      "id": "duplicate-ack",
+      "steps": [
+        {
+          "op": "send",
+          "n": 1
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "ack",
+          "expected": 1
+        },
+        {
+          "op": "ack",
+          "reject": true,
+          "expected": 1
+        },
+        {
+          "op": "reopen",
+          "expected": 1
+        }
+      ]
+    },
+    {
+      "id": "stale-lease",
+      "steps": [
+        {
+          "op": "send",
+          "n": 1
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "advance",
+          "ms": 30001
+        },
+        {
+          "op": "ack",
+          "reject": true,
+          "expected": 0
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "ack",
+          "expected": 1
+        }
+      ]
+    },
+    {
+      "id": "partial-batch-rolls-back",
+      "steps": [
+        {
+          "op": "send",
+          "n": 2
+        },
+        {
+          "op": "claim",
+          "n": 2
+        },
+        {
+          "op": "invalid-ack",
+          "reject": true,
+          "expected": 0
+        },
+        {
+          "op": "ack",
+          "expected": 2
+        }
+      ]
+    },
+    {
+      "id": "dead-letter-is-not-delivery",
+      "steps": [
+        {
+          "op": "send",
+          "n": 1
+        },
+        {
+          "op": "claim",
+          "n": 1
+        },
+        {
+          "op": "dead",
+          "expected": 0
+        },
+        {
+          "op": "reopen",
+          "expected": 0
+        }
+      ]
+    }
+  ],
+  "activityCases": [
+    {
+      "id": "workflow.activity.parallel-waits-and-step",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "step",
+          "active": true,
+          "expected": 1
+        },
+        {
+          "type": "wait",
+          "id": "b",
+          "expected": 1
+        },
+        {
+          "type": "step",
+          "active": false,
+          "expected": 7
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "resolve",
+          "id": "b",
+          "expected": 1
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.wait-rejection",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "reject",
+          "id": "a",
+          "expected": 1
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-2",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 2,
+          "expected": 2
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 2
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-3",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 3,
+          "expected": 3
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 3
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-4",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 4,
+          "expected": 4
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 4
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-5",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 5,
+          "expected": 5
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 5
+        }
+      ]
+    },
+    {
+      "id": "workflow.activity.preserve-state-6",
+      "actions": [
+        {
+          "type": "wait",
+          "id": "a",
+          "expected": 7
+        },
+        {
+          "type": "status",
+          "status": 6,
+          "expected": 6
+        },
+        {
+          "type": "resolve",
+          "id": "a",
+          "expected": 6
+        }
+      ]
+    }
+  ]
+}

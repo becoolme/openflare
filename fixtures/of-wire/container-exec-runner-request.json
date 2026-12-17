@@ -1,0 +1,13 @@
+{
+  "command": {
+    "path": "/etc/os-release",
+    "type": "readFile"
+  },
+  "containerId": "ct_01",
+  "deadlineUnixMs": 1767225600000,
+  "execId": "cex_01",
+  "opId": "op_exec_01",
+  "replica": 0,
+  "tenant": "tn_01",
+  "timeoutMs": 5000
+}

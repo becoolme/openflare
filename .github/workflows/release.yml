@@ -1,0 +1,886 @@
+name: Release of CLI
+
+# `of-v*` tag push builds and publishes the `of` binary (plus the
+# `of-runtime-*` pack `of dev` downloads on first use) for
+# linux-x64/arm64 + macOS x64/arm64. Manual dispatch with `release_tag`
+# does the same for the dispatched commit; dispatch releases must run from
+# main so their sigstore identity passes the release verification policy.
+#
+# Every release evaluates the conformance gate
+# (scripts/check-conformance-gate.mjs): it requires a green Binding
+# conformance run for the release commit, or a recent default-branch run,
+# unless a dispatch-only override reason is supplied. The override is
+# recorded in the release manifest and notes. The release-inputs job also
+# requires the newest CHANGELOG.md entry to match the release tag before any
+# build starts.
+on:
+  push:
+    tags: ["of-v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to publish (e.g. of-v0.1.0); created on the dispatched ref"
+        required: false
+        type: string
+      conformance_override_reason:
+        description: "Bypass the recent-green conformance gate; the reason is recorded in the release"
+        required: false
+        type: string
+
+# Read-only by default. Only the release job can write release contents,
+# mint a GitHub OIDC token for keyless signing, or create attestations.
+permissions:
+  contents: read
+
+jobs:
+  conformance-gate:
+    name: Recent green conformance run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      status: ${{ steps.gate.outputs.status }}
+      run_url: ${{ steps.gate.outputs.run_url }}
+      run_id: ${{ steps.gate.outputs.run_id }}
+      run_sha: ${{ steps.gate.outputs.run_sha }}
+      run_branch: ${{ steps.gate.outputs.run_branch }}
+      run_completed_at: ${{ steps.gate.outputs.run_completed_at }}
+      override_reason: ${{ steps.gate.outputs.override_reason }}
+    steps:
+      # This job only reads workflow runs, so actions stay pinned to full
+      # commit SHAs to match the rest of the release workflow.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.22.1"
+      - name: Check conformance gate
+        id: gate
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CONFORMANCE_MAX_AGE_DAYS: "14"
+          CONFORMANCE_OVERRIDE_REASON: ${{ inputs.conformance_override_reason }}
+        run: |
+          set -euo pipefail
+          node scripts/check-conformance-gate.mjs \
+            --repo "$GITHUB_REPOSITORY" \
+            --sha "$GITHUB_SHA" \
+            --workflow conformance.yml \
+            --max-age-days "$CONFORMANCE_MAX_AGE_DAYS" \
+            --override-reason "$CONFORMANCE_OVERRIDE_REASON"
+
+  # Validate the release coordinates before spending four parallel build
+  # jobs on them. In particular, manual dispatch is limited to main because
+  # the sigstore verification policy accepts only main or an of-v* tag ref.
+  release-inputs:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.inputs.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Validate release coordinates
+        id: inputs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # The dispatch input is untrusted text: it reaches the shell only
+          # through the environment and is validated as a whole string.
+          TAG_INPUT: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="$TAG_INPUT"
+          # [[ =~ ]] anchors against the whole value (no per-line matching),
+          # and the explicit newline check keeps a multi-line value from ever
+          # reaching $GITHUB_OUTPUT.
+          if [[ "$tag" == *$'\n'* || ! "$tag" =~ ^of-v[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::invalid release tag"
+            exit 1
+          fi
+          case "$GITHUB_EVENT_NAME/$GITHUB_REF" in
+            push/refs/tags/$tag) ;;
+            workflow_dispatch/refs/heads/main) ;;
+            *)
+              echo "::error::release runs must be an of-v* tag push or a manual dispatch from refs/heads/main (got $GITHUB_EVENT_NAME on $GITHUB_REF)"
+              exit 1
+              ;;
+          esac
+          # A release tag is only valid when the commit being released already
+          # carries that version as the newest changelog entry. Checking here
+          # fails the workflow before the expensive build matrix starts.
+          python3 scripts/release/check-changelog.py --tag "$tag"
+          # Fail before the build matrix if an existing tag names another
+          # commit. The publish step re-checks this because tags are mutable,
+          # but the early check avoids signing evidence for the common case.
+          tag_exists=0
+          if tag_err=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1 >/dev/null); then
+            tag_exists=1
+          elif printf '%s' "$tag_err" | grep -q 'HTTP 404'; then
+            tag_exists=0
+          else
+            printf '%s\n' "$tag_err" >&2
+            echo "::error::unable to check whether tag $tag exists"
+            exit 1
+          fi
+          if [ "$tag_exists" = 1 ]; then
+            tagged_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq '.sha')
+            if [ "$tagged_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $tag resolves to $tagged_sha, not this build commit $GITHUB_SHA"
+              exit 1
+            fi
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: [release-inputs, conformance-gate]
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Native runners per arch — no cross toolchain, except macOS
+          # x64, which cross-compiles on an arm64 runner (same SDK; extra
+          # cargo target only). Keep both GNU/Linux legs on Ubuntu 22.04:
+          # the binaries dynamically link glibc, and artifacts built on
+          # 24.04 do not run on Debian 12 / Ubuntu 22.04. One job per
+          # platform: the runtime pack
+          # builds the heavy of-* binaries, and two full target trees on
+          # one runner would crowd its disk.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, name: linux-x64 }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, name: linux-arm64 }
+          - { os: macos-latest, target: aarch64-apple-darwin, name: macos-arm64 }
+          - { os: macos-latest, target: x86_64-apple-darwin, name: macos-x64 }
+    runs-on: ${{ matrix.os }}
+    env:
+      OF_RELEASE_TAG: ${{ needs.release-inputs.outputs.tag }}
+      # BSD tar on macOS would otherwise add AppleDouble `._*` entries.
+      COPYFILE_DISABLE: "1"
+    steps:
+      # This workflow publishes artifacts with a write-scoped token, so every
+      # action it runs is pinned to a full commit SHA instead of a mutable
+      # tag: a retagged action could otherwise alter the release. Bump each
+      # SHA and the ref comment together.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.target }}
+
+      # `of dev` needs of-host / of-provider / of-sql and the facade
+      # modules next to workerd. They ship as one per-platform
+      # `of-runtime-<platform>.tar.gz`; its sha256 is baked into `of`
+      # (OF_RUNTIME_SHA256), which downloads and verifies the pack on the
+      # first `of dev` — users install a single binary and nothing else.
+      - name: Build runtime pack
+        run: |
+          cargo build --release --locked --target ${{ matrix.target }} \
+            -p of-host --bin of-host \
+            -p of-provider --bin of-provider \
+            -p of-sql --bin of-sql
+          stage="$RUNNER_TEMP/of-runtime"
+          rm -rf "$stage"
+          mkdir -p "$stage/bin" "$stage/facade" dist
+          for b in of-host of-provider of-sql; do
+            cp "target/${{ matrix.target }}/release/$b" "$stage/bin/"
+          done
+          # Same facade layout as the of-local image (/usr/share/of/facade).
+          cp facade/manifest.json "$stage/facade/"
+          cp -R facade/dist facade/kitesurf-public "$stage/facade/"
+          tar -C "$stage" -czf "dist/of-runtime-${{ matrix.name }}.tar.gz" bin facade
+          sha=$(shasum -a 256 "dist/of-runtime-${{ matrix.name }}.tar.gz" | cut -d' ' -f1)
+          echo "OF_RUNTIME_SHA256=$sha" >> "$GITHUB_ENV"
+          ls -la dist
+
+      # of-bundler is a separate cargo workspace — rolldown's dep tree
+      # enables serde_json preserve_order/arbitrary_precision, and
+      # feature unification must not leak that into the shipped `of`.
+      # Release binaries embed the helper (build.rs OF_EMBED_BUNDLER);
+      # at run time it materializes to a hashed cache file, so the
+      # single `of` download stays self-contained.
+      - name: Build of
+        run: |
+          test -n "$OF_RUNTIME_SHA256"
+          cargo build --release --locked --manifest-path of-bundler/Cargo.toml --target ${{ matrix.target }}
+          OF_EMBED_BUNDLER="$PWD/of-bundler/target/${{ matrix.target }}/release/of-bundler" \
+            cargo build --release --locked -p of-local --bin of --target ${{ matrix.target }}
+          cp "target/${{ matrix.target }}/release/of" "dist/of-${{ matrix.name }}"
+
+      # Programmatic wrangler configs are evaluated by Node. Pin the same
+      # runtime line the repository tests with so the smoke below exercises
+      # the supported dependency rather than whichever runner image happens
+      # to be current.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.22.1"
+
+      # The x64 macOS leg cross-compiles on an Apple Silicon runner. Rosetta
+      # is not preinstalled there, and the smoke below deliberately executes
+      # the artifact rather than only inspecting it.
+      - name: Install Rosetta for the macOS x64 smoke
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          if ! /usr/bin/arch -x86_64 /usr/bin/true 2>/dev/null; then
+            sudo softwareupdate --install-rosetta --agree-to-license
+          fi
+          /usr/bin/arch -x86_64 /usr/bin/true
+
+      # Exercise the artifact through the same installer a fresh install
+      # uses. The checkout's helper script and in-repo bundler build tree are
+      # then moved away and no loader override is set. TypeScript and
+      # JavaScript programmatic configs must both check and build; TOML is
+      # the static control and must not depend on Node at all.
+      - name: Smoke test installed artifact
+        run: |
+          set -euo pipefail
+          smoke="$RUNNER_TEMP/of-artifact-smoke"
+          if [ -z "${OF_RELEASE_TAG:-}" ]; then
+            echo "OF_RELEASE_TAG is required for the artifact smoke" >&2
+            exit 1
+          fi
+          rm -rf "$smoke"
+          mkdir -p "$smoke/prefix" "$smoke/release"
+          cp "dist/of-${{ matrix.name }}" "$smoke/release/"
+          (
+            cd "$smoke/release"
+            shasum -a 256 "of-${{ matrix.name }}" > "of-${{ matrix.name }}.sha256"
+          )
+          OF_PLATFORM="${{ matrix.name }}" \
+            OF_RELEASE_BASE="file://$smoke/release" \
+            OF_PREFIX="$smoke/prefix" \
+            sh scripts/install-of.sh "$OF_RELEASE_TAG" >/dev/null
+          test -x "$smoke/prefix/of"
+          restore_checkout() {
+            if [ -f "$smoke/checkout-loader.mjs" ]; then
+              mv "$smoke/checkout-loader.mjs" scripts/load-wrangler-config.mjs
+            fi
+            if [ -d of-bundler/target.artifact-smoke ] && [ ! -e of-bundler/target ]; then
+              mv of-bundler/target.artifact-smoke of-bundler/target
+            fi
+          }
+          server_pid=""
+          stop_release_server() {
+            if [ -n "$server_pid" ]; then
+              kill "$server_pid" 2>/dev/null || true
+              wait "$server_pid" 2>/dev/null || true
+            fi
+          }
+          trap 'stop_release_server; restore_checkout' EXIT
+          mv scripts/load-wrangler-config.mjs "$smoke/checkout-loader.mjs"
+          test -d of-bundler/target
+          test ! -e of-bundler/target.artifact-smoke
+          mv of-bundler/target of-bundler/target.artifact-smoke
+          test ! -e scripts/load-wrangler-config.mjs
+          test ! -e of-bundler/target
+          unset OF_WRANGLER_CONFIG_LOADER OF_NODE_BIN
+
+          write_entry() {
+            cat > "$1/src.js" <<'EOF'
+          export default {
+            fetch() {
+              return new Response("ok");
+            }
+          };
+          EOF
+          }
+
+          mkdir -p "$smoke/project-ts"
+          write_entry "$smoke/project-ts"
+          cat > "$smoke/project-ts/wrangler.config.ts" <<'EOF'
+          const cfg: Record<string, unknown> = {
+            name: "release-smoke-ts",
+            main: "./src.js",
+            compatibility_date: "2025-01-01",
+            no_bundle: true,
+          };
+          export default cfg;
+          EOF
+
+          mkdir -p "$smoke/project-js"
+          write_entry "$smoke/project-js"
+          cat > "$smoke/project-js/wrangler.config.js" <<'EOF'
+          export default async () => ({
+            name: "release-smoke-js",
+            main: "./src.js",
+            compatibility_date: "2025-01-01",
+            no_bundle: true,
+          });
+          EOF
+
+          mkdir -p "$smoke/project-toml"
+          write_entry "$smoke/project-toml"
+          cat > "$smoke/project-toml/wrangler.toml" <<'EOF'
+          name = "release-smoke-toml"
+          main = "./src.js"
+          compatibility_date = "2025-01-01"
+          no_bundle = true
+          EOF
+
+          # A same-version forced upgrade exercises the real upgrade path:
+          # download over HTTP, checksum verification, staged replacement and
+          # execution of the replacement. Serve the isolated release directory
+          # on loopback because the installer supports file:// but the Rust
+          # upgrader's HTTP client does not.
+          cat > "$smoke/release-server.mjs" <<'EOF'
+          import { createServer } from "node:http";
+          import { writeFileSync } from "node:fs";
+          import { readFile } from "node:fs/promises";
+          import { join } from "node:path";
+
+          const [root, portFile] = process.argv.slice(2);
+          const asset = /^of-(linux-x64|linux-arm64|macos-x64|macos-arm64)(\.sha256)?$/;
+          const server = createServer((req, res) => {
+            const name = new URL(req.url, "http://localhost").pathname.slice(1);
+            if (!asset.test(name)) {
+              res.writeHead(404);
+              res.end();
+              return;
+            }
+            readFile(join(root, name)).then(
+              (body) => {
+                res.writeHead(200);
+                res.end(body);
+              },
+              () => {
+                res.writeHead(404);
+                res.end();
+              },
+            );
+          });
+          server.listen(0, "127.0.0.1", () => {
+            writeFileSync(portFile, String(server.address().port));
+          });
+          EOF
+          node "$smoke/release-server.mjs" "$smoke/release" "$smoke/server.port" &
+          server_pid=$!
+          for _ in 1 2 3 4 5; do
+            [ -s "$smoke/server.port" ] && break
+            sleep 1
+          done
+          test -s "$smoke/server.port"
+          mkdir -p "$smoke/upgrade-prefix"
+          cp "$smoke/prefix/of" "$smoke/upgrade-prefix/of"
+          inode_of() {
+            stat -c %i "$1" 2>/dev/null || stat -f %i "$1"
+          }
+          # Keep the old inode open so its number cannot be reused while the
+          # upgrade renames the replacement over the running copy.
+          exec 9<"$smoke/upgrade-prefix/of"
+          upgrade_inode_before=$(inode_of "$smoke/upgrade-prefix/of")
+          port=$(cat "$smoke/server.port")
+          OF_RELEASE_BASE="http://127.0.0.1:$port" \
+            "$smoke/upgrade-prefix/of" upgrade "$OF_RELEASE_TAG" --force \
+            >"$smoke/upgrade.out" 2>&1 || {
+              cat "$smoke/upgrade.out" >&2
+              exit 1
+            }
+          upgrade_inode_after=$(inode_of "$smoke/upgrade-prefix/of")
+          exec 9<&-
+          if [ "$upgrade_inode_before" = "$upgrade_inode_after" ]; then
+            echo "of upgrade succeeded without replacing the binary" >&2
+            exit 1
+          fi
+
+          for ofbin in "$smoke/prefix/of" "$smoke/upgrade-prefix/of"; do
+            for project in ts js toml; do
+              (
+                cd "$smoke/project-$project" || exit 1
+                "$ofbin" check . >/dev/null
+                "$ofbin" build . >/dev/null
+              )
+            done
+          done
+
+          fake_node="$smoke/fake-node"
+          cat > "$fake_node" <<'EOF'
+          #!/bin/sh
+          if [ "$1" = "--version" ]; then
+            echo v20.11.0
+            exit 0
+          fi
+          exit 9
+          EOF
+          chmod 0755 "$fake_node"
+          if (
+            cd "$smoke/project-ts" || exit 1
+            OF_NODE_BIN="$fake_node" "$smoke/prefix/of" check . >"$smoke/old-node.out" 2>&1
+          ); then
+            echo "unsupported Node unexpectedly accepted" >&2
+            exit 1
+          fi
+          grep -q "Node.js >= 22.6" "$smoke/old-node.out"
+          grep -q "install Node.js 24+" "$smoke/old-node.out"
+          grep -q "OF_NODE_BIN" "$smoke/old-node.out"
+
+          if (
+            cd "$smoke/project-ts" || exit 1
+            OF_NODE_BIN="$smoke/missing-node" "$smoke/prefix/of" check . >"$smoke/missing-node.out" 2>&1
+          ); then
+            echo "missing Node unexpectedly accepted" >&2
+            exit 1
+          fi
+          grep -q "install Node.js" "$smoke/missing-node.out"
+          grep -q "OF_NODE_BIN" "$smoke/missing-node.out"
+
+          # Also cover the plain fresh-install failure mode: no override and
+          # no `node` anywhere on PATH. The binary is invoked by absolute
+          # path, so only the config evaluator can be missing.
+          mkdir -p "$smoke/no-node-path"
+          if (
+            cd "$smoke/project-ts" || exit 1
+            PATH="$smoke/no-node-path" "$smoke/prefix/of" check . >"$smoke/no-node.out" 2>&1
+          ); then
+            echo "missing PATH node unexpectedly accepted" >&2
+            exit 1
+          fi
+          grep -q "install Node" "$smoke/no-node.out"
+          grep -q "OF_NODE_BIN" "$smoke/no-node.out"
+
+          # Static configuration is the control: it never starts the Node
+          # loader. Neither a bad override nor a failing `node` first in PATH
+          # may affect it.
+          mkdir -p "$smoke/failing-node-bin"
+          cat > "$smoke/failing-node-bin/node" <<'EOF'
+          #!/bin/sh
+          exit 9
+          EOF
+          chmod 0755 "$smoke/failing-node-bin/node"
+          (
+            cd "$smoke/project-toml" || exit 1
+            PATH="$smoke/failing-node-bin:$PATH" OF_NODE_BIN="$smoke/missing-node" \
+              "$smoke/prefix/of" check . >/dev/null
+            PATH="$smoke/failing-node-bin:$PATH" OF_NODE_BIN="$smoke/missing-node" \
+              "$smoke/prefix/of" build . >/dev/null
+          )
+          restore_checkout
+
+      - name: Checksums
+        run: |
+          cd dist
+          for f in of-*; do
+            shasum -a 256 "$f" > "$f.sha256"
+          done
+          ls -la
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist-${{ matrix.name }}
+          path: dist/
+
+  release:
+    needs: [release-inputs, build, conformance-gate]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      # Keyless blob signing: cosign exchanges this job's GitHub OIDC token
+      # for a Fulcio certificate bound to this repository, workflow and ref.
+      id-token: write
+      # GitHub build-provenance attestations for the release assets.
+      attestations: write
+    env:
+      # Validated by release-inputs; steps read it from the environment
+      # instead of interpolating the expression into shell scripts.
+      RELEASE_TAG: ${{ needs.release-inputs.outputs.tag }}
+    steps:
+      # gh resolves the repo via .git — without checkout every gh
+      # call fails "not a git repository". The checkout also supplies the
+      # pinned supply-chain installer scripts from the exact release commit.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.22.1"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Write manifest
+        env:
+          CONFORMANCE_STATUS: ${{ needs.conformance-gate.outputs.status }}
+          CONFORMANCE_RUN_URL: ${{ needs.conformance-gate.outputs.run_url }}
+          CONFORMANCE_RUN_ID: ${{ needs.conformance-gate.outputs.run_id }}
+          CONFORMANCE_RUN_SHA: ${{ needs.conformance-gate.outputs.run_sha }}
+          CONFORMANCE_RUN_BRANCH: ${{ needs.conformance-gate.outputs.run_branch }}
+          CONFORMANCE_RUN_COMPLETED_AT: ${{ needs.conformance-gate.outputs.run_completed_at }}
+          CONFORMANCE_OVERRIDE_REASON: ${{ needs.conformance-gate.outputs.override_reason }}
+        run: |
+          set -euo pipefail
+          node - <<'NODE'
+          const fs = require("node:fs");
+          const path = require("node:path");
+          const tag = process.env.RELEASE_TAG || "";
+          if (!/^of-v[A-Za-z0-9][A-Za-z0-9._-]*$/.test(tag)) {
+            console.error(`invalid release tag: ${tag}`);
+            process.exit(1);
+          }
+          const binaries = {};
+          for (const name of fs.readdirSync("dist").filter((file) => file.endsWith(".sha256")).sort()) {
+            const sha = fs.readFileSync(path.join("dist", name), "utf8").trim().split(/\s+/)[0];
+            if (!/^[0-9a-f]{64}$/.test(sha)) {
+              console.error(`invalid sha256 in ${name}`);
+              process.exit(1);
+            }
+            binaries[name.slice(0, -".sha256".length)] = sha;
+          }
+          const status = process.env.CONFORMANCE_STATUS || "";
+          const conformance = { status };
+          if (status === "override") {
+            const reason = process.env.CONFORMANCE_OVERRIDE_REASON || "";
+            if (!reason) {
+              console.error("override gate result has no override_reason");
+              process.exit(1);
+            }
+            conformance.overrideReason = reason;
+          } else if (status === "exact" || status === "recent") {
+            const id = Number(process.env.CONFORMANCE_RUN_ID);
+            const run = {
+              url: process.env.CONFORMANCE_RUN_URL || "",
+              id,
+              sha: process.env.CONFORMANCE_RUN_SHA || "",
+              branch: process.env.CONFORMANCE_RUN_BRANCH || "",
+              completedAt: process.env.CONFORMANCE_RUN_COMPLETED_AT || "",
+            };
+            if (!run.url || !Number.isInteger(id) || id <= 0 || !run.sha || !run.completedAt) {
+              console.error("green gate result is missing conformance run details");
+              process.exit(1);
+            }
+            conformance.run = run;
+          } else {
+            console.error(`unexpected conformance gate status: ${JSON.stringify(status)}`);
+            process.exit(1);
+          }
+          const manifest = {
+            tag,
+            commit: process.env.GITHUB_SHA,
+            binaries,
+            conformance,
+          };
+          fs.writeFileSync("dist/manifest.json", `${JSON.stringify(manifest, null, 2)}\n`);
+          console.log(fs.readFileSync("dist/manifest.json", "utf8"));
+          NODE
+          (cd dist && shasum -a 256 manifest.json > manifest.json.sha256)
+
+      - name: Install the pinned supply-chain tools
+        run: |
+          bash scripts/release/install-cosign.sh /tmp/cosign
+          bash scripts/release/install-syft.sh /tmp/syft
+
+      - name: Inventory the primary release artifacts
+        run: |
+          printf '%s\n' \
+            of-linux-arm64 \
+            of-linux-x64 \
+            of-macos-arm64 \
+            of-macos-x64 \
+            of-runtime-linux-arm64.tar.gz \
+            of-runtime-linux-x64.tar.gz \
+            of-runtime-macos-arm64.tar.gz \
+            of-runtime-macos-x64.tar.gz \
+            > /tmp/expected-primary
+          {
+            for f in dist/of-*; do
+              case "$f" in
+                *.sha256) continue ;;
+              esac
+              basename "$f"
+            done
+          } | sort > /tmp/actual-primary
+          if ! diff -u /tmp/expected-primary /tmp/actual-primary; then
+            echo "::error::primary artifact set does not match the release matrix"
+            exit 1
+          fi
+          cp /tmp/actual-primary /tmp/release-artifacts
+          printf 'manifest.json\n' >> /tmp/release-artifacts
+          count=$(wc -l < /tmp/release-artifacts | tr -d ' ')
+          if [ "$count" != 9 ]; then
+            echo "::error::expected 9 primary release artifacts, found $count"
+            exit 1
+          fi
+          while IFS= read -r artifact; do
+            test -f "dist/$artifact.sha256" || {
+              echo "::error::missing checksum for $artifact"
+              exit 1
+            }
+            (cd dist && sha256sum -c "$artifact.sha256" >/dev/null) || {
+              echo "::error::checksum mismatch for $artifact"
+              exit 1
+            }
+          done < /tmp/release-artifacts
+          cat /tmp/release-artifacts
+
+      - name: Generate SPDX SBOMs
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          rm -rf dist/sboms
+          mkdir -p dist/sboms
+          while IFS= read -r artifact; do
+            echo "generating SBOM for $artifact"
+            /tmp/syft scan "file:dist/$artifact" \
+              --source-name "$artifact" \
+              --source-version "$tag" \
+              -o "spdx-json=dist/sboms/$artifact.spdx.json"
+            test -s "dist/sboms/$artifact.spdx.json"
+            grep -q '"spdxVersion"' "dist/sboms/$artifact.spdx.json" || {
+              echo "::error::dist/sboms/$artifact.spdx.json is not SPDX JSON"
+              exit 1
+            }
+          done < /tmp/release-artifacts
+          (cd dist/sboms && ls -1 *.spdx.json | sort > sboms.manifest.txt)
+          test -s dist/sboms/sboms.manifest.txt
+          cat dist/sboms/sboms.manifest.txt
+
+      - name: Keyless-sign and verify the release artifacts
+        run: |
+          repo_regex=${GITHUB_REPOSITORY//./\\.}
+          certificate_identity_regexp="^https://github\\.com/${repo_regex}/\\.github/workflows/release\\.yml@refs/(heads/main|tags/of-v[^/]+)$"
+          printf '%s\n' "$certificate_identity_regexp" > /tmp/certificate-identity-regexp
+          cd dist
+          while IFS= read -r artifact; do
+            echo "signing $artifact"
+            /tmp/cosign sign-blob --yes \
+              --bundle "$artifact.sigstore.json" \
+              "$artifact"
+          done < /tmp/release-artifacts
+          for evidence in sboms/*.spdx.json sboms/sboms.manifest.txt; do
+            echo "signing $evidence"
+            /tmp/cosign sign-blob --yes \
+              --bundle "$evidence.sigstore.json" \
+              "$evidence"
+          done
+          while IFS= read -r artifact; do
+            echo "verifying $artifact"
+            /tmp/cosign verify-blob \
+              --bundle "$artifact.sigstore.json" \
+              --certificate-identity-regexp "$certificate_identity_regexp" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$artifact"
+          done < /tmp/release-artifacts
+          for evidence in sboms/*.spdx.json sboms/sboms.manifest.txt; do
+            echo "verifying $evidence"
+            /tmp/cosign verify-blob \
+              --bundle "$evidence.sigstore.json" \
+              --certificate-identity-regexp "$certificate_identity_regexp" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$evidence"
+          done
+
+      - name: Attest release artifact provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/of-*
+            dist/manifest.json*
+            dist/sboms/*
+
+      # Publication is split into upload -> verify -> publish. A new release
+      # is created as a draft: installers (scripts/install-of.sh) and
+      # `of upgrade` only consider published releases, so they never see a
+      # release before every asset is uploaded and verified, and a failed
+      # upload or verification leaves only a draft behind. The final step
+      # publishes it, matching `gh release create <tag> <assets>` (draft,
+      # upload, publish; no explicit --latest flag).
+      #
+      # Re-runs: an existing draft (for example from a failed run) is reused
+      # and published at the end. An existing release that is already
+      # published keeps the pre-existing behaviour: its assets are replaced
+      # in place with --clobber and re-verified, and it stays published
+      # throughout.
+      - name: Upload release assets to a draft release
+        id: stage
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CONFORMANCE_STATUS: ${{ needs.conformance-gate.outputs.status }}
+          CONFORMANCE_RUN_URL: ${{ needs.conformance-gate.outputs.run_url }}
+          CONFORMANCE_RUN_SHA: ${{ needs.conformance-gate.outputs.run_sha }}
+          CONFORMANCE_RUN_COMPLETED_AT: ${{ needs.conformance-gate.outputs.run_completed_at }}
+          CONFORMANCE_OVERRIDE_REASON: ${{ needs.conformance-gate.outputs.override_reason }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [[ "$tag" == *$'\n'* || ! "$tag" =~ ^of-v[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::invalid release tag: $tag"
+            exit 1
+          fi
+          certificate_identity_regexp=$(cat /tmp/certificate-identity-regexp)
+          # Dispatch without an existing tag: create it on the
+          # dispatched ref via the API. When the tag already exists, it must
+          # name this exact commit so the signed manifest and provenance can
+          # never describe one commit while the release tag names another.
+          tag_exists=0
+          if tag_err=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" 2>&1 >/dev/null); then
+            tag_exists=1
+          elif printf '%s' "$tag_err" | grep -q 'HTTP 404'; then
+            tag_exists=0
+          else
+            printf '%s\n' "$tag_err" >&2
+            echo "::error::unable to check whether tag $tag exists"
+            exit 1
+          fi
+          if [ "$tag_exists" = 1 ]; then
+            tagged_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq '.sha')
+            if [ "$tagged_sha" != "$GITHUB_SHA" ]; then
+              echo "::error::tag $tag resolves to $tagged_sha, not this build commit $GITHUB_SHA"
+              exit 1
+            fi
+          else
+            gh api "repos/$GITHUB_REPOSITORY/git/refs" \
+              -f ref="refs/tags/$tag" -f sha="$GITHUB_SHA"
+          fi
+          CERTIFICATE_IDENTITY_REGEXP="$certificate_identity_regexp" TAG="$tag" \
+            python3 scripts/release/write-release-notes.py > /tmp/release-notes.md
+          cat /tmp/release-notes.md
+          # `gh release view` also resolves draft releases.
+          release_exists=0
+          if release_err=$(gh release view "$tag" 2>&1 >/dev/null); then
+            release_exists=1
+          elif printf '%s' "$release_err" | grep -Eq 'HTTP 404|release not found'; then
+            release_exists=0
+          else
+            printf '%s\n' "$release_err" >&2
+            echo "::error::unable to check whether release $tag exists"
+            exit 1
+          fi
+          if [ "$release_exists" = 0 ]; then
+            gh release create "$tag" \
+              --draft \
+              --title "$tag" \
+              --notes-file /tmp/release-notes.md
+          else
+            gh release edit "$tag" \
+              --title "$tag" \
+              --notes-file /tmp/release-notes.md
+          fi
+          # Resolve the release id from the full list: the tags endpoint does
+          # not return drafts. Exactly one release may carry this tag, so the
+          # tag-based gh commands below and the id-based checks agree.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+            --jq '.[] | [.id, .tag_name, .draft] | @tsv' > /tmp/releases.tsv
+          awk -F '\t' -v tag="$tag" '$2 == tag' /tmp/releases.tsv > /tmp/release-match.tsv
+          match_count=$(wc -l < /tmp/release-match.tsv | tr -d ' ')
+          if [ "$match_count" != 1 ]; then
+            echo "::error::expected exactly one release for $tag, found $match_count"
+            exit 1
+          fi
+          IFS=$'\t' read -r release_id _ release_draft < /tmp/release-match.tsv
+          if [[ ! "$release_id" =~ ^[0-9]+$ ]] || { [ "$release_draft" != true ] && [ "$release_draft" != false ]; }; then
+            echo "::error::unexpected release lookup result for $tag"
+            exit 1
+          fi
+          gh release upload "$tag" \
+            dist/of-* dist/manifest.json* dist/sboms/* \
+            --clobber
+          echo "release_id=$release_id" >> "$GITHUB_OUTPUT"
+          echo "draft=$release_draft" >> "$GITHUB_OUTPUT"
+
+      - name: Verify the uploaded release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.stage.outputs.release_id }}
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_ID" =~ ^[0-9]+$ ]] || {
+            echo "::error::missing release id from the upload step"
+            exit 1
+          }
+          certificate_identity_regexp=$(cat /tmp/certificate-identity-regexp)
+          # Fetch by id so a draft release is checked too.
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" > /tmp/published-release.json
+          jq -e --arg tag "$RELEASE_TAG" '.tag_name == $tag' /tmp/published-release.json >/dev/null || {
+            echo "::error::release $RELEASE_ID is not tagged $RELEASE_TAG"
+            exit 1
+          }
+          python3 scripts/release/check-published-release.py dist /tmp/published-release.json
+          rm -rf /tmp/published-bundles
+          mkdir -p /tmp/published-bundles
+          # Download the uploaded bundles through the release asset API by id,
+          # which works for draft and published releases alike.
+          jq -r '.assets[] | select(.name | endswith(".sigstore.json")) | "\(.id)\t\(.name)"' \
+            /tmp/published-release.json > /tmp/published-bundles.tsv
+          while IFS=$'\t' read -r asset_id asset_name; do
+            if [[ ! "$asset_id" =~ ^[0-9]+$ || ! "$asset_name" =~ ^[A-Za-z0-9._-]+\.sigstore\.json$ ]]; then
+              echo "::error::unexpected release asset entry"
+              exit 1
+            fi
+            gh api -H 'Accept: application/octet-stream' \
+              "repos/$GITHUB_REPOSITORY/releases/assets/$asset_id" \
+              > "/tmp/published-bundles/$asset_name"
+          done < /tmp/published-bundles.tsv
+
+          # The API digest check above proves that each uploaded asset is
+          # byte-identical to the local file. Verifying the downloaded
+          # bundle against the local bytes is therefore the same cryptographic
+          # check as verifying it against the uploaded artifact bytes.
+          verify_published_bundle() {
+            artifact="$1"
+            bundle="$(basename "$artifact").sigstore.json"
+            test -f "/tmp/published-bundles/$bundle" || {
+              echo "::error::uploaded release is missing $bundle"
+              return 1
+            }
+            echo "verifying uploaded bundle $bundle"
+            /tmp/cosign verify-blob \
+              --bundle "/tmp/published-bundles/$bundle" \
+              --certificate-identity-regexp "$certificate_identity_regexp" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              "$artifact"
+          }
+          while IFS= read -r artifact; do
+            verify_published_bundle "dist/$artifact"
+          done < /tmp/release-artifacts
+          while IFS= read -r sbom; do
+            verify_published_bundle "dist/sboms/$sbom"
+          done < dist/sboms/sboms.manifest.txt
+          verify_published_bundle dist/sboms/sboms.manifest.txt
+
+          # Every uploaded asset was attested before upload. Exercise the
+          # user-facing provenance verification path for each primary artifact;
+          # the digest equality check above ties those local bytes to the
+          # uploaded assets.
+          verify_attestation() {
+            artifact="$1"
+            attempt=1
+            while [ "$attempt" -le 3 ]; do
+              if gh attestation verify "$artifact" \
+                --repo "$GITHUB_REPOSITORY" \
+                --cert-identity-regex "$certificate_identity_regexp" \
+                --cert-oidc-issuer https://token.actions.githubusercontent.com; then
+                return 0
+              fi
+              if [ "$attempt" = 3 ]; then
+                break
+              fi
+              sleep 5
+              attempt=$((attempt + 1))
+            done
+            echo "::error::unable to verify published provenance for $artifact"
+            return 1
+          }
+          while IFS= read -r artifact; do
+            verify_attestation "dist/$artifact"
+          done < /tmp/release-artifacts
+
+      # Runs only after every check above passed (default success()
+      # condition), so a failed verification never publishes the draft.
+      - name: Publish the verified release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_ID: ${{ steps.stage.outputs.release_id }}
+          RELEASE_DRAFT: ${{ steps.stage.outputs.draft }}
+        run: |
+          set -euo pipefail
+          tag="$RELEASE_TAG"
+          if [ "$RELEASE_DRAFT" = true ]; then
+            gh release edit "$tag" --draft=false
+          else
+            echo "release $tag was already published; its assets were replaced in place and verified"
+          fi
+          published=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '[.id, .draft] | @tsv')
+          if [ "$published" != "$RELEASE_ID"$'\t'false ]; then
+            echo "::error::release $tag did not resolve to published release $RELEASE_ID (got: $published)"
+            exit 1
+          fi

@@ -1,0 +1,344 @@
+# Durable Objects
+
+Durable Object namespaces and classes declared in wrangler form, with
+SQLite storage on workerd's `localDisk` path inside the tenant workerd.
+
+**Status: Partial**
+
+## Wrangler configuration
+
+From `examples/standalone-do/wrangler.toml`:
+
+```toml
+[durable_objects]
+bindings = [{ name = "COUNTER", class_name = "Counter" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["Counter"]
+```
+
+A binding in another worker of the same tenant is allowed via
+`script_name` — the target worker must already be deployed (it is
+resolved to a worker id at pack time, fail closed on a miss).
+
+## Where it runs
+
+- The namespace stub (`env.COUNTER.idFromName(...).get(...)`) is a native
+  workerd `durableObjectNamespace` binding; the actor runs inside the
+  declaring worker's isolate.
+- Storage is `localDisk` SQLite under the host's `doStorageDir`:
+  `<dir>/<tenant>/<workerId>/<uniqueKey>/`. `uniqueKey` is server-minted
+  at deploy (HMAC over tenant + worker + class under the deployment
+  signing key material) — never client input. That plain derivation is
+  only a class name's first generation: after a rename or delete frees
+  the name, a re-added class mints a fresh generation-salted key, so it
+  can never collide with the rename target's directory or resurrect a
+  deleted class's data. The signed desired document also rejects two
+  classes of one worker sharing a `uniqueKey`.
+- `of-host` owns DO lifecycle: placement leases and snapshots
+  (`[placement]`, `[doSnapshots]` in `of-host.toml`), WAL machinery
+  (`of-host/src/do_wal.rs`), and admin endpoints `of do-snapshot` /
+  `of do-migrate`.
+- Storage state is external to the bundle: a worker can be restarted,
+  rescheduled or redeployed without losing object data.
+- Alarms are durable object metadata, not process state:
+  `storage.setAlarm()` persists the armed time, so an alarm armed before
+  a runtime restart is still delivered by the new process and
+  `getAlarm()` keeps reporting it. Restarting `of-host` (which
+  supervises workerd) in place does not drop a pending alarm;
+  `conformance/cases/durable-objects/do-alarm-restart` proves this
+  end-to-end.
+
+## Backends
+
+One storage mechanism: `localDisk` SQLite managed by `of-host`
+(`doStorageDir`, required whenever a tenant declares DO classes or
+workflows — its absence fails the tenant render). `new_classes` (the
+KV-backed class kind on Cloudflare) maps to the same SQLite store with
+`enableSql = false`, i.e. the `state.storage.sql` surface is not
+exposed; `new_sqlite_classes` sets `enableSql = true`.
+
+## Control-plane deploy
+
+`of deploy --profile ...` translates the same wrangler configuration against
+the control plane with an explicitly smaller migration subset:
+
+- `new_sqlite_classes` produces `{className, enableSql:true}` and
+  `new_classes` produces `{className, enableSql:false}` additive declarations.
+  The plane mints and owns each class `uniqueKey`; repeating a declaration is
+  idempotent and never rotates storage identity.
+- An existing plane class with the opposite `enableSql` mode fails closed.
+  OpenFlare does not silently convert a namespace's backend.
+- Same-worker bindings may reference classes declared by the config or already
+  present on the plane worker. Cross-worker `script_name` bindings require the
+  target worker to be active and to declare the class.
+- `renamed_classes`, `deleted_classes`, and `transferred_classes` are rejected
+  for control-plane deploy. Plane class rows are worker-scoped mutable
+  lifecycle state rather than version-scoped desired state, so deploy must not
+  implicitly replay destructive or transfer operations. Cross-worker transfer
+  is available only as explicit lifecycle commands:
+  `of durable-objects transfer --worker <destination> --from-script <source>
+  --from <sourceClass> --to <destinationClass>`,
+  `of durable-objects rename --worker <worker> --from <oldClass> --to <newClass>`, and
+  `of durable-objects delete --worker <worker> --class <class>`.
+  Transfer atomically moves the existing class row, preserving `uniqueKey` and
+  `enableSql`, and fails closed when an active version still references the
+  source class, the destination class exists, or the source already has
+  transfer lineage. Rename carries the same `uniqueKey` forward. Delete uses
+  the direct plane DELETE endpoint, so a missing class fails with 404. It fails
+  with 409 while an active version still references the class; inactive
+  historical versions do not block, but activating them afterwards fails closed.
+  The plane's signed deletion tombstone authorizes the cell to destroy exactly
+  the deleted storage key.
+  Observability is cell-scoped by class name:
+  `of durable-objects stats <class>` aggregates runtime-reported instance
+  counts and storage bytes across the workers declaring the class, and
+  `of durable-objects instances <class>` lists the engine-reported instances.
+  Both read the cell's latest resource sample, which trails real time by one
+  collection interval.
+- Removing an additive migration from config does not delete the plane class
+  row. This mirrors the storage-owning nature of migrations: deploy never
+  garbage-collects unreferenced Durable Object state.
+
+## Redeploys and the switch hold
+
+A worker with no Durable Object classes is redeployed blue/green: the new
+generation becomes ready before traffic moves, so clients see no gap.
+
+A tenant that declares Durable Object classes cannot run two generations over
+the same SQLite files at once, so `of-host` performs a **serialized switch**:
+the old generation drains, its placement leases and snapshots are handed over,
+the class directories are checked and restored if needed, and the new
+generation launches. Requests that arrive during that window are **held** at
+ingress and released to the new generation once it is ready. A held request
+that cannot be served returns `503` with `x-of-error: worker_unavailable` and
+`Retry-After: 1`, and increments
+`of_host_switch_hold_rejects_total{reason="timeout"|"capacity"}`.
+
+The drain inside that window is bounded by the hold itself. On the
+switch path the old generation's drain deadline is capped at
+`ingress.switchHoldMs - supervisor.doSwitchWaitUntilGraceMs` (and at
+`supervisor.drainTimeoutMs`): a generation still busy when the cap
+passes is force-killed, leaving the grace-sized remainder for the
+new generation to launch before held requests time out. Upgraded
+(WebSocket) sessions never count toward that wait at all — the slot
+force-closes them as soon as the switch begins, with WebSocket
+close code `1001` ("going away"), so clients reconnect to the new
+generation instead of pinning the old one until their session ends.
+Each force-closed socket increments
+`of_host_ws_force_closed_total`. Ordinary in-flight requests still
+drain normally up to the cap.
+
+The hold is configured in the `[ingress]` section of `of-host.toml`:
+
+```toml
+[ingress]
+switchHoldMs = 10000          # per-request wait budget during a switch
+switchHoldMaxReqs = 256       # per-tenant cap on simultaneously held requests
+switchHoldMaxBytes = 33554432 # per-tenant cap on held request bodies (declared bytes)
+
+[supervisor]
+doSwitchWaitUntilGraceMs = 2000 # waitUntil drain on the switch path; must be < switchHoldMs
+```
+
+| Key | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `ingress.switchHoldMs` | `10000` | `0`-`300000` | How long one request may wait for the switch to finish. `0` disables holding: every request that arrives mid-switch gets an immediate `503` (`reason="timeout"`). |
+| `ingress.switchHoldMaxReqs` | `256` | `1`-`1000000` | Held requests per tenant. Beyond it, new arrivals get an immediate `503` (`reason="capacity"`). |
+| `ingress.switchHoldMaxBytes` | `33554432` (32 MiB) | `1`-`17179869184` | Sum of the declared body sizes (`Content-Length`) of held requests per tenant. Beyond it, an immediate `503` (`reason="capacity"`). |
+| `supervisor.doSwitchWaitUntilGraceMs` | `2000` | `0`-`30000` | How long a draining old generation may keep running pending `ctx.waitUntil` work on the switch path. Must be strictly less than `switchHoldMs` (when holding is on), or the host refuses to start. |
+
+The same request and byte caps also bound requests held while a hibernated
+tenant wakes.
+
+Sizing guidance:
+
+- `switchHoldMs` must cover the old generation's drain plus the new
+  generation's cold start. A switch typically takes a few seconds, so the
+  default leaves margin. Raise it if `reason="timeout"` rejects appear during
+  deploys and clients tolerate the extra latency. Keep it below your upstream
+  proxy and client timeouts, or the client gives up before the host answers.
+- In-flight requests on the old generation drain for up to
+  `supervisor.drainTimeoutMs` (default `30000`) on ordinary drains.
+  On the serialized-switch path the wait is capped at
+  `switchHoldMs - doSwitchWaitUntilGraceMs` instead, so deploys
+  cannot stretch the hold window into a `503` storm: a request
+  still running at the cap is force-killed with its generation.
+  Upgraded (WebSocket) sessions are excluded from the wait
+  entirely — they are closed with `1001` at switch start (see
+  above) — so raise `switchHoldMs` for the remaining
+  request/launch work, not for open sockets.
+- Raise `switchHoldMaxReqs` / `switchHoldMaxBytes` if `reason="capacity"`
+  rejects appear under deploy-time bursts. Held requests stay in host memory,
+  so the byte cap is the memory bound.
+- Set `switchHoldMs = 0` only if clients retry `503` themselves and you prefer
+  fast failure over latency.
+
+## Snapshot, WAL and writer lineage
+
+The durable boundary for a class in the object store is the last
+**committed snapshot**, plus — when `[doWal]` replication is enabled — the
+WAL chain that snapshot's own writer epoch anchored to it. WAL replay is
+adoptable only on a baseline committed by the last writer itself
+(snapshot epoch == `writer_epoch`, invariant I1 in
+`of-host/src/do_wal.rs`); a `Final` image adopts no chain because the
+writer had already exited and the image is complete.
+
+That makes an intermediate writer epoch that never commits a snapshot a
+hard durability boundary. Example (epochs X then Y): X commits a
+snapshot and writes further commits; Y takes over, claims
+`writer_epoch`, writes and acknowledges commits, but exits without
+committing a snapshot of its own.
+
+- On a takeover that restores onto a fresh or other disk, only X's
+  snapshot is served. I1 vetoes replay (snapshot epoch X != writer
+  epoch Y), so Y's commits are dropped — and X's own post-snapshot WAL
+  tail is not consulted either; the chain is keyed by the last writer.
+  Y's commits were never part of a committed baseline or an anchored,
+  adoptable chain, so they are inside the same snapshot RPO as any
+  commit that reached only the writer's local disk.
+- Y's commits do survive when the next launch runs on Y's own disk: the
+  local dir is stamped with Y's epoch (`<uniqueKey>.lease-epoch`),
+  equal to `writer_epoch`, so a healthy dir that is newer than the
+  snapshot is kept as usual (same-host restart or redeploy).
+- If instead an older holder returns (X again) with a local dir stamped
+  before Y (`local_epoch < writer_epoch`) whose bytes diverge healthily
+  from the X snapshot (classified `Newer` or `Live`), the switch
+  **fails closed**: it neither serves that pre-Y copy (which would
+  silently roll the class back past Y's acknowledged commits) nor
+  replaces it with the snapshot (which would destroy X's
+  post-snapshot commits and still lose Y's). The dir is left untouched,
+  no writer is claimed, and the retry keeps failing until an operator
+  resolves the provenance — for example by recovering the last
+  writer's disk or snapshot into the store, or by deliberately
+  retiring the divergent dir. A returning dir that is byte-identical
+  to the snapshot (`Intact`), damaged (`Corrupt`, kept as a
+  `.replaced-bak` generation), or absent still restores from the
+  snapshot under the rule above.
+
+In short: a writer epoch buys durability beyond its own disk only by
+committing a snapshot (which anchors its WAL chain). Until then its
+commits live on that disk alone.
+
+## Known differences from Cloudflare
+
+- Redeploying a tenant with Durable Object classes is not instantaneous:
+  requests are held for the duration of a serialized switch (see
+  [Redeploys and the switch hold](#redeploys-and-the-switch-hold)).
+- Standalone `transferred_classes` is **rejected at deploy time**. Standalone
+  derives a class's storage identity from `(tenant, worker, class)`, so
+  a cross-worker transfer would silently point it at an empty directory;
+  it fails closed with `OF_CONFIG_UNSUPPORTED_FIELD` and an explanatory
+  message (`of-local/src/project_cfg.rs`). Control-plane deploys also reject
+  the config field, but the explicit `of durable-objects transfer` lifecycle
+  command can move a plane-owned class while preserving its storage lineage.
+- `new_classes` objects run on the same SQLite store as
+  `new_sqlite_classes`; they just lack `state.storage.sql`. On
+  Cloudflare they use a distinct KV-backed store.
+- **DO hibernation is gated.** A DO tenant may sleep only when the cell
+  controller pushes a fresh safe alarm gate (`POST /v1/do-alarm/gate`) backed by
+  the persistent alarm index. Due alarms wake the tenant through
+  `/v1/do-alarm/wake`; workerd delivers the persisted `_cf_ALARM` on startup.
+  Without a gate (older controller, failed scan, unknown class) the tenant
+  stays resident. Workflow-declaring tenants still never hibernate.
+- Cloudflare's WebSocket-hibernation eviction is not emulated: an open
+  Durable Object WebSocket session holds the tenant's in-flight guard,
+  keeping the tenant awake until it closes (see
+  [`docs/ingress-websocket.md`](../ingress-websocket.md)). The one
+  exception is a redeploy: on the serialized switch the session is
+  force-closed with `1001` "going away" rather than holding the
+  switch open, and the client reconnects to the new generation.
+- `script_name` may only name an already-deployed worker **of the same
+  tenant**; anything else fails closed at pack time.
+- `migrations` are evaluated at deploy into the version's class set;
+  `renamed_classes` carries the storage identity (`uniqueKey`) over so
+  data survives the rename, `deleted_classes` removes the declaration
+  and publishes a signed deletion tombstone for the retired key, so
+  the host purges that storage directory instead of retaining it
+  forever. Re-adding the same class name afterwards mints a fresh
+  `uniqueKey` (see above); a rollback to a version that still declares
+  the tombstoned key suppresses the tombstone while the class is live
+  again.
+- Standalone worker deletion (`of delete --root <dir> --worker <name>`
+  or `DELETE /v1/workers/{worker}` on the management API) removes the
+  worker and tombstones every class key any of its versions ever
+  served, so the host purges those directories. Renaming a standalone
+  worker (deploying under a new name) mints a new worker id and fresh
+  keys and does not carry data over; delete the old name to reclaim
+  its storage.
+
+## Unsupported keys and error shape
+
+- `durable_objects` may only contain `bindings`; any other key (e.g.
+  `durable_objects.something`) → `OF_CONFIG_UNSUPPORTED_FIELD`.
+- Per binding: only `name`, `class_name`, `script_name` —
+  `durable_objects.bindings[0].<key>` → `OF_CONFIG_UNSUPPORTED_FIELD`.
+- Per `[[migrations]]` entry: `tag`, `new_classes`,
+  `new_sqlite_classes`, `renamed_classes` (`{from, to}`),
+  `deleted_classes`. `transferred_classes` →
+  `OF_CONFIG_UNSUPPORTED_FIELD` with a reason string; any other key →
+  `OF_CONFIG_UNSUPPORTED_FIELD`. This deploy-time rejection applies in both
+  standalone and control-plane modes even though control-plane transfer has a
+  separate explicit command.
+
+## Examples and tests
+
+- `examples/standalone-do` — `durable_objects.bindings` + a SQLite
+  `[[migrations]]` entry, storage + alarm over `localDisk`.
+- `conformance/cases/durable-objects/do-alarm-restart` — arms a
+  self re-arming alarm, restarts `of-host` in place through the
+  conformance runner's `restart` step, and asserts that the next alarm
+  fires in the new process while pre-restart storage is intact.
+- `of-host/tests/do_wal.rs`, `of-host/tests/do_transfer.rs` — WAL and
+  transfer-path tests.
+- `of-host/tests/do_w1r4_workerd.rs` — real-workerd DO tests (skip
+  without a binary).
+- `of-host/tests/s2z_hibernate_workerd.rs` — scale-to-zero / hibernation
+  tests (skip without a binary).
+- `shared/of-project-config-vectors.json` — golden vectors covering
+  `durable_objects` and `migrations` normalization.
+
+## Changelog
+
+- 2026-12-11: Pinned writer lineage X->Y->X where Y never commits a
+  snapshot: a fresh-disk takeover serves only X's snapshot (I1 vetoes
+  WAL replay when snapshot epoch != `writer_epoch`, dropping Y's
+  commits as snapshot RPO), and a returning older-stamped holder whose
+  local dir diverges healthily from the snapshot now fails closed
+  instead of silently serving the pre-Y copy. Behaviour change on
+  that returning-holder path only; the same-disk case (local stamp ==
+  `writer_epoch`) is unchanged.
+- 2026-12-10: Added standalone worker deletion (`of delete --root` /
+  management `DELETE /v1/workers/{worker}`): the worker stops being
+  served and every DO key it ever served is tombstoned for host-side
+  purge, closing the orphaned-directory gap after a worker rename.
+  New feature; no existing behavior changes.
+- 2026-12-10: Serialized-switch drains are now bounded by the hold
+  budget (`switchHoldMs - doSwitchWaitUntilGraceMs`) and upgraded
+  (WebSocket) sessions are force-closed with `1001` "going away"
+  (`of_host_ws_force_closed_total`) instead of stretching the switch
+  toward `drainTimeoutMs` and 503ing held requests. Behavior change
+  on DO redeploys only; ordinary drains are unchanged.
+- 2026-12-10: Fixed standalone DO storage identity reuse after
+  rename-then-re-add and delete-then-re-add (fresh generation keys),
+  duplicate-`uniqueKey` rejection in desired validation, and missing
+  deletion tombstones for `deleted_classes`. Behavior change; existing
+  first-generation class keys are unchanged.
+- 2026-12-10: Documented the serialized redeploy switch for DO tenants and
+  how to configure the request hold (`ingress.switchHoldMs`,
+  `switchHoldMaxReqs`, `switchHoldMaxBytes`,
+  `supervisor.doSwitchWaitUntilGraceMs`). No behavior change.
+- 2026-12-01: Documented explicit control-plane `of durable-objects rename` and
+  `delete` lifecycle commands and their signed-tombstone storage semantics.
+- 2026-12-01: Documented explicit control-plane `of durable-objects transfer`
+  lifecycle semantics: the plane moves the existing class row and preserves
+  storage lineage, while deploy continues to reject `transferred_classes`.
+- 2026-11-30: Documented control-plane additive deploy support: bindings plus
+  `new_classes`/`new_sqlite_classes` are translated through plane-owned class
+  rows; rename/delete/transfer migrations fail explicitly rather than being
+  silently dropped or replayed.
+- 2026-11-20: Alarm persistence across a runtime process restart is now
+  covered by the conformance suite (`do-alarm-restart`): a pending alarm
+  is delivered by the new `of-host`/workerd process and pre-restart
+  object storage is still present. No behavior change.

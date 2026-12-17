@@ -1,0 +1,30 @@
+# OF platform mode -- of-provider (binding-backend) example config. Key names are camelCase.
+cellId = "cell-mvp-1"
+listenerDir = "__OF_ROOT__/provider/listeners"          # 0700
+operationTimeoutMs = 30000
+tenantConcurrency = 64
+globalConcurrency = 512
+tenantInflightBodyBytes = 536870912                    # aggregate buffered request bodies per tenant (512 MiB)
+bodyReadTimeoutMs = 30000
+drainTimeoutMs = 30000
+
+[desired]
+path = "__OF_ROOT__/pods/pod-0/envelope.json"           # reads the same signed envelope as of-host
+trustedKeys = [
+  { keyId = "__OF_KEY_ID__", publicKey = "__OF_PUBKEY__" },  # rendered at deploy time
+]
+reloadMs = 1000
+graceVersions = 1
+
+[kvrocks]
+urlEnv = "OF_KVROCKS_URL"                               # credentials come via env, not written into the config
+# sweepIntervalMs = 60000                               # expired index members reaped per pass; 0 disables the sweep, nonzero must be >= 1000
+# sweepBatch = 1024                                     # max expired members reaped per namespace index per pass
+
+[s3]
+endpoint = "https://s3.internal.example"
+region = "of"
+bucket = "of-r2-prod"
+accessKeyEnv = "OF_R2_BINDING_ACCESS_KEY"
+secretKeyEnv = "OF_R2_BINDING_SECRET_KEY"
+conditionalWrites = true                                 # if the backend does not support it, conditional put fails instead of degrading

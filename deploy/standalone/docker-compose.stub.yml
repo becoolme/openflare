@@ -1,0 +1,44 @@
+# Stub-runtime overlay — the "no workerd" smoke profile:
+#   WORKERD_SOURCE=stub docker compose -f docker-compose.yml \
+#     -f docker-compose.stub.yml up --build
+#
+# T25/L10: compose interpolation resolves per-file BEFORE merge, so
+# WORKERD_SOURCE must come from the environment even here — the base
+# file deliberately has NO stub default (a bare `up` fails closed
+# instead of silently rebuilding a stub image).
+# This overlay builds target `runtime-stub` — the prod image plus a
+# of-host compiled WITH dev-stub (the prod host refuses mode=stub).
+# A distinct image tag keeps stub/prod images apart — `up` without
+# the overlay can never reuse a stub build.
+x-stub-image: &stub-image
+  image: of-standalone-stub:${OF_IMAGE_TAG:-local}
+
+services:
+  # of-init owns the single build — one args override covers the image.
+  of-init:
+    <<: *stub-image
+    build:
+      target: runtime-stub
+      args:
+        WORKERD_SOURCE: ${WORKERD_SOURCE:-stub}
+    command:
+      - init
+      - --root
+      - /data
+      - --cell
+      - ${OF_CELL:-local}
+      - --tenant
+      - ${OF_TENANT:-local}
+      - --mode
+      - stub
+      - --workerd
+      - /usr/local/bin/workerd
+      - --ingress-listen
+      - 0.0.0.0:8080
+      # Same dev-only exemption as the base file: the stub smoke stack
+      # also keeps db + object store on one Docker device.
+      - --dev-allow-same-device-durability
+  of: {<<: *stub-image}
+  of-host: {<<: *stub-image}
+  of-provider: {<<: *stub-image}
+  of-sql: {<<: *stub-image}

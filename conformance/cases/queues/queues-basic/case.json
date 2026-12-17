@@ -1,0 +1,222 @@
+{
+  "schemaVersion": 1,
+  "id": "queues-basic",
+  "binding": "queues",
+  "title": "Queue send/sendBatch producer + consumer batch shape (queue name, message fields, attempts) and the documented delaySeconds bounds",
+  "requiresWorkerd": true,
+  "evidence": [
+    "https://developers.cloudflare.com/queues/configuration/javascript-apis/ (send/sendBatch, Message{id,timestamp,attempts,body}, MessageBatch{queue,messages,ackAll,retryAll})",
+    "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendoptions (delaySeconds: \"Must be an integer between 0 and 86400 (24 hours)\"; 0 explicitly prevents a delay)",
+    "https://developers.cloudflare.com/queues/configuration/javascript-apis/#message (Message.timestamp is \"a timestamp when the message was sent\", so the delivery lag measures the applied delay)",
+    "https://developers.cloudflare.com/queues/configuration/javascript-apis/#queuesendresult (send() resolves to {metadata:{metrics:{backlogCount,backlogBytes,oldestMessageTimestamp}}})",
+    "facade/facade-qconsumer.ts (wire: {id,timestamp:Date,attempts>=1,body} \u2192 Fetcher.queue)",
+    "of-provider/src/queue.rs (128_000B per-message cap, 100-msg batch cap, X-Msg-Delay-Secs parsed as u32 and capped at 86_400s, so -1 and 86_401 are refused)",
+    "of-sql/src/queue.rs (visible_at = now + delaySecs*1000; the delivered timestamp is COALESCE(client_ts, created_at), i.e. the send time)"
+  ],
+  "steps": [
+    {
+      "name": "reset delivery log",
+      "request": {
+        "method": "POST",
+        "path": "/reset"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "ok": true
+        }
+      },
+      "id": "s01-reset-delivery-log"
+    },
+    {
+      "name": "send one json message",
+      "request": {
+        "method": "POST",
+        "path": "/send"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "ok": true
+        }
+      },
+      "id": "s02-send-one-json-message"
+    },
+    {
+      "name": "delivery lands with full message shape",
+      "request": {
+        "path": "/deliveries"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "count": 1,
+          "deliveries": [
+            {
+              "queue": "conf-q",
+              "count": 1,
+              "messages": [
+                {
+                  "idIsString": true,
+                  "tsIsNumber": true,
+                  "attempts": 1,
+                  "body": {
+                    "t": "hello"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "retry": {
+        "timeoutMs": 60000,
+        "intervalMs": 2000
+      },
+      "id": "s03-delivery-lands-with-full-message-shape"
+    },
+    {
+      "name": "sendBatch of two",
+      "request": {
+        "method": "POST",
+        "path": "/send-batch"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "ok": true
+        }
+      },
+      "id": "s04-sendbatch-of-two"
+    },
+    {
+      "name": "batch delivers as one batch",
+      "request": {
+        "path": "/deliveries"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "count": 2,
+          "deliveries": [
+            {
+              "count": 1
+            },
+            {
+              "queue": "conf-q",
+              "count": 2,
+              "messages": [
+                {
+                  "attempts": 1,
+                  "body": "m1"
+                },
+                {
+                  "attempts": 1,
+                  "body": "m2"
+                }
+              ]
+            }
+          ]
+        }
+      },
+      "retry": {
+        "timeoutMs": 60000,
+        "intervalMs": 2000
+      },
+      "id": "s05-batch-delivers-as-one-batch"
+    },
+    {
+      "name": "oversize message rejected",
+      "request": {
+        "method": "POST",
+        "path": "/send-err"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "threw": true
+        }
+      },
+      "id": "s06-oversize-message-rejected"
+    },
+    {
+      "name": "delaySeconds below the floor (-1) is rejected",
+      "request": {
+        "method": "POST",
+        "path": "/send-delay-neg"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "threw": true
+        }
+      },
+      "id": "s07-delayseconds-below-the-floor-1-is-reject"
+    },
+    {
+      "name": "delaySeconds above the ceiling (86401) is rejected",
+      "request": {
+        "method": "POST",
+        "path": "/send-delay-over"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "threw": true
+        }
+      },
+      "id": "s08-delayseconds-above-the-ceiling-86401-is-"
+    },
+    {
+      "name": "delaySeconds 0 (the floor) is accepted and send() resolves with QueueSendResult",
+      "request": {
+        "method": "POST",
+        "path": "/send-zero"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "threw": false,
+          "hasMetadata": true,
+          "backlogIsNumber": true,
+          "backlogBytesIsNumber": true
+        }
+      },
+      "id": "s09-delayseconds-0-the-floor-is-accepted-and"
+    },
+    {
+      "name": "delaySeconds 5 is accepted",
+      "request": {
+        "method": "POST",
+        "path": "/send-delay"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "ok": true,
+          "threw": false
+        }
+      },
+      "id": "s10-delayseconds-5-is-accepted"
+    },
+    {
+      "name": "delayed message is delivered only after the requested delay",
+      "request": {
+        "path": "/delays"
+      },
+      "expect": {
+        "status": 200,
+        "json": {
+          "delayedFound": true,
+          "immediateFound": true,
+          "delayedHonored": true
+        }
+      },
+      "retry": {
+        "timeoutMs": 60000,
+        "intervalMs": 2000
+      },
+      "id": "s11-delayed-message-is-delivered-only-after-"
+    }
+  ]
+}
