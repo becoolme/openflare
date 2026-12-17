@@ -33,6 +33,7 @@
 //! requested at execution time and are never persisted in op payloads or
 //! runner request files.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -382,7 +383,7 @@ const MAX_RESULT_BYTES: u64 = 64 * 1024;
 /// no object-storage credential ever reaches the cell.
 pub struct RestorePlane {
     base: String,
-    token: String,
+    token: SharedTokenProvider,
     http: reqwest::Client,
     object: reqwest::Client,
 }
@@ -391,7 +392,7 @@ impl RestorePlane {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
         download_timeout: Duration,
     ) -> Result<Self, String> {
@@ -416,7 +417,7 @@ impl RestorePlane {
                 "{}/api/internal/clusters/{cell_id}/of/volume-restores",
                 base.as_str().trim_end_matches('/')
             ),
-            token,
+            token: token.into_token_provider(),
             http,
             object,
         })
@@ -431,7 +432,7 @@ impl RestorePlane {
         let resp = self
             .http
             .post(format!("{}/{op_id}/{action}", self.base))
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .json(&body)
             .send()
             .await
@@ -1330,7 +1331,7 @@ mod tests {
             RestorePlane::new(
                 &base,
                 "cell-1",
-                "cell-token".into(),
+                "cell-token",
                 Duration::from_secs(5),
                 Duration::from_secs(5),
             )
@@ -1408,7 +1409,7 @@ mod tests {
             RestorePlane::new(
                 &base,
                 "cell-1",
-                "cell-token".into(),
+                "cell-token",
                 Duration::from_secs(5),
                 Duration::from_secs(5),
             )
@@ -1450,7 +1451,7 @@ mod tests {
             RestorePlane::new(
                 &base,
                 "cell-1",
-                "cell-token".into(),
+                "cell-token",
                 Duration::from_secs(5),
                 Duration::from_secs(5),
             )
@@ -1475,7 +1476,7 @@ mod tests {
             RestorePlane::new(
                 &base,
                 "cell-1",
-                "cell-token".into(),
+                "cell-token",
                 Duration::from_secs(5),
                 Duration::from_secs(5),
             )
@@ -1521,7 +1522,7 @@ mod tests {
             RestorePlane::new(
                 &base,
                 "cell-1",
-                "cell-token".into(),
+                "cell-token",
                 Duration::from_secs(5),
                 Duration::from_secs(5),
             )
