@@ -493,6 +493,14 @@ impl VectorizeStore {
         dims: u32,
         metric: Metric,
     ) -> Result<Arc<CachedIndex>, (u16, Value)> {
+        // Both path segments come from signed platform state, but the
+        // filesystem boundary must still reject `..`, separators and NUL
+        // before any path is joined or directory created. The purge path
+        // uses the same two validators, so an index the store opens is
+        // always one purge can remove and neither can escape the root.
+        if !crate::purge::valid_purge_tenant(tenant) || !crate::purge::valid_purge_target_id(id) {
+            return Err(vec_err(3100, "index store unavailable"));
+        }
         let key = format!("{tenant}/{id}");
         {
             let conns = lock_recoverable(&self.conns);
@@ -2351,6 +2359,31 @@ mod tests {
         assert_eq!(outcome.deleted, 0);
         assert!(outcome.complete);
         assert!(!missing.exists(), "purge must not create the root");
+    }
+
+    #[test]
+    fn invalid_index_path_segments_rejected_before_filesystem() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vx");
+        let store = VectorizeStore::new(root.clone()).unwrap();
+        let invalid = ["..", "a/b", "", "bad\0id", ".", "a.b"];
+        for value in invalid {
+            for (tenant, id) in [(value, "abcdefghijklmnopqrstuvwxyz"), ("t1", value)] {
+                let (s, e) = store.op(tenant, id, 3, "cosine", "info", b"", far_deadline());
+                assert_eq!(s, 400, "tenant={tenant:?} id={id:?}");
+                assert_eq!(e["code"], 3100, "tenant={tenant:?} id={id:?}");
+                assert_eq!(e["error"], "index store unavailable");
+            }
+        }
+        let long_id = "a".repeat(129);
+        let (s, e) = store.op("t1", &long_id, 3, "cosine", "info", b"", far_deadline());
+        assert_eq!(s, 400);
+        assert_eq!(e["code"], 3100);
+        // No tenant directory or index file was created (and nothing
+        // escaped the root through `..` or a path separator).
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(entries.len(), 1, "only the root should exist: {entries:?}");
     }
 
     #[test]
