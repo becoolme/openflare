@@ -1538,19 +1538,9 @@ mod tests {
     #[test]
     fn sqlite_vec_is_scoped_to_vectorize_connections() {
         let (_dir, store) = store();
-        // The vectorize index connection has the extension: creating the
-        // index above already proved vec0 works, and vec_version answers.
-        let ix = store
-            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
-            .unwrap();
-        let version: String = lock_recoverable(&ix.inner)
-            .conn
-            .query_row("SELECT vec_version()", [], |r| r.get(0))
-            .unwrap();
-        assert!(version.starts_with('v'));
-
-        // A plain connection opened after the store exists must not see
-        // sqlite-vec: no vec functions, no vec0 virtual table.
+        // Constructing the store must not register sqlite-vec process-wide:
+        // a plain connection opened afterwards sees neither the functions
+        // nor the vec0 virtual table.
         let plain = Connection::open_in_memory().unwrap();
         let err = plain
             .query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0))
@@ -1566,6 +1556,17 @@ mod tests {
             err.to_string().contains("no such module"),
             "unexpected error: {err}"
         );
+
+        // The vectorize index connection itself has the extension:
+        // creating the index proves vec0 works, and vec_version answers.
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        let version: String = lock_recoverable(&ix.inner)
+            .conn
+            .query_row("SELECT vec_version()", [], |r| r.get(0))
+            .unwrap();
+        assert!(version.starts_with('v'));
     }
 
     #[test]
