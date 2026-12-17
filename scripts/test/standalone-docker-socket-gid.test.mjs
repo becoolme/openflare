@@ -117,11 +117,7 @@ test("resolve_docker_socket_gid reports a missing socket when unset", () => {
   assert.match(result.stderr, /does not exist/);
 });
 
-test("resolve_docker_socket_gid follows a symlinked socket to its owning group", (t) => {
-  const groups = execFileSync("id", ["-G"], { encoding: "utf8" })
-    .trim()
-    .split(/\s+/)
-    .map(Number);
+test("resolve_docker_socket_gid resolves the container-visible socket group", (t) => {
   const dir = mkdtempSync(join(tmpdir(), "of-socket-gid-"));
   try {
     const target = join(dir, "docker.sock");
@@ -129,14 +125,22 @@ test("resolve_docker_socket_gid follows a symlinked socket to its owning group",
     writeFileSync(target, "");
     chmodSync(target, 0o660);
     symlinkSync(target, link);
-    const linkGid = lstatSync(link).gid;
-    const targetGid = groups.find((gid) => gid !== linkGid);
-    if (targetGid === undefined) {
-      t.skip("requires a supplementary group distinct from the symlink group");
-      return;
+    let expected = "0";
+    if (process.platform !== "darwin") {
+      const groups = execFileSync("id", ["-G"], { encoding: "utf8" })
+        .trim()
+        .split(/\s+/)
+        .map(Number);
+      const linkGid = lstatSync(link).gid;
+      const targetGid = groups.find((gid) => gid !== linkGid);
+      if (targetGid === undefined) {
+        t.skip("requires a supplementary group distinct from the symlink group");
+        return;
+      }
+      chownSync(target, -1, targetGid);
+      assert.notEqual(lstatSync(link).gid, targetGid);
+      expected = String(targetGid);
     }
-    chownSync(target, -1, targetGid);
-    assert.notEqual(lstatSync(link).gid, targetGid);
     const env = { ...process.env };
     delete env.OF_DOCKER_SOCKET_GID;
     const result = spawnSync(
@@ -151,7 +155,7 @@ test("resolve_docker_socket_gid follows a symlinked socket to its owning group",
       { env, encoding: "utf8" },
     );
     assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, String(targetGid));
+    assert.equal(result.stdout, expected);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
