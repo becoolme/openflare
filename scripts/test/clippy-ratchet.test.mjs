@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
@@ -473,6 +475,81 @@ test("CLI refuses to compare across clippy versions until the baseline is refres
       inputPath,
     ]);
     assert.equal(matching.status, 0, matching.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI detects the clippy version from cargo clippy --version", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "clippy-ratchet-detect-"));
+  const baselinePath = path.join(dir, "baseline.json");
+  const inputPath = path.join(dir, "clippy.json");
+  const binDir = path.join(dir, "bin");
+  try {
+    mkdirSync(binDir);
+    const fakeCargo = path.join(binDir, "cargo");
+    writeFileSync(
+      fakeCargo,
+      '#!/bin/sh\nif [ "$1" = "clippy" ] && [ "$2" = "--version" ]; then\n' +
+        '  echo "clippy 0.1.100 (fake 2026-01-01)"\n  exit 0\nfi\nexit 1\n',
+    );
+    chmodSync(fakeCargo, 0o755);
+    writeFileSync(
+      inputPath,
+      `${[compilerMessage("clippy::a"), buildFinished(true)].join("\n")}\n`,
+    );
+    const env = {
+      PATH: `${binDir}${path.delimiter}${process.env.PATH ?? ""}`,
+    };
+    const written = runCli(
+      ["--write", "--baseline", baselinePath, inputPath],
+      undefined,
+      env,
+    );
+    assert.equal(written.status, 0, written.stderr);
+    const baseline = JSON.parse(readFileSync(baselinePath, "utf8"));
+    assert.equal(baseline.clippyVersion, "clippy 0.1.100 (fake 2026-01-01)");
+
+    const passing = runCli(["--baseline", baselinePath, inputPath], undefined, env);
+    assert.equal(passing.status, 0, passing.stderr);
+    const mismatch = runCli(
+      ["--baseline", baselinePath, "--clippy-version", VERSION_1, inputPath],
+      undefined,
+      env,
+    );
+    assert.equal(mismatch.status, 1);
+    assert.match(mismatch.stderr, /refusing to compare across clippy versions/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("loadBaseline rejects old schemas, missing versions and malformed keys", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "clippy-ratchet-schema-"));
+  const baselinePath = path.join(dir, "baseline.json");
+  try {
+    writeFileSync(
+      baselinePath,
+      JSON.stringify({ schemaVersion: 1, purpose: "test", lints: {} }),
+    );
+    assert.throws(() => loadBaseline(baselinePath), /unsupported schemaVersion 1/);
+
+    writeFileSync(
+      baselinePath,
+      JSON.stringify({ schemaVersion: 2, purpose: "test", lints: {} }),
+    );
+    assert.throws(() => loadBaseline(baselinePath), /clippyVersion must record/);
+
+    writeFileSync(
+      baselinePath,
+      JSON.stringify({
+        schemaVersion: 2,
+        clippyVersion: VERSION_1,
+        purpose: "test",
+        lints: { "not-a-crate-lint-key": 1 },
+      }),
+    );
+    assert.throws(() => loadBaseline(baselinePath), /invalid crate::lint baseline key/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
