@@ -263,6 +263,14 @@ function main(argv) {
     return;
   }
 
+  if (!parsed.sawBuildFinished) {
+    console.error(
+      "clippy ratchet: no build-finished message in clippy output (expected --message-format=json)",
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   const baseline = loadBaseline(options.baseline);
   const evaluation = evaluateRatchet(parsed.counts, baseline.lints);
   console.log(formatReport(evaluation, parsed.diagnostics));

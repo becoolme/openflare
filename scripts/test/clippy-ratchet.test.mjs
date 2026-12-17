@@ -225,6 +225,21 @@ test("CLI refuses to write a baseline from empty clippy output", () => {
   }
 });
 
+test("CLI check mode fails when clippy output has no build-finished message", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "clippy-ratchet-truncated-"));
+  const baselinePath = path.join(dir, "baseline.json");
+  try {
+    writeFileSync(baselinePath, JSON.stringify({ schemaVersion: 1, purpose: "test", lints: {} }));
+    const result = runCli(["--baseline", baselinePath], "not json\n");
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /no build-finished message/);
+    const ok = runCli(["--baseline", baselinePath], `${buildFinished(true)}\n`);
+    assert.equal(ok.status, 0, ok.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("checked-in clippy baseline has a purpose header and positive counts", () => {
   const baseline = loadBaseline(DEFAULT_BASELINE_PATH);
   assert.match(baseline.purpose, /never grow/i);
