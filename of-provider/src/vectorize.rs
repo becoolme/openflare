@@ -13,7 +13,7 @@ use serde_json::{json, Map, Value};
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Once};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::purge::PurgeOutcome;
@@ -67,32 +67,38 @@ const VEC0_KNN_SQL: &str = "SELECT rowid, distance FROM vecs \
 /// dispatch timeout, the shared permits -- promptly.
 const DEADLINE_CHECK_INTERVAL: usize = 64;
 
-// `sqlite3_auto_extension` — declared directly rather than via
-// `rusqlite::ffi`: with `loadable_extension` enabled rusqlite's
-// bindgen routes this through the extension-side `sqlite3_api`
-// function table, which is null in a host process. The bundled
-// sqlite always exports the real symbol.
-// SAFETY: declares a stable C symbol exported by the bundled sqlite
-// library; the signature matches the public sqlite3 API.
+// Declared directly rather than through the `sqlite-vec` crate, whose
+// binding exposes `sqlite3_vec_init` with the extension-callback
+// signature (`fn()`). The real entry point registers the vec functions
+// on one `sqlite3*` and takes `(db, pzErrMsg, pApi)`.
+// SAFETY: declares a stable C symbol exported by the linked sqlite-vec
+// static library; the signature matches the public sqlite3 extension API.
 unsafe extern "C" {
-    fn sqlite3_auto_extension(cb: Option<unsafe extern "C" fn()>) -> std::ffi::c_int;
+    fn sqlite3_vec_init(
+        db: *mut rusqlite::ffi::sqlite3,
+        pz_err_msg: *mut *mut std::ffi::c_char,
+        p_api: *const std::ffi::c_void,
+    ) -> std::ffi::c_int;
 }
 
-/// sqlite-vec is a C auto-extension — register once per process; every
-/// new `Connection` picks it up.
-static REGISTER: Once = Once::new();
-fn ensure_extension() {
-    // SAFETY: `sqlite3_vec_init` has the exact `unsafe extern "C" fn()`
-    // signature sqlite expects for auto-extension callbacks (it is only
-    // exported as a plain fn item, hence the transmute of the fn pointer).
-    // Registration happens once and the callback outlives the process.
-    REGISTER.call_once(|| unsafe {
-        sqlite3_auto_extension(Some(
-            std::mem::transmute::<*const (), unsafe extern "C" fn()>(
-                sqlite_vec::sqlite3_vec_init as *const (),
-            ),
-        ));
-    });
+/// Register sqlite-vec on this connection only, so its functions and the
+/// `vec0` virtual table do not leak into every other SQLite connection
+/// the provider process opens. The crate is built with `SQLITE_CORE`,
+/// so the `pApi` argument is ignored and may be null.
+fn init_sqlite_vec(conn: &Connection) -> Result<(), (u16, Value)> {
+    // Keep the sqlite-vec crate linked so the symbol declared above
+    // resolves; its own binding is only used as a link anchor.
+    let _ = sqlite_vec::sqlite3_vec_init as *const ();
+    // SAFETY: `conn` is an open rusqlite connection and `handle()` is
+    // passed to the bundled sqlite's extension entry point only for the
+    // duration of this call; the null error-pointer and null API-table
+    // arguments match what the static build accepts.
+    let rc = unsafe { sqlite3_vec_init(conn.handle(), std::ptr::null_mut(), std::ptr::null()) };
+    if rc == rusqlite::ffi::SQLITE_OK {
+        Ok(())
+    } else {
+        Err(vec_err(3100, "vector index init failed"))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,7 +468,6 @@ impl VectorizeStore {
     /// index files from a directory other local principals can
     /// traverse and read.
     pub fn new(root: PathBuf) -> std::io::Result<Self> {
-        ensure_extension();
         of_securefs::ensure_private_dir(&root)?;
         Ok(Self {
             root,
@@ -524,6 +529,7 @@ impl VectorizeStore {
         // even if a directory mode is later loosened.
         create_private_sqlite_file(&path).map_err(|_| vec_err(3100, "index store unavailable"))?;
         let conn = Connection::open(&path).map_err(|_| vec_err(3100, "index store unavailable"))?;
+        init_sqlite_vec(&conn)?;
         conn.pragma_update(None, "journal_mode", "WAL")
             .map_err(|_| vec_err(3100, "index store unavailable"))?;
         conn.execute_batch(
@@ -1535,6 +1541,40 @@ mod tests {
         );
         assert_eq!(s, 200);
         assert_eq!(out[0]["values"], json!([0.0, 1.0, 0.0]));
+    }
+
+    #[test]
+    fn sqlite_vec_is_scoped_to_vectorize_connections() {
+        let (_dir, store) = store();
+        // Constructing the store must not register sqlite-vec process-wide:
+        // a plain connection opened afterwards sees neither the functions
+        // nor the vec0 virtual table.
+        let plain = Connection::open_in_memory().unwrap();
+        let err = plain
+            .query_row("SELECT vec_version()", [], |r| r.get::<_, String>(0))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no such function"),
+            "unexpected error: {err}"
+        );
+        let err = plain
+            .execute_batch("CREATE VIRTUAL TABLE v USING vec0(embedding float[2])")
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("no such module"),
+            "unexpected error: {err}"
+        );
+
+        // The vectorize index connection itself has the extension:
+        // creating the index proves vec0 works, and vec_version answers.
+        let ix = store
+            .index("t1", "abcdefghijklmnopqrstuvwxyz", 3, Metric::Cosine)
+            .unwrap();
+        let version: String = lock_recoverable(&ix.inner)
+            .conn
+            .query_row("SELECT vec_version()", [], |r| r.get(0))
+            .unwrap();
+        assert!(version.starts_with('v'));
     }
 
     #[test]
