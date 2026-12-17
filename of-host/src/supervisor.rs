@@ -11966,6 +11966,11 @@ mod tests {
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
 
+    mod write_executable {
+        include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../test-support/write_executable.rs"));
+    }
+    use write_executable::write_executable_script;
+
     fn tmpdir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -13300,13 +13305,11 @@ mod tests {
     /// stderr, exits `code`.
     fn fake_workerd(dir: &Path, script: &str, code: i32) -> PathBuf {
         let bin = dir.join("workerd");
-        std::fs::write(
+        write_executable_script(
             &bin,
-            format!("#!/bin/sh\ncat <<'EOF' >&2\n{script}\nEOF\nexit {code}\n"),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ncat <<'EOF' >&2\n{script}\nEOF\nexit {code}\n"),
+            0o755,
+        );
         bin
     }
 
@@ -13618,9 +13621,7 @@ mod tests {
         std::fs::write(spec_dir.join("config.capnp"), b"(services = [])").unwrap();
         // A `workerd test` that never returns.
         let bin = dir.join("wedged-workerd");
-        std::fs::write(&bin, "#!/bin/sh\nsleep 30\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&bin, "#!/bin/sh\nsleep 30\n", 0o755);
         actor.desired_spec.as_mut().unwrap().binary = bin;
         let t0 = Instant::now();
         actor.start_pending_launch(false);
@@ -13666,15 +13667,7 @@ mod tests {
         let spec_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
         std::fs::write(spec_dir.join("config.capnp"), b"(services = [])").unwrap();
         let bin = dir.join("wedged-workerd");
-        std::fs::write(
-            &bin,
-            "#!/bin/sh
-sleep 10
-",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&bin, "#!/bin/sh\nsleep 10\n", 0o755);
         actor.desired_spec.as_mut().unwrap().binary = bin;
         let t0 = Instant::now();
         actor.start_pending_launch(false);
@@ -13731,18 +13724,14 @@ sleep 10
         // group must die, not just the leader.
         let pidfile = dir.join("child.pid");
         let bin = dir.join("wedged-workerd");
-        std::fs::write(
+        write_executable_script(
             &bin,
-            format!(
-                "#!/bin/sh
-sleep 30 & echo $! > {}; wait
-",
+            &format!(
+                "#!/bin/sh\nsleep 30 & echo $! > {}; wait\n",
                 pidfile.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         actor.desired_spec.as_mut().unwrap().binary = bin;
         actor.start_pending_launch(false);
         assert!(actor.preflight.is_some());
@@ -13820,15 +13809,7 @@ sleep 30 & echo $! > {}; wait
             let spec_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
             std::fs::write(spec_dir.join("config.capnp"), b"(services = [])").unwrap();
             let bin = dir.join("wedged-workerd");
-            std::fs::write(
-                &bin,
-                "#!/bin/sh
-sleep 10
-",
-            )
-            .unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable_script(&bin, "#!/bin/sh\nsleep 10\n", 0o755);
             actor.desired_spec.as_mut().unwrap().binary = bin;
             (actor, wal)
         };
