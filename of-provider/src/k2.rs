@@ -210,7 +210,11 @@ impl std::fmt::Debug for K2Client {
 }
 
 impl K2Client {
-    pub fn new(addr: String, secret: Vec<u8>, timeout: Duration) -> Result<Self, ProviderError> {
+    pub fn new(
+        addr: String,
+        secret: impl Into<of_securefs::Zeroizing<Vec<u8>>>,
+        timeout: Duration,
+    ) -> Result<Self, ProviderError> {
         if addr.is_empty()
             || addr.len() > 256
             || !(addr.starts_with("http://") || addr.starts_with("https://"))

@@ -287,7 +287,7 @@ impl HttpAutoDeps {
         control_plane: &str,
         cell_id: &str,
         token: String,
-        auth_secret: Vec<u8>,
+        auth_secret: impl Into<of_securefs::Zeroizing<Vec<u8>>>,
     ) -> Result<Self, String> {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
