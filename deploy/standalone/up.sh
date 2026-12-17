@@ -31,7 +31,7 @@ if [ -n "${COMPOSE_EXTRA:-}" ]; then
   DC+=("${EXTRA[@]}")
 fi
 if [[ "$COMPOSE_FILE ${COMPOSE_EXTRA:-}" == *docker-compose.containers.yml* ]]; then
-  # shellcheck source=deploy/standalone/docker-socket-gid.sh
+  # shellcheck source=./docker-socket-gid.sh
   . "$HERE/docker-socket-gid.sh"
   resolve_docker_socket_gid || exit 2
 fi

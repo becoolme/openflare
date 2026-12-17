@@ -1160,9 +1160,8 @@ loopback. The overlay requires `OF_DOCKER_SOCKET_GID` to be the gid that can
 access `/var/run/docker.sock` inside the agent container and fails fast when it
 is unset; `up.sh` and the containers e2e scripts derive it from the socket
 (`stat -Lc %g` on Linux; `0` on Docker Desktop/Orbstack, where the mounted
-socket is root:root). The overlay
-defaults to `runc`
-because local Docker Desktop/Orbstack lacks runsc; that is an explicit development
+socket is root:root). The overlay defaults to `runc` because local Docker
+Desktop/Orbstack lacks runsc; that is an explicit development
 exception guarded by `--allow-runc-dev`, not the production isolation posture. Secret rotation remains the
 already implemented content-rekey mechanism: replacing a valid secret file causes
 the supervisor to restart that tenant agent. No independent control-plane

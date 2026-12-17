@@ -8,7 +8,7 @@ set -euo pipefail
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$HERE"
 
-# shellcheck source=deploy/standalone/docker-socket-gid.sh
+# shellcheck source=./docker-socket-gid.sh
 . "$HERE/docker-socket-gid.sh"
 resolve_docker_socket_gid
 

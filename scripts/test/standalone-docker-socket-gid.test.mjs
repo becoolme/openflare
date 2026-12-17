@@ -59,7 +59,13 @@ test("containers overlay scripts parse and resolve the socket gid", () => {
     assert.equal(statSync(path).mode & 0o100, 0o100, `${name} must stay executable`);
     const source = readFileSync(path, "utf8");
     assert.match(source, /docker-socket-gid\.sh/, `${name} must source the gid helper`);
-    assert.match(source, /resolve_docker_socket_gid/, `${name} must resolve the socket gid`);
+    const resolveIndex = source.indexOf("resolve_docker_socket_gid");
+    const composeIndex = source.indexOf("${DC[@]}");
+    assert.ok(resolveIndex !== -1, `${name} must resolve the socket gid`);
+    assert.ok(
+      composeIndex === -1 || resolveIndex < composeIndex,
+      `${name} must resolve the socket gid before calling docker compose`,
+    );
   }
 });
 
