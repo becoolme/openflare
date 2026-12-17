@@ -409,47 +409,63 @@ fn normalize_cli_args(args: &[String]) -> Vec<String> {
             _ => {}
         }
     }
-    let alias_family = normalized.first().is_some_and(|command| {
-        matches!(
-            command.as_str(),
-            "kv" | "r2"
-                | "d1"
-                | "queues"
-                | "flagship"
-                | "vectorize"
-                | "hyperdrive"
-                | "pg"
-                | "k2"
-                | "secrets-store"
-                | "containers"
-                | "workflows"
-                | "durable-objects"
-        )
-    });
-    if alias_family {
-        for token in normalized.iter_mut().take(4).skip(1) {
-            match token.as_str() {
-                "ls" => *token = "list".into(),
-                "rm" => *token = "delete".into(),
-                _ => {}
+    match action_at(&normalized, 0).unwrap_or("") {
+        "kv" => {
+            if action_at(&normalized, 1) == Some("namespaces") {
+                normalized[1] = "namespace".into();
+            }
+            if matches!(
+                action_at(&normalized, 1),
+                Some("namespace" | "key" | "bulk")
+            ) {
+                normalize_action_alias(&mut normalized, 2);
             }
         }
+        "r2" => {
+            if matches!(action_at(&normalized, 1), Some("bucket" | "object")) {
+                normalize_action_alias(&mut normalized, 2);
+            }
+        }
+        "d1" => {
+            if action_at(&normalized, 1) == Some("migrations") {
+                normalize_action_alias(&mut normalized, 2);
+            } else {
+                normalize_action_alias(&mut normalized, 1);
+            }
+        }
+        "containers" => {
+            if action_at(&normalized, 1) == Some("build-env") {
+                normalize_action_alias(&mut normalized, 2);
+            } else {
+                normalize_action_alias(&mut normalized, 1);
+            }
+        }
+        "queues" | "flagship" | "vectorize" | "hyperdrive" | "pg" | "k2" | "secrets-store"
+        | "workflows" | "durable-objects" => {
+            normalize_action_alias(&mut normalized, 1);
+        }
+        _ => {}
     }
-    if normalized.first().is_some_and(|command| command == "kv")
-        && normalized
-            .get(1)
-            .is_some_and(|action| action == "namespaces")
-    {
-        normalized[1] = "namespace".into();
-    }
-    if normalized
-        .first()
-        .is_some_and(|command| command == "workflows")
-        && normalized.get(1).is_some_and(|action| action == "create")
+    if action_at(&normalized, 0) == Some("workflows") && action_at(&normalized, 1) == Some("create")
     {
         normalized[1] = "upsert".into();
     }
     normalized
+}
+
+fn action_at(args: &[String], index: usize) -> Option<&str> {
+    args.get(index).map(String::as_str)
+}
+
+fn normalize_action_alias(args: &mut [String], index: usize) {
+    let Some(token) = args.get_mut(index) else {
+        return;
+    };
+    match token.as_str() {
+        "ls" => *token = "list".into(),
+        "rm" => *token = "delete".into(),
+        _ => {}
+    }
 }
 
 fn matching_command<'a>(
@@ -9580,6 +9596,8 @@ mod tests {
         assert_eq!(limit("login"), Some(0));
         assert_eq!(limit("queue-metrics"), Some(0));
         assert_eq!(limit("r2 bucket list"), Some(0));
+        assert_eq!(limit("r2 object get"), Some(1));
+        assert_eq!(limit("r2 object put"), Some(2));
         assert_eq!(limit("wfop"), Some(0));
     }
 
@@ -9589,9 +9607,18 @@ mod tests {
             argv(&["kv", "namespace", "ls"]),
             argv(&["kv", "namespaces", "ls"]),
             argv(&["r2", "object", "rm"]),
+            argv(&["d1", "migrations", "ls", "db"]),
+            argv(&["containers", "build-env", "rm", "web", "KEY"]),
             argv(&["workflows", "create", "wf"]),
             argv(&["hostnames", "ls", "--root", "r", "w"]),
             argv(&["dev", "-v"]),
+            // Operands named like aliases must not rewrite the command.
+            argv(&["containers", "logs", "rm", "--limit", "10"]),
+            argv(&["containers", "rollback", "ls", "--deployment", "d"]),
+            argv(&[
+                "r2", "object", "get", "ls", "--bucket", "b", "--output", "out",
+            ]),
+            argv(&["durable-objects", "stats", "rm", "--profile", "p"]),
         ] {
             assert!(validate_strict_args(&args).is_ok(), "{args:?}");
         }

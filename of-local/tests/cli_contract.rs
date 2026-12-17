@@ -297,7 +297,7 @@ fn unknown_flags_are_rejected_with_the_offending_token_and_suggestion() {
             Some("did you mean '--profile'?"),
         ),
         (
-            &["kv", "namespace", "list", "--namespaec-id", "x"],
+            &["kv", "key", "get", "key", "--namespaec-id", "x"],
             "--namespaec-id",
             Some("did you mean '--namespace-id'?"),
         ),
