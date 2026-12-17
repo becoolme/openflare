@@ -14,5 +14,7 @@ baseline. Regenerate the baseline deliberately after reducing counts with
 `node scripts/check-clippy-ratchet.mjs --write <clippy-json>`.
 
 CI enforces Rust formatting with `cargo fmt --all -- --check` in the lint job.
-Run `cargo fmt` before pushing. Keep formatting-only commits free of semantic
-changes and list their revisions in `.git-blame-ignore-revs`.
+Run `cargo fmt` before pushing. Keep formatting-only changes free of semantic
+changes. Pull requests land as squash commits, so record a formatting-only
+change in `.git-blame-ignore-revs` after it reaches `main`, using the main
+commit, not the pull request branch commit.
