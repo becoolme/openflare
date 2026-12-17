@@ -48,7 +48,7 @@
     },
     {
       "file": "of-config/src/check.rs",
-      "lines": 1561
+      "lines": 1661
     },
     {
       "file": "of-config/tests/render.rs",
@@ -92,7 +92,7 @@
     },
     {
       "file": "of-host/src/config.rs",
-      "lines": 4953
+      "lines": 5241
     },
     {
       "file": "of-host/src/do_placement_store.rs",
@@ -124,7 +124,7 @@
     },
     {
       "file": "of-host/src/supervisor.rs",
-      "lines": 21252
+      "lines": 21253
     },
     {
       "file": "of-host/src/traffic.rs",
