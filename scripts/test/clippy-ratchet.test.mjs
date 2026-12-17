@@ -217,6 +217,9 @@ test("CLI refuses to write a baseline from empty clippy output", () => {
     const result = runCli(["--write", "--baseline", baselinePath], "");
     assert.equal(result.status, 1);
     assert.match(result.stderr, /refusing to write a baseline from empty clippy output/);
+    const missing = runCli(["--write", "--baseline"], "");
+    assert.equal(missing.status, 1);
+    assert.match(missing.stderr, /--baseline requires a value/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
