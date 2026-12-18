@@ -27,25 +27,6 @@ async fn vectorize_index_id(
 pub async fn cmd_vectorize(args: &[String]) -> Result<(), String> {
     let pos = positional(args);
     let action = pos.first().map(String::as_str).unwrap_or("");
-    // The control-plane API exposes index administration only. The Vectorize
-    // data plane lives behind the runtime binding, so these wrangler-parity
-    // commands are blocked on a plane data-plane API rather than guessing
-    // endpoints that do not exist.
-    if matches!(
-        action,
-        "insert"
-            | "upsert"
-            | "query"
-            | "get-by-ids"
-            | "delete-vectors"
-            | "create-metadata-index"
-            | "delete-metadata-index"
-            | "list-metadata-index"
-    ) {
-        return Err(format!(
-            "of vectorize {action} is not available: the control plane has no Vectorize data-plane API yet; use `of vectorize list`, `create`, or `delete` for index administration, or a Worker Vectorize binding for data operations"
-        ));
-    }
     let arity_ok = match action {
         "list" | "ls" => pos.len() == 1,
         "create" => pos.len() == 2,
