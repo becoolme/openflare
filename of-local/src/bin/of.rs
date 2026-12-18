@@ -7926,9 +7926,12 @@ async fn cmd_deploy_plane_inner(
     .map_err(|e| e.to_string())?;
     let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
     let keep_vars = g.meta.keep_vars_enabled();
-    let strict = args.iter().any(|a| a == "--strict");
-    let assume_yes = has_option(args, "--yes");
-    let interactive = !json_mode(args) && std::io::IsTerminal::is_terminal(&std::io::stdin());
+    let vars_gate = deploy_vars::VarsGate {
+        keep_vars,
+        strict: args.iter().any(|a| a == "--strict"),
+        assume_yes: has_option(args, "--yes"),
+        interactive: !json_mode(args) && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+    };
     if meta.get("containers").and_then(|c| c.get(0)).is_some() {
         return Err("control-plane deploy does not support worker container declarations".into());
     }
@@ -8271,10 +8274,7 @@ async fn cmd_deploy_plane_inner(
                 &name,
                 &vars,
                 &required_secret_keys,
-                keep_vars,
-                strict,
-                assume_yes,
-                interactive,
+                vars_gate,
             )?);
         }
         Err(err) if err.contains("HTTP 404") => {}
@@ -8550,10 +8550,7 @@ async fn cmd_deploy_plane_inner(
         body,
         &vars,
         &required_secret_keys,
-        keep_vars,
-        strict,
-        assume_yes,
-        interactive,
+        vars_gate,
     )
     .await
     .map_err(|error| provisioning.append_error_context(error))?;

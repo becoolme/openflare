@@ -205,6 +205,18 @@ fn diff_from_json(
     compute_vars_diff(remote, &local, &secrets, keep_vars)
 }
 
+/// How a control-plane deploy treats a vars diff: `keep_vars` merges per
+/// key instead of replacing the remote set, `strict` fails on removals,
+/// `assume_yes` skips the confirmation prompt, and `interactive` says
+/// whether stdin can answer one.
+#[derive(Clone, Copy, Debug)]
+pub struct VarsGate {
+    pub keep_vars: bool,
+    pub strict: bool,
+    pub assume_yes: bool,
+    pub interactive: bool,
+}
+
 /// Parse the worker detail and, when it carries a vars/secret projection,
 /// print the pre-deploy diff and enforce `--strict` / interactive
 /// confirmation. Returns the parsed snapshot for the upload body.
@@ -213,15 +225,12 @@ pub fn pre_deploy_vars_gate(
     worker: &str,
     local_vars: &serde_json::Map<String, Value>,
     local_secret_keys: &[String],
-    keep_vars: bool,
-    strict: bool,
-    assume_yes: bool,
-    interactive: bool,
+    gate: VarsGate,
 ) -> Result<RemoteVarsSnapshot, String> {
     let snapshot = parse_worker_detail(detail)?;
     if snapshot.has_vars_projection {
-        let diff = diff_from_json(&snapshot, local_vars, local_secret_keys, keep_vars);
-        show_and_gate_vars_diff(worker, &diff, keep_vars, strict, assume_yes, interactive)?;
+        let diff = diff_from_json(&snapshot, local_vars, local_secret_keys, gate.keep_vars);
+        show_and_gate_vars_diff(worker, &diff, gate)?;
     }
     Ok(snapshot)
 }
@@ -232,20 +241,17 @@ pub fn pre_deploy_vars_gate(
 pub fn show_and_gate_vars_diff(
     worker: &str,
     diff: &VarsDiff,
-    keep_vars: bool,
-    strict: bool,
-    assume_yes: bool,
-    interactive: bool,
+    gate: VarsGate,
 ) -> Result<(), String> {
-    if let Some(text) = format_vars_diff(worker, diff, keep_vars) {
+    if let Some(text) = format_vars_diff(worker, diff, gate.keep_vars) {
         eprint!("{text}");
     }
-    if strict {
+    if gate.strict {
         if let Some(error) = strict_removal_error(worker, diff) {
             return Err(error);
         }
     }
-    if diff.needs_confirmation() && !assume_yes && interactive {
+    if diff.needs_confirmation() && !gate.assume_yes && gate.interactive {
         use std::io::Write as _;
         eprint!(
             "of: deploy would remove or change vars on worker '{}'; type 'yes' to continue: ",
@@ -306,10 +312,7 @@ pub async fn post_deploy_source(
     mut body: Value,
     local_vars: &serde_json::Map<String, Value>,
     local_secret_keys: &[String],
-    keep_vars: bool,
-    strict: bool,
-    assume_yes: bool,
-    interactive: bool,
+    gate: VarsGate,
 ) -> Result<Value, String> {
     let mut conflict_rounds = 0usize;
     loop {
@@ -317,7 +320,7 @@ pub async fn post_deploy_source(
             .request_raw(reqwest::Method::POST, deploy_path, Some(body.clone()), &[])
             .await?;
         if status == 409 {
-            if assume_yes || !interactive {
+            if gate.assume_yes || !gate.interactive {
                 let detail = crate::plane::plane_error_str(status, &raw, &text);
                 return Err(format!(
                     "worker '{}' vars changed concurrently while deploying (HTTP 409); review the vars diff and retry the deploy: {detail}",
@@ -333,8 +336,12 @@ pub async fn post_deploy_source(
             }
             let existing = client.get(worker_path).await?;
             let snapshot = parse_worker_detail(&existing)?;
-            let diff = diff_from_json(&snapshot, local_vars, local_secret_keys, keep_vars);
-            show_and_gate_vars_diff(worker, &diff, keep_vars, strict, false, interactive)?;
+            let diff = diff_from_json(&snapshot, local_vars, local_secret_keys, gate.keep_vars);
+            let reconfirm = VarsGate {
+                assume_yes: false,
+                ..gate
+            };
+            show_and_gate_vars_diff(worker, &diff, reconfirm)?;
             match snapshot.vars_revision {
                 Some(rev) => {
                     if let Some(obj) = body.as_object_mut() {
