@@ -134,7 +134,9 @@ pub(crate) async fn dispatch(
             return None;
         }
         let method = reqwest::Method::from_bytes(method_raw.as_bytes()).ok()?;
-        if matches!(method, reqwest::Method::CONNECT | reqwest::Method::TRACE) {
+        // Same forbidden set as the facade: workerd fetch refuses these
+        // outright, and a provider-side pass would be a protocol bypass.
+        if matches!(method.as_str(), "CONNECT" | "TRACE" | "TRACK") {
             return None;
         }
         let timeout_ms = header_str(request.headers(), "x-of-mtls-timeout-ms")
