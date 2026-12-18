@@ -1868,29 +1868,10 @@ pub fn assemble(
                 },
             ));
         }
-        for (binding, certificate_id) in &b.mtls_certificates {
-            // Standalone has no control-plane revision source: the fence
-            // is the constant 1 and hand-written credential files omit
-            // `revision` (unfenced hot reload — see mtls-certificates.md).
-            // Platform deploys override the revision plane-side.
-            if certificate_id.len() != 26
-                || !certificate_id
-                    .bytes()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-            {
-                return Err(LocalError::Worker(
-                    "mtls certificate_id must be 26 lowercase alphanumeric characters",
-                ));
-            }
-            bindings.push(BindingDesired::MtlsCertificate(
-                snapshot_protocol::compute_desired::MtlsCertificateBinding {
-                    name: binding.clone(),
-                    certificate_id: certificate_id.clone(),
-                    certificate_revision: 1,
-                    permissions: read_write.clone(),
-                },
-            ));
-        }
+        bindings.extend(crate::mtls_bindings::pack_bindings(
+            &b.mtls_certificates,
+            &read_write,
+        )?);
         for (binding, db) in &b.pg {
             // P1: `name → logical tenant id` — the provider resolves
             // credentials from `secrets/pg-credentials.json` under

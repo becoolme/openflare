@@ -16,8 +16,10 @@
 //! no `Option` fields, so an unknown or missing member fails closed at typed
 //! decode time, before [`ComputeDesired::validate`] runs.
 
+pub use crate::container_service_binding::ContainerServiceBinding;
 use crate::envelope::{verify, ExpectedScope, RevisionGuard, TrustedKey, Verified};
 use crate::error::SnapshotError;
+pub use crate::mtls_binding::MtlsCertificateBinding;
 use crate::names::{is_lower_hex, valid_identifier};
 use crate::strict::MAX_SAFE_INTEGER;
 use chrono::{DateTime, NaiveDate, Utc};
@@ -1017,46 +1019,10 @@ pub enum BindingDesired {
     /// container port on the SAME tenant network. Rendered as an
     /// `external` service to the runner's per-port unix socket.
     ContainerService(ContainerServiceBinding),
-    /// `{"type":"mtlsCertificate"}` — CF mTLS certificate binding
-    /// (`env.<name>` is a fetcher-like object whose `fetch()` presents
-    /// the referenced client certificate on the upstream TLS
-    /// handshake). The snapshot carries only the certificate reference
-    /// and rotation fence: the chain and private key never enter
-    /// signed desired state — they travel the render-inputs credential
-    /// channel (`mtls-certificates.json`) like PG credentials.
+    /// `{"type":"mtlsCertificate"}` — client-certificate fetch; the
+    /// snapshot carries only the certificate reference and rotation fence
+    /// (key material rides the render-inputs credential channel).
     MtlsCertificate(MtlsCertificateBinding),
-}
-
-/// `{"type":"containerService"}` — see [`BindingDesired::ContainerService`].
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct ContainerServiceBinding {
-    /// Binding name (`env.<name>`), JS identifier.
-    pub name: String,
-    /// Target standalone container; same tenant AND same `networkId`.
-    pub container_id: String,
-    /// Target port name; absent = the container's first http port.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub port_name: Option<String>,
-}
-
-/// `{"type":"mtlsCertificate"}` — see [`BindingDesired::MtlsCertificate`].
-#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct MtlsCertificateBinding {
-    /// Binding name (`env.<name>`), JS identifier.
-    pub name: String,
-    /// Server-minted certificate id (26 lowercase alnum) — reference
-    /// only; the certificate chain and private key never enter the
-    /// snapshot.
-    pub certificate_id: String,
-    /// Rotation fence matching the render-inputs credential payload's
-    /// `revision`. The provider fails closed on mismatch or absence, so
-    /// a rotated certificate propagates as one generation and a deleted
-    /// certificate can never keep serving.
-    pub certificate_revision: u64,
-    /// Access grant for this binding (`read` = present the certificate).
-    pub permissions: BindingPermissions,
 }
 
 /// `{"type":"browser"}` — see [`BindingDesired::Browser`]. `name` is the
@@ -3331,24 +3297,7 @@ impl WorkerDesired {
                 // field beyond the access grant; upstream selection and
                 // credentials are provider config, never signed state.
                 BindingDesired::Ai(_) => {}
-                BindingDesired::MtlsCertificate(m) => {
-                    // certificateId is server-minted — same
-                    // `^[0-9a-z]{26}$` alphabet as D1/queue/vectorize ids.
-                    if m.certificate_id.len() != 26
-                        || !m
-                            .certificate_id
-                            .bytes()
-                            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                    {
-                        return Err(DesiredError::Identifier("bindings.certificateId"));
-                    }
-                    // The revision fence must be positive — a zero could
-                    // never match a render-inputs payload (revisions
-                    // start at 1), silently bricking the binding.
-                    if m.certificate_revision == 0 {
-                        return Err(DesiredError::Identifier("bindings.certificateRevision"));
-                    }
-                }
+                BindingDesired::MtlsCertificate(m) => crate::mtls_binding::validate(m)?,
                 BindingDesired::ContainerService(cs) => {
                     // Target/network checked in ComputeDesired::validate
                     // (needs tenant scope).
@@ -6538,68 +6487,4 @@ mod tests {
         let back: ObservabilityDesired = serde_json::from_value(v).unwrap();
         assert_eq!(back, on);
     }
-
-    fn mtls_binding(cert_id: &str, revision: u64) -> serde_json::Value {
-        json!({
-            "type": "mtlsCertificate",
-            "name": "MTLS",
-            "certificateId": cert_id,
-            "certificateRevision": revision,
-            "permissions": {"read": true, "write": false}
-        })
-    }
-
-    fn validated(value: &serde_json::Value) -> Result<(), String> {
-        let desired: ComputeDesired = match serde_json::from_value(value.clone()) {
-            Ok(d) => d,
-            Err(e) => return Err(format!("deserialize: {e}")),
-        };
-        desired.validate().map_err(|e| format!("{e:?}"))
-    }
-
-    #[test]
-    fn mtls_certificate_binding_round_trips() {
-        let p = payload_with_binding(mtls_binding("aaaaaaaaaaaaaaaaaaaaaaaaaa", 3));
-        assert!(validated(&p).is_ok(), "{:?}", validated(&p));
-        let desired: ComputeDesired = serde_json::from_value(p).unwrap();
-        let binding = &desired.tenants[0].workers[0].bindings[0];
-        match binding {
-            BindingDesired::MtlsCertificate(m) => {
-                assert_eq!(m.certificate_id, "aaaaaaaaaaaaaaaaaaaaaaaaaa");
-                assert_eq!(m.certificate_revision, 3);
-            }
-            other => panic!("wrong variant: {other:?}"),
-        }
-        // The signed document carries the reference only — no key
-        // material field exists on the type at all.
-        let wire = serde_json::to_string(binding).unwrap();
-        assert!(!wire.contains("privateKey"));
-        assert!(!wire.contains("certificatePem"));
-    }
-
-    #[test]
-    fn mtls_certificate_id_must_be_canonical() {
-        for bad in ["short", "AAAAAAAAAAAAAAAAAAAAAAAAAA", &"a".repeat(27), "aaaaaaaaaaaaaaaaaaaaaaaaa-"] {
-            let p = payload_with_binding(mtls_binding(bad, 1));
-            assert!(validated(&p).is_err(), "{bad} must be rejected");
-        }
-    }
-
-    #[test]
-    fn mtls_certificate_revision_zero_is_rejected() {
-        // A zero fence could never equal a positive render-inputs
-        // revision — the binding would be silently bricked at runtime.
-        let p = payload_with_binding(mtls_binding("aaaaaaaaaaaaaaaaaaaaaaaaaa", 0));
-        assert!(validated(&p).is_err());
-    }
-
-    #[test]
-    fn mtls_certificate_binding_denies_unknown_fields() {
-        let mut b = mtls_binding("aaaaaaaaaaaaaaaaaaaaaaaaaa", 1);
-        b["privateKeyPem"] = json!("-----BEGIN PRIVATE KEY-----");
-        let p = payload_with_binding(b);
-        // Key material must not even deserialize into signed state.
-        assert!(validated(&p).is_err());
-    }
-
 }

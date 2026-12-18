@@ -208,9 +208,7 @@ impl RenderInputsPayload {
                     return Err("mtls certificate revision invalid".into());
                 }
                 if cert.certificate_pem.len() > MAX_VALUE_LEN
-                    || !cert
-                        .certificate_pem
-                        .contains("-----BEGIN CERTIFICATE-----")
+                    || !cert.certificate_pem.contains("-----BEGIN CERTIFICATE-----")
                 {
                     return Err("mtls certificate pem outside bounds".into());
                 }
@@ -1210,5 +1208,4 @@ mod tests {
         // the well-formed payload validates
         assert!(mtls_payload().validate().is_ok());
     }
-
 }

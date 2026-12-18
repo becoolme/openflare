@@ -12,6 +12,7 @@
 use crate::authorize::Authorizer;
 use crate::context::{BindingContext, ResourceKind};
 use crate::cursor::{CursorInvalid, CursorSigner};
+use crate::deny::permit_denied_response;
 use crate::error::{error_response, ProviderError};
 use crate::identity::parse_request_identity;
 use crate::kv::{self, KvProvider};
@@ -405,7 +406,7 @@ async fn dispatch(State(svc): State<Arc<TenantService>>, request: Request) -> Re
             error_response("BINDING_PROTOCOL_ERROR", StatusCode::NOT_FOUND, true, false),
         )
     } else if path.starts_with("/internal/bindings/v1/mtls/") {
-        ("mtls", mtls_dispatch(svc, request).await)
+        ("mtls", crate::mtls_route::dispatch(svc, request).await)
     } else if path.starts_with("/internal/bindings/v1/pg/") {
         ("pg", pg_dispatch(svc, request).await)
     } else if path.starts_with("/internal/pg/") {
@@ -481,68 +482,6 @@ async fn acquire_permits(
         .map_err(|_| "global")?
         .map_err(|_| "global")?;
     Ok((tenant, global))
-}
-
-/// RV-R28 #2: the refusal on permit exhaustion must carry the
-/// semantics of the binding family being called — the facade parses
-/// each family differently (D1 reads `success:false` at HTTP 200, the
-/// queue reads `{error:…}` with a status, KV/R2/PG/assets read the
-/// typed envelope plus `x-open-compute-error-code`). Emitting
-/// `KV_BUSY`/`R2_OVERLOADED` on a D1 or queue call made the facade
-/// parse the wrong shape.
-fn permit_denied_response(path: &str) -> Response<Body> {
-    if path.starts_with("/internal/bindings/v1/kv/") {
-        error_response("KV_BUSY", StatusCode::TOO_MANY_REQUESTS, true, false)
-    } else if path.starts_with("/internal/bindings/v1/r2/") {
-        error_response("R2_OVERLOADED", StatusCode::TOO_MANY_REQUESTS, true, false)
-    } else if path.starts_with("/internal/bindings/v1/d1/") {
-        if path.ends_with("/dump") {
-            d1_dump_error("provider busy; retry")
-        } else {
-            d1_wire_error("provider busy; retry")
-        }
-    } else if path.starts_with("/internal/bindings/v1/queue/") {
-        queue_wire_error(StatusCode::TOO_MANY_REQUESTS, "provider busy; retry")
-    } else if path.starts_with("/internal/bindings/v1/k2/") {
-        k2_wire_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "OVERLOADED",
-            "provider busy; retry",
-            true,
-        )
-    } else if path.starts_with("/internal/bindings/v1/vectorize/") {
-        vectorize_wire_error(StatusCode::TOO_MANY_REQUESTS, 3059, "provider busy; retry")
-    } else if path.starts_with("/internal/bindings/v1/pg/") {
-        error_response(
-            "PG_RATE_LIMITED",
-            StatusCode::TOO_MANY_REQUESTS,
-            true,
-            false,
-        )
-    } else if path.starts_with("/internal/bindings/v1/mtls/") {
-        error_response(
-            "MTLS_UPSTREAM_ERROR",
-            StatusCode::TOO_MANY_REQUESTS,
-            true,
-            false,
-        )
-    } else if path.starts_with("/internal/assets/v1/") {
-        // `ASSET_STORAGE_UNAVAILABLE` is on the facade's error-code
-        // allowlist — a foreign code would still parse as this one.
-        error_response(
-            "ASSET_STORAGE_UNAVAILABLE",
-            StatusCode::SERVICE_UNAVAILABLE,
-            true,
-            false,
-        )
-    } else {
-        error_response(
-            "RESOURCE_UNAVAILABLE",
-            StatusCode::TOO_MANY_REQUESTS,
-            true,
-            false,
-        )
-    }
 }
 
 /// RV-R28 #2: a streamed response body may not stall without bound —
@@ -706,10 +645,11 @@ impl http_body::Body for PermitGuardBody {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_permits, parse_d1_path, permit_denied_response, r2_delete, PermitGuardBody,
-        BODY_IDLE_TIMEOUT, BODY_SEND_DEADLINE,
+        acquire_permits, parse_d1_path, r2_delete, PermitGuardBody, BODY_IDLE_TIMEOUT,
+        BODY_SEND_DEADLINE,
     };
     use crate::context::{BindingContext, BindingResource, Permissions};
+    use crate::deny::permit_denied_response;
     use crate::error::ProviderError;
     use crate::limits::{R2_MAX_DELETE_BODY_BYTES, R2_MAX_DELETE_KEYS, R2_MAX_KEY_BYTES};
     use crate::r2::wire::{
@@ -1967,14 +1907,14 @@ fn parse_d1_path(path: &str) -> Option<(String, &'static str)> {
 }
 
 /// D1 error surface: HTTP 200 + `{success:false,error:"D1_ERROR: ..."}`.
-fn d1_wire_error(message: &str) -> Response<Body> {
+pub(crate) fn d1_wire_error(message: &str) -> Response<Body> {
     d1_wire_error_status(message, StatusCode::OK)
 }
 
 /// `dump()` errors must not be 200: d1-api only parses an error body when
 /// the status is not 200, and would otherwise return the JSON text as the
 /// dump itself.
-fn d1_dump_error(message: &str) -> Response<Body> {
+pub(crate) fn d1_dump_error(message: &str) -> Response<Body> {
     d1_wire_error_status(message, StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -2332,255 +2272,6 @@ async fn pg_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body
     }
 }
 
-/// ---------- mTLS certificate binding: upstream fetch relay ----------
-
-/// `/internal/bindings/v1/mtls/{bindingId}/fetch` — the only operation.
-fn parse_mtls_path(path: &str) -> Option<String> {
-    let rest = path.strip_prefix("/internal/bindings/v1/mtls/")?;
-    let (id, op) = rest.rsplit_once('/')?;
-    if id.is_empty() || op != "fetch" {
-        return None;
-    }
-    Some(id.to_string())
-}
-
-/// Hop-by-hop/framing headers the relay never forwards upstream —
-/// the provider rebuilds framing and authority from the target URL.
-fn mtls_header_blocked(lower: &str) -> bool {
-    matches!(
-        lower,
-        "connection"
-            | "keep-alive"
-            | "proxy-authenticate"
-            | "proxy-authorization"
-            | "te"
-            | "trailer"
-            | "transfer-encoding"
-            | "upgrade"
-            | "host"
-            | "content-length"
-    ) || lower.starts_with("x-of-")
-        || lower.starts_with("x-open-compute-")
-}
-
-async fn mtls_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body> {
-    let _worker_id = crate::metrics::worker_label(&request);
-    let Some(binding_id) = parse_mtls_path(request.uri().path()) else {
-        tracing::warn!("mtls request denied: bad path");
-        return error_response(
-            "BINDING_PROTOCOL_ERROR",
-            StatusCode::BAD_REQUEST,
-            false,
-            false,
-        );
-    };
-    let identity = match parse_request_identity(&binding_id, request.headers()) {
-        Ok(identity) => identity,
-        Err(err) => {
-            tracing::warn!(binding_id, error = %err, "mtls request denied: identity");
-            return error_response(
-                err.code(),
-                err.status(),
-                err.retryable_in(ResourceKind::Mtls),
-                false,
-            );
-        }
-    };
-    let ctx =
-        match svc
-            .authorizer
-            .authorize(&svc.tenant_id, &identity, &binding_id, ResourceKind::Mtls)
-        {
-            Ok(ctx) => ctx,
-            Err(err) => {
-            tracing::warn!(binding_id, error = %err, "mtls request denied: authorize");
-            return error_response(
-                err.code(),
-                err.status(),
-                err.retryable_in(ResourceKind::Mtls),
-                false,
-            );
-            }
-        };
-    let Some(backend) = svc.mtls.clone() else {
-        tracing::warn!(binding_id, "mtls request denied: backend unconfigured");
-        return error_response(
-            "MTLS_CERTIFICATE_UNAVAILABLE",
-            StatusCode::SERVICE_UNAVAILABLE,
-            true,
-            false,
-        );
-    };
-
-    // Trusted metadata headers — minted by facade-mtls, re-validated
-    // here at the trust boundary: anything malformed fails closed.
-    let header_str = |headers: &axum::http::HeaderMap, name: &str| -> Option<String> {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string)
-    };
-    let meta = match (|| {
-        // Copy the metadata inputs out of the request before it is
-        // consumed — a closure borrowing `request` itself would hold a
-        // non-`Sync` reference alive across the upstream await.
-        let url = header_str(request.headers(), "x-of-mtls-url")?;
-        if url.len() > 8192 {
-            return None;
-        }
-        let parsed = reqwest::Url::parse(&url).ok()?;
-        if !matches!(parsed.scheme(), "http" | "https")
-            || parsed.host_str().unwrap_or_default().is_empty()
-            || !parsed.username().is_empty()
-            || parsed.password().is_some()
-        {
-            return None;
-        }
-        let method_raw = header_str(request.headers(), "x-of-mtls-method")?;
-        if method_raw.len() > 64
-            || !method_raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
-        {
-            return None;
-        }
-        let method = reqwest::Method::from_bytes(method_raw.as_bytes()).ok()?;
-        if matches!(method, reqwest::Method::CONNECT | reqwest::Method::TRACE) {
-            return None;
-        }
-        let timeout_ms = header_str(request.headers(), "x-of-mtls-timeout-ms")
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(crate::mtls::MTLS_DEFAULT_TIMEOUT.as_millis() as u64);
-        let timeout = std::time::Duration::from_millis(
-            timeout_ms.clamp(1, crate::mtls::MTLS_MAX_TIMEOUT.as_millis() as u64),
-        );
-        let allow_non_public =
-            header_str(request.headers(), "x-of-mtls-allow-nonpublic").as_deref() == Some("1");
-        Some(crate::mtls::MtlsRequestMeta {
-            url,
-            method,
-            timeout,
-            allow_non_public,
-        })
-    })() {
-        Some(meta) => meta,
-        None => {
-            tracing::warn!(binding_id, "mtls request denied: bad metadata");
-            return error_response(
-                "BINDING_PROTOCOL_ERROR",
-                StatusCode::BAD_REQUEST,
-                false,
-                false,
-            );
-        }
-    };
-
-    // Tenant headers: re-filter at the trust boundary — internal
-    // namespaces and hop-by-hop/framing never leave the provider, and
-    // the block stays inside the relay byte budget.
-    let mut relay_headers: Vec<(String, String)> = Vec::new();
-    let mut header_bytes = 0usize;
-    for (name, value) in request.headers() {
-        let lower = name.as_str().to_ascii_lowercase();
-        if mtls_header_blocked(&lower) {
-            continue;
-        }
-        let Ok(value) = value.to_str() else {
-            return error_response(
-                "BINDING_PROTOCOL_ERROR",
-                StatusCode::BAD_REQUEST,
-                false,
-                false,
-            );
-        };
-        header_bytes += name.as_str().len() + value.len();
-        relay_headers.push((lower, value.to_string()));
-    }
-    if relay_headers.len() > crate::mtls::MTLS_MAX_HEADER_COUNT
-        || header_bytes > crate::mtls::MTLS_MAX_HEADERS_BYTES
-    {
-        return error_response(
-            "BINDING_LIMIT_EXCEEDED",
-            StatusCode::PAYLOAD_TOO_LARGE,
-            false,
-            false,
-        );
-    }
-
-    // Body framing is decided from the inbound wire request, not
-    // guessed: a body-less GET/HEAD must not grow a chunked body, and a
-    // sized body keeps its declared length instead of being re-framed
-    // as chunked (some upstreams require content-length).
-    let declared_len = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
-    let chunked = request
-        .headers()
-        .get(header::TRANSFER_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let has_body = declared_len.is_some_and(|len| len > 0) || chunked;
-
-    // Stream the request body upstream — never buffered. Data frames
-    // only; trailers are dropped (h1 upstreams cannot carry them).
-    let body = if has_body {
-        use futures_util::StreamExt as _;
-        let stream = http_body_util::BodyStream::new(request.into_body()).filter_map(|frame| {
-            std::future::ready(match frame {
-                Ok(frame) => frame
-                    .into_data()
-                    .ok()
-                    .map(Ok::<_, std::io::Error>),
-                Err(err) => Some(Err(std::io::Error::other(err))),
-            })
-        });
-        Some(reqwest::Body::wrap_stream(stream))
-    } else {
-        None
-    };
-    let content_length = if has_body { declared_len } else { None };
-
-    match backend
-        .execute(&ctx, &meta, &relay_headers, body, content_length)
-        .await
-    {
-        Ok(upstream) => {
-            let mut builder = Response::builder().status(upstream.status);
-            for (name, value) in upstream.headers.iter() {
-                let lower = name.as_str().to_ascii_lowercase();
-                // The upstream must never smuggle internal namespaces or
-                // hop-by-hop bytes back at the tenant; content-length is
-                // kept — the body passes through untransformed.
-                if mtls_header_blocked(&lower) && lower != "content-length" {
-                    continue;
-                }
-                builder = builder.header(name.as_str(), value.as_bytes());
-            }
-            builder
-                .body(Body::from_stream(upstream.body.bytes_stream()))
-                .unwrap_or_else(|_| {
-                    error_response(
-                        "INTERNAL_ERROR",
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        false,
-                        false,
-                    )
-                })
-        }
-        Err(err) => {
-            tracing::warn!(binding_id, error = %err, "mtls upstream failed");
-            error_response(
-                err.code(),
-                err.status(),
-                err.retryable_in(ResourceKind::Mtls),
-                err.result_unknown(),
-            )
-        }
-    }
-}
-
 /// ---------- T37: queue producer (section 8 broker wire -> of-sql) ----------
 
 /// `/internal/bindings/v1/queue/{bindingId}/{op}`, op in message|batch|metrics.
@@ -2600,7 +2291,7 @@ fn parse_queue_path(path: &str) -> Option<(String, &'static str)> {
 }
 
 /// broker error surface: status code + `{"error": msg}` (turned into an exception on the workerd side).
-fn queue_wire_error(status: StatusCode, msg: &str) -> Response<Body> {
+pub(crate) fn queue_wire_error(status: StatusCode, msg: &str) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -2838,7 +2529,12 @@ fn parse_k2_path(path: &str) -> Option<(String, &'static str)> {
 /// K2 error surface: the CF `{success:false,error:{code,message,
 /// retryable}}` envelope the shim returns from `send()` — never a
 /// thrown exception on expected failure paths.
-fn k2_wire_error(status: StatusCode, code: &str, msg: &str, retryable: bool) -> Response<Body> {
+pub(crate) fn k2_wire_error(
+    status: StatusCode,
+    code: &str,
+    msg: &str,
+    retryable: bool,
+) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -3254,7 +2950,7 @@ async fn ai_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body
 /// Vectorize wire envelope: `{code:number, error:string}` — the
 /// upstream `cloudflare-internal:vectorize-api` shim maps any non-200
 /// `{code,error}` body to `<OP>_ERROR (code = N)`.
-fn vectorize_wire_error(status: StatusCode, code: u32, message: &str) -> Response<Body> {
+pub(crate) fn vectorize_wire_error(status: StatusCode, code: u32, message: &str) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")

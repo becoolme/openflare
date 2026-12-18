@@ -199,9 +199,7 @@ pub fn parse_chain_validity(pem: &str) -> Option<ValidityWindow> {
     let mut cursor = std::io::Cursor::new(pem.as_bytes());
     loop {
         match rustls_pki_types::pem::from_buf(&mut cursor) {
-            Ok(Some((rustls_pki_types::pem::SectionKind::Certificate, der))) => {
-                certs.push(der)
-            }
+            Ok(Some((rustls_pki_types::pem::SectionKind::Certificate, der))) => certs.push(der),
             Ok(Some(_)) => {}
             Ok(None) => break,
             Err(_) => return None,
@@ -283,9 +281,8 @@ impl MtlsBackend {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy();
         if public_only {
-            builder = builder.dns_resolver(Arc::new(
-                crate::egress_guard::PublicOnlyResolver::system(),
-            ));
+            builder =
+                builder.dns_resolver(Arc::new(crate::egress_guard::PublicOnlyResolver::system()));
         }
         for root in extra_roots {
             builder = builder.add_root_certificate(root.clone());
@@ -322,7 +319,8 @@ impl MtlsBackend {
         }
         let validity = parse_chain_validity(&cred.certificate_pem)
             .ok_or(ProviderError::MtlsCertificateUnavailable)?;
-        let mut pem = String::with_capacity(cred.certificate_pem.len() + cred.private_key_pem.len() + 1);
+        let mut pem =
+            String::with_capacity(cred.certificate_pem.len() + cred.private_key_pem.len() + 1);
         pem.push_str(&cred.certificate_pem);
         if !pem.ends_with('\n') {
             pem.push('\n');
@@ -336,10 +334,13 @@ impl MtlsBackend {
             cache.clear();
         }
         let entry = CachedClient { client, validity };
-        cache.insert(key, CachedClient {
-            client: entry.client.clone(),
-            validity: entry.validity,
-        });
+        cache.insert(
+            key,
+            CachedClient {
+                client: entry.client.clone(),
+                validity: entry.validity,
+            },
+        );
         Ok((entry.client, entry.validity))
     }
 
@@ -514,9 +515,18 @@ mod tests {
         params.subject_alt_names = vec![rcgen::SanType::DnsName("mtls-test".try_into().unwrap())];
         params.extended_key_usages.push(usage);
         let (not_before, not_after) = match window {
-            Window::CurrentlyValid => (rcgen::date_time_ymd(2020, 1, 1), rcgen::date_time_ymd(2999, 1, 1)),
-            Window::Expired => (rcgen::date_time_ymd(2020, 1, 1), rcgen::date_time_ymd(2021, 1, 1)),
-            Window::NotYetValid => (rcgen::date_time_ymd(2998, 1, 1), rcgen::date_time_ymd(2999, 1, 1)),
+            Window::CurrentlyValid => (
+                rcgen::date_time_ymd(2020, 1, 1),
+                rcgen::date_time_ymd(2999, 1, 1),
+            ),
+            Window::Expired => (
+                rcgen::date_time_ymd(2020, 1, 1),
+                rcgen::date_time_ymd(2021, 1, 1),
+            ),
+            Window::NotYetValid => (
+                rcgen::date_time_ymd(2998, 1, 1),
+                rcgen::date_time_ymd(2999, 1, 1),
+            ),
         };
         params.not_before = not_before;
         params.not_after = not_after;
@@ -585,7 +595,11 @@ mod tests {
     #[test]
     fn parse_chain_validity_leaf_first() {
         let ca = mint_ca();
-        let (pem, _key) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (pem, _key) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let validity = parse_chain_validity(&pem).expect("a minted chain parses");
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -604,7 +618,8 @@ mod tests {
     fn parse_chain_validity_rejects_key_only_and_unparseable() {
         assert!(parse_chain_validity("").is_none());
         assert!(parse_chain_validity("not a pem").is_none());
-        let key_only = "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIDz7\n-----END PRIVATE KEY-----\n";
+        let key_only =
+            "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIDz7\n-----END PRIVATE KEY-----\n";
         assert!(parse_chain_validity(key_only).is_none());
     }
 
@@ -617,10 +632,13 @@ mod tests {
     /// carried one and relays a fixed JSON body.
     async fn mtls_server(
         ca: &TestCa,
-    ) -> (u16, StdArc<std::sync::atomic::AtomicU64>, tokio::task::JoinHandle<()>) {
+    ) -> (
+        u16,
+        StdArc<std::sync::atomic::AtomicU64>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (server_pem, server_key_pem) = {
-            let mut params =
-                rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+            let mut params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).unwrap();
             params.subject_alt_names = vec![
                 rcgen::SanType::DnsName("localhost".try_into().unwrap()),
                 rcgen::SanType::IpAddress(std::net::IpAddr::V4(std::net::Ipv4Addr::new(
@@ -734,7 +752,11 @@ mod tests {
     async fn presents_client_certificate_and_relays_response() {
         let ca = mint_ca();
         let (port, hits, _server) = mtls_server(&ca).await;
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca);
         let out = backend
@@ -758,7 +780,11 @@ mod tests {
     async fn expired_certificate_fails_before_any_network_io() {
         let ca = mint_ca();
         let (port, _hits, _server) = mtls_server(&ca).await;
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::Expired);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::Expired,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca);
         let err = backend
@@ -770,7 +796,8 @@ mod tests {
                 None,
             )
             .await
-            .err().expect("the call must fail");
+            .err()
+            .expect("the call must fail");
         assert_eq!(err.code(), "MTLS_CERTIFICATE_EXPIRED");
         assert_eq!(err.status(), axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     }
@@ -778,7 +805,11 @@ mod tests {
     #[tokio::test]
     async fn not_yet_valid_certificate_fails_closed() {
         let ca = mint_ca();
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::NotYetValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::NotYetValid,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca);
         let err = backend
@@ -790,14 +821,19 @@ mod tests {
                 None,
             )
             .await
-            .err().expect("the call must fail");
+            .err()
+            .expect("the call must fail");
         assert_eq!(err.code(), "MTLS_CERTIFICATE_NOT_YET_VALID");
     }
 
     #[tokio::test]
     async fn revision_mismatch_fails_closed() {
         let ca = mint_ca();
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(2)));
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca);
         let err = backend
@@ -809,7 +845,8 @@ mod tests {
                 None,
             )
             .await
-            .err().expect("the call must fail");
+            .err()
+            .expect("the call must fail");
         assert_eq!(err.code(), "MTLS_CERTIFICATE_UNAVAILABLE");
     }
 
@@ -817,7 +854,11 @@ mod tests {
     async fn unfenced_standalone_entry_without_revision_is_accepted() {
         let ca = mint_ca();
         let (port, _hits, _server) = mtls_server(&ca).await;
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::Value::Null));
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca);
         backend
@@ -846,21 +887,25 @@ mod tests {
                 None,
             )
             .await
-            .err().expect("the call must fail");
+            .err()
+            .expect("the call must fail");
         assert_eq!(err.code(), "MTLS_CERTIFICATE_UNAVAILABLE");
     }
 
     #[tokio::test]
     async fn insecure_file_permissions_fail_closed() {
         let ca = mint_ca();
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (dir, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
-            let backend =
-                backend_with_ca(Arc::new(MtlsCredentialStore::new(path.clone())), &ca);
+            let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path.clone())), &ca);
             let err = backend
                 .execute(
                     &ctx(1, CERT_ID),
@@ -870,7 +915,8 @@ mod tests {
                     None,
                 )
                 .await
-                .err().expect("the call must fail");
+                .err()
+                .expect("the call must fail");
             assert_eq!(err.code(), "MTLS_CERTIFICATE_UNAVAILABLE");
         }
         drop(dir);
@@ -880,7 +926,11 @@ mod tests {
     async fn deletion_after_rotation_window_fails_closed() {
         let ca = mint_ca();
         let (port, _hits, _server) = mtls_server(&ca).await;
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path.clone())), &ca);
         backend
@@ -895,8 +945,11 @@ mod tests {
             .unwrap();
         // delete the entry — the next lookup must fail closed even
         // though a client for the old generation is cached.
-        std::fs::write(&path, serde_json::to_vec(&serde_json::json!({"tenants":{}})).unwrap())
-            .unwrap();
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&serde_json::json!({"tenants":{}})).unwrap(),
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -911,7 +964,8 @@ mod tests {
                 None,
             )
             .await
-            .err().expect("the call must fail");
+            .err()
+            .expect("the call must fail");
         assert_eq!(err.code(), "MTLS_CERTIFICATE_UNAVAILABLE");
     }
 
@@ -919,7 +973,11 @@ mod tests {
     async fn rotation_mints_a_fresh_client_generation() {
         let ca = mint_ca();
         let (port, _hits, _server) = mtls_server(&ca).await;
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path.clone())), &ca);
         let url = format!("https://127.0.0.1:{port}/");
@@ -929,9 +987,16 @@ mod tests {
             .unwrap();
         // rotate: new material at revision 2 — the binding pins revision
         // 2 and the fetch must succeed against the fresh generation.
-        let (cert2, key2) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
-        std::fs::write(&path, serde_json::to_vec(&store_json(&cert2, &key2, serde_json::json!(2))).unwrap())
-            .unwrap();
+        let (cert2, key2) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&store_json(&cert2, &key2, serde_json::json!(2))).unwrap(),
+        )
+        .unwrap();
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -981,7 +1046,11 @@ mod tests {
             }
         });
         let ca = mint_ca();
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca);
         let out = backend
@@ -1000,7 +1069,11 @@ mod tests {
     #[tokio::test]
     async fn non_public_target_is_refused_under_the_default_posture() {
         let ca = mint_ca();
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
         // enforce_public = true — the loopback target must be refused
         // before connect.
@@ -1019,7 +1092,8 @@ mod tests {
                 None,
             )
             .await
-            .err().expect("the call must fail");
+            .err()
+            .expect("the call must fail");
         assert_eq!(err.code(), "MTLS_TARGET_DENIED");
     }
 
@@ -1051,7 +1125,11 @@ mod tests {
             }
         });
         let ca = mint_ca();
-        let (cert_pem, key_pem) = mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (_d, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca);
         let mut m = meta(&format!("http://127.0.0.1:{port}/"));
@@ -1110,11 +1188,13 @@ mod tests {
                             break;
                         }
                     }
-                    seen.lock().unwrap().push(
-                        String::from_utf8_lossy(&buf).into_owned(),
-                    );
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf).into_owned());
                     let _ = stream
-                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok",
+                        )
                         .await;
                 });
             }
@@ -1126,10 +1206,16 @@ mod tests {
     /// the file alive for the test (the store re-reads on every lookup).
     fn plain_backend() -> (MtlsBackend, tempfile::TempDir) {
         let ca = mint_ca();
-        let (cert_pem, key_pem) =
-            mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (cert_pem, key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
         let (dir, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
-        (backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca), dir)
+        (
+            backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca),
+            dir,
+        )
     }
 
     #[tokio::test]
@@ -1150,8 +1236,14 @@ mod tests {
             .await
             .unwrap();
         let raw = seen.lock().unwrap()[0].clone();
-        assert!(raw.to_ascii_lowercase().contains("content-length: 5"), "{raw}");
-        assert!(!raw.to_ascii_lowercase().contains("transfer-encoding"), "{raw}");
+        assert!(
+            raw.to_ascii_lowercase().contains("content-length: 5"),
+            "{raw}"
+        );
+        assert!(
+            !raw.to_ascii_lowercase().contains("transfer-encoding"),
+            "{raw}"
+        );
         assert!(raw.ends_with("hello"), "{raw}");
     }
 
@@ -1169,5 +1261,4 @@ mod tests {
         assert!(!raw.contains("content-length"), "{raw}");
         assert!(!raw.contains("transfer-encoding"), "{raw}");
     }
-
 }

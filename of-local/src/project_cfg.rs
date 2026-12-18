@@ -361,7 +361,7 @@ impl std::fmt::Display for ProjectConfigError {
 }
 impl std::error::Error for ProjectConfigError {}
 
-fn unsupported(field: &str, what: Option<&str>) -> ProjectConfigError {
+pub(crate) fn unsupported(field: &str, what: Option<&str>) -> ProjectConfigError {
     ProjectConfigError {
         code: "OF_CONFIG_UNSUPPORTED_FIELD",
         message: format!(
@@ -1856,7 +1856,7 @@ pub fn resolve_env(
 
 // ── normalization (mirrors normalizeWranglerConfig) ──────────────────
 
-fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str, ProjectConfigError> {
+pub(crate) fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str, ProjectConfigError> {
     match v.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         Some(s) => Ok(s),
         None => Err(invalid(field, "must be a non-empty string")),
@@ -1934,7 +1934,7 @@ fn opt_rate(v: Option<&Value>, field: &str) -> Result<Option<f64>, ProjectConfig
         },
     }
 }
-fn table_list<'a>(
+pub(crate) fn table_list<'a>(
     v: &'a Value,
     field: &str,
 ) -> Result<Vec<&'a Map<String, Value>>, ProjectConfigError> {
@@ -3187,43 +3187,7 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     bindings.push(Value::Object(b));
                 }
             }
-            "mtls_certificates" => {
-                // CF `[[mtls_certificates]] binding = "MTLS",
-                // certificate_id = "<26 lowercase alnum>" — key
-                // material NEVER in toml (secrets/mtls-certificates.json
-                // in standalone; the render-inputs channel in the
-                // platform).
-                for (i, e) in table_list(value, "mtls_certificates")?.iter().enumerate() {
-                    for k in e.keys() {
-                        match k.as_str() {
-                            "binding" | "certificate_id" => {}
-                            _ => {
-                                return Err(unsupported(
-                                    &format!("mtls_certificates[{i}].{k}"),
-                                    None,
-                                ))
-                            }
-                        }
-                    }
-                    let mut b = Map::new();
-                    b.insert("type".into(), Value::from("mtlsCertificate"));
-                    b.insert(
-                        "name".into(),
-                        Value::from(req_str(
-                            e.get("binding").unwrap_or(&Value::Null),
-                            &format!("mtls_certificates[{i}].binding"),
-                        )?),
-                    );
-                    b.insert(
-                        "certificateId".into(),
-                        Value::from(req_str(
-                            e.get("certificate_id").unwrap_or(&Value::Null),
-                            &format!("mtls_certificates[{i}].certificate_id"),
-                        )?),
-                    );
-                    bindings.push(Value::Object(b));
-                }
-            }
+            "mtls_certificates" => crate::mtls_bindings::normalize(value, &mut bindings)?,
             "queues" => {
                 // T37: `queues.producers[]` → queue bindings.
                 // T37b: `queues.consumers[]` -> `queueConsumers` (normalized
@@ -5304,15 +5268,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
                     pg.insert(name.into(), Value::from(id));
                 }
                 "mtls_certificate" | "mtlsCertificate" => {
-                    // `certificateId` is the server-minted (platform) or
-                    // operator-minted (standalone) certificate reference
-                    // — material lives in mtls-certificates.json,
-                    // never in the bundle.
-                    let id = b
-                        .get("certificateId")
-                        .and_then(|i| i.as_str())
-                        .unwrap_or_default();
-                    mtls_certificates.insert(name.into(), Value::from(id));
+                    crate::mtls_bindings::project(name, b, &mut mtls_certificates)
                 }
                 "hyperdrive" => {
                     let database_tenant = b
@@ -5462,10 +5418,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
             bind.insert("pg".into(), Value::Object(pg));
         }
         if !mtls_certificates.is_empty() {
-            bind.insert(
-                "mtlsCertificates".into(),
-                Value::Object(mtls_certificates),
-            );
+            bind.insert("mtlsCertificates".into(), Value::Object(mtls_certificates));
         }
         if !hyperdrive.is_empty() {
             bind.insert("hyperdrive".into(), Value::Object(hyperdrive));
