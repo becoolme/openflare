@@ -270,6 +270,7 @@ mod tests {
                 subrequests: 10,
                 outbound_connections: 4,
             },
+            traffic_split: Vec::new(),
         }
     }
 

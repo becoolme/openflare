@@ -597,6 +597,7 @@ fn desired_ack_fixture() {
             container_exec: false,
             container_stopped_state: false,
             container_stopped_volume_archive: false,
+            version_traffic_splits: true,
         }),
     };
     check(

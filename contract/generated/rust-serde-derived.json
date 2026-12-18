@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "55452bc351ea73bc174a598332a9a6d4e70ae6aceaf346d5b08b776cabdb3606",
+  "sourceSha256": "310fb50f2d9d06021772e480279a6a58abd2e6841bd8011094846ce8842104fb",
   "structs": [
     {
       "name": "AiBinding",
@@ -3170,6 +3170,21 @@
           }
         },
         {
+          "name": "traffic_split",
+          "wireName": "trafficSplit",
+          "type": "Vec<TrafficSplitDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
           "name": "network_id",
           "wireName": "networkId",
           "type": "Option<String>",
@@ -3410,6 +3425,7 @@
           "Vec::is_empty",
           "Option::is_none",
           "Option::is_none",
+          "Vec::is_empty",
           "Option::is_none",
           "is_false",
           "Option::is_none",
@@ -3580,6 +3596,7 @@
         "PreviewRoutes",
         "PreviewSideEffects",
         "PreviewSecretBinding",
+        "TrafficSplit",
         "StandaloneContainer",
         "NetworkScope",
         "ContainerServiceTarget"
