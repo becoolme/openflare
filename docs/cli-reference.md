@@ -261,7 +261,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of workflows instances` | `--json` `--profile <value>` | `--json` |
 | `of workflows list` | `--json` `--profile <value>` `--worker <value>` | `--json` |
 | `of workflows stats` | `--json` `--profile <value>` `--worker <value>` | `--json` |
-| `of workflows upsert` | `--binding <value>` `--class-name <value>` `--limits-steps <value>` `--profile <value>` `--script-name <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of workflows upsert` | `--admission-mode <reject\|queue>` `--binding <value>` `--class-name <value>` `--limits-steps <value>` `--profile <value>` `--queue-depth-limit <value>` `--script-name <value>` `--worker <value>` | exempt: `write-command-pending` |
 <!-- END OF CLI CATALOG -->
 
 ## Control-plane login and profiles

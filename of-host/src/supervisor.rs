@@ -17480,17 +17480,15 @@ mod tests {
         let (mut host, store) = purge_host(&dir);
         of_objstore::block_on_store(store.put(&format!("do/{ukey}/obj"), b"x")).unwrap();
         let mut declarer = taint_worker("wdecl", vec![], false);
-        declarer.workflows = vec![snapshot_protocol::compute_desired::WorkflowDesired {
-            service_worker_id: Some("wdef".to_string()),
-            name: "pipe".to_string(),
-            binding: "PIPE".to_string(),
-            class_name: "Pipe".to_string(),
-            unique_key: ukey.clone(),
-            limits_steps: Some(0),
-            success_retention_ms: None,
-            error_retention_ms: None,
-            concurrency_limit: None,
-        }];
+        declarer.workflows = vec![serde_json::from_value(serde_json::json!({
+            "serviceWorkerId": "wdef",
+            "name": "pipe",
+            "binding": "PIPE",
+            "className": "Pipe",
+            "uniqueKey": ukey,
+            "limitsSteps": 0
+        }))
+        .unwrap()];
         let defining = taint_worker("wdef", vec![], false);
         let tenant = snapshot_protocol::compute_desired::TenantDesired {
             networks: Vec::new(),

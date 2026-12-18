@@ -229,7 +229,7 @@ USAGE:
   of workflows --root <dir> <name|workerId> [--json]      (print declared workflows JSON)
   of workflows list --worker <name> [--profile <name>] [--json]
   of workflows upsert <workflow> --worker <name> --class-name <class> --binding <env>
-                   [--limits-steps <n>] [--script-name <worker>] [--profile <name>]
+                   [--limits-steps <n>] [--script-name <worker>] [--admission-mode reject|queue] [--queue-depth-limit <n>] [--profile <name>]
   of workflows delete <workflow> --worker <name> [--profile <name>]
   of workflows stats <workflow> --worker <name> [--profile <name>] [--json]
   of workflows instances <workflow> [--profile <name>] [--json]
