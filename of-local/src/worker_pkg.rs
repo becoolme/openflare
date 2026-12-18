@@ -62,6 +62,7 @@ pub(crate) const ASSETS_ONLY_SOURCE: &str =
     "export default { fetch() { return new Response(null, { status: 404 }) } }\n";
 
 pub(crate) mod bundle_files;
+mod worker_toml_inputs;
 
 use crate::module_path::{
     dot_file_path_allowed, dot_roots_for_main, under_dot_root, NEVER_SCANNED_DOT_DIRS,
@@ -194,32 +195,15 @@ pub struct WorkerToml {
     /// (`no_bundle = true` normalizes to `enabled: false`).
     #[serde(default)]
     pub(crate) bundle: Option<BundleToml>,
+    /// Wrangler `keep_vars`: on control-plane deploy the plane merges vars
+    /// per key and keeps remote-only vars. Standalone deploys ignore it and
+    /// the wire upload omits it, so it never enters remote deploy bytes.
+    #[serde(default, skip_serializing)]
+    pub(crate) keep_vars: bool,
     /// Control-plane upload policy (`upload_source_maps` in wrangler
     /// spelling) — client-side only, never in the signed `meta` JSON.
     #[serde(default, skip_serializing)]
     pub(crate) upload_source_maps: Option<bool>,
-}
-
-impl WorkerToml {
-    /// Control-plane-only hostname provenance. Wrangler normalization keeps
-    /// `hostnames` merged for standalone/remote-wire compatibility, so a
-    /// route-derived name is conservatively treated as preclaimed unless a
-    /// custom domain also claims it.
-    pub fn control_plane_hostname_inputs(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let routes: std::collections::BTreeSet<&str> =
-            self.route_hostnames.iter().map(String::as_str).collect();
-        let native = self
-            .hostnames
-            .iter()
-            .filter(|hostname| !routes.contains(hostname.as_str()))
-            .cloned()
-            .collect();
-        (
-            native,
-            self.route_hostnames.clone(),
-            self.custom_domains.clone(),
-        )
-    }
 }
 
 /// `[bundle]` — the wrangler build-step knobs normalized. `enabled`

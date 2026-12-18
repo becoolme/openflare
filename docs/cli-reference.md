@@ -148,7 +148,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of d1 stats` | `--database-id <value>` `--json` `--profile <value>` | `--json` |
 | `of d1 time-travel` (destructive) | `--at <value>` `--bookmark <value>` `--database-id <value>` `--dry-run` `--profile <value>` `--timestamp <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
 | `of delete` (destructive) | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
-| `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` | `--json` |
+| `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--strict` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` `--yes` | `--json` |
 | `of dev` | `--allow-unpinned-workerd` `--env <value>` `--facade-dist <value>` `--listen <value>` `--no-color` `--no-logs` `--no-watch` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--stub` `--test` `--var <value>` `--verbose` `--workerd <value>` | exempt: `long-running` |
 | `of do-failover-fence` | `--class <value>` `--expect-epoch <value>` `--reserved-for <value>` `--root <value>` `--tenant <value>` `--worker <value>` | exempt: `write-command-pending` |
 | `of do-key` | `--json` `--root <value>` | `--json` |
@@ -963,6 +963,19 @@ non-string value is limited to 16 KiB when JSON-encoded. `--var` overrides
 remain string values, matching their CLI input shape. Standalone deploys keep
 the legacy compatibility behavior of JSON-encoding non-string vars into text
 bindings.
+
+Before uploading a control-plane deploy, `of` compares local vars and secret
+keys with the worker detail (`vars`, `jsonVars`, `secretKeys`) and prints a
+diff of vars that will be removed, changed, or added, plus configured secret
+keys missing remotely. Values that look like secrets or are long are redacted,
+and secret values are never fetched or printed. On an interactive terminal it
+prompts when vars would be removed or changed; `--yes` skips the prompt,
+non-interactive deploys print the diff and continue, and `--strict` fails when
+vars would be removed. `keep_vars = true` sends `keepVars: true` so the plane
+merges per key and keeps remote-only vars. The diff's `varsRevision` is sent
+as `expectedVarsRevision`; on HTTP 409 an interactive deploy refetches and
+re-confirms, while `--yes` and non-interactive runs fail with a clear retry
+message. Standalone deploys are unaffected.
 
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the

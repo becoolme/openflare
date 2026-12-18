@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+mod project_cfg_util;
 use crate::worker_pkg::WorkerToml;
 use crate::LocalError;
 
@@ -226,7 +227,6 @@ const IGNORED_TOP_LEVEL: &[&str] = &[
     "account_id",
     "workers_dev",
     "send_metrics",
-    "keep_vars",
     "build",
     "tsconfig",
     // `preserve_file_names` is an upload-detail knob: additional
@@ -537,7 +537,7 @@ pub(crate) fn load_worker_meta_with(
         .copied()
         .find(|c| worker_dir.join(c).exists())
     {
-        let (config, _resolved, _shadowed) = load_cf_project_config_inner(
+        let (config, resolved, _shadowed) = load_cf_project_config_inner(
             worker_dir,
             cf,
             env_name,
@@ -546,14 +546,15 @@ pub(crate) fn load_worker_meta_with(
             local_dev_skipped.as_deref_mut(),
         )
         .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-        let meta = wrangler_config_to_worker_toml(&config)
+        let mut meta = wrangler_config_to_worker_toml(&config)
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+        meta.keep_vars = resolved_keep_vars(&resolved);
         return Ok((meta, MetaSource::CfConfig(cf.to_string())));
     }
 
     for programmatic in WRANGLER_TS_CANDIDATES {
         if worker_dir.join(programmatic).exists() {
-            let (config, _resolved, _shadowed) = load_wrangler_ts_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_ts_project_config_inner(
                 worker_dir,
                 programmatic,
                 env_name,
@@ -561,8 +562,9 @@ pub(crate) fn load_worker_meta_with(
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+            meta.keep_vars = resolved_keep_vars(&resolved);
             return Ok((meta, MetaSource::Wrangler(programmatic.to_string())));
         }
     }
@@ -581,15 +583,16 @@ pub(crate) fn load_worker_meta_with(
             Err(LocalError::NoWorkerConfig(worker_dir.to_path_buf()))
         }
         Some(&file) => {
-            let (config, _resolved, _shadowed) = load_wrangler_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_project_config_inner(
                 worker_dir,
                 None,
                 env_name,
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
+            meta.keep_vars = resolved_keep_vars(&resolved);
             let _ = file;
             Ok((meta, MetaSource::Wrangler(found[0].to_string())))
         }
@@ -1862,6 +1865,12 @@ fn req_bool(v: &Value, field: &str) -> Result<bool, ProjectConfigError> {
     v.as_bool()
         .ok_or_else(|| invalid(field, "must be a boolean"))
 }
+fn resolved_keep_vars(resolved: &Value) -> bool {
+    resolved
+        .get("keep_vars")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 fn opt_str<'a>(v: Option<&'a Value>, field: &str) -> Result<Option<&'a str>, ProjectConfigError> {
     match v {
         None | Some(Value::Null) => Ok(None),
@@ -2109,6 +2118,12 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
         match key.as_str() {
             "name" => {
                 out.insert("name".into(), Value::from(req_str(value, "name")?));
+            }
+            "keep_vars" => {
+                // Validated for wrangler compatibility but omitted from the
+                // normalized bundle input; deploy reads the raw resolved
+                // boolean for control-plane `keepVars`.
+                req_bool(value, "keep_vars")?;
             }
             "main" => {
                 // Wrangler accepts `main = "./x.js"` and normalizes the
@@ -4333,7 +4348,7 @@ pub(crate) fn normalize_base_path(v: &Value, field: &str) -> Result<String, Proj
         return Err(invalid(field, "must not be empty"));
     }
     // `//host` or `scheme:` — a URL, not a pathname.
-    if raw.starts_with("//") || is_url_scheme(raw) {
+    if raw.starts_with("//") || project_cfg_util::is_url_scheme(raw) {
         return Err(invalid(field, "must be a pathname, not a URL"));
     }
     if raw.contains('\\') {
@@ -4877,24 +4892,6 @@ pub fn discover_d1_migration_files(
     )?;
     out.sort_by(|a, b| compare_migration_paths(&a.name, &b.name));
     Ok(out)
-}
-
-/// `/^[a-zA-Z][a-zA-Z\d+.-]*:/` — an absolute-URL scheme prefix.
-fn is_url_scheme(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() => {}
-        _ => return false,
-    }
-    for c in chars {
-        if c == ':' {
-            return true;
-        }
-        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
-            return false;
-        }
-    }
-    false
 }
 
 /// File selection + parse + env-resolve + normalize — the wrangler path.

@@ -7,6 +7,8 @@
 //! starts. The deploy still proceeds: the warning is not a gate.
 
 use crate::terminal_text::sanitize_terminal_text;
+
+pub mod deploy_vars;
 use std::collections::{BTreeMap, BTreeSet};
 
 const DEFAULT_COMPATIBILITY_DATE: &str = "2025-01-01";
