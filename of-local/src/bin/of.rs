@@ -8258,6 +8258,7 @@ async fn cmd_deploy_plane_inner(
                     }
                 }
             }
+            of_local::deploy_drift::warn_worker_shape_drift(&name, &existing, &meta, &env_names);
         }
         Err(err) if err.contains("HTTP 404") => {}
         Err(err) => return Err(err),

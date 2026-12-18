@@ -35,7 +35,6 @@
 //! signed envelope → oplog. A crash anywhere leaves either the old
 //! published revision (envelope unwritten) or an orphan artifact —
 //! never a half-state desired document.
-
 pub mod artifact;
 mod bundle;
 mod bundle_spec;
@@ -43,6 +42,7 @@ pub mod check;
 pub mod cli;
 pub mod cli_catalog;
 pub mod custombuild;
+pub mod deploy_drift;
 mod desired;
 pub mod dev;
 pub mod devvars;
