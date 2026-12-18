@@ -369,7 +369,7 @@ fn traffic_split_versions_authorize_on_production_and_synthetic_workers() {
     let wrong = identity(&synthetic, "KV", &synthetic, "v-other", DIGEST2, NS_ID, 7);
     assert_eq!(
         denied(authorize(&auth, TENANT, &wrong, ResourceKind::Kv).unwrap_err()),
-        ForbiddenReason::WorkerNotFound
+        ForbiddenReason::VersionMismatch
     );
 
     // Rollback to a single-version desired state: the old split version

@@ -10,6 +10,7 @@ use crate::context::{BindingResource, Permissions};
 use chrono::{DateTime, Utc};
 use snapshot_protocol::compute_desired::{BindingDesired, CacheDesired, ComputeDesired};
 use snapshot_protocol::envelope::Verified;
+use snapshot_protocol::traffic_split::traffic_split_instance_id;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -52,6 +53,8 @@ pub struct TenantView {
     pub expires_at: DateTime<Utc>,
     /// `workerId -> worker view`.
     pub workers: HashMap<String, WorkerView>,
+    /// Synthetic traffic-split instance id -> owning production worker id.
+    pub synthetic_workers: HashMap<String, String>,
 }
 
 /// Why desired state could not be served. Maps to fail-closed 503s.
@@ -89,6 +92,7 @@ pub(crate) fn build_views(
     for tenant in &desired.tenants {
         let old_tenant = previous.and_then(|map| map.get(&tenant.tenant_id));
         let mut workers = HashMap::with_capacity(tenant.workers.len());
+        let mut synthetic_workers = HashMap::new();
         for worker in &tenant.workers {
             let old_worker = old_tenant.and_then(|t| t.workers.get(&worker.worker_id));
             let mut draining: VecDeque<VersionPin> = old_worker
@@ -146,17 +150,24 @@ pub(crate) fn build_views(
                     );
                 }
             }
-            workers.insert(
-                worker.worker_id.clone(),
-                WorkerView {
-                    active: active.clone(),
-                    draining: draining.into_iter().collect(),
-                    traffic_split: split_pins.clone(),
-                    bindings: bindings.clone(),
-                    permissions: permissions.clone(),
-                    cache: worker.cache.clone(),
-                },
-            );
+            let worker_view = WorkerView {
+                active: active.clone(),
+                draining: draining.into_iter().collect(),
+                traffic_split: split_pins.clone(),
+                bindings,
+                permissions,
+                cache: worker.cache.clone(),
+            };
+            for pin in std::iter::once(&worker_view.active)
+                .chain(&worker_view.draining)
+                .chain(&worker_view.traffic_split)
+            {
+                synthetic_workers.insert(
+                    traffic_split_instance_id(&worker.worker_id, &pin.version_id),
+                    worker.worker_id.clone(),
+                );
+            }
+            workers.insert(worker.worker_id.clone(), worker_view);
         }
         views.insert(
             tenant.tenant_id.clone(),
@@ -164,6 +175,7 @@ pub(crate) fn build_views(
                 revision: desired.revision,
                 expires_at,
                 workers,
+                synthetic_workers,
             }),
         );
     }
