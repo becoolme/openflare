@@ -198,6 +198,6 @@ impl SqliteQueueBackend {
     pub async fn message_retention(&self, queue: &QueueId) -> Result<i64, QueueError> {
         let engine = self.engine(queue).await?;
         let ctx = self.ctx(&engine);
-        run_internal_read(engine, ctx, move |tx| message_retention_ms_of(tx)).await
+        run_internal_read(engine, ctx, message_retention_ms_of).await
     }
 }
