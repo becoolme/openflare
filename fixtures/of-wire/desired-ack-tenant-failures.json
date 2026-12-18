@@ -21,6 +21,7 @@
     "observability": true,
     "queue": true,
     "queueDeliveryDelay": true,
+    "queueMessageRetention": true,
     "queueHttpDlq": true,
     "queueHttpPull": true,
     "quotas": true,
