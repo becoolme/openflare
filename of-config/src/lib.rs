@@ -35,7 +35,9 @@ pub mod manifest;
 pub mod netpolicy;
 pub mod request_body;
 pub mod sysmanifest;
+pub mod traffic_split;
 pub mod waituntil;
+mod workflow_targets;
 pub mod workflows;
 
 pub use bundle::{ModuleDigest, VersionBundle, BUNDLE_KEY_PREFIX, SCHEMA_VERSION};
@@ -69,3 +71,4 @@ pub use request_body::RequestBodyCapture;
 pub use sysmanifest::{
     parse_facade_manifest, resolve_disk_paths, FacadeManifest, FACADE_MANIFEST_SCHEMA_VERSION,
 };
+pub use traffic_split::expand_traffic_split_tenant;

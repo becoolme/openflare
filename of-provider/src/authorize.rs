@@ -102,6 +102,7 @@ impl Authorizer {
             .ok_or_else(|| deny(ForbiddenReason::WorkerNotFound))?;
         let Some(pin) = std::iter::once(&worker.active)
             .chain(worker.draining.iter())
+            .chain(worker.traffic_split.iter())
             .find(|p| p.version_id == identity.version_id)
         else {
             return Err(deny(ForbiddenReason::VersionMismatch));

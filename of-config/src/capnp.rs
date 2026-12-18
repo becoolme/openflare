@@ -38,12 +38,17 @@ use crate::egress::{EgressPolicy, EGRESS_POLICY_BINDING};
 use crate::error::ConfigError;
 use crate::escape::capnp_text;
 use crate::manifest::{valid_compat_date, valid_compat_flag, valid_module_name, MAX_COMPAT_FLAGS};
+use crate::traffic_split::{
+    expand_traffic_split_tenant, log_worker_id, validate_traffic_split_for_render,
+};
+use crate::workflow_targets::{wf_defining_id, wf_engine_service_name, wf_targets};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use snapshot_protocol::compute_desired::{
     valid_dns_label, BindingDesired, ContainerPortDesired, ContainerServiceBinding, RunWorkerFirst,
     StandaloneContainerDesired, TenantDesired, WorkerDesired, WorkerQuotas, MAX_IDENTIFIER_LEN,
 };
+use snapshot_protocol::traffic_split::traffic_split_origin;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Maximum length of a capnp service/worker name.
@@ -558,6 +563,13 @@ pub struct SkippedWorkerReason {
 /// process. All checks fail closed before any output is produced.
 pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedConfig, ConfigError> {
     validate_params(input.params)?;
+    let expanded = expand_traffic_split_tenant(input.tenant);
+    let input = &TenantRenderInput {
+        tenant: &expanded,
+        revision: input.revision,
+        bundles: input.bundles,
+        params: input.params,
+    };
     validate_tenant(input.tenant)?;
 
     let bundles = match_bundles(input.tenant, input.bundles)?;
@@ -1644,7 +1656,7 @@ fn emit_tenant_worker(
             // matches the tail worker's BODY_TOKEN binding.
             let token = crate::request_body::capture_token(
                 &input.params.log_tail.pepper,
-                &worker.worker_id,
+                log_worker_id(input.tenant, worker),
             );
             out.push_str(&format!(
                 "        (name = {}, esModule = {}),\n",
@@ -1923,7 +1935,8 @@ fn emit_tail_worker(
     if input.params.log_tail.pepper.is_empty() {
         return Err(ConfigError::Identifier("logTailPepper"));
     }
-    let token = crate::logs::log_token(&input.params.log_tail.pepper, &worker.worker_id);
+    let log_id = log_worker_id(input.tenant, worker);
+    let token = crate::logs::log_token(&input.params.log_tail.pepper, log_id);
     // OBS carries the sampling/gate settings the collector applies
     // per-invocation; absent `observability` renders no binding and
     // the JS defaults (rate 1, invocation logs on) keep legacy
@@ -1951,7 +1964,7 @@ fn emit_tail_worker(
             "        (name = \"BODY_TOKEN\", text = {}),\n",
             capnp_text(&crate::request_body::capture_token(
                 &input.params.log_tail.pepper,
-                &worker.worker_id,
+                log_id,
             ))
         ),
         None => String::new(),
@@ -1970,7 +1983,7 @@ fn emit_tail_worker(
         capnp_text(&input.params.system_compat_date),
         capnp_text(crate::logs::TAIL_WORKER_JS),
         capnp_text(crate::logs::LOGSINK_SERVICE),
-        capnp_text(&worker.worker_id),
+        capnp_text(log_id),
         capnp_text(&token),
         cell_binding,
         obs_binding,
@@ -2198,20 +2211,39 @@ fn emit_binding(
             // same-worker designator omits serviceName (workerd
             // default: the actor class lives in this worker); a
             // `serviceWorkerId` names the DECLARING worker's service.
-            // Resolution was proven in validate_tenant (fail closed).
+            // A traffic-split version instance owns no DO classes of its
+            // own: its same-worker binding resolves back to the declaring
+            // production worker's service.
             let svc = d.service_worker_id.as_deref();
-            if svc.is_none() || svc == Some(worker.worker_id.as_str()) {
+            let declares_here = worker
+                .durable_object_classes
+                .iter()
+                .any(|c| c.class_name == d.class_name);
+            if (svc.is_none() || svc == Some(worker.worker_id.as_str())) && declares_here {
                 out.push_str(&format!(
                     "        (name = {}, durableObjectNamespace = (className = {})),\n",
                     capnp_text(&d.name),
                     capnp_text(&d.class_name),
                 ));
             } else {
+                let declaring = if svc.is_none() || svc == Some(worker.worker_id.as_str()) {
+                    traffic_split_origin(input.tenant, &worker.worker_id)
+                        .filter(|origin| {
+                            origin
+                                .durable_object_classes
+                                .iter()
+                                .any(|c| c.class_name == d.class_name)
+                        })
+                        .map(|origin| origin.worker_id.as_str())
+                        .unwrap_or_default()
+                } else {
+                    svc.unwrap_or_default()
+                };
                 out.push_str(&format!(
                     "        (name = {}, durableObjectNamespace = (className = {}, serviceName = {})),\n",
                     capnp_text(&d.name),
                     capnp_text(&d.class_name),
-                    capnp_text(&worker_service_name(svc.unwrap_or_default())),
+                    capnp_text(&worker_service_name(declaring)),
                 ));
             }
         }
@@ -3394,44 +3426,6 @@ fn emit_wfops_facade(
     Ok(())
 }
 
-fn wf_engine_service_name(worker_id: &str, wf_name: &str) -> String {
-    format!("wf-engine-{worker_id}-{wf_name}")
-}
-
-/// W7: the DEFINING worker of a workflow declaration — engine
-/// service, DO storage, loopback and ops facade all render under it
-/// (CF `script_name` ownership: the instance belongs to the target
-/// script, not the binding one). `None`/self ⇒ the declarer.
-fn wf_defining_id<'a>(
-    worker: &'a WorkerDesired,
-    wf: &'a snapshot_protocol::compute_desired::WorkflowDesired,
-) -> &'a str {
-    wf.service_worker_id
-        .as_deref()
-        .unwrap_or(worker.worker_id.as_str())
-}
-
-/// Every `(declaring worker, declaration)` pair whose engine renders
-/// under `target_wid` — the worker's own declarations plus foreign
-/// `script_name` declarations resolved onto it. Same-tenant
-/// containment and (target, name) uniqueness are proven in
-/// `validate_tenant` — a dangling target can never reach render.
-fn wf_targets<'a>(
-    input: &'a TenantRenderInput<'_>,
-    target_wid: &str,
-) -> Vec<(
-    &'a WorkerDesired,
-    &'a snapshot_protocol::compute_desired::WorkflowDesired,
-)> {
-    input
-        .tenant
-        .workers
-        .iter()
-        .flat_map(|w| w.workflows.iter().map(move |wf| (w, wf)))
-        .filter(|(w, wf)| wf_defining_id(w, wf) == target_wid)
-        .collect()
-}
-
 /// W1: emit one internal workflows Engine service. Mirrors miniflare
 /// WORKFLOWS_PLUGIN wiring: vendored `binding.worker.js` as
 /// `workflows.mjs`, an `Engine` DO namespace (`enableSql`,
@@ -3947,6 +3941,7 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
         {
             return Err(ConfigError::Identifier("workerId"));
         }
+        validate_traffic_split_for_render(worker)?;
         let version = &worker.active_version;
         if !is_lower_hex(&version.artifact_digest) {
             return Err(ConfigError::Digest("artifactDigest"));
@@ -4151,8 +4146,12 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
                     return Err(ConfigError::Identifier("bindings.className"));
                 }
                 let target = d.service_worker_id.as_deref().unwrap_or(&worker.worker_id);
+                let origin_id = traffic_split_origin(tenant, &worker.worker_id)
+                    .map(|origin| origin.worker_id.as_str());
                 let declares = tenant.workers.iter().any(|w| {
-                    w.worker_id == target
+                    (w.worker_id == target
+                        || (d.service_worker_id.is_none()
+                            && origin_id.is_some_and(|id| w.worker_id == id)))
                         && w.durable_object_classes
                             .iter()
                             .any(|c| c.class_name == d.class_name)

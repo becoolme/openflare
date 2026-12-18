@@ -102,6 +102,7 @@ pub mod wc_entry;
 pub mod wc_shared;
 pub mod wf_delete;
 pub mod wfops;
+mod worker_classes;
 
 pub use endpoint::WorkerEndpoint;
 pub use launch::{LaunchedWorkerd, ProcessWorkerdLauncher, WorkerdLauncher};

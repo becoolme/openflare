@@ -10,6 +10,7 @@ use crate::context::{BindingResource, Permissions};
 use chrono::{DateTime, Utc};
 use snapshot_protocol::compute_desired::{BindingDesired, CacheDesired, ComputeDesired};
 use snapshot_protocol::envelope::Verified;
+use snapshot_protocol::traffic_split::traffic_split_instance_id;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,9 @@ pub struct WorkerView {
     /// Previously-active versions still inside their drain grace window,
     /// newest first.
     pub draining: Vec<VersionPin>,
+    /// Alternate versions listed in the worker's current `trafficSplit`.
+    /// Authorized for provider calls made by the split's version instances.
+    pub traffic_split: Vec<VersionPin>,
     /// `binding name -> typed resource` table from the snapshot.
     pub bindings: HashMap<String, BindingResource>,
     /// `binding name -> permissions` table from the snapshot.
@@ -95,12 +99,33 @@ pub(crate) fn build_views(
                 version_id: worker.active_version.version_id.clone(),
                 artifact_digest: worker.active_version.artifact_digest.clone(),
             };
+            let split_pins: Vec<VersionPin> = worker
+                .traffic_split
+                .iter()
+                .map(|entry| VersionPin {
+                    version_id: entry.version_id.clone(),
+                    artifact_digest: entry.artifact_digest.clone(),
+                })
+                .collect();
             if let Some(old) = old_worker.map(|w| &w.active) {
                 if *old != active && !draining.iter().any(|p| p == old) {
                     draining.push_front(old.clone());
                 }
             }
-            draining.retain(|p| p != &active);
+            // Split versions dropped from the new snapshot stay
+            // authorized through the same drain grace as a previous
+            // active version (in-flight requests from a draining pod).
+            if let Some(old) = old_worker {
+                for pin in &old.traffic_split {
+                    if *pin != active
+                        && !split_pins.contains(pin)
+                        && !draining.iter().any(|p| p == pin)
+                    {
+                        draining.push_back(pin.clone());
+                    }
+                }
+            }
+            draining.retain(|p| p != &active && !split_pins.contains(p));
             while draining.len() > grace_cap {
                 draining.pop_back();
             }
@@ -125,13 +150,52 @@ pub(crate) fn build_views(
             workers.insert(
                 worker.worker_id.clone(),
                 WorkerView {
-                    active,
+                    active: active.clone(),
                     draining: draining.into_iter().collect(),
-                    bindings,
-                    permissions,
+                    traffic_split: split_pins.clone(),
+                    bindings: bindings.clone(),
+                    permissions: permissions.clone(),
                     cache: worker.cache.clone(),
                 },
             );
+            // Synthetic traffic-split version instances have their own
+            // workerd worker id but reuse the production worker's bindings.
+            // Register an explicit view for each so a binding call from the
+            // alternate version authorizes against that version's pin.
+            for entry in &worker.traffic_split {
+                if entry.version_id == worker.active_version.version_id {
+                    continue;
+                }
+                let instance_id = traffic_split_instance_id(&worker.worker_id, &entry.version_id);
+                let pin = VersionPin {
+                    version_id: entry.version_id.clone(),
+                    artifact_digest: entry.artifact_digest.clone(),
+                };
+                let old_synth = old_tenant.and_then(|t| t.workers.get(&instance_id));
+                let mut synth_draining: VecDeque<VersionPin> = old_synth
+                    .map(|w| w.draining.iter().cloned().collect())
+                    .unwrap_or_default();
+                if let Some(old) = old_synth.map(|w| &w.active) {
+                    if *old != pin && !synth_draining.iter().any(|p| p == old) {
+                        synth_draining.push_front(old.clone());
+                    }
+                }
+                synth_draining.retain(|p| p != &pin);
+                while synth_draining.len() > grace_cap {
+                    synth_draining.pop_back();
+                }
+                workers.insert(
+                    instance_id,
+                    WorkerView {
+                        active: pin,
+                        draining: synth_draining.into_iter().collect(),
+                        traffic_split: Vec::new(),
+                        bindings: bindings.clone(),
+                        permissions: permissions.clone(),
+                        cache: worker.cache.clone(),
+                    },
+                );
+            }
         }
         views.insert(
             tenant.tenant_id.clone(),

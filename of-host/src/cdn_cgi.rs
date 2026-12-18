@@ -1456,7 +1456,7 @@ async fn run_transform_with_limits(
     limits: TransformLimits<'_>,
 ) -> Result<Response<Body>, IngressError> {
     let slot = runtime
-        .endpoint_slot(&target.worker_id)
+        .endpoint_slot(&target.endpoint_worker_id)
         .ok_or(IngressError::TenantUnavailable("tenant not ready"))?;
     let worker_ep = slot.endpoint().clone();
     let accept = headers
@@ -1760,12 +1760,10 @@ mod tests {
         WorkerRoute {
             tenant_id: "t-sec".into(),
             worker_id: "w1".into(),
-            assets_first: false,
             images: true,
-            preview: None,
             version_id: "v1".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            endpoint_worker_id: "w1".into(),
+            ..Default::default()
         }
     }
 

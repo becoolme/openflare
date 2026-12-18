@@ -18528,9 +18528,9 @@ mod tests {
                 subrequests: 0,
                 outbound_connections: 0,
             },
+            traffic_split: Vec::new(),
         }
     }
-
     fn taint_tenant(
         workers: Vec<snapshot_protocol::compute_desired::WorkerDesired>,
     ) -> std::collections::BTreeSet<String> {
