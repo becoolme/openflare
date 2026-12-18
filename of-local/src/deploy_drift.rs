@@ -7,7 +7,7 @@
 //! starts. The deploy still proceeds: the warning is not a gate.
 
 use crate::terminal_text::sanitize_terminal_text;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 const DEFAULT_COMPATIBILITY_DATE: &str = "2025-01-01";
 
@@ -87,6 +87,8 @@ fn reported_binding_names<'a>(
 fn local_resource_binding_names(
     meta: &serde_json::Value,
     local_env_names: &BTreeSet<String>,
+    local_vars: &serde_json::Map<String, serde_json::Value>,
+    secret_uploads: &BTreeMap<String, String>,
 ) -> BTreeSet<String> {
     let mut excluded: BTreeSet<String> = BTreeSet::new();
     for key in ["vars", "secrets"] {
@@ -94,6 +96,10 @@ fn local_resource_binding_names(
             excluded.extend(rows.keys().cloned());
         }
     }
+    // `--var` overrides and direct `--secrets-file` keys are env bindings that
+    // need not appear in meta, so subtract the deploy's actual env maps too.
+    excluded.extend(local_vars.keys().cloned());
+    excluded.extend(secret_uploads.keys().cloned());
     if let Some(rows) = meta.get("workflows").and_then(|v| v.as_array()) {
         excluded.extend(
             rows.iter()
@@ -183,6 +189,8 @@ pub fn warn_worker_shape_drift(
     detail: &serde_json::Value,
     meta: &serde_json::Value,
     local_env_names: &BTreeSet<String>,
+    local_vars: &serde_json::Map<String, serde_json::Value>,
+    secret_uploads: &BTreeMap<String, String>,
 ) {
     let local_entrypoint = meta
         .get("mainModule")
@@ -192,7 +200,8 @@ pub fn warn_worker_shape_drift(
         .get("compatibilityDate")
         .and_then(|v| v.as_str())
         .unwrap_or(DEFAULT_COMPATIBILITY_DATE);
-    let local_binding_names = local_resource_binding_names(meta, local_env_names);
+    let local_binding_names =
+        local_resource_binding_names(meta, local_env_names, local_vars, secret_uploads);
     if let Some(warning) = worker_shape_drift_warning(
         worker,
         detail,
@@ -366,7 +375,25 @@ mod tests {
             "workflows": [{"name": "orders", "binding": "ORDERS", "className": "Orders"}],
         });
         let env_names = names(&["MODE", "API_KEY", "ORDERS", "CF_VERSION_METADATA", "CACHE"]);
-        let local = local_resource_binding_names(&meta, &env_names);
+        let local = local_resource_binding_names(
+            &meta,
+            &env_names,
+            &serde_json::Map::new(),
+            &BTreeMap::new(),
+        );
+        assert_eq!(local, names(&["CACHE"]));
+    }
+
+    #[test]
+    fn cli_var_and_secret_overrides_are_not_resource_bindings() {
+        let meta = json!({});
+        let vars = json!({"EXTRA_VAR": "1"})
+            .as_object()
+            .expect("vars object")
+            .clone();
+        let uploads = BTreeMap::from([("DIRECT_SECRET".to_string(), "value".to_string())]);
+        let env_names = names(&["EXTRA_VAR", "DIRECT_SECRET", "CACHE"]);
+        let local = local_resource_binding_names(&meta, &env_names, &vars, &uploads);
         assert_eq!(local, names(&["CACHE"]));
     }
 

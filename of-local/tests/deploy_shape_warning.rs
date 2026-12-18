@@ -3,7 +3,9 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 mod cli_support;
 
@@ -18,14 +20,19 @@ enum PlaneWorker {
 struct PlaneState {
     worker: PlaneWorker,
     deploy_requests: Vec<serde_json::Value>,
+    warning_before_deploy: Option<bool>,
 }
 
-fn scripted_plane(worker: PlaneWorker) -> (String, Arc<Mutex<PlaneState>>) {
+fn scripted_plane(
+    worker: PlaneWorker,
+    warning_gate: Option<Arc<AtomicBool>>,
+) -> (String, Arc<Mutex<PlaneState>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let origin = format!("http://{}", listener.local_addr().expect("addr"));
     let state = Arc::new(Mutex::new(PlaneState {
         worker,
         deploy_requests: Vec::new(),
+        warning_before_deploy: None,
     }));
     let server_state = state.clone();
     std::thread::spawn(move || {
@@ -78,7 +85,20 @@ fn scripted_plane(worker: PlaneWorker) -> (String, Arc<Mutex<PlaneState>>) {
                 status = "201 Created";
                 payload = r#"{"data":{"worker":{"name":"web"}}}"#.to_string();
             } else if method == "POST" && path == format!("{worker_path}/deploy-source") {
-                server_state.lock().unwrap().deploy_requests.push(body_json);
+                if let Some(gate) = &warning_gate {
+                    // A warning printed before the upload lets the reader
+                    // thread set the gate almost immediately; a warning
+                    // emitted after the upload times out and records false.
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !gate.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let mut state = server_state.lock().unwrap();
+                    state.warning_before_deploy = Some(gate.load(Ordering::SeqCst));
+                    state.deploy_requests.push(body_json);
+                } else {
+                    server_state.lock().unwrap().deploy_requests.push(body_json);
+                }
                 status = "200 OK";
                 payload =
                     r#"{"data":{"version":{"versionId":"v-new"},"activated":true,"revision":2}}"#
@@ -153,17 +173,52 @@ fn deploy_warns_before_upload_when_entrypoint_and_bindings_diverge() {
         "export default { fetch() { return new Response('local') } }\n",
     );
     let token = write_token(&sandbox);
-    let (plane, state) = scripted_plane(existing_detail(
-        serde_json::json!({"name": "web", "status": "ACTIVE", "activeVersionId": "v1"}),
-        serde_json::json!([{
-            "versionId": "v1",
-            "entrypoint": "src/api.ts",
-            "compatibilityDate": "2024-09-25",
-            "bindings": [{"name": "OLD_DATA", "type": "KV"}],
-        }]),
-    ));
-    let output = deploy(&sandbox, &plane, &token, &dir);
-    let stderr = text(&output.stderr);
+    let warning_seen = Arc::new(AtomicBool::new(false));
+    let (plane, state) = scripted_plane(
+        existing_detail(
+            serde_json::json!({"name": "web", "status": "ACTIVE", "activeVersionId": "v1"}),
+            serde_json::json!([{
+                "versionId": "v1",
+                "entrypoint": "src/api.ts",
+                "compatibilityDate": "2024-09-25",
+                "bindings": [{"name": "OLD_DATA", "type": "KV"}],
+            }]),
+        ),
+        Some(warning_seen.clone()),
+    );
+    let mut child = Command::new(of())
+        .arg("deploy")
+        .args(["--site", &plane, "--cell", "local", "--team", "local"])
+        .arg("--token-file")
+        .arg(&token)
+        .arg(&dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("OF_CONFIG_HOME", sandbox.config_home())
+        .env_remove("OF_PROFILE")
+        .env_remove("OF_PLANE_URL")
+        .spawn()
+        .expect("spawn of deploy");
+    let stderr_pipe = child.stderr.take().expect("stderr pipe");
+    let gate = warning_seen.clone();
+    let stderr_reader = std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut reader = BufReader::new(stderr_pipe);
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if line.contains("of: warning:") {
+                gate.store(true, Ordering::SeqCst);
+            }
+            collected.extend_from_slice(line.as_bytes());
+        }
+        text(&collected)
+    });
+    let output = child.wait_with_output().expect("wait of deploy");
+    let stderr = stderr_reader.join().expect("stderr reader");
     assert!(output.status.success(), "{stderr}");
     assert!(
         stderr.contains("of: warning: worker 'web' already exists with a different shape"),
@@ -178,7 +233,15 @@ fn deploy_warns_before_upload_when_entrypoint_and_bindings_diverge() {
         stderr.contains("if this is not your project, stop now"),
         "{stderr}"
     );
-    assert_eq!(state.lock().unwrap().deploy_requests.len(), 1);
+    {
+        let state = state.lock().unwrap();
+        assert_eq!(
+            state.warning_before_deploy,
+            Some(true),
+            "upload preceded warning"
+        );
+        assert_eq!(state.deploy_requests.len(), 1);
+    }
 }
 
 #[test]
@@ -196,15 +259,18 @@ fn deploy_over_matching_shape_is_quiet() {
     )
     .expect("of.toml");
     let token = write_token(&sandbox);
-    let (plane, state) = scripted_plane(existing_detail(
-        serde_json::json!({"name": "web", "status": "ACTIVE", "activeVersionId": "v1"}),
-        serde_json::json!([{
-            "versionId": "v1",
-            "entrypoint": "src/index.js",
-            "compatibilityDate": "2024-09-25",
-            "bindings": [],
-        }]),
-    ));
+    let (plane, state) = scripted_plane(
+        existing_detail(
+            serde_json::json!({"name": "web", "status": "ACTIVE", "activeVersionId": "v1"}),
+            serde_json::json!([{
+                "versionId": "v1",
+                "entrypoint": "src/index.js",
+                "compatibilityDate": "2024-09-25",
+                "bindings": [],
+            }]),
+        ),
+        None,
+    );
     let output = deploy(&sandbox, &plane, &token, &dir);
     let stderr = text(&output.stderr);
     assert!(output.status.success(), "{stderr}");
@@ -226,7 +292,7 @@ fn first_deploy_and_never_deployed_worker_are_quiet() {
     );
     let token = write_token(&sandbox);
 
-    let (plane, state) = scripted_plane(PlaneWorker::Missing);
+    let (plane, state) = scripted_plane(PlaneWorker::Missing, None);
     let first = deploy(&sandbox, &plane, &token, &dir);
     let stderr = text(&first.stderr);
     assert!(first.status.success(), "{stderr}");
@@ -236,10 +302,13 @@ fn first_deploy_and_never_deployed_worker_are_quiet() {
     );
     assert_eq!(state.lock().unwrap().deploy_requests.len(), 1);
 
-    let (plane, state) = scripted_plane(existing_detail(
-        serde_json::json!({"name": "web", "status": "ACTIVE", "activeVersionId": null}),
-        serde_json::json!([]),
-    ));
+    let (plane, state) = scripted_plane(
+        existing_detail(
+            serde_json::json!({"name": "web", "status": "ACTIVE", "activeVersionId": null}),
+            serde_json::json!([]),
+        ),
+        None,
+    );
     let second = deploy(&sandbox, &plane, &token, &dir);
     let stderr = text(&second.stderr);
     assert!(second.status.success(), "{stderr}");
