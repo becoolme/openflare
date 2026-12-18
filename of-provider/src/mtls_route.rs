@@ -18,7 +18,7 @@ use axum::http::{header, Request as AxumRequest, StatusCode};
 use axum::response::Response;
 use std::sync::Arc;
 
-/// ---------- mTLS certificate binding: upstream fetch relay ----------
+// ---------- mTLS certificate binding: upstream fetch relay ----------
 
 /// `/internal/bindings/v1/mtls/{bindingId}/fetch` — the only operation.
 fn parse_mtls_path(path: &str) -> Option<String> {

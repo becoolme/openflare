@@ -54,4 +54,3 @@ tempfile = "3.27.0"
 # backend so the test tree reuses the exact crypto provider the
 # production TLS path pins (no second crypto stack in the build).
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
-rustls-pemfile = "2"

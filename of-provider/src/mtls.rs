@@ -470,6 +470,7 @@ pub struct MtlsUpstream {
 mod tests {
     use super::*;
     use crate::context::{BindingContext, BindingResource, Permissions};
+    use rustls_pki_types::{pem::PemObject, CertificateDer, PrivatePkcs8KeyDer};
 
     // ---------- test certificate material ----------
 
@@ -653,7 +654,7 @@ mod tests {
             (cert.pem(), key.serialize_pem())
         };
         let mut roots = rustls::RootCertStore::empty();
-        let ca_der = rustls_pemfile::certs(&mut ca.pem.as_bytes())
+        let ca_der = CertificateDer::pem_slice_iter(ca.pem.as_bytes())
             .next()
             .unwrap()
             .unwrap();
@@ -666,11 +667,11 @@ mod tests {
         .build()
         .unwrap();
         let certs: Vec<rustls::pki_types::CertificateDer<'static>> =
-            rustls_pemfile::certs(&mut server_pem.as_bytes())
+            CertificateDer::pem_slice_iter(server_pem.as_bytes())
                 .map(|c| c.unwrap())
                 .collect();
         let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
-            rustls_pemfile::pkcs8_private_keys(&mut server_key_pem.as_bytes())
+            PrivatePkcs8KeyDer::pem_slice_iter(server_key_pem.as_bytes())
                 .next()
                 .unwrap()
                 .unwrap(),
@@ -741,8 +742,8 @@ mod tests {
     }
 
     fn backend_with_ca(store: Arc<MtlsCredentialStore>, ca: &TestCa) -> MtlsBackend {
-        let mut pem = ca.pem.as_bytes();
-        let certs: Vec<reqwest::Certificate> = rustls_pemfile::certs(&mut pem)
+        let pem = ca.pem.as_bytes();
+        let certs: Vec<reqwest::Certificate> = CertificateDer::pem_slice_iter(pem)
             .map(|c| reqwest::Certificate::from_der(&c.unwrap()).unwrap())
             .collect();
         MtlsBackend::new_for_test(store, certs, false)
@@ -1078,8 +1079,8 @@ mod tests {
         // enforce_public = true — the loopback target must be refused
         // before connect.
         let store = Arc::new(MtlsCredentialStore::new(path));
-        let mut pem = ca.pem.as_bytes();
-        let certs: Vec<reqwest::Certificate> = rustls_pemfile::certs(&mut pem)
+        let pem = ca.pem.as_bytes();
+        let certs: Vec<reqwest::Certificate> = CertificateDer::pem_slice_iter(pem)
             .map(|c| reqwest::Certificate::from_der(&c.unwrap()).unwrap())
             .collect();
         let backend = MtlsBackend::new_for_test(store, certs, true);
