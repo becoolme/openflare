@@ -107,6 +107,34 @@ fn malformed_split_fails_closed_at_render() {
 }
 
 #[test]
+fn synthetic_version_shares_the_production_cache_scope() {
+    let mut tenant = split_tenant();
+    tenant.workers[0].cache = Some(serde_json::from_value(json!({"enabled": true})).unwrap());
+    let synthetic = traffic_split_instance_id("w-alpha-1", "v-2");
+    assert_eq!(expand_traffic_split_tenant(&tenant).workers.len(), 2);
+    let bs = [bundle_main(), bundle_aux()];
+    let params = runtime_params();
+    let rendered = render_tenant_config(&input(&tenant, &bs, &params))
+        .unwrap()
+        .text;
+    // The cache-control shim for the synthetic worker reports the
+    // production worker id so purges match the ingress cache key.
+    let shim_block = rendered
+        .split(&format!("(name = \"of-cachectl-{synthetic}\""))
+        .nth(1)
+        .expect("synthetic cache shim");
+    let scope = shim_block
+        .split("(name = \"OF_CACHE_SCOPE\", json =")
+        .nth(1)
+        .expect("scope binding");
+    let scope = &scope[..scope.len().min(400)];
+    assert!(
+        scope.contains("workerId") && scope.contains("w-alpha-1") && !scope.contains("ofv-"),
+        "synthetic cache scope must name the production worker: {scope}"
+    );
+}
+
+#[test]
 fn synthetic_version_keeps_do_binding_on_the_production_declarer() {
     let mut tenant = split_tenant();
     let w = &mut tenant.workers[0];
@@ -125,13 +153,13 @@ fn synthetic_version_keeps_do_binding_on_the_production_declarer() {
         .unwrap(),
     );
     let synthetic = traffic_split_instance_id("w-alpha-1", "v-2");
-    // Sanity: the test's synthetic instance id matches what rendering uses.
     assert_eq!(
         expand_traffic_split_tenant(&tenant).workers[1].worker_id,
         synthetic
     );
     let bs = [bundle_main(), bundle_aux()];
-    let params = render_params_with_do();
+    let mut params = runtime_params();
+    params.do_storage_dir = "/of-data/do/team-alpha".into();
     let rendered = render_tenant_config(&input(&tenant, &bs, &params))
         .unwrap()
         .text;
@@ -147,10 +175,4 @@ fn synthetic_version_keeps_do_binding_on_the_production_declarer() {
         binding[..200].contains("serviceName = \"worker-w-alpha-1\""),
         "synthetic DO binding must point at the declaring production worker: {binding}"
     );
-}
-
-fn render_params_with_do() -> of_config::RuntimeParams {
-    let mut params = runtime_params();
-    params.do_storage_dir = "/of-data/do/team-alpha".into();
-    params
 }

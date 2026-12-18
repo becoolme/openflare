@@ -19,6 +19,7 @@ use crate::desired::{DesiredStore, DesiredUnavailable};
 use crate::error::{ForbiddenReason, ProviderError};
 use crate::identity::RequestIdentity;
 use chrono::{DateTime, Utc};
+use snapshot_protocol::traffic_split::{traffic_split_instance_id, TRAFFIC_SPLIT_INSTANCE_PREFIX};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,10 +97,29 @@ impl Authorizer {
                 return Err(deny(ForbiddenReason::BindingIdMismatch));
             }
         }
-        let worker = view
-            .workers
-            .get(&identity.binding_worker_id)
-            .ok_or_else(|| deny(ForbiddenReason::WorkerNotFound))?;
+        let worker = match view.workers.get(&identity.binding_worker_id) {
+            Some(worker) => worker,
+            // Synthetic traffic-split instances render under a derived
+            // worker id but reuse the production worker's bindings. Map
+            // the derived id back to the owning worker view so its
+            // active/split/draining pins authorize the call (and a
+            // draining split version stays authorized after rollback).
+            None if identity
+                .binding_worker_id
+                .starts_with(TRAFFIC_SPLIT_INSTANCE_PREFIX) =>
+            {
+                view.workers
+                    .iter()
+                    .find(|(wire_id, _)| {
+                        !wire_id.starts_with(TRAFFIC_SPLIT_INSTANCE_PREFIX)
+                            && traffic_split_instance_id(wire_id, &identity.version_id)
+                                == identity.binding_worker_id
+                    })
+                    .map(|(_, worker)| worker)
+                    .ok_or_else(|| deny(ForbiddenReason::WorkerNotFound))?
+            }
+            None => return Err(deny(ForbiddenReason::WorkerNotFound)),
+        };
         let Some(pin) = std::iter::once(&worker.active)
             .chain(worker.draining.iter())
             .chain(worker.traffic_split.iter())

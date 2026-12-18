@@ -369,6 +369,56 @@ fn traffic_split_versions_authorize_on_production_and_synthetic_workers() {
     let wrong = identity(&synthetic, "KV", &synthetic, "v-other", DIGEST2, NS_ID, 7);
     assert_eq!(
         denied(authorize(&auth, TENANT, &wrong, ResourceKind::Kv).unwrap_err()),
-        ForbiddenReason::VersionMismatch
+        ForbiddenReason::WorkerNotFound
     );
+
+    // Rollback to a single-version desired state: the old split version
+    // stays authorized through the drain grace for in-flight requests.
+    let store = MemoryDesiredStore::new(1);
+    let mut w = worker(WORKER, VERSION, DIGEST, vec![kv_binding("KV", NS_ID)]);
+    w.traffic_split = vec![
+        snapshot_protocol::compute_desired::TrafficSplitDesired {
+            version_id: VERSION.to_string(),
+            artifact_digest: DIGEST.to_string(),
+            percentage: 50,
+        },
+        snapshot_protocol::compute_desired::TrafficSplitDesired {
+            version_id: "v-alt".to_string(),
+            artifact_digest: DIGEST2.to_string(),
+            percentage: 50,
+        },
+    ];
+    store
+        .apply(&verify(
+            &f,
+            &sign_desired(&f, &desired(7, vec![tenant(TENANT, vec![w])]), 7),
+            test_now(),
+        ))
+        .unwrap();
+    store
+        .apply(&verify(
+            &f,
+            &sign_desired(
+                &f,
+                &desired(
+                    8,
+                    vec![tenant(
+                        TENANT,
+                        vec![worker(
+                            WORKER,
+                            VERSION,
+                            DIGEST,
+                            vec![kv_binding("KV", NS_ID)],
+                        )],
+                    )],
+                ),
+                8,
+            ),
+            test_now(),
+        ))
+        .unwrap();
+    let auth = authorizer(store, 30_000);
+    let alt = identity(&synthetic, "KV", &synthetic, "v-alt", DIGEST2, NS_ID, 8);
+    authorize(&auth, TENANT, &alt, ResourceKind::Kv)
+        .expect("draining split version stays authorized after rollback");
 }

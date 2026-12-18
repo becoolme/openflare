@@ -10,7 +10,6 @@ use crate::context::{BindingResource, Permissions};
 use chrono::{DateTime, Utc};
 use snapshot_protocol::compute_desired::{BindingDesired, CacheDesired, ComputeDesired};
 use snapshot_protocol::envelope::Verified;
-use snapshot_protocol::traffic_split::traffic_split_instance_id;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -158,44 +157,6 @@ pub(crate) fn build_views(
                     cache: worker.cache.clone(),
                 },
             );
-            // Synthetic traffic-split version instances have their own
-            // workerd worker id but reuse the production worker's bindings.
-            // Register an explicit view for each so a binding call from the
-            // alternate version authorizes against that version's pin.
-            for entry in &worker.traffic_split {
-                if entry.version_id == worker.active_version.version_id {
-                    continue;
-                }
-                let instance_id = traffic_split_instance_id(&worker.worker_id, &entry.version_id);
-                let pin = VersionPin {
-                    version_id: entry.version_id.clone(),
-                    artifact_digest: entry.artifact_digest.clone(),
-                };
-                let old_synth = old_tenant.and_then(|t| t.workers.get(&instance_id));
-                let mut synth_draining: VecDeque<VersionPin> = old_synth
-                    .map(|w| w.draining.iter().cloned().collect())
-                    .unwrap_or_default();
-                if let Some(old) = old_synth.map(|w| &w.active) {
-                    if *old != pin && !synth_draining.iter().any(|p| p == old) {
-                        synth_draining.push_front(old.clone());
-                    }
-                }
-                synth_draining.retain(|p| p != &pin);
-                while synth_draining.len() > grace_cap {
-                    synth_draining.pop_back();
-                }
-                workers.insert(
-                    instance_id,
-                    WorkerView {
-                        active: pin,
-                        draining: synth_draining.into_iter().collect(),
-                        traffic_split: Vec::new(),
-                        bindings: bindings.clone(),
-                        permissions: permissions.clone(),
-                        cache: worker.cache.clone(),
-                    },
-                );
-            }
         }
         views.insert(
             tenant.tenant_id.clone(),

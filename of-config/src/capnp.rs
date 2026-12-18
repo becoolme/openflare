@@ -3563,7 +3563,7 @@ fn cache_enabled(worker: &WorkerDesired) -> bool {
 fn emit_cachectl_shim(out: &mut String, worker: &WorkerDesired, input: &TenantRenderInput<'_>) {
     let scope = serde_json::json!({
         "tenantId": input.tenant.tenant_id,
-        "workerId": worker.worker_id,
+        "workerId": log_worker_id(input.tenant, worker),
     });
     let mut bindings = format!(
         "        (name = \"OF_CACHE_SCOPE\", json = {}),\n        (name = \"OF_CACHE_TOKEN\", fromEnvironment = {}),\n",
