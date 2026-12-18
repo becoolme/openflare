@@ -312,6 +312,42 @@ fn unminified_bundle_emits_no_source_map() {
 }
 
 #[test]
+fn native_of_toml_upload_source_maps_is_honored_and_never_signed() {
+    // Native spelling is camelCase `uploadSourceMaps`; the opt-out must
+    // survive of.toml parsing, and the client-side policy key must never
+    // enter the serialized meta document that gets signed and uploaded.
+    for (opt_out, expect_map) in [(false, true), (true, false)] {
+        let d = dir(if opt_out {
+            "sourcemap-of-toml-out"
+        } else {
+            "sourcemap-of-toml"
+        });
+        let policy = if opt_out {
+            "uploadSourceMaps = false\n"
+        } else {
+            ""
+        };
+        fs::write(
+            d.join("of.toml"),
+            format!(
+                "name = \"w\"\nmainModule = \"index.ts\"\ncompatibilityDate = \"2026-01-01\"\n{policy}\n[bundle]\nenabled = true\nminify = true\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            d.join("index.ts"),
+            "export default { fetch() { return new Response('ok') } };\n",
+        )
+        .unwrap();
+        let g = gather_dir_for_env(&d, None).unwrap();
+        assert_eq!(g.source_map.is_some(), expect_map, "opt_out={opt_out}");
+        let meta = serde_json::to_value(&g.meta).unwrap();
+        assert!(meta.get("uploadSourceMaps").is_none(), "{meta}");
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
 fn upload_source_maps_false_opts_out_of_generation() {
     let d = dir("sourcemap-optout");
     fs::write(
