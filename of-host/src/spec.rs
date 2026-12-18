@@ -5,20 +5,53 @@ use of_config::{ExternalAddr, SecretValue};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-/// Process-level resource bounds enforced by the supervisor's sampler.
-/// `None` disables that axis; a sampler that cannot read the axis reports
-/// `Unknown` — never treated as zero or as a violation.
+/// Process-level resource bounds. `max_*`/`runaway` are enforced by
+/// the supervisor's sampler; `rlimits` are enforced by the kernel from
+/// the first instruction of the child because the launcher applies them
+/// between fork and exec. `None` on a sampled axis disables that axis; a
+/// sampler that cannot read it reports `Unknown` — never treated as zero
+/// or as a violation.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct ResourceLimits {
     /// Max process RSS in bytes.
     pub max_rss_bytes: Option<u64>,
     /// Max open file descriptors.
     pub max_fds: Option<u64>,
+    /// Kernel-enforced rlimits applied before exec. The default is the
+    /// conservative platform baseline, not "inherited/unlimited".
+    pub rlimits: of_config::isolation::ProcessRlimits,
     /// PT1: dual-signal runaway watchdog (`None` disables). When set,
     /// the monitor probes `spec.heartbeat_endpoint` each tick and
     /// SIGKILLs the process group only when sustained CPU saturation
     /// AND a dead event loop coincide.
     pub runaway: Option<crate::runaway::RunawaySpec>,
+}
+
+/// cgroup v2 controller values for one tenant workerd leaf. Unlike
+/// the rlimits above these are host-placement policy: they are written
+/// by the launcher into a delegated cgroup subtree, not by the child.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TenantCgroupLimits {
+    /// `memory.max` in bytes (`None` leaves memory unlimited).
+    pub memory_max_bytes: Option<u64>,
+    /// `pids.max` (`None` leaves pids unlimited).
+    pub pids_max: Option<u64>,
+    /// `cpu.max` quota in microseconds per `cpu_period_us` (`None`
+    /// leaves CPU unlimited).
+    pub cpu_quota_us: Option<u64>,
+    /// `cpu.max` period in microseconds when a quota is set.
+    pub cpu_period_us: u64,
+}
+
+impl Default for TenantCgroupLimits {
+    fn default() -> Self {
+        Self {
+            memory_max_bytes: None,
+            pids_max: None,
+            cpu_quota_us: None,
+            cpu_period_us: 100_000,
+        }
+    }
 }
 
 /// Everything needed to start ONE generation of a tenant's workerd
@@ -140,14 +173,10 @@ pub struct DoStorageSpec {
     pub transfer_sources: std::collections::BTreeMap<(String, String), String>,
 }
 
-/// Per-tenant process identity (T13/M2).
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct TenantIsolation {
-    /// Real/effective uid of the child process.
-    pub uid: u32,
-    /// Real/effective gid (sole supplementary group cleared too).
-    pub gid: u32,
-}
+/// Per-tenant process identity (T13/M2) — the shared
+/// [`of_config::isolation::ProcessIdentity`], so the live launch and
+/// the `workerd test` preflight drop to the same type.
+pub type TenantIsolation = of_config::isolation::ProcessIdentity;
 
 /// Everything the supervisor needs to re-assemble this spec for a
 /// retry: the tenant fragment + desired revision it was rendered from.

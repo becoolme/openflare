@@ -167,6 +167,17 @@ GET /cdn-cgi/image/width=300,fit=cover,format=auto/uploads/cat.png
   same-origin path: scheme-relative `//host` (or `/\host`) forms fail
   closed with `ERROR 9423`, so the redirect can never leave the site.
   Upstream fetch failures collapse to `ERROR 9411`.
+- Transform concurrency is bounded at two layers: each tenant may hold
+  one transform permit, and the host as a whole may hold two transforms
+  with buffered image inputs. A request acquires its tenant permit and
+  then the host permit before opening any upstream socket, and the two
+  waits share a one-second budget. A permit timeout returns
+  `HTTP 503` with `ERROR 9491` (or the `onerror=redirect` 302) instead
+  of waiting out the 30-second upstream timeout, so one tenant's stalled
+  source cannot starve other tenants. Wait time is exported as
+  `of_host_image_transform_permit_wait_seconds{tenant}` and rejections
+  as `of_host_image_transform_rejected_total{tenant,reason}` (`reason`
+  is `tenant_busy` or `host_busy`).
 
 ## Subrequest transforms (`cf.image`)
 
@@ -322,7 +333,7 @@ resource-identifying keys besides `binding`.
   numbering where a documented equivalent exists (9401 unsupported
   content/format, 9420 corrupt/undecodable, 9423 malformed request,
   9424 output too large) and reserved `94xx` values where it does not
-  (9490 engine-internal).
+  (9490 engine-internal, 9491 transform capacity).
 - **`cf.image` / `/cdn-cgi/` nuances**: `cf.image` transforms any
   policy-allowed upstream (the fetch already reached it), while
   `/cdn-cgi/` stays same-origin only. `metadata` is wired on both
@@ -349,7 +360,7 @@ resource-identifying keys besides `binding`.
   resolution, `draw=((k=v,...))` group parsing with same-origin
   overlay + font fetch (`text`/`font=(url=)` entries → `draw_text`/
   `draw_font`), svg-hush sanitize pass-through for SVG sources,
-  facade socket fan-out, `ERROR <code>` shaping (24 unit tests).
+  facade socket fan-out, `ERROR <code>` shaping (39 unit tests).
 - `facade/svg-hush.ts` — TypeScript port of upstream's svg-hush for the
   `cf.image` egress path (the `/cdn-cgi/` path uses the crate itself):
   allowlisted elements/attributes, xlink→href, same-origin URL

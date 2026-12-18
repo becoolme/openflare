@@ -170,6 +170,7 @@ pub fn filter_to_assignment(desired: &ComputeDesired, a: &PodAssignment) -> Comp
                 // bindings resolve against the tenant's networks and
                 // standalone containers, so both ride along unfiltered.
                 networks: t.networks.clone(),
+                edge_security: t.edge_security.clone(),
                 standalone_containers: t.standalone_containers.clone(),
                 tenant_id: t.tenant_id.clone(),
                 workers,
@@ -215,6 +216,7 @@ mod tests {
             observability: None,
             quotas: WorkerQuotas::platform_default(),
             preview,
+            traffic_split: Vec::new(),
         }
     }
 
@@ -227,6 +229,7 @@ mod tests {
             tenants: vec![
                 TenantDesired {
                     networks: Vec::new(),
+                    edge_security: None,
                     standalone_containers: Vec::new(),
                     tenant_id: "t1".into(),
                     workers: vec![
@@ -243,6 +246,7 @@ mod tests {
                 },
                 TenantDesired {
                     networks: Vec::new(),
+                    edge_security: None,
                     standalone_containers: Vec::new(),
                     tenant_id: "t2".into(),
                     workers: vec![worker("w2", None)],

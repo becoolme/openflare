@@ -539,6 +539,7 @@ impl Drop for TrafficRequestCounter {
 /// the day number is mixed into every hash, so identifiers are unlinkable
 /// across UTC days and disappear with process memory.
 pub struct TrafficAnalytics {
+    pub(crate) security: crate::edge_security::Engine,
     slots: Vec<ArcSwap<MinuteTable>>,
     salt: [u8; 32],
     limits: TrafficLimits,
@@ -566,6 +567,7 @@ impl TrafficAnalytics {
             slots,
             salt,
             limits,
+            security: Default::default(),
             collection_lock: tokio::sync::Mutex::new(()),
         })
     }
@@ -894,6 +896,7 @@ impl TrafficAnalytics {
         }
         windows.sort_by_key(|w| w.minute_start);
         TrafficCollection {
+            security_events: self.security.drain(),
             version: 1,
             collected_at: now,
             windows,
@@ -1054,6 +1057,8 @@ pub struct MinuteWindow {
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct TrafficCollection {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub security_events: Vec<serde_json::Value>,
     pub version: u32,
     pub collected_at: u64,
     pub windows: Vec<MinuteWindow>,

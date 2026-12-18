@@ -33,6 +33,7 @@ use axum::routing::any;
 use axum::Router;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Limited};
+use hyper_util::service::TowerToHyperService;
 use snapshot_protocol::preview_token;
 use std::collections::HashMap;
 use std::io;
@@ -1396,29 +1397,237 @@ pub fn router(state: Arc<IngressState>) -> Router {
     Router::new().fallback(any(proxy)).with_state(state)
 }
 
-/// Serve the ingress on `listener` until `shutdown` resolves; stops
-/// accepting first so in-flight proxied requests can drain.
+/// Default deadline for reading a complete HTTP/1 request head on a new
+/// connection or the next keep-alive request.
+pub const DEFAULT_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default cap on concurrent TCP connections served by the ingress.
+pub const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+/// Default interval between HTTP/2 keep-alive probes.
+pub const DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Default time an HTTP/2 peer may fail to answer a keep-alive probe.
+pub const DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Default maximum concurrent HTTP/2 streams per connection.
+pub const DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS: u32 = 128;
+/// Backoff after an `accept` error so a persistent failure cannot spin.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
+
+/// Connection bounds for the tenant HTTP ingress listener.
+#[derive(Clone, Debug)]
+pub struct ServeLimits {
+    /// Concurrent TCP connections served at once. A connection over the
+    /// cap is closed immediately; the permit is held for its lifetime.
+    pub max_connections: usize,
+    /// HTTP/1 request-head read deadline.
+    pub header_read_timeout: Duration,
+    /// HTTP/2 keep-alive probe interval.
+    pub http2_keep_alive_interval: Duration,
+    /// HTTP/2 keep-alive probe timeout.
+    pub http2_keep_alive_timeout: Duration,
+    /// HTTP/2 maximum concurrent streams per connection.
+    pub http2_max_concurrent_streams: u32,
+}
+
+impl Default for ServeLimits {
+    fn default() -> Self {
+        Self {
+            max_connections: DEFAULT_MAX_CONNECTIONS,
+            header_read_timeout: DEFAULT_HEADER_READ_TIMEOUT,
+            http2_keep_alive_interval: DEFAULT_HTTP2_KEEP_ALIVE_INTERVAL,
+            http2_keep_alive_timeout: DEFAULT_HTTP2_KEEP_ALIVE_TIMEOUT,
+            http2_max_concurrent_streams: DEFAULT_HTTP2_MAX_CONCURRENT_STREAMS,
+        }
+    }
+}
+
+/// Serve the ingress on `listener` with default connection limits until
+/// `shutdown` resolves.
 pub async fn serve(
     listener: TcpListener,
     state: Arc<IngressState>,
     shutdown: impl std::future::Future<Output = ()> + Send + 'static,
 ) -> io::Result<()> {
-    axum::serve(
-        listener,
-        router(state).into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(shutdown)
-    .await
+    serve_with_limits(listener, state, shutdown, ServeLimits::default()).await
+}
+
+/// Serve the ingress on `listener` with explicit connection limits until
+/// `shutdown` resolves; stops accepting first so in-flight proxied
+/// requests can drain.
+///
+/// `axum::serve` accepts every connection and starts an unbounded task
+/// without installing a hyper timer: hyper's HTTP/1 `header_read_timeout`
+/// is inert without one. This loop installs a timer on both protocol
+/// builders, enforces a connection semaphore for the connection's whole
+/// lifetime, and keeps WebSocket upgrades working.
+pub async fn serve_with_limits(
+    listener: TcpListener,
+    state: Arc<IngressState>,
+    shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    limits: ServeLimits,
+) -> io::Result<()> {
+    use futures_util::FutureExt;
+    use tower::Service as _;
+
+    let max_connections = limits.max_connections.max(1);
+    let permits = Arc::new(tokio::sync::Semaphore::new(max_connections));
+    let mut make_service = router(state).into_make_service_with_connect_info::<SocketAddr>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (close_tx, close_rx) = tokio::sync::watch::channel(());
+    let mut shutdown = std::pin::pin!(shutdown);
+
+    loop {
+        let (stream, peer) = tokio::select! {
+            biased;
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(error) => {
+                    tracing::warn!(%error, "ingress accept failed; retrying");
+                    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
+                    continue;
+                }
+            },
+        };
+        // The permit rides inside the IO wrapper, so it is held for the
+        // life of the connection including a promoted WebSocket upgrade
+        // and released when the socket/upgraded tunnel ends. At the cap
+        // the accepted socket is dropped immediately instead of spawning
+        // unbounded tasks and descriptors.
+        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+            crate::metrics::registry().inc("of_host_ingress_connection_rejected_total", &[], 1.0);
+            tracing::debug!(
+                %peer,
+                cap = max_connections,
+                "ingress connection cap reached"
+            );
+            drop(stream);
+            continue;
+        };
+        let stream = IngressStream {
+            inner: stream,
+            _permit: permit,
+        };
+        let service = match make_service.call(peer).await {
+            Ok(service) => service,
+            // `IntoMakeServiceWithConnectInfo` is infallible.
+            Err(error) => match error {},
+        };
+        let hyper_service = TowerToHyperService::new(service);
+        let mut conn_shutdown = shutdown_rx.clone();
+        let close_rx = close_rx.clone();
+        let limits = limits.clone();
+        tokio::spawn(async move {
+            let mut builder =
+                hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+            builder
+                .http1()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(limits.header_read_timeout)
+                .http2()
+                .timer(hyper_util::rt::TokioTimer::new())
+                .enable_connect_protocol()
+                .keep_alive_interval(Some(limits.http2_keep_alive_interval))
+                .keep_alive_timeout(limits.http2_keep_alive_timeout)
+                .max_concurrent_streams(Some(limits.http2_max_concurrent_streams.max(1)));
+            let conn = builder.serve_connection_with_upgrades(
+                hyper_util::rt::TokioIo::new(stream),
+                hyper_service,
+            );
+            let mut conn = std::pin::pin!(conn);
+            let mut signal_closed = std::pin::pin!(async move {
+                let _ = conn_shutdown.changed().await;
+            }
+            .fuse());
+            loop {
+                tokio::select! {
+                    result = conn.as_mut() => {
+                        if let Err(error) = result {
+                            tracing::debug!(%peer, %error, "ingress connection ended");
+                        }
+                        break;
+                    }
+                    _ = &mut signal_closed => {
+                        conn.as_mut().graceful_shutdown();
+                    }
+                }
+            }
+            drop(close_rx);
+        });
+    }
+
+    // Stop accepting, tell live connections to drain, then wait for them.
+    drop(listener);
+    let _ = shutdown_tx.send(true);
+    drop(close_rx);
+    close_tx.closed().await;
+    Ok(())
+}
+
+/// TCP stream wrapper holding the connection-cap permit. Keeping the
+/// permit on the IO object makes it survive a hyper upgrade, where the
+/// connection future resolves and the raw socket moves to the tunnel
+/// task, and release only when that final owner drops the socket.
+struct IngressStream {
+    inner: tokio::net::TcpStream,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl AsyncRead for IngressStream {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for IngressStream {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 type UpstreamBody = http_body_util::combinators::UnsyncBoxBody<Bytes, axum::Error>;
 
+/// Raw request host before normalization. RFC 9112 §3.2.2: when the
+/// request-target is absolute-form, the origin server MUST ignore the
+/// `Host` header and use the URI authority; origin-form requests
+/// (HTTP/1.1) carry the host in `Host`, and h2/h3 carry `:authority`
+/// which hyper exposes as `uri.authority()`.
 fn raw_request_host(req: &Request) -> Option<String> {
-    req.headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string)
-        .or_else(|| req.uri().authority().map(|a| a.as_str().to_string()))
+    req.uri()
+        .authority()
+        .map(|a| a.as_str().to_string())
+        .or_else(|| {
+            req.headers()
+                .get(header::HOST)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
 }
 
 fn request_host(req: &Request) -> Option<String> {
@@ -1754,6 +1963,14 @@ fn rewrite_query(uri: &mut axum::http::Uri, query: &str) -> Result<(), IngressEr
     Ok(())
 }
 
+#[derive(Clone)]
+struct ResolvedGeo(Option<crate::geoip::GeoRecord>);
+impl crate::geoip::GeoLookup for ResolvedGeo {
+    fn lookup(&self, _: std::net::IpAddr) -> Option<crate::geoip::GeoRecord> {
+        self.0.clone()
+    }
+}
+
 async fn proxy_inner(
     state: Arc<IngressState>,
     peer: SocketAddr,
@@ -1765,35 +1982,62 @@ async fn proxy_inner(
     {
         panic!("ingress panic injection");
     }
-    // Host resolution: h1 carries `Host`; h2/h3 carry `:authority`,
-    // which hyper maps into `uri.authority()` (no Host header is
-    // synthesized). Per RFC 9110 §7.2 an explicit Host header wins
-    // when both are present.
+    // Host resolution: origin-form carries `Host`; absolute-form and
+    // h2/h3 `:authority` expose the target in `uri.authority()`, which
+    // wins over `Host` per RFC 9112 §3.2.2.
     let host = ingress_request_host(&state, &req).ok_or(IngressError::BadHost)?;
     let routes = state.routes.load();
     let target = routes
         .lookup(&host)
         .or_else(|| dev_catch_all_target(&state, routes.as_ref(), &host))
         .ok_or(IngressError::UnknownHost)?;
-    let target = match target {
-        crate::route::RouteTarget::Worker(w) => w,
-        crate::route::RouteTarget::Container(ctr) => {
-            let ctr = ctr.clone();
-            drop(routes);
-            return proxy_container(state, peer, req, &host, &ctr).await;
-        }
-    };
-
     // PREVIEW ACCESS: a preview hostname is authenticated BEFORE any
     // tenant work. Missing/expired/mismatched tokens are a hard 403 —
     // there is no anonymous mode and no fallback to the production
     // instance. The token is accepted from the query string (a shareable
     // link) or from the host-scoped bootstrap cookie, and is stripped
     // from the forwarded request either way.
-    let preview_set_cookie = match &target.preview {
+    let preview_set_cookie = match target.as_worker().and_then(|w| w.preview.as_ref()) {
         Some(binding) => authorize_preview(&state, &mut req, binding)?,
         None => None,
     };
+
+    if let Some(policy) = routes.security_for(target) {
+        let ip = geoip_lookup_ip(&state.client_ip, &peer.ip(), req.headers());
+        let record = ip.and_then(|ip| state.geoip.as_ref()?.lookup(ip));
+        let mut cf = cf_metadata(&state.client_ip, &peer.ip(), req.headers());
+        if let Some(r) = &record {
+            cf.merge_geo(r);
+        }
+        let visitor = crate::edge_security::Visitor {
+            ip,
+            country: cf.country.as_deref(),
+            asn: cf.asn,
+            host: &host,
+            req: &req,
+        };
+        if let Some(status) = state.traffic.security.check(policy, target, visitor) {
+            return Ok((
+                if status == 429 {
+                    StatusCode::TOO_MANY_REQUESTS
+                } else {
+                    StatusCode::FORBIDDEN
+                },
+                [("cache-control", "no-store")],
+            )
+                .into_response());
+        }
+        req.extensions_mut().insert(ResolvedGeo(record));
+    }
+    let target = match target {
+        crate::route::RouteTarget::Worker(w) => w.route_for_request(),
+        crate::route::RouteTarget::Container(ctr) => {
+            let ctr = ctr.clone();
+            drop(routes);
+            return proxy_container(state, peer, req, &host, &ctr).await;
+        }
+    };
+    let target = target.as_ref();
 
     // B12: request accounting starts once routing resolves to a
     // concrete platform worker_id — pre-route failures (bad/unknown
@@ -2414,7 +2658,7 @@ async fn handle_routed(
                     hold_deadline.saturating_duration_since(tokio::time::Instant::now()),
                     state.switch_hold_max_reqs,
                     state.switch_hold_max_bytes,
-                    |rt| rt.endpoint_slot(&target.worker_id),
+                    |rt| rt.endpoint_slot(&target.endpoint_worker_id),
                 )
                 .await
             {
@@ -2448,7 +2692,9 @@ async fn handle_routed(
                     // The tenant may have gone to sleep between the
                     // state check and the resolve: wake, then retry.
                     attempt += 1;
-                    if attempt < 3 && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await? {
+                    if attempt < 3
+                        && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await?
+                    {
                         continue;
                     }
                     return Err(IngressError::WorkerUnavailable);
@@ -2460,7 +2706,9 @@ async fn handle_routed(
                     attempt += 1;
                     // A slot closed by a hibernation attempt: wake
                     // (aborts the attempt / relaunches) and retry.
-                    if attempt < 3 && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await? {
+                    if attempt < 3
+                        && wake_once(&state, &runtime, hold_bytes, &mut wake_used).await?
+                    {
                         continue;
                     }
                     if attempt >= 2 {
@@ -2515,10 +2763,16 @@ async fn handle_routed(
         peer,
         &state.forwarded_proto,
         &state.client_ip,
-        state
-            .geoip
-            .as_deref()
-            .map(|g| g as &dyn crate::geoip::GeoLookup),
+        parts
+            .extensions
+            .get::<ResolvedGeo>()
+            .map(|g| g as &dyn crate::geoip::GeoLookup)
+            .or_else(|| {
+                state
+                    .geoip
+                    .as_deref()
+                    .map(|g| g as &dyn crate::geoip::GeoLookup)
+            }),
         parts.version,
         is_ws,
     );
@@ -2789,10 +3043,16 @@ async fn proxy_container_inner(
         peer,
         &state.forwarded_proto,
         &state.client_ip,
-        state
-            .geoip
-            .as_deref()
-            .map(|g| g as &dyn crate::geoip::GeoLookup),
+        parts
+            .extensions
+            .get::<ResolvedGeo>()
+            .map(|g| g as &dyn crate::geoip::GeoLookup)
+            .or_else(|| {
+                state
+                    .geoip
+                    .as_deref()
+                    .map(|g| g as &dyn crate::geoip::GeoLookup)
+            }),
         parts.version,
         is_ws,
     );
@@ -3468,6 +3728,41 @@ fn geoip_lookup_ip(
         .or_else(|| peer_is_untrusted_client.then(|| canon_ip(*peer)))
 }
 
+fn trim_ascii_ows(mut bytes: &[u8]) -> &[u8] {
+    while let [first, rest @ ..] = bytes {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let [rest @ .., last] = bytes {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
+/// RFC 9110 §7.6.1: header names listed in an inbound `Connection`
+/// header are hop-by-hop and must not be forwarded. Parse every token
+/// across every `Connection` field, preserving raw bytes so a malformed
+/// value cannot hide a valid nominated name.
+fn connection_nominated_headers(inbound: &HeaderMap) -> Vec<&[u8]> {
+    let mut names = Vec::new();
+    for value in inbound.get_all(header::CONNECTION).iter() {
+        for token in value.as_bytes().split(|&b| b == b',') {
+            let token = trim_ascii_ows(token);
+            if !token.is_empty() {
+                names.push(token);
+            }
+        }
+    }
+    names
+}
+
 /// `worker`: the worker identity to inject (`x-of-*`, preview markers,
 /// cfBlob). `None` for a standalone-container target — the container is
 /// not workerd, so it gets only the rewritten forwarding / client-IP /
@@ -3485,9 +3780,15 @@ fn scrubbed_headers(
     ws_upgrade: bool,
 ) -> HeaderMap {
     let mut out = HeaderMap::with_capacity(inbound.len() + 8);
+    let connection_nominated = connection_nominated_headers(inbound);
     for (name, value) in inbound {
         let lower = name.as_str();
-        if STRIP_REQUEST.contains(&lower) || STRIP_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+        if STRIP_REQUEST.contains(&lower)
+            || STRIP_PREFIXES.iter().any(|p| lower.starts_with(p))
+            || connection_nominated
+                .iter()
+                .any(|nominated| nominated.eq_ignore_ascii_case(lower.as_bytes()))
+        {
             continue;
         }
         if name == header::HOST {
@@ -4485,12 +4786,8 @@ mod cf_blob_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v-test".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         let inbound = cf_inbound(&[
             ("cf-ipcountry", "JP"),
@@ -4731,12 +5028,8 @@ mod ws_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v-test".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         scrubbed_headers(
             inbound,
@@ -4749,6 +5042,73 @@ mod ws_tests {
             Version::HTTP_11,
             ws,
         )
+    }
+
+    #[test]
+    fn connection_nominated_headers_are_stripped_and_synthesized_survive() {
+        let inbound = hm(&[
+            ("connection", "close, x-foo, x-of-tenant-id"),
+            (
+                "connection",
+                "X-Forwarded-For,\tx-two , x-forwarded-proto, host",
+            ),
+            ("x-foo", "1"),
+            ("x-two", "2"),
+            ("x-keep", "kept"),
+            ("x-of-tenant-id", "evil"),
+            ("x-forwarded-for", "6.6.6.6"),
+            ("x-forwarded-proto", "https"),
+            ("host", "evil.example"),
+        ]);
+        let out = scrub(&inbound, false);
+        assert!(out.get("x-foo").is_none());
+        assert!(out.get("x-two").is_none());
+        assert_eq!(out.get("x-keep").unwrap(), "kept");
+        // Nominated fields this host re-synthesizes after the scrub stay.
+        assert_eq!(out.get("x-of-tenant-id").unwrap(), "t");
+        assert_eq!(out.get("x-forwarded-for").unwrap(), "203.0.113.9");
+        assert_eq!(out.get("x-forwarded-proto").unwrap(), "http");
+        assert_eq!(out.get(header::HOST).unwrap(), "app.example.com");
+    }
+
+    #[test]
+    fn connection_tokens_parse_around_non_utf8_bytes() {
+        let mut inbound = hm(&[("x-foo", "1"), ("x-keep", "kept")]);
+        inbound.append(
+            header::CONNECTION,
+            HeaderValue::from_bytes(b"x-foo, \xff").unwrap(),
+        );
+        let out = scrub(&inbound, false);
+        assert!(out.get("x-foo").is_none());
+        assert_eq!(out.get("x-keep").unwrap(), "kept");
+    }
+
+    fn request_with(uri: &str, host: Option<&str>) -> Request {
+        let mut b = Request::builder().uri(uri);
+        if let Some(host) = host {
+            b = b.header(header::HOST, host);
+        }
+        b.body(Body::empty()).unwrap()
+    }
+
+    #[test]
+    fn request_host_prefers_uri_authority_over_host_header() {
+        // Absolute-form: the target URI authority wins (RFC 9112 §3.2.2).
+        let req = request_with("http://a.example/path", Some("b.example"));
+        assert_eq!(raw_request_host(&req).as_deref(), Some("a.example"));
+        assert_eq!(request_host(&req).as_deref(), Some("a.example"));
+
+        // Origin-form still uses Host, with normalization.
+        let origin = request_with("/path", Some("B.Example:8080"));
+        assert_eq!(request_host(&origin).as_deref(), Some("b.example"));
+
+        // h2/h3 authority-shaped request with no Host header.
+        let authority_only = request_with("https://c.example/", None);
+        assert_eq!(request_host(&authority_only).as_deref(), Some("c.example"));
+
+        // A malformed URI authority never falls back to a valid Host.
+        let invalid = request_with("http://a..example/", Some("app.example.com"));
+        assert_eq!(request_host(&invalid), None);
     }
 
     #[test]
@@ -4865,12 +5225,8 @@ mod ws_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         let out = scrub_for(Some(&target));
         assert_public_ingress_scrubbed(&out);
@@ -4926,6 +5282,79 @@ mod ws_tests {
         req.headers_mut()
             .insert("x-forwarded-for", HeaderValue::from_static("6.6.6.6"));
         req
+    }
+
+    #[tokio::test]
+    async fn edge_security_protects_http_and_upgrade_before_dispatch() {
+        let state = container_state(std::path::Path::new("/unused"));
+        let peer = "192.0.2.1:1234".parse().unwrap();
+        for target in [
+            crate::route::RouteTarget::Container(ctr_target()),
+            crate::route::RouteTarget::Worker(crate::route::WorkerRoute {
+                tenant_id: "team-a".into(),
+                worker_id: "w".into(),
+                version_id: "v".into(),
+                ..Default::default()
+            }),
+        ] {
+            let mut table = RouteTable::test_route("app.example.com", target);
+            let mut policy:snapshot_protocol::edge::Policy=serde_json::from_value(serde_json::json!({
+          "lists":{},"rules":[{"id":"r","action":"block","resource":"","port":"","host":"","rate":1,"period":60,"burst":1,"simulate":false,
+          "groups":[[{"field":"ip","name":"","op":"is","value":"192.0.2.1"}]]}]
+          })).unwrap();
+            let install = |table: &mut RouteTable, p: &snapshot_protocol::edge::Policy| {
+                table.security.insert(
+                    "team-a".into(),
+                    Arc::new(crate::edge_security::Compiled::new(p).unwrap()),
+                );
+                state.set_routes(table.clone());
+            };
+            if let Some(worker) = table.lookup_worker("app.example.com") {
+                let mut preview = worker.clone();
+                preview.preview = Some(PreviewBinding {
+                    version_id: "v".into(),
+                    worker_id: "w".into(),
+                });
+                let mut protected = RouteTable::test_route(
+                    "app.example.com",
+                    crate::route::RouteTarget::Worker(preview),
+                );
+                install(&mut protected, &policy);
+                assert!(matches!(
+                    proxy_inner(state.clone(), peer, ctr_request()).await,
+                    Err(IngressError::PreviewForbidden(_))
+                ));
+            }
+            install(&mut table, &policy);
+            let mut req = ctr_request();
+            req.headers_mut()
+                .insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+            req.headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+            assert_eq!(
+                proxy_inner(state.clone(), peer, req)
+                    .await
+                    .unwrap()
+                    .status(),
+                403
+            );
+            policy.rules[0].action = snapshot_protocol::edge::Action::Limit;
+            install(&mut table, &policy);
+            // The first request is allowed through to the absent upstream.
+            assert!(proxy_inner(state.clone(), peer, ctr_request())
+                .await
+                .is_err());
+            assert_eq!(
+                proxy_inner(state.clone(), peer, ctr_request())
+                    .await
+                    .unwrap()
+                    .status(),
+                429
+            );
+        }
+        let samples = state.traffic().collect().await.security_events;
+        assert_eq!(samples.len(), 4);
+        assert!(!serde_json::to_string(&samples).unwrap().contains("x=1"));
     }
 
     #[test]
@@ -5211,12 +5640,8 @@ mod ws_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v-test".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         scrubbed_headers(
             inbound,

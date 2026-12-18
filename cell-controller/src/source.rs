@@ -15,6 +15,7 @@
 //! never logged.
 
 use crate::retry::RetryPlan;
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use snapshot_protocol::envelope::MAX_SNAPSHOT_BYTES;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -80,7 +81,7 @@ pub trait DesiredSource: Send + Sync {
 pub struct HttpDesiredSource {
     client: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
     plan: RetryPlan,
 }
 
@@ -88,7 +89,7 @@ impl HttpDesiredSource {
     /// `timeout` bounds every attempt; `plan` bounds the attempt count.
     pub fn new(
         url: impl Into<String>,
-        token: impl Into<String>,
+        token: impl IntoTokenProvider,
         timeout: Duration,
         plan: RetryPlan,
     ) -> Result<Self, SourceError> {
@@ -99,7 +100,7 @@ impl HttpDesiredSource {
         Ok(Self {
             client,
             url: url.into(),
-            token: token.into(),
+            token: token.into_token_provider(),
             plan,
         })
     }
@@ -119,7 +120,7 @@ impl HttpDesiredSource {
             let response = self
                 .client
                 .get(&self.url)
-                .bearer_auth(&self.token)
+                .bearer_auth(self.token.token())
                 .header(reqwest::header::ACCEPT, "application/json")
                 .send()
                 .await;

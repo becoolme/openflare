@@ -270,12 +270,14 @@ mod tests {
                 subrequests: 10,
                 outbound_connections: 4,
             },
+            traffic_split: Vec::new(),
         }
     }
 
     fn tenant(ids: &[&str]) -> TenantDesired {
         TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "team-a".to_string(),
             workers: ids.iter().map(|id| w(id)).collect(),
@@ -346,6 +348,8 @@ mod tests {
             success_retention_ms: None,
             error_retention_ms: None,
             concurrency_limit: None,
+            admission_mode: None,
+            queue_depth_limit: None,
         });
         assert_eq!(
             exclusion_verdict(&t, "wf", &BTreeSet::new()),

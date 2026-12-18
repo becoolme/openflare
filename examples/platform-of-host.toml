@@ -18,6 +18,7 @@ allowLocalDurability = true # RV-R66: dev example, single-copy DO state
 path = "__OF_ROOT__/pods/pod-0/envelope.json"          # written by FileEnvelopePodChannel
 podId = "pod-0"                                         # bound to assignment.podId
 assignmentFile = "__OF_ROOT__/pods/pod-0/assignment.json"
+fenceFile = "__OF_ROOT__/pods/pod-0/fence.json"          # durable revision fence (required in pod mode)
 trustedKeys = [
   { keyId = "__OF_KEY_ID__", publicKey = "__OF_PUBKEY__" },  # rendered at deploy time
 ]
@@ -66,11 +67,30 @@ failWindowMs = 120000
 [limits]
 # maxRssBytes = 268435456
 # maxFds = 1024
+# Kernel-enforced before workerd exec (0 = inherit):
+# rlimitNofile = 4096
+# rlimitNproc = 4096        # per-tenant uid only; inherited in shared-uid mode
+# rlimitFsizeBytes = 4294967296
+# Optional cgroup v2 placement on Linux. The root must already exist,
+# be empty, be dedicated to this of-host instance, and have the needed
+# controllers delegated into it; without that delegation of-host logs a
+# warning and launches tenants with no memory/pids/CPU cgroup caps.
+# [limits.cgroup]
+# enabled = true
+# root = "/sys/fs/cgroup/openflare"
+# memoryMaxBytes = 268435456
+# pidsMax = 256
+# cpuQuotaUs = 100000
+# cpuPeriodUs = 100000
 
 [ingress]
 requestTimeoutMs = 30000
 connectTimeoutMs = 500
 maxBodyBytes = 1048576
+# HTTP/1 request-head read deadline (new and idle keep-alive connections).
+# headerReadTimeoutMs = 30000   # 100..=300000
+# Concurrent ingress TCP connections; over-cap connections close immediately.
+# maxConnections = 4096        # 1..=65536
 # MIG-7: match deploy/k8s — Traefik's X-Forwarded-Proto is honored
 # only from the pod CIDR; every other source fails closed to http.
 forwardedProto = "trusted-proxy-header"

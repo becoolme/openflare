@@ -31,6 +31,7 @@ use crate::spec::{ResourceLimits, TenantLaunchSpec};
 use crate::supervisor::TenantAssembler;
 use of_config::{render_tenant_config, EmbedKind, RuntimeParams, TenantRenderInput, VersionBundle};
 use snapshot_protocol::compute_desired::TenantDesired;
+use snapshot_protocol::traffic_split::traffic_split_origin;
 use std::collections::BTreeMap;
 use std::io;
 use std::path::PathBuf;
@@ -559,6 +560,10 @@ impl TenantAssembler for Assembler {
         Assembler::sync_desired_tenants(self, tenant_ids)
     }
 
+    fn isolation_required(&self) -> bool {
+        self.uid_registry.is_some()
+    }
+
     fn params_fingerprint(&self) -> Result<String, AssembleError> {
         self.fingerprint(None)
     }
@@ -684,12 +689,25 @@ impl Assembler {
             }
         }
 
+        // Traffic splits render one synthetic single-version worker
+        // entry per alternate version. Assembling from the expanded
+        // tenant fetches every referenced bundle and registers every
+        // workerd endpoint the renderer emits.
+        let expanded_tenant = of_config::expand_traffic_split_tenant(tenant);
+        let expanded_tenant = &expanded_tenant;
         let mut spec = match &self.mode {
             #[cfg(feature = "dev-stub")]
-            EmitMode::StubJson => self.assemble_stub(tenant, generation, gen_dir, inputs)?,
-            EmitMode::Capnp { params } => {
-                self.assemble_capnp(tenant, revision, params, generation, gen_dir, inputs)?
+            EmitMode::StubJson => {
+                self.assemble_stub(expanded_tenant, generation, gen_dir, inputs)?
             }
+            EmitMode::Capnp { params } => self.assemble_capnp(
+                expanded_tenant,
+                revision,
+                params,
+                generation,
+                gen_dir,
+                inputs,
+            )?,
         };
         // Spec digest: semantic fingerprint of the tenant fragment +
         // params + FRESH inputs, generation-path independent. `inputs`
@@ -980,7 +998,12 @@ impl Assembler {
         // rotated secret is masked from the next generation on (the hub
         // keeps the previous values too).
         if let (Some(hub), Some(addr)) = (&self.log_hub, &self.wf_delete_addr) {
-            let ids: Vec<String> = tenant.workers.iter().map(|w| w.worker_id.clone()).collect();
+            let ids: Vec<String> = tenant
+                .workers
+                .iter()
+                .filter(|w| traffic_split_origin(tenant, &w.worker_id).is_none())
+                .map(|w| w.worker_id.clone())
+                .collect();
             let values: Vec<String> = inputs
                 .secrets
                 .get(&tenant.tenant_id)
@@ -1501,72 +1524,7 @@ fn validated_transfer_sources(
     Ok(transfer_sources)
 }
 
-/// W1-r4 + issue #452: EVERY DO namespace's storage owner — user
-/// classes AND system-generated workflow Engine namespaces — as one
-/// `storage worker -> class keys` map. This is the single typed
-/// source the whole storage layer keys on: the localDisk class dir,
-/// the placement `PlacementScope`, fencing, snapshots,
-/// `DoStorageView` resolution, storage stats and the stale-sweep
-/// keep-set all consume this map, so no consumer can drift into its
-/// own subset.
-///
-/// Attribution follows the PHYSICAL dir capnp.rs renders:
-/// - a user DO class stores under the worker that declares it in
-///   `durable_object_classes` (a DO *binding*'s `service_worker_id`
-///   names the already-declaring target, never a second owner);
-/// - a workflow Engine stores under its DEFINING worker
-///   (`service_worker_id`, else the declarer) — capnp emits the
-///   engine's `durableObjectStorage` on `do-storage-<defining>` and
-///   the `do-storage-<wid>` disk service iff the worker owns DO
-///   classes or is the defining target of some workflow.
-///
-/// Exactly one owner per ukey: `wf_delete` resolution fails closed
-/// on ambiguity and placement would lease a phantom second dir, so
-/// the declarer of a cross-worker workflow never also claims the
-/// key. A workflow whose defining id is not a worker of this
-/// tenant renders no engine (capnp `wf_targets` never matches it;
-/// desired validation rejects it), so it contributes no key here.
-pub(crate) fn tenant_worker_classes(
-    tenant: &snapshot_protocol::compute_desired::TenantDesired,
-) -> std::collections::BTreeMap<String, Vec<String>> {
-    use std::collections::BTreeSet;
-    let worker_ids: BTreeSet<&str> = tenant
-        .workers
-        .iter()
-        .map(|w| w.worker_id.as_str())
-        .collect();
-    let mut map: std::collections::BTreeMap<String, Vec<String>> = Default::default();
-    for worker in &tenant.workers {
-        for c in &worker.durable_object_classes {
-            map.entry(worker.worker_id.clone())
-                .or_default()
-                .push(c.unique_key.clone());
-        }
-        for wf in &worker.workflows {
-            let defining = workflow_defining_id(worker, wf);
-            if worker_ids.contains(defining) {
-                map.entry(defining.to_string())
-                    .or_default()
-                    .push(wf.unique_key.clone());
-            }
-        }
-    }
-    map
-}
-
-/// W7: the DEFINING (storage-owning) worker of a workflow
-/// declaration — `service_worker_id` target, else the declarer.
-/// Mirrors `wf_defining_id` in of-config's capnp renderer; keep the
-/// two in lockstep (the renderer chooses the `localDisk` service,
-/// this chooses the host-side dir/keep-set).
-pub(crate) fn workflow_defining_id<'a>(
-    worker: &'a snapshot_protocol::compute_desired::WorkerDesired,
-    wf: &'a snapshot_protocol::compute_desired::WorkflowDesired,
-) -> &'a str {
-    wf.service_worker_id
-        .as_deref()
-        .unwrap_or(worker.worker_id.as_str())
-}
+pub(crate) use crate::worker_classes::{tenant_worker_classes, workflow_defining_id};
 
 /// T37b-r2: the `--experimental` argv fragment a generation needs, or
 /// empty — the SAME predicate the assembler applies to

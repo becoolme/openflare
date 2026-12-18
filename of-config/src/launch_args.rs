@@ -149,6 +149,7 @@ mod tests {
     fn tenant(workers: Vec<WorkerDesired>) -> TenantDesired {
         TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "t1".into(),
             workers,
@@ -183,6 +184,7 @@ mod tests {
             streaming_tail_consumers: Vec::new(),
             preview: None,
             quotas: WorkerQuotas::platform_default(),
+            traffic_split: Vec::new(),
         }
     }
 

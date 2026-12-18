@@ -688,11 +688,8 @@ impl ConnectionPool {
             _tenant_slot,
             ..
         } = idle;
-        let ready = match tokio::time::timeout(
-            timeout,
-            pgwire::query(&mut rd, &mut wr, "SELECT 1"),
-        )
-        .await
+        let ready = match tokio::time::timeout(timeout, pgwire::query(&mut rd, &mut wr, "SELECT 1"))
+            .await
         {
             Ok(Ok(ready)) => ready,
             _ => return Err(WireError::Connect),
@@ -1258,14 +1255,16 @@ mod tests {
             "probes ran past the acquire budget: {:?}",
             started.elapsed()
         );
-        assert_eq!(mock.accepted(), 2, "the spent budget never reached a redial");
+        assert_eq!(
+            mock.accepted(),
+            2,
+            "the spent budget never reached a redial"
+        );
     }
 
     #[tokio::test]
     async fn acquire_budget_covers_a_silent_upstream_dial() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
             loop {

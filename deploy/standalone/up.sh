@@ -30,6 +30,11 @@ if [ -n "${COMPOSE_EXTRA:-}" ]; then
   read -r -a EXTRA <<<"$COMPOSE_EXTRA"
   DC+=("${EXTRA[@]}")
 fi
+if [[ "$COMPOSE_FILE ${COMPOSE_EXTRA:-}" == *docker-compose.containers.yml* ]]; then
+  # shellcheck source=./docker-socket-gid.sh
+  . "$HERE/docker-socket-gid.sh"
+  resolve_docker_socket_gid || exit 2
+fi
 
 # `bad_services` prints the services that are unhealthy or exited
 # non-zero. `of-init` exits 0 by design and must not be reported.

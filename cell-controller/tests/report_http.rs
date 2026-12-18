@@ -146,7 +146,7 @@ async fn reporter_pushes_real_http_metrics_and_instances() {
         &[("pod-0".to_string(), pod)],
         &plane,
         "cell-1",
-        "token".into(),
+        "token",
         None,
         std::time::Duration::from_secs(5),
     )
@@ -221,7 +221,7 @@ fn pod_io(base: &str) -> HttpReportIo {
         &[("pod-0".to_string(), base.to_string())],
         "http://127.0.0.1:1",
         "cell-1",
-        "token".into(),
+        "token",
         None,
         std::time::Duration::from_secs(5),
     )

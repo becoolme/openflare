@@ -15,9 +15,9 @@
 //!     path as a wrangler file — no second mapping table;
 //!   * `wrangler.config.ts` / `.js` (Wrangler's own programmatic format) are
 //!     evaluated by an embedded copy of `scripts/load-wrangler-config.mjs`
-//!     in the same restricted Node child process and then normalized by the
-//!     exact same path as a wrangler file. `--config-sandbox=worker` cannot
-//!     evaluate this format yet and rejects it before the Node child is started;
+//!     in the same restricted Node child process (or in the workerd worker
+//!     sandbox when `--config-sandbox=worker` is selected) and then
+//!     normalized by the exact same path as a wrangler file;
 //!   * a wrangler `service` entrypoint is validated and omitted KV/R2/D1
 //!     resource identifiers keep an explicit auto-provisioning marker at the
 //!     WorkerToml conversion boundary (documented).
@@ -29,6 +29,9 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
+
+mod project_cfg_util;
+mod workflows;
 
 use crate::worker_pkg::WorkerToml;
 use crate::LocalError;
@@ -226,16 +229,12 @@ const IGNORED_TOP_LEVEL: &[&str] = &[
     "account_id",
     "workers_dev",
     "send_metrics",
-    "keep_vars",
     "build",
-    "alias",
     "tsconfig",
-    // `preserve_file_names`/`upload_source_maps` are upload-detail
-    // knobs: additional modules keep their project-relative names in
-    // the wire table (deterministic, content-addressed already) and
-    // the bundler emits no sourcemaps — accepted and ignored.
+    // `preserve_file_names` is an upload-detail knob: additional
+    // modules keep their project-relative names in the wire table
+    // (deterministic, content-addressed already) — accepted and ignored.
     "preserve_file_names",
-    "upload_source_maps",
     "cwd",
     "config",
     // MIG-14: wrangler `[placement]` (CF Smart Placement / region
@@ -388,16 +387,29 @@ fn invalid_code(code: &'static str, field: &str, what: &str) -> ProjectConfigErr
     }
 }
 
-/// `wrangler.config.*` is executable configuration. The worker sandbox only
-/// implements the `cloudflare.config.*` evaluation contract today, so this
-/// format must be rejected before the Node evaluator is even resolved.
-fn unsupported_wrangler_programmatic_format(config_file: &str) -> ProjectConfigError {
-    ProjectConfigError {
-        code: "OF_CONFIG_UNSUPPORTED_FORMAT",
-        message: format!(
-            "{config_file} cannot be evaluated in --config-sandbox=worker yet; use --config-sandbox=node or replace it with a static wrangler.toml/json/jsonc"
-        ),
-        field: Some("configFile".into()),
+/// Emit an unmistakable stderr warning before an executable config is
+/// evaluated by the unsandboxed Node child. The child is a restricted
+/// process, not a security boundary: the config still runs with the
+/// invoking user's filesystem and network rights.
+fn warn_node_config_evaluation(config_file: &str) {
+    eprintln!(
+        "of: warning: {config_file} is executable configuration; evaluating it with Node runs project code under the invoking user's privileges, and project code can access files and network. Use --config-sandbox=worker to evaluate it in the workerd sandbox, and never run `of check` or `of deploy` on untrusted projects or pull requests in Node mode."
+    );
+}
+
+/// Which executable config format the worker sandbox driver evaluates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SandboxConfigFormat {
+    Cloudflare,
+    Wrangler,
+}
+
+impl SandboxConfigFormat {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Cloudflare => "cloudflare",
+            Self::Wrangler => "wrangler",
+        }
     }
 }
 
@@ -480,10 +492,10 @@ pub fn load_worker_meta_for_env_preview(
 }
 
 /// [`load_worker_meta_for_env_preview`] with an explicit config-evaluation
-/// sandbox. `Worker` evaluation currently supports only `cloudflare.config.*`;
-/// a programmatic `wrangler.config.*` is rejected before any Node evaluation,
-/// while static wrangler files and `of.toml` are still read rather than
-/// evaluated.
+/// sandbox. Both `cloudflare.config.*` and programmatic `wrangler.config.*`
+/// are evaluated in the selected sandbox; static wrangler files and `of.toml`
+/// are read rather than evaluated, so the sandbox choice does not affect
+/// them.
 pub fn load_worker_meta_for_env_preview_sandbox(
     worker_dir: &Path,
     env_name: Option<&str>,
@@ -527,7 +539,7 @@ pub(crate) fn load_worker_meta_with(
         .copied()
         .find(|c| worker_dir.join(c).exists())
     {
-        let (config, _resolved, _shadowed) = load_cf_project_config_inner(
+        let (config, resolved, _shadowed) = load_cf_project_config_inner(
             worker_dir,
             cf,
             env_name,
@@ -536,14 +548,15 @@ pub(crate) fn load_worker_meta_with(
             local_dev_skipped.as_deref_mut(),
         )
         .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-        let meta = wrangler_config_to_worker_toml(&config)
+        let mut meta = wrangler_config_to_worker_toml(&config)
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+        meta.keep_vars = resolved_keep_vars(&resolved);
         return Ok((meta, MetaSource::CfConfig(cf.to_string())));
     }
 
     for programmatic in WRANGLER_TS_CANDIDATES {
         if worker_dir.join(programmatic).exists() {
-            let (config, _resolved, _shadowed) = load_wrangler_ts_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_ts_project_config_inner(
                 worker_dir,
                 programmatic,
                 env_name,
@@ -551,8 +564,9 @@ pub(crate) fn load_worker_meta_with(
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+            meta.keep_vars = resolved_keep_vars(&resolved);
             return Ok((meta, MetaSource::Wrangler(programmatic.to_string())));
         }
     }
@@ -571,15 +585,16 @@ pub(crate) fn load_worker_meta_with(
             Err(LocalError::NoWorkerConfig(worker_dir.to_path_buf()))
         }
         Some(&file) => {
-            let (config, _resolved, _shadowed) = load_wrangler_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_project_config_inner(
                 worker_dir,
                 None,
                 env_name,
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
+            meta.keep_vars = resolved_keep_vars(&resolved);
             let _ = file;
             Ok((meta, MetaSource::Wrangler(found[0].to_string())))
         }
@@ -1128,6 +1143,7 @@ fn run_cf_config_loader(
     })?;
     let script = cf_config_loader_script()?;
     let node = cf_node_bin()?;
+    warn_node_config_evaluation(config_file);
 
     let mut cmd = std::process::Command::new(&node);
     cmd.arg(&script).arg(&config_path);
@@ -1161,11 +1177,12 @@ fn run_cf_config_loader(
 /// workerd dynamic worker, and returns the same `{raw, dependencies}`
 /// document the Node helper prints; validation and conversion happen in the
 /// helper's trusted process, never inside the dynamic worker.
-fn run_cf_config_sandbox(
+fn run_config_sandbox(
     project_dir: &Path,
     config_file: &str,
     env_name: Option<&str>,
     is_preview: bool,
+    format: SandboxConfigFormat,
 ) -> Result<Value, ProjectConfigError> {
     let config_path = std::fs::canonicalize(project_dir.join(config_file)).map_err(|_| {
         invalid_code(
@@ -1198,6 +1215,9 @@ fn run_cf_config_sandbox(
 
     let mut cmd = std::process::Command::new(&node);
     cmd.arg(&script).arg(&config_path);
+    if format != SandboxConfigFormat::Cloudflare {
+        cmd.arg("--format").arg(format.as_str());
+    }
     if let Some(name) = env_name {
         cmd.arg("--mode").arg(name);
     }
@@ -1410,9 +1430,13 @@ fn load_cf_project_config_inner(
         ConfigSandbox::Node => {
             run_cf_config_loader(project_dir, config_file, env_name, is_preview)?
         }
-        ConfigSandbox::Worker => {
-            run_cf_config_sandbox(project_dir, config_file, env_name, is_preview)?
-        }
+        ConfigSandbox::Worker => run_config_sandbox(
+            project_dir,
+            config_file,
+            env_name,
+            is_preview,
+            SandboxConfigFormat::Cloudflare,
+        )?,
     };
     rebase_cf_main(&mut raw, project_dir, config_file)?;
     let mut resolved = resolve_env(&raw, None, config_file)?;
@@ -1466,11 +1490,11 @@ fn wrangler_config_loader_script() -> Result<PathBuf, ProjectConfigError> {
     })
 }
 
-/// Evaluate a `wrangler.config.ts`/`.js` through the restricted Node child
-/// and normalize the result exactly like a wrangler TOML/JSON file. The
-/// worker-sandbox selection fails closed before the loader helper or Node
-/// binary is resolved; this function is the only programmatic-wrangler
-/// evaluation path.
+/// Evaluate a `wrangler.config.ts`/`.js` in the selected sandbox and
+/// normalize the result exactly like a wrangler TOML/JSON file. Node mode
+/// uses the embedded restricted child loader (with an explicit warning);
+/// worker mode runs the workerd sandbox driver without invoking the Node
+/// config loader.
 fn load_wrangler_ts_project_config_inner(
     project_dir: &Path,
     config_file: &str,
@@ -1478,9 +1502,6 @@ fn load_wrangler_ts_project_config_inner(
     sandbox: ConfigSandbox,
     local_dev_skipped: Option<&mut Vec<String>>,
 ) -> Result<(Value, Value, Vec<String>), ProjectConfigError> {
-    if sandbox == ConfigSandbox::Worker {
-        return Err(unsupported_wrangler_programmatic_format(config_file));
-    }
     if !WRANGLER_TS_CANDIDATES.contains(&config_file) {
         return Err(invalid_code(
             "OF_CONFIG_INVALID",
@@ -1491,45 +1512,58 @@ fn load_wrangler_ts_project_config_inner(
             ),
         ));
     }
-    let config_path = std::fs::canonicalize(project_dir.join(config_file)).map_err(|_| {
-        invalid_code(
-            "OF_CONFIG_NOT_FOUND",
+    let raw = match sandbox {
+        ConfigSandbox::Worker => run_config_sandbox(
+            project_dir,
             config_file,
-            "config file not found in project",
-        )
-    })?;
-    let size = std::fs::metadata(&config_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
-    if size as usize > MAX_CONFIG_BYTES {
-        return Err(invalid_code(
-            "OF_CONFIG_LOADER_FAILED",
-            config_file,
-            &format!("config file exceeds {MAX_CONFIG_BYTES} bytes"),
-        ));
-    }
-    let script = wrangler_config_loader_script()?;
-    let node = cf_node_bin()?;
-    let node_version = ensure_wrangler_node_runtime(&node, project_dir, config_file)?;
-    let mut cmd = std::process::Command::new(&node);
-    if !node_type_stripping_default(node_version) {
-        cmd.arg("--experimental-strip-types");
-    }
-    cmd.arg(&script).arg(&config_path);
-    cmd.current_dir(project_dir);
-    let (status, stdout, stderr, truncated) =
-        run_cf_loader_child(cmd, config_file, cf_config_loader_timeout())?;
-    if truncated {
-        return Err(invalid_code(
-            "OF_CONFIG_LOADER_FAILED",
-            config_file,
-            &format!("loader output exceeds {CF_CONFIG_MAX_STDOUT_BYTES} bytes"),
-        ));
-    }
-    if !status.success() {
-        return Err(cf_loader_status_error(status, &stderr, config_file));
-    }
-    let raw = cf_loader_document(&stdout, config_file)?;
+            None,
+            false,
+            SandboxConfigFormat::Wrangler,
+        )?,
+        ConfigSandbox::Node => {
+            let config_path =
+                std::fs::canonicalize(project_dir.join(config_file)).map_err(|_| {
+                    invalid_code(
+                        "OF_CONFIG_NOT_FOUND",
+                        config_file,
+                        "config file not found in project",
+                    )
+                })?;
+            let size = std::fs::metadata(&config_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if size as usize > MAX_CONFIG_BYTES {
+                return Err(invalid_code(
+                    "OF_CONFIG_LOADER_FAILED",
+                    config_file,
+                    &format!("config file exceeds {MAX_CONFIG_BYTES} bytes"),
+                ));
+            }
+            let script = wrangler_config_loader_script()?;
+            let node = cf_node_bin()?;
+            let node_version = ensure_wrangler_node_runtime(&node, project_dir, config_file)?;
+            warn_node_config_evaluation(config_file);
+            let mut cmd = std::process::Command::new(&node);
+            if !node_type_stripping_default(node_version) {
+                cmd.arg("--experimental-strip-types");
+            }
+            cmd.arg(&script).arg(&config_path);
+            cmd.current_dir(project_dir);
+            let (status, stdout, stderr, truncated) =
+                run_cf_loader_child(cmd, config_file, cf_config_loader_timeout())?;
+            if truncated {
+                return Err(invalid_code(
+                    "OF_CONFIG_LOADER_FAILED",
+                    config_file,
+                    &format!("loader output exceeds {CF_CONFIG_MAX_STDOUT_BYTES} bytes"),
+                ));
+            }
+            if !status.success() {
+                return Err(cf_loader_status_error(status, &stderr, config_file));
+            }
+            cf_loader_document(&stdout, config_file)?
+        }
+    };
     let mut resolved = resolve_env(&raw, env_name, config_file)?;
     match local_dev_skipped {
         Some(skipped) => skipped.extend(skip_local_dev_unsupported(&mut resolved)),
@@ -1833,6 +1867,12 @@ fn req_bool(v: &Value, field: &str) -> Result<bool, ProjectConfigError> {
     v.as_bool()
         .ok_or_else(|| invalid(field, "must be a boolean"))
 }
+fn resolved_keep_vars(resolved: &Value) -> bool {
+    resolved
+        .get("keep_vars")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 fn opt_str<'a>(v: Option<&'a Value>, field: &str) -> Result<Option<&'a str>, ProjectConfigError> {
     match v {
         None | Some(Value::Null) => Ok(None),
@@ -2080,6 +2120,12 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
         match key.as_str() {
             "name" => {
                 out.insert("name".into(), Value::from(req_str(value, "name")?));
+            }
+            "keep_vars" => {
+                // Validated for wrangler compatibility but omitted from the
+                // normalized bundle input; deploy reads the raw resolved
+                // boolean for control-plane `keepVars`.
+                req_bool(value, "keep_vars")?;
             }
             "main" => {
                 // Wrangler accepts `main = "./x.js"` and normalizes the
@@ -3289,10 +3335,10 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             "containers" => {
                 // Strict container subset: registry references must already be
                 // digest-pinned at pack time. Default-policy static sizing is
-                // normalized here; build contexts/vars, max-instance policy,
-                // rollout and mutable operational semantics are meaningful CF
-                // intent but have no truthful runtime implementation yet, so
-                // they fail closed here rather than being silently dropped.
+                // normalized here; build contexts/vars, rollout and mutable
+                // operational semantics are meaningful CF intent but have no
+                // truthful runtime implementation yet, so they fail closed
+                // here rather than being silently dropped.
                 let entries = table_list(value, "containers")?;
                 let mut arr = Vec::new();
                 for (i, e) in entries.iter().enumerate() {
@@ -3797,83 +3843,8 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                 out.insert("assets".into(), Value::Object(assets));
             }
             "workflows" => {
-                // W1: `[[workflows]]` → `workflows` normalized entries.
-                // Allowed keys per entry: name/binding/class_name/
-                // script_name/limits{steps}; anything else fails closed
-                // (same policy as durable_objects/migrations).
-                let arr = value
-                    .as_array()
-                    .ok_or_else(|| invalid("workflows", "must be an array of tables"))?;
-                let mut out_arr = Vec::with_capacity(arr.len());
-                for (i, e) in arr.iter().enumerate() {
-                    let e = e
-                        .as_object()
-                        .ok_or_else(|| invalid(&format!("workflows[{i}]"), "must be a table"))?;
-                    for k in e.keys() {
-                        match k.as_str() {
-                            "name" | "binding" | "class_name" | "script_name" | "limits" => {}
-                            _ => return Err(unsupported(&format!("workflows[{i}].{k}"), None)),
-                        }
-                    }
-                    let mut w = Map::new();
-                    w.insert(
-                        "name".into(),
-                        Value::from(req_str(
-                            e.get("name").unwrap_or(&Value::Null),
-                            &format!("workflows[{i}].name"),
-                        )?),
-                    );
-                    w.insert(
-                        "binding".into(),
-                        Value::from(req_str(
-                            e.get("binding").unwrap_or(&Value::Null),
-                            &format!("workflows[{i}].binding"),
-                        )?),
-                    );
-                    w.insert(
-                        "className".into(),
-                        Value::from(req_str(
-                            e.get("class_name").unwrap_or(&Value::Null),
-                            &format!("workflows[{i}].class_name"),
-                        )?),
-                    );
-                    if let Some(sn) =
-                        opt_str(e.get("script_name"), &format!("workflows[{i}].script_name"))?
-                    {
-                        w.insert("scriptName".into(), Value::from(sn));
-                    }
-                    if let Some(lim) = e.get("limits") {
-                        let lim = lim.as_object().ok_or_else(|| {
-                            invalid(&format!("workflows[{i}].limits"), "must be a table")
-                        })?;
-                        for k in lim.keys() {
-                            if k.as_str() != "steps" {
-                                return Err(unsupported(
-                                    &format!("workflows[{i}].limits.{k}"),
-                                    None,
-                                ));
-                            }
-                        }
-                        if let Some(steps) = lim.get("steps") {
-                            let steps = steps.as_i64().ok_or_else(|| {
-                                invalid(
-                                    &format!("workflows[{i}].limits.steps"),
-                                    "must be a positive integer",
-                                )
-                            })?;
-                            if steps <= 0 || steps > 100_000 {
-                                return Err(invalid(
-                                    &format!("workflows[{i}].limits.steps"),
-                                    "must be in 1..=100000",
-                                ));
-                            }
-                            w.insert("limitsSteps".into(), Value::from(steps));
-                        }
-                    }
-                    out_arr.push(Value::Object(w));
-                }
-                if !out_arr.is_empty() {
-                    out.insert("workflows".into(), Value::Array(out_arr));
+                if let Some(normalized) = workflows::normalize(value)? {
+                    out.insert("workflows".into(), normalized);
                 }
             }
             "tail_consumers" => {
@@ -3943,6 +3914,15 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             "minify" => {
                 bundle.insert("minify".into(), Value::Bool(req_bool(value, "minify")?));
             }
+            // Client-side upload policy, not a bundler transform knob:
+            // false omits the generated map from control-plane version
+            // uploads; absent/true keeps the default upload behavior.
+            "upload_source_maps" => {
+                out.insert(
+                    "uploadSourceMaps".into(),
+                    Value::Bool(req_bool(value, "upload_source_maps")?),
+                );
+            }
             "keep_names" => {
                 bundle.insert(
                     "keepNames".into(),
@@ -4003,6 +3983,7 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     "internal error — resolve environments before normalize",
                 ))
             }
+            "alias" => crate::worker_pkg::bundle_files::apply_alias(obj, &mut bundle)?,
             _ => {
                 if !IGNORED_TOP_LEVEL.contains(&key.as_str()) {
                     return Err(unsupported(key, None));
@@ -4119,10 +4100,10 @@ fn normalize_limits(value: &Value) -> Result<Value, ProjectConfigError> {
 /// wins); `host` registers an extra hostname for the session and must
 /// satisfy the same hostname rule a desired-state route does, so a
 /// bad value fails here instead of at publish. Keys that declare dev
-/// behavior the standalone does not implement — `upstream_protocol`,
-/// `inspector_*`, `remote`/`experimental_remote`, `enable_containers`,
-/// `container_engine`, `generate_types` — fail closed; `local_protocol`
-/// is a no-op only when `http` (the sole mode of dev serves).
+/// behavior the standalone does not implement — non-http `upstream_protocol`,
+/// `inspector_*` and `remote`/`experimental_remote` — fail closed.
+/// `enable_containers`, `container_engine` and `generate_types` are accepted
+/// as no-ops; `local_protocol` is a no-op only when `http` (the sole dev mode).
 pub(crate) fn parse_dev_table(
     value: &Value,
 ) -> Result<crate::worker_pkg::DevToml, ProjectConfigError> {
@@ -4184,11 +4165,10 @@ pub(crate) fn parse_dev_table(
             }
             // Machine-generated defaults rather than divergent intent:
             // the vite plugin emits `enable_containers`/`generate_types`
-            // boilerplate into every build's `dev` table. Neither has
-            // runtime effect here — containers fail closed at their own
-            // declaration site, typegen is an editor side effect — so
-            // accept and drop them. `container_engine` likewise only
-            // matters once containers exist.
+            // boilerplate into every build's `dev` table. Neither selects
+            // behavior here: `of dev` never wires the container data plane,
+            // typegen is an editor side effect, and there is no
+            // container-engine choice.
             "enable_containers" | "container_engine" | "generate_types" => {}
             "upstream_protocol" => {
                 let s = v
@@ -4295,7 +4275,7 @@ pub(crate) fn normalize_base_path(v: &Value, field: &str) -> Result<String, Proj
         return Err(invalid(field, "must not be empty"));
     }
     // `//host` or `scheme:` — a URL, not a pathname.
-    if raw.starts_with("//") || is_url_scheme(raw) {
+    if raw.starts_with("//") || project_cfg_util::is_url_scheme(raw) {
         return Err(invalid(field, "must be a pathname, not a URL"));
     }
     if raw.contains('\\') {
@@ -4841,24 +4821,6 @@ pub fn discover_d1_migration_files(
     Ok(out)
 }
 
-/// `/^[a-zA-Z][a-zA-Z\d+.-]*:/` — an absolute-URL scheme prefix.
-fn is_url_scheme(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() => {}
-        _ => return false,
-    }
-    for c in chars {
-        if c == ':' {
-            return true;
-        }
-        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
-            return false;
-        }
-    }
-    false
-}
-
 /// File selection + parse + env-resolve + normalize — the wrangler path.
 /// Returns (normalized config, resolved raw object, shadowed files).
 pub fn load_wrangler_project_config(
@@ -4944,17 +4906,29 @@ fn load_wrangler_project_config_inner(
 fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectConfigError> {
     let obj = config.as_object().unwrap();
     let mut wire = Map::new();
-    if let Some(v) = obj.get("name") {
-        wire.insert("name".into(), v.clone());
+    // Verbatim scalar/array sections whose normalized key is already the
+    // wire key — including `uploadSourceMaps`, the client-side upload
+    // policy honored by control-plane deploy rather than the bundle.
+    for key in [
+        "name",
+        "compatibilityDate",
+        "compatibilityFlags",
+        "uploadSourceMaps",
+        "queueConsumers",
+        "streamingTailConsumers",
+        "durableObjectBindings",
+        "durableObjectMigrations",
+        "containers",
+        "workflows",
+        "tailConsumers",
+        "observability",
+    ] {
+        if let Some(v) = obj.get(key) {
+            wire.insert(key.into(), v.clone());
+        }
     }
     if let Some(v) = obj.get("main") {
         wire.insert("mainModule".into(), v.clone());
-    }
-    if let Some(v) = obj.get("compatibilityDate") {
-        wire.insert("compatibilityDate".into(), v.clone());
-    }
-    if let Some(v) = obj.get("compatibilityFlags") {
-        wire.insert("compatibilityFlags".into(), v.clone());
     }
     // Per-worker quotas: the wrangler `[limits]` block was normalized
     // into the internal `quotas` shape (all four dimensions, defaults
@@ -5054,31 +5028,6 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
             .collect();
         wire.insert("crons".into(), Value::Array(arr));
     }
-    if let Some(v) = obj.get("queueConsumers") {
-        wire.insert("queueConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("streamingTailConsumers") {
-        wire.insert("streamingTailConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("durableObjectBindings") {
-        wire.insert("durableObjectBindings".into(), v.clone());
-    }
-    if let Some(v) = obj.get("durableObjectMigrations") {
-        wire.insert("durableObjectMigrations".into(), v.clone());
-    }
-    if let Some(v) = obj.get("containers") {
-        wire.insert("containers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("workflows") {
-        wire.insert("workflows".into(), v.clone());
-    }
-    if let Some(v) = obj.get("tailConsumers") {
-        wire.insert("tailConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("observability") {
-        wire.insert("observability".into(), v.clone());
-    }
-
     // W1-r1: STRUCTURAL anti-drop — every normalized top-level key
     // must reach the wire (or be an explicitly documented
     // non-carrying key). Anything else means the projection forgot a
@@ -5089,6 +5038,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         "main",
         "compatibilityDate",
         "compatibilityFlags",
+        "uploadSourceMaps",
         "vars",
         "assets",
         "hostnames",
@@ -5480,6 +5430,14 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
 mod tests {
     use super::*;
     use std::fs;
+
+    mod write_executable {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-support/write_executable.rs"
+        ));
+    }
+    use write_executable::write_executable_script;
 
     #[test]
     fn config_sandbox_defaults_to_node_and_parses_cli_values() {
@@ -6445,7 +6403,6 @@ console.log("after the payload");
 
     #[cfg(unix)]
     fn fake_node_project(version: &str) -> (tempfile::TempDir, EnvVarGuard, EnvVarGuard) {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("src.js"), "export default {}").unwrap();
         fs::write(
@@ -6454,16 +6411,13 @@ console.log("after the payload");
         )
         .unwrap();
         let node = dir.path().join("fake-node");
-        fs::write(
+        write_executable_script(
             &node,
-            format!(
+            &format!(
                 "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo {version}\n  exit 0\nfi\nprintf '%s\\n' \"$@\" > node-args\nprintf '%s\\n' '{{\"raw\":{{\"name\":\"fake\",\"main\":\"src.js\",\"compatibility_date\":\"2025-01-01\",\"no_bundle\":true}}}}'\n"
             ),
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&node).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&node, perms).unwrap();
+            0o755,
+        );
         let loader_guard = EnvVarGuard::remove(WRANGLER_CONFIG_LOADER_ENV);
         let guard = EnvVarGuard::set(CF_NODE_ENV, node.to_str().unwrap());
         (dir, loader_guard, guard)
@@ -6519,7 +6473,6 @@ console.log("after the payload");
     #[cfg(unix)]
     #[test]
     fn wrangler_config_node_probe_uses_the_project_working_directory() {
-        use std::os::unix::fs::PermissionsExt;
         let _lock = cf_env_lock();
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("src.js"), "export default {}").unwrap();
@@ -6532,7 +6485,7 @@ export default cfg;
         )
         .unwrap();
         let node = dir.path().join("cwd-shim-node");
-        fs::write(
+        write_executable_script(
             &node,
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then
@@ -6545,11 +6498,8 @@ if [ "$1" = "--version" ]; then
 fi
 printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"2025-01-01","no_bundle":true}}'
 "#,
-        )
-        .unwrap();
-        let mut perms = fs::metadata(&node).unwrap().permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&node, perms).unwrap();
+            0o755,
+        );
         let _loader = EnvVarGuard::remove(WRANGLER_CONFIG_LOADER_ENV);
         let _node = EnvVarGuard::set(CF_NODE_ENV, node.to_str().unwrap());
 
@@ -6643,35 +6593,6 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
         let (meta, src) = load_worker_meta(dir.path()).unwrap();
         assert_eq!(src, MetaSource::Wrangler("wrangler.config.js".into()));
         assert_eq!(meta.name, "fn-worker");
-    }
-
-    #[test]
-    fn wrangler_programmatic_config_is_rejected_before_node_in_worker_sandbox() {
-        let _lock = cf_env_lock();
-        for file in ["wrangler.config.ts", "wrangler.config.js"] {
-            let dir = tempfile::tempdir().unwrap();
-            fs::write(dir.path().join("src.js"), "export default {}\n").unwrap();
-            fs::write(
-                dir.path().join(file),
-                "export default { name: \"w\", main: \"./src.js\", compatibility_date: \"2025-01-01\" };\n",
-            )
-            .unwrap();
-            let missing_loader = dir.path().join("missing-loader.mjs");
-            let _guard =
-                EnvVarGuard::set(WRANGLER_CONFIG_LOADER_ENV, missing_loader.to_str().unwrap());
-
-            let err = load_worker_meta_for_env_preview_sandbox(
-                dir.path(),
-                None,
-                false,
-                ConfigSandbox::Worker,
-            )
-            .expect_err("worker sandbox must reject this executable format before Node");
-            let msg = format!("{err}");
-            assert!(msg.contains("OF_CONFIG_UNSUPPORTED_FORMAT"), "{msg}");
-            assert!(msg.contains(file), "{msg}");
-            assert!(msg.contains("--config-sandbox=node"), "{msg}");
-        }
     }
 
     #[test]
@@ -7912,9 +7833,9 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
         }
 
         // Machine-generated vite-plugin defaults are accepted and
-        // dropped: they carry no runtime effect here (containers fail
-        // at their own declaration site; typegen is an editor side
-        // effect; `upstream_protocol = "http"` is the sole serve mode).
+        // dropped: they select no behavior here (`of dev` never wires the
+        // container data plane; typegen is an editor side effect;
+        // `upstream_protocol = "http"` is the sole serve mode).
         for input in [
             serde_json::json!({"generate_types": false}),
             serde_json::json!({"enable_containers": true}),

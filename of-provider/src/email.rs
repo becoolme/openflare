@@ -635,6 +635,7 @@ impl ResendBackend {
     pub fn new(endpoint: String, api_key: String, timeout: Duration) -> Result<Self, EmailError> {
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| EmailError::unavailable(format!("resend client: {e}")))?;
         Ok(Self {
@@ -723,6 +724,12 @@ impl EmailBackend for ResendBackend {
             .await
             .map_err(|e| EmailError::unavailable(format!("resend unreachable: {e}")))?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(EmailError::code(
+                "E_DELIVERY_FAILED",
+                "resend upstream returned a redirect",
+            ));
+        }
         let bytes = read_response_capped(resp, EMAIL_MAX_RESPONSE_BYTES).await;
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         if status.is_success() {
@@ -764,6 +771,7 @@ impl CfEmailBackend {
     pub fn new(endpoint: String, api_token: String, timeout: Duration) -> Result<Self, EmailError> {
         let client = reqwest::Client::builder()
             .timeout(timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| EmailError::unavailable(format!("cf client: {e}")))?;
         Ok(Self {
@@ -839,6 +847,12 @@ impl EmailBackend for CfEmailBackend {
             .await
             .map_err(|e| EmailError::unavailable(format!("cf email unreachable: {e}")))?;
         let status = resp.status();
+        if status.is_redirection() {
+            return Err(EmailError::code(
+                "E_DELIVERY_FAILED",
+                "cloudflare email upstream returned a redirect",
+            ));
+        }
         let bytes = read_response_capped(resp, EMAIL_MAX_RESPONSE_BYTES).await;
         let v: serde_json::Value = serde_json::from_slice(&bytes).unwrap_or_default();
         if status.is_success() {
@@ -1111,6 +1125,80 @@ mod tests {
         assert!(adapter_from_config(&cfg(600_001)).is_err());
         assert!(adapter_from_config(&cfg(1)).is_ok());
         assert!(adapter_from_config(&cfg(600_000)).is_ok());
+    }
+
+    type HitCounter = std::sync::Arc<std::sync::atomic::AtomicUsize>;
+
+    async fn spawn_http_upstream(redirect_location: Option<String>) -> (String, HitCounter) {
+        use axum::http::{header::LOCATION, StatusCode};
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let hits: HitCounter = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            let counter = counter.clone();
+            let redirect_location = redirect_location.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                if let Some(location) = redirect_location {
+                    (StatusCode::FOUND, [(LOCATION, location)], "").into_response()
+                } else {
+                    (StatusCode::OK, "{}").into_response()
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    async fn redirecting_upstream() -> (String, HitCounter, HitCounter) {
+        let (target, target_hits) = spawn_http_upstream(None).await;
+        let (redirector, redirector_hits) = spawn_http_upstream(Some(target)).await;
+        (redirector, redirector_hits, target_hits)
+    }
+
+    async fn assert_redirect_rejected(build_backend: impl FnOnce(String) -> Box<dyn EmailBackend>) {
+        use std::sync::atomic::Ordering;
+
+        let (endpoint, redirector_hits, target_hits) = redirecting_upstream().await;
+        let backend = build_backend(endpoint);
+        let err = backend
+            .send(&valid_message())
+            .await
+            .expect_err("a redirecting upstream must not be treated as delivered");
+        assert_eq!(err.code, "E_DELIVERY_FAILED");
+        assert!(!err.retryable);
+        assert_eq!(redirector_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+    }
+
+    fn valid_message() -> NormalizedEmail {
+        validate(&base()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn resend_rejects_an_upstream_redirect_without_following_it() {
+        assert_redirect_rejected(|endpoint| {
+            Box::new(
+                ResendBackend::new(endpoint, "test-key".into(), Duration::from_secs(5)).unwrap(),
+            )
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cf_email_rejects_an_upstream_redirect_without_following_it() {
+        assert_redirect_rejected(|endpoint| {
+            Box::new(
+                CfEmailBackend::new(endpoint, "test-token".into(), Duration::from_secs(5)).unwrap(),
+            )
+        })
+        .await;
     }
 
     #[test]

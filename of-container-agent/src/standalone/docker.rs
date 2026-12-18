@@ -206,12 +206,7 @@ pub trait DockerApi: Send {
     /// entries at or after `since_ns` (unix nanoseconds). `id` may be a name
     /// or a Docker id; using the id pins the read to one created container
     /// across a name reuse race. `Ok(None)` = no such container.
-    async fn logs(
-        &mut self,
-        id: &str,
-        since_ns: u64,
-        tail: usize,
-    ) -> io::Result<Option<Vec<u8>>> {
+    async fn logs(&mut self, id: &str, since_ns: u64, tail: usize) -> io::Result<Option<Vec<u8>>> {
         let _ = (id, since_ns, tail);
         Ok(Some(Vec::new()))
     }
@@ -587,12 +582,7 @@ impl DockerApi for RealDocker {
         self.control.stop_container(name, grace.as_secs()).await
     }
 
-    async fn logs(
-        &mut self,
-        id: &str,
-        since_ns: u64,
-        tail: usize,
-    ) -> io::Result<Option<Vec<u8>>> {
+    async fn logs(&mut self, id: &str, since_ns: u64, tail: usize) -> io::Result<Option<Vec<u8>>> {
         let path = format!(
             "/containers/{}/logs?stdout=1&stderr=1&timestamps=1&since={}.{:09}&tail={tail}",
             enc(id),

@@ -627,11 +627,32 @@ because unauthenticated local development and the initial compatibility proof
 must remain distinguishable from a hardened deployment.
 
 When enabled, the agent interprets the request head and bounded
-`/containers/create` JSON body. Request heads are also classified for network
-and shared-image-store mutation denial before any byte reaches upstream. All
-other bytes, responses, upgrade streams, trailing input, and non-create request
-bodies remain opaque forwarded bytes. The implementation deliberately does not
-become a general HTTP proxy:
+`/containers/create` JSON body. Every request target is validated and matched
+against an explicit allowlist before any byte reaches upstream. Responses,
+upgrade streams, trailing input, and non-create request bodies of allowed
+requests remain opaque forwarded bytes. The implementation deliberately does
+not become a general HTTP proxy:
+
+- the request target must be origin-form (`/...`): absolute-form targets,
+  backslashes, control or non-ASCII bytes, empty segments (`//`), `.`/`..`
+  segments, malformed percent escapes, and escapes that decode to `/`, `\`,
+  `%`, `.`, or a control/non-ASCII byte are rejected with 400. Routing then
+  uses the once-decoded segments, which is exactly what Docker dispatches on;
+- only these calls are forwarded, with or without a `/vX.Y` prefix, and
+  everything else is answered 403 without contacting Docker:
+  `GET /_ping`, `GET /version`, `GET /networks/bridge` (rewritten to the
+  tenant network when one is configured), `POST /containers/create?name=<n>`,
+  and on a container `<n>`: `GET .../json`, `POST .../start`, `.../stop`,
+  `.../kill`, `.../wait`, `PUT .../archive` (CA injection for HTTPS egress),
+  and `DELETE /containers/<n>`;
+- `<n>` must be a valid Docker object name of this agent's workerd session
+  (`workerd-<session>-...`, including its `-proxy` sidecar). The session comes
+  from the supervisor (`--policy-session-id` on the standalone CLI); without
+  one no container is addressable. Unnamed creates and repeated `name`
+  parameters are refused, so every forwarded container call names an object
+  the session owns. exec, attach, logs, archive reads, volumes, images,
+  networks other than the bridge probe, commit, and all daemon-wide endpoints
+  are outside the tenant API;
 
 - fixed-length and chunked create bodies are bounded (default 1 MiB decoded);
 - conflicting or duplicate body-framing headers fail closed;
@@ -639,12 +660,9 @@ become a general HTTP proxy:
   original wire framing byte-for-byte;
 - policy rejections return a JSON Docker-style error with status 403 and are
   logged by reason without logging tenant request bodies;
-- tenant-initiated image mutation is outside the tenant API: image pull/import,
-  load, build, commit, tag, push, delete, and prune endpoints are rejected
-  before upstream because images are node-local shared state prepared only by
-  the supervisor. Endpoint classification strips an optional API-version prefix
-  and percent-decodes each structural segment once, matching the Docker
-  server's decoded routing surface rather than raw-byte aliases;
+- images are node-local shared state prepared only by the supervisor, so no
+  image endpoint (pull/import, load, build, commit, tag, push, delete, prune)
+  is on the allowlist;
 - malformed or oversized framing fails the connection rather than falling back
   to uninspected forwarding.
 
@@ -659,6 +677,10 @@ The enforced create policy is fail closed:
   `IpcMode`, `UTSMode`, `CgroupnsMode`), host network mode, tenant-controlled
   `CapAdd`, `SecurityOpt`, devices, host port bindings, and host path bind
   mounts are rejected;
+- non-empty `HostConfig.MaskedPaths`, `ReadonlyPaths`, `CgroupParent`,
+  `DeviceCgroupRules`, and `StorageOpt` are rejected (empty values are
+  stripped), and a top-level `NetworkingConfig` is accepted only when absent,
+  null, `{}`, or carrying an empty `EndpointsConfig`;
 - case-insensitive duplicate JSON keys are rejected because Docker's Go JSON
   decoder does not treat differently-cased keys as distinct safe fields;
 - `NetworkMode=container:<target>` is accepted only when `<target>` is the
@@ -676,9 +698,9 @@ is the canonical `<name>-proxy` sidecar, the host config has workerd's
 bridge/publish-all-ports sidecar shape, and the image digest is explicitly
 configured as a platform-owned sidecar digest. A tenant image digest that
 mimics the shape is rejected, and a platform sidecar image may not be adopted
-as a named application container. Unnamed snapshot/copy helpers may still use
-the platform image because workerd relies on that compatibility shape and does
-not grant them NET_ADMIN.
+as a named application container. (The create policy itself still accepts
+unnamed snapshot/copy helper bodies with the platform image without NET_ADMIN,
+but the transport no longer forwards unnamed creates.)
 
 This is still not a cryptographic operation identity inside Docker HTTP: the
 deployment must ensure tenant code cannot open the per-tenant socket outside
@@ -1134,8 +1156,12 @@ networking, the ingress and the three unauthenticated metrics listeners bind
 loopback by default (`OF_BIND` and `OF_METRICS_BIND` opt in to broader binds);
 the optional monitoring profile needs such an explicit metrics bind and a
 host-facing scrape target because its bridge containers cannot reach host
-loopback. The overlay defaults to `runc`
-because local Docker Desktop/Orbstack lacks runsc; that is an explicit development
+loopback. The overlay requires `OF_DOCKER_SOCKET_GID` to be the gid that can
+access `/var/run/docker.sock` inside the agent container and fails fast when it
+is unset; `up.sh` and the containers e2e scripts derive it from the socket
+(`stat -Lc %g` on Linux; `0` on Docker Desktop/Orbstack, where the mounted
+socket is root:root). The overlay defaults to `runc` because local Docker
+Desktop/Orbstack lacks runsc; that is an explicit development
 exception guarded by `--allow-runc-dev`, not the production isolation posture. Secret rotation remains the
 already implemented content-rekey mechanism: replacing a valid secret file causes
 the supervisor to restart that tenant agent. No independent control-plane
@@ -1208,6 +1234,15 @@ invalid state file disables image preparation entirely rather than forgetting
 recorded authority.
 
 ## Changelog
+- 2026-12-16: tighten the policy proxy to an explicit allowlist. Request
+  targets must be canonical origin-form paths (400 otherwise), only the Docker
+  calls workerd's container client makes are forwarded, and every
+  per-container call and named create must address a container of the
+  agent's own workerd session (403 otherwise, without contacting Docker). This
+  replaces the network and image-mutation denylist. The create policy also
+  rejects non-empty `NetworkingConfig`, `MaskedPaths`, `ReadonlyPaths`,
+  `CgroupParent`, `DeviceCgroupRules`, and `StorageOpt`. The standalone CLI
+  gains `--policy-session-id`.
 - 2026-12-13: scope host-only registry credentials to their owning tenant.
   The distribution artifact carries `tenantId` as ownership evidence, of-host
   authorizes signed image credential use only for that tenant, and the

@@ -17,6 +17,8 @@
 //!   as the full fail-closed entry point.
 //! - [`error`]: [`SnapshotError`](error::SnapshotError), a typed enum whose
 //!   stable `code()` strings never carry key material.
+//! - [`fence`]: durable revision-fence persistence shared by every
+//!   snapshot verifier.
 //!
 //! Design doc: `doc/platform/workers-runtime-snapshot-protocol.md`.
 //! Golden-vector equivalence with the gateway is asserted in tests using
@@ -25,13 +27,18 @@
 pub mod compute_desired;
 pub mod envelope;
 pub mod error;
+pub mod fence;
 #[cfg(test)]
 mod golden_fixture;
+mod names;
 pub mod preview_token;
 mod strict;
+pub mod traffic_split;
 
 pub use envelope::{
     compute_envelope_digest, sign, verify, ExpectedScope, RevisionGuard, SignParams,
     SignedSnapshot, SigningKey, TrustedKey, Verified,
 };
 pub use error::SnapshotError;
+
+pub mod edge;

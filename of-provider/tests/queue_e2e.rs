@@ -43,7 +43,9 @@ impl Drop for ScratchDir {
 
 fn scratch_dir(tag: &str) -> ScratchDir {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../target/tmp")
+        .parent()
+        .expect("crate dir has a workspace parent")
+        .join("target/tmp")
         .join(format!("queue-e2e-{tag}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     ScratchDir(dir)

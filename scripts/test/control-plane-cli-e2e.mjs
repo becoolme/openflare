@@ -1466,6 +1466,8 @@ const server = http.createServer((req, res) => {
             binding: b.binding ?? b.name,
             unique_key: createHash('sha256').update(`${workerId}:workflow:${b.name}`).digest('hex'),
             limits_steps: b.limitsSteps ?? null,
+            admission_mode: b.admissionMode ?? null,
+            queue_depth_limit: b.queueDepthLimit ?? null,
             service_worker_id: b.scriptName && b.scriptName !== w.name ? wid(w.team, b.scriptName) : null,
             success_retention_ms: null,
             error_retention_ms: null,
@@ -1702,7 +1704,7 @@ try {
   }
   mkdirSync(join(tmp, 'wf'))
   writeFileSync(join(tmp, 'wf', 'main.js'), 'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport class OrderFlow extends WorkflowEntrypoint { async run() {} }\nexport default { async fetch() { return new Response("ok") } }\n')
-  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nlimitsSteps=10\n')
+  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nlimitsSteps=10\nadmissionMode="queue"\nqueueDepthLimit=250\n')
   mkdirSync(join(tmp, 'wf-bad'))
   writeFileSync(join(tmp, 'wf-bad', 'main.js'), 'export class OrderFlow { async run() {} }\nexport default {}\n')
   writeFileSync(join(tmp, 'wf-bad', 'of.toml'), 'name="wf-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
@@ -1756,6 +1758,26 @@ new_sqlite_classes=["Counter"]
 [[migrations]]
 tag="v2"
 new_classes=["KvCounter"]
+`)
+  mkdirSync(join(tmp, 'containersw'))
+  writeFileSync(join(tmp, 'containersw', 'main.js'), `export class ContainerActor {}
+export default {}
+`)
+  writeFileSync(join(tmp, 'containersw', 'wrangler.toml'), `name="containers-worker"
+main="main.js"
+compatibility_date="2026-04-01"
+no_bundle=true
+
+[durable_objects]
+bindings=[{name="CONTAINER_ACTOR",class_name="ContainerActor"}]
+
+[[migrations]]
+tag="v1"
+new_sqlite_classes=["ContainerActor"]
+
+[[containers]]
+class_name="ContainerActor"
+image="nginx@sha256:${'a'.repeat(64)}"
 `)
   mkdirSync(join(tmp, 'assetsw'))
   mkdirSync(join(tmp, 'assetsw', 'public'))
@@ -2132,6 +2154,11 @@ new_classes=["KvCounter"]
   const deployBodiesBeforeBadTag = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', '--tag', 'x'.repeat(129), join(tmp, 'w')]), /--tag must be at most 128 UTF-16 code units/)
   assert.equal(deployBodies.length, deployBodiesBeforeBadTag)
+  const requestsBeforeContainerDeploy = requests.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'containersw')]), /does not support worker container declarations/)
+  assert.match(await runErr(['deploy', '--profile', 'e2e', '--dry-run', join(tmp, 'containersw')]), /does not support worker container declarations/)
+  assert.equal(requests.length, requestsBeforeContainerDeploy)
+  assert.equal(workers.has('e2e:containers-worker'), false)
   const rb = JSON.parse(await run(['rollback', '--profile', 'e2e', '--worker', 'e2e', release7.versionId]))
   assert.equal(rb.activated, true)
   await run(['hostnames', 'add', '--profile', 'e2e', '--worker', 'e2e', 'e2e.example.com'])
@@ -2187,7 +2214,7 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', '--namespace', 'cache', '--expiration', '9999999999', '--expiration-ttl', '60', '--profile', 'e2e']), /either --expiration or --expiration-ttl/)
   assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', '--namespace', 'cache', '--metadata', '[]', '--profile', 'e2e']), /--metadata must be a JSON object/)
   assert.match(await runErr(['kv', 'key', 'get', '.', '--namespace', 'cache', '--profile', 'e2e']), /kv key must be non-empty/)
-  assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', 'extra', '--namespace', 'cache', '--profile', 'e2e']), /usage: of kv key list\|get\|put\|delete/)
+  assert.match(await runErr(['kv', 'key', 'put', 'alpha', 'x', 'extra', '--namespace', 'cache', '--profile', 'e2e']), /unexpected argument 'extra' for `of kv key put`/)
   assert.equal(kvOps.size, opsBeforeValidation)
   const bulkPutInput = JSON.stringify([
     { key: 'bulk-a', value: 'value-a', expiration_ttl: 60, base64: false, metadata: { batch: 'one' } },
@@ -2224,13 +2251,13 @@ new_classes=["KvCounter"]
   // Malformed and irrelevant options fail before any op is submitted. The
   // legacy generic parser used to ignore every one of these silently.
   const opsBeforeArgValidation = kvOps.size
-  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--namespaec-id', 'x', '--profile', 'e2e']), /unknown kv option/)
-  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--expiration', '9999999999', '--profile', 'e2e']), /--expiration is not valid/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--namespaec-id', 'x', '--profile', 'e2e']), /unknown option '--namespaec-id' for `of kv key get`/)
+  assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--expiration', '9999999999', '--profile', 'e2e']), /unknown option '--expiration' for `of kv key get`/)
   assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', 'cache', '--namespace', 'cache', '--profile', 'e2e']), /duplicate --namespace/)
   assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace', '--profile', 'e2e']), /--namespace requires a value/)
   assert.match(await runErr(['kv', 'key', 'get', 'alpha', '--namespace-id', 'cache', '--profile', 'e2e']), /26-character lowercase id/)
-  assert.match(await runErr(['kv', 'namespace', 'create', 'cache', 'extra', '--profile', 'e2e']), /usage: of kv namespace/)
-  assert.match(await runErr(['kv', 'namespace', 'list', 'extra', '--profile', 'e2e']), /usage: of kv namespace/)
+  assert.match(await runErr(['kv', 'namespace', 'create', 'cache', 'extra', '--profile', 'e2e']), /unexpected argument 'extra' for `of kv namespace create`/)
+  assert.match(await runErr(['kv', 'namespace', 'list', 'extra', '--profile', 'e2e']), /unexpected argument 'extra' for `of kv namespace list`/)
   assert.equal(kvOps.size, opsBeforeArgValidation)
 
   // Post-openflare-control#216 scoped keys are kind-aware end to end:
@@ -2334,13 +2361,13 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['r2', 'object', 'get', 'hello.txt', '--profile', 'e2e']), /require --bucket/)
   assert.match(await runErr(['r2', 'object', 'get', 'a/../b', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /path segments/)
   assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', '--bucket', 'e2e-bucket', '--metadata', '{"n":1}', '--profile', 'e2e']), /--metadata values must be strings/)
-  assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', 'extra', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /usage: of r2 object/)
-  assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', '--bucket', 'e2e-bucket', '--output', 'out', '--profile', 'e2e']), /--output is not valid for of r2 object put/)
-  assert.match(await runErr(['r2', 'object', 'get', 'x', '--bucket', 'e2e-bucket', '--buckt', 'typo', '--profile', 'e2e']), /unknown r2 option/)
+  assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', 'extra', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /unexpected argument 'extra' for `of r2 object put`/)
+  assert.match(await runErr(['r2', 'object', 'put', 'x', 'x', '--bucket', 'e2e-bucket', '--output', 'out', '--profile', 'e2e']), /unknown option '--output' for `of r2 object put`/)
+  assert.match(await runErr(['r2', 'object', 'get', 'x', '--bucket', 'e2e-bucket', '--buckt', 'typo', '--profile', 'e2e']), /unknown option '--buckt' for `of r2 object get`/)
   assert.match(await runErr(['r2', 'object', 'get', 'x', '--bucket', 'e2e-bucket', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /duplicate --bucket/)
   assert.match(await runErr(['r2', 'object', 'delete', 'x', 'x', '--bucket', 'e2e-bucket', '--profile', 'e2e']), /duplicate r2 object key/)
   assert.match(await runErr(['r2', 'object', 'put', 'x', '--bucket', 'e2e-bucket', '--file', join(tmp, 'r2-oversize.bin'), '--profile', 'e2e']), /at most 4 MiB/)
-  assert.match(await runErr(['r2', 'bucket', 'create', 'extra-bucket', 'extra', '--profile', 'e2e']), /usage: of r2 bucket/)
+  assert.match(await runErr(['r2', 'bucket', 'create', 'extra-bucket', 'extra', '--profile', 'e2e']), /unexpected argument 'extra' for `of r2 bucket create`/)
   assert.equal(r2Ops.size, r2OpsBeforeValidation)
   assert.equal(JSON.parse(await run(['r2', 'object', 'delete', 'large.bin', 'scoped.txt', '--bucket', 'e2e-bucket', '--profile', 'e2e'])).deleted, 2)
   assert.equal(JSON.parse(await run(['r2', 'bucket', 'delete', 'e2e-bucket', '--profile', 'e2e'])).deleted, true)
@@ -2514,18 +2541,18 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--params', '[[256]]', '--profile', 'e2e']), /--params\[0\]\[0\] must be an integer byte 0-255/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--sql', 'select 2', '--profile', 'e2e']), /duplicate --sql/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--command', 'select 2', '--profile', 'e2e']), /use either --sql or --command/)
-  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--dry-run', '--profile', 'e2e']), /is not valid for usage: of d1 query/)
-  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--wat', 'x', '--profile', 'e2e']), /unknown d1 option '--wat'/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--dry-run', '--profile', 'e2e']), /unknown option '--dry-run' for `of d1 query`/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', 'select 1', '--wat', 'x', '--profile', 'e2e']), /unknown option '--wat' for `of d1 query`/)
   assert.match(await runErr(['d1', 'query', 'cli-db', '--sql', '--profile', 'e2e']), /--sql requires a value/)
-  assert.match(await runErr(['d1', 'create', 'extra-db', 'ignored', '--profile', 'e2e']), /usage: of d1 list\|create/)
-  assert.match(await runErr(['d1', 'migrations', 'list', 'cli-db', '--sql', 'select 1', '--profile', 'e2e']), /is not valid for usage: of d1 query/)
+  assert.match(await runErr(['d1', 'create', 'extra-db', 'ignored', '--profile', 'e2e']), /unexpected argument 'ignored' for `of d1 create`/)
+  assert.match(await runErr(['d1', 'migrations', 'list', 'cli-db', '--sql', 'select 1', '--profile', 'e2e']), /unknown option '--sql' for `of d1 migrations list`/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '1', '--profile', 'e2e']), /must be supplied together/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--generation', 'gen-xyz', '--profile', 'e2e']), /--generation must be/)
   assert.match(await runErr(['d1', 'promote', 'cli-db', '--expected-epoch', '9007199254740992', '--expected-lsn', '1', '--profile', 'e2e']), /JSON safe integers/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[{"name":"x","sql":"select 1"},{"name":"x","sql":"select 2"}]'), /duplicate d1 migration name/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--file', '-', '--profile', 'e2e'], '[]'), /accepts 1-512 migrations/)
   assert.match(await runErr(['d1', 'migrations', 'apply', 'cli-db', '--profile', 'e2e']), /run inside a worker project|no wrangler config/)
-  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /usage: of d1 query\|execute\|migrations list\|status\|apply\|create\|promote\|promotions\|stats/)
+  assert.match(await runErr(['d1', 'query', 'cli-db', 'extra', '--sql', 'select 1', '--profile', 'e2e']), /unexpected argument 'extra' for `of d1 query`/)
   assert.equal(d1Ops.size, d1OpsBeforeValidation)
   assert.deepEqual(JSON.parse(await run(['d1', 'delete', 'cli-db', '--profile', 'e2e'])), { success: true, dropped: true })
 
@@ -2557,9 +2584,9 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', '--content-type', '--profile', 'e2e']), /requires a value/)
   assert.match(await runErr(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '86401', '--profile', 'e2e']), /0-86400/)
   assert.match(await runErr(['queues', 'update', 'cli-queue', '--delivery-delay-seconds', '1', '--delivery-delay-secs', '1', '--profile', 'e2e']), /not both/)
-  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /usage: of queues/)
-  assert.match(await runErr(['queues', 'send', 'cli-queue', '--wat', 'x', '--profile', 'e2e']), /unknown queues option/)
-  assert.match(await runErr(['queues', 'stats', 'cli-queue', '--wait-ms', '1', '--profile', 'e2e']), /--wait-ms is not valid/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', 'x', 'extra', '--profile', 'e2e']), /unexpected argument 'extra' for `of queues send`/)
+  assert.match(await runErr(['queues', 'send', 'cli-queue', '--wat', 'x', '--profile', 'e2e']), /unknown option '--wat' for `of queues send`/)
+  assert.match(await runErr(['queues', 'stats', 'cli-queue', '--wait-ms', '1', '--profile', 'e2e']), /unknown option '--wait-ms' for `of queues stats`/)
   const oversizedQueueBody = join(tmp, 'queue-oversized.txt')
   writeFileSync(oversizedQueueBody, 'x'.repeat(128001))
   assert.match(await runErr(['queues', 'send', 'cli-queue', '--file', oversizedQueueBody, '--profile', 'e2e']), /128000-byte input bound/)
@@ -2593,7 +2620,7 @@ new_classes=["KvCounter"]
   assert.match(await runErr(['queues', 'pull', 'cli-queue', '--visibility-timeout-ms', '43200001', '--profile', 'e2e']), /--visibility-timeout-ms must be 1-43200000/)
   assert.match(await runErr(['queues', 'consumer', 'http', 'add', 'cli-queue', '--max-retries', '101', '--profile', 'e2e']), /--max-retries\/--message-retries must be 0-100/)
   assert.match(await runErr(['queues', 'consumer', 'http', 'add', 'cli-queue', '--max-retries', '1', '--message-retries', '1', '--profile', 'e2e']), /not both/)
-  assert.match(await runErr(['queues', 'consumer', 'http', 'remove', 'cli-queue', '--max-retries', '1', '--profile', 'e2e']), /--max-retries is not valid/)
+  assert.match(await runErr(['queues', 'consumer', 'http', 'remove', 'cli-queue', '--max-retries', '1', '--profile', 'e2e']), /unknown option '--max-retries' for `of queues consumer http remove`/)
   writeFileSync(ackFile, '{broken')
   assert.match(await runErr(['queues', 'ack', 'cli-queue', '--file', ackFile, '--profile', 'e2e']), /acknowledgements JSON/)
   writeFileSync(ackFile, JSON.stringify({ acks: [{ lease_id: 'lease-1', unexpected: true }] }))
@@ -2787,7 +2814,7 @@ new_classes=["KvCounter"]
     const followedLog = await run(['containers', 'builds', 'logs', 'web', succeededBuildId, '--follow', '--profile', 'e2e'])
     assert.match(followedLog, /==> attempt 1 build \(truncated\)/)
     assert.match(await runErr(['containers', 'builds', 'logs', 'web', 'bld_missing', '--profile', 'e2e']), /was not found under container 'web'/)
-    assert.match(await runErr(['containers', 'builds', 'logs', 'web', succeededBuildId, '--limit', '1', '--profile', 'e2e']), /unknown of containers option/)
+    assert.match(await runErr(['containers', 'builds', 'logs', 'web', succeededBuildId, '--limit', '1', '--profile', 'e2e']), /unknown option '--limit' for `of containers builds logs`/)
     assert.match(await runErr(['containers', 'builds', 'logs', 'web', 'bad/id', '--profile', 'e2e']), /build id/)
     const failedLog = await run(['containers', 'builds', 'logs', 'web', failedBuildId, '--profile', 'e2e'])
     assert.match(failedLog, /compiler exited with status 1/)
@@ -2826,7 +2853,7 @@ new_classes=["KvCounter"]
     const initialBuildEnv = JSON.parse(await run(['containers', 'build-env', 'list', 'web', '--profile', 'e2e']))
     assert.deepEqual(initialBuildEnv.variables, [])
     assert.equal(typeof initialBuildEnv.revision, 'string')
-    assert.match(await runErr(['containers', 'build-env', 'list', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown of containers build-env option/)
+    assert.match(await runErr(['containers', 'build-env', 'list', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown option '--wat' for `of containers build-env list`/)
     assert.match(await runErr(['containers', 'build-env', 'set', 'web', 'OPENFLARE_BAD=1', '--profile', 'e2e']), /reserved build variable name/)
     assert.match(await runErr(['containers', 'build-env', 'set', 'web', 'NPM_TOKEN=inline', '--secret', '--profile', 'e2e']), /must not be passed in argv/)
     assert.equal(containerBuildEnvPuts.length, 0)
@@ -2927,13 +2954,13 @@ new_classes=["KvCounter"]
     assert.equal(disconnectedAgain.binding.status, 'DISABLED')
     assert.equal(containerGitBindingPuts.length, 2)
     assert.equal(requests.filter((x) => x === `DELETE ${bindingPath}`).length, 2)
-    assert.match(await runErr(['containers', 'source', 'show', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown of containers option/)
+    assert.match(await runErr(['containers', 'source', 'show', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown option '--wat' for `of containers source show`/)
 
     const deleted = JSON.parse(await run(['containers', 'delete', 'cache', '--purge-volumes', '--profile', 'e2e']))
     assert.equal(deleted.deleted, true)
     assert.equal(deleted.purgedVolumes, true)
     assert.match(await runErr(['containers', 'info', 'cache', '--profile', 'e2e']), /Container not found/)
-    assert.match(await runErr(['containers', 'delete', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown of containers option/)
+    assert.match(await runErr(['containers', 'delete', 'web', '--wat', 'x', '--profile', 'e2e']), /unknown option '--wat' for `of containers delete`/)
   }
 
   const createdIndex = JSON.parse(await run(['vectorize', 'create', 'docs-index', '--dimensions', '3', '--metric', 'cosine', '--profile', 'e2e'])).index
@@ -3163,10 +3190,14 @@ new_classes=["KvCounter"]
   assert.equal(wfDeploy.workflowsSynced, 1)
   assert.equal(workflowPosts.at(-1).body.name, 'order-flow')
   assert.equal(workflowPosts.at(-1).body.limitsSteps, 10)
+  assert.equal(workflowPosts.at(-1).body.admissionMode, 'queue')
+  assert.equal(workflowPosts.at(-1).body.queueDepthLimit, 250)
   assert.equal((deployBodies.at(-1).bindings ?? []).some((x) => x.name === 'WF'), false)
   assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
-  const wfUpsert = JSON.parse(await run(['workflows', 'upsert', 'order-flow', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--limits-steps', '20', '--profile', 'e2e']))
+  const wfUpsert = JSON.parse(await run(['workflows', 'upsert', 'order-flow', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--limits-steps', '20', '--admission-mode', 'queue', '--queue-depth-limit', '300', '--profile', 'e2e']))
   assert.equal(wfUpsert.workflow.limits_steps, 20)
+  assert.equal(wfUpsert.workflow.admission_mode, 'queue')
+  assert.equal(wfUpsert.workflow.queue_depth_limit, 300)
   writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="conflict"\n')
   const wfDeployBodiesBeforeConflict = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'wf')]), /existing workflow declaration 'order-flow' uses binding 'WF'/)

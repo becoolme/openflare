@@ -81,9 +81,10 @@ const WF: &str =
 fn deploy_persists_workflows_with_derived_key() {
     let root = root();
     let local = init(&root);
+    let wf_decl = format!("{WF}\nadmissionMode = \"queue\"\nqueueDepthLimit = 250");
     local
         .deploy(
-            &wf_worker_dir(&root, "wf-demo", WF),
+            &wf_worker_dir(&root, "wf-demo", &wf_decl),
             &DeployOverrides::default(),
         )
         .unwrap();
@@ -93,6 +94,8 @@ fn deploy_persists_workflows_with_derived_key() {
     assert_eq!(wf.name, "order-flow");
     assert_eq!(wf.binding, "WF");
     assert_eq!(wf.class_name, "OrderFlow");
+    assert_eq!(wf.admission_mode.as_deref(), Some("queue"));
+    assert_eq!(wf.queue_depth_limit, Some(250));
     assert_eq!(wf.unique_key.len(), 64);
     assert!(wf
         .unique_key
@@ -102,7 +105,7 @@ fn deploy_persists_workflows_with_derived_key() {
     let v1 = local.resolve_worker_id("wf-demo").unwrap();
     local
         .deploy(
-            &wf_worker_dir(&root, "wf-demo", WF),
+            &wf_worker_dir(&root, "wf-demo", &wf_decl),
             &DeployOverrides::default(),
         )
         .unwrap();
@@ -127,6 +130,9 @@ fn deploy_rejects_bad_workflow_decls() {
         // steps bounds
         ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nlimitsSteps = 0", "steps"),
         ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nlimitsSteps = 100001", "steps"),
+        // admission mode and queued-depth bounds
+        ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nadmissionMode = \"sometimes\"", "admissionMode"),
+        ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nqueueDepthLimit = 0", "queueDepthLimit"),
         // cross-worker script_name (W1 fail-closed)
         ("name = \"f\"\nbinding = \"WF\"\nclassName = \"OrderFlow\"\nscriptName = \"other-worker\"", "script_name"),
     ];
@@ -224,9 +230,11 @@ fn wrangler_worker_dir(root: &Path, name: &str, wf_toml: &str) -> PathBuf {
 fn wrangler_workflows_normalize_snake_case_fields() {
     let root = root();
     let local = init(&root);
-    // Covers class_name, script_name (same-worker), limits.steps.
+    // Covers class_name, script_name (same-worker), limits.steps,
+    // admission_mode and queue_depth_limit.
     let toml = "[[workflows]]\nname = \"order-flow\"\nbinding = \"WF\"\n\
                 class_name = \"OrderFlow\"\nscript_name = \"wf-demo\"\n\
+                admission_mode = \"queue\"\nqueue_depth_limit = 250\n\
                 [workflows.limits]\nsteps = 50\n";
     local
         .deploy(
@@ -239,6 +247,8 @@ fn wrangler_workflows_normalize_snake_case_fields() {
     assert_eq!(wf.binding, "WF");
     assert_eq!(wf.class_name, "OrderFlow");
     assert_eq!(wf.limits_steps, Some(50));
+    assert_eq!(wf.admission_mode.as_deref(), Some("queue"));
+    assert_eq!(wf.queue_depth_limit, Some(250));
     assert_eq!(wf.unique_key.len(), 64);
 }
 

@@ -8,92 +8,9 @@ use std::time::{Duration, Instant};
 
 use of_local::{InitParams, OfLocal};
 
-fn of() -> &'static str {
-    env!("CARGO_BIN_EXE_of")
-}
+mod cli_support;
 
-struct Sandbox {
-    dir: tempfile::TempDir,
-}
-
-impl Sandbox {
-    fn new() -> Self {
-        Self {
-            dir: tempfile::tempdir().expect("tempdir"),
-        }
-    }
-
-    fn path(&self) -> &Path {
-        self.dir.path()
-    }
-
-    fn config_home(&self) -> PathBuf {
-        self.path().join("config")
-    }
-
-    fn worker(&self, name: &str, main: &str, main_body: &str) -> PathBuf {
-        let dir = self.path().join(name);
-        std::fs::create_dir_all(&dir).expect("worker dir");
-        std::fs::write(
-            dir.join("of.toml"),
-            format!(
-                "name = \"{name}\"\nmainModule = \"{main}\"\ncompatibilityDate = \"2024-09-25\"\n"
-            ),
-        )
-        .expect("of.toml");
-        if !main_body.is_empty() {
-            std::fs::write(dir.join(main), main_body).expect("main module");
-        }
-        dir
-    }
-}
-
-fn run(args: &[String], envs: &[(&str, &Path)]) -> Output {
-    let mut command = Command::new(of());
-    command.args(args).stdin(Stdio::null());
-    command.env(
-        "OF_CONFIG_HOME",
-        envs.first().map(|(_, p)| *p).unwrap_or(Path::new("")),
-    );
-    for (key, value) in envs {
-        command.env(key, value);
-    }
-    command.output().expect("run of")
-}
-
-fn run_with_config(sandbox: &Sandbox, args: &[String], stdin: &[u8]) -> Output {
-    use std::io::Write;
-    let mut child = Command::new(of())
-        .args(args)
-        .env("OF_CONFIG_HOME", sandbox.config_home())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn of");
-    child
-        .stdin
-        .as_mut()
-        .expect("stdin")
-        .write_all(stdin)
-        .expect("write stdin");
-    child.wait_with_output().expect("wait of")
-}
-
-fn run_with_isolated_plane_env(sandbox: &Sandbox, args: &[String]) -> Output {
-    Command::new(of())
-        .args(args)
-        .env("OF_CONFIG_HOME", sandbox.config_home())
-        .env_remove("OF_PROFILE")
-        .env_remove("OF_PLANE_URL")
-        .stdin(Stdio::null())
-        .output()
-        .expect("run of")
-}
-
-fn text(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
+use cli_support::*;
 
 fn catalog_json(sandbox: &Sandbox) -> serde_json::Value {
     let out = run(
@@ -121,6 +38,174 @@ fn catalog_is_a_single_json_document() {
             .is_some_and(|path| !path.is_empty()));
         assert!(command["flags"].is_array());
     }
+}
+
+#[test]
+fn catalog_classifies_every_command_for_json_output() {
+    let sandbox = Sandbox::new();
+    let catalog = catalog_json(&sandbox);
+    let commands = catalog["commands"].as_array().expect("commands");
+    let reasons = [
+        "interactive",
+        "long-running",
+        "payload-output",
+        "streaming-output",
+        "write-command-pending",
+    ];
+    let mut json_commands = 0;
+    for command in commands {
+        let name = command["command"].as_str().expect("command name");
+        let has_json = command["flags"]
+            .as_array()
+            .expect("flags")
+            .iter()
+            .any(|flag| flag["name"] == "--json");
+        let exemption = command["jsonExemption"].as_str();
+        assert!(
+            has_json ^ exemption.is_some(),
+            "{name} must declare --json or exactly one jsonExemption (flags={}, exemption={exemption:?})",
+            command["flags"]
+        );
+        if let Some(reason) = exemption {
+            assert!(
+                reasons.contains(&reason),
+                "{name} has unknown exemption {reason}"
+            );
+        } else {
+            json_commands += 1;
+        }
+    }
+    assert!(
+        json_commands >= 60,
+        "the read-only JSON pass unexpectedly shrank to {json_commands} commands"
+    );
+    for name in [
+        "analytics query",
+        "containers logs",
+        "d1 list",
+        "health",
+        "kv key get",
+        "profiles",
+        "probe",
+        "r2 object get",
+        "status",
+        "versions list",
+        "whoami",
+        "workflows instances",
+    ] {
+        let command = commands
+            .iter()
+            .find(|entry| entry["command"] == name)
+            .unwrap_or_else(|| panic!("{name} missing from catalog"));
+        assert!(
+            command["jsonExemption"].is_null(),
+            "{name} should accept --json: {command}"
+        );
+    }
+}
+
+#[test]
+fn json_failures_write_structured_stderr_without_stdout() {
+    let sandbox = Sandbox::new();
+    let out =
+        run_with_isolated_plane_env(&sandbox, &["no-such-command-1167".into(), "--json".into()]);
+    assert!(!out.status.success());
+    assert!(
+        out.stdout.is_empty(),
+        "failed --json command wrote to stdout: {}",
+        text(&out.stdout)
+    );
+    let error: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("structured error on stderr");
+    assert_eq!(error["error"]["code"], "USAGE", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("unknown command")),
+        "{error}"
+    );
+    assert!(
+        !text(&out.stderr).starts_with("of: "),
+        "plain error prefix leaked into JSON mode"
+    );
+}
+
+#[test]
+fn plane_failures_keep_the_plane_error_code_in_json_mode() {
+    let sandbox = Sandbox::new();
+    let plane = fixed_plane(
+        "403 Forbidden",
+        r#"{"error":{"code":"OF_FORBIDDEN","message":"missing scope d1:read"}}"#,
+    );
+    save_doctor_profile(&sandbox, &plane);
+    let out = run_with_isolated_plane_env(&sandbox, &["d1".into(), "list".into(), "--json".into()]);
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "{}", text(&out.stdout));
+    let error: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("structured error on stderr");
+    assert_eq!(error["error"]["code"], "OF_FORBIDDEN", "{error}");
+    assert_eq!(error["error"]["details"]["status"], 403, "{error}");
+}
+
+#[test]
+fn profiles_json_is_one_document_even_when_empty() {
+    let sandbox = Sandbox::new();
+    let out = run_with_isolated_plane_env(&sandbox, &["profiles".into(), "--json".into()]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("profiles JSON document");
+    assert!(value["currentProfile"].is_null(), "{value}");
+    assert_eq!(value["profiles"], serde_json::json!([]));
+}
+
+#[test]
+fn probe_json_reports_the_checked_file() {
+    let sandbox = Sandbox::new();
+    let file = sandbox.path().join("ready");
+    std::fs::write(&file, b"x").expect("probe file");
+    let out = run_with_isolated_plane_env(
+        &sandbox,
+        &[
+            "probe".into(),
+            "--file".into(),
+            file.display().to_string(),
+            "--json".into(),
+        ],
+    );
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let value: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("probe JSON document");
+    assert_eq!(value["file"], file.display().to_string());
+    assert_eq!(value["bytes"], 1);
+}
+
+#[test]
+fn r2_json_rejects_raw_stdout_output() {
+    let sandbox = Sandbox::new();
+    let out = run_with_isolated_plane_env(
+        &sandbox,
+        &[
+            "r2".into(),
+            "object".into(),
+            "get".into(),
+            "key".into(),
+            "--bucket".into(),
+            "bucket".into(),
+            "--pipe".into(),
+            "--json".into(),
+        ],
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "{}", text(&out.stdout));
+    let error: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("structured error on stderr");
+    assert_eq!(error["error"]["code"], "CLI_ERROR", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("raw object output")),
+        "{error}"
+    );
 }
 
 #[test]
@@ -455,7 +540,11 @@ fn unconfigured_plane_commands_print_sign_in_guidance_without_network_probe() {
             "of {} did not print an actionable sign-in hint: {stderr}",
             args.join(" ")
         );
-        for noisy in ["error sending request", "cannot reach the plane", "127.0.0.1:9871"] {
+        for noisy in [
+            "error sending request",
+            "cannot reach the plane",
+            "127.0.0.1:9871",
+        ] {
             assert!(
                 !stderr.contains(noisy),
                 "of {} leaked a transport probe detail ({noisy}): {stderr}",
@@ -507,6 +596,34 @@ fn whoami_transport_error_is_short_and_does_not_echo_reqwest_internals() {
         stderr.lines().all(|line| line.len() <= 180),
         "transport error should stay one short human line: {stderr:?}"
     );
+}
+
+/// Minimal control-plane stand-in that answers every request with one fixed
+/// error response, so tests can exercise plane-error formatting.
+fn fixed_plane(status: &'static str, body: &'static str) -> String {
+    use std::io::{BufRead, BufReader, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let origin = format!("http://{}", listener.local_addr().expect("addr"));
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut header = String::new();
+                if reader.read_line(&mut header).unwrap_or(0) == 0 || header.trim().is_empty() {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            );
+        }
+    });
+    origin
 }
 
 /// Minimal control-plane stand-in for `of doctor`: answers health, identity,
@@ -808,16 +925,12 @@ fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
         names
     };
     let before = entries();
-    let direct = of_local::check::check_worker(
-        &worker,
-        &of_local::worker_pkg::DeployOverrides::default(),
-    )
-    .expect("direct check report");
+    let direct =
+        of_local::check::check_worker(&worker, &of_local::worker_pkg::DeployOverrides::default())
+            .expect("direct check report");
 
-    let check = run_with_isolated_plane_env(
-        &sandbox,
-        &["check".into(), worker.display().to_string()],
-    );
+    let check =
+        run_with_isolated_plane_env(&sandbox, &["check".into(), worker.display().to_string()]);
     assert!(check.status.success(), "{}", text(&check.stderr));
     let check_stdout = text(&check.stdout);
     assert!(
@@ -830,20 +943,15 @@ fn check_and_build_describe_distinct_validation_and_artifact_outcomes() {
     );
     assert!(!check_stdout.contains("in-memory bundle"), "{check_stdout}");
 
-    let build = run_with_isolated_plane_env(
-        &sandbox,
-        &["build".into(), worker.display().to_string()],
-    );
+    let build =
+        run_with_isolated_plane_env(&sandbox, &["build".into(), worker.display().to_string()]);
     assert!(build.status.success(), "{}", text(&build.stderr));
     let build_stdout = text(&build.stdout);
     assert!(
         build_stdout.contains("clarity build passed (1 file)"),
         "{build_stdout}"
     );
-    assert!(
-        build_stdout.contains("bundle digest"),
-        "{build_stdout}"
-    );
+    assert!(build_stdout.contains("bundle digest"), "{build_stdout}");
     assert!(build_stdout.contains("in-memory only"), "{build_stdout}");
     assert!(
         build_stdout.contains("no artifact file written"),
@@ -909,7 +1017,15 @@ fn json_mode_writes_one_json_document_to_stdout() {
     let report: serde_json::Value =
         serde_json::from_slice(&doctor.stdout).expect("doctor stdout is one JSON document");
     assert!(report.get("checks").is_some());
-    assert!(text(&doctor.stderr).contains("of: "));
+    let error: serde_json::Value =
+        serde_json::from_slice(&doctor.stderr).expect("doctor stderr is one JSON error");
+    assert_eq!(error["error"]["code"], "CLI_ERROR", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("one or more checks failed")),
+        "{error}"
+    );
 
     let root = sandbox.path().join("root");
     OfLocal::init(
@@ -1150,6 +1266,33 @@ fn credentials_resolve_to_the_selected_profile_for_the_whole_invocation() {
 }
 
 #[test]
+fn destructive_json_without_yes_is_a_structured_error() {
+    let sandbox = Sandbox::new();
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "kv".into(),
+            "namespace".into(),
+            "delete".into(),
+            "name".into(),
+            "--json".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(out.stdout.is_empty(), "{}", text(&out.stdout));
+    let error: serde_json::Value =
+        serde_json::from_slice(&out.stderr).expect("structured error on stderr");
+    assert_eq!(error["error"]["code"], "CLI_ERROR", "{error}");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("--yes")),
+        "{error}"
+    );
+}
+
+#[test]
 fn destructive_commands_require_explicit_confirmation() {
     let sandbox = Sandbox::new();
     let catalog = catalog_json(&sandbox);
@@ -1180,8 +1323,7 @@ fn destructive_commands_require_explicit_confirmation() {
             "{command} does not advertise --yes"
         );
 
-        let mut args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
-        args.extend(["--profile".into(), "missing".into()]);
+        let args: Vec<String> = command.split_whitespace().map(str::to_string).collect();
         let out = run_with_config(&sandbox, &args, b"");
         assert!(
             !out.status.success(),
@@ -1193,6 +1335,25 @@ fn destructive_commands_require_explicit_confirmation() {
             "`of {command}` did not fail with a --yes hint: {stderr}"
         );
     }
+
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "kv".into(),
+            "namespace".into(),
+            "rm".into(),
+            "n".into(),
+            "--profile".into(),
+            "missing".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("is destructive; pass --yes"),
+        "an alias of a destructive command bypassed confirmation: {}",
+        text(&out.stderr)
+    );
 
     let bypass: Vec<Vec<String>> = vec![
         vec![
@@ -1289,6 +1450,25 @@ fn destructive_commands_require_explicit_confirmation() {
     );
     assert!(!out.status.success());
     assert!(text(&out.stderr).contains("--yes only applies to destructive commands"));
+
+    let out = run_with_config(
+        &sandbox,
+        &[
+            "secret".into(),
+            "rm".into(),
+            "--root".into(),
+            sandbox.path().join("missing-root").display().to_string(),
+            "--".into(),
+            "--yes".into(),
+        ],
+        b"",
+    );
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("is destructive; pass --yes"),
+        "a --yes operand after `--` must not confirm deletion: {}",
+        text(&out.stderr)
+    );
 }
 
 /// Minimal plane stand-in: answers every request with 503 and records the
@@ -1912,9 +2092,8 @@ fn k2_deploy_plane(worker: &'static str) -> (String, SharedK2DeployPlane) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let origin = format!("http://{}", listener.local_addr().expect("addr"));
-    let state: SharedK2DeployPlane = std::sync::Arc::new(std::sync::Mutex::new(
-        K2DeployPlaneState::default(),
-    ));
+    let state: SharedK2DeployPlane =
+        std::sync::Arc::new(std::sync::Mutex::new(K2DeployPlaneState::default()));
     let server_state = state.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
@@ -1947,8 +2126,7 @@ fn k2_deploy_plane(worker: &'static str) -> (String, SharedK2DeployPlane) {
             let worker_path = format!("/api/v1/cells/local/teams/local/workers/{worker}");
             let workflows_path = format!("{worker_path}/workflows");
             let deploy_path = format!("{worker_path}/deploy-source");
-            let binding_path =
-                format!("/api/v1/cells/local/k2/streams/{K2_STREAM_ID}/binding");
+            let binding_path = format!("/api/v1/cells/local/k2/streams/{K2_STREAM_ID}/binding");
             let bad_target = || {
                 (
                     "400 Bad Request".to_string(),
@@ -2216,8 +2394,7 @@ fn plane_deploy_still_refuses_irreproducible_active_version_features() {
 
 /// Plane stand-in for deploy validation ordering: lists are empty and the
 /// KV create endpoint works, so a write would be visible if ordering regressed.
-fn deploy_validation_plane()
--> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+fn deploy_validation_plane() -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use std::io::{BufRead, BufReader, Read, Write};
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let origin = format!("http://{}", listener.local_addr().expect("addr"));
@@ -2333,7 +2510,10 @@ fn plane_deploy_validates_before_provisioning_and_dry_run_is_read_only() {
         .expect("run of deploy");
     let stderr = text(&out.stderr);
     assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("bucket 'missing-bucket' not found"), "{stderr}");
+    assert!(
+        stderr.contains("bucket 'missing-bucket' not found"),
+        "{stderr}"
+    );
     let requests = hits.lock().unwrap().clone();
     assert!(
         !requests
@@ -2404,7 +2584,9 @@ fn plane_deploy_validates_before_provisioning_and_dry_run_is_read_only() {
         "{requests:?}"
     );
     assert!(
-        !requests.iter().any(|request| request.starts_with("DELETE ")),
+        !requests
+            .iter()
+            .any(|request| request.starts_with("DELETE ")),
         "{requests:?}"
     );
 

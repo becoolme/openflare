@@ -562,6 +562,46 @@ fn unreprepresentable_programmatic_overrides_fail_closed() {
 }
 
 #[test]
+fn artifact_rejects_containers_until_the_schema_can_represent_them() {
+    let tmp = tempfile::tempdir().unwrap();
+    let worker = tmp.path().join("worker");
+    fs::create_dir_all(&worker).unwrap();
+    fs::write(
+        worker.join("index.js"),
+        "export class ContainerActor {}\nexport default { fetch() { return new Response(\"ok\") } }\n",
+    )
+    .unwrap();
+    fs::write(
+        worker.join("wrangler.toml"),
+        r#"name = "container-artifact"
+main = "index.js"
+compatibility_date = "2026-04-01"
+no_bundle = true
+
+[durable_objects]
+bindings = [{ name = "CONTAINER_ACTOR", class_name = "ContainerActor" }]
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ContainerActor"]
+
+[[containers]]
+class_name = "ContainerActor"
+image = "nginx@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae"
+"#,
+    )
+    .unwrap();
+    let err = build_openflare_artifact(
+        &worker,
+        &tmp.path().join("artifact"),
+        &DeployOverrides::default(),
+    )
+    .unwrap_err();
+    assert!(err.contains("container declarations"), "{err}");
+    assert!(!tmp.path().join("artifact").exists());
+}
+
+#[test]
 fn control_plane_deployable_features_are_preserved() {
     let tmp = tempfile::tempdir().unwrap();
     let worker = tmp.path().join("worker");
@@ -1209,7 +1249,6 @@ fn cli_artifact_verify_rejects_invalid_args() {
     for args in [
         vec!["artifact"],
         vec!["artifact", "verify"],
-        vec!["artifact", "inspect", dir],
         vec!["artifact", "verify", "--bogus", dir],
         vec!["artifact", "verify", "--json=true", dir],
         vec!["artifact", "verify", "--json", "--json", dir],
@@ -1227,4 +1266,18 @@ fn cli_artifact_verify_rejects_invalid_args() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
+}
+
+#[test]
+fn cli_artifact_rejects_unknown_subcommand() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_str().unwrap();
+    let output = cli(&["artifact", "inspect", dir]);
+    assert!(!output.status.success(), "unknown subcommand accepted");
+    assert!(output.stdout.is_empty(), "unknown subcommand wrote stdout");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unknown artifact subcommand 'inspect'") && stderr.contains("verify"),
+        "{stderr}"
+    );
 }

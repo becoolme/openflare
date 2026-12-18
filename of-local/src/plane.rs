@@ -355,7 +355,10 @@ pub fn resolve_profile_with<'a>(
         })?;
     let profile = cfg.profiles.get(&name).ok_or_else(|| {
         if cfg.profiles.is_empty() {
-            format!("profile '{name}' does not exist; not signed in; {}", sign_in_hint())
+            format!(
+                "profile '{name}' does not exist; not signed in; {}",
+                sign_in_hint()
+            )
         } else {
             format!(
                 "profile '{name}' does not exist; choose one with `of profiles` or run `of login`"
@@ -1909,121 +1912,12 @@ pub fn plane_version_metadata(bindings: &serde_json::Value) -> Result<Option<Str
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlaneWorkflowDeclaration {
-    pub name: String,
-    pub binding: String,
-    pub class_name: String,
-    pub script_name: Option<String>,
-    pub limits_steps: Option<u32>,
-}
+mod workflows;
 
-pub fn valid_plane_workflow_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
-/// Validate the normalized `[[workflows]]` array for the control-plane
-/// resource API. The plane owns authoritative capability/cycle checks; this
-/// local mirror exists so malformed config fails before any worker/resource
-/// mutation.
-pub fn plane_workflow_declarations(
-    value: Option<&serde_json::Value>,
-) -> Result<Vec<PlaneWorkflowDeclaration>, String> {
-    let Some(value) = value else {
-        return Ok(Vec::new());
-    };
-    if value.is_null() {
-        return Ok(Vec::new());
-    }
-    let entries = value
-        .as_array()
-        .ok_or("workflows must be an array of declaration objects")?;
-    if entries.len() > 32 {
-        return Err("control-plane deploy accepts at most 32 workflows per worker".into());
-    }
-    let mut out = Vec::with_capacity(entries.len());
-    let mut names = std::collections::BTreeSet::new();
-    let mut bindings = std::collections::BTreeSet::new();
-    for (index, entry) in entries.iter().enumerate() {
-        let object = entry
-            .as_object()
-            .ok_or_else(|| format!("workflows[{index}] must be an object"))?;
-        for key in object.keys() {
-            if !matches!(
-                key.as_str(),
-                "name" | "binding" | "className" | "scriptName" | "limitsSteps"
-            ) {
-                return Err(format!("workflows[{index}] has unknown field '{key}'"));
-            }
-        }
-        let name = object
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("workflows[{index}].name must be a string"))?;
-        if !valid_plane_workflow_name(name) {
-            return Err(format!(
-                "workflows[{index}].name must match [A-Za-z0-9_-]{{1,64}}"
-            ));
-        }
-        let binding = object
-            .get("binding")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("workflows[{index}].binding must be a string"))?;
-        validate_binding_name(binding).map_err(|e| format!("workflows[{index}].binding: {e}"))?;
-        let class_name = object
-            .get("className")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| format!("workflows[{index}].className must be a string"))?;
-        validate_binding_name(class_name)
-            .map_err(|e| format!("workflows[{index}].className: {e}"))?;
-        let script_name = match object.get("scriptName") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(serde_json::Value::String(value)) => Some(value.clone()),
-            _ => return Err(format!("workflows[{index}].scriptName must be a string")),
-        };
-        if let Some(script) = &script_name {
-            if !valid_plane_worker_name(script) {
-                return Err(format!(
-                    "workflows[{index}].scriptName is not a valid control-plane worker name"
-                ));
-            }
-        }
-        let limits_steps = match object.get("limitsSteps") {
-            None | Some(serde_json::Value::Null) => None,
-            Some(value) => {
-                let steps = value
-                    .as_u64()
-                    .ok_or_else(|| format!("workflows[{index}].limitsSteps must be an integer"))?;
-                if !(1..=100_000).contains(&steps) {
-                    return Err(format!(
-                        "workflows[{index}].limitsSteps must be within 1..=100000"
-                    ));
-                }
-                Some(u32::try_from(steps).expect("bounded by validation"))
-            }
-        };
-        if !names.insert(name.to_string()) {
-            return Err(format!("workflow name '{name}' is declared more than once"));
-        }
-        if !bindings.insert(binding.to_string()) {
-            return Err(format!(
-                "workflow binding '{binding}' is declared more than once"
-            ));
-        }
-        out.push(PlaneWorkflowDeclaration {
-            name: name.to_string(),
-            binding: binding.to_string(),
-            class_name: class_name.to_string(),
-            script_name,
-            limits_steps,
-        });
-    }
-    Ok(out)
-}
+pub use workflows::{
+    plane_workflow_declarations, upsert_plane_workflows, valid_plane_workflow_name,
+    PlaneWorkflowDeclaration,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaneDoClassDeclaration {
@@ -2376,37 +2270,6 @@ pub async fn translate_plane_durable_objects(
     })
 }
 
-/// Upsert workflow declarations through the plane's worker-scoped resource
-/// API. Deploy deliberately never deletes rows absent from the config:
-/// workflows own instance state, so removal is an explicit operator action.
-pub async fn upsert_plane_workflows(
-    client: &PlaneClient,
-    cell: &str,
-    team: &str,
-    worker: &str,
-    declarations: &[PlaneWorkflowDeclaration],
-) -> Result<usize, String> {
-    let worker_segment = id_segment(worker)?;
-    let base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{worker_segment}/workflows");
-    for declaration in declarations {
-        let mut body = serde_json::json!({
-            "name": declaration.name,
-            "className": declaration.class_name,
-            "binding": declaration.binding,
-        });
-        if let Some(steps) = declaration.limits_steps {
-            body["limitsSteps"] = serde_json::json!(steps);
-        }
-        if let Some(script) = &declaration.script_name {
-            if script != worker {
-                body["scriptName"] = serde_json::json!(script);
-            }
-        }
-        client.post(&base, body).await?;
-    }
-    Ok(declarations.len())
-}
-
 fn valid_plane_secrets_store_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 100
@@ -2580,6 +2443,23 @@ fn legacy_generated_resource_name(worker: &str, binding: &str) -> String {
 /// resource, but case, separator, boundary and truncation differences in the
 /// original inputs do not.
 fn generated_resource_name(worker: &str, binding: &str) -> String {
+    generated_resource_name_with_scope(worker, binding, None)
+}
+
+/// Collision-resistant deterministic name for a newly auto-provisioned R2
+/// bucket. R2 bucket names are globally unique in the plane, unlike KV and D1
+/// resources whose names are scoped by team, so the digest also covers the
+/// cell and team to keep two tenants deploying the same worker/binding pair
+/// from deriving the same bucket name.
+fn scoped_generated_resource_name(worker: &str, binding: &str, cell: &str, team: &str) -> String {
+    generated_resource_name_with_scope(worker, binding, Some((cell, team)))
+}
+
+fn generated_resource_name_with_scope(
+    worker: &str,
+    binding: &str,
+    scope: Option<(&str, &str)>,
+) -> String {
     use sha2::Digest;
 
     const MAX_LEN: usize = 63;
@@ -2588,7 +2468,17 @@ fn generated_resource_name(worker: &str, binding: &str) -> String {
     let mut hasher = sha2::Sha256::new();
     hasher.update((worker.len() as u64).to_be_bytes());
     hasher.update(worker.as_bytes());
-    hasher.update(binding.as_bytes());
+    if let Some((cell, team)) = scope {
+        hasher.update(b"of-r2-team-scope");
+        hasher.update((binding.len() as u64).to_be_bytes());
+        hasher.update(binding.as_bytes());
+        hasher.update((cell.len() as u64).to_be_bytes());
+        hasher.update(cell.as_bytes());
+        hasher.update((team.len() as u64).to_be_bytes());
+        hasher.update(team.as_bytes());
+    } else {
+        hasher.update(binding.as_bytes());
+    }
     let digest = hex::encode(hasher.finalize());
     let suffix = &digest[..SUFFIX_LEN];
     let max_base_len = MAX_LEN - SUFFIX_LEN - 2;
@@ -2848,10 +2738,12 @@ enum InheritedAutoName {
 fn inherited_auto_name(
     display: Option<&str>,
     generated: &str,
+    previous_generated: Option<&str>,
     legacy_generated: &str,
 ) -> InheritedAutoName {
     match display {
         Some(display) if display == generated => InheritedAutoName::Stable,
+        Some(display) if Some(display) == previous_generated => InheritedAutoName::Stable,
         Some(display) if display == legacy_generated => InheritedAutoName::Legacy,
         _ => InheritedAutoName::Foreign,
     }
@@ -2899,6 +2791,7 @@ fn validate_inherited_auto_resource(
 
 struct AutoResourcePlan {
     generated: String,
+    prior_generated: Option<String>,
     inherited_id: Option<String>,
     inherited_name: Option<String>,
     ownership: Option<InheritedAutoName>,
@@ -2956,6 +2849,7 @@ const D1_AUTO_FAMILY: AutoResourceFamily = AutoResourceFamily {
 
 fn plan_auto_resources(
     worker_name: &str,
+    scope: Option<(&str, &str)>,
     current_detail: Option<&serde_json::Value>,
     targets: &[(&str, PlaneResourceTarget)],
     list: &serde_json::Value,
@@ -2966,7 +2860,13 @@ fn plan_auto_resources(
         if !matches!(target, PlaneResourceTarget::AutoProvision) {
             continue;
         }
-        let generated = generated_resource_name(worker_name, name);
+        let generated = match scope {
+            Some((cell, team)) => scoped_generated_resource_name(worker_name, name, cell, team),
+            None => generated_resource_name(worker_name, name),
+        };
+        // R2 resources created before team scoping used the unscoped digest
+        // over worker/binding; keep accepting and reusing those names.
+        let prior_generated = scope.map(|_| generated_resource_name(worker_name, name));
         let inherited = current_detail
             .and_then(|detail| active_resource_id(detail, family.resource_type, name))
             .map(str::to_string);
@@ -2990,6 +2890,7 @@ fn plan_auto_resources(
             let own = inherited_auto_name(
                 display,
                 &generated,
+                prior_generated.as_deref(),
                 &legacy_generated_resource_name(worker_name, name),
             );
             if own == InheritedAutoName::Foreign {
@@ -3007,6 +2908,7 @@ fn plan_auto_resources(
             (*name).to_string(),
             AutoResourcePlan {
                 generated,
+                prior_generated,
                 inherited_id,
                 inherited_name,
                 ownership,
@@ -3357,12 +3259,7 @@ impl PlaneProvisioningReport {
     }
 }
 
-fn provisioning_error(
-    action: &str,
-    err: &str,
-    created: &[String],
-    reused: &[String],
-) -> String {
+fn provisioning_error(action: &str, err: &str, created: &[String], reused: &[String]) -> String {
     let mut message = format!("plane resource provisioning failed while {action}: {err}");
     if let Some(details) = provisioning_details(created, reused) {
         message.push_str("; ");
@@ -3389,15 +3286,18 @@ pub async fn execute_plane_resource_plan(
             Ok(outcome) => outcome,
             Err(err) if err.contains("HTTP 409") => {
                 match lookup_planned_resource_after_conflict(
-                    client, cell, team, create.kind, &create.name,
+                    client,
+                    cell,
+                    team,
+                    create.kind,
+                    &create.name,
                 )
                 .await
                 {
                     Ok(Some(id)) => ExecutedPlannedResource { id, reused: true },
                     Ok(None) => return Err(provisioning_error(&action, &err, &created, &reused)),
                     Err(lookup_err) => {
-                        let detail =
-                            format!("{err}; re-list after conflict failed: {lookup_err}");
+                        let detail = format!("{err}; re-list after conflict failed: {lookup_err}");
                         return Err(provisioning_error(&action, &detail, &created, &reused));
                     }
                 }
@@ -3433,11 +3333,14 @@ pub async fn execute_plane_resource_plan(
 /// Automatic provisioning mirrors Wrangler: when a binding carries the
 /// packed `{"autoProvision": true}` omission marker, a missing KV/R2/D1
 /// resource is planned for creation under a deterministic collision-resistant
-/// name derived from the exact worker/binding pair. Re-deploys resolve that
-/// generated name directly instead of first trying a same-named unrelated
-/// resource. A worker that already has an automatic binding keeps its existing
-/// resource when ownership is unambiguous; collision-prone legacy names shared
-/// by another automatic binding fail closed for an explicit target. Inherited
+/// name derived from the exact worker/binding pair (and, for R2 buckets whose
+/// names are globally unique in the plane, the cell and team as well).
+/// Re-deploys resolve that generated name directly instead of first trying a
+/// same-named unrelated resource, and R2 also reuses buckets created under the
+/// earlier unscoped worker/binding digest. A worker that already has an
+/// automatic binding keeps its existing resource when ownership is unambiguous;
+/// collision-prone legacy names shared by another automatic binding fail
+/// closed for an explicit target. Inherited
 /// ownership is classified with read-only lookups during planning, so those
 /// failures happen before any resource is created. An explicitly declared
 /// id/name that does not exist stays an error, even when it equals the
@@ -3624,6 +3527,7 @@ pub async fn plan_plane_bindings(
     let kv_auto_plans = match kv_list.as_ref() {
         Some(list) => plan_auto_resources(
             worker_name,
+            None,
             current_worker_detail.as_ref(),
             &kv_targets,
             list,
@@ -3634,6 +3538,7 @@ pub async fn plan_plane_bindings(
     let r2_auto_plans = match r2_list.as_ref() {
         Some(list) => plan_auto_resources(
             worker_name,
+            Some((cell, team)),
             current_worker_detail.as_ref(),
             &r2_targets,
             list,
@@ -3644,6 +3549,7 @@ pub async fn plan_plane_bindings(
     let d1_auto_plans = match d1_list.as_ref() {
         Some(list) => plan_auto_resources(
             worker_name,
+            None,
             current_worker_detail.as_ref(),
             &d1_targets,
             list,
@@ -3797,24 +3703,35 @@ pub async fn plan_plane_bindings(
                 if let Some(bound) = &auto.inherited_id {
                     plan.record_reused(format!("R2 bucket '{bound}'"));
                     PlannedResourceRef::Resolved(bound.clone())
-                } else if resource_id_exists(list, "buckets", "bucket_name", &auto.generated)? {
-                    plan.record_reused(format!("R2 bucket '{}'", auto.generated));
-                    PlannedResourceRef::Resolved(auto.generated.clone())
                 } else {
-                    let generated = auto.generated.clone();
-                    let index = match plan.pending_r2_buckets.get(&generated) {
-                        Some(&index) => index,
-                        None => {
-                            let index = plan.schedule_create(
-                                PlannedResourceKind::R2Bucket,
-                                &generated,
-                                None,
-                            );
-                            plan.pending_r2_buckets.insert(generated, index);
-                            index
-                        }
-                    };
-                    PlannedResourceRef::Pending(index)
+                    let existing =
+                        if resource_id_exists(list, "buckets", "bucket_name", &auto.generated)? {
+                            Some(auto.generated.clone())
+                        } else if let Some(prior) = auto.prior_generated.as_deref() {
+                            resource_id_exists(list, "buckets", "bucket_name", prior)?
+                                .then(|| prior.to_string())
+                        } else {
+                            None
+                        };
+                    if let Some(existing) = existing {
+                        plan.record_reused(format!("R2 bucket '{existing}'"));
+                        PlannedResourceRef::Resolved(existing)
+                    } else {
+                        let generated = auto.generated.clone();
+                        let index = match plan.pending_r2_buckets.get(&generated) {
+                            Some(&index) => index,
+                            None => {
+                                let index = plan.schedule_create(
+                                    PlannedResourceKind::R2Bucket,
+                                    &generated,
+                                    None,
+                                );
+                                plan.pending_r2_buckets.insert(generated, index);
+                                index
+                            }
+                        };
+                        PlannedResourceRef::Pending(index)
+                    }
                 }
             }
         };
@@ -4480,11 +4397,8 @@ pub async fn plan_plane_bindings(
     if plan.bindings.len() > 64 {
         return Err("control-plane deploy accepts at most 64 resource bindings".into());
     }
-    plan.bindings.sort_by(|a, b| {
-        a.value["name"]
-            .as_str()
-            .cmp(&b.value["name"].as_str())
-    });
+    plan.bindings
+        .sort_by(|a, b| a.value["name"].as_str().cmp(&b.value["name"].as_str()));
     Ok(plan)
 }
 
@@ -4641,8 +4555,7 @@ fn resolve_queue_row_opt(
 
 #[cfg(test)]
 fn resolve_queue_row(list: &serde_json::Value, wanted: &str) -> Result<(String, String), String> {
-    resolve_queue_row_opt(list, wanted)?
-        .ok_or_else(|| format!("queue '{wanted}' not found"))
+    resolve_queue_row_opt(list, wanted)?.ok_or_else(|| format!("queue '{wanted}' not found"))
 }
 
 fn queue_consumer_u64(
@@ -5018,11 +4931,21 @@ mod tests {
 
     #[test]
     fn created_kv_namespace_id_accepts_both_casings() {
-        let snake = serde_json::json!({"namespace": {"namespace_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa"}});
+        let snake =
+            serde_json::json!({"namespace": {"namespace_id": "aaaaaaaaaaaaaaaaaaaaaaaaaa"}});
         let camel = serde_json::json!({"namespace": {"namespaceId": "bbbbbbbbbbbbbbbbbbbbbbbbbb"}});
-        assert_eq!(created_kv_namespace_id(&snake), Some("aaaaaaaaaaaaaaaaaaaaaaaaaa"));
-        assert_eq!(created_kv_namespace_id(&camel), Some("bbbbbbbbbbbbbbbbbbbbbbbbbb"));
-        assert_eq!(created_kv_namespace_id(&serde_json::json!({"namespace": {}})), None);
+        assert_eq!(
+            created_kv_namespace_id(&snake),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(
+            created_kv_namespace_id(&camel),
+            Some("bbbbbbbbbbbbbbbbbbbbbbbbbb")
+        );
+        assert_eq!(
+            created_kv_namespace_id(&serde_json::json!({"namespace": {}})),
+            None
+        );
         assert_eq!(created_kv_namespace_id(&serde_json::json!({})), None);
     }
 
@@ -5428,9 +5351,11 @@ mod tests {
         path: &str,
         body: &[u8],
     ) -> (u16, String) {
-        let body: serde_json::Value = serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
+        let body: serde_json::Value =
+            serde_json::from_slice(body).unwrap_or(serde_json::Value::Null);
         let mut state = state.lock().unwrap();
-        let ok = |value: serde_json::Value| (200u16, serde_json::json!({"data": value}).to_string());
+        let ok =
+            |value: serde_json::Value| (200u16, serde_json::json!({"data": value}).to_string());
         let not_found = || {
             (
                 404u16,
@@ -5460,10 +5385,25 @@ mod tests {
             if !state.kv.iter().any(|row| row["title"] == title) {
                 state.kv.push(row.clone());
             }
-            return (201, serde_json::json!({"data": {"namespace": row}}).to_string());
+            return (
+                201,
+                serde_json::json!({"data": {"namespace": row}}).to_string(),
+            );
         }
         if method == "GET" && path.starts_with("/api/v1/cells/local/r2/buckets") {
-            return ok(serde_json::json!({"buckets": state.buckets}));
+            let team = query_param(path, "teamId").unwrap_or_default();
+            let buckets: Vec<serde_json::Value> = state
+                .buckets
+                .iter()
+                .filter(|row| {
+                    row.get("team_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("local")
+                        == team
+                })
+                .cloned()
+                .collect();
+            return ok(serde_json::json!({"buckets": buckets}));
         }
         if method == "POST" && path == "/api/v1/cells/local/r2/buckets" {
             if let Some(status) = state.r2_fail_once.take() {
@@ -5473,10 +5413,16 @@ mod tests {
                 );
             }
             let name = body["bucketName"].as_str().unwrap_or("").to_string();
-            let row = serde_json::json!({"bucket_name": name});
-            if !state.buckets.iter().any(|row| row["bucket_name"] == name) {
-                state.buckets.push(row.clone());
+            let team = body["teamId"].as_str().unwrap_or("").to_string();
+            let row = serde_json::json!({"bucket_name": name, "team_id": team});
+            if state.buckets.iter().any(|row| row["bucket_name"] == name) {
+                return (
+                    409,
+                    r#"{"error":{"code":"CONFLICT","message":"Bucket name already in use"}}"#
+                        .to_string(),
+                );
             }
+            state.buckets.push(row.clone());
             if state.r2_conflict_once {
                 state.r2_conflict_once = false;
                 return (
@@ -5485,7 +5431,10 @@ mod tests {
                         .to_string(),
                 );
             }
-            return (201, serde_json::json!({"data": {"bucket": row}}).to_string());
+            return (
+                201,
+                serde_json::json!({"data": {"bucket": row}}).to_string(),
+            );
         }
         if method == "GET" && path.starts_with("/api/v1/cells/local/d1/databases") {
             return ok(serde_json::json!({"databases": state.d1}));
@@ -5499,18 +5448,17 @@ mod tests {
             if !state.d1.iter().any(|row| row["name"] == name) {
                 state.d1.push(row.clone());
             }
-            return (201, serde_json::json!({"data": {"database": row}}).to_string());
+            return (
+                201,
+                serde_json::json!({"data": {"database": row}}).to_string(),
+            );
         }
         if method == "GET" && path.starts_with("/api/v1/cells/local/queues") {
             return ok(serde_json::json!({"queues": state.queues}));
         }
         if method == "POST" && path == "/api/v1/cells/local/queues" {
             let name = body["name"].as_str().unwrap_or("").to_string();
-            let existing = state
-                .queues
-                .iter()
-                .find(|row| row["name"] == name)
-                .cloned();
+            let existing = state.queues.iter().find(|row| row["name"] == name).cloned();
             let row = existing.unwrap_or_else(|| {
                 let row = serde_json::json!({
                     "queue_id": format!("q-{name}"),
@@ -5522,6 +5470,14 @@ mod tests {
             return (200, serde_json::json!({"data": {"queue": row}}).to_string());
         }
         not_found()
+    }
+
+    fn query_param(path: &str, key: &str) -> Option<String> {
+        let (_, query) = path.split_once('?')?;
+        query.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == key).then(|| value.to_string())
+        })
     }
 
     fn local_client(url: String) -> PlaneClient {
@@ -5812,7 +5768,7 @@ mod tests {
     #[tokio::test]
     async fn translate_bindings_auto_provisions_missing_resources() {
         let kv_generated = generated_resource_name("hello", "CACHE");
-        let r2_generated = generated_resource_name("hello", "BUCKET");
+        let r2_generated = scoped_generated_resource_name("hello", "BUCKET", "local", "local");
         let d1_generated = generated_resource_name("hello", "DB");
         let (url, server) = scripted_plane(
             vec![
@@ -5952,9 +5908,9 @@ mod tests {
                 "r2",
                 "BUCKET",
                 "R2",
-                generated_resource_name("hello", "BUCKET"),
+                scoped_generated_resource_name("hello", "BUCKET", "local", "local"),
                 "/api/v1/cells/local/r2/buckets",
-                serde_json::json!({"data":{"buckets":[{"bucket_name":generated_resource_name("hello", "BUCKET")}]}}).to_string(),
+                serde_json::json!({"data":{"buckets":[{"bucket_name":scoped_generated_resource_name("hello", "BUCKET", "local", "local")}]}}).to_string(),
             ),
             (
                 "d1",
@@ -6086,7 +6042,10 @@ mod tests {
         let err = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
             .await
             .unwrap_err();
-        assert!(err.contains("binding name 'SHARED' is declared more than once"), "{err}");
+        assert!(
+            err.contains("binding name 'SHARED' is declared more than once"),
+            "{err}"
+        );
         let requests = plane.requests();
         assert!(
             requests.iter().all(|request| request.starts_with("GET ")),
@@ -6134,7 +6093,10 @@ mod tests {
         let err = translate_plane_queue_consumers(&client, "local", "local", Some(&invalid))
             .await
             .unwrap_err();
-        assert!(err.contains("maxBatchTimeoutMs must be whole seconds"), "{err}");
+        assert!(
+            err.contains("maxBatchTimeoutMs must be whole seconds"),
+            "{err}"
+        );
         let self_dead_letter = serde_json::json!([
             {"queue": "new-queue", "deadLetterQueue": "new-queue"}
         ]);
@@ -6142,7 +6104,10 @@ mod tests {
             translate_plane_queue_consumers(&client, "local", "local", Some(&self_dead_letter))
                 .await
                 .unwrap_err();
-        assert!(err.contains("deadLetterQueue must differ from queue"), "{err}");
+        assert!(
+            err.contains("deadLetterQueue must differ from queue"),
+            "{err}"
+        );
         let requests = client_plane.requests();
         assert!(
             requests.iter().all(|request| request.starts_with("GET ")),
@@ -6154,7 +6119,7 @@ mod tests {
     async fn valid_bindings_create_only_missing_resources() {
         let auto_kv = generated_resource_name("hello", "AUTO");
         let db = generated_resource_name("hello", "DB");
-        let uploads = generated_resource_name("hello", "UPLOADS");
+        let uploads = scoped_generated_resource_name("hello", "UPLOADS", "local", "local");
         let mut initial = MockPlaneState::default();
         initial.kv.push(serde_json::json!({
             "namespace_id": "ns-existing",
@@ -6223,7 +6188,10 @@ mod tests {
         assert_eq!(state.kv.len(), 2);
         assert!(state.kv.iter().any(|row| row["title"] == "cache-ns"));
         assert_eq!(state.buckets.len(), 2);
-        assert!(state.buckets.iter().any(|row| row["bucket_name"] == "media"));
+        assert!(state
+            .buckets
+            .iter()
+            .any(|row| row["bucket_name"] == "media"));
         assert_eq!(state.d1.len(), 1);
         assert_eq!(state.queues.len(), 2);
     }
@@ -6241,15 +6209,9 @@ mod tests {
         let consumers = serde_json::json!([
             {"queue": "jobs", "deadLetterQueue": "dlq"}
         ]);
-        plan_plane_queue_consumers(
-            &client,
-            "local",
-            "local",
-            Some(&consumers),
-            &mut plan,
-        )
-        .await
-        .unwrap();
+        plan_plane_queue_consumers(&client, "local", "local", Some(&consumers), &mut plan)
+            .await
+            .unwrap();
         execute_plane_resource_plan(&client, "local", "local", &mut plan)
             .await
             .unwrap();
@@ -6280,7 +6242,7 @@ mod tests {
     #[tokio::test]
     async fn partial_create_failure_reports_created_and_retry_reuses_them() {
         let cache = generated_resource_name("hello", "CACHE");
-        let uploads = generated_resource_name("hello", "UPLOADS");
+        let uploads = scoped_generated_resource_name("hello", "UPLOADS", "local", "local");
         let mut initial = MockPlaneState::default();
         initial
             .buckets
@@ -6301,14 +6263,22 @@ mod tests {
         assert!(err.contains("retry the deploy"), "{err}");
         let first_requests = plane.requests();
         assert!(
-            !first_requests.iter().any(|request| request.starts_with("DELETE ")),
+            !first_requests
+                .iter()
+                .any(|request| request.starts_with("DELETE ")),
             "{first_requests:?}"
         );
         {
             let state = plane.state.lock().unwrap();
             assert_eq!(state.kv.len(), 1);
-            assert!(state.buckets.iter().any(|row| row["bucket_name"] == "media"));
-            assert!(!state.buckets.iter().any(|row| row["bucket_name"] == uploads));
+            assert!(state
+                .buckets
+                .iter()
+                .any(|row| row["bucket_name"] == "media"));
+            assert!(!state
+                .buckets
+                .iter()
+                .any(|row| row["bucket_name"] == uploads));
         }
         let out = translate_plane_bindings(&client, "local", "local", "hello", &bindings)
             .await
@@ -6325,9 +6295,7 @@ mod tests {
         assert_eq!(
             all_requests
                 .iter()
-                .filter(|request| {
-                    request.as_str() == "POST /api/v1/cells/local/kv/namespaces"
-                })
+                .filter(|request| { request.as_str() == "POST /api/v1/cells/local/kv/namespaces" })
                 .count(),
             1,
             "{all_requests:?}"
@@ -6341,19 +6309,27 @@ mod tests {
             "{all_requests:?}"
         );
         assert!(
-            !all_requests.iter().any(|request| request.starts_with("DELETE ")),
+            !all_requests
+                .iter()
+                .any(|request| request.starts_with("DELETE ")),
             "{all_requests:?}"
         );
         let state = plane.state.lock().unwrap();
         assert!(state.kv.iter().any(|row| row["title"] == cache));
-        assert!(state.buckets.iter().any(|row| row["bucket_name"] == "media"));
-        assert!(state.buckets.iter().any(|row| row["bucket_name"] == uploads));
+        assert!(state
+            .buckets
+            .iter()
+            .any(|row| row["bucket_name"] == "media"));
+        assert!(state
+            .buckets
+            .iter()
+            .any(|row| row["bucket_name"] == uploads));
     }
 
     #[tokio::test]
     async fn create_conflict_reuses_concurrently_created_resources() {
         let cache = generated_resource_name("hello", "CACHE");
-        let uploads = generated_resource_name("hello", "UPLOADS");
+        let uploads = scoped_generated_resource_name("hello", "UPLOADS", "local", "local");
         let mut initial = MockPlaneState::default();
         initial.kv_conflict_once = true;
         initial.r2_conflict_once = true;
@@ -6375,15 +6351,15 @@ mod tests {
         );
         let requests = plane.requests();
         assert!(
-            !requests.iter().any(|request| request.starts_with("DELETE ")),
+            !requests
+                .iter()
+                .any(|request| request.starts_with("DELETE ")),
             "{requests:?}"
         );
         assert_eq!(
             requests
                 .iter()
-                .filter(|request| {
-                    request.as_str() == "POST /api/v1/cells/local/kv/namespaces"
-                })
+                .filter(|request| { request.as_str() == "POST /api/v1/cells/local/kv/namespaces" })
                 .count(),
             1,
             "{requests:?}"
@@ -6400,7 +6376,7 @@ mod tests {
 
     #[tokio::test]
     async fn translate_bindings_auto_r2_stays_on_the_generated_bucket() {
-        let generated = generated_resource_name("hello", "media");
+        let generated = scoped_generated_resource_name("hello", "media", "local", "local");
         let (url, server) = scripted_plane(
             vec![
                 (
@@ -7120,13 +7096,249 @@ mod tests {
         let long_b = generated_resource_name(&long_worker, &long_lower);
         assert_eq!(long_a.len(), 63, "{long_a}");
         assert_eq!(long_b.len(), 63, "{long_b}");
-        assert!(
-            long_a
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        );
+        assert!(long_a
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'));
         assert!(!long_a.ends_with('-'));
         assert_ne!(long_a, long_b);
+    }
+
+    #[test]
+    fn scoped_generated_resource_name_is_team_and_cell_scoped() {
+        let scoped = scoped_generated_resource_name("api", "BUCKET", "cell-a", "team-a");
+        assert_eq!(scoped, "api-bucket--dcbe2753552bce77");
+        assert_eq!(
+            scoped,
+            scoped_generated_resource_name("api", "BUCKET", "cell-a", "team-a")
+        );
+        assert_ne!(
+            scoped,
+            scoped_generated_resource_name("api", "BUCKET", "cell-a", "team-b")
+        );
+        assert_ne!(
+            scoped,
+            scoped_generated_resource_name("api", "BUCKET", "cell-b", "team-a")
+        );
+        assert_ne!(
+            scoped_generated_resource_name("api", "BUCKET", "cell-a", "team-bc"),
+            scoped_generated_resource_name("api", "BUCKET", "cell-ab", "team-c")
+        );
+        assert_ne!(scoped, generated_resource_name("api", "BUCKET"));
+        assert_ne!(scoped, legacy_generated_resource_name("api", "BUCKET"));
+        assert!(scoped.starts_with("api-bucket--"), "{scoped}");
+
+        let long = scoped_generated_resource_name(
+            &"a".repeat(63),
+            &"B".repeat(64),
+            &"c".repeat(63),
+            &"t".repeat(63),
+        );
+        assert_eq!(long.len(), 63, "{long}");
+        assert!(long
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'));
+        assert!(!long.ends_with('-'));
+    }
+
+    async fn deploy_auto_r2(
+        client: &PlaneClient,
+        cell: &str,
+        team: &str,
+        worker: &str,
+        binding: &str,
+    ) -> Result<String, String> {
+        let out = translate_plane_bindings(
+            client,
+            cell,
+            team,
+            worker,
+            &serde_json::json!({"r2": {binding: {"autoProvision": true}}}),
+        )
+        .await?;
+        out[0]["resourceId"]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| "R2 binding has no resourceId".to_string())
+    }
+
+    #[tokio::test]
+    async fn auto_provisioned_r2_bucket_names_are_scoped_per_team_sequentially() {
+        let plane = MockPlane::start(MockPlaneState::default()).await;
+        let client = plane_client(plane.url.clone());
+        let team_a = deploy_auto_r2(&client, "local", "team-a", "api", "BUCKET")
+            .await
+            .unwrap();
+        let team_b = deploy_auto_r2(&client, "local", "team-b", "api", "BUCKET")
+            .await
+            .unwrap();
+        assert_eq!(
+            team_a,
+            scoped_generated_resource_name("api", "BUCKET", "local", "team-a")
+        );
+        assert_eq!(
+            team_b,
+            scoped_generated_resource_name("api", "BUCKET", "local", "team-b")
+        );
+        assert_ne!(team_a, team_b);
+        assert_eq!(plane.post_count("/api/v1/cells/local/r2/buckets"), 2);
+        let state = plane.state.lock().unwrap();
+        assert_eq!(state.buckets.len(), 2);
+        assert!(state
+            .buckets
+            .iter()
+            .any(|row| row["bucket_name"] == team_a && row["team_id"] == "team-a"));
+        assert!(state
+            .buckets
+            .iter()
+            .any(|row| row["bucket_name"] == team_b && row["team_id"] == "team-b"));
+    }
+
+    #[tokio::test]
+    async fn auto_provisioned_r2_bucket_names_are_scoped_per_team_concurrently() {
+        let plane = MockPlane::start(MockPlaneState::default()).await;
+        let client = plane_client(plane.url.clone());
+        let (team_a, team_b) = tokio::join!(
+            deploy_auto_r2(&client, "local", "team-a", "api", "BUCKET"),
+            deploy_auto_r2(&client, "local", "team-b", "api", "BUCKET"),
+        );
+        let team_a = team_a.unwrap();
+        let team_b = team_b.unwrap();
+        assert_eq!(
+            team_a,
+            scoped_generated_resource_name("api", "BUCKET", "local", "team-a")
+        );
+        assert_eq!(
+            team_b,
+            scoped_generated_resource_name("api", "BUCKET", "local", "team-b")
+        );
+        assert_ne!(team_a, team_b);
+        assert_eq!(plane.post_count("/api/v1/cells/local/r2/buckets"), 2);
+        let state = plane.state.lock().unwrap();
+        assert_eq!(state.buckets.len(), 2, "{:?}", state.buckets);
+        assert!(state
+            .buckets
+            .iter()
+            .any(|row| row["bucket_name"] == team_a && row["team_id"] == "team-a"));
+        assert!(state
+            .buckets
+            .iter()
+            .any(|row| row["bucket_name"] == team_b && row["team_id"] == "team-b"));
+    }
+
+    #[tokio::test]
+    async fn precreated_r2_bucket_in_another_team_does_not_block_auto_provision() {
+        let unscoped = generated_resource_name("api", "BUCKET");
+        let team_a_scoped = scoped_generated_resource_name("api", "BUCKET", "local", "team-a");
+        let mut initial = MockPlaneState::default();
+        initial
+            .buckets
+            .push(serde_json::json!({"bucket_name": unscoped, "team_id": "team-a"}));
+        initial
+            .buckets
+            .push(serde_json::json!({"bucket_name": team_a_scoped, "team_id": "team-a"}));
+        let plane = MockPlane::start(initial).await;
+        let client = plane_client(plane.url.clone());
+        let team_b = deploy_auto_r2(&client, "local", "team-b", "api", "BUCKET")
+            .await
+            .unwrap();
+        assert_eq!(
+            team_b,
+            scoped_generated_resource_name("api", "BUCKET", "local", "team-b")
+        );
+        assert_ne!(team_b, unscoped);
+        assert_ne!(team_b, team_a_scoped);
+        assert_eq!(plane.post_count("/api/v1/cells/local/r2/buckets"), 1);
+        let state = plane.state.lock().unwrap();
+        assert_eq!(state.buckets.len(), 3, "{:?}", state.buckets);
+        assert!(state
+            .buckets
+            .iter()
+            .any(|row| row["bucket_name"] == team_b && row["team_id"] == "team-b"));
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_inherits_unscoped_r2_generated_bucket() {
+        let prior = generated_resource_name("hello", "BUCKET");
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/hello".into(),
+                    200,
+                    detail_with_active_binding("R2", "BUCKET", &prior),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/r2/buckets".into(),
+                    200,
+                    serde_json::json!({"data":{"buckets":[{"bucket_name":prior}]}}).to_string(),
+                ),
+            ],
+            2,
+        )
+        .await;
+        let client = plane_client(url);
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "hello",
+            &serde_json::json!({"r2": {"BUCKET": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({"name":"BUCKET","type":"R2","resourceId":prior})]
+        );
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.iter().all(|path| path.starts_with("GET ")), "{seen:?}");
+        assert!(
+            !seen.iter().any(|path| path.contains("/workers?teamId=")),
+            "unscoped generated bucket is unambiguous: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn translate_bindings_auto_reuses_unscoped_r2_bucket_from_list() {
+        let prior = generated_resource_name("hello", "BUCKET");
+        let (url, server) = scripted_plane(
+            vec![
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/teams/local/workers/hello".into(),
+                    404,
+                    r#"{"error":{"code":"OF_WORKER_NOT_FOUND","message":"Worker not found"}}"#
+                        .into(),
+                ),
+                (
+                    "GET".into(),
+                    "/api/v1/cells/local/r2/buckets".into(),
+                    200,
+                    serde_json::json!({"data":{"buckets":[{"bucket_name":prior}]}}).to_string(),
+                ),
+            ],
+            2,
+        )
+        .await;
+        let client = plane_client(url);
+        let out = translate_plane_bindings(
+            &client,
+            "local",
+            "local",
+            "hello",
+            &serde_json::json!({"r2": {"BUCKET": {"autoProvision": true}}}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            vec![serde_json::json!({"name":"BUCKET","type":"R2","resourceId":prior})]
+        );
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert!(seen.iter().all(|path| path.starts_with("GET ")), "{seen:?}");
     }
 
     #[tokio::test]
@@ -7315,32 +7527,6 @@ mod tests {
             ]),
         ] {
             assert!(parse_plane_do_bindings(Some(&value)).is_err(), "{value}");
-        }
-    }
-
-    #[test]
-    fn workflow_declaration_validation_is_fail_closed() {
-        assert!(plane_workflow_declarations(None).unwrap().is_empty());
-        let valid = serde_json::json!([
-            {"name":"order-flow","binding":"WF","className":"OrderFlow","limitsSteps":10}
-        ]);
-        let parsed = plane_workflow_declarations(Some(&valid)).unwrap();
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].limits_steps, Some(10));
-        for value in [
-            serde_json::json!([{"name":"bad space","binding":"WF","className":"OrderFlow"}]),
-            serde_json::json!([{"name":"wf","binding":"1WF","className":"OrderFlow"}]),
-            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","limitsSteps":0}]),
-            serde_json::json!([{"name":"wf","binding":"WF","className":"OrderFlow","extra":true}]),
-            serde_json::json!([
-                {"name":"a","binding":"WF","className":"A"},
-                {"name":"a","binding":"WF2","className":"A"}
-            ]),
-        ] {
-            assert!(
-                plane_workflow_declarations(Some(&value)).is_err(),
-                "{value}"
-            );
         }
     }
 
@@ -7743,18 +7929,23 @@ mod tests {
         assert!(unselected.contains("no profile selected"), "{unselected}");
         let empty = resolve_profile_with(&PlaneConfig::default(), None, None).unwrap_err();
         assert!(empty.contains("not signed in"), "{empty}");
-        assert!(empty.contains("of login --site http://127.0.0.1:8787"), "{empty}");
+        assert!(
+            empty.contains("of login --site http://127.0.0.1:8787"),
+            "{empty}"
+        );
         assert!(!empty.contains("error sending request"), "{empty}");
         let missing =
             resolve_profile_with(&PlaneConfig::default(), Some("default"), None).unwrap_err();
-        assert!(missing.contains("profile 'default' does not exist"), "{missing}");
+        assert!(
+            missing.contains("profile 'default' does not exist"),
+            "{missing}"
+        );
         assert!(missing.contains("not signed in"), "{missing}");
         assert!(
             missing.contains("of login --site http://127.0.0.1:8787"),
             "{missing}"
         );
-        let missing =
-            resolve_profile_with(&two_profile_config(), Some("gamma"), None).unwrap_err();
+        let missing = resolve_profile_with(&two_profile_config(), Some("gamma"), None).unwrap_err();
         assert!(missing.contains("of profiles"), "{missing}");
     }
 

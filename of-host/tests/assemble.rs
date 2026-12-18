@@ -198,29 +198,9 @@ fn stub_do_storage_classes_cover_workflows_and_dos() {
         enable_sql: true,
         from_worker_id: None,
     }];
-    w.workflows = vec![snapshot_protocol::compute_desired::WorkflowDesired {
-        service_worker_id: None,
-        name: "order-flow".into(),
-        binding: "WF".into(),
-        class_name: "OrderFlow".into(),
-        unique_key: wf_ukey.clone(),
-        limits_steps: Some(0),
-        success_retention_ms: None,
-        error_retention_ms: None,
-        concurrency_limit: None,
-    }];
+    w.workflows = vec![workflow_decl(None, "order-flow", &wf_ukey)];
     let mut wf_only = worker("w2", "b.test", &digest);
-    wf_only.workflows = vec![snapshot_protocol::compute_desired::WorkflowDesired {
-        service_worker_id: None,
-        name: "f".into(),
-        binding: "WF".into(),
-        class_name: "F".into(),
-        unique_key: "f".repeat(64),
-        limits_steps: Some(0),
-        success_retention_ms: None,
-        error_retention_ms: None,
-        concurrency_limit: None,
-    }];
+    wf_only.workflows = vec![workflow_decl(None, "f", &"f".repeat(64))];
     let spec = assembler
         .assemble(&tenant("t1", vec![w, wf_only]), 1, 1)
         .unwrap();
@@ -250,6 +230,8 @@ fn workflow_decl(
         success_retention_ms: None,
         error_retention_ms: None,
         concurrency_limit: None,
+        admission_mode: None,
+        queue_depth_limit: None,
     }
 }
 
@@ -1098,7 +1080,7 @@ async fn isolation_launch_requires_root() {
         uid: 60_001,
         gid: 60_001,
     });
-    let launcher = of_host::launch::ProcessWorkerdLauncher;
+    let launcher = of_host::launch::ProcessWorkerdLauncher::default();
     match of_host::launch::WorkerdLauncher::launch(&launcher, &spec).await {
         Err(e) => assert!(format!("{e}").contains("euid 0"), "{e}"),
         Ok(_) => panic!("isolation launch must fail closed on non-root host"),

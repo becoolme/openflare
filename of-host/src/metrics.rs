@@ -6,8 +6,10 @@
 //! - `worker_id`/`tenant_id` (and their `worker`/`tenant` aliases):
 //!   platform ids from the signed desired — never worker names, Host
 //!   headers or request data. Series are capped per metric by
-//!   [`of_metrics::MAX_SERIES_PER_METRIC`] and every identity label
-//!   folds into `_overflow` beyond the cap. Series belonging to a
+//!   [`of_metrics::MAX_TOTAL_SERIES_PER_METRIC`]; every identity label
+//!   folds into `_overflow` beyond the first cap, and dynamically valued
+//!   enum labels eventually fold into the terminal all-`_overflow`
+//!   series. Series belonging to a
 //!   deleted tenant/worker are removed ([`forget_tenant`]/
 //!   [`forget_worker`]) rather than leaking for the process lifetime.
 //! - `status_class`/`outcome`/`reason`/`binding_type`: fixed enums.
@@ -155,6 +157,11 @@ fn declare_all(r: &Registry) {
         "of_host_ws_bytes_total",
         "WebSocket tunnel bytes by direction (client_to_worker, worker_to_client).",
     );
+    // ---- tenant ingress connection cap ----
+    r.declare_counter(
+        "of_host_ingress_connection_rejected_total",
+        "Tenant HTTP ingress connections closed immediately because the listener was at its connection cap.",
+    );
     // ---- network ingress (container -> Worker sockets) ----
     r.declare_counter(
         "of_host_network_ingress_connection_rejected_total",
@@ -278,6 +285,17 @@ fn declare_all(r: &Registry) {
     r.declare_counter(
         "of_host_switch_hold_rejects_total",
         "Requests refused during a switch hold (capacity|timeout).",
+    );
+    // IMG1 (#1127): `/cdn-cgi/image/` transform permit queueing and
+    // capacity rejections.
+    r.declare_histogram(
+        "of_host_image_transform_permit_wait_seconds",
+        "Time spent waiting for per-tenant and host-wide /cdn-cgi/image/ transform permits.",
+        DURATION_BUCKETS,
+    );
+    r.declare_counter(
+        "of_host_image_transform_rejected_total",
+        "/cdn-cgi/image/ transforms rejected after the permit wait timed out (reason tenant_busy|host_busy).",
     );
     r.declare_gauge(
         "of_host_switch_held_inflight",
@@ -1201,6 +1219,28 @@ mod tests {
         assert!(
             text.contains("of_host_network_ingress_connection_rejected_total"),
             "network ingress rejection counter missing from /metrics"
+        );
+    }
+
+    #[test]
+    fn tenant_ingress_rejection_series_is_exported() {
+        let text = super::registry().render();
+        assert!(
+            text.contains("of_host_ingress_connection_rejected_total"),
+            "tenant ingress rejection counter missing from /metrics"
+        );
+    }
+
+    #[test]
+    fn image_transform_permit_metrics_are_declared() {
+        let text = super::registry().render();
+        assert!(
+            text.contains("# TYPE of_host_image_transform_permit_wait_seconds histogram"),
+            "image transform permit wait histogram missing from /metrics"
+        );
+        assert!(
+            text.contains("# TYPE of_host_image_transform_rejected_total counter"),
+            "image transform rejection counter missing from /metrics"
         );
     }
 }

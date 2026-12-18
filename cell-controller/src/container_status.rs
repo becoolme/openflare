@@ -22,6 +22,7 @@
 //!   the runner also proves the current contract by emitting
 //!   `verifiedStopped`; desired-stopped alone is never no-writer evidence.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -189,14 +190,14 @@ impl StatusSource for FileStatusSource {
 pub struct HttpStatusSink {
     http: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl HttpStatusSink {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -211,7 +212,7 @@ impl HttpStatusSink {
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
-            token,
+            token: token.into_token_provider(),
         })
     }
 }
@@ -226,7 +227,7 @@ impl StatusSink for HttpStatusSink {
         let resp = self
             .http
             .post(&self.url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .header("content-type", "application/json")
             .body(body)
             .send()

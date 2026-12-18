@@ -12,10 +12,7 @@ use super::args::{arg, num_flag};
 /// request representation. The URL is already the operator-facing target;
 /// repeating reqwest's `error sending request for url (...)` chain adds noise
 /// and can make a default loopback target look like an application bug.
-pub fn plane_unreachable_message(
-    url: &str,
-    transport_error: impl std::fmt::Display,
-) -> String {
+pub fn plane_unreachable_message(url: &str, transport_error: impl std::fmt::Display) -> String {
     let raw = transport_error.to_string().to_ascii_lowercase();
     let reason = if raw.contains("timed out") {
         "the request timed out"
@@ -195,7 +192,10 @@ mod tests {
             "plane request failed: error sending request for url (http://127.0.0.1:8787/api/v1/identity): client error (Connect): tcp connect error: Connection refused (os error 61)",
         );
         assert!(err.contains("http://127.0.0.1:8787"), "{err}");
-        assert!(err.contains("default local all-in-one plane address"), "{err}");
+        assert!(
+            err.contains("default local all-in-one plane address"),
+            "{err}"
+        );
         assert!(err.contains("connection refused"), "{err}");
         assert!(!err.contains("error sending request"), "{err}");
         assert!(!err.contains("/api/v1/identity"), "{err}");
@@ -205,12 +205,18 @@ mod tests {
     fn unreachable_message_classifies_without_copying_transport_details() {
         for (raw, reason) in [
             ("plane request failed: operation timed out", "timed out"),
-            ("plane request failed: dns error: failed to lookup address", "DNS lookup failed"),
+            (
+                "plane request failed: dns error: failed to lookup address",
+                "DNS lookup failed",
+            ),
             (
                 "plane request failed: tls certificate verify failed",
                 "TLS certificate verification failed",
             ),
-            ("plane request failed: tls handshake eof", "TLS handshake failed"),
+            (
+                "plane request failed: tls handshake eof",
+                "TLS handshake failed",
+            ),
         ] {
             let err = plane_unreachable_message("https://plane.example.com", raw);
             assert!(err.contains(reason), "{err}");

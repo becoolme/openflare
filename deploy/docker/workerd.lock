@@ -1,31 +1,24 @@
 {
   "source": "github-release",
-  "version": "vrt-20261125-31ed629",
+  "version": "of-20261216-ef19b0a",
   "upstream": {
-    "version": "1.20261123.1",
-    "commit": "c5730a83eb1bb1405312cbc5ccdc8cd4f19d2d15"
+    "version": "1.20261214.1",
+    "commit": "a28e38fda113095d392f5441952fc9627bc81be6"
   },
   "artifacts": {
     "linux-x64": {
-      "url": "https://github.com/becoolme/workerd/releases/download/vrt-20261125-31ed629/workerd-linux-x64.gz",
-      "archiveSha256": "00dd1ed7d33368e1d4dd53850336efc2b774a46c08f1fd860e4dcce632ffd9c3",
-      "binarySha256": "ff7beec49b445d8b3ba8494d87d691a61977197d60f306f95b546ebc56db097f",
-      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/vrt-20261125-31ed629/workerd.capnp",
-      "capnpSha256": "72497e8c22a37d01d97956baefb16fc7c7f538c3d394125eaf96488e220368fb"
+      "url": "https://github.com/becoolme/workerd/releases/download/of-20261216-ef19b0a/workerd-linux-x64.gz",
+      "archiveSha256": "eb7b0d206a95d3ddfafde3dc2cf78b15bf27f7a10103198ac13dc12a9d74253b",
+      "binarySha256": "87a8c92d9db8ea70d708638c7bf9a8b78da8536a6f946f89221495f4c2ab128d",
+      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/of-20261216-ef19b0a/workerd.capnp",
+      "capnpSha256": "9eadef091ba799b19d3f37e885cee4364ab7f70a1bcbb35f129f011a75efe38c"
     },
     "linux-arm64": {
-      "url": "https://github.com/becoolme/workerd/releases/download/vrt-20261125-31ed629/workerd-linux-arm64.gz",
-      "archiveSha256": "7a2428078f4c04aa7207c552b93cb368b84ea0bface9f8c5bb145c0081b97f85",
-      "binarySha256": "0633807949047b645f834c0c343986de0114bc809f978f0d85bfae7d5968ae5f",
-      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/vrt-20261125-31ed629/workerd.capnp",
-      "capnpSha256": "72497e8c22a37d01d97956baefb16fc7c7f538c3d394125eaf96488e220368fb"
-    },
-    "darwin-arm64": {
-      "url": "https://github.com/becoolme/workerd/releases/download/vrt-20261125-31ed629/workerd-darwin-arm64.gz",
-      "archiveSha256": "6a5bf0c44b2d92fc6c2e6a0f5d67c27923a971740946b83756ca9406e405f7e6",
-      "binarySha256": "810c747347ec39eef7398eaad91465c24441bdc6bc523cc046bf5fcf9cabce84",
-      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/vrt-20261125-31ed629/workerd.capnp",
-      "capnpSha256": "72497e8c22a37d01d97956baefb16fc7c7f538c3d394125eaf96488e220368fb"
+      "url": "https://github.com/becoolme/workerd/releases/download/of-20261216-ef19b0a/workerd-linux-arm64.gz",
+      "archiveSha256": "c74c3ff7a0a53b721169f3d67be7e7761a09cf6a961957278be0dd8e1fc44b2b",
+      "binarySha256": "389d0610b96f2b77e315d1d5de03886e4c6b11f146fa35c313216606f1e6df4b",
+      "capnpUrl": "https://github.com/becoolme/workerd/releases/download/of-20261216-ef19b0a/workerd.capnp",
+      "capnpSha256": "9eadef091ba799b19d3f37e885cee4364ab7f70a1bcbb35f129f011a75efe38c"
     }
   }
 }

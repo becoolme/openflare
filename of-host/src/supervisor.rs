@@ -728,6 +728,10 @@ pub struct TenantRuntime {
     do_freeze_notify: Notify,
     /// W4-r2: serialized-switch request-hold gate (see SwitchGate).
     pub switch_gate: SwitchGate,
+    /// IMG1 (#1127): per-tenant `/cdn-cgi/image/` transform permits.
+    /// Kept on the tenant runtime so fairness state follows the tenant
+    /// lifecycle without a host-wide map to clean up.
+    image_transform_permits: tokio::sync::Semaphore,
     /// MIG-4: worker ids the last launch failure was attributed to
     /// (`service worker-<id>` in sanitized stderr, validated against
     /// the desired worker set). Drives precise `workerIds` on tenant
@@ -801,6 +805,9 @@ impl TenantRuntime {
             do_freeze_requests: std::sync::Mutex::new(Vec::new()),
             do_freeze_notify: Notify::new(),
             switch_gate: SwitchGate::default(),
+            image_transform_permits: tokio::sync::Semaphore::new(
+                crate::cdn_cgi::MAX_CONCURRENT_TRANSFORMS_PER_TENANT,
+            ),
             attributed_workers: arc_swap::ArcSwap::from_pointee(Vec::new()),
             excluded_workers: arc_swap::ArcSwap::from_pointee(Vec::new()),
             born: Instant::now(),
@@ -942,6 +949,11 @@ impl TenantRuntime {
     /// Tenant id.
     pub fn tenant_id(&self) -> &str {
         &self.tenant_id
+    }
+
+    /// IMG1 (#1127): per-tenant `/cdn-cgi/image/` transform permits.
+    pub fn image_transform_permits(&self) -> &tokio::sync::Semaphore {
+        &self.image_transform_permits
     }
 
     /// Current lifecycle state.
@@ -2290,7 +2302,7 @@ pub struct DoSnapCtx {
 impl Default for SupervisorDeps {
     fn default() -> Self {
         Self {
-            launcher: Arc::new(crate::launch::ProcessWorkerdLauncher),
+            launcher: Arc::new(crate::launch::ProcessWorkerdLauncher::default()),
             probe_factory: Arc::new(|| Box::new(JsonLineControlParser::new())),
             sampler: Arc::new(crate::monitor::OsSampler),
             assembler: None,
@@ -3387,7 +3399,10 @@ impl Actor {
     /// DO dir (empty when the tenant dir is unknown or unreadable).
     fn worker_class_dirs(&self, worker_id: &str) -> Vec<String> {
         if !crate::wf_delete::is_single_component(worker_id) {
-            tracing::warn!(worker = worker_id, "refusing class scan for a non-component worker id");
+            tracing::warn!(
+                worker = worker_id,
+                "refusing class scan for a non-component worker id"
+            );
             return Vec::new();
         }
         let Some(dir) = &self.do_tenant_dir else {
@@ -6578,6 +6593,12 @@ impl Actor {
     /// runs — `workerd test` BINDS declared sockets, so the probe uses
     /// the isolated variant (same dir ⇒ same embeds) and never
     /// collides with the live generation's `unix:` sockets.
+    ///
+    /// The check child runs as the tenant uid under isolation (same as
+    /// the live launch), so the scratch disk dirs and the twin config
+    /// get the same ownership handoff as the assembled generation dir
+    /// (already chowned by assemble, before this runs); the
+    /// secret-bearing twin lands 0600 via the shared atomic writer.
     fn preflight_prep(spec: &TenantLaunchSpec) -> Result<PathBuf, String> {
         let text =
             std::fs::read_to_string(&spec.config_path).map_err(|e| format!("config read: {e}"))?;
@@ -6586,8 +6607,31 @@ impl Actor {
         let twin = spec.work_dir.join("config.preflight.capnp");
         let isolated = of_config::check::isolated_variant(&text, &scratch)
             .map_err(|e| format!("preflight config: {e}"))?;
-        std::fs::write(&twin, isolated).map_err(|e| format!("preflight config: {e}"))?;
+        crate::assemble::chown_gen_dir(&scratch, spec.isolation)
+            .map_err(|e| format!("preflight dir: {e}"))?;
+        if let Ok(entries) = std::fs::read_dir(&scratch) {
+            for e in entries.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    crate::assemble::chown_gen_dir(&e.path(), spec.isolation)
+                        .map_err(|e| format!("preflight dir: {e}"))?;
+                }
+            }
+        }
+        of_securefs::atomic_write_ephemeral(&twin, isolated.as_bytes(), 0o600)
+            .map_err(|e| format!("preflight config: {e}"))?;
+        crate::assemble::chown_isolated(&twin, spec.isolation)
+            .map_err(|e| format!("preflight config: {e}"))?;
         Ok(twin)
+    }
+
+    /// Whether the host runs with per-tenant isolation (the
+    /// assembler's policy) — the preflight fails closed when it does
+    /// and a spec carries no tenant identity.
+    fn isolation_required(&self) -> bool {
+        self.deps
+            .assembler
+            .as_ref()
+            .is_some_and(|a| a.isolation_required())
     }
 
     /// MIG-9: run the bounded config preflight OFF the actor thread
@@ -6642,7 +6686,9 @@ impl Actor {
             .env
             .values()
             .map(|v| v.expose().to_string())
+            .chain(attempt.base_env.values().cloned())
             .collect();
+        let isolation = preflight_isolation(&attempt, self.isolation_required());
         let timeout = self.preflight_timeout;
         self.preflight = Some(PreflightCtx {
             seq,
@@ -6663,6 +6709,7 @@ impl Actor {
                     &external_addrs,
                     &extra_args,
                     needles.into_iter(),
+                    &isolation,
                     timeout,
                     cancel_in_check,
                 )
@@ -10021,6 +10068,7 @@ fn preflight_workerd<I: Iterator<Item = String>>(
         external_addrs,
         extra_args,
         &needles.collect::<Vec<_>>(),
+        &of_config::check::CheckIsolation::default(),
         timeout,
     )
 }
@@ -10029,7 +10077,8 @@ fn preflight_workerd<I: Iterator<Item = String>>(
 /// spawn_blocking task — identical check, plus the actor's cancel
 /// flag. When it flips (stop/supersede), the check group-kills and
 /// reaps the child inside one wait tick; `CheckKind::Cancelled` is
-/// never a config verdict.
+/// never a config verdict. `isolation` carries the live launch's
+/// tenant identity + environment allowlist.
 #[allow(clippy::too_many_arguments)]
 fn preflight_workerd_cancellable<I: Iterator<Item = String>>(
     binary: &Path,
@@ -10037,6 +10086,7 @@ fn preflight_workerd_cancellable<I: Iterator<Item = String>>(
     external_addrs: &[of_config::ExternalAddr],
     extra_args: &[String],
     needles: I,
+    isolation: &of_config::check::CheckIsolation,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
 ) -> Result<(), of_config::check::CheckFailure> {
@@ -10046,9 +10096,37 @@ fn preflight_workerd_cancellable<I: Iterator<Item = String>>(
         external_addrs,
         extra_args,
         &needles.collect::<Vec<_>>(),
+        isolation,
         timeout,
         cancel,
     )
+}
+
+/// The check child's isolation for `spec` — exactly what the live
+/// launcher applies: the spec's tenant identity and its environment
+/// allowlist (`base_env` + `env`). `required` is the host's isolation
+/// policy: with it on, a spec without an identity fails the check
+/// closed instead of running it with host credentials.
+fn preflight_isolation(
+    spec: &TenantLaunchSpec,
+    required: bool,
+) -> of_config::check::CheckIsolation {
+    of_config::check::CheckIsolation {
+        required,
+        identity: spec.isolation,
+        rlimits: spec.limits.rlimits,
+        env: Some(
+            spec.base_env
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .chain(
+                    spec.env
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.expose().to_string())),
+                )
+                .collect(),
+        ),
+    }
 }
 
 async fn launch_one(
@@ -10760,6 +10838,13 @@ pub trait TenantAssembler: Send + Sync {
     /// tenant assembly — default no-op so non-isolating assemblers
     /// need no state.
     fn sync_desired_tenants(&self, _tenant_ids: &[String]) {}
+
+    /// Whether this assembler runs tenants under per-tenant uid/gid
+    /// isolation. The launch preflight fails closed when it does and a
+    /// spec carries no identity. Default: no isolation policy.
+    fn isolation_required(&self) -> bool {
+        false
+    }
 
     /// Render + materialize one generation for `tenant`.
     fn assemble(
@@ -11884,6 +11969,14 @@ mod tests {
     use super::*;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
+
+    mod write_executable {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../test-support/write_executable.rs"
+        ));
+    }
+    use write_executable::write_executable_script;
 
     fn tmpdir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -13219,13 +13312,11 @@ mod tests {
     /// stderr, exits `code`.
     fn fake_workerd(dir: &Path, script: &str, code: i32) -> PathBuf {
         let bin = dir.join("workerd");
-        std::fs::write(
+        write_executable_script(
             &bin,
-            format!("#!/bin/sh\ncat <<'EOF' >&2\n{script}\nEOF\nexit {code}\n"),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            &format!("#!/bin/sh\ncat <<'EOF' >&2\n{script}\nEOF\nexit {code}\n"),
+            0o755,
+        );
         bin
     }
 
@@ -13291,6 +13382,68 @@ mod tests {
             PREFLIGHT_TEST_TIMEOUT,
         )
         .expect_err("silent non-zero exit must not pass as 'no tests'");
+    }
+
+    /// The preflight child gets the live launch's identity and
+    /// environment allowlist (`base_env` + `env`), nothing else.
+    #[test]
+    fn preflight_isolation_mirrors_the_launch_spec() {
+        let dir = tmpdir("pf-iso-spec");
+        let mut spec = test_spec(&dir);
+        spec.base_env.insert("PATH".into(), "/usr/bin:/bin".into());
+        spec.env.insert(
+            "OF_SECRET_X".into(),
+            of_config::SecretValue::new("sv".to_string()),
+        );
+        spec.isolation = Some(crate::spec::TenantIsolation {
+            uid: 4242,
+            gid: 4242,
+        });
+        let iso = preflight_isolation(&spec, true);
+        assert!(iso.required);
+        assert_eq!(iso.identity, spec.isolation);
+        let env = iso.env.expect("env is always an explicit allowlist");
+        assert!(env.contains(&("PATH".into(), "/usr/bin:/bin".into())));
+        assert!(env.contains(&("OF_SECRET_X".into(), "sv".into())));
+        assert_eq!(env.len(), 2, "{env:?}");
+    }
+
+    /// Fail closed: a host running with isolation whose spec carries no
+    /// tenant identity never runs the check with host credentials.
+    #[test]
+    fn preflight_fails_closed_when_isolation_lacks_identity() {
+        let dir = tmpdir("pf-iso-closed");
+        let cfg = dir.join("config.capnp");
+        std::fs::write(&cfg, b"(services = [])").unwrap();
+        let bin = fake_workerd(&dir, "No tests found!", 1);
+        let mut spec = test_spec(&dir);
+        spec.base_env.insert("PATH".into(), "/usr/bin:/bin".into());
+        assert!(spec.isolation.is_none());
+        let err = preflight_workerd_cancellable(
+            &bin,
+            &cfg,
+            &[],
+            &[],
+            std::iter::empty(),
+            &preflight_isolation(&spec, true),
+            PREFLIGHT_TEST_TIMEOUT,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect_err("isolation required without identity must reject");
+        assert_eq!(err.kind, of_config::check::CheckKind::Rejected, "{err:?}");
+        assert!(err.detail.contains("no tenant identity"), "{err:?}");
+        // Same spec on a non-isolating host: the check runs and passes.
+        preflight_workerd_cancellable(
+            &bin,
+            &cfg,
+            &[],
+            &[],
+            std::iter::empty(),
+            &preflight_isolation(&spec, false),
+            PREFLIGHT_TEST_TIMEOUT,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .expect("no isolation policy: the check runs");
     }
 
     #[test]
@@ -13475,9 +13628,7 @@ mod tests {
         std::fs::write(spec_dir.join("config.capnp"), b"(services = [])").unwrap();
         // A `workerd test` that never returns.
         let bin = dir.join("wedged-workerd");
-        std::fs::write(&bin, "#!/bin/sh\nsleep 30\n").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&bin, "#!/bin/sh\nsleep 30\n", 0o755);
         actor.desired_spec.as_mut().unwrap().binary = bin;
         let t0 = Instant::now();
         actor.start_pending_launch(false);
@@ -13523,15 +13674,7 @@ mod tests {
         let spec_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
         std::fs::write(spec_dir.join("config.capnp"), b"(services = [])").unwrap();
         let bin = dir.join("wedged-workerd");
-        std::fs::write(
-            &bin,
-            "#!/bin/sh
-sleep 10
-",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_executable_script(&bin, "#!/bin/sh\nsleep 10\n", 0o755);
         actor.desired_spec.as_mut().unwrap().binary = bin;
         let t0 = Instant::now();
         actor.start_pending_launch(false);
@@ -13588,18 +13731,14 @@ sleep 10
         // group must die, not just the leader.
         let pidfile = dir.join("child.pid");
         let bin = dir.join("wedged-workerd");
-        std::fs::write(
+        write_executable_script(
             &bin,
-            format!(
-                "#!/bin/sh
-sleep 30 & echo $! > {}; wait
-",
+            &format!(
+                "#!/bin/sh\nsleep 30 & echo $! > {}; wait\n",
                 pidfile.display()
             ),
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            0o755,
+        );
         actor.desired_spec.as_mut().unwrap().binary = bin;
         actor.start_pending_launch(false);
         assert!(actor.preflight.is_some());
@@ -13677,15 +13816,7 @@ sleep 30 & echo $! > {}; wait
             let spec_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
             std::fs::write(spec_dir.join("config.capnp"), b"(services = [])").unwrap();
             let bin = dir.join("wedged-workerd");
-            std::fs::write(
-                &bin,
-                "#!/bin/sh
-sleep 10
-",
-            )
-            .unwrap();
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            write_executable_script(&bin, "#!/bin/sh\nsleep 10\n", 0o755);
             actor.desired_spec.as_mut().unwrap().binary = bin;
             (actor, wal)
         };
@@ -16530,7 +16661,10 @@ sleep 10
         };
         let asm: Arc<dyn TenantAssembler> = Arc::new(NullAssembler);
         host.converge(&desired, &asm);
-        assert!(root.exists(), "the tenant dir survives a `..` worker tombstone");
+        assert!(
+            root.exists(),
+            "the tenant dir survives a `..` worker tombstone"
+        );
         assert!(
             root.join("w1").join(&key).join("sqlite.db").exists(),
             "the worker data survives a `..` worker tombstone"
@@ -17270,6 +17404,7 @@ sleep 10
         worker.durable_object_classes[0].unique_key = k2.clone();
         let tenant = snapshot_protocol::compute_desired::TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "t".into(),
             workers: vec![worker],
@@ -17345,20 +17480,19 @@ sleep 10
         let (mut host, store) = purge_host(&dir);
         of_objstore::block_on_store(store.put(&format!("do/{ukey}/obj"), b"x")).unwrap();
         let mut declarer = taint_worker("wdecl", vec![], false);
-        declarer.workflows = vec![snapshot_protocol::compute_desired::WorkflowDesired {
-            service_worker_id: Some("wdef".to_string()),
-            name: "pipe".to_string(),
-            binding: "PIPE".to_string(),
-            class_name: "Pipe".to_string(),
-            unique_key: ukey.clone(),
-            limits_steps: Some(0),
-            success_retention_ms: None,
-            error_retention_ms: None,
-            concurrency_limit: None,
-        }];
+        declarer.workflows = vec![serde_json::from_value(serde_json::json!({
+            "serviceWorkerId": "wdef",
+            "name": "pipe",
+            "binding": "PIPE",
+            "className": "Pipe",
+            "uniqueKey": ukey,
+            "limitsSteps": 0
+        }))
+        .unwrap()];
         let defining = taint_worker("wdef", vec![], false);
         let tenant = snapshot_protocol::compute_desired::TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "t".into(),
             workers: vec![declarer, defining],
@@ -18392,14 +18526,15 @@ sleep 10
                 subrequests: 0,
                 outbound_connections: 0,
             },
+            traffic_split: Vec::new(),
         }
     }
-
     fn taint_tenant(
         workers: Vec<snapshot_protocol::compute_desired::WorkerDesired>,
     ) -> std::collections::BTreeSet<String> {
         do_tainted_workers(&snapshot_protocol::compute_desired::TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: "t".into(),
             workers,
@@ -18722,6 +18857,7 @@ sleep 10
         desired.relaunch = Some(crate::spec::RelaunchCtx {
             tenant: snapshot_protocol::compute_desired::TenantDesired {
                 networks: Vec::new(),
+                edge_security: None,
                 standalone_containers: Vec::new(),
                 tenant_id: "t".into(),
                 workers: vec![taint_worker("w0", vec![], true)],
@@ -19265,6 +19401,7 @@ sleep 10
         desired.relaunch = Some(crate::spec::RelaunchCtx {
             tenant: snapshot_protocol::compute_desired::TenantDesired {
                 networks: Vec::new(),
+                edge_security: None,
                 standalone_containers: Vec::new(),
                 tenant_id: "t".into(),
                 workers: vec![taint_worker("w0", vec![], true)],

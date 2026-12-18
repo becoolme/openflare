@@ -74,6 +74,13 @@ fn vendored_engine_exports_expected_entrypoints() {
         "OF engine fork carries the concurrency coordinator"
     );
     assert!(
+        src.contains("workflow.queue_full")
+            && src.contains("_of_wf_instances")
+            && src.contains("releaseForWait")
+            && src.contains("reacquire"),
+        "OF engine fork carries queued workflow admission"
+    );
+    assert!(
         src.contains("ofInstanceRetention") && src.contains("OF_RETENTION_POLICY"),
         "OF engine fork carries per-instance retention overrides"
     );
@@ -81,6 +88,11 @@ fn vendored_engine_exports_expected_entrypoints() {
     assert!(
         wrapped.contains("makeBinding"),
         "wrapped bundle exports makeBinding factory"
+    );
+    let wrapped_of = std::str::from_utf8(of_config::workflows::WRAPPED_BINDING_OF_JS).unwrap();
+    assert!(
+        wrapped_of.contains("admissionMode") && wrapped_of.contains("instance.create_unconfirmed"),
+        "OF wrapped binding confirms durable queued creates"
     );
 }
 

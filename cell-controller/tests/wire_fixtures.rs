@@ -573,6 +573,7 @@ fn desired_ack_fixture() {
             container_instance_types: true,
             container_max_instances: true,
             container_registry_credentials: true,
+            edge_security: false,
             standalone_containers: false,
             container_tcp_ports: false,
             standalone_containers_public_tcp: None,
@@ -596,6 +597,7 @@ fn desired_ack_fixture() {
             container_exec: false,
             container_stopped_state: false,
             container_stopped_volume_archive: false,
+            version_traffic_splits: true,
         }),
     };
     check(

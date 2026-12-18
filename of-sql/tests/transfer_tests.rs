@@ -26,7 +26,7 @@ fn ctx() -> TxnCtx {
         deadline: Instant::now() + Duration::from_secs(60),
         dedup: None,
         query_source: of_sql::qstats::QuerySource::Internal,
-}
+    }
 }
 
 fn dedup_ctx(seq: u64) -> TxnCtx {
@@ -35,7 +35,7 @@ fn dedup_ctx(seq: u64) -> TxnCtx {
         deadline: Instant::now() + Duration::from_secs(60),
         dedup: Some((1, seq)),
         query_source: of_sql::qstats::QuerySource::Internal,
-}
+    }
 }
 
 fn open(tmp: &TempDir, name: &str) -> RusqliteEngine {
@@ -227,7 +227,11 @@ INSERT INTO mid VALUES (2);";
     // `mid` was created inside the rolled-back transaction: gone; only the
     // pre-existing table remains in the user schema.
     let schema = user_schema(&dst);
-    assert_eq!(schema.len(), 1, "rolled-back objects must not survive: {schema:?}");
+    assert_eq!(
+        schema.len(),
+        1,
+        "rolled-back objects must not survive: {schema:?}"
+    );
     assert!(schema[0].contains("pre"), "{schema:?}");
 }
 
@@ -285,7 +289,8 @@ fn import_cannot_touch_internal_tables() {
     let dst = open(&tmp, "guarded.sqlite");
     batch(&dst, &["CREATE TABLE u (id INTEGER PRIMARY KEY)"]).unwrap();
 
-    let evil = "INSERT INTO _of_dedup(epoch,seq,result_json,req_sha,committed_at) VALUES(9,9,'{}','',0);";
+    let evil =
+        "INSERT INTO _of_dedup(epoch,seq,result_json,req_sha,committed_at) VALUES(9,9,'{}','',0);";
     assert!(import(&dst, evil).is_err());
     let evil2 = "DROP TABLE _of_dedup;";
     assert!(import(&dst, evil2).is_err());
@@ -339,7 +344,10 @@ fn export_modes_and_table_subsets() {
         },
     );
     assert!(schema.contains("CREATE TABLE a"));
-    assert!(!schema.contains("INSERT INTO \"a\""), "schema-only must carry no data: {schema}");
+    assert!(
+        !schema.contains("INSERT INTO \"a\""),
+        "schema-only must carry no data: {schema}"
+    );
     assert!(schema.contains("CREATE VIEW av"));
 
     let data = export_opts(
@@ -351,7 +359,10 @@ fn export_modes_and_table_subsets() {
         },
     );
     assert!(data.contains("INSERT INTO \"a\""));
-    assert!(!data.contains("CREATE TABLE a ("), "data-only must carry no schema: {data}");
+    assert!(
+        !data.contains("CREATE TABLE a ("),
+        "data-only must carry no schema: {data}"
+    );
 
     let subset: HashSet<String> = ["a".to_string()].into_iter().collect();
     let partial = export_opts(
@@ -363,10 +374,22 @@ fn export_modes_and_table_subsets() {
         },
     );
     assert!(partial.contains("CREATE TABLE a"));
-    assert!(partial.contains("CREATE INDEX a_v"), "indexes follow their table");
-    assert!(!partial.contains("CREATE TABLE b"), "unlisted tables excluded: {partial}");
-    assert!(!partial.contains("INSERT INTO \"b\""), "unlisted table data excluded");
-    assert!(!partial.contains("CREATE VIEW av"), "views excluded under a subset");
+    assert!(
+        partial.contains("CREATE INDEX a_v"),
+        "indexes follow their table"
+    );
+    assert!(
+        !partial.contains("CREATE TABLE b"),
+        "unlisted tables excluded: {partial}"
+    );
+    assert!(
+        !partial.contains("INSERT INTO \"b\""),
+        "unlisted table data excluded"
+    );
+    assert!(
+        !partial.contains("CREATE VIEW av"),
+        "views excluded under a subset"
+    );
 
     // The subset export imports cleanly into a fresh database.
     let dst = open(&tmp, "subset.sqlite");
@@ -401,8 +424,14 @@ fn export_subset_missing_tables_fail_closed() {
     let msg = err.to_string();
     assert!(msg.contains("nope"), "missing tables named sorted: {msg}");
     assert!(msg.contains("zz"), "missing tables named sorted: {msg}");
-    assert!(msg.find("nope").unwrap() < msg.find("zz").unwrap(), "sorted: {msg}");
-    assert!(buf.is_empty(), "validation precedes streaming, no torn bytes");
+    assert!(
+        msg.find("nope").unwrap() < msg.find("zz").unwrap(),
+        "sorted: {msg}"
+    );
+    assert!(
+        buf.is_empty(),
+        "validation precedes streaming, no torn bytes"
+    );
 
     // Internal bookkeeping tables exist physically in every database file
     // (_of_dedup is created by the engine itself) yet must never satisfy a
@@ -420,7 +449,10 @@ fn export_subset_missing_tables_fail_closed() {
             },
         )
         .unwrap_err();
-    assert!(err.to_string().contains("_of_dedup"), "internal names never exist: {err}");
+    assert!(
+        err.to_string().contains("_of_dedup"),
+        "internal names never exist: {err}"
+    );
 }
 
 /// Fail-closed cap: an export that would exceed max_bytes errors instead of
@@ -477,5 +509,9 @@ fn export_runs_alongside_the_writer() {
     batch(&src, &["INSERT INTO w VALUES (2)"]).unwrap();
     assert_eq!(scalar(&src, "SELECT COUNT(*) AS c FROM w"), 2);
     let script2 = export(&src);
-    assert!(script2.contains("VALUES(2);") || script2.contains("VALUES(1);\nINSERT INTO \"w\" (\"id\") VALUES(2);") || script2.matches("INSERT INTO \"w\"").count() == 2);
+    assert!(
+        script2.contains("VALUES(2);")
+            || script2.contains("VALUES(1);\nINSERT INTO \"w\" (\"id\") VALUES(2);")
+            || script2.matches("INSERT INTO \"w\"").count() == 2
+    );
 }

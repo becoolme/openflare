@@ -809,12 +809,14 @@ mod tests {
             observability: None,
             quotas: WorkerQuotas::platform_default(),
             preview: None,
+            traffic_split: Vec::new(),
         }
     }
 
     fn tenant(tenant_id: &str, containers: Vec<ContainerDesired>) -> TenantDesired {
         TenantDesired {
             networks: Vec::new(),
+            edge_security: None,
             standalone_containers: Vec::new(),
             tenant_id: tenant_id.into(),
             workers: vec![worker(containers)],

@@ -234,7 +234,11 @@ impl QueueSqlClient {
     /// `addr` must pass `d1ops::validate_data_plane_endpoint` (loopback
     /// or an in-cluster Service DNS name, http + explicit port; authentication relies on the HMAC signature,
     /// same constraint as D1OpsExecutor).
-    pub fn new(addr: &str, secret: Vec<u8>, timeout: Duration) -> Result<Self, String> {
+    pub fn new(
+        addr: &str,
+        secret: impl Into<of_securefs::Zeroizing<Vec<u8>>>,
+        timeout: Duration,
+    ) -> Result<Self, String> {
         Self::with_policy(addr, secret, timeout, true)
     }
 
@@ -243,7 +247,7 @@ impl QueueSqlClient {
     /// operator, same channel / same signing model as provider->of-sql.
     pub fn with_policy(
         addr: &str,
-        secret: Vec<u8>,
+        secret: impl Into<of_securefs::Zeroizing<Vec<u8>>>,
         timeout: Duration,
         require_loopback: bool,
     ) -> Result<Self, String> {

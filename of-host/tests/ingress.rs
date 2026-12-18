@@ -27,6 +27,26 @@ fn desired_with_routes() -> snapshot_protocol::compute_desired::ComputeDesired {
     }
 }
 
+/// State whose `app.example.com` route points at a closed loopback port:
+/// every dispatched request ends in the typed `502 upstream_connect`.
+fn dead_ingress_state() -> Arc<IngressState> {
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    rt.test_install(BTreeMap::from([(
+        "w1".to_string(),
+        of_host::endpoint::WorkerEndpoint::Tcp("127.0.0.1:9".parse().unwrap()),
+    )]));
+    let state = IngressState::new(
+        registry,
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    state.set_routes(RouteTable::from_desired(&desired_with_routes()));
+    state
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn host_normalization_and_exact_routing() {
     let registry = TenantRegistry::new();
@@ -1011,6 +1031,215 @@ async fn handler_panic_returns_typed_500_not_reset() {
     assert!(ig.stop().await, "serve task did not finish after shutdown");
 }
 
+/// Issue #1128: a client that sends only part of the request line or
+/// headers is disconnected after the configured header-read timeout
+/// (the hyper timer installed by the ingress server is required for
+/// `header_read_timeout` to fire at all).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partial_request_head_is_closed_by_header_timeout() {
+    let state = dead_ingress_state();
+    let limits = of_host::ingress::ServeLimits {
+        header_read_timeout: Duration::from_millis(250),
+        ..Default::default()
+    };
+    let ig = start_ingress_with_limits(&state, limits).await;
+
+    for partial in [
+        b"GET / HTT".as_slice(),
+        b"GET / HTTP/1.1\r\nhost: app.example.com\r\n".as_slice(),
+    ] {
+        let mut stream = tokio::net::TcpStream::connect(ig.addr).await.unwrap();
+        stream.write_all(partial).await.unwrap();
+        let started = std::time::Instant::now();
+        let mut buf = [0u8; 64];
+        let n = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+            .await
+            .expect("partial request head kept the connection open past the timeout")
+            .unwrap_or(0);
+        assert_eq!(n, 0, "partial request must be closed without a response");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "connection was not closed by the configured timeout"
+        );
+    }
+    assert!(ig.stop().await, "serve task did not finish after shutdown");
+}
+
+/// Issue #1128: connections beyond the configured cap are closed
+/// immediately; connections under the cap keep serving and a released
+/// permit admits the next connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_cap_refuses_over_limit_connections() {
+    let state = dead_ingress_state();
+    let limits = of_host::ingress::ServeLimits {
+        max_connections: 1,
+        header_read_timeout: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let ig = start_ingress_with_limits(&state, limits).await;
+    let request = b"GET / HTTP/1.1\r\nhost: app.example.com\r\nconnection: close\r\n\r\n";
+
+    let mut first = tokio::net::TcpStream::connect(ig.addr).await.unwrap();
+    // Let the accept loop take the only permit.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let mut second = tokio::net::TcpStream::connect(ig.addr).await.unwrap();
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf))
+        .await
+        .expect("an over-cap connection must be closed, not left waiting")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "an over-cap connection must see EOF");
+
+    // The existing connection still works while the cap is reached.
+    first.write_all(request).await.unwrap();
+    let mut response = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), first.read_to_end(&mut response))
+        .await
+        .expect("existing connection was starved by the cap")
+        .unwrap();
+    let head = String::from_utf8_lossy(&response);
+    assert!(head.contains(" 502 "), "existing request failed: {head}");
+
+    // Releasing the first connection returns its permit.
+    drop(first);
+    let mut admitted = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut third = tokio::net::TcpStream::connect(ig.addr).await.unwrap();
+        if third.write_all(request).await.is_err() {
+            continue;
+        }
+        let mut response = Vec::new();
+        let read =
+            tokio::time::timeout(Duration::from_millis(300), third.read_to_end(&mut response))
+                .await;
+        if let Ok(Ok(_)) = read {
+            let head = String::from_utf8_lossy(&response);
+            if head.contains(" 502 ") {
+                admitted = true;
+                break;
+            }
+        }
+    }
+    assert!(
+        admitted,
+        "a released connection permit must admit a new connection"
+    );
+    assert!(ig.stop().await, "serve task did not finish after shutdown");
+}
+
+/// Issue #1128: the explicit server builder still negotiates HTTP/2
+/// (prior knowledge over cleartext) and proxies the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http2_request_is_proxied() {
+    let state = dead_ingress_state();
+    let ig = start_ingress(&state).await;
+
+    let stream = tokio::net::TcpStream::connect(ig.addr).await.unwrap();
+    let (mut sender, connection) = hyper::client::conn::http2::handshake(
+        hyper_util::rt::TokioExecutor::new(),
+        hyper_util::rt::TokioIo::new(stream),
+    )
+    .await
+    .expect("HTTP/2 handshake failed");
+    let conn_task = tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let request = hyper::Request::builder()
+        .method("GET")
+        .uri("http://app.example.com/")
+        .header("host", "app.example.com")
+        .body(http_body_util::Empty::<bytes::Bytes>::new())
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(5), sender.send_request(request))
+        .await
+        .expect("HTTP/2 request timed out")
+        .expect("HTTP/2 request failed");
+    assert_eq!(response.version(), axum::http::Version::HTTP_2);
+    assert_eq!(response.status().as_u16(), 502);
+    drop(sender);
+    let _ = tokio::time::timeout(Duration::from_secs(5), conn_task).await;
+    assert!(ig.stop().await, "serve task did not finish after shutdown");
+}
+
+/// Issue #1128: graceful shutdown stops accepting new connections while
+/// letting an in-flight proxied request finish, then the serve task ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn graceful_shutdown_drains_in_flight_request() {
+    let upstream = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream.local_addr().unwrap();
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = socket.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let _ = started_tx.send(());
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let _ = socket
+            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+            .await;
+    });
+
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    rt.test_install(BTreeMap::from([(
+        "w1".to_string(),
+        of_host::endpoint::WorkerEndpoint::Tcp(upstream_addr),
+    )]));
+    let state = IngressState::new(
+        registry,
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    state.set_routes(RouteTable::from_desired(&desired_with_routes()));
+    let ig = start_ingress(&state).await;
+    let addr = ig.addr;
+
+    let request = tokio::spawn(http_get(addr, "app.example.com", "/", &[]));
+    tokio::time::timeout(Duration::from_secs(3), started_rx)
+        .await
+        .expect("request never reached upstream")
+        .unwrap();
+    let stop = tokio::spawn(async move { ig.stop().await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // New connections do not get served while draining.
+    if let Ok(mut refused) = tokio::net::TcpStream::connect(addr).await {
+        let _ = refused
+            .write_all(b"GET / HTTP/1.1\r\nhost: app.example.com\r\n\r\n")
+            .await;
+        let mut buf = [0u8; 64];
+        if let Ok(Ok(n)) =
+            tokio::time::timeout(Duration::from_millis(200), refused.read(&mut buf)).await
+        {
+            assert_eq!(n, 0, "new connection was served during shutdown");
+        }
+    }
+
+    let (status, _, body) = tokio::time::timeout(Duration::from_secs(3), request)
+        .await
+        .expect("in-flight request did not finish draining")
+        .unwrap();
+    assert_eq!(status, 200, "body: {body}");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), stop)
+            .await
+            .expect("serve task did not finish after drain")
+            .unwrap(),
+        "serve task reported a timeout"
+    );
+}
+
 /// T25/C1: requests whose authority lives in the URI (h2 `:authority`
 /// shape; here via h1 absolute-form) route identically to Host-header
 /// requests — no Host is synthesized by hyper in that shape, so the
@@ -1049,6 +1278,119 @@ async fn uri_authority_routes_when_host_header_absent() {
     let text = String::from_utf8_lossy(&buf);
     assert!(text.starts_with("HTTP/1.1 200"), "{text}");
 
+    handle.send(SupervisorCmd::Stop).await;
+    wait_state(&rt1, TenantState::Stopped, Duration::from_secs(8)).await;
+    handle.join().await;
+}
+
+/// #1138: RFC 9110 §7.6.1 — every header name listed in a `Connection`
+/// header is hop-by-hop and must not reach the worker. Fields the host
+/// re-synthesizes after the scrub are still emitted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connection_nominated_headers_are_not_forwarded() {
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt.clone());
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let handle = spawn(&rt, spec);
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+
+    let state = IngressState::new(
+        registry.clone(),
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    state.set_routes(RouteTable::from_desired(&desired_with_routes()));
+    let ig = start_ingress(&state).await;
+
+    let (status, _, body) = http_get(
+        ig.addr,
+        "app.example.com",
+        "/",
+        &[
+            (
+                "connection",
+                "x-foo, X-Bar, x-of-tenant-id, x-forwarded-for",
+            ),
+            ("x-foo", "1"),
+            ("x-bar", "2"),
+            ("x-keep", "kept"),
+            ("x-of-tenant-id", "evil"),
+            ("x-forwarded-for", "6.6.6.6"),
+        ],
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!body.contains("hdr x-foo="), "body: {body}");
+    assert!(!body.contains("hdr x-bar="), "body: {body}");
+    assert!(body.contains("hdr x-keep=kept"), "body: {body}");
+    assert!(body.contains("hdr x-of-tenant-id=t1"), "body: {body}");
+    assert!(
+        body.contains("hdr x-forwarded-for=127.0.0.1"),
+        "body: {body}"
+    );
+    assert!(!body.contains("evil"), "body: {body}");
+    assert!(!body.contains("6.6.6.6"), "body: {body}");
+
+    drop(ig);
+    handle.send(SupervisorCmd::Stop).await;
+    wait_state(&rt, TenantState::Stopped, Duration::from_secs(8)).await;
+    handle.join().await;
+}
+
+/// #1138: an absolute-form request-target's authority wins over Host
+/// for routing (RFC 9112 §3.2.2), so of-host and an intermediary that
+/// routes by authority agree on the target host.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn absolute_form_authority_wins_over_host_header() {
+    let registry = TenantRegistry::new();
+    let rt1 = TenantRuntime::new("t1");
+    registry.insert("t1".to_string(), rt1.clone());
+    let mut fx = Fixture::new();
+    let spec = fx.stub_spec("t1", &["w1"], &[]);
+    let handle = spawn(&rt1, spec);
+    wait_state(&rt1, TenantState::Ready, Duration::from_secs(8)).await;
+
+    let state = IngressState::new(
+        registry.clone(),
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    state.set_routes(RouteTable::from_desired(&desired_with_routes()));
+    let ig = start_ingress(&state).await;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    async fn raw(addr: std::net::SocketAddr, request: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    // Authority a.example (routable worker) with Host b.example (dead
+    // tenant t2 in `desired_with_routes`): must route to a.example.
+    let text = raw(
+        ig.addr,
+        "GET http://app.example.com/ HTTP/1.1\r\nhost: b.example.com\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(text.starts_with("HTTP/1.1 200"), "{text}");
+    assert!(text.contains("stub ok"), "{text}");
+
+    // The reverse: authority b.example (not serving) with Host
+    // app.example must not route to app.example.
+    let text = raw(
+        ig.addr,
+        "GET http://b.example.com/ HTTP/1.1\r\nhost: app.example.com\r\nconnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(!text.starts_with("HTTP/1.1 200"), "{text}");
+
+    drop(ig);
     handle.send(SupervisorCmd::Stop).await;
     wait_state(&rt1, TenantState::Stopped, Duration::from_secs(8)).await;
     handle.join().await;
@@ -1756,6 +2098,25 @@ async fn ws_state_pt(
     max_sessions: usize,
     per_tenant: usize,
 ) -> (Arc<TenantRuntime>, Arc<IngressState>, IngressGuard) {
+    ws_state_pt_limits(
+        worker_id,
+        upstream,
+        idle,
+        max_sessions,
+        per_tenant,
+        of_host::ingress::ServeLimits::default(),
+    )
+    .await
+}
+
+async fn ws_state_pt_limits(
+    worker_id: &str,
+    upstream: std::net::SocketAddr,
+    idle: Duration,
+    max_sessions: usize,
+    per_tenant: usize,
+    limits: of_host::ingress::ServeLimits,
+) -> (Arc<TenantRuntime>, Arc<IngressState>, IngressGuard) {
     let registry = TenantRegistry::new();
     let rt = TenantRuntime::new("t1");
     registry.insert("t1".to_string(), rt.clone());
@@ -1782,7 +2143,7 @@ async fn ws_state_pt(
     )
     .with_ws_limits(idle, Duration::from_secs(60), max_sessions, per_tenant);
     state.set_routes(RouteTable::from_desired(&desired));
-    let ig = start_ingress(&state).await;
+    let ig = start_ingress_with_limits(&state, limits).await;
     (rt, state, ig)
 }
 
@@ -1860,6 +2221,66 @@ async fn ws_upgrade_echo_and_in_flight_lifecycle() {
         "in_flight to return to 0 after client close",
     )
     .await;
+    ig.stop().await;
+}
+
+/// Issue #1128: an upgraded WebSocket keeps its ingress connection
+/// permit until the tunnel closes, so it still counts against the
+/// connection cap after hyper hands the socket off to the tunnel task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ws_upgrade_holds_connection_permit_until_closed() {
+    let (up, _seen) = fake_ws_upstream(FakeMode::Echo).await;
+    let limits = of_host::ingress::ServeLimits {
+        max_connections: 1,
+        header_read_timeout: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let (rt, _state, ig) =
+        ws_state_pt_limits("wws-conn-cap", up, Duration::from_secs(30), 16, 256, limits).await;
+
+    let (mut s, head) = ws_handshake(ig.addr).await;
+    assert!(head.starts_with("HTTP/1.1 101"), "head: {head}");
+
+    let mut second = tokio::net::TcpStream::connect(ig.addr).await.unwrap();
+    let mut buf = [0u8; 1];
+    let n = tokio::time::timeout(Duration::from_secs(2), second.read(&mut buf))
+        .await
+        .expect("an upgraded connection must keep holding its connection permit")
+        .unwrap_or(0);
+    assert_eq!(n, 0, "over-cap connection must be closed");
+
+    // The upgraded tunnel still works while the cap is reached.
+    s.write_all(b"still-here").await.unwrap();
+    let mut got = [0u8; 10];
+    s.read_exact(&mut got).await.unwrap();
+    assert_eq!(&got, b"still-here");
+
+    drop(s);
+    wait_for(
+        || rt.in_flight() == 0,
+        Duration::from_secs(5),
+        "session to release its slot",
+    )
+    .await;
+    let mut admitted = false;
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut probe = tokio::net::TcpStream::connect(ig.addr).await.unwrap();
+        let mut byte = [0u8; 1];
+        match tokio::time::timeout(Duration::from_millis(100), probe.read(&mut byte)).await {
+            // Still open: the closed tunnel released the permit.
+            Err(_) => {
+                admitted = true;
+                break;
+            }
+            Ok(Ok(0)) | Ok(Err(_)) => continue,
+            Ok(Ok(_)) => {}
+        }
+    }
+    assert!(
+        admitted,
+        "closing the upgraded tunnel must release the permit"
+    );
     ig.stop().await;
 }
 
@@ -2371,5 +2792,60 @@ async fn workers_cache_hit_then_purge_then_miss() {
     ig.stop().await;
     handle.send(SupervisorCmd::Stop).await;
     wait_state(&rt1, TenantState::Stopped, Duration::from_secs(8)).await;
+    handle.join().await;
+}
+
+/// The control repository's e2e-edge-security script supplies fresh signed
+/// snapshots from the browser test. Build the binary before minting them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires the control console and PostgreSQL publication fixture"]
+async fn edge_security_signed_console_publications() {
+    use snapshot_protocol::{compute_desired::verify_compute_desired, RevisionGuard, TrustedKey};
+    let path = std::env::var("OF_EDGE_FIXTURE").unwrap();
+    let fixture: serde_json::Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let keys = [TrustedKey::from_public_key(fixture["publicKey"].as_str().unwrap()).unwrap()];
+    let cell = fixture["cell"].as_str().unwrap();
+    let team = fixture["team"].as_str().unwrap();
+    let worker_id = fixture["worker"].as_str().unwrap();
+    let host = fixture["host"].as_str().unwrap();
+    let registry = TenantRegistry::new();
+    let rt = TenantRuntime::new(team);
+    registry.insert(team.into(), rt.clone());
+    let mut fx = Fixture::new();
+    let handle = spawn(&rt, fx.stub_spec(team, &[worker_id], &[]));
+    wait_state(&rt, TenantState::Ready, Duration::from_secs(8)).await;
+    let state = IngressState::new(
+        registry,
+        Duration::from_secs(5),
+        Duration::from_millis(500),
+        1024,
+    );
+    let ingress = start_ingress(&state).await;
+    let mut guard = RevisionGuard::new();
+    let samples = fixture["snapshots"].as_array().unwrap();
+    assert_eq!(samples.len(), 4);
+    for (envelope, expected) in samples
+        .iter()
+        .zip([[200, 200], [403, 403], [200, 429], [200, 200]])
+    {
+        let raw = serde_json::to_vec(envelope).unwrap();
+        let desired = verify_compute_desired(&raw, cell, &keys, &mut guard, chrono::Utc::now())
+            .unwrap()
+            .payload;
+        state.set_routes(RouteTable::from_desired(&desired));
+        for status in expected {
+            let (actual, _, body) = http_get(ingress.addr, host, "/.env", &[]).await;
+            assert_eq!(actual, status, "{body}");
+            if actual == 200 {
+                assert!(body.contains("stub ok"));
+            }
+        }
+        assert_eq!(http_get(ingress.addr, host, "/public", &[]).await.0, 200);
+    }
+    let events = state.traffic().collect().await.security_events;
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[0]["simulate"], true);
+    assert_eq!(events[4]["action"], "limit");
+    handle.send(SupervisorCmd::Stop).await;
     handle.join().await;
 }

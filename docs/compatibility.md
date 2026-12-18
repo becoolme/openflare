@@ -21,12 +21,13 @@ in [`docs/wrangler-config.md`](wrangler-config.md).
 | Compatibility dates & flags | workerd | `compatibility_date`, `compatibility_flags` pass through to workerd; generated flags are checked against the pinned binary in CI |
 | `node:fs` virtual filesystem | Drop-in | workerd's in-memory VFS (`/bundle` read-only, per-request `/tmp`, `/dev`) under `nodejs_compat` — enablement rules, the module-top-level `/tmp` trap and verification evidence in [node-fs.md](node-fs.md) |
 | Dynamic code (`eval` / runtime loading) | Partial | explicit capability bindings only: `unsafe_eval` → [bindings/unsafe.md](bindings/unsafe.md), `worker_loaders` → [bindings/worker-loaders.md](bindings/worker-loaders.md); global `eval`/`new Function` stay blocked in request handlers, non-literal `import()`/`require()` fail the deploy |
-| Programmatic `cloudflare.config.ts` / `.js` | Partial | evaluated by Node via `@cloudflare/config`, then normalized like a wrangler file — [wrangler-config.md](wrangler-config.md) |
-| Programmatic `wrangler.config.ts` / `.js` | Partial | evaluated by Node through the helper embedded in `of`, then normalized like a static wrangler file; see [wrangler-config.md](wrangler-config.md) |
+| Programmatic `cloudflare.config.ts` / `.js` | Partial | evaluated by Node via `@cloudflare/config` (or `--config-sandbox=worker` in workerd), then normalized like a wrangler file — [wrangler-config.md](wrangler-config.md) |
+| Programmatic `wrangler.config.ts` / `.js` | Partial | evaluated by Node through the helper embedded in `of` (or `--config-sandbox=worker` in workerd), then normalized like a static wrangler file; see [wrangler-config.md](wrangler-config.md) |
 | KV | Drop-in | [bindings/kv.md](bindings/kv.md) |
 | R2 | Partial | [bindings/r2.md](bindings/r2.md) |
 | D1 | Partial | [bindings/d1.md](bindings/d1.md) |
 | Durable Objects | Partial | [bindings/durable-objects.md](bindings/durable-objects.md) |
+| Containers | Partial | [bindings/containers.md](bindings/containers.md) |
 | Queues | Partial | [bindings/queues.md](bindings/queues.md) |
 | Cron Triggers | Drop-in | [bindings/cron-triggers.md](bindings/cron-triggers.md) |
 | Workflows | Partial | [bindings/workflows.md](bindings/workflows.md) |
@@ -49,7 +50,7 @@ in [`docs/wrangler-config.md`](wrangler-config.md).
 | Browser Rendering | Partial | [bindings/browser.md](bindings/browser.md) |
 | Version metadata | Drop-in | [bindings/version-metadata.md](bindings/version-metadata.md) |
 | PG (of-native typed SQL) | of-native | [bindings/pg.md](bindings/pg.md) |
-| Workers AI, AI Search, Pipelines, mTLS, Workers for Platforms/dispatch, Containers | Unsupported | [wrangler-config.md](wrangler-config.md) |
+| Workers AI, AI Search, Pipelines, mTLS, Workers for Platforms/dispatch | Unsupported | [wrangler-config.md](wrangler-config.md) |
 
 ## Known platform differences
 
@@ -72,7 +73,7 @@ These are not tied to one binding.
   `service` targets resolve inside the same tenant only.
 - **No edge network.** One `of-host` is one ingress — no Cloudflare
   global anycast, no edge cache tier for `cacheTtl`, no Smart Placement
-  (`placement` is ignored).
+  (`placement` is an accepted but unapplied hint).
 - **`request.cf` is a whitelist, synthesized from two sources.**
   Inbound `cf-*` headers are stripped and re-injected only when the
   request arrived through the trusted proxy → Cloudflare edge;
@@ -177,12 +178,18 @@ These are not tied to one binding.
   `wrangler.config.ts` / `.js` format is evaluated through the
   version-matched helper embedded in `of` by a restricted Node child in
   the default `node` mode; Node >= 22.6 is required and no companion
-  script needs to be installed. `--config-sandbox=worker`
-  optionally moves `cloudflare.config.*` evaluation into a workerd dynamic
-  worker (no host FS, no network, 5 s wall-clock deadline) with the same
-  `RawConfig`; `node` remains the default. Worker mode cannot evaluate
-  `wrangler.config.*` yet and rejects it with
-  `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation.
+  script needs to be installed. Node mode prints a stderr warning naming
+  the executable config file and warns that project code can access files
+  and the network under the invoking user; never run `of check` or
+  `of deploy` on untrusted pull requests in Node mode. Independently of
+  the config sandbox, a static `[build] command` also runs through `sh -c`
+  where the custom-build hook applies, before `of check`, `of build`,
+  `of deploy` and `of dev`, so those commands must not run on untrusted
+  checkouts either.
+  `--config-sandbox=worker` optionally moves both `cloudflare.config.*`
+  and `wrangler.config.*` evaluation into a workerd dynamic worker (no
+  host FS, no network, 5 s wall-clock deadline) with the same result;
+  `node` remains the default and worker mode fails closed without workerd.
   [`docs/wrangler-config.md`](wrangler-config.md) ·
   [sandbox design](config-sandbox-spike.md)
 
@@ -194,8 +201,7 @@ Any unrecognized wrangler key fails the deploy with
 Notable Cloudflare features with no OpenFlare counterpart: Workers AI
 (`ai`), AI Search (`ai_search`,
 `ai_search_namespaces`), Pipelines, dispatch namespaces
-(`dispatch_namespaces`), `mtls_certificates`,
-`containers` (runtime render plumbing exists; wrangler-facing support remains closed pending agent lifecycle, identity, and image supply-chain wiring), and the legacy
+(`dispatch_namespaces`), `mtls_certificates`, and the legacy
 `wasm_modules`/`text_blobs`/`data_blobs` upload keys (their modern
 replacement — `rules` module typing with `Text`/`Data`/`CompiledWasm`
 + full-tree module discovery — is supported).
@@ -209,9 +215,6 @@ All deploy-time rejections are typed (`of-local/src/project_cfg.rs`):
 
 - `OF_CONFIG_INVALID` — a supported key with a malformed value.
 - `OF_CONFIG_UNSUPPORTED_FIELD` — a key OpenFlare does not implement.
-- `OF_CONFIG_UNSUPPORTED_FORMAT` — the selected executable config format
-  cannot run in the requested evaluation sandbox (currently
-  `wrangler.config.ts` / `.js` with `--config-sandbox=worker`).
 - `OF_CONFIG_LOADER_FAILED` — the helper for an executable config format
   could not run, exited non-zero for a reason other than a config-parse
   rejection, or printed an unusable document. In worker-sandbox mode this
@@ -229,9 +232,10 @@ Runtime failures visible at ingress carry platform codes documented in
 
 ## Changelog
 
-- 2026-12-16: `--config-sandbox=worker` rejects `wrangler.config.ts` /
-  `.js` with `OF_CONFIG_UNSUPPORTED_FORMAT` before any Node evaluation
-  instead of silently using the default Node loader.
+- 2026-12-16: `--config-sandbox=worker` evaluates `wrangler.config.ts` /
+  `.js` in the workerd sandbox; Node mode prints a stderr warning before
+  evaluating executable configs and warns against running `of check` on
+  untrusted pull requests.
 - 2026-12-16: the `wrangler.config.ts` / `.js` helper is embedded in
   `of` and its Node runtime is checked, so fresh installs and upgrades
   evaluate programmatic wrangler configs without a checkout or companion

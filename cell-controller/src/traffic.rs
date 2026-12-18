@@ -34,6 +34,7 @@
 //! - **Fail soft on the request path.** Nothing here touches tenant traffic;
 //!   failures only move counters.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -155,6 +156,8 @@ pub struct WindowIn {
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionIn {
+    #[serde(default)]
+    pub security_events: Vec<serde_json::Value>,
     pub version: u32,
     #[serde(default)]
     pub windows: Vec<WindowIn>,
@@ -196,6 +199,8 @@ pub struct WindowOut {
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TrafficReport {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub security_events: Vec<serde_json::Value>,
     pub schema_version: u32,
     pub cell_id: String,
     pub generated_at_ms: u64,
@@ -1057,14 +1062,14 @@ impl TrafficSource for HttpTrafficSource {
 pub struct HttpTrafficSink {
     http: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl HttpTrafficSink {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -1079,7 +1084,7 @@ impl HttpTrafficSink {
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
-            token,
+            token: token.into_token_provider(),
         })
     }
 }
@@ -1091,7 +1096,7 @@ impl TrafficSink for HttpTrafficSink {
         let resp = self
             .http
             .post(&self.url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .header("content-type", "application/json")
             .body(body)
             .send()
@@ -1243,8 +1248,21 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
         result.persist_failed += usize::from(persist_failed);
         for pod in self.pods.clone() {
             match self.source.collect(&pod).await {
-                Ok(collection) => {
+                Ok(mut collection) => {
                     result.collected += 1;
+                    // Samples never participate in the retryable minute counters.
+                    if !collection.security_events.is_empty() {
+                        let report = TrafficReport {
+                            schema_version: 1,
+                            cell_id: self.cell_id.clone(),
+                            generated_at_ms: now_ms,
+                            windows: vec![],
+                            security_events: std::mem::take(&mut collection.security_events),
+                        };
+                        if let Err(error) = self.sink.push(&report).await {
+                            tracing::warn!(%error,"security samples dropped");
+                        }
+                    }
                     let stats = self.acc.merge(&collection, now_ms);
                     if stats.invalid_hosts > 0 || stats.stale_windows > 0 {
                         tracing::debug!(
@@ -1275,6 +1293,7 @@ impl<S: TrafficSource, K: TrafficSink> TrafficShipper<S, K> {
                 break;
             }
             let report = TrafficReport {
+                security_events: vec![],
                 schema_version: 1,
                 cell_id: self.cell_id.clone(),
                 generated_at_ms: now_ms,
@@ -1378,6 +1397,7 @@ mod tests {
 
     fn collection(minute_ms: u64, hosts: Vec<HostIn>) -> CollectionIn {
         CollectionIn {
+            security_events: vec![],
             version: 1,
             windows: vec![WindowIn {
                 minute_start: minute_ms / 1_000,
@@ -1593,6 +1613,7 @@ mod tests {
             {
                 Some(c) => Ok(c),
                 None => Ok(CollectionIn {
+                    security_events: vec![],
                     version: 1,
                     windows: vec![],
                 }),
@@ -1617,6 +1638,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn edge_security_samples_ship_without_completed_windows() {
+        let source=FakeSource {data:Mutex::new(BTreeMap::from([("pod".into(),vec![
+            serde_json::from_value(serde_json::json!({"version":1,"securityEvents":[{"rule":"test"}],"windows":[]})).unwrap()
+        ])]))};
+        let sink = Arc::new(FakeSink {
+            fail: Mutex::new(false),
+            reports: Mutex::new(vec![]),
+        });
+        let mut shipper =
+            TrafficShipper::new(source, sink.clone(), vec!["pod".into()], "cell".into());
+        shipper.tick(NOW).await;
+        shipper.tick(NOW).await;
+        let reports = sink.reports.lock().unwrap();
+        assert_eq!(reports.len(), 1);
+        assert_eq!(
+            serde_json::to_value(&reports[0]).unwrap()["securityEvents"][0]["rule"],
+            "test"
+        );
+    }
+
+    #[tokio::test]
     async fn failed_push_is_retried_with_the_full_snapshot() {
         let minute = NOW - 2 * MINUTE;
         let mut data = BTreeMap::new();
@@ -1628,6 +1670,7 @@ mod tests {
             "pod-b".to_string(),
             vec![
                 CollectionIn {
+                    security_events: vec![],
                     version: 1,
                     windows: vec![],
                 },

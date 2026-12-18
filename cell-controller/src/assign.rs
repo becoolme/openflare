@@ -153,6 +153,7 @@ pub fn filter_desired(desired: &ComputeDesired, assignment: &PodAssignment) -> C
                 // document — so both ride along unfiltered (they are
                 // tenant-scoped, like `flagship_apps`).
                 networks: tenant.networks.clone(),
+                edge_security: tenant.edge_security.clone(),
                 standalone_containers: tenant.standalone_containers.clone(),
             })
         })

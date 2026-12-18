@@ -17,6 +17,7 @@
 //!   nothing here touches the tenant request path or the desired/ack
 //!   channels.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -228,14 +229,14 @@ impl LogSource for HttpLogSource {
 pub struct HttpLogSink {
     http: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl HttpLogSink {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -250,7 +251,7 @@ impl HttpLogSink {
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
-            token,
+            token: token.into_token_provider(),
         })
     }
 }
@@ -265,7 +266,7 @@ impl LogSink for HttpLogSink {
         let resp = self
             .http
             .post(&self.url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .header("content-type", "application/json")
             .body(body)
             .send()

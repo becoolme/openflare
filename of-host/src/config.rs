@@ -1161,6 +1161,13 @@ pub struct DesiredConfig {
     /// validate: an unlabeled pod could adopt any assignment).
     #[serde(default)]
     pub pod_id: Option<String>,
+    /// Durable revision-fence file. When set, the last accepted
+    /// `(revision, envelopeDigest)` is restored at startup and persisted
+    /// atomically after every advancing verification, so an older signed
+    /// snapshot replayed after a restart is still rejected. Required in
+    /// assignment (production pod) mode; optional for standalone/tests.
+    #[serde(default)]
+    pub fence_file: Option<PathBuf>,
 }
 
 fn default_reload_ms() -> u64 {
@@ -1613,8 +1620,10 @@ impl SupervisorConfig {
     }
 }
 
-/// Per-tenant process resource bounds (monitor-enforced).
-#[derive(Clone, Copy, Debug, Deserialize)]
+/// Per-tenant process resource bounds. `maxRssBytes`/`maxFds` are
+/// monitor-enforced; the `rlimit*` axes are kernel-enforced before the
+/// tenant binary executes.
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LimitsConfig {
     /// Max child RSS bytes (`None` = unbounded).
@@ -1623,6 +1632,23 @@ pub struct LimitsConfig {
     /// Max child file descriptors (`None` = unbounded).
     #[serde(default)]
     pub max_fds: Option<u64>,
+    /// `RLIMIT_NOFILE` applied before exec. 0 inherits the launcher
+    /// environment (not recommended outside dev). Default 4096.
+    #[serde(default = "default_rlimit_nofile")]
+    pub rlimit_nofile: u64,
+    /// `RLIMIT_NPROC` applied before exec. 0 inherits. On Linux this is
+    /// per real uid, so it applies only when `[isolation]` gives every
+    /// tenant its own uid; in shared-uid mode it stays inherited.
+    /// Default 4096.
+    #[serde(default = "default_rlimit_nproc")]
+    pub rlimit_nproc: u64,
+    /// `RLIMIT_FSIZE` in bytes applied before exec. 0 inherits.
+    /// Default 4 GiB.
+    #[serde(default = "default_rlimit_fsize_bytes")]
+    pub rlimit_fsize_bytes: u64,
+    /// Optional cgroup v2 placement for tenant workerd generations.
+    #[serde(default)]
+    pub cgroup: CgroupConfig,
     /// PT1: dual-signal runaway watchdog. Absent ⇒ enabled with
     /// conservative defaults (fail closed: a spinning tenant must not
     /// pin a core forever); `cpuRunaway: { enabled: false }` disables.
@@ -1635,8 +1661,135 @@ impl Default for LimitsConfig {
         Self {
             max_rss_bytes: None,
             max_fds: None,
+            rlimit_nofile: default_rlimit_nofile(),
+            rlimit_nproc: default_rlimit_nproc(),
+            rlimit_fsize_bytes: default_rlimit_fsize_bytes(),
+            cgroup: CgroupConfig::default(),
             cpu_runaway: default_cpu_runaway(),
         }
+    }
+}
+
+fn default_rlimit_nofile() -> u64 {
+    of_config::isolation::DEFAULT_RLIMIT_NOFILE
+}
+fn default_rlimit_nproc() -> u64 {
+    of_config::isolation::DEFAULT_RLIMIT_NPROC
+}
+fn default_rlimit_fsize_bytes() -> u64 {
+    of_config::isolation::DEFAULT_RLIMIT_FSIZE_BYTES
+}
+fn default_cgroup_cpu_period_us() -> u64 {
+    100_000
+}
+
+/// `[limits.cgroup]` — optional cgroup v2 leaf placement. `root` must
+/// name an already-created, empty delegated cgroup dedicated to this
+/// of-host instance; of-host enables the configured controllers
+/// below it and creates one leaf per generation.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CgroupConfig {
+    /// Master switch (default false). With the switch off every other
+    /// field is ignored after deserialization.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Absolute path of the delegated cgroup v2 root inside the
+    /// container's cgroup namespace. It must be dedicated to this host
+    /// instance and empty of processes; cgroup v2 does not permit
+    /// domain controllers below a non-root cgroup that itself contains
+    /// processes.
+    #[serde(default)]
+    pub root: Option<PathBuf>,
+    /// `memory.max` in bytes for every tenant leaf. 0 = no memory cap.
+    #[serde(default)]
+    pub memory_max_bytes: u64,
+    /// `pids.max` for every tenant leaf. 0 = no pids cap.
+    #[serde(default)]
+    pub pids_max: u64,
+    /// `cpu.max` quota in microseconds. 0 = no cpu cap.
+    #[serde(default)]
+    pub cpu_quota_us: u64,
+    /// `cpu.max` period in microseconds (default 100000).
+    #[serde(default = "default_cgroup_cpu_period_us")]
+    pub cpu_period_us: u64,
+}
+
+impl Default for CgroupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            root: None,
+            memory_max_bytes: 0,
+            pids_max: 0,
+            cpu_quota_us: 0,
+            cpu_period_us: default_cgroup_cpu_period_us(),
+        }
+    }
+}
+
+impl CgroupConfig {
+    /// Validate the cgroup section. An enabled-but-unusable shape is a
+    /// startup error; host-environment delegation failures are handled
+    /// at launcher construction and degrade with a warning, as designed.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let Some(root) = &self.root else {
+            return Err(ConfigError::Parse(
+                "limits.cgroup.root required when enabled",
+            ));
+        };
+        if !root.is_absolute() {
+            return Err(ConfigError::Parse("limits.cgroup.root must be absolute"));
+        }
+        if self.memory_max_bytes == 0 && self.pids_max == 0 && self.cpu_quota_us == 0 {
+            return Err(ConfigError::Parse(
+                "limits.cgroup requires at least one controller limit",
+            ));
+        }
+        if self.memory_max_bytes != 0 && !(16 << 20..=1 << 40).contains(&self.memory_max_bytes) {
+            return Err(ConfigError::Parse(
+                "limits.cgroup.memoryMaxBytes must be 0 or 16MiB..1TiB",
+            ));
+        }
+        if self.pids_max != 0 && !(16..=65_536).contains(&self.pids_max) {
+            return Err(ConfigError::Parse(
+                "limits.cgroup.pidsMax must be 0 or 16..65536",
+            ));
+        }
+        if self.cpu_quota_us != 0 && !(1_000..=1_000_000_000).contains(&self.cpu_quota_us) {
+            return Err(ConfigError::Parse(
+                "limits.cgroup.cpuQuotaUs must be 0 or 1000..1000000000",
+            ));
+        }
+        if !(1_000..=1_000_000).contains(&self.cpu_period_us) {
+            return Err(ConfigError::Parse(
+                "limits.cgroup.cpuPeriodUs must be 1000..1000000",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Runtime form: the delegated root plus typed controller values.
+    /// `None` when the feature is off. Validity is checked at startup;
+    /// callers treat a missing root as "off" only because validation
+    /// already refuses that shape when `enabled` is true.
+    pub fn runtime(&self) -> Option<(&Path, crate::spec::TenantCgroupLimits)> {
+        if !self.enabled {
+            return None;
+        }
+        let root = self.root.as_deref()?;
+        Some((
+            root,
+            crate::spec::TenantCgroupLimits {
+                memory_max_bytes: (self.memory_max_bytes != 0).then_some(self.memory_max_bytes),
+                pids_max: (self.pids_max != 0).then_some(self.pids_max),
+                cpu_quota_us: (self.cpu_quota_us != 0).then_some(self.cpu_quota_us),
+                cpu_period_us: self.cpu_period_us,
+            },
+        ))
     }
 }
 
@@ -1737,11 +1890,40 @@ impl CpuRunawayConfig {
 }
 
 impl LimitsConfig {
+    /// Fail closed on numeric bounds that cannot express a useful
+    /// tenant cap. 0 is the documented explicit-inherit escape hatch;
+    /// nonzero values must stay inside the kernel-useful range.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.rlimit_nofile != 0 && !(16..=1_048_576).contains(&self.rlimit_nofile) {
+            return Err(ConfigError::Parse(
+                "limits.rlimitNofile must be 0 or 16..1048576",
+            ));
+        }
+        if self.rlimit_nproc != 0 && !(16..=65_536).contains(&self.rlimit_nproc) {
+            return Err(ConfigError::Parse(
+                "limits.rlimitNproc must be 0 or 16..65536",
+            ));
+        }
+        if self.rlimit_fsize_bytes != 0 && !(1 << 20..=1 << 40).contains(&self.rlimit_fsize_bytes) {
+            return Err(ConfigError::Parse(
+                "limits.rlimitFsizeBytes must be 0 or 1MiB..1TiB",
+            ));
+        }
+        self.cgroup.validate()?;
+        self.cpu_runaway.validate()
+    }
+
     /// Into spec limits.
     pub fn resource_limits(&self) -> crate::spec::ResourceLimits {
         crate::spec::ResourceLimits {
             max_rss_bytes: self.max_rss_bytes,
             max_fds: self.max_fds,
+            rlimits: of_config::isolation::ProcessRlimits {
+                max_open_files: (self.rlimit_nofile != 0).then_some(self.rlimit_nofile),
+                max_processes: (self.rlimit_nproc != 0).then_some(self.rlimit_nproc),
+                max_file_size_bytes: (self.rlimit_fsize_bytes != 0)
+                    .then_some(self.rlimit_fsize_bytes),
+            },
             runaway: self.cpu_runaway.spec(),
         }
     }
@@ -1760,6 +1942,16 @@ pub struct IngressConfig {
     /// Max request body bytes.
     #[serde(default = "default_max_body")]
     pub max_body_bytes: usize,
+    /// HTTP/1 request-head read deadline in milliseconds (new and
+    /// keep-alive connections). Range 100..=300000, default 30000.
+    #[serde(default = "default_header_read_timeout_ms")]
+    pub header_read_timeout_ms: u64,
+    /// Concurrent TCP connections served by the ingress listener,
+    /// including idle keep-alive and upgraded WebSocket connections.
+    /// Range 1..=65536, default 4096; connections over the cap are
+    /// closed immediately.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
     /// W4-r2: per-request budget while a serialized DO switch holds
     /// the tenant's routes (0 disables holding → immediate 503).
     #[serde(default = "default_switch_hold_ms")]
@@ -2179,6 +2371,12 @@ fn default_conn_timeout_ms() -> u64 {
 fn default_max_body() -> usize {
     4 * 1024 * 1024
 }
+fn default_header_read_timeout_ms() -> u64 {
+    30_000
+}
+fn default_max_connections() -> usize {
+    crate::ingress::DEFAULT_MAX_CONNECTIONS
+}
 fn default_switch_hold_ms() -> u64 {
     10_000
 }
@@ -2208,6 +2406,18 @@ impl IngressConfig {
             "ingress.maxBodyBytes",
             1,
             1_073_741_824,
+            err
+        );
+        ensure_timeout_ms!(
+            self.header_read_timeout_ms,
+            "ingress.headerReadTimeoutMs",
+            err
+        );
+        ensure_range!(
+            self.max_connections,
+            "ingress.maxConnections",
+            1,
+            65_536,
             err
         );
         ensure_range!(self.switch_hold_ms, "ingress.switchHoldMs", 0, 300_000, err);
@@ -2286,6 +2496,15 @@ impl IngressConfig {
         self.websocket.limits()
     }
 
+    /// Connection bounds for the tenant HTTP ingress listener.
+    pub fn serve_limits(&self) -> crate::ingress::ServeLimits {
+        crate::ingress::ServeLimits {
+            max_connections: self.max_connections,
+            header_read_timeout: Duration::from_millis(self.header_read_timeout_ms),
+            ..crate::ingress::ServeLimits::default()
+        }
+    }
+
     /// MIG-9: the validated client-IP policy.
     pub fn client_ip_policy(&self) -> crate::ingress::ClientIpPolicy {
         self.client_ip.policy()
@@ -2318,6 +2537,8 @@ impl Default for IngressConfig {
             request_timeout_ms: default_req_timeout_ms(),
             connect_timeout_ms: default_conn_timeout_ms(),
             max_body_bytes: default_max_body(),
+            header_read_timeout_ms: default_header_read_timeout_ms(),
+            max_connections: default_max_connections(),
             switch_hold_ms: default_switch_hold_ms(),
             switch_hold_max_reqs: default_switch_hold_reqs(),
             switch_hold_max_bytes: default_switch_hold_bytes(),
@@ -2461,6 +2682,14 @@ impl HostConfig {
         if self.desired.trusted_keys.is_empty() {
             return Err(ConfigError::NoKeys);
         }
+        if self
+            .desired
+            .fence_file
+            .as_ref()
+            .is_some_and(|path| path.as_os_str().is_empty())
+        {
+            return Err(ConfigError::Invalid("desired.fenceFile"));
+        }
         if !self.workerd_binary.is_absolute() || !self.workerd_binary.is_file() {
             return Err(ConfigError::BadBinary);
         }
@@ -2546,9 +2775,9 @@ impl HostConfig {
         // PREVIEW: `[preview] domain` — fail closed on an unusable
         // suffix instead of quietly serving no previews.
         self.preview.validate()?;
-        // PT1: runaway watchdog bounds — a nonsense value must fail
-        // closed at startup, never produce a degenerate kill loop.
-        self.limits.cpu_runaway.validate()?;
+        // Process resource bounds — a nonsense value must fail closed
+        // at startup, never produce a degenerate or unbounded child.
+        self.limits.validate()?;
         // RV-R72: ingress numeric bounds.
         self.ingress.validate()?;
         // T13/M2: `[isolation]` bounds — uid 0 is never a tenant and
@@ -2778,6 +3007,11 @@ impl HostConfig {
         // listener (the controller's probe endpoint) — both loopback
         // and 0700-dir enforced where applicable.
         if self.desired.assignment_file.is_some() {
+            if self.desired.fence_file.is_none() {
+                return Err(ConfigError::Parse(
+                    "desired.fenceFile required when desired.assignmentFile is set",
+                ));
+            }
             let Some(pod_id) = &self.desired.pod_id else {
                 return Err(ConfigError::Parse("desired.podId"));
             };
@@ -3952,6 +4186,34 @@ mod tests {
                 },
             ),
             (
+                "headerReadTimeoutMs",
+                IngressConfig {
+                    header_read_timeout_ms: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "headerReadTimeoutMs",
+                IngressConfig {
+                    header_read_timeout_ms: 300_001,
+                    ..Default::default()
+                },
+            ),
+            (
+                "maxConnections",
+                IngressConfig {
+                    max_connections: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "maxConnections",
+                IngressConfig {
+                    max_connections: 65_537,
+                    ..Default::default()
+                },
+            ),
+            (
                 "switchHoldMs",
                 IngressConfig {
                     switch_hold_ms: 300_001,
@@ -3977,6 +4239,16 @@ mod tests {
         }
         .validate()
         .unwrap();
+
+        let cfg = IngressConfig {
+            header_read_timeout_ms: 250,
+            max_connections: 7,
+            ..Default::default()
+        };
+        cfg.validate().unwrap();
+        let limits = cfg.serve_limits();
+        assert_eq!(limits.header_read_timeout, Duration::from_millis(250));
+        assert_eq!(limits.max_connections, 7);
     }
 
     /// Dev catch-all configuration is explicit: the allow-list is
@@ -4751,5 +5023,219 @@ mod tests {
         }
         // Unknown key → deny_unknown_fields.
         assert!(toml::from_str::<GeoIpConfig>("bogus = 1\n").is_err());
+    }
+}
+
+#[cfg(test)]
+mod desired_fence_config_tests {
+    use super::*;
+
+    fn host_toml(root: &Path, extra_desired: &str) -> String {
+        let workerd = root.join("workerd");
+        std::fs::write(&workerd, "#!/bin/sh\n").unwrap();
+        format!(
+            r#"cellId = "cell-1"
+workerdBinary = "{}"
+workDir = "{}"
+cacheDir = "{}"
+listenAddr = "127.0.0.1:8080"
+controlListen = "127.0.0.1:9091"
+
+[desired]
+path = "{}"
+assignmentFile = "{}"
+podId = "pod-0"
+{extra_desired}
+trustedKeys = [{{ keyId = "bf29c9743adb0a97f43ae4bc", publicKey = "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=" }}]
+
+[render]
+mode = "capnp"
+paramsFile = "{}"
+"#,
+            workerd.display(),
+            root.join("work").display(),
+            root.join("cache").display(),
+            root.join("envelope.json").display(),
+            root.join("assignment.json").display(),
+            root.join("params.json").display(),
+        )
+    }
+
+    #[test]
+    fn fence_file_is_camel_case_optional_and_required_in_assignment_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let without = host_toml(dir.path(), "");
+        let err = toml::from_str::<HostConfig>(&without)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("desired.fenceFile"),
+            "assignment mode must require fenceFile: {err}"
+        );
+
+        let fence = dir.path().join("fence.json");
+        let with = host_toml(dir.path(), &format!("fenceFile = \"{}\"", fence.display()));
+        let cfg: HostConfig = toml::from_str(&with).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.desired.fence_file.as_deref(), Some(fence.as_path()));
+
+        // An empty path is never a usable fence file.
+        let empty = host_toml(dir.path(), "fenceFile = \"\"");
+        let err = toml::from_str::<HostConfig>(&empty)
+            .unwrap()
+            .validate()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("desired.fenceFile"), "{err}");
+
+        // snake_case is not part of the config contract.
+        let bad = host_toml(dir.path(), "fence_file = \"/tmp/fence.json\"");
+        assert!(toml::from_str::<HostConfig>(&bad).is_err());
+    }
+
+    #[test]
+    fn fence_file_stays_optional_without_assignment_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let workerd = dir.path().join("workerd");
+        std::fs::write(&workerd, "#!/bin/sh\n").unwrap();
+        let toml = format!(
+            r#"cellId = "cell-1"
+workerdBinary = "{}"
+workDir = "{}"
+cacheDir = "{}"
+listenAddr = "127.0.0.1:8080"
+
+[desired]
+path = "{}"
+trustedKeys = [{{ keyId = "bf29c9743adb0a97f43ae4bc", publicKey = "MCowBQYDK2VwAyEAO4cbNjsO7FQzisOvZshKKMa67lIim3ikig7RdntOAZM=" }}]
+
+[render]
+mode = "capnp"
+paramsFile = "{}"
+"#,
+            workerd.display(),
+            dir.path().join("work").display(),
+            dir.path().join("cache").display(),
+            dir.path().join("envelope.json").display(),
+            dir.path().join("params.json").display(),
+        );
+        let cfg: HostConfig = toml::from_str(&toml).unwrap();
+        cfg.validate().unwrap();
+        assert!(cfg.desired.fence_file.is_none());
+    }
+}
+
+#[cfg(test)]
+mod limits_config_tests {
+    use super::*;
+    use of_config::isolation::{
+        ProcessRlimits, DEFAULT_RLIMIT_FSIZE_BYTES, DEFAULT_RLIMIT_NOFILE, DEFAULT_RLIMIT_NPROC,
+    };
+
+    #[test]
+    fn kernel_rlimits_default_to_platform_baseline() {
+        let limits: LimitsConfig = toml::from_str("").unwrap();
+        limits.validate().unwrap();
+        assert_eq!(
+            limits.resource_limits().rlimits,
+            ProcessRlimits {
+                max_open_files: Some(DEFAULT_RLIMIT_NOFILE),
+                max_processes: Some(DEFAULT_RLIMIT_NPROC),
+                max_file_size_bytes: Some(DEFAULT_RLIMIT_FSIZE_BYTES),
+            }
+        );
+    }
+
+    #[test]
+    fn kernel_rlimit_zero_is_explicit_inherit_and_nonzero_is_mapped() {
+        let inherit: LimitsConfig =
+            toml::from_str("rlimitNofile = 0\nrlimitNproc = 0\nrlimitFsizeBytes = 0\n").unwrap();
+        inherit.validate().unwrap();
+        assert_eq!(inherit.resource_limits().rlimits, ProcessRlimits::INHERITED);
+
+        let configured: LimitsConfig =
+            toml::from_str("rlimitNofile = 128\nrlimitNproc = 256\nrlimitFsizeBytes = 1048576\n")
+                .unwrap();
+        configured.validate().unwrap();
+        assert_eq!(
+            configured.resource_limits().rlimits,
+            ProcessRlimits {
+                max_open_files: Some(128),
+                max_processes: Some(256),
+                max_file_size_bytes: Some(1024 * 1024),
+            }
+        );
+
+        for source in [
+            "rlimitNofile = 15",
+            "rlimitNofile = 1048577",
+            "rlimitNproc = 15",
+            "rlimitNproc = 65537",
+            "rlimitFsizeBytes = 1048575",
+            "rlimitFsizeBytes = 1099511627777",
+        ] {
+            let limits: LimitsConfig = toml::from_str(source).unwrap();
+            assert!(limits.validate().is_err(), "{source} must be rejected");
+        }
+        assert!(toml::from_str::<LimitsConfig>("rlimit_nofile = 128").is_err());
+    }
+
+    #[test]
+    fn cgroup_config_is_off_by_default_and_validates_fail_closed() {
+        let off: CgroupConfig = toml::from_str("").unwrap();
+        off.validate().unwrap();
+        assert!(off.runtime().is_none());
+
+        for (source, reason) in [
+            ("enabled = true", "enabled without root"),
+            (
+                "enabled = true\nroot = \"relative\"\nmemoryMaxBytes = 1024",
+                "relative root",
+            ),
+            (
+                "enabled = true\nroot = \"/sys/fs/cgroup/of\"",
+                "no controller limit",
+            ),
+            (
+                "enabled = true\nroot = \"/sys/fs/cgroup/of\"\nmemoryMaxBytes = 1023",
+                "memory below range",
+            ),
+            (
+                "enabled = true\nroot = \"/sys/fs/cgroup/of\"\npidsMax = 1",
+                "pids below range",
+            ),
+            (
+                "enabled = true\nroot = \"/sys/fs/cgroup/of\"\ncpuQuotaUs = 999",
+                "cpu quota below range",
+            ),
+        ] {
+            let config: CgroupConfig = toml::from_str(source).unwrap();
+            assert!(config.validate().is_err(), "{reason}");
+        }
+
+        let enabled: CgroupConfig = toml::from_str(
+            "enabled = true\nroot = \"/sys/fs/cgroup/of\"\nmemoryMaxBytes = 16777216\npidsMax = 32\ncpuQuotaUs = 50000\n",
+        )
+        .unwrap();
+        enabled.validate().unwrap();
+        let zero_pids: CgroupConfig = toml::from_str(
+            "enabled = true\nroot = \"/sys/fs/cgroup/of\"\nmemoryMaxBytes = 16777216\npidsMax = 0\n",
+        )
+        .unwrap();
+        zero_pids.validate().unwrap();
+        assert_eq!(
+            zero_pids.runtime().expect("cgroup runtime").1.pids_max,
+            None
+        );
+        let (root, limits) = enabled.runtime().expect("enabled cgroup runtime");
+        assert_eq!(root, Path::new("/sys/fs/cgroup/of"));
+        assert_eq!(limits.memory_max_bytes, Some(16 * 1024 * 1024));
+        assert_eq!(limits.pids_max, Some(32));
+        assert_eq!(limits.cpu_quota_us, Some(50_000));
+        assert_eq!(limits.cpu_period_us, 100_000);
+
+        assert!(toml::from_str::<CgroupConfig>("memory_max_bytes = 1024").is_err());
     }
 }
