@@ -114,9 +114,9 @@ impl ReadyError {
 /// - `Tcp` spec (dev-stub only), port 0: the ephemeral port is learned
 ///   from the event. Real workerd reports only the numeric `port`; the
 ///   stub may also send a loopback `tcp:` `address`, which must match
-///   the spec host.
+///   the spec host and the numeric port.
 /// - `Tcp` spec with a concrete port: use it; a present `address` must
-///   equal it exactly.
+///   equal it exactly and agree with the numeric port.
 fn resolve_endpoint(
     _worker_id: &str,
     spec_ep: &WorkerEndpoint,
@@ -160,9 +160,11 @@ fn resolve_endpoint(
             Some(raw) => match parse_endpoint_address(raw) {
                 Some(WorkerEndpoint::Tcp(rep_addr)) => {
                     let ip_ok = spec_addr.ip().is_unspecified() || rep_addr.ip() == spec_addr.ip();
-                    if spec_addr.port() == 0 {
+                    if event.port != rep_addr.port() {
+                        Err(ReadyError::EndpointMismatch)
+                    } else if spec_addr.port() == 0 {
                         // Ephemeral spec: the event reports the real
-                        // port — same host, nonzero port required.
+                        // port — same host and nonzero port required.
                         if rep_addr.port() != 0 && ip_ok {
                             Ok(WorkerEndpoint::Tcp(rep_addr))
                         } else {
@@ -606,6 +608,24 @@ mod tests {
         fn tcp_missing_address_uses_reported_port() {
             let got = resolve_endpoint("w1", &spec(), &ev(43210, None)).unwrap();
             assert_eq!(got, WorkerEndpoint::Tcp("127.0.0.1:43210".parse().unwrap()));
+        }
+
+        #[test]
+        fn tcp_mismatched_reported_port_rejected() {
+            let err = resolve_endpoint("w1", &spec(), &ev(43211, Some("tcp:127.0.0.1:43210")))
+                .unwrap_err();
+            assert!(matches!(err, ReadyError::EndpointMismatch));
+            let err =
+                resolve_endpoint("w1", &spec(), &ev(0, Some("tcp:127.0.0.1:43210"))).unwrap_err();
+            assert!(matches!(err, ReadyError::EndpointMismatch));
+        }
+
+        #[test]
+        fn tcp_concrete_spec_mismatched_numeric_port_rejected() {
+            let concrete = WorkerEndpoint::Tcp("127.0.0.1:43210".parse().unwrap());
+            let err = resolve_endpoint("w1", &concrete, &ev(43211, Some("tcp:127.0.0.1:43210")))
+                .unwrap_err();
+            assert!(matches!(err, ReadyError::EndpointMismatch));
         }
 
         #[test]
