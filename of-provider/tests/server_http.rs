@@ -64,6 +64,7 @@ fn service_fixture_with_r2(
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     (f, svc)
 }
@@ -855,6 +856,7 @@ async fn missing_snapshot_fails_closed_over_http() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     let (socket, shutdown) = spawn_tenant(svc).await;
     let (status, _, body) = http_post(
@@ -988,6 +990,7 @@ fn perm_service_with_vectorize_and_timeout(
         ai: None,
         pg: None,
         vectorize,
+        mtls: None,
     })
 }
 
@@ -1587,6 +1590,7 @@ async fn saturated_tenant_permits_answer_429() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     // Hold the only global permit — the next request must 429 fast.
     let held = svc.global_permits.clone().try_acquire_owned().unwrap();
@@ -1647,6 +1651,7 @@ fn service_fixture_mp() -> (Fixture, Arc<TenantService>) {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     (f, svc)
 }
@@ -1687,6 +1692,7 @@ fn service_fixture_readonly_r2() -> (Fixture, Arc<TenantService>) {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     (f, svc)
 }
@@ -2071,6 +2077,7 @@ async fn multipart_complete_outer_timeout_is_result_unknown() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     let (socket, shutdown) = spawn_tenant(svc).await;
     let (status, created) = mp_create(socket, "mp/t").await;
@@ -2155,6 +2162,7 @@ fn tenant_svc(tenant_permits: usize, global: &Arc<tokio::sync::Semaphore>) -> Ar
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     })
 }
 
@@ -2265,6 +2273,7 @@ async fn kv_body_read_deadline_returns_typed_busy() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     let (socket, shutdown) = spawn_tenant(svc).await;
 

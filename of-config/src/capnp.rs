@@ -181,6 +181,11 @@ pub struct FacadeRefs {
     /// inner `fetcher` service is this facade → provider's configured
     /// upstream inference adapter.
     pub ai: ServiceEndpoint,
+    /// `mtlsCertificate` bindings → plain service binding to this
+    /// facade's `MtlsCertificate` entrypoint; the facade relays the
+    /// upstream fetch through the provider, which presents the client
+    /// certificate. The isolate never sees key material.
+    pub mtls: ServiceEndpoint,
 }
 
 /// A system module referenced by content digest (the artifact for a
@@ -658,6 +663,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
         ("facades.vectorize", &input.params.facades.vectorize),
         ("facades.browser", &input.params.facades.browser),
         ("facades.ai", &input.params.facades.ai),
+        ("facades.mtls", &input.params.facades.mtls),
     ] {
         // An endpoint must resolve to a defined system worker — and can
         // never be an internal service (`binding-backend`/`outbound-network`
@@ -2264,6 +2270,24 @@ fn emit_binding(
                 capnp_text(&obj),
             ));
         }
+        BindingDesired::MtlsCertificate(m) => {
+            // Same privilege rule as PG: the tenant's binding is a plain
+            // service binding to facade-mtls, which alone holds
+            // BINDING_BACKEND. `namespaceResourceId` pins the certificate
+            // id; the rotation fence (`certificateRevision`) is verified
+            // provider-side against the credential file — it never
+            // travels the facade wire.
+            emit_facade_binding(
+                out,
+                &m.name,
+                &input.params.facades.mtls,
+                &m.certificate_id,
+                worker,
+                input,
+                &m.permissions,
+                &m.name,
+            )?;
+        }
         BindingDesired::Pg(pg) => {
             // Tenant workers never hold `binding-backend` directly —
             // they would be able to forge `x-open-compute-*` identity
@@ -2949,7 +2973,12 @@ fn emit_system_worker(
             capnp_text(BINDING_BACKEND_SERVICE),
         ));
     }
-    if system.service_name == params.egress.service {
+    let is_egress = system.service_name == params.egress.service;
+    // facade-mtls evaluates the same egress policy for its relayed
+    // upstream fetches — the policy is meaningless if the mTLS path
+    // could bypass it.
+    let is_mtls = system.service_name == params.facades.mtls.service;
+    if is_egress || is_mtls {
         // The egress worker gets the typed policy as canonical JSON in a
         // text binding; it re-validates the document and fails closed.
         bindings.push(format!(
@@ -2957,6 +2986,8 @@ fn emit_system_worker(
             capnp_text(EGRESS_POLICY_BINDING),
             capnp_text(&egress_policy_json(input)?),
         ));
+    }
+    if is_egress {
         // IMG2: `cf.image` fetch options transform through the shared
         // facade-images worker — wired unconditionally because cf.image
         // is a fetch option, not a declared binding (a tenant that never
@@ -4250,6 +4281,7 @@ fn validate_params(params: &RuntimeParams) -> Result<(), ConfigError> {
         ("facades.pg", &params.facades.pg),
         ("facades.vectorize", &params.facades.vectorize),
         ("facades.ai", &params.facades.ai),
+        ("facades.mtls", &params.facades.mtls),
     ] {
         if !valid_service_name(&endpoint.service) {
             return Err(ConfigError::Identifier(field));

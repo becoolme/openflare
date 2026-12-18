@@ -397,6 +397,10 @@ fn assemble_test_params(sys_digest: String) -> of_config::RuntimeParams {
                 service: "sys".into(),
                 entrypoint: "Entrypoint".into(),
             },
+            mtls: of_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
         },
         system_workers: vec![of_config::SystemWorkerRef {
             service_name: "sys".to_string(),
@@ -1303,6 +1307,7 @@ fn experimental_params(sys_digest: &str) -> of_config::RuntimeParams {
             vectorize: endpoint(),
             browser: endpoint(),
             ai: endpoint(),
+            mtls: endpoint(),
         },
         system_workers: vec![of_config::SystemWorkerRef {
             service_name: "sys".to_string(),
@@ -1615,6 +1620,10 @@ fn binding_backend_dir_derives_per_tenant_socket() {
                 service: "sys".into(),
                 entrypoint: "Entrypoint".into(),
             },
+            mtls: of_config::ServiceEndpoint {
+                service: "sys".into(),
+                entrypoint: "Entrypoint".into(),
+            },
         },
         system_workers: vec![of_config::SystemWorkerRef {
             service_name: "sys".to_string(),
@@ -1783,6 +1792,10 @@ fn binding_backend_dir_rekeys_fingerprint() {
                             entrypoint: "Entrypoint".into(),
                         },
                         ai: of_config::ServiceEndpoint {
+                            service: "sys".into(),
+                            entrypoint: "Entrypoint".into(),
+                        },
+                        mtls: of_config::ServiceEndpoint {
                             service: "sys".into(),
                             entrypoint: "Entrypoint".into(),
                         },

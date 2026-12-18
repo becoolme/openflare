@@ -137,6 +137,7 @@ fn env_with_base(
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     Env {
         app: tenant_router(svc),
@@ -1103,6 +1104,7 @@ async fn route_index_over_limit_returns_too_large_flag() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     let app = tenant_router(svc);
     let res = probe(&app, "route-index", &digest, &[]).await;

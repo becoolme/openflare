@@ -1049,6 +1049,19 @@
       }
     },
     {
+      "id": "binding.mtls-certificates.smoke",
+      "kind": "binding-smoke-obligation",
+      "layer": "runtime-conformance",
+      "status": "unverified",
+      "obligation": "fetch an upstream that requires a client certificate and observe the certificate on the handshake",
+      "evidenceCases": [],
+      "blockedReason": "facade and provider mutual-TLS unit coverage exists but no deployable worker smoke case (needs a client-certificate fixture upstream)",
+      "owner": "facade-mtls",
+      "basis": {
+        "kind": "reviewed-product-contract"
+      }
+    },
+    {
       "id": "binding.pg.smoke",
       "kind": "binding-smoke-obligation",
       "layer": "runtime-conformance",
@@ -6237,5 +6250,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "88790e33ee01eaf77b55b1ad17e6acfc3c7a0ba3be3e068fb3447b8d452226e8"
+  "planDigest": "253d8fd900fcf7452d24d9de2d37050284feaf39183389bc9ed2516d136cb73b"
 }

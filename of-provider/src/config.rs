@@ -49,6 +49,10 @@ pub struct ProviderConfig {
     /// `PG_CREDENTIAL_UNAVAILABLE`.
     #[serde(default)]
     pub pg: Option<PgConfig>,
+    /// mTLS certificate binding data plane; absent → mtls fetches fail
+    /// closed `MTLS_CERTIFICATE_UNAVAILABLE`.
+    #[serde(default)]
+    pub mtls: Option<MtlsConfig>,
     /// MIG-15: pg-wire proxy for synthetic Hyperdrive targets; absent
     /// disables the listener (loopback-only anyway).
     #[serde(default)]
@@ -301,6 +305,18 @@ pub struct PgConfig {
     /// non-public address; every tenant-chosen endpoint is public-only.
     #[serde(default)]
     pub tenant_gateway_endpoint: Option<String>,
+}
+
+/// mTLS certificate binding configuration — like PG, the only input is
+/// a path; key material itself lives in the 0600 credential file written
+/// by cell-controller from the render-inputs channel (or by the operator
+/// in standalone mode).
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MtlsConfig {
+    /// `mtls-certificates.json` (0600) — `{tenants: {tenantId:
+    /// {certificateId: {revision, certificatePem, privateKeyPem}}}}`.
+    pub certificates_file: PathBuf,
 }
 
 /// MIG-15: pg-wire proxy (Hyperdrive) listener configuration.

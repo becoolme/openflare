@@ -38,6 +38,7 @@ pub mod kv;
 pub mod limits;
 pub mod listeners;
 pub mod metrics;
+pub mod mtls;
 pub mod pg;
 #[cfg(test)]
 pub(crate) mod pgmock;

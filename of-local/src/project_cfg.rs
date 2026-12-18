@@ -278,6 +278,7 @@ const NON_INHERITABLE_ENV_KEYS: &[&str] = &[
     "version_metadata",
     "worker_loaders",
     "browser",
+    "mtls_certificates",
 ];
 /// Mirrors @wdl-dev/cli TOP_LEVEL_ONLY_ENV_KEYS.
 const TOP_LEVEL_ONLY_ENV_KEYS: &[&str] = &["name", "keep_vars", "send_metrics"];
@@ -3186,6 +3187,43 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     bindings.push(Value::Object(b));
                 }
             }
+            "mtls_certificates" => {
+                // CF `[[mtls_certificates]] binding = "MTLS",
+                // certificate_id = "<26 lowercase alnum>" — key
+                // material NEVER in toml (secrets/mtls-certificates.json
+                // in standalone; the render-inputs channel in the
+                // platform).
+                for (i, e) in table_list(value, "mtls_certificates")?.iter().enumerate() {
+                    for k in e.keys() {
+                        match k.as_str() {
+                            "binding" | "certificate_id" => {}
+                            _ => {
+                                return Err(unsupported(
+                                    &format!("mtls_certificates[{i}].{k}"),
+                                    None,
+                                ))
+                            }
+                        }
+                    }
+                    let mut b = Map::new();
+                    b.insert("type".into(), Value::from("mtlsCertificate"));
+                    b.insert(
+                        "name".into(),
+                        Value::from(req_str(
+                            e.get("binding").unwrap_or(&Value::Null),
+                            &format!("mtls_certificates[{i}].binding"),
+                        )?),
+                    );
+                    b.insert(
+                        "certificateId".into(),
+                        Value::from(req_str(
+                            e.get("certificate_id").unwrap_or(&Value::Null),
+                            &format!("mtls_certificates[{i}].certificate_id"),
+                        )?),
+                    );
+                    bindings.push(Value::Object(b));
+                }
+            }
             "queues" => {
                 // T37: `queues.producers[]` → queue bindings.
                 // T37b: `queues.consumers[]` -> `queueConsumers` (normalized
@@ -5154,6 +5192,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         let mut queue = Map::new();
         let mut service = Map::new();
         let mut pg = Map::new();
+        let mut mtls_certificates = Map::new();
         let mut hyperdrive = Map::new();
         let mut ratelimit = Map::new();
         let mut worker_loaders = Vec::new();
@@ -5263,6 +5302,17 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
                     // `ofpgcred:<id>` (provider-side, never bundled).
                     let id = b.get("id").and_then(|i| i.as_str()).unwrap_or(name);
                     pg.insert(name.into(), Value::from(id));
+                }
+                "mtls_certificate" | "mtlsCertificate" => {
+                    // `certificateId` is the server-minted (platform) or
+                    // operator-minted (standalone) certificate reference
+                    // — material lives in mtls-certificates.json,
+                    // never in the bundle.
+                    let id = b
+                        .get("certificateId")
+                        .and_then(|i| i.as_str())
+                        .unwrap_or_default();
+                    mtls_certificates.insert(name.into(), Value::from(id));
                 }
                 "hyperdrive" => {
                     let database_tenant = b
@@ -5410,6 +5460,12 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         }
         if !pg.is_empty() {
             bind.insert("pg".into(), Value::Object(pg));
+        }
+        if !mtls_certificates.is_empty() {
+            bind.insert(
+                "mtlsCertificates".into(),
+                Value::Object(mtls_certificates),
+            );
         }
         if !hyperdrive.is_empty() {
             bind.insert("hyperdrive".into(), Value::Object(hyperdrive));

@@ -393,6 +393,11 @@ pub(crate) struct BindingsToml {
     pub(crate) version_metadata: Option<String>,
     #[serde(default)]
     pub(crate) pg: BTreeMap<String, String>,
+    /// CF `[[mtls_certificates]]`: `binding name -> certificate_id`.
+    /// Key material resolves provider-side from
+    /// `secrets/mtls-certificates.json` — never in the bundle.
+    #[serde(default)]
+    pub(crate) mtls_certificates: BTreeMap<String, String>,
     /// `binding name -> of database tenant name`; credentials are resolved
     /// from the provider-side `ofpgcred:<database tenant>` entry.
     #[serde(default)]
@@ -1863,6 +1868,27 @@ pub fn assemble(
                 },
             ));
         }
+        for (binding, certificate_id) in &b.mtls_certificates {
+            // Standalone has no control-plane revision source: the fence
+            // is the constant 1 and hand-written credential files omit
+            // `revision` (unfenced hot reload — see mtls-certificates.md).
+            // Platform deploys override the revision plane-side.
+            if certificate_id.len() != 26
+                || !certificate_id
+                    .bytes()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            {
+                return Err(LocalError::Worker("mtls certificate_id"));
+            }
+            bindings.push(BindingDesired::MtlsCertificate(
+                snapshot_protocol::compute_desired::MtlsCertificateBinding {
+                    name: binding.clone(),
+                    certificate_id: certificate_id.clone(),
+                    certificate_revision: 1,
+                    permissions: read_write.clone(),
+                },
+            ));
+        }
         for (binding, db) in &b.pg {
             // P1: `name → logical tenant id` — the provider resolves
             // credentials from `secrets/pg-credentials.json` under
@@ -3180,6 +3206,9 @@ pub fn summarize(g: &Gathered, overrides: &DeployOverrides) -> Result<DeploySumm
         }
         for name in b.pg.keys() {
             bindings.push(format!("pg:{name}"));
+        }
+        for name in b.mtls_certificates.keys() {
+            bindings.push(format!("mtlsCertificate:{name}"));
         }
         for name in b.hyperdrive.keys() {
             bindings.push(format!("hyperdrive:{name}"));

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "310fb50f2d9d06021772e480279a6a58abd2e6841bd8011094846ce8842104fb",
+  "sourceSha256": "89f8feb66a2fda2ede08b1e12e39cff2875b034eead913043edf701862577592",
   "structs": [
     {
       "name": "AiBinding",
@@ -1525,6 +1525,63 @@
           "name": "namespace_id",
           "wireName": "namespaceId",
           "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "MtlsCertificateBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "certificate_id",
+          "wireName": "certificateId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "certificate_revision",
+          "wireName": "certificateRevision",
+          "type": "u64",
           "optional": false,
           "serde": {
             "renames": [],
@@ -3464,7 +3521,8 @@
         "VersionMetadata",
         "Ai",
         "Browser",
-        "ContainerService"
+        "ContainerService",
+        "MtlsCertificate"
       ]
     },
     {
