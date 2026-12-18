@@ -54,6 +54,11 @@ pub struct BundleOptsSpec {
     /// likewise resolved to exact `$` keys at pack time.
     #[serde(default)]
     pub alias: BTreeMap<String, String>,
+    /// Emit a hidden source map for the entry chunk. Deploy-time
+    /// bundling enables this unless the project opts out; config
+    /// evaluation leaves it off because it only needs executable code.
+    #[serde(default)]
+    pub source_map: bool,
 }
 
 /// Stdout payload — exactly one of `ok` / `err` is set.
@@ -69,6 +74,12 @@ pub struct BundleOutcome {
 pub struct BundledSpec {
     /// Bundled ESM source for `mainModule`.
     pub main_source: String,
+    /// Source-map v3 JSON text for the entry chunk when requested.
+    /// Lazy non-entry chunks do not have a representation in the
+    /// control-plane upload contract, so only the entry map crosses
+    /// this protocol boundary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_map: Option<String>,
     /// `(module name, code)` non-entry chunks from dynamic `import()`.
     #[serde(default)]
     pub chunks: Vec<(String, String)>,

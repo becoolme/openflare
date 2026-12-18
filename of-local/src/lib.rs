@@ -78,10 +78,10 @@ pub use project_cfg::{
 pub use worker_pkg::WorkerToml;
 pub mod serve;
 pub mod sockroot;
+pub mod source_map;
 mod state;
 pub use retention::{PreviewRetention, PruneReason, PrunedVersion, RetentionUpdate};
-pub use state::preview_instance_id;
-pub use state::VersionStatus;
+pub use state::{preview_instance_id, VersionStatus};
 pub mod runtime_pack;
 pub mod templates;
 pub mod terminal_text;
