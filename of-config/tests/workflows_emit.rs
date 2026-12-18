@@ -25,7 +25,9 @@ fn tenant_with_wf() -> TenantDesired {
         "limitsSteps": 42,
         "successRetentionMs": 259200000,
         "errorRetentionMs": 86400000,
-        "concurrencyLimit": 100
+        "concurrencyLimit": 100,
+        "admissionMode": "queue",
+        "queueDepthLimit": 250
     }]);
     serde_json::from_value(value).unwrap()
 }
@@ -96,6 +98,18 @@ fn emit_engine_service_with_namespace_and_bindings() {
     );
     assert!(
         out.contains("(name = \"WORKFLOW_CONCURRENCY_LIMIT\", text = \"100\")"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(name = \"WORKFLOW_ADMISSION_MODE\", text = \"queue\")"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(name = \"WORKFLOW_QUEUE_DEPTH_LIMIT\", text = \"250\")"),
+        "{out}"
+    );
+    assert!(
+        out.contains("(name = \"admissionMode\", json = \"\\\"queue\\\"\")"),
         "{out}"
     );
     // W6: per-worker loopback shim — the engine's MINIFLARE_LOOPBACK

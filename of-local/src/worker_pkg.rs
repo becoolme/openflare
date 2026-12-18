@@ -718,6 +718,8 @@ pub(crate) struct WorkflowToml {
     pub(crate) script_name: Option<String>,
     /// `limits.steps` (1..=100_000).
     pub(crate) limits_steps: Option<u32>,
+    pub(crate) admission_mode: Option<String>,
+    pub(crate) queue_depth_limit: Option<u32>,
 }
 
 /// One `[[tailConsumers]]` entry (wrangler `tail_consumers`). The
@@ -2423,6 +2425,18 @@ pub fn assemble(
                     return Err(LocalError::Worker("workflow limits.steps bounds"));
                 }
             }
+            if let Some(mode) = &w.admission_mode {
+                if mode != "reject" && mode != "queue" {
+                    return Err(LocalError::Worker(
+                        "workflow admissionMode must be reject or queue",
+                    ));
+                }
+            }
+            if let Some(limit) = w.queue_depth_limit {
+                if !(1..=100_000).contains(&limit) {
+                    return Err(LocalError::Worker("workflow queueDepthLimit bounds"));
+                }
+            }
             // the uniqueKey derivation domain includes the DEFINING worker -- engine storage belongs to
             // the script_name target; target-side fields are validated separately at the desired layer.
             let defining = service_worker_id.clone().unwrap_or(worker_id.clone());
@@ -2468,6 +2482,8 @@ pub fn assemble(
                 success_retention_ms: None,
                 error_retention_ms: None,
                 concurrency_limit: None,
+                admission_mode: w.admission_mode.clone(),
+                queue_depth_limit: w.queue_depth_limit,
             });
         }
     }

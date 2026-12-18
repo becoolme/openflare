@@ -348,6 +348,8 @@ mod tests {
             success_retention_ms: None,
             error_retention_ms: None,
             concurrency_limit: None,
+            admission_mode: None,
+            queue_depth_limit: None,
         });
         assert_eq!(
             exclusion_verdict(&t, "wf", &BTreeSet::new()),
