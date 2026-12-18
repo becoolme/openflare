@@ -95,8 +95,20 @@ in either the upload input or the existing control-plane worker secrets.
 - There is still no secret value in the wrangler file. Standalone uses
   `secretRef` names plus `of secret put`; control-plane mode manages secret
   binding keys directly with `of secret put|rm|ls --worker`.
-- `keep_vars` is accepted at top level but ignored (deploys always carry
-  their own `vars`).
+- `keep_vars = true` keeps remote-only vars on control-plane deploys:
+  local `[vars]` still overwrite same-name remote vars, and version
+  creation sends `keepVars: true` so the plane merges per key. Without
+  it, the local `[vars]` set is authoritative and remote-only vars are
+  removed. Before uploading, control-plane `of deploy` fetches the worker
+  detail and prints a vars diff (removed, changed, added, and configured
+  secret keys missing remotely; values that look like secrets or are long
+  are redacted). On an interactive terminal it prompts when vars would be
+  removed or changed; `--yes` skips the prompt, non-interactive deploys
+  print the diff and continue, and `--strict` fails when vars would be
+  removed. The diff's `varsRevision` is sent as `expectedVarsRevision`;
+  on HTTP 409 an interactive deploy refetches and re-confirms, while
+  `--yes` and non-interactive deploys fail with a clear retry message.
+  Standalone deploys ignore `keep_vars`.
 - `.dev.vars` is read by `of dev` only (never by `of deploy`, matching
   wrangler): keys declared in `[secrets]` fill their secret refs, the
   rest merge into vars. With `--env <env>` an existing `.dev.vars.<env>`

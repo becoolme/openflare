@@ -226,7 +226,6 @@ const IGNORED_TOP_LEVEL: &[&str] = &[
     "account_id",
     "workers_dev",
     "send_metrics",
-    "keep_vars",
     "build",
     "tsconfig",
     // `preserve_file_names`/`upload_source_maps` are upload-detail
@@ -539,7 +538,7 @@ pub(crate) fn load_worker_meta_with(
         .copied()
         .find(|c| worker_dir.join(c).exists())
     {
-        let (config, _resolved, _shadowed) = load_cf_project_config_inner(
+        let (config, resolved, _shadowed) = load_cf_project_config_inner(
             worker_dir,
             cf,
             env_name,
@@ -548,14 +547,18 @@ pub(crate) fn load_worker_meta_with(
             local_dev_skipped.as_deref_mut(),
         )
         .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-        let meta = wrangler_config_to_worker_toml(&config)
+        let mut meta = wrangler_config_to_worker_toml(&config)
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+        meta.keep_vars = resolved
+            .get("keep_vars")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         return Ok((meta, MetaSource::CfConfig(cf.to_string())));
     }
 
     for programmatic in WRANGLER_TS_CANDIDATES {
         if worker_dir.join(programmatic).exists() {
-            let (config, _resolved, _shadowed) = load_wrangler_ts_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_ts_project_config_inner(
                 worker_dir,
                 programmatic,
                 env_name,
@@ -563,8 +566,12 @@ pub(crate) fn load_worker_meta_with(
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+            meta.keep_vars = resolved
+                .get("keep_vars")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             return Ok((meta, MetaSource::Wrangler(programmatic.to_string())));
         }
     }
@@ -583,15 +590,19 @@ pub(crate) fn load_worker_meta_with(
             Err(LocalError::NoWorkerConfig(worker_dir.to_path_buf()))
         }
         Some(&file) => {
-            let (config, _resolved, _shadowed) = load_wrangler_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_project_config_inner(
                 worker_dir,
                 None,
                 env_name,
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
+            meta.keep_vars = resolved
+                .get("keep_vars")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let _ = file;
             Ok((meta, MetaSource::Wrangler(found[0].to_string())))
         }
@@ -2111,6 +2122,13 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
         match key.as_str() {
             "name" => {
                 out.insert("name".into(), Value::from(req_str(value, "name")?));
+            }
+            "keep_vars" => {
+                // Validated for wrangler compatibility but omitted from the
+                // normalized bundle input; the deploy path reads the raw
+                // resolved boolean and carries it to control-plane version
+                // creation as `keepVars`.
+                req_bool(value, "keep_vars")?;
             }
             "main" => {
                 // Wrangler accepts `main = "./x.js"` and normalizes the
@@ -5798,6 +5816,38 @@ mod tests {
         let (meta, src) = load_worker_meta(dir.path()).unwrap();
         assert_eq!(src, MetaSource::Wrangler("wrangler.toml".into()));
         assert_eq!(meta.name, "b");
+    }
+
+    #[test]
+    fn wrangler_keep_vars_is_validated_and_carried_to_meta() {
+        for (extra, expected) in [
+            ("", false),
+            ("keep_vars = true\n", true),
+            ("keep_vars = false\n", false),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(
+                dir.path().join("wrangler.toml"),
+                format!("name=\"a\"\nmain=\"m.js\"\ncompatibility_date=\"2025-01-01\"\n{extra}"),
+            )
+            .unwrap();
+            let (meta, _) = load_worker_meta(dir.path()).unwrap();
+            assert_eq!(meta.keep_vars_enabled(), expected, "{extra}");
+            assert_eq!(
+                serde_json::to_value(&meta).unwrap().get("keepVars"),
+                None,
+                "keep_vars must stay out of the wire meta"
+            );
+        }
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("wrangler.toml"),
+            "name=\"a\"\nmain=\"m.js\"\ncompatibility_date=\"2025-01-01\"\nkeep_vars = \"yes\"\n",
+        )
+        .unwrap();
+        let err = load_worker_meta(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("OF_CONFIG_INVALID"), "{err}");
+        assert!(err.contains("keep_vars"), "{err}");
     }
 
     #[test]

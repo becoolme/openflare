@@ -573,6 +573,18 @@ impl PlaneClient {
         self.request(reqwest::Method::POST, path, Some(body)).await
     }
 
+    /// POST JSON keeping the HTTP status, parsed body and raw text so a
+    /// caller can branch on a specific failure such as 409 without losing
+    /// the plane's error message.
+    pub async fn post_status(
+        &self,
+        path: &str,
+        body: serde_json::Value,
+    ) -> Result<(u16, serde_json::Value, String), String> {
+        self.request_raw(reqwest::Method::POST, path, Some(body), &[])
+            .await
+    }
+
     /// POST an operation whose visible state transition is idempotent. A
     /// small bounded retry set rides over connect/timeout and gateway-style
     /// failures that otherwise force automation to guess whether the first

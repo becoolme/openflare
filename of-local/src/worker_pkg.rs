@@ -194,9 +194,19 @@ pub struct WorkerToml {
     /// (`no_bundle = true` normalizes to `enabled: false`).
     #[serde(default)]
     pub(crate) bundle: Option<BundleToml>,
+    /// Wrangler `keep_vars`: on control-plane deploy the plane merges vars
+    /// per key and keeps remote-only vars. Standalone deploys ignore it and
+    /// the wire upload omits it, so it never enters remote deploy bytes.
+    #[serde(default, skip_serializing)]
+    pub(crate) keep_vars: bool,
 }
 
 impl WorkerToml {
+    /// Whether the project config set wrangler `keep_vars = true`.
+    pub fn keep_vars_enabled(&self) -> bool {
+        self.keep_vars
+    }
+
     /// Control-plane-only hostname provenance. Wrangler normalization keeps
     /// `hostnames` merged for standalone/remote-wire compatibility, so a
     /// route-derived name is conservatively treated as preclaimed unless a

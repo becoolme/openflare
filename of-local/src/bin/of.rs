@@ -63,10 +63,10 @@ USAGE:
            [--workerd <p>] [--stub] [--allow-unpinned-workerd]
            [--of-host-bin <p>] [--of-provider-bin <p>] [--of-sql-bin <p>]
            [--facade-dist <dir>] [--var K:V]... [--test [--root <dir>]]
-  of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] [<worker_dir>]
+  of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] [--yes] [--strict] [<worker_dir>]
   of deploy --url <http://host:port> --token-file <p> [same options] [<worker_dir>]
   of deploy [--profile <name>] [--site <plane-api>] [--token-file <p>]
-           [--cell <id>] [--team <id>] [--json] [same options] [<worker_dir>]   (control plane)
+           [--cell <id>] [--team <id>] [--json] [--yes] [--strict] [same options] [<worker_dir>]   (control plane)
   of login [--site|--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
            [--token-file <p>] [--cell <id>] [--team <id>]      (token file, stdin, or paste)
   of login --browser --console-url <https://console> [--url <plane api>] [...]
@@ -746,6 +746,7 @@ fn confirm_destructive(args: &[String]) -> Result<(), String> {
             && args
                 .first()
                 .is_some_and(|cmd| usage_commands().contains(&cmd.as_str()))
+            && args.first().map(String::as_str) != Some("deploy")
         {
             return Err("--yes only applies to destructive commands".into());
         }
@@ -7882,6 +7883,45 @@ fn deploy_plane_error(profile: &of_local::plane::PlaneProfile, err: &str) -> Str
     err.to_string()
 }
 
+/// Print the pre-deploy vars diff and enforce `--strict` / interactive
+/// confirmation. Returns an error before any mutation when the deploy must
+/// not proceed; non-interactive mode prints and continues by default.
+fn show_and_gate_vars_diff(
+    worker: &str,
+    diff: &of_local::deploy_vars::VarsDiff,
+    keep_vars: bool,
+    strict: bool,
+    assume_yes: bool,
+    interactive: bool,
+) -> Result<(), String> {
+    if let Some(text) = of_local::deploy_vars::format_vars_diff(worker, diff, keep_vars) {
+        eprint!("{text}");
+    }
+    if strict {
+        if let Some(error) = of_local::deploy_vars::strict_removal_error(worker, diff) {
+            return Err(error);
+        }
+    }
+    if diff.needs_confirmation() && !assume_yes && interactive {
+        eprint!(
+            "of: deploy would remove or change vars on worker '{}'; type 'yes' to continue: ",
+            sanitize_terminal_text(worker)
+        );
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("read confirmation: {e}"))?;
+        if answer.trim() != "yes" {
+            return Err(format!(
+                "deploy aborted: vars changes on worker '{}' were not confirmed",
+                sanitize_terminal_text(worker)
+            ));
+        }
+    }
+    Ok(())
+}
+
 async fn cmd_deploy_plane(
     args: &[String],
     dir: &str,
@@ -7924,6 +7964,10 @@ async fn cmd_deploy_plane_inner(
     )
     .map_err(|e| e.to_string())?;
     let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
+    let keep_vars = g.meta.keep_vars_enabled();
+    let strict = args.iter().any(|a| a == "--strict");
+    let assume_yes = has_option(args, "--yes");
+    let interactive = !json_mode(args) && std::io::IsTerminal::is_terminal(&std::io::stdin());
     if meta.get("containers").and_then(|c| c.get(0)).is_some() {
         return Err("control-plane deploy does not support worker container declarations".into());
     }
@@ -8007,6 +8051,12 @@ async fn cmd_deploy_plane_inner(
         .and_then(|v| v.as_object())
         .map(|obj| obj.keys().cloned().collect())
         .unwrap_or_default();
+    let local_vars_for_diff: std::collections::BTreeMap<String, serde_json::Value> = vars
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    let local_secret_keys: std::collections::BTreeSet<String> =
+        required_secret_keys.iter().cloned().collect();
     for key in secret_uploads.keys().chain(required_secret_keys.iter()) {
         if vars.contains_key(key) {
             return Err(format!(
@@ -8170,6 +8220,7 @@ async fn cmd_deploy_plane_inner(
     let mut worker_exists = false;
     let mut worker_has_active_version = false;
     let mut existing_hostname_rows: Vec<serde_json::Value> = Vec::new();
+    let mut vars_snapshot: Option<of_local::deploy_vars::RemoteVarsSnapshot> = None;
     match client.get(&worker_path).await {
         Ok(existing) => {
             worker_exists = true;
@@ -8260,6 +8311,17 @@ async fn cmd_deploy_plane_inner(
                 }
             }
             warn_worker_shape_drift(&name, &existing, &meta, &env_names, &vars, &secret_uploads);
+            let snapshot = of_local::deploy_vars::parse_worker_detail(&existing)?;
+            if snapshot.has_vars_projection {
+                let diff = of_local::deploy_vars::compute_vars_diff(
+                    &snapshot,
+                    &local_vars_for_diff,
+                    &local_secret_keys,
+                    keep_vars,
+                );
+                show_and_gate_vars_diff(&name, &diff, keep_vars, strict, assume_yes, interactive)?;
+            }
+            vars_snapshot = Some(snapshot);
         }
         Err(err) if err.contains("HTTP 404") => {}
         Err(err) => return Err(err),
@@ -8428,11 +8490,22 @@ async fn cmd_deploy_plane_inner(
             body["assetsBasePath"] = serde_json::json!(base_path);
         }
     }
-    // deploy-source treats an absent `vars` key as "inherit current rows".
-    // Use that safer behavior for a worker whose config declares no vars;
-    // once vars are declared the config is authoritative for the whole set.
-    if !vars.is_empty() {
-        body["vars"] = serde_json::Value::Object(vars);
+    // Without keep_vars the local config is authoritative for the whole
+    // vars set (including an explicit empty map). With keep_vars the plane
+    // merges per key, so remote-only vars survive.
+    if keep_vars {
+        body["keepVars"] = serde_json::json!(true);
+        if !vars.is_empty() {
+            body["vars"] = serde_json::Value::Object(vars.clone());
+        }
+    } else {
+        body["vars"] = serde_json::Value::Object(vars.clone());
+    }
+    if let Some(rev) = vars_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.vars_revision.clone())
+    {
+        body["expectedVarsRevision"] = rev;
     }
     // The plane answers a repeat create with 409 OF_WORKER_CONFLICT, so only
     // create a worker the lookup above did not find; a redeploy goes straight
@@ -8530,14 +8603,52 @@ async fn cmd_deploy_plane_inner(
             );
         }
     }
-    let deployed = deploy_step!(
-        client
-            .post(
-                &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
-                body,
-            )
-            .await
-    );
+    let deploy_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source");
+    let mut conflict_rounds = 0usize;
+    let deployed = loop {
+        let (status, raw, text) =
+            deploy_step!(client.post_status(&deploy_path, body.clone()).await);
+        if status == 409 {
+            if assume_yes || !interactive {
+                let detail = of_local::plane::plane_error_str(status, &raw, &text);
+                return Err(provisioning.append_error_context(format!(
+                    "worker '{}' vars changed concurrently while deploying (HTTP 409); review the vars diff and retry the deploy: {detail}",
+                    sanitize_terminal_text(&name)
+                )));
+            }
+            conflict_rounds += 1;
+            if conflict_rounds > 2 {
+                return Err(provisioning.append_error_context(format!(
+                    "worker '{}' vars kept changing concurrently (HTTP 409); review the vars diff and retry the deploy",
+                    sanitize_terminal_text(&name)
+                )));
+            }
+            let existing = deploy_step!(client.get(&worker_path).await);
+            let snapshot = of_local::deploy_vars::parse_worker_detail(&existing)?;
+            let diff = of_local::deploy_vars::compute_vars_diff(
+                &snapshot,
+                &local_vars_for_diff,
+                &local_secret_keys,
+                keep_vars,
+            );
+            show_and_gate_vars_diff(&name, &diff, keep_vars, strict, false, interactive)
+                .map_err(|error| provisioning.append_error_context(error))?;
+            match snapshot.vars_revision {
+                Some(rev) => body["expectedVarsRevision"] = rev,
+                None => {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("expectedVarsRevision");
+                    }
+                }
+            }
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            let err = of_local::plane::plane_error_str(status, &raw, &text);
+            return Err(provisioning.append_error_context(err));
+        }
+        break raw.get("data").cloned().unwrap_or(raw);
+    };
     let urls: Vec<String> = hostname_plan
         .desired
         .iter()

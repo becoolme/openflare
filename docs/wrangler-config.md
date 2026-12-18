@@ -452,10 +452,15 @@ Accepted but unapplied hints:
   knob to steer.
 - `upload_source_maps` — the bundler emits no sourcemap upload for the
   knob to steer.
+- `keep_vars` — validated as a boolean; control-plane `of deploy` reads
+  the raw resolved value and sends `keepVars: true` on version creation
+  so remote-only vars survive (local vars still overwrite same-name remote
+  vars). Standalone deploys ignore it, and it is not part of the normalized
+  runtime config.
 
 Ignored metadata and transport fields:
 
-`account_id`, `workers_dev`, `send_metrics`, `keep_vars`,
+`account_id`, `workers_dev`, `send_metrics`,
 `cwd`, `config`, `$schema`, `configPath`, `userConfigPath`,
 `topLevelName`, `definedEnvironments`.
 
