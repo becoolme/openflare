@@ -30,6 +30,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+mod project_cfg_util;
 use crate::worker_pkg::WorkerToml;
 use crate::LocalError;
 
@@ -549,10 +550,7 @@ pub(crate) fn load_worker_meta_with(
         .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
         let mut meta = wrangler_config_to_worker_toml(&config)
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-        meta.keep_vars = resolved
-            .get("keep_vars")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        meta.keep_vars = resolved_keep_vars(&resolved);
         return Ok((meta, MetaSource::CfConfig(cf.to_string())));
     }
 
@@ -568,10 +566,7 @@ pub(crate) fn load_worker_meta_with(
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
             let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-            meta.keep_vars = resolved
-                .get("keep_vars")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            meta.keep_vars = resolved_keep_vars(&resolved);
             return Ok((meta, MetaSource::Wrangler(programmatic.to_string())));
         }
     }
@@ -599,10 +594,7 @@ pub(crate) fn load_worker_meta_with(
             .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
             let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
-            meta.keep_vars = resolved
-                .get("keep_vars")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+            meta.keep_vars = resolved_keep_vars(&resolved);
             let _ = file;
             Ok((meta, MetaSource::Wrangler(found[0].to_string())))
         }
@@ -1875,6 +1867,12 @@ fn req_bool(v: &Value, field: &str) -> Result<bool, ProjectConfigError> {
     v.as_bool()
         .ok_or_else(|| invalid(field, "must be a boolean"))
 }
+fn resolved_keep_vars(resolved: &Value) -> bool {
+    resolved
+        .get("keep_vars")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 fn opt_str<'a>(v: Option<&'a Value>, field: &str) -> Result<Option<&'a str>, ProjectConfigError> {
     match v {
         None | Some(Value::Null) => Ok(None),
@@ -2125,9 +2123,8 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             }
             "keep_vars" => {
                 // Validated for wrangler compatibility but omitted from the
-                // normalized bundle input; the deploy path reads the raw
-                // resolved boolean and carries it to control-plane version
-                // creation as `keepVars`.
+                // normalized bundle input; deploy reads the raw resolved
+                // boolean for control-plane `keepVars`.
                 req_bool(value, "keep_vars")?;
             }
             "main" => {
@@ -4344,7 +4341,7 @@ pub(crate) fn normalize_base_path(v: &Value, field: &str) -> Result<String, Proj
         return Err(invalid(field, "must not be empty"));
     }
     // `//host` or `scheme:` — a URL, not a pathname.
-    if raw.starts_with("//") || is_url_scheme(raw) {
+    if raw.starts_with("//") || project_cfg_util::is_url_scheme(raw) {
         return Err(invalid(field, "must be a pathname, not a URL"));
     }
     if raw.contains('\\') {
@@ -4888,24 +4885,6 @@ pub fn discover_d1_migration_files(
     )?;
     out.sort_by(|a, b| compare_migration_paths(&a.name, &b.name));
     Ok(out)
-}
-
-/// `/^[a-zA-Z][a-zA-Z\d+.-]*:/` — an absolute-URL scheme prefix.
-fn is_url_scheme(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() => {}
-        _ => return false,
-    }
-    for c in chars {
-        if c == ':' {
-            return true;
-        }
-        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
-            return false;
-        }
-    }
-    false
 }
 
 /// File selection + parse + env-resolve + normalize — the wrangler path.
@@ -5816,38 +5795,6 @@ mod tests {
         let (meta, src) = load_worker_meta(dir.path()).unwrap();
         assert_eq!(src, MetaSource::Wrangler("wrangler.toml".into()));
         assert_eq!(meta.name, "b");
-    }
-
-    #[test]
-    fn wrangler_keep_vars_is_validated_and_carried_to_meta() {
-        for (extra, expected) in [
-            ("", false),
-            ("keep_vars = true\n", true),
-            ("keep_vars = false\n", false),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            fs::write(
-                dir.path().join("wrangler.toml"),
-                format!("name=\"a\"\nmain=\"m.js\"\ncompatibility_date=\"2025-01-01\"\n{extra}"),
-            )
-            .unwrap();
-            let (meta, _) = load_worker_meta(dir.path()).unwrap();
-            assert_eq!(meta.keep_vars_enabled(), expected, "{extra}");
-            assert_eq!(
-                serde_json::to_value(&meta).unwrap().get("keepVars"),
-                None,
-                "keep_vars must stay out of the wire meta"
-            );
-        }
-        let dir = tempfile::tempdir().unwrap();
-        fs::write(
-            dir.path().join("wrangler.toml"),
-            "name=\"a\"\nmain=\"m.js\"\ncompatibility_date=\"2025-01-01\"\nkeep_vars = \"yes\"\n",
-        )
-        .unwrap();
-        let err = load_worker_meta(dir.path()).unwrap_err().to_string();
-        assert!(err.contains("OF_CONFIG_INVALID"), "{err}");
-        assert!(err.contains("keep_vars"), "{err}");
     }
 
     #[test]

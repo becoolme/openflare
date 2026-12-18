@@ -43,7 +43,6 @@ pub mod cli;
 pub mod cli_catalog;
 pub mod custombuild;
 pub mod deploy_drift;
-pub mod deploy_vars;
 mod desired;
 pub mod dev;
 pub mod devvars;

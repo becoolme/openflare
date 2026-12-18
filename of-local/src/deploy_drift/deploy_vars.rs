@@ -188,6 +188,174 @@ pub fn compute_vars_diff(
     diff
 }
 
+fn local_vars_btree(vars: &serde_json::Map<String, Value>) -> BTreeMap<String, Value> {
+    vars.iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
+}
+
+fn diff_from_json(
+    remote: &RemoteVarsSnapshot,
+    local_vars: &serde_json::Map<String, Value>,
+    local_secret_keys: &[String],
+    keep_vars: bool,
+) -> VarsDiff {
+    let local = local_vars_btree(local_vars);
+    let secrets: BTreeSet<String> = local_secret_keys.iter().cloned().collect();
+    compute_vars_diff(remote, &local, &secrets, keep_vars)
+}
+
+/// Parse the worker detail and, when it carries a vars/secret projection,
+/// print the pre-deploy diff and enforce `--strict` / interactive
+/// confirmation. Returns the parsed snapshot for the upload body.
+pub fn pre_deploy_vars_gate(
+    detail: &Value,
+    worker: &str,
+    local_vars: &serde_json::Map<String, Value>,
+    local_secret_keys: &[String],
+    keep_vars: bool,
+    strict: bool,
+    assume_yes: bool,
+    interactive: bool,
+) -> Result<RemoteVarsSnapshot, String> {
+    let snapshot = parse_worker_detail(detail)?;
+    if snapshot.has_vars_projection {
+        let diff = diff_from_json(&snapshot, local_vars, local_secret_keys, keep_vars);
+        show_and_gate_vars_diff(worker, &diff, keep_vars, strict, assume_yes, interactive)?;
+    }
+    Ok(snapshot)
+}
+
+/// Print the pre-deploy vars diff and enforce `--strict` / interactive
+/// confirmation. Returns an error before any mutation when the deploy must
+/// not proceed; non-interactive mode prints and continues by default.
+pub fn show_and_gate_vars_diff(
+    worker: &str,
+    diff: &VarsDiff,
+    keep_vars: bool,
+    strict: bool,
+    assume_yes: bool,
+    interactive: bool,
+) -> Result<(), String> {
+    if let Some(text) = format_vars_diff(worker, diff, keep_vars) {
+        eprint!("{text}");
+    }
+    if strict {
+        if let Some(error) = strict_removal_error(worker, diff) {
+            return Err(error);
+        }
+    }
+    if diff.needs_confirmation() && !assume_yes && interactive {
+        use std::io::Write as _;
+        eprint!(
+            "of: deploy would remove or change vars on worker '{}'; type 'yes' to continue: ",
+            sanitize_terminal_text(worker)
+        );
+        let _ = std::io::stderr().flush();
+        let mut answer = String::new();
+        std::io::stdin()
+            .read_line(&mut answer)
+            .map_err(|e| format!("read confirmation: {e}"))?;
+        if answer.trim() != "yes" {
+            return Err(format!(
+                "deploy aborted: vars changes on worker '{}' were not confirmed",
+                sanitize_terminal_text(worker)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Add the vars/keepVars/expectedVarsRevision fields to the deploy-source
+/// version body.
+pub fn apply_body_vars(
+    body: &mut Value,
+    vars: &serde_json::Map<String, Value>,
+    keep_vars: bool,
+    snapshot: Option<&RemoteVarsSnapshot>,
+) {
+    let Some(body) = body.as_object_mut() else {
+        return;
+    };
+    // Without keep_vars the local config is authoritative for the whole
+    // vars set (including an explicit empty map). With keep_vars the plane
+    // merges per key, so remote-only vars survive.
+    if keep_vars {
+        body.insert("keepVars".into(), Value::Bool(true));
+        if !vars.is_empty() {
+            body.insert("vars".into(), Value::Object(vars.clone()));
+        }
+    } else {
+        body.insert("vars".into(), Value::Object(vars.clone()));
+    }
+    if let Some(rev) = snapshot.and_then(|snapshot| snapshot.vars_revision.clone()) {
+        body.insert("expectedVarsRevision".into(), rev);
+    }
+}
+
+/// POST deploy-source with the vars revision fence. A 409 fails closed
+/// under `--yes` or a non-interactive stdin; on an interactive terminal it
+/// refetches the worker detail, re-shows the diff, re-confirms, and retries
+/// with the refreshed revision (bounded conflict rounds).
+#[allow(clippy::too_many_arguments)]
+pub async fn post_deploy_source(
+    client: &crate::plane::PlaneClient,
+    deploy_path: &str,
+    worker_path: &str,
+    worker: &str,
+    mut body: Value,
+    local_vars: &serde_json::Map<String, Value>,
+    local_secret_keys: &[String],
+    keep_vars: bool,
+    strict: bool,
+    assume_yes: bool,
+    interactive: bool,
+) -> Result<Value, String> {
+    let mut conflict_rounds = 0usize;
+    loop {
+        let (status, raw, text) = client
+            .request_raw(reqwest::Method::POST, deploy_path, Some(body.clone()), &[])
+            .await?;
+        if status == 409 {
+            if assume_yes || !interactive {
+                let detail = crate::plane::plane_error_str(status, &raw, &text);
+                return Err(format!(
+                    "worker '{}' vars changed concurrently while deploying (HTTP 409); review the vars diff and retry the deploy: {detail}",
+                    sanitize_terminal_text(worker)
+                ));
+            }
+            conflict_rounds += 1;
+            if conflict_rounds > 2 {
+                return Err(format!(
+                    "worker '{}' vars kept changing concurrently (HTTP 409); review the vars diff and retry the deploy",
+                    sanitize_terminal_text(worker)
+                ));
+            }
+            let existing = client.get(worker_path).await?;
+            let snapshot = parse_worker_detail(&existing)?;
+            let diff = diff_from_json(&snapshot, local_vars, local_secret_keys, keep_vars);
+            show_and_gate_vars_diff(worker, &diff, keep_vars, strict, false, interactive)?;
+            match snapshot.vars_revision {
+                Some(rev) => {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.insert("expectedVarsRevision".into(), rev);
+                    }
+                }
+                None => {
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("expectedVarsRevision");
+                    }
+                }
+            }
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            return Err(crate::plane::plane_error_str(status, &raw, &text));
+        }
+        return Ok(raw.get("data").cloned().unwrap_or(raw));
+    }
+}
+
 fn sensitive_key(key: &str) -> bool {
     let upper = key.to_ascii_uppercase();
     upper
@@ -539,4 +707,103 @@ mod tests {
             .unwrap()
             .contains("--strict"));
     }
+}
+
+/// Repeated `--var KEY:VALUE` — non-secret vars only; values MAY
+/// contain `:` (first colon splits). Secret values must never travel
+/// argv — they come via `--secrets-file` or stdin.
+pub fn collect_vars(args: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--var" {
+            let kv = args.get(i + 1).ok_or("--var requires KEY:VALUE")?;
+            let Some((k, v)) = kv.split_once(':') else {
+                return Err("--var requires KEY:VALUE".into());
+            };
+            if k.is_empty() {
+                return Err("--var key must not be empty".into());
+            }
+            out.insert(k.to_string(), v.to_string());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    Ok(out)
+}
+
+/// `--secrets-file <path>` (`-` = stdin), `.dev.vars` format —
+/// `KEY=VALUE` lines, `#` comments. Secret VALUES are read from the
+/// file/stream only and flow into the upload body or `put_secret`;
+/// they never appear in errors, logs, or argv.
+pub fn collect_secrets(
+    args: &[String],
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    use std::io::Read as _;
+    let Some(path) = crate::cli::args::arg(args, "--secrets-file") else {
+        return Ok(std::collections::BTreeMap::new());
+    };
+    let text = if path == "-" {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .map_err(|e| format!("read secrets stdin: {e}"))?;
+        s
+    } else {
+        std::fs::read_to_string(path).map_err(|e| format!("read secrets file: {e}"))?
+    };
+    crate::devvars::parse(&text).map_err(|e| e.to_string())
+}
+
+/// Minimal sync HTTP POST (JSON) for the remote mgmt API — mirrors
+/// `unix_http`: bounded connect/rw timeouts, one request, one
+/// response. `http://` only — remote deployments should reach the
+/// listener over an SSH tunnel or TLS-terminating proxy.
+pub fn http_post_json(
+    base_url: &str,
+    path: &str,
+    token: &[u8],
+    body: &[u8],
+) -> Result<(u16, String), String> {
+    use std::io::{Read, Write};
+    let authority = base_url
+        .strip_prefix("http://")
+        .ok_or("deploy --url supports http:// only (use an SSH tunnel or TLS proxy for remote targets)")?
+        .trim_end_matches('/');
+    let authority = authority.split('/').next().unwrap_or("");
+    if authority.is_empty() {
+        return Err("--url must be http://host:port".into());
+    }
+    let sock_addr = std::net::ToSocketAddrs::to_socket_addrs(authority)
+        .map_err(|e| format!("resolve {authority}: {e}"))?
+        .next()
+        .ok_or("url resolves to nothing")?;
+    let mut stream =
+        std::net::TcpStream::connect_timeout(&sock_addr, std::time::Duration::from_secs(10))
+            .map_err(|e| format!("connect {authority}: {e}"))?;
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .and_then(|_| stream.set_write_timeout(Some(std::time::Duration::from_secs(60))))
+        .map_err(|e| e.to_string())?;
+    let head = format!(
+        "POST {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        String::from_utf8_lossy(token),
+        body.len()
+    );
+    stream
+        .write_all(head.as_bytes())
+        .and_then(|_| stream.write_all(body))
+        .map_err(|e| format!("send: {e}"))?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&buf);
+    let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status: u16 = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    Ok((status, body_out.to_string()))
 }

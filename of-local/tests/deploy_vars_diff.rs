@@ -514,3 +514,36 @@ fn interactive_conflict_refetches_shows_diff_and_reconfirms() {
         state.hits
     );
 }
+
+#[test]
+fn wrangler_keep_vars_is_validated_and_carried_to_meta() {
+    for (extra, expected) in [
+        ("", false),
+        ("keep_vars = true\n", true),
+        ("keep_vars = false\n", false),
+    ] {
+        let sandbox = Sandbox::new();
+        let dir = write_worker(&sandbox, extra);
+        let (meta, _) = of_local::load_worker_meta(&dir).expect("load worker meta");
+        assert_eq!(meta.keep_vars_enabled(), expected, "{extra}");
+        let wire = serde_json::to_value(&meta).expect("serialize meta");
+        assert!(
+            wire.get("keepVars").is_none(),
+            "keep_vars must stay out of the wire meta: {wire}"
+        );
+    }
+    let sandbox = Sandbox::new();
+    let dir = sandbox.path().join("bad");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("wrangler.toml"),
+        "name = \"web\"\nmain = \"main.js\"\ncompatibility_date = \"2025-01-01\"\nkeep_vars = \"yes\"\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("main.js"), "export default {}\n").unwrap();
+    let err = of_local::load_worker_meta(&dir)
+        .expect_err("non-boolean keep_vars must fail")
+        .to_string();
+    assert!(err.contains("OF_CONFIG_INVALID"), "{err}");
+    assert!(err.contains("keep_vars"), "{err}");
+}

@@ -271,6 +271,7 @@ Node.
 | --- | --- | --- |
 | `build` | CLI build effect | `[build] command` is omitted from the normalized runtime config, but the CLI reads it from a static `wrangler.toml`/`wrangler.json`/`wrangler.jsonc` and runs it through `sh -c` before `of check`, `of build`, `of deploy`, and the initial `of dev` deploy for a non-vite project; `of dev` can run it again for watched rebuilds. `of check` is therefore not side-effect-free for such a project. `cwd` selects an in-project command directory and `watch_dir` scopes dev rebuilds. |
 | `placement`, including `placement.mode` | accepted but unapplied hint | accepted and dropped as a whole. Smart Placement and region hints have no scheduling effect and do not change the normalized bundle input. |
+| `keep_vars` | control-plane deploy hint | validated as a boolean and omitted from the normalized runtime config; control-plane deploy sends `keepVars: true` so remote-only vars survive, while standalone deploys ignore it. |
 | `containers` | normalized runtime setting (partial) | the strict digest-pinned subset is normalized and projected into the worker-version input. This is packaging validation, not proof of a live container deployment or control-plane rollout of this form; see [Containers](bindings/containers.md). |
 | `containers[].name`, `containers[].image_build_context`, `containers[].image_vars`, `containers[].rollout`, `containers[].constraints`, `containers[].ssh` | unsupported fields | fail closed with `OF_CONFIG_UNSUPPORTED_FIELD`; nested image build keys do the same. |
 
@@ -452,17 +453,18 @@ Accepted but unapplied hints:
   knob to steer.
 - `upload_source_maps` — the bundler emits no sourcemap upload for the
   knob to steer.
-- `keep_vars` — validated as a boolean; control-plane `of deploy` reads
-  the raw resolved value and sends `keepVars: true` on version creation
-  so remote-only vars survive (local vars still overwrite same-name remote
-  vars). Standalone deploys ignore it, and it is not part of the normalized
-  runtime config.
 
 Ignored metadata and transport fields:
 
 `account_id`, `workers_dev`, `send_metrics`,
 `cwd`, `config`, `$schema`, `configPath`, `userConfigPath`,
 `topLevelName`, `definedEnvironments`.
+
+`keep_vars` is validated as a boolean and is not part of the normalized
+runtime config. Control-plane `of deploy` reads the resolved value and
+sends `keepVars: true` on version creation so remote-only vars survive
+(local vars still overwrite same-name remote vars). Standalone deploys
+ignore it.
 
 Also accepted and then dropped inside supported blocks:
 
