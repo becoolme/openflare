@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "310fb50f2d9d06021772e480279a6a58abd2e6841bd8011094846ce8842104fb",
+  "sourceSha256": "7c1ccf4bfc6f117ff732d2df4835c669e614061fbe20e5f49a6650a02ca21179",
   "structs": [
     {
       "name": "AiBinding",
@@ -3405,6 +3405,36 @@
             "denyUnknownFields": false,
             "tag": null
           }
+        },
+        {
+          "name": "admission_mode",
+          "wireName": "admissionMode",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "queue_depth_limit",
+          "wireName": "queueDepthLimit",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
         }
       ]
     }
@@ -3647,6 +3677,8 @@
         "renames": [],
         "defaults": true,
         "skipSerializingIf": [
+          "Option::is_none",
+          "Option::is_none",
           "Option::is_none",
           "Option::is_none",
           "Option::is_none",

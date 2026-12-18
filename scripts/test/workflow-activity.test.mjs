@@ -6,7 +6,14 @@ const source = readFileSync(new URL('../../of-config/system-workers/workflows/bi
 const start = source.indexOf('  ofPendingWaits = 0;')
 const end = source.indexOf('  // OF live activity end.', start)
 assert.ok(start > 0 && end > start)
-const Activity = vm.runInNewContext(`(class { ${source.slice(start, end)} })`, { ENGINE_STATUS_KEY: 'ENGINE_STATUS' })
+const Activity = vm.runInNewContext(`(class { ${source.slice(start, end)} })`, {
+  ENGINE_STATUS_KEY: 'ENGINE_STATUS',
+  OF_ADMISSION_MODE_KEY: 'OF_ADMISSION_MODE',
+  ABORT_REASONS: { USER_TERMINATE: 'user terminate' },
+  ofQueuedAdmission: value => value === 'queue',
+  setTimeout,
+  clearTimeout,
+})
 const semaphoreStart = source.indexOf('GracePeriodSemaphore = class {') + 'GracePeriodSemaphore = '.length
 const semaphoreEnd = source.indexOf('}, startGracePeriod =', semaphoreStart) + 1
 assert.ok(semaphoreStart > 0 && semaphoreEnd > semaphoreStart)
@@ -50,4 +57,104 @@ for (const scenario of definitions.activityCases) test(scenario.id, async () => 
   }
   assert.equal(pending.size, 0)
   assert.equal(instance.ofPendingWaits, 0)
+})
+
+test('workflow.admission.wait-releases-after-step-and-reacquires-before-resume', async () => {
+  let status = 1, queue = Promise.resolve()
+  const calls = []
+  const reacquireResults = ['queued', 'active']
+  const coordinator = {
+    releaseForWait: async id => { calls.push(['releaseForWait', id]) },
+    reacquire: async id => {
+      calls.push(['reacquire', id])
+      return reacquireResults.shift() ?? 'active'
+    },
+  }
+  const instance = new Activity()
+  instance.ctx = { storage: {
+    get: async () => status,
+    transaction(fn) { const work = queue.then(fn); queue = work.catch(() => {}); return work }
+  } }
+  instance.env = {
+    WORKFLOW_ADMISSION_MODE: 'queue',
+    COORDINATOR: {
+      idFromName: () => 'workflow',
+      get: () => coordinator,
+    },
+  }
+  instance.instanceId = 'instance-a'
+  instance.ofAdmissionMode = 'queue'
+  instance.timeoutHandler = new Semaphore(() => {}, 300000)
+  instance.setStatus = async (_account, _instance, value) => { status = value }
+  instance.getStatus = async () => status
+  await instance.timeoutHandler.acquire(instance)
+
+  let entered, resolveInput
+  const started = new Promise(resolve => { entered = resolve })
+  const input = new Promise(resolve => { resolveInput = resolve })
+  const completion = instance.ofAwait(() => { entered(); return input })
+  await started
+  assert.deepEqual(calls, [])
+
+  await instance.timeoutHandler.release(instance)
+  assert.deepEqual(calls, [['releaseForWait', 'instance-a']])
+
+  resolveInput(42)
+  await new Promise(resolve => setTimeout(resolve, 0))
+  assert.deepEqual(calls, [
+    ['releaseForWait', 'instance-a'],
+    ['reacquire', 'instance-a'],
+  ])
+  instance.ofNotifyAdmission()
+  assert.equal(await completion, 42)
+  assert.deepEqual(calls, [
+    ['releaseForWait', 'instance-a'],
+    ['reacquire', 'instance-a'],
+    ['reacquire', 'instance-a'],
+  ])
+})
+
+test('workflow.admission.missing-instance-fails-closed', async () => {
+  let status = 1, queue = Promise.resolve()
+  const coordinator = {
+    releaseForWait: async () => {},
+    reacquire: async () => 'missing',
+  }
+  const instance = new Activity()
+  instance.ctx = { storage: {
+    get: async () => status,
+    transaction(fn) { const work = queue.then(fn); queue = work.catch(() => {}); return work }
+  } }
+  instance.env = {
+    WORKFLOW_ADMISSION_MODE: 'queue',
+    COORDINATOR: {
+      idFromName: () => 'workflow',
+      get: () => coordinator,
+    },
+  }
+  instance.instanceId = 'instance-a'
+  instance.ofAdmissionMode = 'queue'
+  instance.timeoutHandler = new Semaphore(() => {}, 300000)
+  instance.setStatus = async (_account, _instance, value) => { status = value }
+  instance.getStatus = async () => status
+
+  await assert.rejects(
+    instance.ofAwait(async () => 42),
+    /user terminate/
+  )
+})
+
+test('workflow.admission.missing-persisted-mode-keeps-legacy-reject-semantics', async () => {
+  const instance = new Activity()
+  instance.ctx = { storage: { get: async () => undefined } }
+  instance.env = {
+    WORKFLOW_ADMISSION_MODE: 'queue',
+    COORDINATOR: {
+      idFromName: () => 'workflow',
+      get: () => ({}),
+    },
+  }
+  await instance.ofLoadAdmissionMode()
+  assert.equal(instance.ofAdmissionMode, 'reject')
+  assert.equal(instance.ofUsesQueuedAdmission(), false)
 })

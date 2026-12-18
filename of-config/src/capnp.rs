@@ -1719,10 +1719,12 @@ fn emit_tenant_worker(
     // its `WorkflowBinding` entrypoint (miniflare wrapped-binding
     // wiring). The module itself resolves via config.extensions.
     for wf in &worker.workflows {
+        let admission_inner =
+            crate::workflows::wrapped_admission_inner(wf.admission_mode.as_deref());
         out.push_str(&format!(
             "        (name = {}, wrapped = (moduleName = {}, innerBindings = [
             (name = \"binding\", service = (name = {}, entrypoint = \"WorkflowBinding\")),
-            (name = \"createConfirmMs\", json = \"\\\"10000\\\"\")
+            (name = \"createConfirmMs\", json = \"\\\"10000\\\"\"){admission_inner}
         ])),\n",
             capnp_text(&wf.binding),
             capnp_text(crate::workflows::WRAPPED_BINDING_MODULE),
@@ -3506,30 +3508,7 @@ fn emit_workflow_engine(
             worker, wf,
         ))),
     ));
-    if let Some(steps) = wf.limits_steps {
-        out.push_str(&format!(
-            "        (name = \"STEP_LIMIT\", json = \"{}\"),\n",
-            steps,
-        ));
-    }
-    if let Some(ms) = wf.success_retention_ms {
-        out.push_str(&format!(
-            "        (name = \"WORKFLOW_SUCCESS_RETENTION_MS\", text = \"{}\"),\n",
-            ms,
-        ));
-    }
-    if let Some(ms) = wf.error_retention_ms {
-        out.push_str(&format!(
-            "        (name = \"WORKFLOW_ERROR_RETENTION_MS\", text = \"{}\"),\n",
-            ms,
-        ));
-    }
-    if let Some(limit) = wf.concurrency_limit {
-        out.push_str(&format!(
-            "        (name = \"WORKFLOW_CONCURRENCY_LIMIT\", text = \"{}\"),\n",
-            limit,
-        ));
-    }
+    out.push_str(&crate::workflows::engine_env_overrides(wf));
     out.push_str("      ],\n");
     out.push_str(&format!(
         "      durableObjectNamespaces = [\n        (className = \"Engine\", uniqueKey = {}, enableSql = true, preventEviction = true),\n        (className = \"Coordinator\", uniqueKey = {}, enableSql = true, preventEviction = true),\n      ],\n",
