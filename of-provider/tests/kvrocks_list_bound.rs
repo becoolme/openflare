@@ -227,7 +227,7 @@ fn fake_redis_with_corrupt_page(corrupt_page: bool) -> FakeRedis {
 
 async fn provider_for(srv: &FakeRedis) -> KvrocksKvProvider {
     let client = redis::Client::open(format!("redis://{}/", srv.addr)).unwrap();
-    let conn = client.get_multiplexed_tokio_connection().await.unwrap();
+    let conn = client.get_multiplexed_async_connection().await.unwrap();
     KvrocksKvProvider::new(conn).without_read_retry()
 }
 

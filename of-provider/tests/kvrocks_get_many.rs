@@ -132,7 +132,7 @@ fn fake_redis() -> FakeRedis {
 async fn get_many_aborts_on_declared_length_before_any_value_fetch() {
     let srv = fake_redis();
     let client = redis::Client::open(format!("redis://{}/", srv.addr)).unwrap();
-    let conn = client.get_multiplexed_tokio_connection().await.unwrap();
+    let conn = client.get_multiplexed_async_connection().await.unwrap();
     let provider = KvrocksKvProvider::new(conn).without_read_retry();
     let c = ctx();
 
@@ -162,7 +162,7 @@ async fn get_many_aborts_on_declared_length_before_any_value_fetch() {
 async fn get_many_fetches_values_only_for_fitting_keys() {
     let srv = fake_redis();
     let client = redis::Client::open(format!("redis://{}/", srv.addr)).unwrap();
-    let conn = client.get_multiplexed_tokio_connection().await.unwrap();
+    let conn = client.get_multiplexed_async_connection().await.unwrap();
     let provider = KvrocksKvProvider::new(conn).without_read_retry();
     let c = ctx();
 

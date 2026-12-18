@@ -44,7 +44,7 @@ async fn kvrocks_round_trip() {
         return;
     };
     let client = redis::Client::open(url).unwrap();
-    let conn = client.get_multiplexed_tokio_connection().await.unwrap();
+    let conn = client.get_multiplexed_async_connection().await.unwrap();
     let provider = KvrocksKvProvider::new(conn);
     let ctx = ctx();
     let options = KvPutOptions {
@@ -80,7 +80,7 @@ async fn kvrocks_purge_is_index_bounded_and_scoped() {
         return;
     };
     let client = redis::Client::open(url).unwrap();
-    let conn = client.get_multiplexed_tokio_connection().await.unwrap();
+    let conn = client.get_multiplexed_async_connection().await.unwrap();
     let provider = KvrocksKvProvider::new(conn);
 
     let uniq = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
@@ -149,7 +149,7 @@ async fn kvrocks_sweep_reaps_expired_index_members() {
         return;
     };
     let client = redis::Client::open(url).unwrap();
-    let mut conn = client.get_multiplexed_tokio_connection().await.unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
     let provider = KvrocksKvProvider::new(conn.clone());
     let ctx = ctx();
     let uniq = format!(
