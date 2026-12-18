@@ -327,6 +327,7 @@ means the documented strict subset.
 | `no_bundle` | supported — `false` (default) bundles `main` + its import graph into one esModule via rolldown (the Rust bundler behind rolldown-vite), matching wrangler's esbuild step: `cloudflare:*`/`node:*` specifiers, bare Node builtins under `nodejs_compat`, and rule-typed files stay external and ship as wire modules; dynamic `import()` code-splits into lazily loaded esModule chunks. Imports under dot-prefixed directories fail closed unless they are inside the dot-directory build root that contains `main`; `.git` and `.of` are never module sources. pnpm's `node_modules/.pnpm` store counts as ordinary dependencies. `true` keeps the directory-scan module table (wrangler's unbundled upload shape) | `project_cfg.rs`; `bundle.rs`; `worker_pkg.rs` `gather_bundled` |
 | `find_additional_modules` | supported — when bundling, unimported files matching `rules` under `base_dir` also ship as wire modules (CF default: `true` under `no_bundle`, `false` otherwise; here it must be explicit when bundling is on) | `project_cfg.rs`; `worker_pkg.rs` `gather_bundled` |
 | `minify` | supported — forwarded to the bundler's minifier | `bundle.rs` |
+| `upload_source_maps` | supported — minified bundled workers emit a hidden source-map v3 document for the entry module. Control-plane `of deploy` uploads it as private version metadata so exception stack traces can be remapped. `false` opts out of generation and upload. Local development log remapping is not implemented. Source maps for lazily imported non-entry chunks are not uploaded yet | `bundle.rs`; `worker_pkg.rs`; control-plane deploy in `of.rs` |
 | `keep_names` | supported — forwarded to the bundler (default `true`, like wrangler) | `bundle.rs` |
 | `define` | supported — `{ IDENT: "<js expression>" }` identifier replacement at bundle time; values are code snippets, never secrets | `project_cfg.rs`; `bundle.rs` |
 | `jsx_factory`, `jsx_fragment` | supported — classic JSX pragma forwarded to the transform (wrangler/esbuild semantics; without them the transform keeps automatic-runtime JSX) | `bundle.rs` |
@@ -450,8 +451,6 @@ Accepted but unapplied hints:
 - `tsconfig` — accepted, but not yet wired into the bundler's transform.
 - `preserve_file_names` — wire modules keep deterministic
   project-relative names; there is no content-hash naming step for the
-  knob to steer.
-- `upload_source_maps` — the bundler emits no sourcemap upload for the
   knob to steer.
 
 Ignored metadata and transport fields:

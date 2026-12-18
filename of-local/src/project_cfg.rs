@@ -229,12 +229,10 @@ const IGNORED_TOP_LEVEL: &[&str] = &[
     "send_metrics",
     "build",
     "tsconfig",
-    // `preserve_file_names`/`upload_source_maps` are upload-detail
-    // knobs: additional modules keep their project-relative names in
-    // the wire table (deterministic, content-addressed already) and
-    // the bundler emits no sourcemaps — accepted and ignored.
+    // `preserve_file_names` is an upload-detail knob: additional
+    // modules keep their project-relative names in the wire table
+    // (deterministic, content-addressed already) — accepted and ignored.
     "preserve_file_names",
-    "upload_source_maps",
     "cwd",
     "config",
     // MIG-14: wrangler `[placement]` (CF Smart Placement / region
@@ -3989,6 +3987,15 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             "minify" => {
                 bundle.insert("minify".into(), Value::Bool(req_bool(value, "minify")?));
             }
+            // Client-side upload policy, not a bundler transform knob:
+            // false omits the generated map from control-plane version
+            // uploads; absent/true keeps the default upload behavior.
+            "upload_source_maps" => {
+                out.insert(
+                    "uploadSourceMaps".into(),
+                    Value::Bool(req_bool(value, "upload_source_maps")?),
+                );
+            }
             "keep_names" => {
                 bundle.insert(
                     "keepNames".into(),
@@ -4972,17 +4979,29 @@ fn load_wrangler_project_config_inner(
 fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectConfigError> {
     let obj = config.as_object().unwrap();
     let mut wire = Map::new();
-    if let Some(v) = obj.get("name") {
-        wire.insert("name".into(), v.clone());
+    // Verbatim scalar/array sections whose normalized key is already the
+    // wire key — including `uploadSourceMaps`, the client-side upload
+    // policy honored by control-plane deploy rather than the bundle.
+    for key in [
+        "name",
+        "compatibilityDate",
+        "compatibilityFlags",
+        "uploadSourceMaps",
+        "queueConsumers",
+        "streamingTailConsumers",
+        "durableObjectBindings",
+        "durableObjectMigrations",
+        "containers",
+        "workflows",
+        "tailConsumers",
+        "observability",
+    ] {
+        if let Some(v) = obj.get(key) {
+            wire.insert(key.into(), v.clone());
+        }
     }
     if let Some(v) = obj.get("main") {
         wire.insert("mainModule".into(), v.clone());
-    }
-    if let Some(v) = obj.get("compatibilityDate") {
-        wire.insert("compatibilityDate".into(), v.clone());
-    }
-    if let Some(v) = obj.get("compatibilityFlags") {
-        wire.insert("compatibilityFlags".into(), v.clone());
     }
     // Per-worker quotas: the wrangler `[limits]` block was normalized
     // into the internal `quotas` shape (all four dimensions, defaults
@@ -5082,31 +5101,6 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
             .collect();
         wire.insert("crons".into(), Value::Array(arr));
     }
-    if let Some(v) = obj.get("queueConsumers") {
-        wire.insert("queueConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("streamingTailConsumers") {
-        wire.insert("streamingTailConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("durableObjectBindings") {
-        wire.insert("durableObjectBindings".into(), v.clone());
-    }
-    if let Some(v) = obj.get("durableObjectMigrations") {
-        wire.insert("durableObjectMigrations".into(), v.clone());
-    }
-    if let Some(v) = obj.get("containers") {
-        wire.insert("containers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("workflows") {
-        wire.insert("workflows".into(), v.clone());
-    }
-    if let Some(v) = obj.get("tailConsumers") {
-        wire.insert("tailConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("observability") {
-        wire.insert("observability".into(), v.clone());
-    }
-
     // W1-r1: STRUCTURAL anti-drop — every normalized top-level key
     // must reach the wire (or be an explicitly documented
     // non-carrying key). Anything else means the projection forgot a
@@ -5117,6 +5111,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         "main",
         "compatibilityDate",
         "compatibilityFlags",
+        "uploadSourceMaps",
         "vars",
         "assets",
         "hostnames",
