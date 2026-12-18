@@ -496,6 +496,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .as_ref()
             .is_some_and(|exec| exec.runner_ready()),
         container_exec: container_exec_exec.is_some(),
+        // Weighted version routing (`trafficSplit`) renders and is served
+        // by this of-host generation -- unconditionally on.
+        version_traffic_splits: true,
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,

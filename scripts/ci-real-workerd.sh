@@ -23,7 +23,8 @@
 #   Tier 1 — plain `cargo test`; the tests self-skip when the env var
 #   is unset, so the same binaries are harmless without a binary:
 #     of-host:  cache_smoke cron_smoke d1_smoke preflight_smoke
-#                r2_smoke wfops_smoke workerd_entry_smoke workflows_smoke
+#                r2_smoke wfops_smoke workerd_entry_smoke
+#                workflows_admission_smoke workflows_smoke
 #     of-local: preflight
 #                config_sandbox (cloudflare/wrangler config worker sandbox matrix)
 #     of-config: logs_emit tail_worker_workerd
@@ -92,6 +93,7 @@ cargo test --locked -p of-host \
   --test r2_smoke \
   --test wfops_smoke \
   --test workerd_entry_smoke \
+  --test workflows_admission_smoke \
   --test workflows_smoke \
   -- --test-threads="$THREADS" --nocapture
 

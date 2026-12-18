@@ -184,6 +184,7 @@ mod tests {
             streaming_tail_consumers: Vec::new(),
             preview: None,
             quotas: WorkerQuotas::platform_default(),
+            traffic_split: Vec::new(),
         }
     }
 

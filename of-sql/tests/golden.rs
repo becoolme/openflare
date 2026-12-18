@@ -54,10 +54,10 @@ const DIFF_ERROR: &[(&str, &str)] = &[
         "no such table: missing_table",
     ),
     // comment-only statement (a leading `--` is not stripped): better-sqlite3 reports an empty statement,
-    // rusqlite prepare returns SQLITE_MISUSE -- same semantics, different text.
+    // rusqlite reports empty or comment-only SQL -- same semantics, different text.
     (
         "SQL code did not contain a statement",
-        "bad parameter or other API misuse",
+        "SQL is empty or comment only",
     ),
 ];
 

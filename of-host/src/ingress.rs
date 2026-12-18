@@ -2030,13 +2030,14 @@ async fn proxy_inner(
         req.extensions_mut().insert(ResolvedGeo(record));
     }
     let target = match target {
-        crate::route::RouteTarget::Worker(w) => w,
+        crate::route::RouteTarget::Worker(w) => w.route_for_request(),
         crate::route::RouteTarget::Container(ctr) => {
             let ctr = ctr.clone();
             drop(routes);
             return proxy_container(state, peer, req, &host, &ctr).await;
         }
     };
+    let target = target.as_ref();
 
     // B12: request accounting starts once routing resolves to a
     // concrete platform worker_id — pre-route failures (bad/unknown
@@ -2657,7 +2658,7 @@ async fn handle_routed(
                     hold_deadline.saturating_duration_since(tokio::time::Instant::now()),
                     state.switch_hold_max_reqs,
                     state.switch_hold_max_bytes,
-                    |rt| rt.endpoint_slot(&target.worker_id),
+                    |rt| rt.endpoint_slot(&target.endpoint_worker_id),
                 )
                 .await
             {
@@ -4785,12 +4786,8 @@ mod cf_blob_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v-test".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         let inbound = cf_inbound(&[
             ("cf-ipcountry", "JP"),
@@ -5031,12 +5028,8 @@ mod ws_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v-test".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         scrubbed_headers(
             inbound,
@@ -5232,12 +5225,8 @@ mod ws_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         let out = scrub_for(Some(&target));
         assert_public_ingress_scrubbed(&out);
@@ -5305,11 +5294,7 @@ mod ws_tests {
                 tenant_id: "team-a".into(),
                 worker_id: "w".into(),
                 version_id: "v".into(),
-                assets_first: false,
-                images: false,
-                preview: None,
-                cache: None,
-                traffic_collect_paths: false,
+                ..Default::default()
             }),
         ] {
             let mut table = RouteTable::test_route("app.example.com", target);
@@ -5655,12 +5640,8 @@ mod ws_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v-test".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         scrubbed_headers(
             inbound,

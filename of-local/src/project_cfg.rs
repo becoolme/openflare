@@ -30,6 +30,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+mod project_cfg_util;
+mod workflows;
+
 use crate::worker_pkg::WorkerToml;
 use crate::LocalError;
 
@@ -226,16 +229,12 @@ const IGNORED_TOP_LEVEL: &[&str] = &[
     "account_id",
     "workers_dev",
     "send_metrics",
-    "keep_vars",
     "build",
-    "alias",
     "tsconfig",
-    // `preserve_file_names`/`upload_source_maps` are upload-detail
-    // knobs: additional modules keep their project-relative names in
-    // the wire table (deterministic, content-addressed already) and
-    // the bundler emits no sourcemaps — accepted and ignored.
+    // `preserve_file_names` is an upload-detail knob: additional
+    // modules keep their project-relative names in the wire table
+    // (deterministic, content-addressed already) — accepted and ignored.
     "preserve_file_names",
-    "upload_source_maps",
     "cwd",
     "config",
     // MIG-14: wrangler `[placement]` (CF Smart Placement / region
@@ -540,7 +539,7 @@ pub(crate) fn load_worker_meta_with(
         .copied()
         .find(|c| worker_dir.join(c).exists())
     {
-        let (config, _resolved, _shadowed) = load_cf_project_config_inner(
+        let (config, resolved, _shadowed) = load_cf_project_config_inner(
             worker_dir,
             cf,
             env_name,
@@ -549,14 +548,15 @@ pub(crate) fn load_worker_meta_with(
             local_dev_skipped.as_deref_mut(),
         )
         .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-        let meta = wrangler_config_to_worker_toml(&config)
+        let mut meta = wrangler_config_to_worker_toml(&config)
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+        meta.keep_vars = resolved_keep_vars(&resolved);
         return Ok((meta, MetaSource::CfConfig(cf.to_string())));
     }
 
     for programmatic in WRANGLER_TS_CANDIDATES {
         if worker_dir.join(programmatic).exists() {
-            let (config, _resolved, _shadowed) = load_wrangler_ts_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_ts_project_config_inner(
                 worker_dir,
                 programmatic,
                 env_name,
@@ -564,8 +564,9 @@ pub(crate) fn load_worker_meta_with(
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+            meta.keep_vars = resolved_keep_vars(&resolved);
             return Ok((meta, MetaSource::Wrangler(programmatic.to_string())));
         }
     }
@@ -584,15 +585,16 @@ pub(crate) fn load_worker_meta_with(
             Err(LocalError::NoWorkerConfig(worker_dir.to_path_buf()))
         }
         Some(&file) => {
-            let (config, _resolved, _shadowed) = load_wrangler_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_project_config_inner(
                 worker_dir,
                 None,
                 env_name,
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
+            meta.keep_vars = resolved_keep_vars(&resolved);
             let _ = file;
             Ok((meta, MetaSource::Wrangler(found[0].to_string())))
         }
@@ -1865,6 +1867,12 @@ fn req_bool(v: &Value, field: &str) -> Result<bool, ProjectConfigError> {
     v.as_bool()
         .ok_or_else(|| invalid(field, "must be a boolean"))
 }
+fn resolved_keep_vars(resolved: &Value) -> bool {
+    resolved
+        .get("keep_vars")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 fn opt_str<'a>(v: Option<&'a Value>, field: &str) -> Result<Option<&'a str>, ProjectConfigError> {
     match v {
         None | Some(Value::Null) => Ok(None),
@@ -2112,6 +2120,12 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
         match key.as_str() {
             "name" => {
                 out.insert("name".into(), Value::from(req_str(value, "name")?));
+            }
+            "keep_vars" => {
+                // Validated for wrangler compatibility but omitted from the
+                // normalized bundle input; deploy reads the raw resolved
+                // boolean for control-plane `keepVars`.
+                req_bool(value, "keep_vars")?;
             }
             "main" => {
                 // Wrangler accepts `main = "./x.js"` and normalizes the
@@ -3321,10 +3335,10 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             "containers" => {
                 // Strict container subset: registry references must already be
                 // digest-pinned at pack time. Default-policy static sizing is
-                // normalized here; build contexts/vars, max-instance policy,
-                // rollout and mutable operational semantics are meaningful CF
-                // intent but have no truthful runtime implementation yet, so
-                // they fail closed here rather than being silently dropped.
+                // normalized here; build contexts/vars, rollout and mutable
+                // operational semantics are meaningful CF intent but have no
+                // truthful runtime implementation yet, so they fail closed
+                // here rather than being silently dropped.
                 let entries = table_list(value, "containers")?;
                 let mut arr = Vec::new();
                 for (i, e) in entries.iter().enumerate() {
@@ -3829,83 +3843,8 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                 out.insert("assets".into(), Value::Object(assets));
             }
             "workflows" => {
-                // W1: `[[workflows]]` → `workflows` normalized entries.
-                // Allowed keys per entry: name/binding/class_name/
-                // script_name/limits{steps}; anything else fails closed
-                // (same policy as durable_objects/migrations).
-                let arr = value
-                    .as_array()
-                    .ok_or_else(|| invalid("workflows", "must be an array of tables"))?;
-                let mut out_arr = Vec::with_capacity(arr.len());
-                for (i, e) in arr.iter().enumerate() {
-                    let e = e
-                        .as_object()
-                        .ok_or_else(|| invalid(&format!("workflows[{i}]"), "must be a table"))?;
-                    for k in e.keys() {
-                        match k.as_str() {
-                            "name" | "binding" | "class_name" | "script_name" | "limits" => {}
-                            _ => return Err(unsupported(&format!("workflows[{i}].{k}"), None)),
-                        }
-                    }
-                    let mut w = Map::new();
-                    w.insert(
-                        "name".into(),
-                        Value::from(req_str(
-                            e.get("name").unwrap_or(&Value::Null),
-                            &format!("workflows[{i}].name"),
-                        )?),
-                    );
-                    w.insert(
-                        "binding".into(),
-                        Value::from(req_str(
-                            e.get("binding").unwrap_or(&Value::Null),
-                            &format!("workflows[{i}].binding"),
-                        )?),
-                    );
-                    w.insert(
-                        "className".into(),
-                        Value::from(req_str(
-                            e.get("class_name").unwrap_or(&Value::Null),
-                            &format!("workflows[{i}].class_name"),
-                        )?),
-                    );
-                    if let Some(sn) =
-                        opt_str(e.get("script_name"), &format!("workflows[{i}].script_name"))?
-                    {
-                        w.insert("scriptName".into(), Value::from(sn));
-                    }
-                    if let Some(lim) = e.get("limits") {
-                        let lim = lim.as_object().ok_or_else(|| {
-                            invalid(&format!("workflows[{i}].limits"), "must be a table")
-                        })?;
-                        for k in lim.keys() {
-                            if k.as_str() != "steps" {
-                                return Err(unsupported(
-                                    &format!("workflows[{i}].limits.{k}"),
-                                    None,
-                                ));
-                            }
-                        }
-                        if let Some(steps) = lim.get("steps") {
-                            let steps = steps.as_i64().ok_or_else(|| {
-                                invalid(
-                                    &format!("workflows[{i}].limits.steps"),
-                                    "must be a positive integer",
-                                )
-                            })?;
-                            if steps <= 0 || steps > 100_000 {
-                                return Err(invalid(
-                                    &format!("workflows[{i}].limits.steps"),
-                                    "must be in 1..=100000",
-                                ));
-                            }
-                            w.insert("limitsSteps".into(), Value::from(steps));
-                        }
-                    }
-                    out_arr.push(Value::Object(w));
-                }
-                if !out_arr.is_empty() {
-                    out.insert("workflows".into(), Value::Array(out_arr));
+                if let Some(normalized) = workflows::normalize(value)? {
+                    out.insert("workflows".into(), normalized);
                 }
             }
             "tail_consumers" => {
@@ -3975,6 +3914,15 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             "minify" => {
                 bundle.insert("minify".into(), Value::Bool(req_bool(value, "minify")?));
             }
+            // Client-side upload policy, not a bundler transform knob:
+            // false omits the generated map from control-plane version
+            // uploads; absent/true keeps the default upload behavior.
+            "upload_source_maps" => {
+                out.insert(
+                    "uploadSourceMaps".into(),
+                    Value::Bool(req_bool(value, "upload_source_maps")?),
+                );
+            }
             "keep_names" => {
                 bundle.insert(
                     "keepNames".into(),
@@ -4035,6 +3983,7 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     "internal error — resolve environments before normalize",
                 ))
             }
+            "alias" => crate::worker_pkg::bundle_files::apply_alias(obj, &mut bundle)?,
             _ => {
                 if !IGNORED_TOP_LEVEL.contains(&key.as_str()) {
                     return Err(unsupported(key, None));
@@ -4151,10 +4100,10 @@ fn normalize_limits(value: &Value) -> Result<Value, ProjectConfigError> {
 /// wins); `host` registers an extra hostname for the session and must
 /// satisfy the same hostname rule a desired-state route does, so a
 /// bad value fails here instead of at publish. Keys that declare dev
-/// behavior the standalone does not implement — `upstream_protocol`,
-/// `inspector_*`, `remote`/`experimental_remote`, `enable_containers`,
-/// `container_engine`, `generate_types` — fail closed; `local_protocol`
-/// is a no-op only when `http` (the sole mode of dev serves).
+/// behavior the standalone does not implement — non-http `upstream_protocol`,
+/// `inspector_*` and `remote`/`experimental_remote` — fail closed.
+/// `enable_containers`, `container_engine` and `generate_types` are accepted
+/// as no-ops; `local_protocol` is a no-op only when `http` (the sole dev mode).
 pub(crate) fn parse_dev_table(
     value: &Value,
 ) -> Result<crate::worker_pkg::DevToml, ProjectConfigError> {
@@ -4216,11 +4165,10 @@ pub(crate) fn parse_dev_table(
             }
             // Machine-generated defaults rather than divergent intent:
             // the vite plugin emits `enable_containers`/`generate_types`
-            // boilerplate into every build's `dev` table. Neither has
-            // runtime effect here — containers fail closed at their own
-            // declaration site, typegen is an editor side effect — so
-            // accept and drop them. `container_engine` likewise only
-            // matters once containers exist.
+            // boilerplate into every build's `dev` table. Neither selects
+            // behavior here: `of dev` never wires the container data plane,
+            // typegen is an editor side effect, and there is no
+            // container-engine choice.
             "enable_containers" | "container_engine" | "generate_types" => {}
             "upstream_protocol" => {
                 let s = v
@@ -4327,7 +4275,7 @@ pub(crate) fn normalize_base_path(v: &Value, field: &str) -> Result<String, Proj
         return Err(invalid(field, "must not be empty"));
     }
     // `//host` or `scheme:` — a URL, not a pathname.
-    if raw.starts_with("//") || is_url_scheme(raw) {
+    if raw.starts_with("//") || project_cfg_util::is_url_scheme(raw) {
         return Err(invalid(field, "must be a pathname, not a URL"));
     }
     if raw.contains('\\') {
@@ -4873,24 +4821,6 @@ pub fn discover_d1_migration_files(
     Ok(out)
 }
 
-/// `/^[a-zA-Z][a-zA-Z\d+.-]*:/` — an absolute-URL scheme prefix.
-fn is_url_scheme(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() => {}
-        _ => return false,
-    }
-    for c in chars {
-        if c == ':' {
-            return true;
-        }
-        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
-            return false;
-        }
-    }
-    false
-}
-
 /// File selection + parse + env-resolve + normalize — the wrangler path.
 /// Returns (normalized config, resolved raw object, shadowed files).
 pub fn load_wrangler_project_config(
@@ -4976,17 +4906,29 @@ fn load_wrangler_project_config_inner(
 fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectConfigError> {
     let obj = config.as_object().unwrap();
     let mut wire = Map::new();
-    if let Some(v) = obj.get("name") {
-        wire.insert("name".into(), v.clone());
+    // Verbatim scalar/array sections whose normalized key is already the
+    // wire key — including `uploadSourceMaps`, the client-side upload
+    // policy honored by control-plane deploy rather than the bundle.
+    for key in [
+        "name",
+        "compatibilityDate",
+        "compatibilityFlags",
+        "uploadSourceMaps",
+        "queueConsumers",
+        "streamingTailConsumers",
+        "durableObjectBindings",
+        "durableObjectMigrations",
+        "containers",
+        "workflows",
+        "tailConsumers",
+        "observability",
+    ] {
+        if let Some(v) = obj.get(key) {
+            wire.insert(key.into(), v.clone());
+        }
     }
     if let Some(v) = obj.get("main") {
         wire.insert("mainModule".into(), v.clone());
-    }
-    if let Some(v) = obj.get("compatibilityDate") {
-        wire.insert("compatibilityDate".into(), v.clone());
-    }
-    if let Some(v) = obj.get("compatibilityFlags") {
-        wire.insert("compatibilityFlags".into(), v.clone());
     }
     // Per-worker quotas: the wrangler `[limits]` block was normalized
     // into the internal `quotas` shape (all four dimensions, defaults
@@ -5086,31 +5028,6 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
             .collect();
         wire.insert("crons".into(), Value::Array(arr));
     }
-    if let Some(v) = obj.get("queueConsumers") {
-        wire.insert("queueConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("streamingTailConsumers") {
-        wire.insert("streamingTailConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("durableObjectBindings") {
-        wire.insert("durableObjectBindings".into(), v.clone());
-    }
-    if let Some(v) = obj.get("durableObjectMigrations") {
-        wire.insert("durableObjectMigrations".into(), v.clone());
-    }
-    if let Some(v) = obj.get("containers") {
-        wire.insert("containers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("workflows") {
-        wire.insert("workflows".into(), v.clone());
-    }
-    if let Some(v) = obj.get("tailConsumers") {
-        wire.insert("tailConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("observability") {
-        wire.insert("observability".into(), v.clone());
-    }
-
     // W1-r1: STRUCTURAL anti-drop — every normalized top-level key
     // must reach the wire (or be an explicitly documented
     // non-carrying key). Anything else means the projection forgot a
@@ -5121,6 +5038,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         "main",
         "compatibilityDate",
         "compatibilityFlags",
+        "uploadSourceMaps",
         "vars",
         "assets",
         "hostnames",
@@ -7915,9 +7833,9 @@ printf '%s\n' '{"raw":{"name":"cwd-probe","main":"src.js","compatibility_date":"
         }
 
         // Machine-generated vite-plugin defaults are accepted and
-        // dropped: they carry no runtime effect here (containers fail
-        // at their own declaration site; typegen is an editor side
-        // effect; `upstream_protocol = "http"` is the sole serve mode).
+        // dropped: they select no behavior here (`of dev` never wires the
+        // container data plane; typegen is an editor side effect;
+        // `upstream_protocol = "http"` is the sole serve mode).
         for input in [
             serde_json::json!({"generate_types": false}),
             serde_json::json!({"enable_containers": true}),

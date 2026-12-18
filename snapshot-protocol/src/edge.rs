@@ -36,6 +36,9 @@ pub enum Field {
     List,
     Country,
     Asn,
+    /// Hostname. For `is` and `not`, a leading `*.` makes the value a
+    /// wildcard that matches subdomains at any depth, but not the apex.
+    /// `prefix` and `contains` compare the value literally.
     Host,
     Path,
     Method,
@@ -193,6 +196,28 @@ mod tests {
         let mut p = base;
         p.rules[0].resource.clear();
         assert!(!p.valid());
+    }
+
+    #[test]
+    fn host_wildcard_values_remain_valid_for_all_string_operators() {
+        for op in ["is", "not", "prefix", "contains"] {
+            let policy: Policy = serde_json::from_value(serde_json::json!({
+                "lists": {},
+                "rules": [{
+                    "id": "test", "resource": "app", "host": "", "port": "web",
+                    "action": "block", "simulate": true, "rate": 1, "burst": 1, "period": 60,
+                    "groups": [[{"field": "host", "name": "", "op": op, "value": "*.example.org"}]]
+                }]
+            }))
+            .unwrap();
+            let condition = &policy.rules[0].groups[0][0];
+            assert_eq!(
+                serde_json::to_value(condition).unwrap()["op"],
+                serde_json::json!(op),
+                "host operator {op} did not round trip"
+            );
+            assert!(policy.valid(), "host operator {op} rejected");
+        }
     }
 
     #[test]

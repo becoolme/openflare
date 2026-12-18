@@ -246,6 +246,126 @@ fn jsx_and_define_and_minify_wire_through() {
 }
 
 #[test]
+fn minified_wrangler_bundle_collects_entry_source_map() {
+    let d = dir("sourcemap");
+    fs::write(
+        d.join("wrangler.toml"),
+        "name = \"w\"\nmain = \"src/index.ts\"\ncompatibility_date = \"2026-01-01\"\nminify = true\n",
+    )
+    .unwrap();
+    fs::create_dir_all(d.join("src")).unwrap();
+    fs::write(
+        d.join("src/helper.ts"),
+        "export function helper(x: number): number {\n  return x + 1;\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("src/index.ts"),
+        "import { helper } from './helper';\nexport default {\n  fetch() { return new Response(String(helper(1))) }\n};\n",
+    )
+    .unwrap();
+    let g = gather_dir_for_env(&d, None).unwrap();
+    let main_src = String::from_utf8(g.files["src/index.ts"].clone()).unwrap();
+    assert!(!main_src.contains("sourceMappingURL"), "{main_src}");
+    let text = g.source_map.expect("entry source map");
+    of_local::source_map::validate_source_map_text(&text).unwrap();
+    let map: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(map["version"], 3);
+    assert_eq!(map["file"], "index.ts");
+    assert!(map.get("sections").is_none());
+    let sources: Vec<&str> = map["sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s.as_str())
+        .collect();
+    assert!(
+        sources.iter().any(|s| s.ends_with("index.ts")),
+        "{sources:?}"
+    );
+    assert!(
+        sources.iter().any(|s| s.ends_with("helper.ts")),
+        "{sources:?}"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn unminified_bundle_emits_no_source_map() {
+    // The plane remaps exception stacks through the uploaded map; an
+    // unminified bundle stays readable on its own, so no original
+    // source text leaves the machine.
+    let d = dir("sourcemap-unminified");
+    fs::write(
+        d.join("wrangler.toml"),
+        "name = \"w\"\nmain = \"index.ts\"\ncompatibility_date = \"2026-01-01\"\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("index.ts"),
+        "export default { fetch() { return new Response('ok') } };\n",
+    )
+    .unwrap();
+    let g = gather_dir_for_env(&d, None).unwrap();
+    assert_eq!(g.source_map, None);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn native_of_toml_upload_source_maps_is_honored_and_never_signed() {
+    // Native spelling is camelCase `uploadSourceMaps`; the opt-out must
+    // survive of.toml parsing, and the client-side policy key must never
+    // enter the serialized meta document that gets signed and uploaded.
+    for (opt_out, expect_map) in [(false, true), (true, false)] {
+        let d = dir(if opt_out {
+            "sourcemap-of-toml-out"
+        } else {
+            "sourcemap-of-toml"
+        });
+        let policy = if opt_out {
+            "uploadSourceMaps = false\n"
+        } else {
+            ""
+        };
+        fs::write(
+            d.join("of.toml"),
+            format!(
+                "name = \"w\"\nmainModule = \"index.ts\"\ncompatibilityDate = \"2026-01-01\"\n{policy}\n[bundle]\nenabled = true\nminify = true\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            d.join("index.ts"),
+            "export default { fetch() { return new Response('ok') } };\n",
+        )
+        .unwrap();
+        let g = gather_dir_for_env(&d, None).unwrap();
+        assert_eq!(g.source_map.is_some(), expect_map, "opt_out={opt_out}");
+        let meta = serde_json::to_value(&g.meta).unwrap();
+        assert!(meta.get("uploadSourceMaps").is_none(), "{meta}");
+        let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[test]
+fn upload_source_maps_false_opts_out_of_generation() {
+    let d = dir("sourcemap-optout");
+    fs::write(
+        d.join("wrangler.toml"),
+        "name = \"w\"\nmain = \"index.ts\"\ncompatibility_date = \"2026-01-01\"\nminify = true\nupload_source_maps = false\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("index.ts"),
+        "export default { fetch() { return new Response('ok') } };\n",
+    )
+    .unwrap();
+    let g = gather_dir_for_env(&d, None).unwrap();
+    assert_eq!(g.source_map, None);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
 fn native_of_toml_stays_unbundled_without_bundle_key() {
     let d = dir("of");
     fs::write(

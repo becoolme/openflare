@@ -52,10 +52,12 @@ The error shape is:
 
 `code` is stable for a given failure class. Plane HTTP errors propagate the
 plane's error code when it has a safe shape, otherwise they use `PLANE_API`;
-transport failures use `PLANE_UNREACHABLE`, usage-prefixed command-line errors
-use `USAGE`, and other client-side failures use `CLI_ERROR`. `details` is optional; plane
-errors include the HTTP `status`. `message` is terminal-control sanitized and
-is safe to print.
+transport failures use `PLANE_UNREACHABLE`, typed project-config diagnostics
+propagate their `OF_CONFIG_*` code and `details.field` (for example
+`alias.demo-lib`), usage-prefixed command-line errors use `USAGE`, and other
+client-side failures use `CLI_ERROR`. `details` is optional; plane errors
+include the HTTP `status`. `message` is terminal-control sanitized and is safe
+to print.
 
 The current JSON pass covers read-only list, get, info, stats, status,
 inspection and diagnostic commands. Commands that already accepted `--json`
@@ -117,7 +119,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of containers build-env set` | `--profile <value>` `--secret` | exempt: `write-command-pending` |
 | `of containers builds` | `--json` `--limit <value>` `--profile <value>` | `--json` |
 | `of containers builds logs` | `--follow` `--profile <value>` | exempt: `streaming-output` |
-| `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret-file <value>` `--var <value>` `--volume <value>` | exempt: `write-command-pending` |
+| `of containers create` | `--auto-domain` `--credential <value>` `--env <value>` `--environment <value>` `--file <value>` `--image <value>` `--instance <value>` (default: `basic`) `--port <value>` `--profile <value>` `--project <value>` `--replicas <value>` `--restart-policy <always\|onFailure>` `--secret-file <value>` `--var <value>` `--volume <value>` | exempt: `write-command-pending` |
 | `of containers delete` (destructive) | `--profile <value>` `--purge-volumes` `--yes` | exempt: `write-command-pending` |
 | `of containers deployments` | `--json` `--profile <value>` | `--json` |
 | `of containers info` | `--json` `--profile <value>` | `--json` |
@@ -145,8 +147,8 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of d1 query` | `--command <value>` `--database-id <value>` `--file <value>` `--params <value>` `--profile <value>` `--sql <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
 | `of d1 stats` | `--database-id <value>` `--json` `--profile <value>` | `--json` |
 | `of d1 time-travel` (destructive) | `--at <value>` `--bookmark <value>` `--database-id <value>` `--dry-run` `--profile <value>` `--timestamp <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
-| `of delete` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
-| `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` | `--json` |
+| `of delete` (destructive) | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--strict` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` `--yes` | `--json` |
 | `of dev` | `--allow-unpinned-workerd` `--env <value>` `--facade-dist <value>` `--listen <value>` `--no-color` `--no-logs` `--no-watch` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--stub` `--test` `--var <value>` `--verbose` `--workerd <value>` | exempt: `long-running` |
 | `of do-failover-fence` | `--class <value>` `--expect-epoch <value>` `--reserved-for <value>` `--root <value>` `--tenant <value>` `--worker <value>` | exempt: `write-command-pending` |
 | `of do-key` | `--json` `--root <value>` | `--json` |
@@ -165,15 +167,15 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of flagship publish` | `--profile <value>` | exempt: `write-command-pending` |
 | `of flagship put` | `--profile <value>` | exempt: `write-command-pending` |
 | `of health` | `--json` `--root <value>` | `--json` |
-| `of hostnames add` | `--profile <value>` `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
-| `of hostnames ls` | `--json` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
-| `of hostnames rm` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of hostnames add` | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of hostnames ls` | `--json` `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
+| `of hostnames rm` (destructive) | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
 | `of hyperdrive create` | `--no-caching` `--origin <value>` `--profile <value>` `--user <value>` | exempt: `write-command-pending` |
 | `of hyperdrive credential` | `--profile <value>` `--user <value>` | exempt: `write-command-pending` |
 | `of hyperdrive delete` (destructive) | `--profile <value>` `--yes` | exempt: `write-command-pending` |
 | `of hyperdrive get` | `--json` `--profile <value>` | `--json` |
 | `of hyperdrive list` | `--json` `--profile <value>` | `--json` |
-| `of init` | `--cell <value>` `--container-egress-interceptor-image <value>` `--dev-allow-same-device-durability` `--enable-containers` `--facade-dist <value>` `--ingress-listen <value>` `--mode <capnp\|stub>` `--root <value>` `--tenant <value>` `--workerd <value>` | exempt: `write-command-pending` |
+| `of init` | `--cell <value>` `--container-egress-interceptor-image <value>` `--control-listen <value>` `--dev-allow-same-device-durability` `--enable-containers` `--facade-dist <value>` `--ingress-listen <value>` `--metrics-listen <value>` `--mode <capnp\|stub>` `--of-sql-addr <value>` `--of-sql-listen <value>` `--of-sql-metrics-listen <value>` `--provider-metrics-listen <value>` `--reconfigure` `--root <value>` `--tenant <value>` `--workerd <value>` | exempt: `write-command-pending` |
 | `of k2 ack` | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--worker <value>` | exempt: `write-command-pending` |
 | `of k2 config` | `--json` `--profile <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
 | `of k2 configure` | `--profile <value>` `--retention-seconds <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
@@ -199,7 +201,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of kv namespace list` | `--json` `--profile <value>` | `--json` |
 | `of login` | `--browser` `--cell <value>` `--console-url <value>` `--profile <value>` `--site <value>` `--team <value>` `--token-file <value>` `--url <value>` | exempt: `interactive` |
 | `of logout` | `--profile <value>` | exempt: `write-command-pending` |
-| `of logs` | `--follow` `--json` `--level <value>` `--limit <value>` (default: `100`) `--profile <value>` `--root <value>` `--since <value>` `--worker <value>` | `--json` |
+| `of logs` | `--follow` `--json` `--level <value>` `--limit <value>` (default: `100`) `--name <value>` `--profile <value>` `--root <value>` `--since <value>` `--worker <value>` | `--json` |
 | `of metrics` | `--root <value>` | exempt: `payload-output` |
 | `of pg create` | `--endpoint <value>` `--profile <value>` `--read-only` `--tenant-slug <value>` | exempt: `write-command-pending` |
 | `of pg credential` | `--profile <value>` | exempt: `write-command-pending` |
@@ -207,7 +209,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of pg get` | `--json` `--profile <value>` | `--json` |
 | `of pg list` | `--json` `--profile <value>` | `--json` |
 | `of pg update` | `--endpoint <value>` `--profile <value>` `--read-only` `--read-write` `--tenant-slug <value>` | exempt: `write-command-pending` |
-| `of probe` | `--file <value>` `--json` `--url <value>` | `--json` |
+| `of probe` | `--dir-sockets <value>` `--file <value>` `--json` `--url <value>` | `--json` |
 | `of profiles` | `--json` | `--json` |
 | `of promote` | `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
 | `of queue-metrics` | `--json` `--queue-id <value>` `--queue-name <value>` `--root <value>` `--tenant <value>` | `--json` |
@@ -230,24 +232,24 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of r2 object list` | `--bucket <value>` `--cursor <value>` `--delimiter <value>` `--json` `--limit <value>` `--prefix <value>` `--profile <value>` `--wait-ms <value>` (default: `10000`) | `--json` |
 | `of r2 object put` | `--bucket <value>` `--content-type <value>` `--file <value>` `--metadata <value>` `--pipe` `--profile <value>` `--wait-ms <value>` (default: `10000`) | exempt: `write-command-pending` |
 | `of renew` | `--root <value>` | exempt: `write-command-pending` |
-| `of rollback` | `--profile <value>` `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
-| `of secret bulk` | `--format <json\|dotenv>` `--profile <value>` `--worker <value>` | exempt: `write-command-pending` |
-| `of secret ls` | `--json` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
-| `of secret put` | `--profile <value>` `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
-| `of secret rm` (destructive) | `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
+| `of rollback` | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of secret bulk` | `--format <json\|dotenv>` `--name <value>` `--profile <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of secret ls` | `--json` `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
+| `of secret put` | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of secret rm` (destructive) | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
 | `of secrets-store delete` (destructive) | `--profile <value>` `--yes` | exempt: `write-command-pending` |
 | `of secrets-store list` | `--json` `--profile <value>` | `--json` |
 | `of secrets-store publish` | `--profile <value>` | exempt: `write-command-pending` |
 | `of secrets-store put` | `--profile <value>` | exempt: `write-command-pending` |
 | `of serve` | `--mgmt-tcp-listen <value>` `--mgmt-tcp-token-file <value>` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--supervise` | exempt: `long-running` |
-| `of status` | `--json` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
+| `of status` | `--json` `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
 | `of tail` | `--format <json\|pretty>` `--level <value>` `--profile <value>` `--search <value>` `--status <value>` | exempt: `streaming-output` |
 | `of upgrade` | `--check` `--force` | exempt: `write-command-pending` |
 | `of vectorize create` | `--dimensions <value>` `--metric <cosine\|euclidean\|dot-product>` `--profile <value>` | exempt: `write-command-pending` |
 | `of vectorize delete` (destructive) | `--profile <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
 | `of vectorize list` | `--json` `--profile <value>` | `--json` |
 | `of versions` | `--json` `--root <value>` | `--json` |
-| `of versions list` | `--json` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
+| `of versions list` | `--json` `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` | `--json` |
 | `of versions prune` (destructive) | `--dry-run` `--max-age-days <value>` `--max-count <value>` `--root <value>` `--yes` | exempt: `write-command-pending` |
 | `of versions retention` | `--auto` `--max-age-days <value>` `--max-count <value>` `--no-auto` `--root <value>` | exempt: `write-command-pending` |
 | `of versions share` | `--root <value>` `--ttl-seconds <value>` (default: `86400`) `--worker <value>` | exempt: `write-command-pending` |
@@ -259,7 +261,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of workflows instances` | `--json` `--profile <value>` | `--json` |
 | `of workflows list` | `--json` `--profile <value>` `--worker <value>` | `--json` |
 | `of workflows stats` | `--json` `--profile <value>` `--worker <value>` | `--json` |
-| `of workflows upsert` | `--binding <value>` `--class-name <value>` `--limits-steps <value>` `--profile <value>` `--script-name <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of workflows upsert` | `--admission-mode <reject\|queue>` `--binding <value>` `--class-name <value>` `--limits-steps <value>` `--profile <value>` `--queue-depth-limit <value>` `--script-name <value>` `--worker <value>` | exempt: `write-command-pending` |
 <!-- END OF CLI CATALOG -->
 
 ## Control-plane login and profiles
@@ -962,6 +964,19 @@ remain string values, matching their CLI input shape. Standalone deploys keep
 the legacy compatibility behavior of JSON-encoding non-string vars into text
 bindings.
 
+Before uploading a control-plane deploy, `of` compares local vars and secret
+keys with the worker detail (`vars`, `jsonVars`, `secretKeys`) and prints a
+diff of vars that will be removed, changed, or added, plus configured secret
+keys missing remotely. Values that look like secrets or are long are redacted,
+and secret values are never fetched or printed. On an interactive terminal it
+prompts when vars would be removed or changed; `--yes` skips the prompt,
+non-interactive deploys print the diff and continue, and `--strict` fails when
+vars would be removed. `keep_vars = true` sends `keepVars: true` so the plane
+merges per key and keeps remote-only vars. The diff's `varsRevision` is sent
+as `expectedVarsRevision`; on HTTP 409 an interactive deploy refetches and
+re-confirms, while `--yes` and non-interactive runs fail with a clear retry
+message. Standalone deploys are unaffected.
+
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the
 cell; it does not create a new version. Control-plane `hostnames` reads the
@@ -1008,5 +1023,9 @@ default Node loader; it needs `OF_WORKERD_BIN` and fails closed without
 one. In Node mode `of` prints a stderr warning before evaluating an
 executable config because project code can access files and the network
 with the invoking user's privileges; never run `of check` on untrusted pull
-requests in Node mode. Static wrangler files and `of.toml` are read as
-before. See [config-sandbox-spike.md](config-sandbox-spike.md).
+requests in Node mode. Independently of the config sandbox, a static
+`[build] command` also runs through `sh -c` where the custom-build hook
+applies, before `of check`, `of build`, `of deploy` and `of dev`, so
+those commands must not run on untrusted checkouts either. Static wrangler
+files and `of.toml` are otherwise read as before. See
+[config-sandbox-spike.md](config-sandbox-spike.md).

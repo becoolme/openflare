@@ -14,7 +14,7 @@ pub async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
         _ => false,
     };
     if !arity_ok {
-        return Err("usage: of workflows list --worker <worker>|upsert <workflow> --worker <worker> --class-name <class> --binding <env>|delete <workflow> --worker <worker>|stats <workflow> --worker <worker>|instances <workflow> [--profile <name>]".into());
+        return Err("usage: of workflows list --worker <worker>|upsert <workflow> --worker <worker> --class-name <class> --binding <env> [--admission-mode reject|queue] [--queue-depth-limit <n>]|delete <workflow> --worker <worker>|stats <workflow> --worker <worker>|instances <workflow> [--profile <name>]".into());
     }
     let (client, cell, team) = plane_context(args).await?;
     // `instances` is a cell-scoped observability read keyed by the workflow
@@ -70,6 +70,18 @@ pub async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
             if let Some(script) = script_name {
                 crate::plane::valid_plane_id("scriptName worker", script)?;
             }
+            let admission_mode = arg(args, "--admission-mode");
+            if let Some(mode) = admission_mode {
+                if mode != "reject" && mode != "queue" {
+                    return Err("--admission-mode must be 'reject' or 'queue'".into());
+                }
+            }
+            let queue_depth_limit = num_flag::<u32>(args, "--queue-depth-limit")?;
+            if let Some(limit) = queue_depth_limit {
+                if !(1..=100_000).contains(&limit) {
+                    return Err("--queue-depth-limit must be within 1..=100000".into());
+                }
+            }
             let mut body = serde_json::json!({
                 "name": workflow,
                 "className": class_name,
@@ -77,6 +89,12 @@ pub async fn cmd_workflows_plane(args: &[String]) -> Result<(), String> {
             });
             if let Some(steps) = limits_steps {
                 body["limitsSteps"] = serde_json::json!(steps);
+            }
+            if let Some(mode) = admission_mode {
+                body["admissionMode"] = serde_json::json!(mode);
+            }
+            if let Some(limit) = queue_depth_limit {
+                body["queueDepthLimit"] = serde_json::json!(limit);
             }
             if let Some(script) = script_name {
                 if script != worker {

@@ -18,11 +18,14 @@
 
 use crate::envelope::{verify, ExpectedScope, RevisionGuard, TrustedKey, Verified};
 use crate::error::SnapshotError;
+use crate::names::{is_lower_hex, valid_identifier};
 use crate::strict::MAX_SAFE_INTEGER;
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
+
+pub use crate::traffic_split::TrafficSplitDesired;
 
 /// Snapshot kind this payload is carried under.
 pub const KIND: &str = "compute.desired";
@@ -768,6 +771,12 @@ pub struct WorkerDesired {
     /// as production).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<PreviewDesired>,
+
+    /// Weighted version split (integer percentages summing to 100 over
+    /// configuration-identical versions); omitted when absent so
+    /// single-version snapshots stay byte-identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub traffic_split: Vec<TrafficSplitDesired>,
 
     /// Standalone containers: the tenant network (project environment)
     /// this worker belongs to. Required for `containerService` bindings.
@@ -1668,6 +1677,17 @@ pub struct WorkflowDesired {
     /// Platform concurrency cap override (1..=4,500); absent = 4,500.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub concurrency_limit: Option<u32>,
+    /// Admission behavior when all concurrency slots are occupied:
+    /// absent/`reject` preserves the legacy create error; `queue`
+    /// durably queues new instances and releases slots during long waits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_mode: Option<String>,
+    /// Maximum number of newly created instances held in queued admission
+    /// (1..=100,000); absent = 10,000. Waiting instances re-entering the
+    /// scheduler are never rejected, but their queued rows count against the
+    /// bound for later creates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue_depth_limit: Option<u32>,
 }
 
 /// One wrangler `tail_consumers[]` entry, resolved to the consumer's
@@ -2095,6 +2115,11 @@ pub enum DesiredError {
     #[error("preview instance must not bind secrets")]
     PreviewSecretBinding,
 
+    /// Traffic split: malformed weighted-version list (empty preview,
+    /// bad percentage, sum other than 100, version mismatch, ...).
+    #[error("invalid traffic split: {0}")]
+    TrafficSplit(&'static str),
+
     /// Standalone containers: a field of a standalone container (or
     /// network) is outside its contract; payload is the field name.
     #[error("invalid standalone container field: {0}")]
@@ -2148,6 +2173,7 @@ impl DesiredError {
             Self::PreviewRoutes => "DESIRED_PREVIEW_ROUTES",
             Self::PreviewSideEffects => "DESIRED_PREVIEW_SIDE_EFFECTS",
             Self::PreviewSecretBinding => "DESIRED_PREVIEW_SECRET_BINDING",
+            Self::TrafficSplit(_) => "DESIRED_TRAFFIC_SPLIT",
             Self::StandaloneContainer(_) => "DESIRED_STANDALONE_CONTAINER",
             Self::NetworkScope => "DESIRED_NETWORK_SCOPE",
             Self::ContainerServiceTarget => "DESIRED_CONTAINER_SERVICE_TARGET",
@@ -2279,13 +2305,18 @@ impl ComputeDesired {
                 if !worker_names.insert(&worker.name) {
                     return Err(DesiredError::Duplicate("workerName"));
                 }
-                if !valid_identifier(&worker.worker_id, MAX_IDENTIFIER_LEN) {
+                if !valid_identifier(&worker.worker_id, MAX_IDENTIFIER_LEN)
+                    || worker
+                        .worker_id
+                        .starts_with(crate::traffic_split::TRAFFIC_SPLIT_INSTANCE_PREFIX)
+                {
                     return Err(DesiredError::Identifier("workerId"));
                 }
                 if !valid_worker_name(&worker.name) {
                     return Err(DesiredError::WorkerName);
                 }
                 worker.active_version.validate()?;
+                crate::traffic_split::validate_worker_traffic_split(worker)?;
                 worker.validate_bindings()?;
                 worker.validate_queue_consumers()?;
                 worker.validate_do_classes()?;
@@ -3576,6 +3607,16 @@ impl WorkerDesired {
                     return Err(DesiredError::QuotaBounds("workflows.concurrencyLimit"));
                 }
             }
+            if let Some(mode) = &wf.admission_mode {
+                if mode != "reject" && mode != "queue" {
+                    return Err(DesiredError::Identifier("workflows.admissionMode"));
+                }
+            }
+            if let Some(limit) = wf.queue_depth_limit {
+                if !(1..=100_000).contains(&limit) {
+                    return Err(DesiredError::QuotaBounds("workflows.queueDepthLimit"));
+                }
+            }
         }
         Ok(())
     }
@@ -3691,21 +3732,6 @@ impl WorkerQuotas {
         }
         Ok(())
     }
-}
-
-/// Identifier charset identical to the gateway's `valid_identifier`:
-/// `[A-Za-z0-9_.:-]`, non-empty, bounded length.
-fn valid_identifier(value: &str, max_len: usize) -> bool {
-    !value.is_empty()
-        // `.` and `..` pass the charset check but are path components, not
-        // identifiers: joined into a storage path they escape the tenant or
-        // worker directory they name.
-        && value != "."
-        && value != ".."
-        && value.len() <= max_len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b':'))
 }
 
 /// Lowercase DNS label used for worker names; `--` is forbidden because it
@@ -4274,12 +4300,8 @@ pub fn validate_flagship_config(config: &str) -> Result<(), DesiredError> {
     Ok(())
 }
 
-fn is_lower_hex(value: &str, bytes: usize) -> bool {
-    value.len() == bytes
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
+#[cfg(test)]
+mod boundary_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4289,31 +4311,6 @@ mod tests {
 
     fn key() -> SigningKey {
         SigningKey::from_seed(&[0x42; 32]).unwrap()
-    }
-
-    #[test]
-    fn network_ingress_socket_name_is_stable_and_scoped() {
-        let name = network_ingress_socket_name("team_a", "env_1");
-        assert_eq!(name, network_ingress_socket_name("team_a", "env_1"));
-        assert!(name.starts_with("net-") && name.ends_with(".sock"));
-        assert_eq!(name.len(), "net-.sock".len() + 20);
-        assert_ne!(name, network_ingress_socket_name("team_b", "env_1"));
-        assert_ne!(name, network_ingress_socket_name("team_a", "env_2"));
-        // Separator: ("ab","c") and ("a","bc") must not collide.
-        assert_ne!(
-            network_ingress_socket_name("ab", "c"),
-            network_ingress_socket_name("a", "bc")
-        );
-    }
-
-    #[test]
-    fn path_components_are_not_identifiers() {
-        // `.`/`..` pass the charset rule but name a path component, not an
-        // identifier; joined into a storage path they escape the directory.
-        assert!(!valid_identifier(".", MAX_IDENTIFIER_LEN));
-        assert!(!valid_identifier("..", MAX_IDENTIFIER_LEN));
-        assert!(valid_identifier("a..b", MAX_IDENTIFIER_LEN));
-        assert!(valid_identifier("team:worker", MAX_IDENTIFIER_LEN));
     }
 
     fn now() -> DateTime<Utc> {

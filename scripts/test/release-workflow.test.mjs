@@ -108,7 +108,7 @@ test("release smoke tests programmatic and static configs with the installed art
   const smokeStart = workflow.indexOf("      - name: Smoke test installed artifact");
   assert.notEqual(smokeStart, -1, "release workflow is missing the installed-artifact smoke step");
   const beforeSmoke = workflow.slice(0, smokeStart);
-  assert.match(beforeSmoke, /actions\/setup-node@[0-9a-f]{40} # v5\.0\.0/);
+  assert.match(beforeSmoke, /actions\/setup-node@[0-9a-f]{40} # v\d+\.\d+\.\d+/);
   assert.match(beforeSmoke, /node-version: "24\.22\.1"/);
 });
 

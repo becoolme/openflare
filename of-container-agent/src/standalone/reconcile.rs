@@ -7408,7 +7408,7 @@ mod tests {
         dir: &std::path::Path,
         op: &str,
         plaintext: Vec<u8>,
-        recipient: age::x25519::Recipient,
+        recipient: crate::standalone::volume_backup::X25519Recipient,
     ) -> (u64, String) {
         let path = dir.join(format!("{op}{}", volume_restore::SPOOL_SUFFIX));
         let (tx, rx) = tokio::sync::mpsc::channel(2);

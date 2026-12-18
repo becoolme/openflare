@@ -47,10 +47,6 @@
       "lines": 4796
     },
     {
-      "file": "of-config/src/check.rs",
-      "lines": 1661
-    },
-    {
       "file": "of-config/tests/render.rs",
       "lines": 2638
     },
