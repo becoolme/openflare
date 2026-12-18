@@ -105,8 +105,9 @@ impl ReadyError {
     }
 }
 
-/// Resolve the endpoint to probe/connect for one worker — ALWAYS from
-/// the spec, never guessed from event data (T25/M1).
+/// Resolve the endpoint to probe/connect for one worker — from the
+/// spec, apart from the OS-assigned port of an ephemeral TCP bind
+/// (T25/M1).
 ///
 /// - `Unix` spec: the event's `port` MUST be 0 (measured: real workerd
 ///   sends 0 for unix sockets). An absent `address` resolves to the
@@ -115,8 +116,8 @@ impl ReadyError {
 ///   from the event. Real workerd reports only the numeric `port`; the
 ///   stub may also send a loopback `tcp:` `address`, which must match
 ///   the spec host and the numeric port.
-/// - `Tcp` spec with a concrete port: use it; a present `address` must
-///   equal it exactly and agree with the numeric port.
+/// - `Tcp` spec with a concrete port: use it; the numeric port must
+///   match it, and a present `address` must equal it exactly.
 fn resolve_endpoint(
     _worker_id: &str,
     spec_ep: &WorkerEndpoint,
@@ -156,10 +157,20 @@ fn resolve_endpoint(
                     Ok(WorkerEndpoint::Tcp(SocketAddr::new(ip, event.port)))
                 }
             }
-            None => Ok(spec_ep.clone()),
+            None => {
+                if event.port == spec_addr.port() {
+                    Ok(spec_ep.clone())
+                } else {
+                    Err(ReadyError::EndpointMismatch)
+                }
+            }
             Some(raw) => match parse_endpoint_address(raw) {
                 Some(WorkerEndpoint::Tcp(rep_addr)) => {
-                    let ip_ok = spec_addr.ip().is_unspecified() || rep_addr.ip() == spec_addr.ip();
+                    let ip_ok = if spec_addr.ip().is_unspecified() {
+                        spec_addr.is_ipv4() == rep_addr.is_ipv4()
+                    } else {
+                        rep_addr.ip() == spec_addr.ip()
+                    };
                     if event.port != rep_addr.port() {
                         Err(ReadyError::EndpointMismatch)
                     } else if spec_addr.port() == 0 {
@@ -621,11 +632,14 @@ mod tests {
         }
 
         #[test]
-        fn tcp_concrete_spec_mismatched_numeric_port_rejected() {
+        fn tcp_concrete_spec_numeric_port_checked() {
             let concrete = WorkerEndpoint::Tcp("127.0.0.1:43210".parse().unwrap());
-            let err = resolve_endpoint("w1", &concrete, &ev(43211, Some("tcp:127.0.0.1:43210")))
-                .unwrap_err();
-            assert!(matches!(err, ReadyError::EndpointMismatch));
+            let got = resolve_endpoint("w1", &concrete, &ev(43210, None)).unwrap();
+            assert_eq!(got, concrete);
+            for event in [ev(43211, None), ev(43211, Some("tcp:127.0.0.1:43210"))] {
+                let err = resolve_endpoint("w1", &concrete, &event).unwrap_err();
+                assert!(matches!(err, ReadyError::EndpointMismatch));
+            }
         }
 
         #[test]
@@ -633,6 +647,14 @@ mod tests {
             let wildcard = WorkerEndpoint::Tcp("0.0.0.0:0".parse().unwrap());
             let got = resolve_endpoint("w1", &wildcard, &ev(43210, None)).unwrap();
             assert_eq!(got, WorkerEndpoint::Tcp("127.0.0.1:43210".parse().unwrap()));
+        }
+
+        #[test]
+        fn tcp_wildcard_wrong_loopback_family_rejected() {
+            let wildcard = WorkerEndpoint::Tcp("0.0.0.0:0".parse().unwrap());
+            let err =
+                resolve_endpoint("w1", &wildcard, &ev(43210, Some("tcp:[::1]:43210"))).unwrap_err();
+            assert!(matches!(err, ReadyError::EndpointMismatch));
         }
 
         #[test]

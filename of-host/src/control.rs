@@ -12,7 +12,8 @@
 //! — NO `address` field, and `port` is 0 for unix sockets. `address`
 //! is therefore optional: when absent the host resolves the endpoint
 //! from its own rendered spec, apart from the OS-assigned port of an
-//! ephemeral TCP bind; when present it must match the spec exactly.
+//! ephemeral TCP bind; when present it must agree with the spec and
+//! the numeric port.
 //! Unknown fields are tolerated (workerd may add fields across
 //! releases); every known field is still whitelist-validated.
 
