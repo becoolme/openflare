@@ -140,12 +140,19 @@ fn write_token(sandbox: &Sandbox) -> PathBuf {
     token
 }
 
-fn deploy(sandbox: &Sandbox, plane: &str, token: &Path, dir: &Path) -> Output {
+fn deploy_with_args(
+    sandbox: &Sandbox,
+    plane: &str,
+    token: &Path,
+    dir: &Path,
+    extra: &[&str],
+) -> Output {
     Command::new(of())
         .arg("deploy")
         .args(["--site", plane, "--cell", "local", "--team", "local"])
         .arg("--token-file")
         .arg(token)
+        .args(extra)
         .arg(dir)
         .stdin(Stdio::null())
         .env("OF_CONFIG_HOME", sandbox.config_home())
@@ -153,6 +160,10 @@ fn deploy(sandbox: &Sandbox, plane: &str, token: &Path, dir: &Path) -> Output {
         .env_remove("OF_PLANE_URL")
         .output()
         .expect("run of deploy")
+}
+
+fn deploy(sandbox: &Sandbox, plane: &str, token: &Path, dir: &Path) -> Output {
+    deploy_with_args(sandbox, plane, token, dir, &[])
 }
 
 fn existing_detail(worker: serde_json::Value, versions: serde_json::Value) -> PlaneWorker {
@@ -271,14 +282,16 @@ fn deploy_over_matching_shape_is_quiet() {
         ),
         None,
     );
-    let output = deploy(&sandbox, &plane, &token, &dir);
+    let output = deploy_with_args(&sandbox, &plane, &token, &dir, &["--var", "EXTRA:1"]);
     let stderr = text(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(
         !stderr.contains("already exists with a different shape"),
         "{stderr}"
     );
-    assert_eq!(state.lock().unwrap().deploy_requests.len(), 1);
+    let state = state.lock().unwrap();
+    assert_eq!(state.deploy_requests.len(), 1);
+    assert_eq!(state.deploy_requests[0]["vars"]["EXTRA"], "1");
 }
 
 #[test]
