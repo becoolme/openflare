@@ -8,3 +8,5 @@ license = "MIT"
 [dependencies]
 sha2 = "0.10"
 libc = "0.2"
+subtle = "2"
+zeroize = "1"

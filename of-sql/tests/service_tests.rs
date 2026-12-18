@@ -35,14 +35,30 @@ fn verify_body_sha256_hex_matches_verify_over_the_buffered_body() {
     use sha2::Digest as _;
     let a = ServiceAuth::new(b"s".to_vec());
     let body: &[u8] = b"INSERT INTO t VALUES (1);";
-    let tok = a.sign("POST", "/internal/dbs/x/import?jobId=j1", body, Some(1), Some(2));
+    let tok = a.sign(
+        "POST",
+        "/internal/dbs/x/import?jobId=j1",
+        body,
+        Some(1),
+        Some(2),
+    );
     let h = headers_with(&tok, Some("1"), Some("2"));
     let digest = hex::encode(sha2::Sha256::digest(body));
     // The streamed-ingress path verifies against the pre-computed digest
     // instead of the buffered body and must accept exactly the same tokens.
-    assert!(a.verify_body_sha256_hex(&h, &Method::POST, "/internal/dbs/x/import?jobId=j1", &digest));
+    assert!(a.verify_body_sha256_hex(
+        &h,
+        &Method::POST,
+        "/internal/dbs/x/import?jobId=j1",
+        &digest
+    ));
     let other = hex::encode(sha2::Sha256::digest(b"INSERT INTO t VALUES (2);"));
-    assert!(!a.verify_body_sha256_hex(&h, &Method::POST, "/internal/dbs/x/import?jobId=j1", &other));
+    assert!(!a.verify_body_sha256_hex(
+        &h,
+        &Method::POST,
+        "/internal/dbs/x/import?jobId=j1",
+        &other
+    ));
 }
 
 #[test]

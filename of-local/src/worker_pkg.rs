@@ -61,6 +61,9 @@ pub(crate) const ASSETS_ONLY_MAIN: &str = "_of_assets_only.mjs";
 pub(crate) const ASSETS_ONLY_SOURCE: &str =
     "export default { fetch() { return new Response(null, { status: 404 }) } }\n";
 
+pub(crate) mod bundle_files;
+mod worker_toml_inputs;
+
 use crate::module_path::{
     dot_file_path_allowed, dot_roots_for_main, under_dot_root, NEVER_SCANNED_DOT_DIRS,
 };
@@ -192,28 +195,15 @@ pub struct WorkerToml {
     /// (`no_bundle = true` normalizes to `enabled: false`).
     #[serde(default)]
     pub(crate) bundle: Option<BundleToml>,
-}
-
-impl WorkerToml {
-    /// Control-plane-only hostname provenance. Wrangler normalization keeps
-    /// `hostnames` merged for standalone/remote-wire compatibility, so a
-    /// route-derived name is conservatively treated as preclaimed unless a
-    /// custom domain also claims it.
-    pub fn control_plane_hostname_inputs(&self) -> (Vec<String>, Vec<String>, Vec<String>) {
-        let routes: std::collections::BTreeSet<&str> =
-            self.route_hostnames.iter().map(String::as_str).collect();
-        let native = self
-            .hostnames
-            .iter()
-            .filter(|hostname| !routes.contains(hostname.as_str()))
-            .cloned()
-            .collect();
-        (
-            native,
-            self.route_hostnames.clone(),
-            self.custom_domains.clone(),
-        )
-    }
+    /// Wrangler `keep_vars`: on control-plane deploy the plane merges vars
+    /// per key and keeps remote-only vars. Standalone deploys ignore it and
+    /// the wire upload omits it, so it never enters remote deploy bytes.
+    #[serde(default, skip_serializing)]
+    pub(crate) keep_vars: bool,
+    /// Control-plane upload policy (`upload_source_maps` in wrangler
+    /// spelling) — client-side only, never in the signed `meta` JSON.
+    #[serde(default, skip_serializing)]
+    pub(crate) upload_source_maps: Option<bool>,
 }
 
 /// `[bundle]` — the wrangler build-step knobs normalized. `enabled`
@@ -244,6 +234,9 @@ pub(crate) struct BundleToml {
     pub(crate) jsx_factory: Option<String>,
     #[serde(default)]
     pub(crate) jsx_fragment: Option<String>,
+    /// Wrangler module aliasing: exact specifier -> project-relative file.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) alias: BTreeMap<String, String>,
 }
 
 fn default_true() -> bool {
@@ -261,6 +254,7 @@ impl Default for BundleToml {
             define: BTreeMap::new(),
             jsx_factory: None,
             jsx_fragment: None,
+            alias: BTreeMap::new(),
         }
     }
 }
@@ -724,6 +718,8 @@ pub(crate) struct WorkflowToml {
     pub(crate) script_name: Option<String>,
     /// `limits.steps` (1..=100_000).
     pub(crate) limits_steps: Option<u32>,
+    pub(crate) admission_mode: Option<String>,
+    pub(crate) queue_depth_limit: Option<u32>,
 }
 
 /// One `[[tailConsumers]]` entry (wrangler `tail_consumers`). The
@@ -1327,6 +1323,9 @@ pub struct Gathered {
     /// store analog): validated `FlagshipAppDesired`s, `None` when the
     /// project ships no file.
     pub flagship_apps: Option<Vec<snapshot_protocol::compute_desired::FlagshipAppDesired>>,
+    /// Hidden source-map v3 JSON for the bundled entry module —
+    /// control-plane upload metadata, never in the signed bundle.
+    pub source_map: Option<String>,
 }
 
 /// Collect `worker_dir` into a [`Gathered`]: meta normalization,
@@ -1457,12 +1456,18 @@ fn gather_dir_with(
     // `skipped`.
     let mut meta = meta;
     let mut files = files;
+    let mut source_map = None;
     let bundle_on = meta.bundle.as_ref().map(|b| b.enabled).unwrap_or(matches!(
         _meta_source,
         crate::project_cfg::MetaSource::Wrangler(_)
     ));
+    crate::worker_pkg::bundle_files::ensure_alias_bundling(meta.bundle.as_ref())?;
+    // Local-development log remapping is out of scope, so `of dev` does
+    // not pay the generation cost; deploy paths emit unless opted out.
+    let emit_source_map = !local_dev && meta.upload_source_maps != Some(false);
     if bundle_on {
-        files = gather_bundled(worker_dir, &mut meta, files, &mut skipped)?;
+        (files, source_map) =
+            gather_bundled(worker_dir, &mut meta, files, &mut skipped, emit_source_map)?;
     }
     let pending_assets = match &meta.assets {
         Some(decl) => Some(scan_assets_dir(worker_dir, decl, &dot_roots)?),
@@ -1474,8 +1479,12 @@ fn gather_dir_with(
         skipped,
         pending_assets,
         flagship_apps: gather_flagship_apps(worker_dir)?,
+        source_map,
     })
 }
+
+/// Bundle-mode gather result: module table + optional entry source map.
+type BundledGather = (BTreeMap<String, Vec<u8>>, Option<String>);
 
 /// Bundle mode: compile `main` with rolldown (wrangler esbuild
 /// semantics), then rebuild the module set = `{main: bundled ESM}` +
@@ -1486,7 +1495,8 @@ fn gather_bundled(
     meta: &mut WorkerToml,
     mut scanned: BTreeMap<String, Vec<u8>>,
     skipped: &mut Vec<String>,
-) -> Result<BTreeMap<String, Vec<u8>>, LocalError> {
+    emit_source_map: bool,
+) -> Result<BundledGather, LocalError> {
     let b = meta.bundle.clone().unwrap_or_default();
     // Same rule table `build_pack_json` evaluates — globs see paths
     // relative to `module_root` (`base_dir` ?? `main` dir).
@@ -1498,6 +1508,8 @@ fn gather_bundled(
         format!("{root}/")
     };
     let dot_roots = dot_roots(meta);
+    let alias =
+        crate::worker_pkg::bundle_files::resolve_bundle_aliases(worker_dir, &b.alias, &dot_roots)?;
     let rule_globs: Vec<String> = rules
         .iter()
         .flat_map(|(_, globs)| globs.iter().cloned())
@@ -1522,7 +1534,7 @@ fn gather_bundled(
         // the scan is unreachable user error, but harmless to carry.
         let mut out = BTreeMap::new();
         out.insert(main, ASSETS_ONLY_SOURCE.as_bytes().to_vec());
-        return Ok(out);
+        return Ok((out, None));
     }
     if !scanned.contains_key(&main) {
         return Err(LocalError::Worker("main"));
@@ -1531,6 +1543,9 @@ fn gather_bundled(
         .rfind('/')
         .map(|i| main[..i].to_string())
         .unwrap_or_default();
+    // Remapping targets minified stacks: an unminified bundle stays
+    // readable, so a map would only upload original source text.
+    let emit_entry_source_map = emit_source_map && b.minify == Some(true);
     let bundled = crate::bundle::bundle_sync(
         worker_dir.to_path_buf(),
         main.clone(),
@@ -1549,7 +1564,8 @@ fn gather_bundled(
                 .any(|f| f == "nodejs_compat"),
             compatibility_date: meta.compatibility_date.clone(),
             compatibility_flags: meta.compatibility_flags.clone(),
-            alias: BTreeMap::new(),
+            alias,
+            source_map: emit_entry_source_map,
         },
     )?;
     let mut out = BTreeMap::new();
@@ -1567,7 +1583,9 @@ fn gather_bundled(
             Some(b) => b,
             // External resolved inside a scan-excluded tree
             // (`node_modules/`) — reject symlinks and paths escaping worker_dir.
-            None => read_confined_external(worker_dir, &rel, &dot_roots)?,
+            None => crate::worker_pkg::bundle_files::read_confined_external(
+                worker_dir, &rel, &dot_roots,
+            )?,
         };
         // Two different files emitted under the same specifier would
         // silently overwrite — fail closed instead.
@@ -1586,45 +1604,7 @@ fn gather_bundled(
     // always the single esModule main (wrangler ships the bundle under
     // `main`'s name).
     meta.modules.insert(main, "esModule".into());
-    Ok(out)
-}
-
-/// Read an external module resolved inside `worker_dir` (e.g. `node_modules/`),
-/// refusing symlinks, hidden trees the module scan skips, and any path that
-/// escapes the canonicalized `worker_dir`. Both the lexical project-relative
-/// path and its canonical resolution are checked: a visible-looking
-/// `node_modules` path must not resolve through `.git` or `.of`.
-fn read_confined_external(
-    worker_dir: &Path,
-    rel: &str,
-    dot_roots: &[String],
-) -> Result<Vec<u8>, LocalError> {
-    if !dot_file_path_allowed(rel, dot_roots) {
-        return Err(LocalError::Worker("external module hidden"));
-    }
-    let root_canon =
-        std::fs::canonicalize(worker_dir).map_err(|_| LocalError::Worker("external module"))?;
-    let full = worker_dir.join(rel);
-    let meta =
-        std::fs::symlink_metadata(&full).map_err(|_| LocalError::Worker("external module"))?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
-        return Err(LocalError::Worker("external module symlink forbidden"));
-    }
-    let canon = std::fs::canonicalize(&full).map_err(|_| LocalError::Worker("external module"))?;
-    if !canon.starts_with(&root_canon) {
-        return Err(LocalError::Worker("external module escapes project root"));
-    }
-    let canon_rel = canon
-        .strip_prefix(&root_canon)
-        .map_err(|_| LocalError::Worker("external module escapes project root"))?
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().replace('\\', "/"))
-        .collect::<Vec<_>>()
-        .join("/");
-    if !dot_file_path_allowed(&canon_rel, dot_roots) {
-        return Err(LocalError::Worker("external module hidden"));
-    }
-    std::fs::read(&canon).map_err(|_| LocalError::Worker("external module"))
+    Ok((out, bundled.source_map))
 }
 
 /// `flagship.json` cap — a standalone flag store stays small;
@@ -2445,6 +2425,18 @@ pub fn assemble(
                     return Err(LocalError::Worker("workflow limits.steps bounds"));
                 }
             }
+            if let Some(mode) = &w.admission_mode {
+                if mode != "reject" && mode != "queue" {
+                    return Err(LocalError::Worker(
+                        "workflow admissionMode must be reject or queue",
+                    ));
+                }
+            }
+            if let Some(limit) = w.queue_depth_limit {
+                if !(1..=100_000).contains(&limit) {
+                    return Err(LocalError::Worker("workflow queueDepthLimit bounds"));
+                }
+            }
             // the uniqueKey derivation domain includes the DEFINING worker -- engine storage belongs to
             // the script_name target; target-side fields are validated separately at the desired layer.
             let defining = service_worker_id.clone().unwrap_or(worker_id.clone());
@@ -2490,6 +2482,8 @@ pub fn assemble(
                 success_retention_ms: None,
                 error_retention_ms: None,
                 concurrency_limit: None,
+                admission_mode: w.admission_mode.clone(),
+                queue_depth_limit: w.queue_depth_limit,
             });
         }
     }
@@ -3372,6 +3366,7 @@ pub fn gathered_from_upload(body: &DeployUpload) -> Result<Gathered, LocalError>
             }
             None => None,
         },
+        source_map: None,
     })
 }
 
@@ -4074,6 +4069,7 @@ mod module_rules_tests {
                 skipped: Vec::new(),
                 pending_assets: None,
                 flagship_apps: None,
+                source_map: None,
             },
             &DeployOverrides::default(),
             "tenant",
@@ -4236,6 +4232,7 @@ image = "{image}"
                 skipped: Vec::new(),
                 pending_assets: None,
                 flagship_apps: None,
+                source_map: None,
             },
             &DeployOverrides::default(),
             "tenant",
@@ -4565,10 +4562,12 @@ mod vectorize_tests {
         .unwrap();
         let scanned = BTreeMap::new();
         let mut skipped = Vec::new();
-        let out = gather_bundled(dir.path(), &mut meta, scanned, &mut skipped).unwrap();
-        assert_eq!(out.len(), 1);
+        let (files, source_map) =
+            gather_bundled(dir.path(), &mut meta, scanned, &mut skipped, false).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(source_map, None);
         assert_eq!(
-            out.get(ASSETS_ONLY_MAIN).map(|b| b.as_slice()),
+            files.get(ASSETS_ONLY_MAIN).map(|b| b.as_slice()),
             Some(ASSETS_ONLY_SOURCE.as_bytes())
         );
     }
@@ -4598,6 +4597,7 @@ mod vectorize_tests {
 
 #[cfg(test)]
 mod dot_dir_scan_tests {
+    use super::bundle_files::read_confined_external;
     use super::*;
 
     fn meta_with_main(main: &str) -> WorkerToml {
@@ -4744,7 +4744,9 @@ mod dot_dir_scan_tests {
         // Bundled externals from a pnpm install arrive as the resolver's
         // real path inside node_modules/.pnpm.
         let proj = tempfile::tempdir().unwrap();
-        let pkg = proj.path().join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
+        let pkg = proj
+            .path()
+            .join("node_modules/.pnpm/pkg@1.0.0/node_modules/pkg");
         std::fs::create_dir_all(pkg.join(".of")).unwrap();
         std::fs::write(pkg.join("x.wasm"), b"wasm").unwrap();
         std::fs::write(pkg.join(".of/x.wasm"), b"hidden").unwrap();

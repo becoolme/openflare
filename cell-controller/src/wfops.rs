@@ -30,6 +30,7 @@
 //! at 64KiB / `error` at 2KiB with `truncated: true`; unknown fields
 //! never propagate to the control plane.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -550,7 +551,7 @@ impl WfOpsExecutor {
 pub struct HttpCellOpsSource {
     url: String,
     http: reqwest::Client,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 #[derive(Deserialize)]
@@ -568,7 +569,7 @@ impl HttpCellOpsSource {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         let url = reqwest::Url::parse(base_url)
@@ -581,14 +582,18 @@ impl HttpCellOpsSource {
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .build()
             .map_err(|e| format!("cell-ops http client: {e}"))?;
-        Ok(Self { url, http, token })
+        Ok(Self {
+            url,
+            http,
+            token: token.into_token_provider(),
+        })
     }
 
     pub async fn fetch(&self, limit: u32) -> Result<Vec<CellOp>, String> {
         let resp = self
             .http
             .get(&self.url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .query(&[("limit", limit.to_string())])
             .send()
             .await
@@ -605,14 +610,14 @@ impl HttpCellOpsSource {
 pub struct HttpCellOpsAckSink {
     url: String,
     http: reqwest::Client,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl HttpCellOpsAckSink {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         let url = reqwest::Url::parse(base_url)
@@ -625,14 +630,18 @@ impl HttpCellOpsAckSink {
             .connect_timeout(timeout.min(Duration::from_secs(2)))
             .build()
             .map_err(|e| format!("cell-ops http client: {e}"))?;
-        Ok(Self { url, http, token })
+        Ok(Self {
+            url,
+            http,
+            token: token.into_token_provider(),
+        })
     }
 
     pub async fn ack(&self, acks: &[CellOpAck]) -> Result<(), String> {
         let resp = self
             .http
             .post(&self.url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .json(&serde_json::json!({ "acks": acks }))
             .send()
             .await
@@ -1175,20 +1184,10 @@ mod tests {
             }
         });
         let base = format!("http://127.0.0.1:{port}");
-        let src = HttpCellOpsSource::new(
-            &base,
-            "cell-1",
-            "t".into(),
-            std::time::Duration::from_secs(2),
-        )
-        .unwrap();
-        let sink = HttpCellOpsAckSink::new(
-            &base,
-            "cell-1",
-            "t".into(),
-            std::time::Duration::from_secs(2),
-        )
-        .unwrap();
+        let src = HttpCellOpsSource::new(&base, "cell-1", "t", std::time::Duration::from_secs(2))
+            .unwrap();
+        let sink = HttpCellOpsAckSink::new(&base, "cell-1", "t", std::time::Duration::from_secs(2))
+            .unwrap();
         let spawner = crate::ae_query::AeQuerySpawner::new(store, sink.clone());
         let mut seen = crate::execset::SeenSet::default();
         let mut executed = crate::execset::ExecutedSet::memory();

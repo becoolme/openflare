@@ -147,6 +147,7 @@ pub fn worker(
         preview: None,
         quotas: quotas(),
         containers: vec![],
+        traffic_split: Vec::new(),
     }
 }
 

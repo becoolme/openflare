@@ -2,17 +2,14 @@
 # of-sql — D1 data plane (DO-backed SQLite cell store). Pure Rust; no workerd.
 # debian-slim over distroless: same support contract as of-host —
 # read-only root in manifests; writable state is the mounted /data only.
-ARG RUST_IMAGE=rust:1.93.0-bookworm@sha256:d0a4aa3ca2e1088ac0c81690914a0d810f2eee188197034edf366ed010a2b382
-ARG DEBIAN_IMAGE=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
-
-FROM ${RUST_IMAGE} AS builder
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 WORKDIR /build
 COPY . .
 RUN set -eux; \
     cargo build --release --locked -p of-sql --bin of-sql; \
     install -D -m 0755 target/release/of-sql /out/of-sql
 
-FROM ${DEBIAN_IMAGE} AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 ARG OF_UID=10001
 ARG OF_GID=10001
 RUN set -eux; \

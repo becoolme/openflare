@@ -311,7 +311,7 @@ impl RestoreRequest {
         if !(1..=30).contains(&self.pre_restore_grace_days) {
             return Err("invalid preRestoreGraceDays".into());
         }
-        age::x25519::Recipient::from_str(&self.recipient_public_key)
+        volume_backup::X25519Recipient::from_str(&self.recipient_public_key)
             .map_err(|_| "recipientPublicKey is not an age x25519 recipient".to_string())?;
         if self.deadline_unix_ms <= unix_ms() {
             return Err("deadline already passed".into());
@@ -415,7 +415,7 @@ pub fn load_identity(
     identity_dir: &Path,
     recipient_public_key: &str,
 ) -> Result<age::x25519::Identity, String> {
-    let recipient = age::x25519::Recipient::from_str(recipient_public_key)
+    let recipient = volume_backup::X25519Recipient::from_str(recipient_public_key)
         .map_err(|_| "recipientPublicKey is not an age x25519 recipient".to_string())?;
     if recipient.to_string() != recipient_public_key {
         return Err("recipientPublicKey is not canonical".into());
@@ -423,7 +423,7 @@ pub fn load_identity(
     let path = identity_dir.join(recipient_public_key);
     let secret = of_securefs::load_service_secret(&path, of_securefs::SecretPurpose::Credential)
         .map_err(|_| "restore identity for recipientPublicKey is not provisioned".to_string())?;
-    let text = String::from_utf8(secret.into_bytes())
+    let text = std::str::from_utf8(secret.as_bytes())
         .map_err(|_| "restore identity is not valid UTF-8".to_string())?;
     let identity = age::x25519::Identity::from_str(text.trim())
         .map_err(|_| "restore identity is not an age x25519 identity".to_string())?;

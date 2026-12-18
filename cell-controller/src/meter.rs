@@ -41,6 +41,7 @@
 //! `worker_id`/binding labels are read; tenant/version attribution is done by
 //! the control plane.
 
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use async_trait::async_trait;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -395,14 +396,14 @@ impl MeterSource for HttpMeterSource {
 pub struct HttpMeterSink {
     http: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
 }
 
 impl HttpMeterSink {
     pub fn new(
         base_url: &str,
         cell_id: &str,
-        token: String,
+        token: impl IntoTokenProvider,
         timeout: Duration,
     ) -> Result<Self, String> {
         let http = reqwest::Client::builder()
@@ -417,7 +418,7 @@ impl HttpMeterSink {
                 base_url.trim_end_matches('/'),
                 cell_id
             ),
-            token,
+            token: token.into_token_provider(),
         })
     }
 }
@@ -432,7 +433,7 @@ impl MeterSink for HttpMeterSink {
         let resp = self
             .http
             .post(&self.url)
-            .bearer_auth(&self.token)
+            .bearer_auth(self.token.token())
             .header("content-type", "application/json")
             .body(body)
             .send()
@@ -1167,7 +1168,7 @@ of_worker_requests_total{worker_id="w2",status_class="5xx"} NaN
         let sink = HttpMeterSink::new(
             &format!("http://{addr}"),
             "local",
-            "t".into(),
+            "t",
             Duration::from_secs(5),
         )
         .unwrap();

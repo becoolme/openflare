@@ -2378,7 +2378,7 @@ var defaultConfig = {
           ), disableThisRetryDelay = await this.#state.storage.get(retryDelayDisableKey), disableRetryDelay = disableAllRetryDelays || disableThisRetryDelay;
           await this.#engine.timeoutHandler.release(this.#engine), await this.#engine.ofAwait(() => scheduler.wait(
             disableRetryDelay ? 0 : retryEntryPQ.targetTimestamp - Date.now()
-          )), await this.#engine.timeoutHandler.acquire(this.#engine), this.#engine.priorityQueue.remove({
+          ), !disableRetryDelay && retryEntryPQ.targetTimestamp > Date.now()), await this.#engine.timeoutHandler.acquire(this.#engine), this.#engine.priorityQueue.remove({
             hash: priorityQueueHash,
             type: "retry"
           });
@@ -2506,7 +2506,7 @@ var defaultConfig = {
               accountId,
               instance.id,
               3 /* Errored */
-            ), await this.#engine.releaseConcurrency(instance.id), await this.#engine.timeoutHandler.release(this.#engine), await this.#engine.abort(ABORT_REASONS.NOT_SERIALISABLE);
+            ), await this.#engine.releaseTerminalConcurrency(instance.id), await this.#engine.timeoutHandler.release(this.#engine), await this.#engine.abort(ABORT_REASONS.NOT_SERIALISABLE);
             return;
           }
           if (e instanceof StreamOutputStorageLimitError) {
@@ -2531,7 +2531,7 @@ var defaultConfig = {
               accountId,
               instance.id,
               3 /* Errored */
-            ), await this.#engine.releaseConcurrency(instance.id), await this.#engine.timeoutHandler.release(this.#engine), await this.#engine.abort(ABORT_REASONS.STORAGE_LIMIT_EXCEEDED);
+            ), await this.#engine.releaseTerminalConcurrency(instance.id), await this.#engine.timeoutHandler.release(this.#engine), await this.#engine.abort(ABORT_REASONS.STORAGE_LIMIT_EXCEEDED);
             return;
           }
           if (e instanceof Error && e.name === "DataCloneError")
@@ -2558,7 +2558,7 @@ var defaultConfig = {
               accountId,
               instance.id,
               3 /* Errored */
-            ), await this.#engine.releaseConcurrency(instance.id), await this.#engine.timeoutHandler.release(this.#engine), await this.#engine.abort(ABORT_REASONS.NOT_SERIALISABLE);
+            ), await this.#engine.releaseTerminalConcurrency(instance.id), await this.#engine.timeoutHandler.release(this.#engine), await this.#engine.abort(ABORT_REASONS.NOT_SERIALISABLE);
           else throw e instanceof Error && e.message.includes("string or blob too big: SQLITE_TOOBIG") ? new WorkflowInternalError(
             `Step ${stepNameWithCounter} output is too large. Maximum allowed size is 1MiB.`
           ) : new WorkflowInternalError(
@@ -2683,7 +2683,7 @@ var defaultConfig = {
             await this.#engine.ofAwait(() => raceAgainstAbort(
               scheduler.wait(effectiveDuration),
               retryPauseSignal
-            ));
+            ), effectiveDuration > 0);
             let retryStatus = await this.#engine.getStatus();
             if (retryStatus === 2 /* Paused */ || retryStatus === 6 /* WaitingForPause */)
               throw new Error(ABORT_REASONS.USER_PAUSE);
@@ -2752,7 +2752,7 @@ var defaultConfig = {
       );
       entryPQ !== void 0 && (await this.#engine.ofAwait(() => scheduler.wait(
         disableSleep ? 0 : entryPQ.targetTimestamp - Date.now()
-      )), this.#engine.priorityQueue.remove({ hash: cacheKey, type: "sleep" })), await this.#state.storage.get(sleepLogWrittenKey) == null && (this.#engine.writeLog(
+      ), !disableSleep && entryPQ.targetTimestamp > Date.now()), this.#engine.priorityQueue.remove({ hash: cacheKey, type: "sleep" })), await this.#state.storage.get(sleepLogWrittenKey) == null && (this.#engine.writeLog(
         9 /* SLEEP_COMPLETE */,
         cacheKey,
         sleepNameWithCounter,
@@ -2775,7 +2775,7 @@ var defaultConfig = {
       type: "sleep"
     });
     let pauseSignal = this.#engine.pauseController.signal, sleepDuration = disableSleep ? 0 : duration;
-    await this.#engine.ofAwait(() => raceAgainstAbort(scheduler.wait(sleepDuration), pauseSignal));
+    await this.#engine.ofAwait(() => raceAgainstAbort(scheduler.wait(sleepDuration), pauseSignal), sleepDuration > 0);
     let statusAfterSleep = await this.#engine.getStatus();
     if (statusAfterSleep === 2 /* Paused */ || statusAfterSleep === 6 /* WaitingForPause */)
       throw new Error(ABORT_REASONS.USER_PAUSE);
@@ -2922,6 +2922,8 @@ var ENGINE_TIMEOUT = r("5 minutes"), latestGracePeriodTimestamp, GracePeriodSema
   async release(engine) {
     this.#counter = Math.max(this.#counter - 1, 0);
     await engine.ofRefreshActivityStatus();
+    if (this.#counter == 0)
+      await engine.ofMaybeReleaseConcurrency?.();
     if (this.#counter == 0) {
       this.callback(engine, this.timeoutMs);
       for (let promise of this.#waitingPromises)
@@ -3445,10 +3447,17 @@ var WorkflowSubscriptionTarget = class extends RpcTarget3 {
 };
 
 // ../workflows-shared/src/engine.ts
-var ENGINE_STATUS_KEY = "ENGINE_STATUS", WORKFLOW_OUTPUT_KEY = "WORKFLOW_OUTPUT", EVENT_MAP_PREFIX2 = "EVENT_MAP", DEFAULT_STEP_LIMIT = 1e4, PAUSE_DATETIME2 = "PAUSE_DATETIME", RESTART_PENDING_KEY = "RESTART_PENDING", OF_RETENTION_AT = "OF_RETENTION_AT", OF_RETENTION_POLICY = "OF_RETENTION_POLICY", OF_DEFAULT_RETENTION_MS = 6048e5, OF_MAX_RETENTION_MS = 2592e6;
+var ENGINE_STATUS_KEY = "ENGINE_STATUS", WORKFLOW_OUTPUT_KEY = "WORKFLOW_OUTPUT", EVENT_MAP_PREFIX2 = "EVENT_MAP", DEFAULT_STEP_LIMIT = 1e4, PAUSE_DATETIME2 = "PAUSE_DATETIME", RESTART_PENDING_KEY = "RESTART_PENDING", OF_RETENTION_AT = "OF_RETENTION_AT", OF_RETENTION_POLICY = "OF_RETENTION_POLICY", OF_CONCURRENCY_RELEASE_PENDING = "OF_CONCURRENCY_RELEASE_PENDING", OF_ADMISSION_MODE_KEY = "OF_ADMISSION_MODE", OF_DEFAULT_RETENTION_MS = 6048e5, OF_MAX_RETENTION_MS = 2592e6, OF_DEFAULT_QUEUE_DEPTH_LIMIT = 1e4, OF_WAKE_RETRY_MS = 1e3, OF_WAKE_ABANDON_MS = 6e4;
 function ofConcurrencyLimit(value) {
   let n = Number(value);
   return Number.isSafeInteger(n) && n > 0 ? n : 4500;
+}
+function ofQueuedAdmission(value) {
+  return value === "queue";
+}
+function ofQueueDepthLimit(value) {
+  let n = Number(value);
+  return Number.isSafeInteger(n) && n > 0 ? Math.min(n, 1e5) : OF_DEFAULT_QUEUE_DEPTH_LIMIT;
 }
 function ofRetentionMs(value) {
   let n = typeof value == "number" ? value : Number(value);
@@ -3684,30 +3693,214 @@ async function buildWorkflowSubscriptionEvent(storage, log, instanceId, params) 
 }
 var Coordinator = class extends DurableObject {
   constructor(ctx, env) {
-    super(ctx, env), this.limit = ofConcurrencyLimit(env.WORKFLOW_CONCURRENCY_LIMIT), ctx.blockConcurrencyWhile(async () => {
-      ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS _of_wf_active(
-        id TEXT PRIMARY KEY,
-        acquired_at INTEGER NOT NULL
-      ) WITHOUT ROWID`);
+    super(ctx, env), this.limit = ofConcurrencyLimit(env.WORKFLOW_CONCURRENCY_LIMIT), this.queueDepthLimit = ofQueueDepthLimit(env.WORKFLOW_QUEUE_DEPTH_LIMIT), this.queuedAdmission = ofQueuedAdmission(env.WORKFLOW_ADMISSION_MODE), ctx.blockConcurrencyWhile(async () => {
+      ctx.storage.transactionSync(() => {
+        ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS _of_wf_active(
+          id TEXT PRIMARY KEY,
+          acquired_at INTEGER NOT NULL
+        ) WITHOUT ROWID`);
+        ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS _of_wf_instances(
+          id TEXT PRIMARY KEY,
+          state TEXT NOT NULL CHECK (state IN ('active', 'waiting', 'queued')),
+          queue_seq INTEGER NOT NULL,
+          wake_pending INTEGER NOT NULL DEFAULT 0,
+          updated_at INTEGER NOT NULL
+        ) WITHOUT ROWID`);
+        ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS _of_wf_instances_state_queue ON _of_wf_instances(state, queue_seq)");
+        ctx.storage.sql.exec(`INSERT OR IGNORE INTO _of_wf_instances(id, state, queue_seq, wake_pending, updated_at)
+          SELECT id, 'active', acquired_at, 0, acquired_at FROM _of_wf_active`);
+        ctx.storage.sql.exec("DELETE FROM _of_wf_active WHERE id NOT IN (SELECT id FROM _of_wf_instances WHERE state='active')");
+        ctx.storage.sql.exec(`INSERT OR IGNORE INTO _of_wf_active(id, acquired_at)
+          SELECT id, updated_at FROM _of_wf_instances WHERE state='active'`);
+      });
+      if (this.#wakePendingCountSync() > 0)
+        await ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+      await this.#promoteQueued();
     });
   }
-  acquire(id) {
-    return this.ctx.storage.transactionSync(() => {
+  #rowSync(id) {
+    return this.ctx.storage.sql.exec(
+      "SELECT id, state, queue_seq AS queueSeq, wake_pending AS wakePending, updated_at AS updatedAt FROM _of_wf_instances WHERE id=?",
+      id
+    ).toArray()[0];
+  }
+  #countStateSync(state) {
+    return Number(this.ctx.storage.sql.exec(
+      "SELECT COUNT(*) AS n FROM _of_wf_instances WHERE state=?",
+      state
+    ).toArray()[0].n);
+  }
+  #wakePendingCountSync() {
+    return Number(this.ctx.storage.sql.exec(
+      "SELECT COUNT(*) AS n FROM _of_wf_instances WHERE state='active' AND wake_pending=1"
+    ).toArray()[0].n);
+  }
+  #nextQueueSeqSync() {
+    return Number(this.ctx.storage.sql.exec(
+      "SELECT COALESCE(MAX(queue_seq), 0) + 1 AS n FROM _of_wf_instances"
+    ).toArray()[0].n);
+  }
+  #setActiveMirrorSync(id, active, now) {
+    active ? this.ctx.storage.sql.exec(
+      "INSERT OR IGNORE INTO _of_wf_active(id, acquired_at) VALUES(?, ?)",
+      id,
+      now
+    ) : this.ctx.storage.sql.exec("DELETE FROM _of_wf_active WHERE id=?", id);
+  }
+  #insertSync(id, state, wakePending, now) {
+    this.ctx.storage.sql.exec(
+      "INSERT INTO _of_wf_instances(id, state, queue_seq, wake_pending, updated_at) VALUES(?, ?, ?, ?, ?)",
+      id,
+      state,
+      this.#nextQueueSeqSync(),
+      wakePending,
+      now
+    ), this.#setActiveMirrorSync(id, state === "active", now);
+  }
+  async acquire(id) {
+    let outcome = this.ctx.storage.transactionSync(() => {
+      let now = Date.now(), existing = this.#rowSync(id);
+      if (existing !== void 0)
+        return { admission: existing.state, duplicate: !0 };
+      if (!this.queuedAdmission) {
+        if (this.#countStateSync("active") >= this.limit)
+          return { admission: "full", duplicate: !1 };
+        return this.#insertSync(id, "active", 0, now), { admission: "active", duplicate: !1 };
+      }
+      let activeCount = this.#countStateSync("active"), queuedCount = this.#countStateSync("queued");
+      if (activeCount < this.limit && queuedCount === 0)
+        return this.#insertSync(id, "active", 1, now), { admission: "active", duplicate: !1, promote: !1 };
+      if (queuedCount >= this.queueDepthLimit)
+        return { admission: "full", duplicate: !1, promote: !1 };
+      return this.#insertSync(id, "queued", 0, now), { admission: "queued", duplicate: !1, promote: activeCount < this.limit };
+    });
+    if (outcome.admission === "active" && this.queuedAdmission)
+      await this.#syncWakeAlarm();
+    if (outcome.promote) {
+      await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+      this.ctx.waitUntil(this.#promoteQueued().catch((error) => {
+        console.error("of: workflow queued admission promotion failed", error);
+      }));
+    }
+    return outcome;
+  }
+  async #syncWakeAlarm() {
+    this.#wakePendingCountSync() > 0 ? await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS) : await this.ctx.storage.deleteAlarm();
+  }
+  async admitted(id) {
+    this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec(
-        "INSERT OR IGNORE INTO _of_wf_active(id, acquired_at) VALUES(?, ?)",
-        id,
-        Date.now()
+        "UPDATE _of_wf_instances SET wake_pending=0 WHERE id=? AND state='active'",
+        id
       );
-      let count = this.ctx.storage.sql.exec(
-        "SELECT COUNT(*) AS n FROM _of_wf_active"
-      ).toArray()[0].n;
-      if (count <= this.limit)
-        return true;
-      return this.ctx.storage.sql.exec("DELETE FROM _of_wf_active WHERE id=?", id), false;
-    });
+    }), await this.#syncWakeAlarm();
   }
-  release(id) {
-    this.ctx.storage.sql.exec("DELETE FROM _of_wf_active WHERE id=?", id);
+  state(id) {
+    return this.#rowSync(id)?.state ?? "missing";
+  }
+  async reacquire(id) {
+    let outcome = this.ctx.storage.transactionSync(() => {
+      let row = this.#rowSync(id);
+      if (row === void 0)
+        return { state: "missing", promote: !1 };
+      if (row.state === "active")
+        return { state: "active", promote: !1 };
+      if (row.state === "queued")
+        return { state: "queued", promote: !1 };
+      let now = Date.now();
+      if (this.#countStateSync("active") < this.limit && this.#countStateSync("queued") === 0)
+        return this.ctx.storage.sql.exec(
+          "UPDATE _of_wf_instances SET state='active', wake_pending=0, updated_at=? WHERE id=?",
+          now,
+          id
+        ), this.#setActiveMirrorSync(id, !0, now), { state: "active", promote: !1 };
+      return this.ctx.storage.sql.exec(
+        "UPDATE _of_wf_instances SET state='queued', queue_seq=?, wake_pending=0, updated_at=? WHERE id=?",
+        this.#nextQueueSeqSync(),
+        now,
+        id
+      ), this.#setActiveMirrorSync(id, !1, now), { state: "queued", promote: this.#countStateSync("active") < this.limit };
+    });
+    if (outcome.promote) {
+      await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+      this.ctx.waitUntil(this.#promoteQueued().catch((error) => {
+        console.error("of: workflow queued admission promotion failed", error);
+      }));
+    }
+    return outcome.state;
+  }
+  async releaseForWait(id) {
+    if (this.queuedAdmission)
+      await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+    let released = this.ctx.storage.transactionSync(() => {
+      let row = this.#rowSync(id);
+      let now = Date.now();
+      return row?.state === "active" ? (this.ctx.storage.sql.exec(
+        "UPDATE _of_wf_instances SET state='waiting', wake_pending=0, updated_at=? WHERE id=?",
+        now,
+        id
+      ), this.#setActiveMirrorSync(id, !1, now), !0) : !1;
+    });
+    released && await this.#promoteQueued();
+  }
+  async release(id) {
+    if (this.queuedAdmission)
+      await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+    let removed = this.ctx.storage.transactionSync(() => {
+      this.ctx.storage.sql.exec("DELETE FROM _of_wf_active WHERE id=?", id);
+      let row = this.#rowSync(id);
+      return row === void 0 ? !1 : (this.ctx.storage.sql.exec(
+        "DELETE FROM _of_wf_instances WHERE id=?",
+        id
+      ), !0);
+    });
+    removed && await this.#promoteQueued();
+  }
+  async #wakeEngine(id) {
+    if (this.env.ENGINE === void 0)
+      return "error";
+    try {
+      return await this.env.ENGINE.get(this.env.ENGINE.idFromName(id)).admit() === !1 ? "missing" : "ok";
+    } catch (error) {
+      return console.error("of: workflow admission wake failed", error), "error";
+    }
+  }
+  async #promoteQueued() {
+    for (; ; ) {
+      let id = this.ctx.storage.transactionSync(() => {
+        if (this.#countStateSync("active") >= this.limit)
+          return;
+        let row = this.ctx.storage.sql.exec(
+          "SELECT id FROM _of_wf_instances WHERE state='queued' ORDER BY queue_seq ASC, updated_at ASC, id ASC LIMIT 1"
+        ).toArray()[0];
+        if (row === void 0)
+          return;
+        let now = Date.now();
+        return this.ctx.storage.sql.exec(
+          "UPDATE _of_wf_instances SET state='active', wake_pending=1, updated_at=? WHERE id=?",
+          now,
+          row.id
+        ), this.#setActiveMirrorSync(row.id, !0, now), row.id;
+      });
+      if (id === void 0)
+        break;
+      await this.#wakeEngine(id);
+    }
+    await this.#syncWakeAlarm();
+  }
+  async alarm() {
+    let rows = this.ctx.storage.transactionSync(() => [
+      ...this.ctx.storage.sql.exec(
+        "SELECT id, updated_at AS updatedAt FROM _of_wf_instances WHERE state='active' AND wake_pending=1 ORDER BY updated_at ASC"
+      )
+    ]), now = Date.now();
+    for (let row of rows)
+      if (await this.#wakeEngine(row.id) === "missing" && now - Number(row.updatedAt) >= OF_WAKE_ABANDON_MS) {
+        this.ctx.storage.transactionSync(() => {
+          this.ctx.storage.sql.exec("DELETE FROM _of_wf_instances WHERE id=?", row.id), this.ctx.storage.sql.exec("DELETE FROM _of_wf_active WHERE id=?", row.id);
+        });
+      }
+    await this.#promoteQueued();
   }
 };
 var Engine = class extends DurableObject {
@@ -3998,7 +4191,25 @@ var Engine = class extends DurableObject {
   }
   // OF live activity: pending durable waits yield Waiting only when no step
   // is executing. State writes use the engine transaction, never the scraper.
+  // In queued-admission mode the same suspension boundary also yields the
+  // coordinator slot; the wait may finish at any time, but user code does
+  // not resume until the instance reacquires a slot.
   ofPendingWaits = 0;
+  ofAdmissionVersion = 0;
+  ofAdmissionWaiters = /* @__PURE__ */ new Set();
+  ofAdmissionMode;
+  async ofLoadAdmissionMode() {
+    if (this.ofAdmissionMode !== void 0)
+      return;
+    let mode = await this.ctx.storage.get(OF_ADMISSION_MODE_KEY);
+    this.ofAdmissionMode = mode === "queue" || mode === "reject" ? mode : "reject";
+  }
+  ofUsesQueuedAdmission() {
+    return this.ofAdmissionMode === "queue" && this.env.COORDINATOR !== void 0;
+  }
+  ofCoordinator() {
+    return this.env.COORDINATOR.get(this.env.COORDINATOR.idFromName("workflow"));
+  }
   async ofRefreshActivityStatus() {
     await this.ctx.storage.transaction(async () => {
       const status = await this.ctx.storage.get(ENGINE_STATUS_KEY);
@@ -4007,11 +4218,78 @@ var Engine = class extends DurableObject {
       if (next !== status) await this.setStatus(this.accountId, this.instanceId, next);
     });
   }
-  async ofAwait(run) {
+  async ofMaybeReleaseConcurrency() {
+    if (!this.ofUsesQueuedAdmission() || this.instanceId === void 0 || this.ofPendingWaits === 0 || this.timeoutHandler?.isRunningStep())
+      return;
+    for (let attempt = 0; attempt < 3; attempt++)
+      try {
+        await this.ofCoordinator().releaseForWait(this.instanceId);
+        return;
+      } catch (error) {
+        if (attempt === 2) {
+          console.error("of: workflow concurrency wait release failed", error);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+  }
+  ofNotifyAdmission() {
+    this.ofAdmissionVersion++;
+    for (let waiter of this.ofAdmissionWaiters)
+      waiter();
+    this.ofAdmissionWaiters.clear();
+  }
+  async ofWaitForAdmissionSignal(version) {
+    if (this.ofAdmissionVersion !== version)
+      return;
+    await new Promise((resolve) => {
+      let done = !1, timer, finish = () => {
+        done || (done = !0, clearTimeout(timer), this.ofAdmissionWaiters.delete(finish), resolve());
+      };
+      this.ofAdmissionWaiters.add(finish), timer = setTimeout(finish, 5e3);
+    });
+  }
+  async ofWaitForConcurrencyAdmission(instanceId) {
+    if (!this.ofUsesQueuedAdmission() || instanceId === void 0)
+      return;
+    let coordinator = this.ofCoordinator();
+    for (; ; ) {
+      let version = this.ofAdmissionVersion, state;
+      try {
+        state = await coordinator.reacquire(instanceId);
+      } catch (error) {
+        console.error("of: workflow concurrency reacquire failed", error);
+      }
+      if (state === "active")
+        return;
+      if (state === "missing")
+        throw new Error(ABORT_REASONS.USER_TERMINATE);
+      if (this.ofAdmissionVersion !== version)
+        continue;
+      await this.ofWaitForAdmissionSignal(version);
+    }
+  }
+  async ofAwait(run, releaseDuringWait = !0) {
     this.ofPendingWaits++;
+    let manageConcurrency = releaseDuringWait && this.ofUsesQueuedAdmission() && this.instanceId !== void 0;
     try {
       await this.ofRefreshActivityStatus();
-      return await run();
+      if (manageConcurrency)
+        await this.ofMaybeReleaseConcurrency();
+      let outcome;
+      try {
+        outcome = { value: await run() };
+      } catch (error) {
+        outcome = { error };
+      }
+      if (manageConcurrency && !("error" in outcome && isAbortError(outcome.error))) {
+        let status = await this.getStatus();
+        if (![2, 3, 4, 5, 6].includes(status))
+          await this.ofWaitForConcurrencyAdmission(this.instanceId);
+      }
+      if ("error" in outcome)
+        throw outcome.error;
+      return outcome.value;
     } finally {
       this.ofPendingWaits--;
       await this.ofRefreshActivityStatus();
@@ -4054,20 +4332,54 @@ var Engine = class extends DurableObject {
   }
   async releaseConcurrency(instanceId) {
     if (!instanceId || this.env.COORDINATOR === void 0)
+      return !1;
+    try {
+      return await this.ofCoordinator().release(instanceId), !0;
+    } catch (error) {
+      return console.error("of: workflow concurrency release failed", error), !1;
+    }
+  }
+  async ofRestoreRetentionAlarm() {
+    let retentionAt = await this.ctx.storage.get(OF_RETENTION_AT);
+    if (typeof retentionAt != "number") {
+      await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    if (Date.now() >= retentionAt) {
+      await this.ctx.storage.deleteAll(), await this.ctx.storage.deleteAlarm();
+      return;
+    }
+    await this.ctx.storage.setAlarm(retentionAt);
+  }
+  async releaseTerminalConcurrency(instanceId) {
+    if (!instanceId)
+      return;
+    if (this.env.COORDINATOR === void 0) {
+      await this.ctx.storage.delete(OF_CONCURRENCY_RELEASE_PENDING), await this.ofRestoreRetentionAlarm();
+      return;
+    }
+    if (await this.releaseConcurrency(instanceId))
+      await this.ctx.storage.delete(OF_CONCURRENCY_RELEASE_PENDING), await this.ofRestoreRetentionAlarm();
+  }
+  async ofAcknowledgeAdmission(instanceId) {
+    if (!this.ofUsesQueuedAdmission() || !instanceId)
       return;
     try {
-      await this.env.COORDINATOR.get(this.env.COORDINATOR.idFromName("workflow")).release(instanceId);
+      await this.ofCoordinator().admitted(instanceId);
     } catch (error) {
-      console.error("of: workflow concurrency release failed", error);
+      console.error("of: workflow admission acknowledgement failed", error);
     }
   }
   async setStatus(accountId, instanceId, status) {
-    let previousStatus = await this.ctx.storage.get(ENGINE_STATUS_KEY);
-    if (await this.ctx.storage.put(ENGINE_STATUS_KEY, status), previousStatus !== status) {
-      if (status === 3 || status === 4 || status === 5) {
-        let retentionAt = Date.now() + Math.max(0, status === 3 ? this.retentionErrorMs : this.retentionSuccessMs);
-        await this.ctx.storage.put(OF_RETENTION_AT, retentionAt), await this.ctx.storage.setAlarm(retentionAt);
-      } else if (status === 0 || status === 1)
+    await this.ofLoadAdmissionMode();
+    let previousStatus = await this.ctx.storage.get(ENGINE_STATUS_KEY), statusWrite = { [ENGINE_STATUS_KEY]: status }, retentionAt;
+    if (previousStatus !== status && (status === 3 || status === 4 || status === 5)) {
+      retentionAt = Date.now() + Math.max(0, status === 3 ? this.retentionErrorMs : this.retentionSuccessMs), statusWrite[OF_RETENTION_AT] = retentionAt, this.env.COORDINATOR !== void 0 && (statusWrite[OF_CONCURRENCY_RELEASE_PENDING] = instanceId);
+    }
+    if (await this.ctx.storage.put(statusWrite), previousStatus !== status) {
+      if (status === 3 || status === 4 || status === 5)
+        await this.ctx.storage.setAlarm(this.env.COORDINATOR !== void 0 ? Date.now() + OF_WAKE_RETRY_MS : retentionAt);
+      else if (status === 0 || status === 1)
         await this.ctx.storage.delete(OF_RETENTION_AT);
       switch (status) {
         case 0 /* Queued */: {
@@ -4396,7 +4708,7 @@ ${i}`] = events[i];
       metadata.accountId,
       metadata.instance.id,
       4 /* Terminated */
-    ), await this.abort(ABORT_REASONS.USER_TERMINATE);
+    ), await this.releaseTerminalConcurrency(metadata.instance.id), await this.abort(ABORT_REASONS.USER_TERMINATE);
   }
   /** Deletes all instance state and aborts its current execution. */
   async deleteInstance() {
@@ -4406,7 +4718,8 @@ ${i}`] = events[i];
         "Instance does not exist",
         "instance.not_found"
       );
-    await this.releaseConcurrency(metadata.instance.id);
+    if (this.env.COORDINATOR !== void 0 && !await this.releaseConcurrency(metadata.instance.id))
+      throw createWorkflowError("Workflow concurrency release failed", "workflow.concurrency_release");
     if (await this.ctx.storage.deleteAll(), this.env.MINIFLARE_LOOPBACK !== void 0 && this.env.WORKFLOW_NAME !== void 0)
       try {
         let response = await this.env.MINIFLARE_LOOPBACK.fetch(
@@ -4542,10 +4855,20 @@ ${i}`] = events[i];
    * simultaneous actor-load resume cannot double-start the run.
    */
   async alarm() {
+    let releasePending = await this.ctx.storage.get(OF_CONCURRENCY_RELEASE_PENDING);
+    if (releasePending !== void 0) {
+      await this.releaseTerminalConcurrency(String(releasePending));
+      if (await this.ctx.storage.get(OF_CONCURRENCY_RELEASE_PENDING) !== void 0)
+        await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+      return;
+    }
     let retentionAt = await this.ctx.storage.get(OF_RETENTION_AT);
     if (typeof retentionAt == "number" && Date.now() >= retentionAt) {
       let metadata = await this.ctx.storage.get(INSTANCE_METADATA);
-      metadata !== void 0 && await this.releaseConcurrency(metadata.instance.id);
+      if (metadata !== void 0 && this.env.COORDINATOR !== void 0 && !await this.releaseConcurrency(metadata.instance.id)) {
+        await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+        return;
+      }
       await this.ctx.storage.deleteAll(), await this.ctx.storage.deleteAlarm();
       return;
     }
@@ -4580,6 +4903,13 @@ ${i}`] = events[i];
       return;
     return this.#resumeFromStoragePromise ??= (async () => {
       try {
+        let releasePending = await this.ctx.storage.get(OF_CONCURRENCY_RELEASE_PENDING);
+        if (releasePending !== void 0) {
+          await this.releaseTerminalConcurrency(String(releasePending));
+          if (await this.ctx.storage.get(OF_CONCURRENCY_RELEASE_PENDING) !== void 0)
+            await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+          return;
+        }
         let metadata = await this.ctx.storage.get(INSTANCE_METADATA);
         if (metadata === void 0)
           return;
@@ -4602,6 +4932,52 @@ ${i}`] = events[i];
         this.#resumeFromStoragePromise = null;
       }
     })();
+  }
+  async prepare(accountId, workflow, version, instance, event, retention) {
+    if (retention !== void 0)
+      await this.ctx.storage.put(OF_RETENTION_POLICY, retention);
+    if (await this.ctx.storage.get(INSTANCE_METADATA) !== void 0) {
+      this.ctx.storage.sql.exec(
+        "SELECT id FROM states WHERE event = ? LIMIT 1",
+        0 /* WORKFLOW_QUEUED */
+      ).toArray()[0] === void 0 && this.writeLog(0 /* WORKFLOW_QUEUED */, null, null, {
+        params: event.payload,
+        versionId: version.id,
+        trigger: {
+          source: 0 /* API */
+        }
+      });
+      if (await this.ctx.storage.get(ENGINE_STATUS_KEY) === void 0)
+        await this.setStatus(accountId, instance.id, 0 /* Queued */);
+      return;
+    }
+    let instanceMetadata = {
+      accountId,
+      workflow,
+      version,
+      instance,
+      event
+    };
+    await this.ctx.storage.put(
+      OF_ADMISSION_MODE_KEY,
+      ofQueuedAdmission(this.env?.WORKFLOW_ADMISSION_MODE) ? "queue" : "reject"
+    ), await this.ctx.storage.put(INSTANCE_METADATA, instanceMetadata), this.writeLog(0 /* WORKFLOW_QUEUED */, null, null, {
+      params: event.payload,
+      versionId: version.id,
+      trigger: {
+        source: 0 /* API */
+      }
+    }), await this.setStatus(accountId, instance.id, 0 /* Queued */);
+  }
+  async admit() {
+    this.ofNotifyAdmission();
+    if (this.isRunning && this.instanceId !== void 0)
+      this.ctx.waitUntil(this.ofAcknowledgeAdmission(this.instanceId));
+    else
+      this.ctx.waitUntil(this.#resumeFromStorageIfNeeded().catch((e) => {
+        console.error("of: workflow admission resume failed", e);
+      }));
+    return await this.ctx.storage.get(INSTANCE_METADATA) !== void 0;
   }
   async init(accountId, workflow, version, instance, event, retention) {
     // OF W2 P0-0: coalescing single-flight. A caller arriving while a
@@ -4646,9 +5022,16 @@ ${i}`] = events[i];
       3 /* Errored */,
       // TODO (WOR-85): Remove this once upgrade story is done
       4 /* Terminated */,
-      5 /* Complete */,
-      2 /* Paused */
-    ].includes(status))
+      5 /* Complete */
+    ].includes(status)) {
+      if (this.env.COORDINATOR !== void 0) {
+        await this.ctx.storage.put(OF_CONCURRENCY_RELEASE_PENDING, instance.id);
+        await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+        await this.releaseTerminalConcurrency(instance.id);
+      }
+      return;
+    }
+    if (status === 2 /* Paused */)
       return;
     if (status === 6 /* WaitingForPause */) {
       await this.ctx.storage.put(PAUSE_DATETIME2, /* @__PURE__ */ new Date()), await this.setStatus(accountId, instance.id, 2 /* Paused */);
@@ -4662,14 +5045,24 @@ ${i}`] = events[i];
         instance,
         event
       };
-      await this.ctx.storage.put(INSTANCE_METADATA, instanceMetadata), this.writeLog(0 /* WORKFLOW_QUEUED */, null, null, {
+      await this.ctx.storage.put(
+      OF_ADMISSION_MODE_KEY,
+      ofQueuedAdmission(this.env?.WORKFLOW_ADMISSION_MODE) ? "queue" : "reject"
+    ), await this.ctx.storage.put(INSTANCE_METADATA, instanceMetadata), this.writeLog(0 /* WORKFLOW_QUEUED */, null, null, {
         params: event.payload,
         versionId: version.id,
         trigger: {
           source: 0 /* API */
         }
-      }), this.writeLog(1 /* WORKFLOW_START */, null, null, {});
+      });
     }
+    await this.ofLoadAdmissionMode();
+    if (this.ofUsesQueuedAdmission())
+      await this.ofWaitForConcurrencyAdmission(instance.id);
+    this.ctx.storage.sql.exec(
+      "SELECT id FROM states WHERE event = ? LIMIT 1",
+      1 /* WORKFLOW_START */
+    ).toArray()[0] === void 0 && this.writeLog(1 /* WORKFLOW_START */, null, null, {});
     await this.restoreEventMap();
     let stubStep = new Context(this, this.ctx), workflowRunningHandler = async () => {
       await this.ctx.storage.transaction(async () => {
@@ -4685,7 +5078,7 @@ ${i}`] = events[i];
     // deleted inside the claim, so this is a no-op there.)
     if (await this.ctx.storage.get(RESTART_PENDING_KEY) !== void 0)
       return;
-    this.isRunning = !0, await workflowRunningHandler();
+    this.isRunning = !0, await workflowRunningHandler(), this.ctx.waitUntil(this.ofAcknowledgeAdmission(instance.id));
     try {
       let result = await this.env.USER_WORKFLOW.run(
         event,
@@ -4697,7 +5090,7 @@ ${i}`] = events[i];
         result
       }), await this.ctx.storage.transaction(async () => {
         await this.setStatus(accountId, instance.id, 5 /* Complete */);
-      }), await this.releaseConcurrency(instance.id), clearRollbackRegistry(this.rollbackRegistry), this.isRunning = !1;
+      }), await this.releaseTerminalConcurrency(instance.id), clearRollbackRegistry(this.rollbackRegistry), this.isRunning = !1;
     } catch (err) {
       if (isAbortError(err)) {
         this.isRunning = !1;
@@ -4719,7 +5112,7 @@ ${i}`] = events[i];
           );
           this.writeLog(3 /* WORKFLOW_FAILURE */, null, null, {
             error: fatalError
-          }), await this.setStatus(accountId, instance.id, 3 /* Errored */), await this.releaseConcurrency(instance.id), await this.abort(ABORT_REASONS.NON_RETRYABLE_ERROR), this.isRunning = !1;
+          }), await this.setStatus(accountId, instance.id, 3 /* Errored */), await this.releaseTerminalConcurrency(instance.id), await this.abort(ABORT_REASONS.NON_RETRYABLE_ERROR), this.isRunning = !1;
           return;
         }
         error = {
@@ -4735,7 +5128,7 @@ ${i}`] = events[i];
         error
       }), await this.ctx.storage.transaction(async () => {
         await this.setStatus(accountId, instance.id, 3 /* Errored */);
-      }), await this.releaseConcurrency(instance.id), this.isRunning = !1;
+      }), await this.releaseTerminalConcurrency(instance.id), this.isRunning = !1;
     }
     return {
       id: instance.id
@@ -4835,9 +5228,12 @@ var WorkflowBinding = class extends WorkerEntrypoint {
       throw new WorkflowError("Workflow instance has invalid id");
     await waitForPersistedInstanceDelete(this.env, id);
     let instanceRetention = ofInstanceRetention(retention);
-    let coordinator = this.env.COORDINATOR.get(this.env.COORDINATOR.idFromName("workflow"));
-    if (!await coordinator.acquire(id))
+    let coordinator = this.env.COORDINATOR.get(this.env.COORDINATOR.idFromName("workflow")), admission = await coordinator.acquire(id);
+    if (admission.admission === "full") {
+      if (ofQueuedAdmission(this.env.WORKFLOW_ADMISSION_MODE))
+        throw createWorkflowError("Workflow admission queue is full", "workflow.queue_full");
       throw createWorkflowError("Workflow concurrency limit reached", "workflow.concurrency_limit");
+    }
     let stubId = this.env.ENGINE.idFromName(id), stub = this.env.ENGINE.get(stubId), introspectionSession = workflowIntrospectionSessions.get(
       this.env.WORKFLOW_NAME
     );
@@ -4847,36 +5243,32 @@ var WorkflowBinding = class extends WorkerEntrypoint {
       for (let operation of introspectionSession.operations)
         await applyWorkflowIntrospectionOperation(modifier, operation);
     }
-    let now = (/* @__PURE__ */ new Date()).toISOString(), initPromise = stub.init(
-      0,
-      // accountId: number,
-      {},
-      // workflow: DatabaseWorkflow,
-      {},
-      // version: DatabaseVersion,
-      {
-        id,
-        created_on: now,
-        modified_on: now,
-        workflow_id: "",
-        version_id: "",
-        status: 0,
-        // InstanceStatus.Queued
-        started_on: now,
-        ended_on: null
-      },
-      {
-        timestamp: /* @__PURE__ */ new Date(),
-        payload: params,
-        instanceId: id,
-        workflowName: this.env.WORKFLOW_NAME
-      },
-      instanceRetention
-    ).then((val) => {
+    let now = (/* @__PURE__ */ new Date()).toISOString(), instance = {
+      id,
+      created_on: now,
+      modified_on: now,
+      workflow_id: "",
+      version_id: "",
+      status: 0,
+      // InstanceStatus.Queued
+      started_on: now,
+      ended_on: null
+    }, event = {
+      timestamp: /* @__PURE__ */ new Date(),
+      payload: params,
+      instanceId: id,
+      workflowName: this.env.WORKFLOW_NAME
+    }, initPromise = (async () => {
+      await stub.prepare(0, {}, {}, instance, event, instanceRetention);
+      if (admission.admission === "active")
+        return await stub.init(0, {}, {}, instance, event);
+    })().then((val) => {
       val !== void 0 && val[Symbol.dispose]();
     }).catch(() => {
-      coordinator.release(id).catch(() => {
-      });
+      if (!admission.duplicate) {
+        coordinator.release(id).catch(() => {
+        });
+      }
     });
     return this.ctx.waitUntil(initPromise), {
       id

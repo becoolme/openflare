@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "55452bc351ea73bc174a598332a9a6d4e70ae6aceaf346d5b08b776cabdb3606",
+  "sourceSha256": "7c1ccf4bfc6f117ff732d2df4835c669e614061fbe20e5f49a6650a02ca21179",
   "structs": [
     {
       "name": "AiBinding",
@@ -3170,6 +3170,21 @@
           }
         },
         {
+          "name": "traffic_split",
+          "wireName": "trafficSplit",
+          "type": "Vec<TrafficSplitDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
           "name": "network_id",
           "wireName": "networkId",
           "type": "Option<String>",
@@ -3390,6 +3405,36 @@
             "denyUnknownFields": false,
             "tag": null
           }
+        },
+        {
+          "name": "admission_mode",
+          "wireName": "admissionMode",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "queue_depth_limit",
+          "wireName": "queueDepthLimit",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
         }
       ]
     }
@@ -3410,6 +3455,7 @@
           "Vec::is_empty",
           "Option::is_none",
           "Option::is_none",
+          "Vec::is_empty",
           "Option::is_none",
           "is_false",
           "Option::is_none",
@@ -3580,6 +3626,7 @@
         "PreviewRoutes",
         "PreviewSideEffects",
         "PreviewSecretBinding",
+        "TrafficSplit",
         "StandaloneContainer",
         "NetworkScope",
         "ContainerServiceTarget"
@@ -3630,6 +3677,8 @@
         "renames": [],
         "defaults": true,
         "skipSerializingIf": [
+          "Option::is_none",
+          "Option::is_none",
           "Option::is_none",
           "Option::is_none",
           "Option::is_none",

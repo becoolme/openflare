@@ -51,6 +51,7 @@ pub mod backoff;
 pub mod bundle_http;
 pub mod cache;
 pub mod cdn_cgi;
+pub mod cgroup;
 pub mod config;
 pub mod container_provision;
 pub mod container_registry;
@@ -101,6 +102,7 @@ pub mod wc_entry;
 pub mod wc_shared;
 pub mod wf_delete;
 pub mod wfops;
+mod worker_classes;
 
 pub use endpoint::WorkerEndpoint;
 pub use launch::{LaunchedWorkerd, ProcessWorkerdLauncher, WorkerdLauncher};

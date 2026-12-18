@@ -22,9 +22,9 @@ pub const WRAPPED_BINDING_JS: &[u8] =
     include_bytes!("../system-workers/workflows/wrapped-binding.worker.js");
 
 /// W3-r4: OF-forked wrapped binding — create()/createBatch() confirm
-/// engine durability (bounded get()+status() poll: any non-"queued"
-/// status is a committed ENGINE_STATUS_KEY ⇒ INSTANCE_METADATA
-/// committed) before resolving, and throw a typed
+/// engine durability (bounded get()+status() poll: the engine prepares
+/// INSTANCE_METADATA before init, so even a legitimately queued status is
+/// durable) before resolving, and throw a typed
 /// `instance.create_unconfirmed` error on timeout instead of handing
 /// out phantom ids. Emitted INSTEAD of `WRAPPED_BINDING_JS`; the
 /// vendored file stays byte-identical for the SHA256SUMS drift check.
@@ -39,6 +39,52 @@ pub const WRAPPED_BINDING_MODULE: &str = "workflows:local-wrapped-binding";
 
 /// Engine module name inside the engine service worker's `modules`.
 pub const ENGINE_MODULE_NAME: &str = "workflows.mjs";
+
+pub(crate) fn wrapped_admission_inner(mode: Option<&str>) -> &'static str {
+    if mode == Some("queue") {
+        ",\n            (name = \"admissionMode\", json = \"\\\"queue\\\"\")"
+    } else {
+        ""
+    }
+}
+
+pub(crate) fn engine_env_overrides(
+    wf: &snapshot_protocol::compute_desired::WorkflowDesired,
+) -> String {
+    let mut out = String::new();
+    if let Some(steps) = wf.limits_steps {
+        out.push_str(&format!(
+            "        (name = \"STEP_LIMIT\", json = \"{steps}\"),\n"
+        ));
+    }
+    if let Some(ms) = wf.success_retention_ms {
+        out.push_str(&format!(
+            "        (name = \"WORKFLOW_SUCCESS_RETENTION_MS\", text = \"{ms}\"),\n"
+        ));
+    }
+    if let Some(ms) = wf.error_retention_ms {
+        out.push_str(&format!(
+            "        (name = \"WORKFLOW_ERROR_RETENTION_MS\", text = \"{ms}\"),\n"
+        ));
+    }
+    if let Some(limit) = wf.concurrency_limit {
+        out.push_str(&format!(
+            "        (name = \"WORKFLOW_CONCURRENCY_LIMIT\", text = \"{limit}\"),\n"
+        ));
+    }
+    if let Some(mode) = &wf.admission_mode {
+        out.push_str(&format!(
+            "        (name = \"WORKFLOW_ADMISSION_MODE\", text = {}),\n",
+            crate::escape::capnp_text(mode),
+        ));
+    }
+    if let Some(limit) = wf.queue_depth_limit {
+        out.push_str(&format!(
+            "        (name = \"WORKFLOW_QUEUE_DEPTH_LIMIT\", text = \"{limit}\"),\n"
+        ));
+    }
+    out
+}
 
 /// Raw bytes of `zod.worker.js` — miniflare `dist/src/workers/shared/`
 /// bundle (zod 4.4.3, MIT). The engine imports it as `miniflare:zod`

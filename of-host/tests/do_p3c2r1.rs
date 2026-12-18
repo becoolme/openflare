@@ -285,10 +285,7 @@ fn failed_migrate_writer_timeout_rolls_back_fence() {
             move || froze2.store(true, Ordering::SeqCst),
         )
         .expect_err("live writer must time out");
-    assert!(matches!(
-        err,
-        of_host::do_migration::MigError::Timeout(_)
-    ));
+    assert!(matches!(err, of_host::do_migration::MigError::Timeout(_)));
     assert!(
         froze.load(Ordering::SeqCst),
         "freeze_notify must run after the fence CAS, before the failed wait"
@@ -302,7 +299,10 @@ fn failed_migrate_writer_timeout_rolls_back_fence() {
     assert_eq!(rec.holder, "cell-src");
     assert!(rec.reserved_for.is_none());
     assert_eq!(src.acquire(&sc).unwrap().epoch.0, l1.epoch.0 + 1);
-    assert!(dst.acquire(&sc).is_err(), "source owns the rolled-back class");
+    assert!(
+        dst.acquire(&sc).is_err(),
+        "source owns the rolled-back class"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -335,9 +335,10 @@ fn failed_migrate_snapshot_store_error_rolls_back_fence() {
             move || {
                 if !injected {
                     injected = true;
-                    mem2.inject_put_failures(vec![
-                        of_objstore::StoreError::unavailable(false, "injected put failure"),
-                    ]);
+                    mem2.inject_put_failures(vec![of_objstore::StoreError::unavailable(
+                        false,
+                        "injected put failure",
+                    )]);
                 }
                 false
             },
@@ -386,10 +387,7 @@ fn failed_migrate_rollback_failure_preserves_original_error() {
                     mem2.inject_put_failures(
                         (0..64)
                             .map(|_| {
-                                of_objstore::StoreError::unavailable(
-                                    false,
-                                    "injected put failure",
-                                )
+                                of_objstore::StoreError::unavailable(false, "injected put failure")
                             })
                             .collect(),
                     );
@@ -468,7 +466,10 @@ fn failed_migrate_does_not_touch_foreign_takeover() {
     assert_eq!(rec.holder, "cell-dst");
     assert!(rec.reserved_for.is_none());
     assert_eq!(dst.acquire(&sc).unwrap().epoch.0, l1.epoch.0 + 1);
-    assert!(src.acquire(&sc).is_err(), "foreign holder must not be stolen from");
+    assert!(
+        src.acquire(&sc).is_err(),
+        "foreign holder must not be stolen from"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -492,7 +493,9 @@ fn guarded_reservation_release_only_clears_named_target() {
     let m = mig(&store, &src, &tmp);
     let fenced = m.fence(&sc, "cell-dst").unwrap();
     // Wrong target: nothing cleared, reservation still blocks source.
-    assert!(!src.release_reservation_for(&sc, fenced, "cell-src").unwrap());
+    assert!(!src
+        .release_reservation_for(&sc, fenced, "cell-src")
+        .unwrap());
     assert!(matches!(
         src.acquire(&sc),
         Err(PlacementError::Reserved { .. })
@@ -502,8 +505,12 @@ fn guarded_reservation_release_only_clears_named_target() {
         .release_reservation_for(&sc, fenced + 9, "cell-dst")
         .unwrap());
     // Named target at the fenced epoch: cleared exactly once.
-    assert!(src.release_reservation_for(&sc, fenced, "cell-dst").unwrap());
-    assert!(!src.release_reservation_for(&sc, fenced, "cell-dst").unwrap());
+    assert!(src
+        .release_reservation_for(&sc, fenced, "cell-dst")
+        .unwrap());
+    assert!(!src
+        .release_reservation_for(&sc, fenced, "cell-dst")
+        .unwrap());
     let l = src.acquire(&sc).unwrap();
     assert_eq!(l.epoch.0, fenced + 1);
     let _ = std::fs::remove_dir_all(&tmp);

@@ -3138,21 +3138,22 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                     &request.op_id,
                 );
                 let registry_auth = match spec.image_credential_ref.as_deref() {
-                    Some(credential) => match self.inputs.registry_auth(
-                        &request.tenant,
-                        credential,
-                        &spec.image,
-                    ) {
-                        Ok(auth) => Some(auth),
-                        Err(error) => {
-                            return Self::backup_failed(
-                                dir,
-                                id,
-                                volume_backup::E_ARCHIVE,
-                                format!("registry credential: {error}"),
-                            )
+                    Some(credential) => {
+                        match self
+                            .inputs
+                            .registry_auth(&request.tenant, credential, &spec.image)
+                        {
+                            Ok(auth) => Some(auth),
+                            Err(error) => {
+                                return Self::backup_failed(
+                                    dir,
+                                    id,
+                                    volume_backup::E_ARCHIVE,
+                                    format!("registry credential: {error}"),
+                                )
+                            }
                         }
-                    },
+                    }
                     None => None,
                 };
                 let create_body =
@@ -6540,7 +6541,9 @@ mod tests {
         assert_eq!(execs.len(), 1, "{execs:?}");
         assert_eq!(
             execs[0].1,
-            argv.iter().map(|part| (*part).to_string()).collect::<Vec<_>>(),
+            argv.iter()
+                .map(|part| (*part).to_string())
+                .collect::<Vec<_>>(),
             "postgresDump must keep its fixed argv and never invoke realpath"
         );
     }
@@ -7405,7 +7408,7 @@ mod tests {
         dir: &std::path::Path,
         op: &str,
         plaintext: Vec<u8>,
-        recipient: age::x25519::Recipient,
+        recipient: crate::standalone::volume_backup::X25519Recipient,
     ) -> (u64, String) {
         let path = dir.join(format!("{op}{}", volume_restore::SPOOL_SUFFIX));
         let (tx, rx) = tokio::sync::mpsc::channel(2);
@@ -7730,7 +7733,9 @@ mod tests {
             .map(|(_, argv)| argv.join(" "))
             .collect();
         assert!(
-            execs.iter().any(|argv| argv == "timeout 25 chown 1234:4321 /dst"),
+            execs
+                .iter()
+                .any(|argv| argv == "timeout 25 chown 1234:4321 /dst"),
             "volume root ownership was not restored: {execs:?}"
         );
         assert!(
@@ -8564,11 +8569,7 @@ mod tests {
             .state()
             .exec_exit_failures
             .push(("cp -a /src/. /dst/".into(), 1));
-        let mut first = apply_request(
-            &prepared,
-            "op_apply_first_attempt",
-            &prepare_request.sha256,
-        );
+        let mut first = apply_request(&prepared, "op_apply_first_attempt", &prepare_request.sha256);
         first.bytes = prepare_request.bytes;
         drop_restore_request(&prepared.harness, &first);
         let failed = settle_restore(
@@ -8583,14 +8584,10 @@ mod tests {
             Some(&original)
         );
         let journal: volume_restore::ApplyState = serde_json::from_slice(
-            &std::fs::read(
-                prepared
-                    .dir
-                    .join(format!(
-                        "op_apply_first_attempt{}",
-                        volume_restore::APPLY_STATE_SUFFIX
-                    )),
-            )
+            &std::fs::read(prepared.dir.join(format!(
+                "op_apply_first_attempt{}",
+                volume_restore::APPLY_STATE_SUFFIX
+            )))
             .unwrap(),
         )
         .unwrap();
@@ -8599,13 +8596,12 @@ mod tests {
             "rolled-back journal must not stay in swap status"
         );
 
-        prepared
-            .harness
-            .docker
-            .state()
-            .exec_exit_failures
-            .clear();
-        let mut retry = apply_request(&prepared, "op_apply_second_attempt", &prepare_request.sha256);
+        prepared.harness.docker.state().exec_exit_failures.clear();
+        let mut retry = apply_request(
+            &prepared,
+            "op_apply_second_attempt",
+            &prepare_request.sha256,
+        );
         retry.bytes = prepare_request.bytes;
         let retry_pre = volume_restore::pre_restore_volume_name(&retry);
         drop_restore_request(&prepared.harness, &retry);
@@ -8616,7 +8612,10 @@ mod tests {
         )
         .await;
         assert_eq!(applied.status, "DONE", "{applied:?}");
-        assert_eq!(applied.pre_restore_volume.as_deref(), Some(retry_pre.as_str()));
+        assert_eq!(
+            applied.pre_restore_volume.as_deref(),
+            Some(retry_pre.as_str())
+        );
         let state = prepared.harness.docker.state();
         assert_eq!(state.volume_data.get(&target), Some(&prepared.stage_tar));
         assert_eq!(

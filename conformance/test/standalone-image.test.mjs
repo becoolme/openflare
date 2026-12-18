@@ -38,8 +38,8 @@ function stage(name) {
 test("builder stage compiles the of-bundler helper", () => {
   const body = stage("builder");
   // of-bundler's lock is the higher toolchain floor (rolldown/oxc need
-  // 1.97); one toolchain builds both trees, so the pin must satisfy it.
-  assert.match(dockerfile, /^ARG RUST_IMAGE=rust:1\.97\.0-bookworm@sha256:[0-9a-f]{64}$/m);
+  // 1.98); one toolchain builds both trees, so the pin must satisfy it.
+  assert.match(dockerfile, /^ARG RUST_IMAGE=rust:1\.100\.1-bookworm@sha256:[0-9a-f]{64}$/m);
   assert.match(body, /--manifest-path of-bundler\/Cargo\.toml/);
   assert.match(body, /of-bundler\/target\/release\/of-bundler \/out\/of-bundler/);
   assert.match(

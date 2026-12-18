@@ -30,8 +30,10 @@ pub mod error;
 pub mod fence;
 #[cfg(test)]
 mod golden_fixture;
+mod names;
 pub mod preview_token;
 mod strict;
+pub mod traffic_split;
 
 pub use envelope::{
     compute_envelope_digest, sign, verify, ExpectedScope, RevisionGuard, SignParams,

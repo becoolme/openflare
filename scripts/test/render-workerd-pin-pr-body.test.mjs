@@ -1,5 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { renderBody } from "../render-workerd-pin-pr-body.mjs";
 
@@ -72,4 +77,67 @@ test("rejects a lock without an upstream pin", () => {
   const bad = lock();
   delete bad.upstream;
   assert.throws(() => renderBody({ ...BASE, lock: bad }), /upstream commit\/version/);
+});
+
+const COMPAT = {
+  newlyStable: ["new_flag"],
+  graduated: ["graduated_flag"],
+  demoted: [],
+  retired: ["retired_flag"],
+};
+
+test("lists the compat-surface change of the re-vendor", () => {
+  const body = renderBody({ ...BASE, lock: lock(), compat: COMPAT });
+  assert.match(body, /### Compatibility surface/);
+  assert.match(body, /- Newly stable: `new_flag`/);
+  assert.match(body, /- Graduated from experimental: `graduated_flag`/);
+  assert.match(body, /- Moved to experimental: _none_/);
+  assert.match(body, /- Retired: `retired_flag`/);
+  // The section names the commit the table was fetched at, before the checklist.
+  const start = body.indexOf("### Compatibility surface");
+  assert.ok(start >= 0 && start < body.indexOf("### Verification"));
+  assert.match(body.slice(start, body.indexOf("### Verification")), /`7545be644952`/);
+});
+
+test("says so when the compat table changed no tenant-visible flags", () => {
+  const body = renderBody({
+    ...BASE,
+    lock: lock(),
+    compat: { newlyStable: [], graduated: [], demoted: [], retired: [] },
+  });
+  assert.match(body, /adds no tenant-visible flag change/);
+});
+
+test("omits the compat section when no report is given", () => {
+  assert.doesNotMatch(renderBody({ ...BASE, lock: lock() }), /### Compatibility surface/);
+});
+
+test("rejects a malformed compat report", () => {
+  assert.throws(
+    () => renderBody({ ...BASE, lock: lock(), compat: { newlyStable: "new_flag" } }),
+    /compat\.newlyStable/,
+  );
+});
+
+test("reads the compat report from --compat", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "of-pin-body-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const lockPath = join(dir, "workerd.lock");
+  const compatPath = join(dir, "compat-diff.json");
+  writeFileSync(lockPath, JSON.stringify(lock()));
+  writeFileSync(compatPath, JSON.stringify(COMPAT));
+  const script = fileURLToPath(new URL("../render-workerd-pin-pr-body.mjs", import.meta.url));
+  const result = spawnSync(process.execPath, [
+    script,
+    "--lock",
+    lockPath,
+    "--tag",
+    BASE.tag,
+    "--previous",
+    BASE.previousVersion,
+    "--compat",
+    compatPath,
+  ]);
+  assert.equal(result.status, 0, result.stderr?.toString());
+  assert.match(result.stdout.toString(), /- Retired: `retired_flag`/);
 });

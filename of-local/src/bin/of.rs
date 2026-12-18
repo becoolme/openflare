@@ -7,28 +7,37 @@
 //! serializes against a running serve). Secret values come from stdin
 //! only — never argv (shell history / ps).
 
-use of_local::cli::args::{arg, num_flag, positional, positional_with_bare};
+use of_local::cli::args::{arg, is_bare_flag, num_flag, positional, positional_with_bare};
 use of_local::cli::durable_objects::cmd_durable_objects_plane;
 use of_local::cli::hyperdrive::cmd_hyperdrive;
 use of_local::cli::k2::cmd_k2;
-use of_local::cli::output::print_json;
+use of_local::cli::output::{json_mode, print_error_json, print_json};
 use of_local::cli::pg::cmd_pg;
 use of_local::cli::plane::{
-    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context, plane_unreachable_message,
-    plane_worker_base, plane_worker_name, resource_list, selected_plane_profile, wait_plane_op,
-    INVALID_CREDENTIAL_HINT,
+    cell_op_wait_ms, load_plane_config, plane_config_path, plane_context,
+    plane_unreachable_message, plane_worker_base, plane_worker_name, resource_list,
+    selected_plane_profile, wait_plane_op, INVALID_CREDENTIAL_HINT,
 };
 use of_local::cli::secrets_store::cmd_secrets_store;
 use of_local::cli::vectorize::cmd_vectorize;
 use of_local::cli::wfop::cmd_wfop_plane;
 use of_local::cli::worker_lifecycle::{cmd_rollback_plane, cmd_versions_plane};
 use of_local::cli::workflows::cmd_workflows_plane;
+use of_local::deploy_drift::{deploy_vars, warn_worker_shape_drift};
 use of_local::hidden_input::prompt_hidden_line;
 use of_local::terminal_text::sanitize_terminal_text;
 use of_local::{InitParams, LocalError, OfLocal};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+#[path = "of/strict_args.rs"]
+mod strict_args;
+
+#[cfg(test)]
+#[path = "of/usage_tests.rs"]
+mod usage_tests;
+use strict_args::{edit_distance, has_option, normalize_cli_args, validate_strict_args};
 
 // Dev-only opt-out for the of-sql fs-persistence durability guard
 // (persistence.allowSameDeviceDurability). Passed by the
@@ -48,49 +57,53 @@ USAGE:
   of queues ack <name|id> --file <json|-> [--wait-ms <n>] [--profile <name>]
   of init --root <dir> --cell <id> --tenant <id> [--mode capnp|stub]
            [--facade-dist <dir>] [--workerd <path>] [--ingress-listen <addr>]
+           [--control-listen <addr>] [--metrics-listen <addr>] [--provider-metrics-listen <addr>]
+           [--of-sql-addr <url>] [--of-sql-listen <addr>] [--of-sql-metrics-listen <addr>]
            [--enable-containers --container-egress-interceptor-image <ref@sha256:...>]
-           [--dev-allow-same-device-durability]
+           [--dev-allow-same-device-durability] [--reconfigure]
   of serve --root <dir> [--supervise] [--of-host-bin <p>] [--of-provider-bin <p>]
            [--of-sql-bin <p>] [--mgmt-tcp-listen <addr> --mgmt-tcp-token-file <p>]
-  of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs] [--verbose]
+  of dev [<worker_dir>] [--env <name>] [--listen <addr>] [--no-watch] [--no-color] [--no-logs] [--verbose|-v]
            [--workerd <p>] [--stub] [--allow-unpinned-workerd]
            [--of-host-bin <p>] [--of-provider-bin <p>] [--of-sql-bin <p>]
            [--facade-dist <dir>] [--var K:V]... [--test [--root <dir>]]
-  of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] [<worker_dir>]
+  of deploy --root <dir> [--env <name>] [--secrets-file <f|->] [--var K:V]… [--name <n>] [--tag <t>] [--preview] [--config-sandbox node|worker] [--dry-run] [--yes] [--strict] [<worker_dir>]
   of deploy --url <http://host:port> --token-file <p> [same options] [<worker_dir>]
   of deploy [--profile <name>] [--site <plane-api>] [--token-file <p>]
-           [--cell <id>] [--team <id>] [--json] [same options] [<worker_dir>]   (control plane)
+           [--cell <id>] [--team <id>] [--json] [--yes] [--strict] [same options] [<worker_dir>]   (control plane)
   of login [--site|--url <http://127.0.0.1:8787|https://plane>] [--profile <name>]
            [--token-file <p>] [--cell <id>] [--team <id>]      (token file, stdin, or paste)
   of login --browser --console-url <https://console> [--url <plane api>] [...]
            (approve in the browser, like `wrangler login`; admin only; OF_CONSOLE_URL works too;
             the plane API defaults to the console origin unless --url or OF_PLANE_URL is set)
   of logout [--profile <name>]
-  of profiles
-  of whoami [--profile <name>]
+  of profiles [--json]
+  of whoami [--profile <name>] [--json]
   of delete [--profile <name> | --root <dir>] --worker <name>  (control plane or standalone root)
-  of kv namespace list [--profile <name>]
+  of kv namespace list [--profile <name>] [--json]
   of kv namespace create <title> [--profile <name>]
   of kv namespace delete <title|namespace-id> [--profile <name>]
-  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>] [--profile <name>]
-  of kv key get|delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
+  of kv key list (--namespace-id <id> | --namespace <title|id>) [--prefix <p>] [--cursor <c>] [--limit <n>] [--wait-ms <n>] [--profile <name>] [--json]
+  of kv key get <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>] [--json]
+  of kv key delete <key> (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
   of kv key put <key> [value] (--namespace-id <id> | --namespace <title|id>) [--path <f|->]
                                   [--expiration <unix-s>] [--expiration-ttl|--ttl <s>] [--metadata <json>]
                                   [--wait-ms <n>] [--profile <name>]
   of kv bulk put|delete [json-file|-] (--namespace-id <id> | --namespace <title|id>) [--wait-ms <n>] [--profile <name>]
-  of r2 bucket list|create <name> [--profile <name>]
+  of r2 bucket list [--profile <name>] [--json]
+  of r2 bucket create <name> [--profile <name>]
   of r2 bucket delete <name> [--wait-ms <n>] [--profile <name>]
-  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>] [--profile <name>]
-  of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
-  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>] [--profile <name>]
+  of r2 object list --bucket <name> [--prefix <p>] [--cursor <c>] [--limit <n>] [--delimiter <d>] [--wait-ms <n>] [--profile <name>] [--json]
+  of r2 object head (<key> --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>] [--json]
+  of r2 object get (<key> --bucket <name>|<bucket>/<key>) [--output <f|->|--file <f|->|--pipe] [--wait-ms <n>] [--profile <name>] [--json]
   of r2 object put (<key> --bucket <name>|<bucket>/<key>) [body] [--file <f|->|--pipe]
                                    [--content-type <type>] [--metadata <json>] [--wait-ms <n>] [--profile <name>]
   of r2 object delete (<key> [key...] --bucket <name>|<bucket>/<key>) [--wait-ms <n>] [--profile <name>]
-  of d1 list [--profile <name>]
+  of d1 list [--profile <name>] [--json]
   of d1 create <name> [--profile <name>]
   of d1 delete <name|database-id> [--wait-ms <n>] [--profile <name>]
   of d1 query|execute (<name|database-id> | --database-id <id>) [--sql <sql>|--command <sql>|--file <f|->] [--params <json-array>] [--wait-ms <n>] [--profile <name>]
-  of d1 migrations list|status (<name|database-id> | --database-id <id>) [--profile <name>]
+  of d1 migrations list|status (<name|database-id> | --database-id <id>) [--profile <name>] [--json]
   of d1 migrations apply (<name|database-id> | --database-id <id>)
                               [--file <json|->] [--migration <name=path>]... [--config <wrangler-file>] [--env <name>]
                               [--wait-ms <n>] [--profile <name>]
@@ -99,56 +112,56 @@ USAGE:
                [--generation <gen-hex.sqlite>] [--writer-addr <url>] [--reason <text>]
                [--wait-ms <n>] [--profile <name>]
   of d1 time-travel (<name|database-id> | --database-id <id>) (--at <unix-ms> | --timestamp <unix-s|rfc3339> | --bookmark <bm>) [--dry-run] [--wait-ms <n>] [--profile <name>]
-  of d1 promotions|stats (<name|database-id> | --database-id <id>) [--profile <name>]
-  of d1 info (<name|database-id> | --database-id <id>) [--profile <name>]   (metadata + live stats)
+  of d1 promotions|stats (<name|database-id> | --database-id <id>) [--profile <name>] [--json]
+  of d1 info (<name|database-id> | --database-id <id>) [--profile <name>] [--json]   (metadata + live stats)
   of d1 export (<name|database-id> | --database-id <id>) [--mode full|schema|data] [--table <t>]... [--output <path|->] [--wait-ms <n>] [--profile <name>]
   of d1 import (<name|database-id> | --database-id <id>) --file <path|-> [--format sql|csv] [--table <t>] [--null-value <s>|--null-empty] [--wait-ms <n>] [--profile <name>]
-  of queues list [--profile <name>]
+  of queues list [--profile <name>] [--json]
   of queues create <name> [--delivery-delay-seconds|--delivery-delay-secs <n>] [--profile <name>]
   of queues delete <name|queue-id> [--wait-ms <n>] [--profile <name>]
   of queues update <name|queue-id> (--delivery-delay-seconds|--delivery-delay-secs) <n> [--profile <name>]
   of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>] [--wait-ms <n>] [--profile <name>]
-  of queues stats <name|queue-id> [--profile <name>]
-  of flagship list [--profile <name>]
-  of flagship get <app-id> [--profile <name>]
+  of queues stats <name|queue-id> [--profile <name>] [--json]
+  of flagship list [--profile <name>] [--json]
+  of flagship get <app-id> [--profile <name>] [--json]
   of flagship put <app-id> <config-file|-> [--profile <name>]
   of flagship delete <app-id> [--profile <name>]
   of flagship publish [--profile <name>]
-  of vectorize list [--profile <name>]
+  of vectorize list [--profile <name>] [--json]
   of vectorize create <name> --dimensions <n> --metric cosine|euclidean|dot-product [--profile <name>]
   of vectorize delete <name|index-id> [--wait-ms <n>] [--profile <name>]
-  of hyperdrive list [--profile <name>]
+  of hyperdrive list [--profile <name>] [--json]
   of hyperdrive create <name> --origin <url> --user <user> [--no-caching] [--profile <name>]
-  of hyperdrive get <name|id> [--profile <name>]
+  of hyperdrive get <name|id> [--profile <name>] [--json]
   of hyperdrive delete <name|id> [--profile <name>]
   of hyperdrive credential <name|id> --user <user> [--profile <name>]
-  of pg list [--profile <name>]
+  of pg list [--profile <name>] [--json]
   of pg create <name> --endpoint <url> --tenant-slug <slug> [--read-only] [--profile <name>]
-  of pg get <name|id> [--profile <name>]
+  of pg get <name|id> [--profile <name>] [--json]
   of pg update <name|id> [--endpoint <url>] [--tenant-slug <slug>] [--read-only|--read-write] [--profile <name>]
   of pg delete <name|id> [--profile <name>]
   of pg credential <name|id> [--profile <name>]
-  of k2 list [--profile <name>]
+  of k2 list [--profile <name>] [--json]
   of k2 create <stream> [--profile <name>]
-  of k2 get <name|stream-id> [--profile <name>]
+  of k2 get <name|stream-id> [--profile <name>] [--json]
   of k2 delete <name|stream-id> [--wait-ms <n>] [--profile <name>]
   of k2 subscribe <stream> <name> [--start-at earliest|latest] [--wait-ms <n>] [--profile <name>]
-  of k2 subscriptions <stream> [--wait-ms <n>] [--profile <name>]
+  of k2 subscriptions <stream> [--wait-ms <n>] [--profile <name>] [--json]
   of k2 unsubscribe <stream> <subscription-id> [--wait-ms <n>] [--profile <name>]
   of k2 consume <stream> <subscription-id> --worker <id> [--max-records <n>] [--wait-ms <n>] [--profile <name>]
   of k2 ack <stream> <subscription-id> <batch-id> [--worker <id>] [--wait-ms <n>] [--profile <name>]
   of k2 nack <stream> <subscription-id> <batch-id> [--worker <id>] [--wait-ms <n>] [--profile <name>]
   of k2 extend <stream> <subscription-id> <batch-id> --worker <id> [--wait-ms <n>] [--profile <name>]
-  of k2 config <stream> [--wait-ms <n>] [--profile <name>]
+  of k2 config <stream> [--wait-ms <n>] [--profile <name>] [--json]
   of k2 configure <stream> --retention-seconds <n> [--wait-ms <n>] [--profile <name>]
-  of secrets-store list [--profile <name>]
+  of secrets-store list [--profile <name>] [--json]
   of secrets-store put <store-id> <secret-name> [--profile <name>]
   of secrets-store delete <store-id> <secret-name> [--profile <name>]
   of secrets-store publish [--profile <name>]
-  of containers list [--profile <name>]
-  of containers info <name> [--profile <name>]
-  of containers templates [--profile <name>]
-  of containers build-env list <name> [--profile <name>]
+  of containers list [--profile <name>] [--json]
+  of containers info <name> [--profile <name>] [--json]
+  of containers templates [--profile <name>] [--json]
+  of containers build-env list <name> [--profile <name>] [--json]
   of containers build-env set <name> KEY=VALUE [--profile <name>]
   of containers build-env set <name> KEY --secret [--profile <name>]   (secret value on stdin)
   of containers build-env delete <name> KEY [--profile <name>]
@@ -160,15 +173,15 @@ USAGE:
   of containers delete <name> [--purge-volumes] [--profile <name>]
   of containers restart <name> [--profile <name>]
   of containers rollback <name> --deployment <id> [--profile <name>]
-  of containers deployments <name> [--profile <name>]
-  of containers logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>]
-  of containers builds <name> [--limit <n>] [--profile <name>]
+  of containers deployments <name> [--profile <name>] [--json]
+  of containers logs <name> [--limit <n>] [--level <lvl>] [--q <text>] [--profile <name>] [--json]
+  of containers builds <name> [--limit <n>] [--profile <name>] [--json]
   of containers builds logs <name> <build-id> [--follow] [--profile <name>]
-  of containers source show <name> [--profile <name>]
+  of containers source show <name> [--profile <name>] [--json]
   of containers source connect <name> --installation <id> --repo <owner/name> --branch <b>
            [--root <dir>] [--dockerfile <path>] [--target <t>] [--build-arg K=V]... [--profile <name>]
   of containers source disconnect <name> [--profile <name>]
-  of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>]
+  of analytics query <dataset> [--sql <sql>|--file <f|->] [--wait-ms <n>] [--profile <name>] [--json]
   of check [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build [--env <name>] [--var K:V]… [--tag <t>] [--config-sandbox node|worker] [--json] [<worker_dir>]
   of build --format openflare-artifact --output <dir> [--env <name>] [--var K:V]… [--tag <t>]
@@ -185,52 +198,53 @@ USAGE:
   of rollback [--profile <p>] --worker <name> <version_id>   (control plane)
   of hostnames add --root <dir> <worker> <hostname>
   of hostnames rm  --root <dir> <worker> <hostname>
-  of hostnames ls  --root <dir> <worker>
-  of hostnames add|rm|ls [--profile <p>] --worker <name> [hostname]   (control plane)
+  of hostnames ls  --root <dir> <worker> [--json]
+  of hostnames add|rm [--profile <p>] --worker <name> [hostname]   (control plane)
+  of hostnames ls [--profile <p>] --worker <name> [--json]   (control plane)
   of secret put --root <dir> <secret_ref>        (standalone; value on stdin)
   of secret rm  --root <dir> <secret_ref>
-  of secret ls  --root <dir>
+  of secret ls  --root <dir> [--json]
   of secret put [--profile <p>] --worker <name> <KEY>   (control plane; value on stdin)
   of secret bulk [--profile <p>] --worker <name> [file|-] [--format json|dotenv]
                                 (file or stdin: {\"KEY\":\"value\"} — null deletes — or dotenv)
   of secret rm  [--profile <p>] --worker <name> <KEY>
-  of secret ls  [--profile <p>] --worker <name>
-  of status  --root <dir>
-  of status [--profile <name>] --worker <name>                 (control plane)
-  of versions --root <dir> <worker>
-  of versions list --root <dir> <worker>
-  of versions list [--profile <p>] --worker <name>           (control plane)
+  of secret ls  [--profile <p>] --worker <name> [--json]
+  of status  --root <dir> [--json]
+  of status [--profile <name>] --worker <name> [--json]                 (control plane)
+  of versions --root <dir> <worker> [--json]
+  of versions list --root <dir> <worker> [--json]
+  of versions list [--profile <p>] --worker <name> [--json]           (control plane)
   of versions prune --root <dir> [<worker>] [--dry-run] [--max-age-days <n>] [--max-count <n>]
   of versions retention --root <dir> [--auto|--no-auto] [--max-age-days <n>] [--max-count <n>]
   of versions share --root <dir> [--worker <name|workerId>] [--ttl-seconds <n>] <version_id>
   of renew   --root <dir>
-  of key     --root <dir>                        (print trusted public key)
-  of health  --root <dir>                        (mgmt /healthz → exit code)
-  of probe   --url <http://host:port/path> | --file <path>
+  of key     --root <dir> [--json]                        (print trusted public key)
+  of health  --root <dir> [--json]                        (mgmt /healthz → exit code)
+  of probe   --url <http://host:port/path> | --file <path> | --dir-sockets <dir> [--json]
   of do-snapshot --root <dir> --worker <name> --class <uniqueKey> --tenant <id>
   of do-migrate  --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --target-epoch <n>
   of do-failover-fence --root <dir> --worker <name> --class <uniqueKey> --tenant <id> --expect-epoch <n> --reserved-for <holderId>
-  of worker-id --root <dir> <name|workerId>      (print workerId, one line)
-  of do-key    --root <dir> <name|workerId> <className>  (print class uniqueKey)
-  of workflows --root <dir> <name|workerId>      (print declared workflows JSON)
-  of workflows list --worker <name> [--profile <name>]
+  of worker-id --root <dir> <name|workerId> [--json]      (print workerId, one line)
+  of do-key    --root <dir> <name|workerId> <className> [--json]  (print class uniqueKey)
+  of workflows --root <dir> <name|workerId> [--json]      (print declared workflows JSON)
+  of workflows list --worker <name> [--profile <name>] [--json]
   of workflows upsert <workflow> --worker <name> --class-name <class> --binding <env>
-                   [--limits-steps <n>] [--script-name <worker>] [--profile <name>]
+                   [--limits-steps <n>] [--script-name <worker>] [--admission-mode reject|queue] [--queue-depth-limit <n>] [--profile <name>]
   of workflows delete <workflow> --worker <name> [--profile <name>]
-  of workflows stats <workflow> --worker <name> [--profile <name>]
-  of workflows instances <workflow> [--profile <name>]
-  of durable-objects list --worker <name> [--profile <name>]
+  of workflows stats <workflow> --worker <name> [--profile <name>] [--json]
+  of workflows instances <workflow> [--profile <name>] [--json]
+  of durable-objects list --worker <name> [--profile <name>] [--json]
   of durable-objects transfer --worker <name> --from-script <worker> --from <class> --to <class> [--profile <name>]
   of durable-objects rename --worker <name> --from <class> --to <class> [--profile <name>]
   of durable-objects delete --worker <name> --class <class> [--profile <name>]
-  of durable-objects stats <class> [--profile <name>]
-  of durable-objects instances <class> [--profile <name>]
+  of durable-objects stats <class> [--profile <name>] [--json]
+  of durable-objects instances <class> [--profile <name>] [--json]
   of wfop --root <dir> --worker <name|id> --workflow <name> --op <create|get|action|delete|sendEvent>
             [--instance <id>] [--action <pause|resume|restart|terminate>]
             [--params <json>] [--event-type <t>] [--payload <json>] [--tenant <id>]
   of wfop [--profile <p>] --worker <name> --workflow <name> --op <create|get|action|delete|sendEvent>  (control plane)
   of metrics --root <dir>                        (Prometheus text off the mgmt socket)
-  of queue-metrics --root <dir> (--queue-id <26 chars> | --queue-name <name> [--tenant <id>])
+  of queue-metrics --root <dir> (--queue-id <26 chars> | --queue-name <name> [--tenant <id>]) [--json]
 ";
 
 /// `of` / `of --help`: the everyday commands only. The full reference
@@ -285,13 +299,16 @@ async fn main() -> ExitCode {
         )
         .init();
     let update = of_local::update_check::start(option_env!("OF_RELEASE_TAG"), &args);
+    let json_errors = json_mode(&args);
     let code = match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!(
-                "of: {}",
-                of_local::terminal_text::sanitize_terminal_text(&e)
-            );
+            let message = of_local::terminal_text::sanitize_terminal_text(&e);
+            if json_errors {
+                print_error_json(&message);
+            } else {
+                eprintln!("of: {message}");
+            }
             ExitCode::FAILURE
         }
     };
@@ -370,6 +387,8 @@ async fn run(args: Vec<String>) -> Result<(), String> {
     if matches!(args.get(1).map(String::as_str), Some("--help" | "-h")) {
         return print_command_help(cmd);
     }
+    validate_subcommand_tokens(&args)?;
+    validate_strict_args(&args)?;
     confirm_destructive(&args)?;
     match cmd {
         "--version" | "-V" | "version" => {
@@ -588,7 +607,11 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .ok_or("worker name or workerId required")?
                 .clone();
             let wid = direct(&root, |l| l.resolve_worker_id(&q))?;
-            println!("{wid}");
+            if json_mode(&args[1..]) {
+                print_json(&serde_json::json!({"workerId": wid}));
+            } else {
+                println!("{wid}");
+            }
             Ok(())
         }
         "do-key" => {
@@ -600,7 +623,11 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .clone();
             let class = pos.get(1).ok_or("DO class name required")?.clone();
             let key = direct(&root, |l| l.do_class_key(&worker, &class))?;
-            println!("{key}");
+            if json_mode(&args[1..]) {
+                print_json(&serde_json::json!({"uniqueKey": key}));
+            } else {
+                println!("{key}");
+            }
             Ok(())
         }
         "workflows" => {
@@ -639,7 +666,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
         }
         "health" => {
             let root = root_of(&args[1..])?;
-            cmd_health(&root)
+            cmd_health(&root, json_mode(&args[1..]))
         }
         // T37b-r: dump the in-process dispatcher metrics (of_queue_*)
         // over the mgmt socket — e2e diag and operators read these
@@ -666,7 +693,7 @@ async fn run(args: Vec<String>) -> Result<(), String> {
                 .map_err(|e| e.to_string())?,
                 _ => return Err("require exactly one of --queue-id | --queue-name".into()),
             };
-            cmd_queue_metrics(&root, &queue_id)
+            cmd_queue_metrics(&root, &queue_id, json_mode(&args[1..]))
         }
         "probe" => cmd_probe(&args[1..]),
         "do-snapshot" => cmd_do_admin(&args[1..], "snapshot"),
@@ -717,25 +744,27 @@ fn cmd_catalog(args: &[String]) -> Result<(), String> {
 /// answers an interactive prompt. Non-TTY stdin and `--json` never imply
 /// consent. A read-only `--dry-run` of prune/time-travel stays allowed.
 fn confirm_destructive(args: &[String]) -> Result<(), String> {
-    let Some(command) = of_local::cli_catalog::destructive_command(args) else {
-        if args.iter().any(|a| a == "--yes")
+    let normalized = normalize_cli_args(args);
+    let Some(command) = of_local::cli_catalog::destructive_command(&normalized) else {
+        if has_option(args, "--yes")
             && args
                 .first()
                 .is_some_and(|cmd| usage_commands().contains(&cmd.as_str()))
+            && args.first().map(String::as_str) != Some("deploy")
         {
             return Err("--yes only applies to destructive commands".into());
         }
         return Ok(());
     };
-    if args.iter().any(|a| a == "--yes") {
+    if has_option(args, "--yes") {
         return Ok(());
     }
-    if args.iter().any(|a| a == "--dry-run")
+    if has_option(args, "--dry-run")
         && matches!(command.as_str(), "versions prune" | "d1 time-travel")
     {
         return Ok(());
     }
-    if !args.iter().any(|a| a == "--json") && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+    if !json_mode(args) && std::io::IsTerminal::is_terminal(&std::io::stdin()) {
         use std::io::Write;
         eprint!("of {command} is destructive; type 'yes' to continue: ");
         let _ = std::io::stderr().flush();
@@ -768,6 +797,193 @@ fn usage_commands() -> Vec<&'static str> {
     v.sort_unstable();
     v.dedup();
     v
+}
+
+#[derive(Default)]
+struct SubcommandNode {
+    terminal: bool,
+    children: Vec<(String, SubcommandNode)>,
+}
+
+impl SubcommandNode {
+    fn child_mut(&mut self, token: &str) -> &mut SubcommandNode {
+        let index = match self.children.iter().position(|(name, _)| name == token) {
+            Some(index) => index,
+            None => {
+                self.children
+                    .push((token.to_string(), SubcommandNode::default()));
+                self.children.len() - 1
+            }
+        };
+        &mut self.children[index].1
+    }
+
+    fn child(&self, token: &str) -> Option<&SubcommandNode> {
+        self.children
+            .iter()
+            .find(|(name, _)| name == token)
+            .map(|(_, child)| child)
+    }
+}
+
+fn subcommand_tree(family: &str) -> SubcommandNode {
+    let mut root = SubcommandNode::default();
+    for path in of_local::cli_catalog::command_paths_in_usage_order(USAGE) {
+        if path.first().map(String::as_str) != Some(family) {
+            continue;
+        }
+        let mut node = &mut root;
+        for token in path.iter().skip(1) {
+            node = node.child_mut(token);
+        }
+        node.terminal = true;
+    }
+    root
+}
+
+fn canonical_subcommand_family(cmd: &str) -> &str {
+    match cmd {
+        "ae" => "analytics",
+        "container" => "containers",
+        _ => cmd,
+    }
+}
+
+fn canonical_subcommand_token<'a>(
+    parent: &str,
+    token: &'a str,
+    node: &SubcommandNode,
+    root_mode: bool,
+) -> &'a str {
+    match (parent, token) {
+        ("kv", "namespaces") => "namespace",
+        ("r2", "buckets") => "bucket",
+        ("workflows", "create") => "upsert",
+        ("versions", "ls") if !root_mode => "list",
+        ("versions", "ls") => token,
+        (_, "ls") if node.child("list").is_some() => "list",
+        (_, "rm") if node.child("delete").is_some() => "delete",
+        _ => token,
+    }
+}
+
+fn family_option_names(
+    family: &str,
+) -> (
+    std::collections::BTreeSet<String>,
+    std::collections::BTreeSet<String>,
+) {
+    let mut value_options = std::collections::BTreeSet::new();
+    let mut bare_options = std::collections::BTreeSet::new();
+    for command in of_local::cli_catalog::parse(USAGE).commands {
+        if command.path.first().map(String::as_str) != Some(family) {
+            continue;
+        }
+        for flag in command.flags {
+            if flag.takes_value {
+                value_options.insert(flag.name);
+            } else {
+                bare_options.insert(flag.name);
+            }
+        }
+    }
+    (value_options, bare_options)
+}
+
+fn subcommand_positional_prefix(
+    args: &[String],
+    value_options: &std::collections::BTreeSet<String>,
+    bare_options: &std::collections::BTreeSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0;
+    while index < args.len() {
+        let token = &args[index];
+        if token == "--" {
+            out.extend(args[index + 1..].iter().cloned());
+            break;
+        }
+        if token.starts_with("--") {
+            let (name, inline_value) = split_resource_option(token);
+            if !inline_value && (bare_options.contains(name) || is_bare_flag(name)) {
+                index += 1;
+                continue;
+            }
+            if value_options.contains(name) {
+                if inline_value {
+                    index += 1;
+                    continue;
+                }
+                if args
+                    .get(index + 1)
+                    .is_some_and(|next| next != "--" && !next.starts_with("--"))
+                {
+                    index += 2;
+                    continue;
+                }
+            }
+            break;
+        }
+        out.push(token.clone());
+        index += 1;
+    }
+    out
+}
+
+fn token_must_be_subcommand(parent: &str, root_mode: bool, remaining: usize) -> bool {
+    match parent {
+        "versions" => !root_mode || remaining > 1,
+        "workflows" => !root_mode,
+        "containers builds" => remaining != 1,
+        _ => false,
+    }
+}
+
+fn validate_subcommand_tokens(args: &[String]) -> Result<(), String> {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return Ok(());
+    };
+    let family = canonical_subcommand_family(cmd);
+    let tree = subcommand_tree(family);
+    if tree.children.is_empty() {
+        return Ok(());
+    }
+    let root_mode = args
+        .iter()
+        .any(|token| token == "--root" || token.starts_with("--root="));
+    let (value_options, bare_options) = family_option_names(family);
+    let pos = subcommand_positional_prefix(&args[1..], &value_options, &bare_options);
+    let mut node = &tree;
+    let mut parent = family.to_string();
+    for (index, raw_token) in pos.iter().enumerate() {
+        let token = canonical_subcommand_token(&parent, raw_token, node, root_mode);
+        if let Some(child) = node.child(token) {
+            parent.push(' ');
+            parent.push_str(token);
+            node = child;
+            continue;
+        }
+        if node.children.is_empty() {
+            return Ok(());
+        }
+        let remaining = pos.len() - index;
+        if node.terminal && !token_must_be_subcommand(&parent, root_mode, remaining) {
+            return Ok(());
+        }
+        let mut valid: Vec<&str> = node
+            .children
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect();
+        if parent == "versions" && !root_mode {
+            valid.retain(|name| *name == "list");
+        }
+        if valid.is_empty() {
+            return Ok(());
+        }
+        return Err(unknown_subcommand(&parent, raw_token, &valid));
+    }
+    Ok(())
 }
 
 /// USAGE lines for one command: its `  of <cmd>` lines plus their
@@ -821,18 +1037,23 @@ fn unknown_command(cmd: &str) -> String {
     }
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    for (i, ca) in a.chars().enumerate() {
-        let mut cur = vec![i + 1];
-        for (j, cb) in b.iter().enumerate() {
-            let sub = prev[j] + usize::from(ca != *cb);
-            cur.push(sub.min(prev[j + 1] + 1).min(cur[j] + 1));
-        }
-        prev = cur;
+fn unknown_subcommand(parent: &str, token: &str, valid: &[&str]) -> String {
+    let near = valid
+        .iter()
+        .map(|candidate| (edit_distance(token, candidate), *candidate))
+        .filter(|(distance, candidate)| {
+            *distance <= 2.max(candidate.len() / 4) && *distance < candidate.len()
+        })
+        .min();
+    let alternatives = valid.join(", ");
+    match near {
+        Some((_, candidate)) => format!(
+            "unknown {parent} subcommand '{token}' \u{2014} did you mean '{candidate}'?\n    valid {parent} subcommands: {alternatives}"
+        ),
+        None => format!(
+            "unknown {parent} subcommand '{token}'\n    valid {parent} subcommands: {alternatives}"
+        ),
     }
-    prev[b.len()]
 }
 
 /// Open the root and run one library op. The writer lock inside every
@@ -868,16 +1089,16 @@ fn host_status_view(root: &Path) -> serde_json::Value {
     match std::fs::read(&host_status) {
         Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
             .map(|v| serde_json::json!({"running": true, "status": v}))
-            .unwrap_or_else(|_| {
-                serde_json::json!({"running": false, "error": "host-status.json unreadable"})
-            }),
+            .unwrap_or_else(
+                |_| serde_json::json!({"running": false, "error": "host-status.json unreadable"}),
+            ),
         Err(_) => serde_json::json!({"running": false}),
     }
 }
 
 /// `of health` — management /healthz over the unix socket; exit 0
 /// iff the control plane reports healthy. Compose healthcheck.
-fn cmd_health(root: &Path) -> Result<(), String> {
+fn cmd_health(root: &Path, json: bool) -> Result<(), String> {
     // Validate the (possibly relocated, shared-/tmp) socket base
     // BEFORE reading the management token, let alone sending it:
     // an unvalidated base may be another local user's squat with a
@@ -887,8 +1108,15 @@ fn cmd_health(root: &Path) -> Result<(), String> {
         std::fs::read(of_local::keys::mgmt_token_path(root)).map_err(|e| format!("token: {e}"))?;
     let token = String::from_utf8(token).map_err(|_| "token utf8")?;
     let (status, body) = unix_http(&sock, "GET", "/healthz", Some(&token), None)?;
-    print!("{body}");
+    if !json {
+        print!("{body}");
+    }
     if status == 200 {
+        if json {
+            let value = serde_json::from_str(&body)
+                .map_err(|e| format!("healthz returned a non-JSON body: {e}"))?;
+            print_json(&value);
+        }
         Ok(())
     } else {
         Err(format!("healthz status {status}"))
@@ -917,7 +1145,7 @@ fn cmd_metrics(root: &Path) -> Result<(), String> {
 /// via the provider's [ofSql] channel (same auth model as the
 /// dispatcher). Prints the raw JSON body — backlog split into
 /// visible/inFlight/delayed/dead for queue-stall diagnosis.
-fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
+fn cmd_queue_metrics(root: &Path, queue_id: &str, json: bool) -> Result<(), String> {
     if queue_id.len() != 26
         || !queue_id
             .bytes()
@@ -979,7 +1207,13 @@ fn cmd_queue_metrics(root: &Path, queue_id: &str) -> Result<(), String> {
             sanitize_terminal_text(&body[..body.len().min(200)])
         ));
     }
-    println!("{}", sanitize_terminal_text(body));
+    if json {
+        let value = serde_json::from_str(body)
+            .map_err(|e| format!("queue-metrics returned a non-JSON body: {e}"))?;
+        print_json(&value);
+    } else {
+        println!("{}", sanitize_terminal_text(body));
+    }
     Ok(())
 }
 
@@ -1103,8 +1337,9 @@ fn cmd_wfop(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_probe(args: &[String]) -> Result<(), String> {
-    if let Some(url) = arg(args, "--url") {
-        let url = url
+    let json = json_mode(args);
+    if let Some(raw_url) = arg(args, "--url") {
+        let url = raw_url
             .strip_prefix("http://")
             .ok_or("probe supports http:// only")?;
         let (authority, path) = url
@@ -1130,6 +1365,9 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
         if (200..300).contains(&status) {
+            if json {
+                print_json(&serde_json::json!({"url": raw_url, "status": status}));
+            }
             return Ok(());
         }
         return Err(format!("probe status {status}"));
@@ -1138,6 +1376,9 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
         let meta = std::fs::metadata(path).map_err(|e| format!("file: {e}"))?;
         if meta.len() == 0 {
             return Err("file empty".into());
+        }
+        if json {
+            print_json(&serde_json::json!({"file": path, "bytes": meta.len()}));
         }
         return Ok(());
     }
@@ -1159,6 +1400,9 @@ fn cmd_probe(args: &[String]) -> Result<(), String> {
         // any tenant yet (desired empty or reconcile broken).
         if count == 0 {
             return Err("no listener sockets".into());
+        }
+        if json {
+            print_json(&serde_json::json!({"dir": dir, "listeners": count}));
         }
         return Ok(());
     }
@@ -1749,10 +1993,11 @@ async fn cmd_logs(args: &[String]) -> Result<(), String> {
 
 /// `of check [--env <name>] [--var K:V]… [--tag <t>] <worker_dir>` —
 /// offline "can this deploy" gate: same normalization/pack/desired
-/// validation a real deploy runs, nothing written, no state needed.
-/// Exit 0 + JSON report on pass; typed error on any deploy-blocking
-/// violation. Unverifiable-offline checks (service-binding targets,
-/// secret values, cell capabilities) stay server-side.
+/// validation a real deploy runs; `of` itself writes no deployment, artifact,
+/// or OpenFlare state. An applicable project `[build] command` still runs
+/// first and may write files. Exit 0 + JSON report on pass; typed error on any
+/// deploy-blocking violation. Unverifiable-offline checks (service-binding
+/// targets, secret values, cell capabilities) stay server-side.
 fn cmd_check(args: &[String]) -> Result<(), String> {
     cmd_check_as(args, OfflineValidationMode::Check)
 }
@@ -1838,7 +2083,7 @@ fn cmd_check_as(args: &[String], mode: OfflineValidationMode) -> Result<(), Stri
     let dir = &dir;
     let overrides = DeployOverrides {
         env_name: arg(args, "--env").map(String::from),
-        vars: collect_vars(args)?,
+        vars: deploy_vars::collect_vars(args)?,
         tag: arg(args, "--tag").map(String::from),
         config_sandbox: sandbox,
         ..Default::default()
@@ -1935,7 +2180,7 @@ fn cmd_build_openflare_artifact(args: &[String]) -> Result<(), String> {
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
         env_name: arg(args, "--env").map(String::from),
-        vars: collect_vars(args)?,
+        vars: deploy_vars::collect_vars(args)?,
         tag: arg(args, "--tag").map(String::from),
         config_sandbox: sandbox,
         ..Default::default()
@@ -2192,14 +2437,29 @@ fn check_deploy_target_flag_mix(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn read_plane_token_file(path: &str) -> Result<String, String> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|e| format!("stat token file: {e}"))?;
-    let mode = meta.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        return Err(format!("token file must be mode 0600 (got {mode:03o})"));
+fn plane_token_file_error(error: of_securefs::PrivateFileError) -> String {
+    use of_securefs::PrivateFileError;
+    match error {
+        PrivateFileError::Open(e) => format!("open token file: {e}"),
+        PrivateFileError::Stat(e) => format!("stat token file: {e}"),
+        PrivateFileError::Read(e) => format!("read token file: {e}"),
+        PrivateFileError::NotRegularFile => "token file must be a regular file".into(),
+        PrivateFileError::BadMode(mode) => {
+            format!("token file must be mode 0600 (got {mode:03o})")
+        }
+        PrivateFileError::BadOwner => "token file must be owned by the effective user".into(),
+        PrivateFileError::TooLarge => "token file is too large".into(),
     }
-    let raw = std::fs::read_to_string(path).map_err(|e| format!("read token file: {e}"))?;
+}
+
+fn read_plane_token_file(path: &str) -> Result<String, String> {
+    const PLANE_TOKEN_FILE_MAX_BYTES: u64 = 4096;
+    let raw = of_securefs::read_private_file_nofollow(
+        std::path::Path::new(path),
+        PLANE_TOKEN_FILE_MAX_BYTES,
+    )
+    .map_err(plane_token_file_error)?;
+    let raw = String::from_utf8(raw).map_err(|e| format!("read token file: {e}"))?;
     let token = raw.trim().to_string();
     if token.is_empty() {
         return Err("token file is empty".into());
@@ -2424,6 +2684,27 @@ fn new_pkce_verifier_challenge() -> Result<(String, String), String> {
     Ok((verifier, challenge))
 }
 
+/// Answer the loopback client and close without a TCP reset: half-close the
+/// write side, then briefly drain unread request bytes so the peer can read
+/// the response before the socket is dropped.
+async fn close_loopback_with_response(sock: &mut tokio::net::TcpStream, response: &[u8]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let _ = sock.write_all(response).await;
+    let _ = sock.shutdown().await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+    let mut discard = [0u8; 1024];
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(remaining, sock.read(&mut discard)).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
+            Ok(Ok(_)) => continue,
+        }
+    }
+}
+
 /// Browser-login implementation with the opener seam separated so tests
 /// can drive the loopback callback without starting a desktop browser.
 async fn browser_login_with_opener<F>(
@@ -2515,14 +2796,51 @@ where
     let code = tokio::time::timeout(std::time::Duration::from_secs(approval_wait_seconds), async {
         loop {
             let (mut sock, _) = listener.accept().await.map_err(|e| e.to_string())?;
-            let mut buf = vec![0u8; 8192];
-            let n = match tokio::time::timeout(std::time::Duration::from_secs(5), sock.read(&mut buf)).await {
-                Ok(Ok(n)) => n,
-                _ => continue,
+            let bad_request = b"HTTP/1.1 400 Bad Request\r\ncontent-length: 0\r\nconnection: close\r\n\r\n";
+            let head = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                let mut buf = vec![0u8; 8192];
+                let mut filled = 0usize;
+                loop {
+                    if buf[..filled].windows(4).any(|w| w == b"\r\n\r\n") {
+                        return Ok(Some(buf[..filled].to_vec()));
+                    }
+                    if filled == buf.len() {
+                        return Ok(None);
+                    }
+                    match sock.read(&mut buf[filled..]).await {
+                        Ok(0) => return Ok(None),
+                        Ok(n) => filled += n,
+                        Err(_) => return Err(()),
+                    }
+                }
+            })
+            .await;
+            let head = match head {
+                Ok(Ok(Some(head))) => head,
+                Ok(Ok(None)) | Err(_) => {
+                    close_loopback_with_response(&mut sock, bad_request).await;
+                    continue;
+                }
+                Ok(Err(())) => continue,
             };
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let target = req.lines().next().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("");
-            let Ok(u) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else { continue };
+            let req = String::from_utf8_lossy(&head);
+            let request_line = req.split("\r\n").next().unwrap_or("");
+            let mut parts = request_line.split(' ');
+            let method = parts.next().unwrap_or("");
+            let target = parts.next().unwrap_or("");
+            let version = parts.next().unwrap_or("");
+            if parts.next().is_some()
+                || method.is_empty()
+                || !target.starts_with('/')
+                || !matches!(version, "HTTP/1.0" | "HTTP/1.1")
+            {
+                close_loopback_with_response(&mut sock, bad_request).await;
+                continue;
+            }
+            let Ok(u) = reqwest::Url::parse(&format!("http://127.0.0.1{target}")) else {
+                close_loopback_with_response(&mut sock, bad_request).await;
+                continue;
+            };
             if u.path() != "/callback" {
                 let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n").await;
                 continue;
@@ -2538,7 +2856,10 @@ where
             }
             if let Some(err) = q.get("error") {
                 let _ = sock.write_all(respond(CallbackPage::Denied).as_bytes()).await;
-                return Err(format!("login denied in browser ({err})"));
+                return Err(format!(
+                    "login denied in browser ({})",
+                    sanitize_terminal_text(err)
+                ));
             }
             if let Some(code) = q.get("code") {
                 let _ = sock.write_all(respond(CallbackPage::Approved).as_bytes()).await;
@@ -2991,8 +3312,31 @@ fn cmd_profiles(args: &[String]) -> Result<(), String> {
         return Err("of profiles takes no positional arguments".into());
     }
     let cfg = load_plane_config()?;
+    if json_mode(args) {
+        let profiles: Vec<serde_json::Value> = cfg
+            .profiles
+            .iter()
+            .map(|(name, profile)| {
+                serde_json::json!({
+                    "name": name,
+                    "url": profile.url,
+                    "cellId": profile.cell_id,
+                    "teamId": profile.team_id,
+                    "current": cfg.current_profile.as_deref() == Some(name),
+                })
+            })
+            .collect();
+        print_json(&serde_json::json!({
+            "currentProfile": cfg.current_profile,
+            "profiles": profiles,
+        }));
+        return Ok(());
+    }
     if cfg.profiles.is_empty() {
-        println!("no profiles configured; {}", of_local::plane::sign_in_hint());
+        println!(
+            "no profiles configured; {}",
+            of_local::plane::sign_in_hint()
+        );
         return Ok(());
     }
     for (name, profile) in &cfg.profiles {
@@ -4417,6 +4761,12 @@ async fn cmd_r2_object(args: &[String], pos: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    if output.as_deref() == Some("-") && json_mode(options) {
+        return Err(
+            "--json cannot be combined with raw object output (--output -, --file -, or --pipe)"
+                .into(),
+        );
+    }
     let (client, cell, _team) = plane_context(options).await?;
     let wait_ms = cell_op_wait_ms(options)?;
     match action {
@@ -6608,7 +6958,11 @@ async fn cmd_containers_build_env(args: &[String]) -> Result<(), String> {
     if !arity_ok {
         return Err("usage: of containers build-env list <name>|set <name> KEY=VALUE|set <name> KEY --secret|delete <name> KEY [--profile <name>]".into());
     }
-    let bare: &[&str] = if action == "set" { &["--secret"] } else { &[] };
+    let bare: &[&str] = match action {
+        "set" => &["--secret"],
+        "list" | "ls" => &["--json"],
+        _ => &[],
+    };
     validate_resource_option_syntax_repeatable(
         resource_option_args(args),
         &["--profile"],
@@ -6727,11 +7081,11 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
         ),
         "delete" | "rm" => (&["--profile"], &["--purge-volumes"]),
         "rollback" => (&["--profile", "--deployment"], &[]),
-        "logs" => (&["--profile", "--limit", "--level", "--q"], &[]),
+        "logs" => (&["--profile", "--limit", "--level", "--q"], &["--json"]),
         "builds" if pos.get(1).map(String::as_str) == Some("logs") => {
             (&["--profile"], &["--follow"])
         }
-        "builds" => (&["--profile", "--limit"], &[]),
+        "builds" => (&["--profile", "--limit"], &["--json"]),
         "source" if pos.get(1).map(String::as_str) == Some("connect") => (
             &[
                 "--profile",
@@ -6745,7 +7099,9 @@ async fn cmd_containers(args: &[String]) -> Result<(), String> {
             ],
             &[],
         ),
-        _ => (&["--profile"], &[]),
+        "source" if pos.get(1).map(String::as_str) == Some("show") => (&["--profile"], &["--json"]),
+        "source" if pos.get(1).map(String::as_str) == Some("disconnect") => (&["--profile"], &[]),
+        _ => (&["--profile"], &["--json"]),
     };
     validate_resource_option_syntax_repeatable(
         resource_option_args(args),
@@ -7572,12 +7928,22 @@ async fn cmd_deploy_plane_inner(
         overrides.config_sandbox,
     )
     .map_err(|e| e.to_string())?;
+    let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
+    let keep_vars = g.meta.keep_vars_enabled();
+    let vars_gate = deploy_vars::VarsGate {
+        keep_vars,
+        strict: args.iter().any(|a| a == "--strict"),
+        assume_yes: has_option(args, "--yes"),
+        interactive: !json_mode(args) && std::io::IsTerminal::is_terminal(&std::io::stdin()),
+    };
+    if meta.get("containers").and_then(|c| c.get(0)).is_some() {
+        return Err("control-plane deploy does not support worker container declarations".into());
+    }
     if dry_run {
         let s = of_local::worker_pkg::summarize(&g, overrides).map_err(|e| e.to_string())?;
         println!("{}", serde_json::to_string_pretty(&s).unwrap_or_default());
         return Ok(());
     }
-    let meta = serde_json::to_value(&g.meta).map_err(|e| e.to_string())?;
     let (config_hostnames, route_hostnames, custom_domains) =
         g.meta.control_plane_hostname_inputs();
     let hostname_plan =
@@ -7816,6 +8182,7 @@ async fn cmd_deploy_plane_inner(
     let mut worker_exists = false;
     let mut worker_has_active_version = false;
     let mut existing_hostname_rows: Vec<serde_json::Value> = Vec::new();
+    let mut vars_snapshot: Option<deploy_vars::RemoteVarsSnapshot> = None;
     match client.get(&worker_path).await {
         Ok(existing) => {
             worker_exists = true;
@@ -7905,6 +8272,14 @@ async fn cmd_deploy_plane_inner(
                     }
                 }
             }
+            warn_worker_shape_drift(&name, &existing, &meta, &env_names, &vars, &secret_uploads);
+            vars_snapshot = Some(deploy_vars::pre_deploy_vars_gate(
+                &existing,
+                &name,
+                &vars,
+                &required_secret_keys,
+                vars_gate,
+            )?);
         }
         Err(err) if err.contains("HTTP 404") => {}
         Err(err) => return Err(err),
@@ -8046,6 +8421,11 @@ async fn cmd_deploy_plane_inner(
         "activate": true,
         "publish": true,
     });
+    if let Some(warning) =
+        of_local::source_map::set_version_body_source_map(&mut body, g.source_map.as_deref())?
+    {
+        eprintln!("of: warning: {warning}");
+    }
     if let Some(tag) = overrides.tag.as_deref().filter(|tag| !tag.is_empty()) {
         body["tag"] = serde_json::json!(tag);
     }
@@ -8073,27 +8453,24 @@ async fn cmd_deploy_plane_inner(
             body["assetsBasePath"] = serde_json::json!(base_path);
         }
     }
-    // deploy-source treats an absent `vars` key as "inherit current rows".
-    // Use that safer behavior for a worker whose config declares no vars;
-    // once vars are declared the config is authoritative for the whole set.
-    if !vars.is_empty() {
-        body["vars"] = serde_json::Value::Object(vars);
-    }
+    deploy_vars::apply_body_vars(&mut body, &vars, keep_vars, vars_snapshot.as_ref());
     // The plane answers a repeat create with 409 OF_WORKER_CONFLICT, so only
     // create a worker the lookup above did not find; a redeploy goes straight
     // to deploy-source, which uploads and activates a new version.
     if !worker_exists {
-        deploy_step!(client
-            .post(
-                &format!("/api/v1/cells/{cell}/workers"),
-                serde_json::json!({
-                    "teamId": team,
-                    "name": name,
-                    "entrypoint": main_module,
-                    "compatibilityDate": body["compatibilityDate"],
-                }),
-            )
-            .await);
+        deploy_step!(
+            client
+                .post(
+                    &format!("/api/v1/cells/{cell}/workers"),
+                    serde_json::json!({
+                        "teamId": team,
+                        "name": name,
+                        "entrypoint": main_module,
+                        "compatibilityDate": body["compatibilityDate"],
+                    }),
+                )
+                .await
+        );
     }
     let mut hostnames_attached = 0usize;
     let mut hostnames_pending: Vec<&String> = hostnames_to_claim.iter().collect();
@@ -8102,12 +8479,14 @@ async fn cmd_deploy_plane_inner(
     // hostname conflict fails before the new version becomes live.
     if !worker_has_active_version {
         for hostname in hostnames_pending.drain(..) {
-            deploy_step!(client
-                .post(
-                    &format!("{worker_path}/hostnames"),
-                    serde_json::json!({"hostname": hostname}),
-                )
-                .await);
+            deploy_step!(
+                client
+                    .post(
+                        &format!("{worker_path}/hostnames"),
+                        serde_json::json!({"hostname": hostname}),
+                    )
+                    .await
+            );
             hostnames_attached += 1;
         }
     }
@@ -8134,55 +8513,70 @@ async fn cmd_deploy_plane_inner(
             objects.insert(digest.clone(), bytes);
         }
         for (digest, bytes) in objects {
-            deploy_step!(client
-                .put_bytes(
-                    &format!("/api/v1/cells/{cell}/teams/{team}/assets/objects/{digest}"),
-                    bytes,
-                    "application/octet-stream",
-                )
-                .await);
+            deploy_step!(
+                client
+                    .put_bytes(
+                        &format!("/api/v1/cells/{cell}/teams/{team}/assets/objects/{digest}"),
+                        bytes,
+                        "application/octet-stream",
+                    )
+                    .await
+            );
         }
-        deploy_step!(client
-            .put_bytes(
-                &format!(
-                    "/api/v1/cells/{cell}/teams/{team}/assets/manifests/{}",
-                    pending.manifest_digest
-                ),
-                &pending.manifest_bytes,
-                "application/json",
-            )
-            .await);
+        deploy_step!(
+            client
+                .put_bytes(
+                    &format!(
+                        "/api/v1/cells/{cell}/teams/{team}/assets/manifests/{}",
+                        pending.manifest_digest
+                    ),
+                    &pending.manifest_bytes,
+                    "application/json",
+                )
+                .await
+        );
     }
     if !secret_uploads.is_empty() {
         let secret_base = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/secrets");
         for (key, value) in &secret_uploads {
             let segment = deploy_step!(of_local::plane::id_segment(key));
-            deploy_step!(client
-                .put(
-                    &format!("{secret_base}/{segment}"),
-                    serde_json::json!({"value": value}),
-                )
-                .await);
+            deploy_step!(
+                client
+                    .put(
+                        &format!("{secret_base}/{segment}"),
+                        serde_json::json!({"value": value}),
+                    )
+                    .await
+            );
         }
     }
-    let deployed = deploy_step!(client
-        .post(
-            &format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source"),
-            body,
-        )
-        .await);
+    let deploy_path = format!("/api/v1/cells/{cell}/teams/{team}/workers/{name}/deploy-source");
+    let deployed = deploy_vars::post_deploy_source(
+        &client,
+        &deploy_path,
+        &worker_path,
+        &name,
+        body,
+        &vars,
+        &required_secret_keys,
+        vars_gate,
+    )
+    .await
+    .map_err(|error| provisioning.append_error_context(error))?;
     let urls: Vec<String> = hostname_plan
         .desired
         .iter()
         .map(|h| format!("https://{h}"))
         .collect();
     for hostname in hostnames_pending {
-        deploy_step!(client
-            .post(
-                &format!("{worker_path}/hostnames"),
-                serde_json::json!({"hostname": hostname}),
-            )
-            .await);
+        deploy_step!(
+            client
+                .post(
+                    &format!("{worker_path}/hostnames"),
+                    serde_json::json!({"hostname": hostname}),
+                )
+                .await
+        );
         hostnames_attached += 1;
     }
     if !args.iter().any(|a| a == "--json") {
@@ -8248,13 +8642,13 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     let overrides = DeployOverrides {
         name: arg(args, "--name").map(String::from),
         env_name: arg(args, "--env").map(String::from),
-        vars: collect_vars(args)?,
+        vars: deploy_vars::collect_vars(args)?,
         tag: arg(args, "--tag").map(String::from),
         is_preview: preview,
         config_sandbox: sandbox,
         ..Default::default()
     };
-    let secrets = collect_secrets(args)?;
+    let secrets = deploy_vars::collect_secrets(args)?;
     let dry_run = args.iter().any(|a| a == "--dry-run");
     if preview && !secrets.is_empty() {
         // Secret values are tenant-level, not versioned: applying them
@@ -8323,7 +8717,7 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
             flagship_apps: g.flagship_apps.clone(),
         };
         let wire = serde_json::to_vec(&body).map_err(|e| e.to_string())?;
-        let (status, text) = http_post_json(url, "/v1/deploy/upload", &token, &wire)?;
+        let (status, text) = deploy_vars::http_post_json(url, "/v1/deploy/upload", &token, &wire)?;
         if status != 200 {
             return Err(format!(
                 "deploy rejected ({status}): {}",
@@ -8387,102 +8781,6 @@ async fn cmd_deploy(args: &[String]) -> Result<(), String> {
     })?;
     println!("{}", serde_json::to_string_pretty(&r).unwrap_or_default());
     Ok(())
-}
-
-/// Repeated `--var KEY:VALUE` — non-secret vars only; values MAY
-/// contain `:` (first colon splits). Secret values must never travel
-/// argv — they come via `--secrets-file` or stdin.
-fn collect_vars(args: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let mut out = std::collections::BTreeMap::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--var" {
-            let kv = args.get(i + 1).ok_or("--var requires KEY:VALUE")?;
-            let Some((k, v)) = kv.split_once(':') else {
-                return Err("--var requires KEY:VALUE".into());
-            };
-            if k.is_empty() {
-                return Err("--var key must not be empty".into());
-            }
-            out.insert(k.to_string(), v.to_string());
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    Ok(out)
-}
-
-/// `--secrets-file <path>` (`-` = stdin), `.dev.vars` format —
-/// `KEY=VALUE` lines, `#` comments. Secret VALUES are read from the
-/// file/stream only and flow into the upload body or `put_secret`;
-/// they never appear in errors, logs, or argv.
-fn collect_secrets(args: &[String]) -> Result<std::collections::BTreeMap<String, String>, String> {
-    let Some(path) = arg(args, "--secrets-file") else {
-        return Ok(std::collections::BTreeMap::new());
-    };
-    let text = if path == "-" {
-        let mut s = String::new();
-        std::io::stdin()
-            .read_to_string(&mut s)
-            .map_err(|e| format!("read secrets stdin: {e}"))?;
-        s
-    } else {
-        std::fs::read_to_string(path).map_err(|e| format!("read secrets file: {e}"))?
-    };
-    of_local::devvars::parse(&text).map_err(|e| e.to_string())
-}
-
-/// Minimal sync HTTP POST (JSON) for the remote mgmt API — mirrors
-/// `unix_http`: bounded connect/rw timeouts, one request, one
-/// response. `http://` only — remote deployments should reach the
-/// listener over an SSH tunnel or TLS-terminating proxy.
-fn http_post_json(
-    base_url: &str,
-    path: &str,
-    token: &[u8],
-    body: &[u8],
-) -> Result<(u16, String), String> {
-    use std::io::{Read, Write};
-    let authority = base_url
-        .strip_prefix("http://")
-        .ok_or("deploy --url supports http:// only (use an SSH tunnel or TLS proxy for remote targets)")?
-        .trim_end_matches('/');
-    let authority = authority.split('/').next().unwrap_or("");
-    if authority.is_empty() {
-        return Err("--url must be http://host:port".into());
-    }
-    let sock_addr = std::net::ToSocketAddrs::to_socket_addrs(authority)
-        .map_err(|e| format!("resolve {authority}: {e}"))?
-        .next()
-        .ok_or("url resolves to nothing")?;
-    let mut stream =
-        std::net::TcpStream::connect_timeout(&sock_addr, std::time::Duration::from_secs(10))
-            .map_err(|e| format!("connect {authority}: {e}"))?;
-    stream
-        .set_read_timeout(Some(std::time::Duration::from_secs(60)))
-        .and_then(|_| stream.set_write_timeout(Some(std::time::Duration::from_secs(60))))
-        .map_err(|e| e.to_string())?;
-    let head = format!(
-        "POST {path} HTTP/1.1\r\nhost: {authority}\r\nauthorization: Bearer {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-        String::from_utf8_lossy(token),
-        body.len()
-    );
-    stream
-        .write_all(head.as_bytes())
-        .and_then(|_| stream.write_all(body))
-        .map_err(|e| format!("send: {e}"))?;
-    let mut buf = Vec::new();
-    stream.read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&buf);
-    let (head, body_out) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
-    let status: u16 = head
-        .lines()
-        .next()
-        .and_then(|l| l.split_whitespace().nth(1))
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    Ok((status, body_out.to_string()))
 }
 
 async fn cmd_serve(args: &[String]) -> Result<(), String> {
@@ -9230,44 +9528,39 @@ async fn cmd_queue_http(args: &[String], pos: &[String]) -> Result<(), String> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn unknown_command_is_short_and_suggests() {
-        let e = unknown_command("dve");
-        assert!(e.contains("did you mean `of dev`?"), "{e}");
-        assert!(!e.contains("USAGE"));
-        assert!(!unknown_command("zzzzzz").contains("did you mean"));
-        assert_eq!(edit_distance("deplyo", "deploy"), 2);
-        assert!(usage_commands().contains(&"dev"));
-    }
-
-    #[test]
-    fn command_usage_is_scoped() {
-        let u = command_usage("dev").unwrap();
-        assert!(u.contains("--facade-dist"), "continuation lines kept");
-        assert!(!u.contains("of deploy"));
-        let kv = command_usage("kv").unwrap();
-        assert!(kv.contains("--wait-ms"), "kv options kept");
-        assert!(command_usage("nope").is_none());
-    }
-
-    #[test]
-    fn usage_banner_spells_out_every_option() {
-        // The generated catalog only knows flags named in the banner. A group
-        // written as `[args]` or behind an "(all ... accept ...)" note hides
-        // its real options from the docs drift check, so require every line
-        // to be explicit.
-        assert!(
-            !USAGE.contains("[args]"),
-            "replace [args] with the command's real flags"
-        );
-        assert!(
-            !USAGE.contains("commands accept"),
-            "list shared flags on every command line instead of a note"
-        );
-    }
-
     fn argv(parts: &[&str]) -> Vec<String> {
         parts.iter().map(|part| part.to_string()).collect()
+    }
+
+    #[test]
+    fn plane_token_file_accepts_valid_owner_only_file() {
+        let root = of_securefs::ShortRoot::new("of1137tok").unwrap();
+        let path = root.path().join("plane-token");
+        let token = "a".repeat(32);
+        of_securefs::atomic_write(&path, format!("{token}\n").as_bytes(), 0o600).unwrap();
+        assert_eq!(
+            read_plane_token_file(path.to_str().unwrap()).unwrap(),
+            token
+        );
+    }
+
+    #[test]
+    fn plane_token_file_rejects_symlink_leaf() {
+        let root = of_securefs::ShortRoot::new("of1137sym").unwrap();
+        let target = root.path().join("target");
+        let token = "a".repeat(32);
+        of_securefs::atomic_write(&target, token.as_bytes(), 0o600).unwrap();
+        let link = root.path().join("plane-token-link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let err = read_plane_token_file(link.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("token file"), "{err}");
+    }
+
+    #[test]
+    fn plane_token_file_rejects_non_regular_file() {
+        let root = of_securefs::ShortRoot::new("of1137dir").unwrap();
+        let err = read_plane_token_file(root.path().to_str().unwrap()).unwrap_err();
+        assert_eq!(err, "token file must be a regular file");
     }
 
     #[test]
@@ -9751,10 +10044,8 @@ mod tests {
     #[derive(Clone)]
     struct MockBrowserPlaneState {
         registration_attempts: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
-        registration_attempt_times:
-            std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
-        completed_registrations:
-            std::sync::Arc<std::sync::Mutex<Vec<CompletedRegistration>>>,
+        registration_attempt_times: std::sync::Arc<std::sync::Mutex<Vec<std::time::Instant>>>,
+        completed_registrations: std::sync::Arc<std::sync::Mutex<Vec<CompletedRegistration>>>,
         exchanges: std::sync::Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
         registration_responses:
             std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<MockPlaneResponse>>>,
@@ -9888,13 +10179,30 @@ mod tests {
         String::from_utf8_lossy(&response).into_owned()
     }
 
+    async fn send_raw_request(port: u16, request: &[u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        socket.write_all(request).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        String::from_utf8_lossy(&response).into_owned()
+    }
+
     /// Drive the real browser-login state machine: capture the console URL
-    /// instead of opening a browser, then complete the loopback callback on
-    /// the port present in the successful registration body.
-    async fn complete_mock_browser_login(
+    /// instead of opening a browser, then run `callback` with the registered
+    /// loopback port and the real callback state.
+    async fn drive_mock_browser_login<C, Fut, R>(
         plane_url: &str,
         state: MockBrowserPlaneState,
-    ) -> (Result<String, String>, reqwest::Url) {
+        callback: C,
+    ) -> (Result<String, String>, reqwest::Url, R)
+    where
+        C: FnOnce(u16, String) -> Fut,
+        Fut: std::future::Future<Output = R>,
+    {
         let args = argv(&["--console-url", plane_url]);
         let (auth_tx, mut auth_rx) = tokio::sync::mpsc::unbounded_channel();
         let completed = state.completed_registrations.clone();
@@ -9918,20 +10226,37 @@ mod tests {
                 )
             };
             let callback_state = assert_mock_auth_url(&auth_url, &expected_id);
-            let wrong_state = send_browser_callback(port, "wrong-state").await;
-            assert!(
-                wrong_state.contains("Sign-in not completed"),
-                "forged state was not rejected: {wrong_state}"
-            );
-            let response = send_browser_callback(port, &callback_state).await;
-            assert!(response.contains("200 OK"), "{response}");
-            auth_url
+            let result = callback(port, callback_state).await;
+            (auth_url, result)
         };
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(login, callback)
-        })
-        .await
-        .expect("browser-login mock plane test timed out")
+        let (login_result, (auth_url, result)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(login, callback)
+            })
+            .await
+            .expect("browser-login mock plane test timed out");
+        (login_result, auth_url, result)
+    }
+
+    /// Drive the real browser-login state machine: capture the console URL
+    /// instead of opening a browser, then complete the loopback callback on
+    /// the port present in the successful registration body.
+    async fn complete_mock_browser_login(
+        plane_url: &str,
+        state: MockBrowserPlaneState,
+    ) -> (Result<String, String>, reqwest::Url) {
+        let (login_result, auth_url, ()) =
+            drive_mock_browser_login(plane_url, state, |port, callback_state| async move {
+                let wrong_state = send_browser_callback(port, "wrong-state").await;
+                assert!(
+                    wrong_state.contains("Sign-in not completed"),
+                    "forged state was not rejected: {wrong_state}"
+                );
+                let response = send_browser_callback(port, &callback_state).await;
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        (login_result, auth_url)
     }
 
     fn assert_exchange_matches_registration(
@@ -10035,8 +10360,7 @@ mod tests {
         let attempt_times = state.registration_attempt_times.lock().unwrap();
         assert_eq!(attempt_times.len(), 2);
         assert!(
-            attempt_times[1].duration_since(attempt_times[0])
-                >= std::time::Duration::from_secs(1),
+            attempt_times[1].duration_since(attempt_times[0]) >= std::time::Duration::from_secs(1),
             "Retry-After was not honored"
         );
         drop(attempt_times);
@@ -10066,6 +10390,76 @@ mod tests {
         assert!(err.contains("login request expires"), "{err}");
         assert!(err.contains("run `of login` again"), "{err}");
         assert!(plane.state.exchanges.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_completes_split_callback_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _, ()) =
+            drive_mock_browser_login(&plane.plane_url, state, |port, callback_state| async move {
+                let request = format!(
+                    "GET /callback?state={callback_state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nconnection: close\r\n\r\n"
+                );
+                let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port))
+                    .await
+                    .unwrap();
+                for chunk in request.as_bytes().chunks(16) {
+                    socket.write_all(chunk).await.unwrap();
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                let mut response = Vec::new();
+                socket.read_to_end(&mut response).await.unwrap();
+                let response = String::from_utf8_lossy(&response);
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        assert_eq!(login_result.unwrap(), MOCK_CLI_AUTH_TOKEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_rejects_oversized_callback_request_head() {
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _, ()) =
+            drive_mock_browser_login(&plane.plane_url, state, |port, callback_state| async move {
+                let mut request = format!(
+                    "GET /callback?state={callback_state}&code=one-time-code HTTP/1.1\r\nhost: 127.0.0.1\r\nx-pad: "
+                );
+                while request.len() <= 8192 {
+                    request.push_str("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+                }
+                request.push_str("\r\n\r\n");
+                let response = send_raw_request(port, request.as_bytes()).await;
+                assert!(
+                    response.starts_with("HTTP/1.1 400 Bad Request"),
+                    "oversized request head was not rejected: {response}"
+                );
+                let response = send_browser_callback(port, &callback_state).await;
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        assert_eq!(login_result.unwrap(), MOCK_CLI_AUTH_TOKEN);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn browser_login_rejects_malformed_callback_request() {
+        let plane = mock_browser_plane(Vec::new(), mock_exchange_success()).await;
+        let state = plane.state.clone();
+        let (login_result, _, ()) =
+            drive_mock_browser_login(&plane.plane_url, state, |port, callback_state| async move {
+                let response = send_raw_request(port, b"GARBAGE\r\n\r\n").await;
+                assert!(
+                    response.starts_with("HTTP/1.1 400 Bad Request"),
+                    "malformed request was not rejected: {response}"
+                );
+                let response = send_browser_callback(port, &callback_state).await;
+                assert!(response.contains("200 OK"), "{response}");
+            })
+            .await;
+        assert_eq!(login_result.unwrap(), MOCK_CLI_AUTH_TOKEN);
     }
 
     struct RedirectTarget {
@@ -10185,7 +10579,10 @@ mod tests {
         let CliAuthRegisterError::Failure(message) = err else {
             panic!("registration redirect did not fail as a plain error: {err:?}");
         };
-        assert!(message.contains("refusing to follow redirects"), "{message}");
+        assert!(
+            message.contains("refusing to follow redirects"),
+            "{message}"
+        );
         assert_eq!(
             rig.target_hits.load(std::sync::atomic::Ordering::SeqCst),
             0,
@@ -10944,8 +11341,7 @@ mod tests {
             loop {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let _ = stream
-                            .set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
                         let mut buf = Vec::new();
                         let _ = stream.read_to_end(&mut buf);
                         return Some(String::from_utf8_lossy(&buf).into_owned());
@@ -10960,7 +11356,7 @@ mod tests {
                 }
             }
         });
-        let err = cmd_health(&root).unwrap_err();
+        let err = cmd_health(&root, false).unwrap_err();
         stop.store(true, Ordering::SeqCst);
         let captured = server.join().unwrap();
         assert!(
@@ -10968,7 +11364,10 @@ mod tests {
             "squatted listener must receive nothing, got {captured:?}"
         );
         assert!(err.contains("socket runtime dir"), "{err}");
-        assert!(!err.contains(token), "token must not leak into error: {err}");
+        assert!(
+            !err.contains(token),
+            "token must not leak into error: {err}"
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -11017,7 +11416,7 @@ mod tests {
             );
             String::from_utf8_lossy(&buf).into_owned()
         });
-        let result = cmd_health(&root);
+        let result = cmd_health(&root, false);
         let captured = server.join().unwrap();
         assert!(result.is_ok(), "{result:?}");
         assert!(captured.contains("/healthz"), "{captured}");

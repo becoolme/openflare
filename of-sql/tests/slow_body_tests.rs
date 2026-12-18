@@ -298,7 +298,11 @@ async fn pre_auth_stats_bodies_are_bounded_in_count() {
     assert_eq!(res.status(), StatusCode::TOO_MANY_REQUESTS);
     let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
     let refused: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-    assert_eq!(refused["success"], serde_json::Value::Bool(false), "{refused}");
+    assert_eq!(
+        refused["success"],
+        serde_json::Value::Bool(false),
+        "{refused}"
+    );
     assert_eq!(
         refused["error"], "too many stats requests in progress",
         "{refused}"

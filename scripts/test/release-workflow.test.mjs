@@ -108,7 +108,7 @@ test("release smoke tests programmatic and static configs with the installed art
   const smokeStart = workflow.indexOf("      - name: Smoke test installed artifact");
   assert.notEqual(smokeStart, -1, "release workflow is missing the installed-artifact smoke step");
   const beforeSmoke = workflow.slice(0, smokeStart);
-  assert.match(beforeSmoke, /actions\/setup-node@[0-9a-f]{40} # v5\.0\.0/);
+  assert.match(beforeSmoke, /actions\/setup-node@[0-9a-f]{40} # v\d+\.\d+\.\d+/);
   assert.match(beforeSmoke, /node-version: "24\.22\.1"/);
 });
 
@@ -303,6 +303,19 @@ test("release coordinates are validated before the build matrix starts", () => {
   assert.match(workflow, /needs: \[release-inputs, conformance-gate\]/);
   assert.match(workflow, /needs: \[release-inputs, build, conformance-gate\]/);
   assert.match(workflow, /OF_RELEASE_TAG: \$\{\{ needs\.release-inputs\.outputs\.tag \}\}/);
+});
+
+test("release validates the changelog before the build matrix starts", () => {
+  const inputs = jobBlock("release-inputs");
+  const checkout = inputs.indexOf("uses: actions/checkout@");
+  const validation = inputs.indexOf("python3 scripts/release/check-changelog.py --tag");
+  assert.notEqual(checkout, -1, "release-inputs must check out the release commit");
+  assert.notEqual(validation, -1, "release-inputs must run the changelog check");
+  assert.ok(checkout < validation, "the changelog check needs the checkout first");
+  assert.match(inputs, /python3 scripts\/release\/check-changelog\.py --tag "\$tag"/);
+  const inputsJob = workflow.indexOf("\n  release-inputs:\n");
+  const buildJob = workflow.indexOf("\n  build:\n");
+  assert.ok(inputsJob < buildJob, "release-inputs must finish before the build matrix");
 });
 
 test("releases are staged as drafts and published only after verification", () => {

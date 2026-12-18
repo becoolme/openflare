@@ -19,9 +19,21 @@ name: Pin workerd
 # Failure behavior: anything that could produce an unverified pin fails before
 # a branch is pushed -- a manifest that names a different tag, an upstream
 # version that cannot be named, a lock that does not round-trip through
-# `--check`, or a working tree change outside the lock. Re-running is safe and
-# idempotent: the commit is derived from the release (fixed author/committer
-# dates), and an existing branch or PR for the same tag is left alone.
+# `--check`, a compat table that cannot be fetched at the lock's upstream
+# commit, or a working tree change outside the lock and the compat snapshot.
+# Re-running is safe and idempotent: the commit is derived from the release
+# (fixed author/committer dates), and an existing branch or PR for the same
+# tag is left alone.
+#
+# The lock is not the whole pin: `of-config/compat/gen_compat_flags.py` also
+# pins the vendored workerd compatibility table to the lock's
+# `upstream.version`. A lock-only bump therefore fails `gen_compat_flags.py
+# --check` and the real-workerd flag load check. This workflow re-fetches
+# `src/workerd/io/compatibility-date.capnp` from `cloudflare/workerd` at the
+# lock's `upstream.commit`, updates the generator's provenance, regenerates
+# `of-config/src/compat_flags.rs` and reports the flag-list change in the PR
+# body. The generator itself stays offline (RV-R83); only this workflow
+# downloads, and the reviewer still sees the vendored diff in the PR.
 
 on:
   schedule:
@@ -56,11 +68,11 @@ jobs:
       # full commit SHAs instead of mutable tags: a retagged action would
       # otherwise run with permission to push branches, open pull requests and
       # dispatch workflows. Bump the SHA and the version comment together.
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: main
 
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "24.22.1"
 
@@ -169,6 +181,54 @@ jobs:
             exit 1
           fi
 
+      # The generator pins the vendored compat table to the same release, so a
+      # lock-only bump cannot pass CI. Fetch the table from the pinned upstream
+      # commit rather than the release tag, which can lag the synced commit, and
+      # fail before opening a PR if the file is not there.
+      - name: Fetch the upstream compatibility table
+        if: steps.release.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          commit="$(node -p 'JSON.parse(require("fs").readFileSync("deploy/docker/workerd.lock", "utf8")).upstream.commit')"
+          url="https://raw.githubusercontent.com/cloudflare/workerd/$commit/src/workerd/io/compatibility-date.capnp"
+          if ! curl -fsSL --retry 3 --retry-delay 2 --max-time 60 "$url" \
+            -o "$RUNNER_TEMP/pin/compatibility-date.capnp"; then
+            echo "::error::cannot fetch $url; refusing to open a pin PR whose compat table cannot be re-vendored"
+            exit 1
+          fi
+          echo "fetched $url"
+
+      - name: Re-vendor the compatibility table
+        if: steps.release.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          # Snapshot the generated flag lists so the PR body can show what moved.
+          cp of-config/src/compat_flags.rs "$RUNNER_TEMP/pin/compat_flags.before.rs"
+          node scripts/vendor-workerd-compat.mjs \
+            --lock deploy/docker/workerd.lock \
+            --capnp "$RUNNER_TEMP/pin/compatibility-date.capnp"
+          python3 of-config/compat/gen_compat_flags.py
+          # The gate the PR's CI runs has to pass here, not after a manual commit.
+          python3 of-config/compat/gen_compat_flags.py --check
+          node scripts/render-workerd-compat-diff.mjs \
+            --before "$RUNNER_TEMP/pin/compat_flags.before.rs" \
+            --after of-config/src/compat_flags.rs \
+            --out "$RUNNER_TEMP/pin/compat-diff.json"
+          # A pin bump touches the lock, the vendored table, its provenance and
+          # the generated flag lists -- nothing else.
+          allowed="deploy/docker/workerd.lock of-config/compat/compatibility-date.capnp of-config/compat/gen_compat_flags.py of-config/src/compat_flags.rs"
+          while IFS= read -r line; do
+            [ -z "$line" ] && continue
+            path="${line:3}"
+            case " $allowed " in
+              *" $path "*) ;;
+              *)
+                echo "::error::unexpected working tree change: $line"
+                exit 1
+                ;;
+            esac
+          done <<< "$(git status --porcelain)"
+
       - name: Render the pull request body
         if: steps.release.outputs.changed == 'true'
         env:
@@ -181,6 +241,7 @@ jobs:
             --tag "$TAG" \
             --previous "$PINNED" \
             --upstream-version "${{ steps.upstream.outputs.version }}" \
+            --compat "$RUNNER_TEMP/pin/compat-diff.json" \
             > "$RUNNER_TEMP/pin/pr-body.md"
 
       - name: Create the pin branch and pull request
@@ -211,7 +272,11 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -b "$branch"
-          git add deploy/docker/workerd.lock
+          git add \
+            deploy/docker/workerd.lock \
+            of-config/compat/compatibility-date.capnp \
+            of-config/compat/gen_compat_flags.py \
+            of-config/src/compat_flags.rs
           # Timestamps come from the release, not the clock: a re-run of the
           # same tag produces the same commit, so a retry is a no-op push
           # rather than a force-push over an unmerged branch.

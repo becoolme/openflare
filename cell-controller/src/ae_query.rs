@@ -19,7 +19,7 @@
 //!   reads and listings outside it, even if a planner bug ever asks for one.
 
 use datafusion::sql::sqlparser::ast::{SetExpr, Statement, TableFactor, Visit, Visitor};
-use futures::StreamExt as _;
+use futures::stream::{BoxStream, StreamExt as _};
 use std::ops::ControlFlow;
 
 /// Hard caps — defense in depth on top of the memory/timeout bounds.
@@ -281,6 +281,7 @@ impl object_store::ObjectStore for ObjStoreBridge {
                 meta: object_meta,
                 range: 0..0,
                 attributes: object_store::Attributes::default(),
+                extensions: object_store::Extensions::default(),
             });
         }
         // Translate the requested range; absent means the whole object.
@@ -309,13 +310,22 @@ impl object_store::ObjectStore for ObjStoreBridge {
             meta: object_meta,
             range: start..end,
             attributes: object_store::Attributes::default(),
+            extensions: object_store::Extensions::default(),
         })
     }
 
-    async fn delete(&self, location: &object_store::path::Path) -> object_store::Result<()> {
-        Err(object_store::Error::NotSupported {
-            source: format!("read-only bridge: delete {location}").into(),
-        })
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<object_store::path::Path>>,
+    ) -> BoxStream<'static, object_store::Result<object_store::path::Path>> {
+        locations
+            .map(|location| match location {
+                Ok(location) => Err(object_store::Error::NotSupported {
+                    source: format!("read-only bridge: delete {location}").into(),
+                }),
+                Err(e) => Err(e),
+            })
+            .boxed()
     }
 
     async fn list_with_delimiter(
@@ -327,23 +337,14 @@ impl object_store::ObjectStore for ObjStoreBridge {
         })
     }
 
-    async fn copy(
+    async fn copy_opts(
         &self,
-        _from: &object_store::path::Path,
-        _to: &object_store::path::Path,
+        from: &object_store::path::Path,
+        to: &object_store::path::Path,
+        _options: object_store::CopyOptions,
     ) -> object_store::Result<()> {
         Err(object_store::Error::NotSupported {
-            source: "read-only bridge: copy".into(),
-        })
-    }
-
-    async fn copy_if_not_exists(
-        &self,
-        _from: &object_store::path::Path,
-        _to: &object_store::path::Path,
-    ) -> object_store::Result<()> {
-        Err(object_store::Error::NotSupported {
-            source: "read-only bridge: copy".into(),
+            source: format!("read-only bridge: copy {from} -> {to}").into(),
         })
     }
 
@@ -1007,7 +1008,7 @@ mod tests {
         crate::wfops::HttpCellOpsAckSink::new(
             "http://127.0.0.1:1",
             "cell-1",
-            "t".into(),
+            "t",
             std::time::Duration::from_secs(1),
         )
         .unwrap()
@@ -1332,8 +1333,7 @@ mod tests {
     }
 
     fn blob_batch(n_rows: usize, value: &str) -> datafusion::arrow::record_batch::RecordBatch {
-        // The stream under test carries DataFusion's arrow (56), not the
-        // dev-dependency arrow (59) the parquet-writing tests use.
+        // The stream and dev-dependency arrow share the same major version.
         use datafusion::arrow::array::StringArray;
         use datafusion::arrow::datatypes::{DataType, Field, Schema};
         datafusion::arrow::record_batch::RecordBatch::try_new(

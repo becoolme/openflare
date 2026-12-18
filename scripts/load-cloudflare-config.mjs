@@ -153,16 +153,11 @@ async function main() {
     process.exit(3);
   }
 
-  let loaded;
-  try {
-    loaded = await api.loadAndParseConfig(absolute, { mode, isPreview });
-  } catch (error) {
-    emitError("OF_CONFIG_LOADER_FAILED", `loading the config failed: ${error?.message ?? error}`);
-    process.exit(3);
-  }
-
-  if (!loaded?.result?.success) {
-    const issues = projectIssues(loaded?.result?.error);
+  // @cloudflare/config >= 1.0 throws ConfigValidationError on a schema
+  // failure and returns `{ config, dependencies }`; 1.0.0-rc.3 returned
+  // `{ result: <zod safeParse>, dependencies }`. Accept both shapes.
+  const rejectInvalid = (zodIssues) => {
+    const issues = projectIssues({ issues: zodIssues });
     const first = issues[0];
     emitError(
       "OF_CONFIG_INVALID",
@@ -170,11 +165,34 @@ async function main() {
       issues,
     );
     process.exit(2);
+  };
+
+  let loaded;
+  try {
+    loaded = await api.loadAndParseConfig(absolute, { mode, isPreview });
+  } catch (error) {
+    if (error?.name === "ConfigValidationError" && Array.isArray(error.issues)) {
+      rejectInvalid(error.issues);
+    }
+    emitError("OF_CONFIG_LOADER_FAILED", `loading the config failed: ${error?.message ?? error}`);
+    process.exit(3);
+  }
+
+  let parsed;
+  if (loaded && "result" in loaded) {
+    if (!loaded.result?.success) rejectInvalid(loaded.result?.error?.issues);
+    parsed = loaded.result.data;
+  } else {
+    parsed = loaded?.config;
+  }
+  if (parsed === undefined || parsed === null) {
+    emitError("OF_CONFIG_LOADER_FAILED", "loadAndParseConfig returned no config");
+    process.exit(3);
   }
 
   let raw;
   try {
-    raw = api.convertToWranglerConfig(loaded.result.data);
+    raw = api.convertToWranglerConfig(parsed);
   } catch (error) {
     emitError("OF_CONFIG_LOADER_FAILED", `convertToWranglerConfig failed: ${error?.message ?? error}`);
     process.exit(3);

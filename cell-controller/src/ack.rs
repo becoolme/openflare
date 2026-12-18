@@ -8,6 +8,7 @@
 //! cell's publication.
 
 use crate::retry::RetryPlan;
+use crate::token::{IntoTokenProvider, SharedTokenProvider};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::sync::Mutex;
@@ -406,6 +407,13 @@ pub struct AckCapabilities {
     /// this generation. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_stopped_state: bool,
+    /// `WorkerDesired.trafficSplit` weighted version routing is
+    /// understood: the cell serves each listed version and chooses per
+    /// request by percentage. A cell omitting this bit causes the
+    /// control plane to reject split activation at publish time (409,
+    /// fail closed). Omitted while false (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub version_traffic_splits: bool,
 }
 
 /// `standaloneContainersPublicTcp` capability body.
@@ -540,7 +548,7 @@ pub trait AckSink: Send + Sync {
 pub struct HttpAckSink {
     client: reqwest::Client,
     url: String,
-    token: String,
+    token: SharedTokenProvider,
     plan: RetryPlan,
 }
 
@@ -548,7 +556,7 @@ impl HttpAckSink {
     /// `timeout` bounds each attempt; `plan` bounds attempts.
     pub fn new(
         url: impl Into<String>,
-        token: impl Into<String>,
+        token: impl IntoTokenProvider,
         timeout: std::time::Duration,
         plan: RetryPlan,
     ) -> Result<Self, AckError> {
@@ -559,7 +567,7 @@ impl HttpAckSink {
         Ok(Self {
             client,
             url: url.into(),
-            token: token.into(),
+            token: token.into_token_provider(),
             plan,
         })
     }
@@ -582,7 +590,7 @@ impl AckSink for HttpAckSink {
             match self
                 .client
                 .post(&self.url)
-                .bearer_auth(&self.token)
+                .bearer_auth(self.token.token())
                 .json(ack)
                 .send()
                 .await
@@ -812,6 +820,24 @@ mod tests {
             wire["capabilities"]["containerStoppedState"],
             serde_json::json!(true)
         );
+    }
+
+    #[test]
+    fn version_traffic_splits_bit_is_camel_cased_and_omitted_while_false() {
+        let off = serde_json::to_value(AckCapabilities::default()).unwrap();
+        assert!(off.get("versionTrafficSplits").is_none());
+        let on = serde_json::to_value(AckCapabilities {
+            version_traffic_splits: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(on["versionTrafficSplits"], serde_json::json!(true));
+        let back: AckCapabilities = serde_json::from_value(serde_json::json!({
+            "cron": true,
+            "assets": true
+        }))
+        .unwrap();
+        assert!(!back.version_traffic_splits);
     }
 
     #[test]

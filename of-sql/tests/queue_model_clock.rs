@@ -4,9 +4,9 @@
 //! minimizes it before reporting. The negative control uses a deliberately
 //! wrong model and proves that detection/minimization are not vacuous.
 
-use std::sync::Arc;
 use of_sql::engine::EngineRegistry;
 use of_sql::queue::{IncomingMsg, QueueBackend, QueueId, SqliteQueueBackend};
+use std::sync::Arc;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Op {

@@ -397,8 +397,8 @@ export default defineConfig({ worker: api });
     assert_eq!(worker, node, "nested definitions differ from the Node path");
 
     // Container definitions must resolve to their name before the raw
-    // config reaches the runtime normalizer — which then rejects the
-    // runtime-unsupported `containers` key. Both paths agree on that code,
+    // config reaches the runtime normalizer — which then rejects this
+    // build-shaped `containers` declaration. Both paths agree on that code,
     // which also proves the worker resolved the container reference (an
     // unresolved definition would fail schema validation instead).
     let nested_container = project(&[(
@@ -415,11 +415,11 @@ export default defineConfig({ worker: api, containers: [container] });
 "#,
     )]);
     let err = load(nested_container.path(), ConfigSandbox::Worker, None, false)
-        .expect_err("containers are not supported by the runtime");
+        .expect_err("build-shaped container declaration must fail closed");
     assert!(err.contains("OF_CONFIG_UNSUPPORTED_FIELD"), "{err}");
     assert!(err.contains("containers"), "{err}");
     let node_err = load(nested_container.path(), ConfigSandbox::Node, None, false)
-        .expect_err("node path must reject containers the same way");
+        .expect_err("node path must reject the build-shaped declaration the same way");
     assert!(
         node_err.contains("OF_CONFIG_UNSUPPORTED_FIELD"),
         "{node_err}"

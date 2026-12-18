@@ -328,7 +328,7 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
         isolation: None,
     };
 
-    let mut launched = ProcessWorkerdLauncher
+    let mut launched = ProcessWorkerdLauncher::default()
         .launch(&spec)
         .await
         .expect("warm workerd launches");

@@ -25,8 +25,8 @@ of-config = { path = "../of-config" }
 snapshot-protocol = { path = "../snapshot-protocol" }
 of-container-gateway = { path = "../of-container-gateway", default-features = false }
 libc = "0.2"
-age = "0.11"
-zstd = "0.13"
+age = "0.13"
+zstd = "0.14"
 tar = { version = "0.4.46", default-features = false }
 chrono = "0.4.45"
 

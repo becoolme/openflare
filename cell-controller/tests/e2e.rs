@@ -217,7 +217,8 @@ async fn restore_capability_change_reports_current_revision() {
     rig.controller.reconcile_once(now()).await;
     assert_eq!(rig.ack.sent().len(), 2);
 
-    rig.controller.set_container_volume_restore_capability(false);
+    rig.controller
+        .set_container_volume_restore_capability(false);
     rig.source.push(Ok(Some(snapshot.bytes.clone())));
     rig.controller.reconcile_once(now()).await;
     let sent = rig.ack.sent();

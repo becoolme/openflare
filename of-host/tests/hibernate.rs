@@ -168,7 +168,10 @@ async fn second_sleep_after_initial_http_wake_fails_fast() {
     )
     .await
     .expect("request must fail fast after the second sleep");
-    assert_eq!(status, 503, "second sleep must not start a second wake: {body}");
+    assert_eq!(
+        status, 503,
+        "second sleep must not start a second wake: {body}"
+    );
     assert_eq!(rt.stats().wakes.load(Ordering::Relaxed), 1);
     assert_eq!(rt.wake.flights_started(), 1);
     ig.stop().await;
