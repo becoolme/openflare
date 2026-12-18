@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "89f8feb66a2fda2ede08b1e12e39cff2875b034eead913043edf701862577592",
+  "source": "snapshot-protocol/src/compute_desired.rs, snapshot-protocol/src/container_service_binding.rs, snapshot-protocol/src/mtls_binding.rs",
+  "sourceSha256": "a9c0d48626db4e70d6444a9a25b6d8f735856d00eabb5c7a2f6c93bc85d23813",
   "structs": [
     {
       "name": "AiBinding",
@@ -3586,7 +3586,6 @@
         "renames": [],
         "defaults": true,
         "skipSerializingIf": [
-          "Option::is_none",
           "Option::is_none",
           "Option::is_none",
           "Option::is_none",
