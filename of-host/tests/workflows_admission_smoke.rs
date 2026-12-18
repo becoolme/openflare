@@ -6,7 +6,7 @@
 //!
 //! Gated on `OF_WORKERD_BIN` like the other smokes:
 //!   OF_WORKERD_BIN=/path/to/workerd cargo test -p of-host \
-//!       --test workflows_smoke -- --nocapture
+//!       --test workflows_admission_smoke -- --nocapture
 
 use of_config::*;
 use serde_json::json;
@@ -92,15 +92,30 @@ const USER_MODULE: &str = r#"
 import { WorkflowEntrypoint } from "cloudflare:workers";
 
 let boomAttempts = 0;
+let starts = Object.create(null);
+let activeRuns = 0;
+let maxActiveRuns = 0;
 
 export class OrderFlow extends WorkflowEntrypoint {
   async run(event, step) {
+    const instanceId = String((event && event.instanceId) || "unknown");
+    starts[instanceId] = (starts[instanceId] || 0) + 1;
+    activeRuns += 1;
+    maxActiveRuns = Math.max(maxActiveRuns, activeRuns);
+    try {
+      return await this._run(event, step);
+    } finally {
+      activeRuns -= 1;
+    }
+  }
+
+  async _run(event, step) {
     const p = (event && event.payload) || {};
     // Queued-admission fixture: a genuinely running step keeps its
     // concurrency slot, unlike a durable sleep/event wait.
     if (p.longStep) {
       await step.do("long-step", async () => {
-        await new Promise((resolve) => setTimeout(resolve, 5000));
+        await new Promise((resolve) => setTimeout(resolve, 10000));
         return "long";
       });
       return "long-done";
@@ -108,10 +123,19 @@ export class OrderFlow extends WorkflowEntrypoint {
     // W6: waitForEvent — resolves with the event delivered by
     // sendEvent; the payload lands in the output for assertion.
     if (p.wait === "event") {
-      const ev = await step.waitForEvent("wait-approval", {
-        type: "approval",
-        timeout: "30 seconds",
-      });
+      // This durable wait yields the concurrency slot, so it must not
+      // count as active user code while the engine parks the instance.
+      activeRuns -= 1;
+      let ev;
+      try {
+        ev = await step.waitForEvent("wait-approval", {
+          type: "approval",
+          timeout: "30 seconds",
+        });
+      } finally {
+        activeRuns += 1;
+        maxActiveRuns = Math.max(maxActiveRuns, activeRuns);
+      }
       return `got-${ev.payload.v}`;
     }
     // W6: waitForEvent timeout path — engine throws
@@ -164,6 +188,9 @@ export default {
       if (url.pathname === "/status") {
         const inst = await env.WF.get(url.searchParams.get("id"));
         return Response.json(await inst.status());
+      }
+      if (url.pathname === "/starts") {
+        return Response.json({ starts, activeRuns, maxActiveRuns });
       }
       // W6: binding-level actions — pause/resume/restart/terminate/
       // delete — exercised through the SAME wrapped binding a tenant
@@ -693,4 +720,15 @@ fn real_workerd_workflow_queued_admission() {
     assert_eq!(done_b["output"].as_str(), Some("long-done"), "{done_b}");
     let done_a = wait_status(port, "qa", "complete", 30, &proc2.log_path);
     assert_eq!(done_a["output"].as_str(), Some("got-99"), "{done_a}");
+
+    // A and B each enter user code exactly once after the restart, and the
+    // two runs never overlap: the only slot moved from B to A on release.
+    let (code, body) = http(port, "/starts");
+    assert_eq!(code, 200, "start counters: {body}");
+    let counters: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(counters["starts"]["qa"].as_u64(), Some(1), "{body}");
+    assert_eq!(counters["starts"]["qb"].as_u64(), Some(1), "{body}");
+    assert_eq!(counters["starts"]["qc"].as_u64(), None, "{body}");
+    assert_eq!(counters["activeRuns"].as_u64(), Some(0), "{body}");
+    assert_eq!(counters["maxActiveRuns"].as_u64(), Some(1), "{body}");
 }

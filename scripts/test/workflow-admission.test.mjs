@@ -44,6 +44,7 @@ function sqlResult(rows) {
 function makeCoordinator(env = {}) {
   const db = new DatabaseSync(':memory:')
   let alarm = null
+  let alarmSets = 0
   const makeCtx = () => {
     const storage = {
       sql: {
@@ -65,7 +66,7 @@ function makeCoordinator(env = {}) {
           throw error
         }
       },
-      async setAlarm(timestamp) { alarm = timestamp },
+      async setAlarm(timestamp) { alarm = timestamp; alarmSets += 1 },
       async deleteAlarm() { alarm = null },
     }
     const ctx = {
@@ -110,6 +111,7 @@ function makeCoordinator(env = {}) {
       return next.coordinator
     },
     alarm: () => alarm,
+    alarmSets: () => alarmSets,
   }
 }
 
@@ -235,4 +237,18 @@ test('workflow admission alarm abandons only durable engine misses', async () =>
   h.db.prepare('UPDATE _of_wf_instances SET updated_at=? WHERE id=?').run(Date.now() - 61000, 'a')
   await c.alarm()
   assert.equal(await c.state('a'), 'missing')
+})
+
+test('workflow admission arms a release retry before a queue is visible', async () => {
+  const h = makeCoordinator()
+  await h.ready()
+  const c = h.coordinator
+
+  assert.equal((await c.acquire('a')).admission, 'active')
+  await c.admitted('a')
+  assert.equal(h.alarm(), null)
+  const beforeRelease = h.alarmSets()
+
+  await c.release('a')
+  assert.equal(h.alarmSets(), beforeRelease + 1)
 })

@@ -3830,7 +3830,7 @@ var Coordinator = class extends DurableObject {
     return outcome.state;
   }
   async releaseForWait(id) {
-    if (this.#countStateSync("queued") > 0)
+    if (this.queuedAdmission)
       await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
     let released = this.ctx.storage.transactionSync(() => {
       let row = this.#rowSync(id);
@@ -3844,7 +3844,7 @@ var Coordinator = class extends DurableObject {
     released && await this.#promoteQueued();
   }
   async release(id) {
-    if (this.#countStateSync("queued") > 0)
+    if (this.queuedAdmission)
       await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
     let removed = this.ctx.storage.transactionSync(() => {
       this.ctx.storage.sql.exec("DELETE FROM _of_wf_active WHERE id=?", id);
@@ -5252,7 +5252,7 @@ var WorkflowBinding = class extends WorkerEntrypoint {
     })().then((val) => {
       val !== void 0 && val[Symbol.dispose]();
     }).catch(() => {
-      if (!ofQueuedAdmission(this.env.WORKFLOW_ADMISSION_MODE)) {
+      if (!admission.duplicate) {
         coordinator.release(id).catch(() => {
         });
       }
