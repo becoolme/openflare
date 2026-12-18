@@ -8405,7 +8405,11 @@ async fn cmd_deploy_plane_inner(
         "activate": true,
         "publish": true,
     });
-    of_local::source_map::set_version_body_source_map(&mut body, g.source_map.as_deref())?;
+    if let Some(warning) =
+        of_local::source_map::set_version_body_source_map(&mut body, g.source_map.as_deref())?
+    {
+        eprintln!("of: warning: {warning}");
+    }
     if let Some(tag) = overrides.tag.as_deref().filter(|tag| !tag.is_empty()) {
         body["tag"] = serde_json::json!(tag);
     }
