@@ -1038,6 +1038,25 @@ fn unknown_command(cmd: &str) -> String {
 }
 
 fn unknown_subcommand(parent: &str, token: &str, valid: &[&str]) -> String {
+    // The data plane is binding-only. Keep these commands out of the
+    // supported command catalog, but explain why they cannot run.
+    if parent == "vectorize"
+        && matches!(
+            token,
+            "insert"
+                | "upsert"
+                | "query"
+                | "get-by-ids"
+                | "delete-vectors"
+                | "create-metadata-index"
+                | "delete-metadata-index"
+                | "list-metadata-index"
+        )
+    {
+        return format!(
+            "of vectorize {token} is not available: the control plane has no Vectorize data-plane API yet; use a Worker Vectorize binding"
+        );
+    }
     let near = valid
         .iter()
         .map(|candidate| (edit_distance(token, candidate), *candidate))
