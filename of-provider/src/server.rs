@@ -2507,21 +2507,45 @@ async fn mtls_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Bo
         );
     }
 
+    // Body framing is decided from the inbound wire request, not
+    // guessed: a body-less GET/HEAD must not grow a chunked body, and a
+    // sized body keeps its declared length instead of being re-framed
+    // as chunked (some upstreams require content-length).
+    let declared_len = request
+        .headers()
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok());
+    let chunked = request
+        .headers()
+        .get(header::TRANSFER_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let has_body = declared_len.is_some_and(|len| len > 0) || chunked;
+
     // Stream the request body upstream — never buffered. Data frames
     // only; trailers are dropped (h1 upstreams cannot carry them).
-    use futures_util::StreamExt as _;
-    let stream = http_body_util::BodyStream::new(request.into_body()).filter_map(|frame| {
-        std::future::ready(match frame {
-            Ok(frame) => frame
-                .into_data()
-                .ok()
-                .map(Ok::<_, std::io::Error>),
-            Err(err) => Some(Err(std::io::Error::other(err))),
-        })
-    });
-    let body = reqwest::Body::wrap_stream(stream);
+    let body = if has_body {
+        use futures_util::StreamExt as _;
+        let stream = http_body_util::BodyStream::new(request.into_body()).filter_map(|frame| {
+            std::future::ready(match frame {
+                Ok(frame) => frame
+                    .into_data()
+                    .ok()
+                    .map(Ok::<_, std::io::Error>),
+                Err(err) => Some(Err(std::io::Error::other(err))),
+            })
+        });
+        Some(reqwest::Body::wrap_stream(stream))
+    } else {
+        None
+    };
+    let content_length = if has_body { declared_len } else { None };
 
-    match backend.execute(&ctx, &meta, &relay_headers, body).await {
+    match backend
+        .execute(&ctx, &meta, &relay_headers, body, content_length)
+        .await
+    {
         Ok(upstream) => {
             let mut builder = Response::builder().status(upstream.status);
             for (name, value) in upstream.headers.iter() {

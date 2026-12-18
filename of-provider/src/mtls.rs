@@ -47,7 +47,6 @@ const MTLS_KEY_MAX: usize = 32 * 1024;
 /// identity + revision + egress posture. On overflow the map is reset —
 /// construction cost is one TLS config build per cert generation.
 const MTLS_CLIENT_CACHE_MAX: usize = 256;
-/// Tenant header ceiling relayed upstream (matches the facade cap).
 /// Tenant header count ceiling relayed upstream (matches the facade cap).
 pub const MTLS_MAX_HEADER_COUNT: usize = 128;
 /// Tenant header byte ceiling relayed upstream.
@@ -346,13 +345,17 @@ impl MtlsBackend {
 
     /// Authorize + execute one upstream fetch. `meta` is the trusted
     /// metadata the facade minted; `headers` the pre-filtered tenant
-    /// header set; `body` the streamed request body.
+    /// header set; `body` the streamed request body (`None` when the
+    /// tenant sent no body framing, so `GET`/`HEAD` never grow a
+    /// chunked body); `content_length` preserves a sized body's declared
+    /// length instead of re-framing it as chunked.
     pub async fn execute(
         &self,
         ctx: &BindingContext,
         meta: &MtlsRequestMeta,
         headers: &[(String, String)],
-        body: reqwest::Body,
+        body: Option<reqwest::Body>,
+        content_length: Option<u64>,
     ) -> Result<MtlsUpstream, ProviderError> {
         let (certificate_id, expected_revision) = match ctx.resource() {
             BindingResource::MtlsCertificate { id, revision } => (id.clone(), *revision),
@@ -402,8 +405,16 @@ impl MtlsBackend {
 
         let mut request = client
             .request(meta.method.clone(), &meta.url)
-            .timeout(meta.timeout)
-            .body(body);
+            .timeout(meta.timeout);
+        if let Some(len) = content_length {
+            // The tenant's declared length is authoritative for framing:
+            // hyper honours an explicit content-length over chunked
+            // re-encoding, so sized uploads keep their wire shape.
+            request = request.header(reqwest::header::CONTENT_LENGTH, len);
+        }
+        if let Some(body) = body {
+            request = request.body(body);
+        }
         for (name, value) in headers {
             if let (Ok(name), Ok(value)) = (
                 reqwest::header::HeaderName::from_bytes(name.as_bytes()),
@@ -731,7 +742,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta(&format!("https://127.0.0.1:{port}/")),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -754,7 +766,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta(&format!("https://127.0.0.1:{port}/")),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .err().expect("the call must fail");
@@ -773,7 +786,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta("https://127.0.0.1:1/"),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .err().expect("the call must fail");
@@ -791,7 +805,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta("https://127.0.0.1:1/"),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .err().expect("the call must fail");
@@ -810,7 +825,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta(&format!("https://127.0.0.1:{port}/")),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -826,7 +842,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta("https://127.0.0.1:1/"),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .err().expect("the call must fail");
@@ -849,7 +866,8 @@ mod tests {
                     &ctx(1, CERT_ID),
                     &meta("https://127.0.0.1:1/"),
                     &[],
-                    reqwest::Body::from(Vec::<u8>::new()),
+                    None,
+                    None,
                 )
                 .await
                 .err().expect("the call must fail");
@@ -870,7 +888,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta(&format!("https://127.0.0.1:{port}/")),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -888,7 +907,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta(&format!("https://127.0.0.1:{port}/")),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .err().expect("the call must fail");
@@ -904,7 +924,7 @@ mod tests {
         let backend = backend_with_ca(Arc::new(MtlsCredentialStore::new(path.clone())), &ca);
         let url = format!("https://127.0.0.1:{port}/");
         backend
-            .execute(&ctx(1, CERT_ID), &meta(&url), &[], reqwest::Body::from(Vec::<u8>::new()))
+            .execute(&ctx(1, CERT_ID), &meta(&url), &[], None, None)
             .await
             .unwrap();
         // rotate: new material at revision 2 — the binding pins revision
@@ -918,7 +938,7 @@ mod tests {
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         backend
-            .execute(&ctx(2, CERT_ID), &meta(&url), &[], reqwest::Body::from(Vec::<u8>::new()))
+            .execute(&ctx(2, CERT_ID), &meta(&url), &[], None, None)
             .await
             .unwrap();
     }
@@ -969,7 +989,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta(&format!("http://127.0.0.1:{port}/")),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .unwrap();
@@ -994,7 +1015,8 @@ mod tests {
                 &ctx(1, CERT_ID),
                 &meta("http://127.0.0.1:80/"),
                 &[],
-                reqwest::Body::from(Vec::<u8>::new()),
+                None,
+                None,
             )
             .await
             .err().expect("the call must fail");
@@ -1035,8 +1057,117 @@ mod tests {
         let mut m = meta(&format!("http://127.0.0.1:{port}/"));
         m.allow_non_public = true;
         backend
-            .execute(&ctx(1, CERT_ID), &m, &[], reqwest::Body::from(Vec::<u8>::new()))
+            .execute(&ctx(1, CERT_ID), &m, &[], None, None)
             .await
             .unwrap();
     }
+
+    /// Raw TCP capture server — records the exact request head and body
+    /// bytes the provider puts on the wire, then answers 200.
+    async fn capture_server() -> (
+        u16,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(v) => v,
+                    Err(_) => break,
+                };
+                let seen = seen2.clone();
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        // head complete and (chunked terminator seen or
+                        // body bytes reached the declared length)
+                        let Some(head_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+                            continue;
+                        };
+                        let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                        let body_len = buf.len() - head_end - 4;
+                        let declared = head
+                            .lines()
+                            .find_map(|l| l.strip_prefix("content-length:"))
+                            .and_then(|v| v.trim().parse::<usize>().ok());
+                        let chunked = head.contains("transfer-encoding: chunked");
+                        if chunked {
+                            if buf[head_end + 4..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                                break;
+                            }
+                        } else if declared.is_some_and(|d| body_len >= d) || declared.is_none() {
+                            break;
+                        }
+                    }
+                    seen.lock().unwrap().push(
+                        String::from_utf8_lossy(&buf).into_owned(),
+                    );
+                    let _ = stream
+                        .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\nconnection: close\r\n\r\nok")
+                        .await;
+                });
+            }
+        });
+        (port, seen, handle)
+    }
+
+    /// Backend over a valid credential file — the returned tempdir keeps
+    /// the file alive for the test (the store re-reads on every lookup).
+    fn plain_backend() -> (MtlsBackend, tempfile::TempDir) {
+        let ca = mint_ca();
+        let (cert_pem, key_pem) =
+            mint_leaf(&ca, rcgen::ExtendedKeyUsagePurpose::ClientAuth, Window::CurrentlyValid);
+        let (dir, path) = write_store(store_json(&cert_pem, &key_pem, serde_json::json!(1)));
+        (backend_with_ca(Arc::new(MtlsCredentialStore::new(path)), &ca), dir)
+    }
+
+    #[tokio::test]
+    async fn sized_body_keeps_its_declared_content_length() {
+        let (port, seen, _server) = capture_server().await;
+        let (backend, _dir) = plain_backend();
+        let mut m = meta(&format!("http://127.0.0.1:{port}/upload"));
+        m.method = reqwest::Method::POST;
+        m.allow_non_public = true;
+        backend
+            .execute(
+                &ctx(1, CERT_ID),
+                &m,
+                &[],
+                Some(reqwest::Body::from(b"hello".to_vec())),
+                Some(5),
+            )
+            .await
+            .unwrap();
+        let raw = seen.lock().unwrap()[0].clone();
+        assert!(raw.to_ascii_lowercase().contains("content-length: 5"), "{raw}");
+        assert!(!raw.to_ascii_lowercase().contains("transfer-encoding"), "{raw}");
+        assert!(raw.ends_with("hello"), "{raw}");
+    }
+
+    #[tokio::test]
+    async fn bodyless_request_carries_no_body_framing() {
+        let (port, seen, _server) = capture_server().await;
+        let (backend, _dir) = plain_backend();
+        let mut m = meta(&format!("http://127.0.0.1:{port}/thing"));
+        m.allow_non_public = true;
+        backend
+            .execute(&ctx(1, CERT_ID), &m, &[], None, None)
+            .await
+            .unwrap();
+        let raw = seen.lock().unwrap()[0].to_ascii_lowercase();
+        assert!(!raw.contains("content-length"), "{raw}");
+        assert!(!raw.contains("transfer-encoding"), "{raw}");
+    }
+
 }

@@ -1878,7 +1878,9 @@ pub fn assemble(
                     .bytes()
                     .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
             {
-                return Err(LocalError::Worker("mtls certificate_id"));
+                return Err(LocalError::Worker(
+                    "mtls certificate_id must be 26 lowercase alphanumeric characters",
+                ));
             }
             bindings.push(BindingDesired::MtlsCertificate(
                 snapshot_protocol::compute_desired::MtlsCertificateBinding {
