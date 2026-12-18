@@ -162,12 +162,17 @@ in TOML or in signed desired state is rejected by the binding schema
 - `facade/facade-mtls.ts`, `facade/test/mtls.test.mjs` — policy parity,
   forgery stripping, method/body validation, typed errors, response relay.
 - `of-provider/src/mtls.rs` — credential store, validity window, rotation
-  fence, public-only guard and mutual-TLS integration tests against a
-  client-auth TLS server.
+  fence, public-only guard, request framing and mutual-TLS integration
+  tests against a client-auth TLS server; `of-provider/src/mtls_route.rs`
+  is the wire route and `of-provider/tests/mtls_http.rs` the dispatch
+  boundary.
 - `cell-controller/src/render_inputs.rs` — the provider-only credential
   file writer (atomic generation, 0600, key material never in
   `render-inputs.json`).
-- `snapshot-protocol/src/compute_desired.rs` — `mtlsCertificate` binding
-  schema and validation.
-- `of-local/tests/local_ops.rs` — wrangler normalization and packing of
-  `[[mtls_certificates]]`.
+- `snapshot-protocol/src/mtls_binding.rs` — `mtlsCertificate` binding
+  schema and validation; `snapshot-protocol/tests/mtls_binding.rs` the
+  schema tests.
+- `of-local/src/mtls_bindings.rs` — wrangler normalization, projection
+  and standalone packing; `of-local/tests/mtls_pack.rs` the packing tests.
+- `of-config/tests/render_mtls.rs` — the rendered facade binding and the
+  facade system worker's policy/backend wiring.
