@@ -23,6 +23,7 @@ use of_local::cli::vectorize::cmd_vectorize;
 use of_local::cli::wfop::cmd_wfop_plane;
 use of_local::cli::worker_lifecycle::{cmd_rollback_plane, cmd_versions_plane};
 use of_local::cli::workflows::cmd_workflows_plane;
+use of_local::deploy_drift::warn_worker_shape_drift;
 use of_local::hidden_input::prompt_hidden_line;
 use of_local::terminal_text::sanitize_terminal_text;
 use of_local::{InitParams, LocalError, OfLocal};
@@ -8258,6 +8259,7 @@ async fn cmd_deploy_plane_inner(
                     }
                 }
             }
+            warn_worker_shape_drift(&name, &existing, &meta, &env_names, &vars, &secret_uploads);
         }
         Err(err) if err.contains("HTTP 404") => {}
         Err(err) => return Err(err),
