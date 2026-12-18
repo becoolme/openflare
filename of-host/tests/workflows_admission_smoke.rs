@@ -1,8 +1,9 @@
-//! Real-workerd queued Workflows admission smoke — the vendored Cloudflare Engine
-//! runs as a Durable Object inside the tenant workerd, the wrapped
-//! `env.WF` binding drives `create/get/status`, a failing step
-//! exercises engine retry, `step.sleep` survives a workerd restart
-//! (engine state lives in localDisk SQLite — durable across spawns).
+//! Real-workerd queued Workflows admission smoke — the vendored Cloudflare
+//! Engine runs as a Durable Object inside the tenant workerd, and the wrapped
+//! `env.WF` binding drives `create/get/status`. At concurrency one it checks
+//! that an event wait yields its slot, a long step keeps it, over-capacity
+//! creates queue or fail at the depth bound, and a full workerd restart keeps
+//! the durable admission rows without duplicate or overlapping runs.
 //!
 //! Gated on `OF_WORKERD_BIN` like the other smokes:
 //!   OF_WORKERD_BIN=/path/to/workerd cargo test -p of-host \
@@ -731,4 +732,14 @@ fn real_workerd_workflow_queued_admission() {
     assert_eq!(counters["starts"]["qc"].as_u64(), None, "{body}");
     assert_eq!(counters["activeRuns"].as_u64(), Some(0), "{body}");
     assert_eq!(counters["maxActiveRuns"].as_u64(), Some(1), "{body}");
+
+    // Re-creating a completed id must not leave a phantom active row that
+    // starves the next instance.
+    let (code, body) = http(port, "/create?id=qb");
+    assert_eq!(code, 200, "duplicate completed create: {body}");
+    let again_b = wait_status(port, "qb", "complete", 20, &proc2.log_path);
+    assert_eq!(again_b["output"].as_str(), Some("long-done"), "{again_b}");
+    let (code, body) = http(port, "/create?id=qe&params=%7B%22wait%22%3A%22event%22%7D");
+    assert_eq!(code, 200, "create E after duplicate: {body}");
+    wait_status(port, "qe", "waiting", 20, &proc2.log_path);
 }

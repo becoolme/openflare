@@ -4221,11 +4221,17 @@ var Engine = class extends DurableObject {
   async ofMaybeReleaseConcurrency() {
     if (!this.ofUsesQueuedAdmission() || this.instanceId === void 0 || this.ofPendingWaits === 0 || this.timeoutHandler?.isRunningStep())
       return;
-    try {
-      await this.ofCoordinator().releaseForWait(this.instanceId);
-    } catch (error) {
-      console.error("of: workflow concurrency wait release failed", error);
-    }
+    for (let attempt = 0; attempt < 3; attempt++)
+      try {
+        await this.ofCoordinator().releaseForWait(this.instanceId);
+        return;
+      } catch (error) {
+        if (attempt === 2) {
+          console.error("of: workflow concurrency wait release failed", error);
+          return;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
   }
   ofNotifyAdmission() {
     this.ofAdmissionVersion++;
@@ -5016,9 +5022,16 @@ ${i}`] = events[i];
       3 /* Errored */,
       // TODO (WOR-85): Remove this once upgrade story is done
       4 /* Terminated */,
-      5 /* Complete */,
-      2 /* Paused */
-    ].includes(status))
+      5 /* Complete */
+    ].includes(status)) {
+      if (this.env.COORDINATOR !== void 0) {
+        await this.ctx.storage.put(OF_CONCURRENCY_RELEASE_PENDING, instance.id);
+        await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
+        await this.releaseTerminalConcurrency(instance.id);
+      }
+      return;
+    }
+    if (status === 2 /* Paused */)
       return;
     if (status === 6 /* WaitingForPause */) {
       await this.ctx.storage.put(PAUSE_DATETIME2, /* @__PURE__ */ new Date()), await this.setStatus(accountId, instance.id, 2 /* Paused */);

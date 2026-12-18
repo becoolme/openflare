@@ -144,6 +144,29 @@ test('workflow.admission.missing-instance-fails-closed', async () => {
   )
 })
 
+test('workflow.admission.wait-release-retries-a-transient-rpc-failure', async () => {
+  let calls = 0
+  const instance = new Activity()
+  instance.env = {
+    COORDINATOR: {
+      idFromName: () => 'workflow',
+      get: () => ({
+        releaseForWait: async () => {
+          calls += 1
+          if (calls === 1) throw new Error('transient')
+        },
+      }),
+    },
+  }
+  instance.instanceId = 'instance-a'
+  instance.ofAdmissionMode = 'queue'
+  instance.ofPendingWaits = 1
+  instance.timeoutHandler = new Semaphore(() => {}, 300000)
+
+  await instance.ofMaybeReleaseConcurrency()
+  assert.equal(calls, 2)
+})
+
 test('workflow.admission.missing-persisted-mode-keeps-legacy-reject-semantics', async () => {
   const instance = new Activity()
   instance.ctx = { storage: { get: async () => undefined } }
