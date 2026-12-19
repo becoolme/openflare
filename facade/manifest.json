@@ -903,6 +903,86 @@
         }
       ]
     },
+    "facade-mtls": {
+      "entrypoint": "MtlsCertificate",
+      "needsBindingBackend": true,
+      "mainModule": "facade/facade-mtls.js",
+      "cpuMs": 2000,
+      "memoryMb": 192,
+      "subRequests": 64,
+      "modules": [
+        {
+          "name": "facade/deadline.js",
+          "dist": "facade/dist/facade/deadline.js",
+          "source": "facade/deadline.ts",
+          "sourceSha256": "be76c52747dfef0d83f1bbfddfeb3a41824f035ebcd8ca8b4b69540b2e1b5dbb",
+          "sha256": "d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"
+        },
+        {
+          "name": "facade/egress/ip.js",
+          "dist": "facade/dist/facade/egress/ip.js",
+          "source": "facade/egress/ip.ts",
+          "sourceSha256": "baa582e799c8545c6b7df0b693b4356dd2781dca75fa9703d38c3909caef11ac",
+          "sha256": "6575c6e66245aebea369d5e97ae7ffc6783652044ed2adc2be462c9df3e7b97b"
+        },
+        {
+          "name": "facade/egress/policy.js",
+          "dist": "facade/dist/facade/egress/policy.js",
+          "source": "facade/egress/policy.ts",
+          "sourceSha256": "327fea030d6bf083d1eb5eb46273e0bcf29c359f4a03ecf5f212aa527d1a8440",
+          "sha256": "e6dc4ee5d55668354c4a180e570142fb0a0df195e6228baa038c4d7a96d72fef"
+        },
+        {
+          "name": "facade/egress/shared.js",
+          "dist": "facade/dist/facade/egress/shared.js",
+          "source": "facade/egress/shared.ts",
+          "sourceSha256": "3c4b4709c4f521e77b13eb275713ac8c70dfad42a09ae1130bb3b56f0db15a0e",
+          "sha256": "c2282ca3ae7a572b69f1683c0b7bebb9ef272f0583655a3eaa03890bb50c0076"
+        },
+        {
+          "name": "facade/facade-mtls.js",
+          "dist": "facade/dist/facade/facade-mtls.js",
+          "source": "facade/facade-mtls.ts",
+          "sourceSha256": "ff5492b7d8f27ee3d0761570b05b2fd219b0a88eae2ea8919f66b48abceca0dd",
+          "sha256": "73f725545bb64aa2a09ee2be926ed831defc7290d970e3a0e15119395cc1894a"
+        },
+        {
+          "name": "facade/props.js",
+          "dist": "facade/dist/facade/props.js",
+          "source": "facade/props.ts",
+          "sourceSha256": "f63a71c31b046ca3c50445ffd3a5ae9221979cf980d64bd80482b4f4ac09f1d5",
+          "sha256": "f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"
+        },
+        {
+          "name": "third_party/open-compute/facade/bindings/json-body.js",
+          "dist": "facade/dist/third_party/open-compute/facade/bindings/json-body.js",
+          "source": "third_party/open-compute/facade/bindings/json-body.ts",
+          "sourceSha256": "d825baf1890f95f520fa6b548b7f1487021e62e287e91670cf050b8bfdd862cd",
+          "sha256": "d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/python-snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/python-snapshot.js",
+          "source": "third_party/open-compute/facade/loader/python-snapshot.ts",
+          "sourceSha256": "a69bc46cd34708e1b57848f60fde07d51b2a331f5c9ed5e5c23067a57bd8d292",
+          "sha256": "97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/shared.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/shared.js",
+          "source": "third_party/open-compute/facade/loader/shared.ts",
+          "sourceSha256": "0bcc1aef30a74df9d90237e4d2ef8276ab346bb0645207575746d9a0dd9feca5",
+          "sha256": "ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"
+        },
+        {
+          "name": "third_party/open-compute/facade/loader/snapshot.js",
+          "dist": "facade/dist/third_party/open-compute/facade/loader/snapshot.js",
+          "source": "third_party/open-compute/facade/loader/snapshot.ts",
+          "sourceSha256": "61cb57e3b0295e97d078553a321a5c3c6c88aeda66cdfb228de62fcb9cdb885b",
+          "sha256": "197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"
+        }
+      ]
+    },
     "facade-ratelimit": {
       "entrypoint": "RateLimiter",
       "needsBindingBackend": false,

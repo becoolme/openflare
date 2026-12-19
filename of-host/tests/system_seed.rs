@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use of_host::artifact::{sha256_hex, ArtifactError, BundleCache, BundleSource};
 use of_host::system_seed::{seed_system_modules, SeedError};
 
-const SERVICES: [&str; 15] = [
+const SERVICES: [&str; 16] = [
     "facade-kv",
     "facade-r2",
     "facade-assets",
@@ -23,6 +23,7 @@ const SERVICES: [&str; 15] = [
     "facade-vectorize",
     "facade-browser",
     "facade-ai",
+    "facade-mtls",
     "of-egress",
     "of-no-network",
 ];

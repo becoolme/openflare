@@ -280,6 +280,7 @@ const NON_INHERITABLE_ENV_KEYS: &[&str] = &[
     "version_metadata",
     "worker_loaders",
     "browser",
+    "mtls_certificates",
 ];
 /// Mirrors @wdl-dev/cli TOP_LEVEL_ONLY_ENV_KEYS.
 const TOP_LEVEL_ONLY_ENV_KEYS: &[&str] = &["name", "keep_vars", "send_metrics"];
@@ -362,7 +363,7 @@ impl std::fmt::Display for ProjectConfigError {
 }
 impl std::error::Error for ProjectConfigError {}
 
-fn unsupported(field: &str, what: Option<&str>) -> ProjectConfigError {
+pub(crate) fn unsupported(field: &str, what: Option<&str>) -> ProjectConfigError {
     ProjectConfigError {
         code: "OF_CONFIG_UNSUPPORTED_FIELD",
         message: format!(
@@ -1857,7 +1858,7 @@ pub fn resolve_env(
 
 // ── normalization (mirrors normalizeWranglerConfig) ──────────────────
 
-fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str, ProjectConfigError> {
+pub(crate) fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str, ProjectConfigError> {
     match v.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         Some(s) => Ok(s),
         None => Err(invalid(field, "must be a non-empty string")),
@@ -1935,7 +1936,7 @@ fn opt_rate(v: Option<&Value>, field: &str) -> Result<Option<f64>, ProjectConfig
         },
     }
 }
-fn table_list<'a>(
+pub(crate) fn table_list<'a>(
     v: &'a Value,
     field: &str,
 ) -> Result<Vec<&'a Map<String, Value>>, ProjectConfigError> {
@@ -3188,6 +3189,7 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     bindings.push(Value::Object(b));
                 }
             }
+            "mtls_certificates" => crate::mtls_bindings::normalize(value, &mut bindings)?,
             "queues" => {
                 // T37: `queues.producers[]` → queue bindings.
                 // T37b: `queues.consumers[]` -> `queueConsumers` (normalized
@@ -5081,6 +5083,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         let mut queue = Map::new();
         let mut service = Map::new();
         let mut pg = Map::new();
+        let mut mtls_certificates = Map::new();
         let mut hyperdrive = Map::new();
         let mut ratelimit = Map::new();
         let mut worker_loaders = Vec::new();
@@ -5190,6 +5193,9 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
                     // `ofpgcred:<id>` (provider-side, never bundled).
                     let id = b.get("id").and_then(|i| i.as_str()).unwrap_or(name);
                     pg.insert(name.into(), Value::from(id));
+                }
+                "mtls_certificate" | "mtlsCertificate" => {
+                    crate::mtls_bindings::project(name, b, &mut mtls_certificates)
                 }
                 "hyperdrive" => {
                     let database_tenant = b
@@ -5337,6 +5343,9 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         }
         if !pg.is_empty() {
             bind.insert("pg".into(), Value::Object(pg));
+        }
+        if !mtls_certificates.is_empty() {
+            bind.insert("mtlsCertificates".into(), Value::Object(mtls_certificates));
         }
         if !hyperdrive.is_empty() {
             bind.insert("hyperdrive".into(), Value::Object(hyperdrive));

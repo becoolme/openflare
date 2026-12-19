@@ -136,7 +136,7 @@ fn platform_and_standalone_host_examples_validate_and_emit() {
             .unwrap_or_else(|e| panic!("{name} emit_mode failed: {e}"));
         match mode {
             of_host::assemble::EmitMode::Capnp { params } => {
-                assert_eq!(params.system_workers.len(), 19); // +facade-qconsumer (T37b), +facade-ratelimit (MIG-16), +facade-k2, +facade-email, +facade-images, +facade-vectorize, +facade-kitesurf, +facade-kitesurf-front, +facade-browser, +facade-ai
+                assert_eq!(params.system_workers.len(), 20); // +facade-qconsumer (T37b), +facade-ratelimit (MIG-16), +facade-k2, +facade-email, +facade-images, +facade-vectorize, +facade-kitesurf, +facade-kitesurf-front, +facade-browser, +facade-ai, +facade-mtls
                 assert_eq!(params.disk_services.len(), 1);
                 assert!(!params.system_compat_date.is_empty());
             }
@@ -238,7 +238,7 @@ fn params_json_from_manifest_fails_closed() {
     assert_eq!(doc["facades"]["vectorize"]["service"], "facade-vectorize");
     assert_eq!(doc["facades"]["browser"]["service"], "facade-browser");
     assert_eq!(doc["facades"]["ai"]["service"], "facade-ai");
-    assert_eq!(doc["systemWorkers"].as_array().unwrap().len(), 19);
+    assert_eq!(doc["systemWorkers"].as_array().unwrap().len(), 20);
     // Platform-declared budgets survive the doc round-trip (the
     // document is re-parsed via RenderParamsFile inside the call).
     let sys = doc["systemWorkers"].as_array().unwrap();

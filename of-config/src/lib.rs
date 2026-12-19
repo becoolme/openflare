@@ -27,6 +27,7 @@ pub mod containers;
 pub mod egress;
 pub mod error;
 mod escape;
+pub(crate) mod facade_bindings;
 pub mod heartbeat;
 pub mod isolation;
 pub mod launch_args;

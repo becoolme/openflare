@@ -297,6 +297,7 @@ means the documented strict subset.
 | `services` | supported — see [Service bindings](bindings/service-bindings.md); `binding`, `service`, `entrypoint` (named entrypoint), `props` (JSON object for `ctx.props`, max 8 KiB); validated at pack | `project_cfg.rs:788` |
 | `worker_loaders` | supported — see [Worker loaders](bindings/worker-loaders.md); per-entry key `binding` only | `project_cfg.rs:820` |
 | `analytics_engine_datasets` | supported — see [Analytics Engine](bindings/analytics-engine.md); per-entry keys `binding`, `dataset`, `remote` | `project_cfg.rs:821` |
+| `mtls_certificates` | partial — client-certificate outbound fetch; per-entry keys `binding`, `certificate_id` (26 lowercase alphanumeric characters); key material never in toml — the provider reads it from the render-inputs credential channel (`mtls-certificates.json`). `env.<binding>.fetch()` relays through `facade-mtls` and the provider, which presents the certificate; redirects pass through unhandled and the egress policy applies. See [mTLS certificates](bindings/mtls-certificates.md) | `project_cfg.rs` `mtls_certificates` arm |
 | `pg` | supported — of-native Postgres binding (`binding`, `id`, `endpoint`, `tenant_slug`, `read_only`); credentials never in toml. Control-plane deploy resolves `id` as a plane PG tenant resource name/id; the provider credential payload remains authoritative for endpoint/slug/readOnly. See [PG](bindings/pg.md) | `project_cfg.rs:846` |
 | `queues` | supported — see [Queues](bindings/queues.md); `producers` (`binding`, `queue`, `delivery_delay`) and `consumers` (`queue`, `max_batch_size`, `max_batch_timeout`, `max_retries`, `dead_letter_queue`, `retry_delay`, `max_concurrency`) | `project_cfg.rs:875` |
 | `unsafe` | partial — `[[unsafe.bindings]]` with `type = "unsafe_eval"` only: `env.<name>` is workerd's `UnsafeEval` object (`.eval`, `.newFunction`, `.newAsyncFunction`, `.newWasmModule`); global `eval`/`new Function` stay blocked in request handlers. Other `type` values fail closed (every other binding kind has a first-class key or no runtime support); other `[unsafe]` keys (`capnp`, `metadata`, …) inject raw workerd/upload structures and are refused | `project_cfg.rs:972` |
@@ -486,7 +487,7 @@ Any other top-level key → `OF_CONFIG_UNSUPPORTED_FIELD`
 
 That includes, non-exhaustively: `ai_search`,
 `ai_search_namespaces`,
-`mtls_certificates`, `pipelines`, `dispatch_namespaces`,
+`pipelines`, `dispatch_namespaces`,
 `wasm_modules`, `text_blobs`, `data_blobs`, `migrations_pattern`,
 `logpush`, `site`, `preview_id` (top level),
 `node_compat`. Inside `routes[]` objects, CF carries `custom_domain`,

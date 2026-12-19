@@ -29,6 +29,10 @@ pub enum ResourceKind {
     Vectorize,
     /// Workers AI binding — upstream inference relay, no OF storage.
     Ai,
+    /// mTLS certificate binding — upstream fetch relay presenting the
+    /// tenant's client certificate; key material never leaves the
+    /// provider credential channel.
+    Mtls,
 }
 
 /// Typed binding resource resolved from the authorized desired state.
@@ -112,6 +116,16 @@ pub enum BindingResource {
         /// Binding name — the resource identifier.
         name: String,
     },
+    /// `{"type":"mtlsCertificate"}` — server-minted certificate id plus
+    /// the rotation fence. The chain and private key never appear here;
+    /// they live in the render-inputs credential channel.
+    MtlsCertificate {
+        /// Platform certificate id (26 lowercase alnum).
+        id: String,
+        /// Rotation fence — the credential payload's revision must
+        /// equal this value or the binding fails closed.
+        revision: u64,
+    },
 }
 
 impl BindingResource {
@@ -128,6 +142,7 @@ impl BindingResource {
             Self::SendEmail { .. } => ResourceKind::Email,
             Self::VectorizeIndex { .. } => ResourceKind::Vectorize,
             Self::Ai { .. } => ResourceKind::Ai,
+            Self::MtlsCertificate { .. } => ResourceKind::Mtls,
         }
     }
 
@@ -148,6 +163,7 @@ impl BindingResource {
             // Same story as send_email — a pure capability keyed by
             // the binding name.
             Self::Ai { name, .. } => name,
+            Self::MtlsCertificate { id, .. } => id,
         }
     }
 }

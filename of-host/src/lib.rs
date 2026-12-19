@@ -72,6 +72,7 @@ pub mod edge_security;
 pub mod endpoint;
 pub mod error_page;
 pub mod exclusion;
+pub(crate) mod facade_refs_toml;
 pub mod geoip;
 pub mod hibernate;
 pub mod ingress;

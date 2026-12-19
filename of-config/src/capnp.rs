@@ -37,6 +37,7 @@ use crate::canonical::utf16_cmp;
 use crate::egress::{EgressPolicy, EGRESS_POLICY_BINDING};
 use crate::error::ConfigError;
 use crate::escape::capnp_text;
+pub(crate) use crate::facade_bindings::{emit_facade_binding, emit_r2_bucket_binding};
 use crate::manifest::{valid_compat_date, valid_compat_flag, valid_module_name, MAX_COMPAT_FLAGS};
 use crate::traffic_split::{
     expand_traffic_split_tenant, log_worker_id, validate_traffic_split_for_render,
@@ -181,6 +182,11 @@ pub struct FacadeRefs {
     /// inner `fetcher` service is this facade → provider's configured
     /// upstream inference adapter.
     pub ai: ServiceEndpoint,
+    /// `mtlsCertificate` bindings → plain service binding to this
+    /// facade's `MtlsCertificate` entrypoint; the facade relays the
+    /// upstream fetch through the provider, which presents the client
+    /// certificate. The isolate never sees key material.
+    pub mtls: ServiceEndpoint,
 }
 
 /// A system module referenced by content digest (the artifact for a
@@ -658,6 +664,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
         ("facades.vectorize", &input.params.facades.vectorize),
         ("facades.browser", &input.params.facades.browser),
         ("facades.ai", &input.params.facades.ai),
+        ("facades.mtls", &input.params.facades.mtls),
     ] {
         // An endpoint must resolve to a defined system worker — and can
         // never be an internal service (`binding-backend`/`outbound-network`
@@ -2266,6 +2273,24 @@ fn emit_binding(
                 capnp_text(&obj),
             ));
         }
+        BindingDesired::MtlsCertificate(m) => {
+            // Same privilege rule as PG: the tenant's binding is a plain
+            // service binding to facade-mtls, which alone holds
+            // BINDING_BACKEND. `namespaceResourceId` pins the certificate
+            // id; the rotation fence (`certificateRevision`) is verified
+            // provider-side against the credential file — it never
+            // travels the facade wire.
+            emit_facade_binding(
+                out,
+                &m.name,
+                &input.params.facades.mtls,
+                &m.certificate_id,
+                worker,
+                input,
+                &m.permissions,
+                &m.name,
+            )?;
+        }
         BindingDesired::Pg(pg) => {
             // Tenant workers never hold `binding-backend` directly —
             // they would be able to forge `x-open-compute-*` identity
@@ -2440,104 +2465,6 @@ fn egress_policy_json(input: &TenantRenderInput<'_>) -> Result<String, ConfigErr
     let mut policy = input.params.egress_policy.clone();
     policy.internal_tcp_targets = internal_tcp_targets(input);
     policy.to_policy_json()
-}
-
-/// Emit `(name = <b>, service = (name = <facade>, entrypoint = <ep>,
-/// props = (json = "<canonical json>"))` — the facade ctx.props contract per
-/// `third_party/open-compute` `bindings/protocol.d.ts`
-/// (`ResourceBindingProps`), with of mappings documented in
-/// `doc/platform/workers-runtime-config.md`.
-fn emit_facade_binding(
-    out: &mut String,
-    binding_name: &str,
-    facade: &ServiceEndpoint,
-    resource_id: &str,
-    worker: &WorkerDesired,
-    input: &TenantRenderInput<'_>,
-    permissions: &snapshot_protocol::compute_desired::BindingPermissions,
-    props_binding_name: &str,
-) -> Result<(), ConfigError> {
-    emit_facade_binding_as(
-        out,
-        "service",
-        binding_name,
-        facade,
-        resource_id,
-        worker,
-        input,
-        permissions,
-        props_binding_name,
-    )
-}
-
-/// Native workerd `r2Bucket` binding to the R2 facade. `Worker.Binding.r2Bucket`
-/// is a `ServiceDesignator`, so the facade/props contract is identical to
-/// [`emit_facade_binding`]; the difference is the tenant-facing surface.
-/// workerd supplies the real `R2Bucket` class (R2ObjectBody results,
-/// httpMetadata/customMetadata option parsing, `delete(key | keys[])`) and
-/// speaks its native R2 wire to the facade's `fetch()`, which the vendored
-/// native adapter serves. A plain `service` binding would instead expose the
-/// raw `R2Transport` RPC methods to the tenant: string bodies are rejected
-/// (stream-only), `get` returns `{meta, body}` without `text()`, and
-/// `delete("k")` posts `{keys: "k"}` which the provider rejects.
-fn emit_r2_bucket_binding(
-    out: &mut String,
-    binding_name: &str,
-    facade: &ServiceEndpoint,
-    resource_id: &str,
-    worker: &WorkerDesired,
-    input: &TenantRenderInput<'_>,
-    permissions: &snapshot_protocol::compute_desired::BindingPermissions,
-    props_binding_name: &str,
-) -> Result<(), ConfigError> {
-    emit_facade_binding_as(
-        out,
-        "r2Bucket",
-        binding_name,
-        facade,
-        resource_id,
-        worker,
-        input,
-        permissions,
-        props_binding_name,
-    )
-}
-
-fn emit_facade_binding_as(
-    out: &mut String,
-    binding_field: &str,
-    binding_name: &str,
-    facade: &ServiceEndpoint,
-    resource_id: &str,
-    worker: &WorkerDesired,
-    input: &TenantRenderInput<'_>,
-    permissions: &snapshot_protocol::compute_desired::BindingPermissions,
-    props_binding_name: &str,
-) -> Result<(), ConfigError> {
-    let props = String::from_utf8(canonical_bytes(&json!({
-        // Wire format `<workerId>~<bindingName>` — matches
-        // of-provider::identity::parse_binding_id (single path segment).
-        // Authorization always names the *declared* binding, even when
-        // the env key is a fixed router constant (T31f/F1).
-        "bindingId": format!("{}~{}", worker.worker_id, props_binding_name),
-        "descriptorSha256": worker.active_version.artifact_digest,
-        "instanceId": input.tenant.tenant_id,
-        "namespaceResourceId": resource_id,
-        "permissions": {"read": permissions.read, "write": permissions.write},
-        "resourceSpecGeneration": input.revision,
-        "versionId": worker.active_version.version_id,
-        "workerId": worker.worker_id,
-    })))
-    .expect("canonical props are utf8");
-    out.push_str(&format!(
-        "        (name = {}, {} = (name = {}, entrypoint = {}, props = (json = {}))),\n",
-        capnp_text(binding_name),
-        binding_field,
-        capnp_text(&facade.service),
-        capnp_text(&facade.entrypoint),
-        capnp_text(&props),
-    ));
-    Ok(())
 }
 
 /// MIG-16: emit a `ratelimit` binding as a plain service binding to the
@@ -2951,7 +2878,12 @@ fn emit_system_worker(
             capnp_text(BINDING_BACKEND_SERVICE),
         ));
     }
-    if system.service_name == params.egress.service {
+    let is_egress = system.service_name == params.egress.service;
+    // facade-mtls evaluates the same egress policy for its relayed
+    // upstream fetches — the policy is meaningless if the mTLS path
+    // could bypass it.
+    let is_mtls = system.service_name == params.facades.mtls.service;
+    if is_egress || is_mtls {
         // The egress worker gets the typed policy as canonical JSON in a
         // text binding; it re-validates the document and fails closed.
         bindings.push(format!(
@@ -2959,6 +2891,8 @@ fn emit_system_worker(
             capnp_text(EGRESS_POLICY_BINDING),
             capnp_text(&egress_policy_json(input)?),
         ));
+    }
+    if is_egress {
         // IMG2: `cf.image` fetch options transform through the shared
         // facade-images worker — wired unconditionally because cf.image
         // is a fetch option, not a declared binding (a tenant that never
@@ -4229,6 +4163,7 @@ fn validate_params(params: &RuntimeParams) -> Result<(), ConfigError> {
         ("facades.pg", &params.facades.pg),
         ("facades.vectorize", &params.facades.vectorize),
         ("facades.ai", &params.facades.ai),
+        ("facades.mtls", &params.facades.mtls),
     ] {
         if !valid_service_name(&endpoint.service) {
             return Err(ConfigError::Identifier(field));

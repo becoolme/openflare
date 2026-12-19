@@ -9,6 +9,9 @@ use of_provider::context::{BindingContext, ResourceKind};
 use of_provider::desired::MemoryDesiredStore;
 use of_provider::error::ProviderError;
 use of_provider::identity::{self, RequestIdentity};
+use of_provider::quota::TenantQuota;
+use of_provider::server::{tenant_router, tenant_router_with_quota, TenantService};
+use of_provider::unixsock;
 use snapshot_protocol::compute_desired::verify_compute_desired;
 use snapshot_protocol::compute_desired::{
     BindingDesired, BindingPermissions, ComputeDesired, KvBinding, QueueBinding, R2Binding,
@@ -19,6 +22,7 @@ use snapshot_protocol::envelope::{sign, RevisionGuard, SignParams, SigningKey, T
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::oneshot;
 
 pub const CELL: &str = "cell-a";
 pub const TENANT: &str = "team-1";
@@ -432,4 +436,43 @@ impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+pub async fn spawn_tenant(svc: Arc<TenantService>) -> (std::net::SocketAddr, oneshot::Sender<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        unixsock::serve(listener, tenant_router(svc), async move {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    (socket, tx)
+}
+
+/// Spawn the quota-wired production router over the same loopback drain path.
+pub async fn spawn_tenant_with_quota(
+    svc: Arc<TenantService>,
+    quota: Arc<TenantQuota>,
+) -> (std::net::SocketAddr, oneshot::Sender<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let socket = listener.local_addr().unwrap();
+    let (tx, rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        unixsock::serve(listener, tenant_router_with_quota(svc, quota), async move {
+            let _ = rx.await;
+        })
+        .await
+        .unwrap();
+    });
+    (socket, tx)
+}
+
+pub fn header_ref(headers: &[(String, String)]) -> Vec<(&str, &str)> {
+    headers
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect()
 }
