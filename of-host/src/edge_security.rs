@@ -1,4 +1,15 @@
 //! HTTP-only rules, evaluated before dispatch or cache access.
+//!
+//! Path and query conditions do not match the request-target spelling
+//! byte-for-byte. The request text is canonicalized once before comparison:
+//! percent triplets are decoded (any hex case), the decoded bytes must be
+//! UTF-8, paths are rooted, duplicate `/` characters are collapsed, and dot
+//! segments are then resolved. Query order, repeated keys and `+` characters
+//! are left unchanged. Condition values are already canonical plaintext and
+//! are not rewritten: write `/admin`, not `/%61dmin`. A malformed percent
+//! triplet or invalid UTF-8 has no canonical form; it matches every
+//! condition on that malformed field so a negative condition cannot become
+//! a bypass for a restrictive rule.
 use crate::route::RouteTarget;
 use axum::extract::Request;
 use of_config::Cidr;
@@ -6,7 +17,7 @@ use snapshot_protocol::edge::{Action, Condition, Field, Op, Policy, Rule};
 use std::{
     collections::{HashMap, VecDeque},
     net::IpAddr,
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::Instant,
 };
 
@@ -174,8 +185,8 @@ pub struct Visitor<'a> {
     pub asn: Option<u32>,
     pub host: &'a str,
     pub req: &'a Request,
-    path: CanonicalText,
-    query: CanonicalText,
+    path: OnceLock<CanonicalText>,
+    query: OnceLock<CanonicalText>,
 }
 impl<'a> Visitor<'a> {
     pub fn new(
@@ -185,24 +196,32 @@ impl<'a> Visitor<'a> {
         host: &'a str,
         req: &'a Request,
     ) -> Self {
-        let path =
-            canonical_path(req.uri().path()).map_or(CanonicalText::Invalid, CanonicalText::Valid);
-        let query = match req.uri().query() {
-            None => CanonicalText::Missing,
-            Some(raw) => canonical_query(raw).map_or(CanonicalText::Invalid, CanonicalText::Valid),
-        };
         Self {
             ip,
             country,
             asn,
             host,
             req,
-            path,
-            query,
+            path: OnceLock::new(),
+            query: OnceLock::new(),
         }
     }
 }
 impl Visitor<'_> {
+    fn path(&self) -> &CanonicalText {
+        self.path.get_or_init(|| {
+            canonical_path(self.req.uri().path())
+                .map_or(CanonicalText::Invalid, CanonicalText::Valid)
+        })
+    }
+
+    fn query(&self) -> &CanonicalText {
+        self.query.get_or_init(|| match self.req.uri().query() {
+            None => CanonicalText::Missing,
+            Some(raw) => canonical_query(raw).map_or(CanonicalText::Invalid, CanonicalText::Valid),
+        })
+    }
+
     fn matches(&self, c: &Condition, policy: &Compiled) -> bool {
         let value = c.value.as_str();
         let text = |s: &str| match c.op {
@@ -214,8 +233,8 @@ impl Visitor<'_> {
         // as matching every condition on that field. Rules are restrictive
         // or observational, so malformed encodings can never become a
         // negative-match bypass.
-        if (c.field == Field::Path && self.path == CanonicalText::Invalid)
-            || (c.field == Field::Query && self.query == CanonicalText::Invalid)
+        if (c.field == Field::Path && self.path() == &CanonicalText::Invalid)
+            || (c.field == Field::Query && self.query() == &CanonicalText::Invalid)
         {
             return true;
         }
@@ -237,11 +256,11 @@ impl Visitor<'_> {
                 text(self.host)
             }),
             Field::Method => Some(text(self.req.method().as_str())),
-            Field::Path => match &self.path {
+            Field::Path => match self.path() {
                 CanonicalText::Valid(path) => Some(text(path)),
                 CanonicalText::Missing | CanonicalText::Invalid => None,
             },
-            Field::Query => match &self.query {
+            Field::Query => match self.query() {
                 CanonicalText::Valid(query) => Some(text(query)),
                 CanonicalText::Missing | CanonicalText::Invalid => None,
             },
