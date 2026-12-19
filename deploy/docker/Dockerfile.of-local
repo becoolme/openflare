@@ -44,6 +44,16 @@ COPY . .
 # disk usage) carries the whole target tree, and two heavy trees in
 # parallel can exceed the runner's free disk.
 RUN set -eux; \
+    case "$(uname -m)" in \
+      x86_64) musl_target=x86_64-unknown-linux-musl ;; \
+      aarch64) musl_target=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported exec-helper build architecture" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "${musl_target}"; \
+    cargo build --release --locked -p of-container-exec-helper --target "${musl_target}"; \
+    if readelf -l "target/${musl_target}/release/of-container-exec-helper" | grep -q INTERP; then \
+      echo "exec helper is dynamically linked" >&2; exit 1; \
+    fi; \
     cargo build --release --locked \
       -p of-local --bin of \
       -p of-host --bin of-host \
@@ -52,6 +62,7 @@ RUN set -eux; \
       -p of-container-agent --bin of-container-agent-supervisor --bin of-container-runner \
       -p of-container-gateway --bin of-container-gateway --bin of-tcp-ingress; \
     mkdir -p /out; \
+    cp "target/${musl_target}/release/of-container-exec-helper" /out/; \
     cp target/release/of target/release/of-host target/release/of-provider \
        target/release/of-sql target/release/of-container-agent-supervisor \
        target/release/of-container-runner target/release/of-container-gateway \
@@ -137,7 +148,7 @@ RUN set -eux; \
     useradd --system --uid "${OF_UID}" --gid of --home-dir /data of; \
     install -d -o of -g of -m 0700 /data /tmp /data/objstore
 
-COPY --from=builder /out/of /out/of-host /out/of-provider /out/of-sql /out/of-container-agent-supervisor /out/of-container-runner /out/of-container-gateway /out/of-tcp-ingress /usr/local/bin/
+COPY --from=builder /out/of /out/of-host /out/of-provider /out/of-sql /out/of-container-agent-supervisor /out/of-container-runner /out/of-container-exec-helper /out/of-container-gateway /out/of-tcp-ingress /usr/local/bin/
 RUN setcap cap_net_bind_service+ep /usr/local/bin/of-container-gateway
 # Co-install the bundler helper next to `of`: resolution step 4 of
 # of-local/src/bundle.rs, so `of deploy` bundles with no OF_BUNDLER

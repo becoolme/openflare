@@ -23,6 +23,7 @@
 pub mod create;
 pub mod docker;
 pub mod exec;
+pub mod exec_helper;
 pub mod gateway;
 pub mod health;
 pub mod inputs;
@@ -273,7 +274,13 @@ async fn serve<F: FirewallApi>(
     // re-synchronized below because either process can start first and because
     // a stale marker must not survive removal of that directory.
     sync_restore_marker(&config);
-    if let Err(error) = exec::write_marker(&config.standalone_dir) {
+    let exec_helper_present = exec_helper::ExecHelper::load()
+        .map(|helper| helper.is_some())
+        .unwrap_or(false);
+    if !exec_helper_present {
+        tracing::warn!("mediated exec helper missing; filesystem exec support is not advertised");
+    }
+    if let Err(error) = exec::write_marker(&config.standalone_dir, exec_helper_present) {
         tracing::warn!(%error, "container exec support marker not written");
     }
     let marker_config = config.clone();

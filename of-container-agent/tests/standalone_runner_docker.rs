@@ -1,13 +1,16 @@
 //! Docker-backed standalone runner rollout test.
 //!
 //! Ignored by default because it requires a Docker daemon with both `runc`
-//! and `runsc` registered. Run explicitly with:
+//! and `runsc` registered. The mediated-exec regression additionally needs a
+//! Linux host build of the runner-supplied helper. Run explicitly with:
 //!
 //! ```text
+//! cargo build -p of-container-exec-helper && \
 //! OF_CONTAINER_RUNNER_DOCKER_TESTS=1 \
 //!   cargo test -p of-container-agent --test standalone_runner_docker -- --ignored
 //! ```
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::Duration;
@@ -105,6 +108,14 @@ struct Cleanup {
     network: String,
     volume: String,
     container: String,
+    preexisting_helper_volumes: BTreeSet<String>,
+}
+
+fn exec_helper_volumes(socket: &Path) -> BTreeSet<String> {
+    docker_lines(socket, &["volume", "ls", "--format", "{{.Name}}"])
+        .into_iter()
+        .filter(|name| name.starts_with("ofxh-"))
+        .collect()
 }
 
 impl Drop for Cleanup {
@@ -121,6 +132,10 @@ impl Drop for Cleanup {
             let _ = docker_output(&self.socket, &["rm", "-f", &id]);
         }
         let _ = docker_output(&self.socket, &["volume", "rm", "-f", &self.volume]);
+        for volume in exec_helper_volumes(&self.socket).difference(&self.preexisting_helper_volumes)
+        {
+            let _ = docker_output(&self.socket, &["volume", "rm", "-f", volume]);
+        }
         let _ = docker_output(&self.socket, &["network", "rm", &self.network]);
     }
 }
@@ -300,6 +315,7 @@ async fn runtime_rollout_preserves_volume_marker() {
         network: naming::bridge_name(&names.network),
         volume: naming::volume_name(&names.tenant, &names.volume),
         container: names.container.clone(),
+        preexisting_helper_volumes: exec_helper_volumes(&socket),
     };
 
     let control = DockerControl::new(socket.clone(), Duration::from_secs(5));
@@ -375,15 +391,20 @@ async fn runtime_rollout_preserves_volume_marker() {
 
 /// End-to-end regression for the mediated exec symlink boundary. This is
 /// ignored by default like the other Docker-backed tests; it uses real
-/// in-container symlinks rather than scripting the resolver output.
+/// in-container symlinks, including a process that continuously swaps one
+/// path between allowed and forbidden targets.
 #[tokio::test]
 #[ignore = "requires Docker"]
-async fn container_exec_canonicalizes_symlinked_paths() {
+async fn container_exec_reads_symlinked_paths_without_toctou() {
     use base64::Engine as _;
     use of_container_agent::standalone::exec;
 
     if !enabled() {
         eprintln!("skipping: set OF_CONTAINER_RUNNER_DOCKER_TESTS=1");
+        return;
+    }
+    if cfg!(not(target_os = "linux")) {
+        eprintln!("skipping: the mediated exec helper must be a Linux executable");
         return;
     }
     let socket = socket();
@@ -428,6 +449,7 @@ async fn container_exec_canonicalizes_symlinked_paths() {
         network: naming::bridge_name(&names.network),
         volume: naming::volume_name(&names.tenant, &names.volume),
         container: names.container.clone(),
+        preexisting_helper_volumes: exec_helper_volumes(&socket),
     };
     let control = DockerControl::new(socket.clone(), Duration::from_secs(5));
     let docker = docker::RealDocker::new(control, Duration::from_secs(300));
@@ -461,7 +483,7 @@ async fn container_exec_canonicalizes_symlinked_paths() {
             &instance,
             "sh",
             "-c",
-            "mkdir -p /app /run/secrets && printf '%s' secret > /run/secrets/db-password && printf '%s\\n' allowed > /data/file.txt && ln -sfn /run/secrets /app/secrets && ln -sfn /data /app/data-link",
+            "mkdir -p /app /run/secrets /data/list && printf '%s' secret > /run/secrets/db-password && printf '%s\\n' allowed > /data/file.txt && printf '%s\\n' public > /data/list/public.txt && touch /tmp/mvtest-src && mv -T /tmp/mvtest-src /tmp/mvtest-dst && ln -sfn /run/secrets /app/secrets && ln -sfn /data /app/data-link && ln -sfn /data/file.txt /app/racy && ln -sfn /data/list /app/racydir",
         ],
     );
     assert!(
@@ -548,6 +570,106 @@ async fn container_exec_canonicalizes_symlinked_paths() {
         .decode(allowed.stdout_base64.unwrap())
         .unwrap();
     assert_eq!(stdout, b"allowed\n");
+
+    // Continuously replace one symlink with either an allowed data file or a
+    // forbidden secret-mount target. Several mediated reads run concurrently; every
+    // zero-exit success must be the allowed bytes, while forbidden samples may
+    // fail. The forbidden bytes must never appear.
+    let swapper = docker_output(
+        &socket,
+        &[
+            "exec",
+            "-d",
+            &instance,
+            "sh",
+            "-c",
+            "while :; do ln -s /data/file.txt /app/racy.new && mv -T /app/racy.new /app/racy; ln -s /run/secrets/db-password /app/racy.new && mv -T /app/racy.new /app/racy; ln -s /data/list /app/racydir.new && mv -T /app/racydir.new /app/racydir; ln -s /run/secrets /app/racydir.new && mv -T /app/racydir.new /app/racydir; done",
+        ],
+    );
+    assert!(
+        swapper.status.success(),
+        "symlink swapper failed: {}",
+        String::from_utf8_lossy(&swapper.stderr)
+    );
+    let read_race_ops: Vec<String> = (0..16)
+        .map(|index| format!("op_read_race_{index:02}"))
+        .collect();
+    let list_race_ops: Vec<String> = (0..16)
+        .map(|index| format!("op_list_race_{index:02}"))
+        .collect();
+    for op in &read_race_ops {
+        write_request(op, exec::T_READ_FILE, "/app/racy");
+    }
+    for op in &list_race_ops {
+        write_request(op, exec::T_LIST_DIRECTORY, "/app/racydir");
+    }
+    let all_race_ops: Vec<_> = read_race_ops.iter().chain(list_race_ops.iter()).collect();
+    for _ in 0..1000 {
+        runner.tick_execs(std::time::Instant::now()).await;
+        if all_race_ops.iter().all(|op| {
+            exec_dir
+                .join(format!("{op}{}", exec::RESULT_SUFFIX))
+                .exists()
+        }) {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    let mut read_sampled = 0usize;
+    let mut list_sampled = 0usize;
+    for (ops, listing) in [(&read_race_ops, false), (&list_race_ops, true)] {
+        for op in ops {
+            let path = exec_dir.join(format!("{op}{}", exec::RESULT_SUFFIX));
+            let result: exec::ExecResult = serde_json::from_slice(
+                &std::fs::read(&path).unwrap_or_else(|_| panic!("race exec {op} never finished")),
+            )
+            .unwrap();
+            if let Some(encoded) = &result.stdout_base64 {
+                let stdout = base64::engine::general_purpose::STANDARD
+                    .decode(encoded)
+                    .unwrap();
+                assert!(
+                    !stdout.windows(6).any(|window| window == b"secret")
+                        && !stdout
+                            .windows(b"db-password".len())
+                            .any(|window| window == b"db-password"),
+                    "forbidden bytes escaped through a symlink swap: {result:?}"
+                );
+            }
+            if result.status == "DONE" && result.exit_code == Some(0) {
+                let stdout = base64::engine::general_purpose::STANDARD
+                    .decode(result.stdout_base64.as_deref().unwrap_or_default())
+                    .unwrap();
+                if listing {
+                    assert!(
+                        stdout
+                            .windows(b"public.txt".len())
+                            .any(|window| window == b"public.txt"),
+                        "{result:?}"
+                    );
+                    list_sampled += 1;
+                } else {
+                    assert_eq!(stdout, b"allowed\n", "{result:?}");
+                    read_sampled += 1;
+                }
+            } else {
+                assert_eq!(
+                    result.code.as_deref(),
+                    Some(exec::E_FORBIDDEN),
+                    "race exec neither read the allowed target nor failed closed: {result:?}"
+                );
+                if listing {
+                    list_sampled += 1;
+                } else {
+                    read_sampled += 1;
+                }
+            }
+        }
+    }
+    assert!(
+        read_sampled > 0 && list_sampled > 0,
+        "race regression sampled neither operation type"
+    );
 
     drop(runner);
     drop(cleanup);
@@ -642,6 +764,7 @@ async fn exposing_public_tcp_mid_first_boot_keeps_the_instance() {
         network: naming::bridge_name(&names.network),
         volume: naming::volume_name(&names.tenant, &names.volume),
         container: names.container.clone(),
+        preexisting_helper_volumes: exec_helper_volumes(&socket),
     };
 
     let control = DockerControl::new(socket.clone(), Duration::from_secs(5));
@@ -814,6 +937,7 @@ async fn stopped_volume_archives_without_a_business_instance() {
         network: naming::bridge_name(&names.network),
         volume: naming::volume_name(&names.tenant, &names.volume),
         container: names.container.clone(),
+        preexisting_helper_volumes: exec_helper_volumes(&socket),
     };
     let control = DockerControl::new(socket.clone(), Duration::from_secs(5));
     let docker = docker::RealDocker::new(control, Duration::from_secs(300));

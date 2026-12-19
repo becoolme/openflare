@@ -19,7 +19,7 @@ pub const DIR: &str = "container-exec";
 pub const RUNNER_MARKER: &str = "runner.json";
 pub const REQUEST_SUFFIX: &str = ".request.json";
 pub const RESULT_SUFFIX: &str = ".result.json";
-pub const MARKER_VERSION: u32 = 1;
+pub const MARKER_VERSION: u32 = 2;
 
 pub const MAX_STDOUT_BYTES: usize = 512 * 1024;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -296,12 +296,15 @@ impl ContainerExecExecutor {
         let Some(marker) = marker else {
             return false;
         };
-        // Path canonicalization is a security capability, not a cosmetic
-        // runner implementation detail. A controller that understands it
-        // must fail closed with an older runner rather than let the lexical
-        // symlink bypass through.
+        // Atomic filesystem reads are a security capability, not a cosmetic
+        // runner implementation detail. A controller that understands the
+        // realpath-to-read race must fail closed with an older runner rather
+        // than let a workload swap the target between two Docker execs.
         marker.get("version").and_then(|v| v.as_u64()) == Some(MARKER_VERSION as u64)
-            && marker.get("canonicalizesPaths").and_then(|v| v.as_bool()) == Some(true)
+            && marker
+                .get("atomicFilesystemReads")
+                .and_then(|v| v.as_bool())
+                == Some(true)
     }
 
     fn cleanup(&self, op_id: &str) {
@@ -615,7 +618,7 @@ mod tests {
         std::fs::write(
             root.path().join(DIR).join(RUNNER_MARKER),
             serde_json::to_vec(
-                &serde_json::json!({"version": MARKER_VERSION, "canonicalizesPaths": true}),
+                &serde_json::json!({"version": MARKER_VERSION, "atomicFilesystemReads": true}),
             )
             .unwrap(),
         )
@@ -631,25 +634,35 @@ mod tests {
     }
 
     #[test]
-    fn runner_marker_must_advertise_path_canonicalization() {
+    fn runner_marker_must_advertise_atomic_filesystem_reads() {
         let root = tempfile::tempdir().unwrap();
         let executor = ContainerExecExecutor::new(root.path());
         let dir = root.path().join(DIR);
         std::fs::create_dir_all(&dir).unwrap();
         let marker = dir.join(RUNNER_MARKER);
 
-        for (canonicalizes, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+        for (atomic, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
             let mut body = serde_json::json!({"version": MARKER_VERSION});
-            if let Some(value) = canonicalizes {
-                body["canonicalizesPaths"] = serde_json::json!(value);
+            if let Some(value) = atomic {
+                body["atomicFilesystemReads"] = serde_json::json!(value);
             }
             std::fs::write(&marker, serde_json::to_vec(&body).unwrap()).unwrap();
             assert_eq!(executor.runner_ready(), expected, "{body}");
         }
+        std::fs::write(
+            &marker,
+            serde_json::to_vec(&serde_json::json!({"version": 1, "atomicFilesystemReads": true}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(
+            !executor.runner_ready(),
+            "a v1 runner must never receive filesystem ops: it canonicalizes and reads in separate execs"
+        );
     }
 
     #[tokio::test]
-    async fn symlink_shaped_path_waits_for_canonicalizing_runner() {
+    async fn symlink_shaped_path_waits_for_atomic_read_runner() {
         let root = tempfile::tempdir().unwrap();
         let executor = ContainerExecExecutor::new(root.path());
         let dir = root.path().join(DIR);
@@ -673,13 +686,13 @@ mod tests {
         ));
         assert!(
             !dir.join(format!("op1{REQUEST_SUFFIX}")).exists(),
-            "older runner received a path it cannot canonicalize"
+            "older runner received a path it cannot read atomically"
         );
 
         std::fs::write(
             &marker,
             serde_json::to_vec(
-                &serde_json::json!({"version": MARKER_VERSION, "canonicalizesPaths": true}),
+                &serde_json::json!({"version": MARKER_VERSION, "atomicFilesystemReads": true}),
             )
             .unwrap(),
         )
@@ -690,7 +703,7 @@ mod tests {
         ));
         assert!(
             dir.join(format!("op1{REQUEST_SUFFIX}")).exists(),
-            "canonicalizing runner did not receive the handoff"
+            "atomic-read runner did not receive the handoff"
         );
     }
 
@@ -717,14 +730,14 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut op = op();
         // `/app/secrets` is lexically allowed, so the controller must hand it
-        // to the runner. When the runner's in-container canonicalization
+        // to the runner. When the runner's in-container atomic filesystem read
         // refuses it as a symlink into a forbidden mount, the controller must
         // propagate that refusal unchanged instead of retrying or masking it.
         op.payload["command"]["path"] = serde_json::json!("/app/secrets/db-password");
         std::fs::write(
             dir.join(RUNNER_MARKER),
             serde_json::to_vec(
-                &serde_json::json!({"version": MARKER_VERSION, "canonicalizesPaths": true}),
+                &serde_json::json!({"version": MARKER_VERSION, "atomicFilesystemReads": true}),
             )
             .unwrap(),
         )

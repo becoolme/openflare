@@ -12,6 +12,7 @@ use std::net::Ipv4Addr;
 
 use serde_json::{json, Map, Value};
 
+use super::exec_helper;
 use super::inputs::Inputs;
 use super::model::StandaloneContainerDesired;
 use super::naming;
@@ -41,6 +42,10 @@ pub struct InstancePlan<'a> {
     pub app_hash: &'a str,
     /// Runtime/quota fingerprint used to create this instance.
     pub host_hash: &'a str,
+    /// `(digest, volume)` of the trusted mediated-exec helper to mount
+    /// read-only. Older instances have none and are replaced under the new
+    /// target fingerprint.
+    pub exec_helper: Option<(&'a str, &'a str)>,
 }
 
 pub struct BuiltCreate {
@@ -143,6 +148,21 @@ pub fn build(plan: &InstancePlan<'_>, inputs: &Inputs) -> Result<BuiltCreate, St
         Some(name)
     };
 
+    if let Some((digest, volume)) = plan.exec_helper {
+        labels.insert(
+            naming::LABEL_EXEC_HELPER.to_string(),
+            Value::String(digest.to_string()),
+        );
+        mounts.push(json!({
+            "Type": "volume",
+            "Source": volume,
+            "Target": exec_helper::MOUNT_TARGET,
+            "ReadOnly": true,
+            "VolumeOptions": { "NoCopy": true },
+        }));
+        volume_names.insert(volume.to_string());
+    }
+
     let memory = i64::from(spec.instance.memory_mib) * 1024 * 1024;
     let mut host_config = json!({
         "Runtime": plan.runtime,
@@ -242,6 +262,7 @@ mod tests {
             spec_hash: "h",
             app_hash: "a",
             host_hash: "host",
+            exec_helper: None,
         }
     }
 
@@ -291,6 +312,30 @@ mod tests {
         assert!(built.secret_volume.is_some());
         assert_eq!(built.volumes.len(), 1);
         assert!(built.body.get("User").is_none());
+    }
+
+    #[test]
+    fn exec_helper_mount_is_read_only_and_digest_labelled() {
+        let spec = container("c1", "d1");
+        let digest = "a".repeat(64);
+        let volume = exec_helper::volume_name_for_digest(&digest);
+        let mut plan = plan(&spec, "runsc");
+        plan.exec_helper = Some((&digest, &volume));
+        let built = build(&plan, &Inputs::default()).unwrap();
+        assert_eq!(
+            built.body["Labels"][naming::LABEL_EXEC_HELPER],
+            json!(digest)
+        );
+        let mount = built.body["HostConfig"]["Mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|mount| mount["Target"] == exec_helper::MOUNT_TARGET)
+            .expect("helper mount missing");
+        assert_eq!(mount["Type"], "volume");
+        assert_eq!(mount["Source"], json!(volume));
+        assert_eq!(mount["ReadOnly"], true);
+        assert_eq!(mount["VolumeOptions"]["NoCopy"], true);
     }
 
     #[test]

@@ -23,6 +23,7 @@ members = [
     "of-objstore",
     "of-sql",
     "of-container-agent",
+    "of-container-exec-helper",
     "of-container-gateway",
     "xtask",
 ]
