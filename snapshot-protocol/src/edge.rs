@@ -40,10 +40,15 @@ pub enum Field {
     /// wildcard that matches subdomains at any depth, but not the apex.
     /// `prefix` and `contains` compare the value literally.
     Host,
+    /// Path after one percent-decoding pass, duplicate-slash collapsing,
+    /// and dot-segment resolution. Condition values are canonical plaintext.
+    /// Malformed encodings fail closed in the runtime matcher.
     Path,
     Method,
     Agent,
     Header,
+    /// Query after one percent-decoding pass. Condition values are canonical
+    /// plaintext. Malformed encodings fail closed in the runtime matcher.
     Query,
 }
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Copy)]
