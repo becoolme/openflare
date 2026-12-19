@@ -72,6 +72,7 @@ pub mod edge_security;
 pub mod endpoint;
 pub mod error_page;
 pub mod exclusion;
+pub(crate) mod facade_refs_toml;
 pub mod geoip;
 pub mod hibernate;
 pub mod ingress;
@@ -102,6 +103,7 @@ pub mod wc_entry;
 pub mod wc_shared;
 pub mod wf_delete;
 pub mod wfops;
+mod worker_classes;
 
 pub use endpoint::WorkerEndpoint;
 pub use launch::{LaunchedWorkerd, ProcessWorkerdLauncher, WorkerdLauncher};

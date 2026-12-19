@@ -30,6 +30,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::path::PathBuf;
 
+mod project_cfg_util;
+mod workflows;
+
 use crate::worker_pkg::WorkerToml;
 use crate::LocalError;
 
@@ -226,15 +229,12 @@ const IGNORED_TOP_LEVEL: &[&str] = &[
     "account_id",
     "workers_dev",
     "send_metrics",
-    "keep_vars",
     "build",
     "tsconfig",
-    // `preserve_file_names`/`upload_source_maps` are upload-detail
-    // knobs: additional modules keep their project-relative names in
-    // the wire table (deterministic, content-addressed already) and
-    // the bundler emits no sourcemaps — accepted and ignored.
+    // `preserve_file_names` is an upload-detail knob: additional
+    // modules keep their project-relative names in the wire table
+    // (deterministic, content-addressed already) — accepted and ignored.
     "preserve_file_names",
-    "upload_source_maps",
     "cwd",
     "config",
     // MIG-14: wrangler `[placement]` (CF Smart Placement / region
@@ -280,6 +280,7 @@ const NON_INHERITABLE_ENV_KEYS: &[&str] = &[
     "version_metadata",
     "worker_loaders",
     "browser",
+    "mtls_certificates",
 ];
 /// Mirrors @wdl-dev/cli TOP_LEVEL_ONLY_ENV_KEYS.
 const TOP_LEVEL_ONLY_ENV_KEYS: &[&str] = &["name", "keep_vars", "send_metrics"];
@@ -362,7 +363,7 @@ impl std::fmt::Display for ProjectConfigError {
 }
 impl std::error::Error for ProjectConfigError {}
 
-fn unsupported(field: &str, what: Option<&str>) -> ProjectConfigError {
+pub(crate) fn unsupported(field: &str, what: Option<&str>) -> ProjectConfigError {
     ProjectConfigError {
         code: "OF_CONFIG_UNSUPPORTED_FIELD",
         message: format!(
@@ -539,7 +540,7 @@ pub(crate) fn load_worker_meta_with(
         .copied()
         .find(|c| worker_dir.join(c).exists())
     {
-        let (config, _resolved, _shadowed) = load_cf_project_config_inner(
+        let (config, resolved, _shadowed) = load_cf_project_config_inner(
             worker_dir,
             cf,
             env_name,
@@ -548,14 +549,15 @@ pub(crate) fn load_worker_meta_with(
             local_dev_skipped.as_deref_mut(),
         )
         .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-        let meta = wrangler_config_to_worker_toml(&config)
+        let mut meta = wrangler_config_to_worker_toml(&config)
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+        meta.keep_vars = resolved_keep_vars(&resolved);
         return Ok((meta, MetaSource::CfConfig(cf.to_string())));
     }
 
     for programmatic in WRANGLER_TS_CANDIDATES {
         if worker_dir.join(programmatic).exists() {
-            let (config, _resolved, _shadowed) = load_wrangler_ts_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_ts_project_config_inner(
                 worker_dir,
                 programmatic,
                 env_name,
@@ -563,8 +565,9 @@ pub(crate) fn load_worker_meta_with(
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::WorkerOwned(e.to_string()))?;
+            meta.keep_vars = resolved_keep_vars(&resolved);
             return Ok((meta, MetaSource::Wrangler(programmatic.to_string())));
         }
     }
@@ -583,15 +586,16 @@ pub(crate) fn load_worker_meta_with(
             Err(LocalError::NoWorkerConfig(worker_dir.to_path_buf()))
         }
         Some(&file) => {
-            let (config, _resolved, _shadowed) = load_wrangler_project_config_inner(
+            let (config, resolved, _shadowed) = load_wrangler_project_config_inner(
                 worker_dir,
                 None,
                 env_name,
                 local_dev_skipped.as_deref_mut(),
             )
             .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
-            let meta = wrangler_config_to_worker_toml(&config)
+            let mut meta = wrangler_config_to_worker_toml(&config)
                 .map_err(|e| LocalError::Worker(Box::leak(e.to_string().into_boxed_str())))?;
+            meta.keep_vars = resolved_keep_vars(&resolved);
             let _ = file;
             Ok((meta, MetaSource::Wrangler(found[0].to_string())))
         }
@@ -1854,7 +1858,7 @@ pub fn resolve_env(
 
 // ── normalization (mirrors normalizeWranglerConfig) ──────────────────
 
-fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str, ProjectConfigError> {
+pub(crate) fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str, ProjectConfigError> {
     match v.as_str().map(|s| s.trim()).filter(|s| !s.is_empty()) {
         Some(s) => Ok(s),
         None => Err(invalid(field, "must be a non-empty string")),
@@ -1863,6 +1867,12 @@ fn req_str<'a>(v: &'a Value, field: &str) -> Result<&'a str, ProjectConfigError>
 fn req_bool(v: &Value, field: &str) -> Result<bool, ProjectConfigError> {
     v.as_bool()
         .ok_or_else(|| invalid(field, "must be a boolean"))
+}
+fn resolved_keep_vars(resolved: &Value) -> bool {
+    resolved
+        .get("keep_vars")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
 }
 fn opt_str<'a>(v: Option<&'a Value>, field: &str) -> Result<Option<&'a str>, ProjectConfigError> {
     match v {
@@ -1926,7 +1936,7 @@ fn opt_rate(v: Option<&Value>, field: &str) -> Result<Option<f64>, ProjectConfig
         },
     }
 }
-fn table_list<'a>(
+pub(crate) fn table_list<'a>(
     v: &'a Value,
     field: &str,
 ) -> Result<Vec<&'a Map<String, Value>>, ProjectConfigError> {
@@ -2111,6 +2121,12 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
         match key.as_str() {
             "name" => {
                 out.insert("name".into(), Value::from(req_str(value, "name")?));
+            }
+            "keep_vars" => {
+                // Validated for wrangler compatibility but omitted from the
+                // normalized bundle input; deploy reads the raw resolved
+                // boolean for control-plane `keepVars`.
+                req_bool(value, "keep_vars")?;
             }
             "main" => {
                 // Wrangler accepts `main = "./x.js"` and normalizes the
@@ -3173,6 +3189,7 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                     bindings.push(Value::Object(b));
                 }
             }
+            "mtls_certificates" => crate::mtls_bindings::normalize(value, &mut bindings)?,
             "queues" => {
                 // T37: `queues.producers[]` → queue bindings.
                 // T37b: `queues.consumers[]` -> `queueConsumers` (normalized
@@ -3828,83 +3845,8 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
                 out.insert("assets".into(), Value::Object(assets));
             }
             "workflows" => {
-                // W1: `[[workflows]]` → `workflows` normalized entries.
-                // Allowed keys per entry: name/binding/class_name/
-                // script_name/limits{steps}; anything else fails closed
-                // (same policy as durable_objects/migrations).
-                let arr = value
-                    .as_array()
-                    .ok_or_else(|| invalid("workflows", "must be an array of tables"))?;
-                let mut out_arr = Vec::with_capacity(arr.len());
-                for (i, e) in arr.iter().enumerate() {
-                    let e = e
-                        .as_object()
-                        .ok_or_else(|| invalid(&format!("workflows[{i}]"), "must be a table"))?;
-                    for k in e.keys() {
-                        match k.as_str() {
-                            "name" | "binding" | "class_name" | "script_name" | "limits" => {}
-                            _ => return Err(unsupported(&format!("workflows[{i}].{k}"), None)),
-                        }
-                    }
-                    let mut w = Map::new();
-                    w.insert(
-                        "name".into(),
-                        Value::from(req_str(
-                            e.get("name").unwrap_or(&Value::Null),
-                            &format!("workflows[{i}].name"),
-                        )?),
-                    );
-                    w.insert(
-                        "binding".into(),
-                        Value::from(req_str(
-                            e.get("binding").unwrap_or(&Value::Null),
-                            &format!("workflows[{i}].binding"),
-                        )?),
-                    );
-                    w.insert(
-                        "className".into(),
-                        Value::from(req_str(
-                            e.get("class_name").unwrap_or(&Value::Null),
-                            &format!("workflows[{i}].class_name"),
-                        )?),
-                    );
-                    if let Some(sn) =
-                        opt_str(e.get("script_name"), &format!("workflows[{i}].script_name"))?
-                    {
-                        w.insert("scriptName".into(), Value::from(sn));
-                    }
-                    if let Some(lim) = e.get("limits") {
-                        let lim = lim.as_object().ok_or_else(|| {
-                            invalid(&format!("workflows[{i}].limits"), "must be a table")
-                        })?;
-                        for k in lim.keys() {
-                            if k.as_str() != "steps" {
-                                return Err(unsupported(
-                                    &format!("workflows[{i}].limits.{k}"),
-                                    None,
-                                ));
-                            }
-                        }
-                        if let Some(steps) = lim.get("steps") {
-                            let steps = steps.as_i64().ok_or_else(|| {
-                                invalid(
-                                    &format!("workflows[{i}].limits.steps"),
-                                    "must be a positive integer",
-                                )
-                            })?;
-                            if steps <= 0 || steps > 100_000 {
-                                return Err(invalid(
-                                    &format!("workflows[{i}].limits.steps"),
-                                    "must be in 1..=100000",
-                                ));
-                            }
-                            w.insert("limitsSteps".into(), Value::from(steps));
-                        }
-                    }
-                    out_arr.push(Value::Object(w));
-                }
-                if !out_arr.is_empty() {
-                    out.insert("workflows".into(), Value::Array(out_arr));
+                if let Some(normalized) = workflows::normalize(value)? {
+                    out.insert("workflows".into(), normalized);
                 }
             }
             "tail_consumers" => {
@@ -3973,6 +3915,15 @@ pub fn normalize_wrangler_config(cfg: &Value, file: &str) -> Result<Value, Proje
             }
             "minify" => {
                 bundle.insert("minify".into(), Value::Bool(req_bool(value, "minify")?));
+            }
+            // Client-side upload policy, not a bundler transform knob:
+            // false omits the generated map from control-plane version
+            // uploads; absent/true keeps the default upload behavior.
+            "upload_source_maps" => {
+                out.insert(
+                    "uploadSourceMaps".into(),
+                    Value::Bool(req_bool(value, "upload_source_maps")?),
+                );
             }
             "keep_names" => {
                 bundle.insert(
@@ -4326,7 +4277,7 @@ pub(crate) fn normalize_base_path(v: &Value, field: &str) -> Result<String, Proj
         return Err(invalid(field, "must not be empty"));
     }
     // `//host` or `scheme:` — a URL, not a pathname.
-    if raw.starts_with("//") || is_url_scheme(raw) {
+    if raw.starts_with("//") || project_cfg_util::is_url_scheme(raw) {
         return Err(invalid(field, "must be a pathname, not a URL"));
     }
     if raw.contains('\\') {
@@ -4872,24 +4823,6 @@ pub fn discover_d1_migration_files(
     Ok(out)
 }
 
-/// `/^[a-zA-Z][a-zA-Z\d+.-]*:/` — an absolute-URL scheme prefix.
-fn is_url_scheme(s: &str) -> bool {
-    let mut chars = s.chars();
-    match chars.next() {
-        Some(c) if c.is_ascii_alphabetic() => {}
-        _ => return false,
-    }
-    for c in chars {
-        if c == ':' {
-            return true;
-        }
-        if !(c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-')) {
-            return false;
-        }
-    }
-    false
-}
-
 /// File selection + parse + env-resolve + normalize — the wrangler path.
 /// Returns (normalized config, resolved raw object, shadowed files).
 pub fn load_wrangler_project_config(
@@ -4975,17 +4908,29 @@ fn load_wrangler_project_config_inner(
 fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectConfigError> {
     let obj = config.as_object().unwrap();
     let mut wire = Map::new();
-    if let Some(v) = obj.get("name") {
-        wire.insert("name".into(), v.clone());
+    // Verbatim scalar/array sections whose normalized key is already the
+    // wire key — including `uploadSourceMaps`, the client-side upload
+    // policy honored by control-plane deploy rather than the bundle.
+    for key in [
+        "name",
+        "compatibilityDate",
+        "compatibilityFlags",
+        "uploadSourceMaps",
+        "queueConsumers",
+        "streamingTailConsumers",
+        "durableObjectBindings",
+        "durableObjectMigrations",
+        "containers",
+        "workflows",
+        "tailConsumers",
+        "observability",
+    ] {
+        if let Some(v) = obj.get(key) {
+            wire.insert(key.into(), v.clone());
+        }
     }
     if let Some(v) = obj.get("main") {
         wire.insert("mainModule".into(), v.clone());
-    }
-    if let Some(v) = obj.get("compatibilityDate") {
-        wire.insert("compatibilityDate".into(), v.clone());
-    }
-    if let Some(v) = obj.get("compatibilityFlags") {
-        wire.insert("compatibilityFlags".into(), v.clone());
     }
     // Per-worker quotas: the wrangler `[limits]` block was normalized
     // into the internal `quotas` shape (all four dimensions, defaults
@@ -5085,31 +5030,6 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
             .collect();
         wire.insert("crons".into(), Value::Array(arr));
     }
-    if let Some(v) = obj.get("queueConsumers") {
-        wire.insert("queueConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("streamingTailConsumers") {
-        wire.insert("streamingTailConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("durableObjectBindings") {
-        wire.insert("durableObjectBindings".into(), v.clone());
-    }
-    if let Some(v) = obj.get("durableObjectMigrations") {
-        wire.insert("durableObjectMigrations".into(), v.clone());
-    }
-    if let Some(v) = obj.get("containers") {
-        wire.insert("containers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("workflows") {
-        wire.insert("workflows".into(), v.clone());
-    }
-    if let Some(v) = obj.get("tailConsumers") {
-        wire.insert("tailConsumers".into(), v.clone());
-    }
-    if let Some(v) = obj.get("observability") {
-        wire.insert("observability".into(), v.clone());
-    }
-
     // W1-r1: STRUCTURAL anti-drop — every normalized top-level key
     // must reach the wire (or be an explicitly documented
     // non-carrying key). Anything else means the projection forgot a
@@ -5120,6 +5040,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         "main",
         "compatibilityDate",
         "compatibilityFlags",
+        "uploadSourceMaps",
         "vars",
         "assets",
         "hostnames",
@@ -5162,6 +5083,7 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         let mut queue = Map::new();
         let mut service = Map::new();
         let mut pg = Map::new();
+        let mut mtls_certificates = Map::new();
         let mut hyperdrive = Map::new();
         let mut ratelimit = Map::new();
         let mut worker_loaders = Vec::new();
@@ -5271,6 +5193,9 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
                     // `ofpgcred:<id>` (provider-side, never bundled).
                     let id = b.get("id").and_then(|i| i.as_str()).unwrap_or(name);
                     pg.insert(name.into(), Value::from(id));
+                }
+                "mtls_certificate" | "mtlsCertificate" => {
+                    crate::mtls_bindings::project(name, b, &mut mtls_certificates)
                 }
                 "hyperdrive" => {
                     let database_tenant = b
@@ -5418,6 +5343,9 @@ fn wrangler_config_to_worker_toml(config: &Value) -> Result<WorkerToml, ProjectC
         }
         if !pg.is_empty() {
             bind.insert("pg".into(), Value::Object(pg));
+        }
+        if !mtls_certificates.is_empty() {
+            bind.insert("mtlsCertificates".into(), Value::Object(mtls_certificates));
         }
         if !hyperdrive.is_empty() {
             bind.insert("hyperdrive".into(), Value::Object(hyperdrive));

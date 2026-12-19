@@ -13,6 +13,31 @@ use of_host::supervisor::TenantAssembler;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+/// Every facade endpoint in this fixture points at the same `sys`
+/// worker; one constructor keeps the fourteen fields in a single place.
+fn sys_facades() -> of_config::FacadeRefs {
+    let ep = || of_config::ServiceEndpoint {
+        service: "sys".into(),
+        entrypoint: "Entrypoint".into(),
+    };
+    of_config::FacadeRefs {
+        kv: ep(),
+        r2: ep(),
+        assets: ep(),
+        pg: ep(),
+        d1: ep(),
+        queue: ep(),
+        k2: ep(),
+        ratelimit: ep(),
+        email: ep(),
+        images: ep(),
+        vectorize: ep(),
+        browser: ep(),
+        ai: ep(),
+        mtls: ep(),
+    }
+}
+
 #[test]
 fn cache_roundtrip_and_digest_eviction() {
     let fx = Fixture::new();
@@ -198,29 +223,9 @@ fn stub_do_storage_classes_cover_workflows_and_dos() {
         enable_sql: true,
         from_worker_id: None,
     }];
-    w.workflows = vec![snapshot_protocol::compute_desired::WorkflowDesired {
-        service_worker_id: None,
-        name: "order-flow".into(),
-        binding: "WF".into(),
-        class_name: "OrderFlow".into(),
-        unique_key: wf_ukey.clone(),
-        limits_steps: Some(0),
-        success_retention_ms: None,
-        error_retention_ms: None,
-        concurrency_limit: None,
-    }];
+    w.workflows = vec![workflow_decl(None, "order-flow", &wf_ukey)];
     let mut wf_only = worker("w2", "b.test", &digest);
-    wf_only.workflows = vec![snapshot_protocol::compute_desired::WorkflowDesired {
-        service_worker_id: None,
-        name: "f".into(),
-        binding: "WF".into(),
-        class_name: "F".into(),
-        unique_key: "f".repeat(64),
-        limits_steps: Some(0),
-        success_retention_ms: None,
-        error_retention_ms: None,
-        concurrency_limit: None,
-    }];
+    wf_only.workflows = vec![workflow_decl(None, "f", &"f".repeat(64))];
     let spec = assembler
         .assemble(&tenant("t1", vec![w, wf_only]), 1, 1)
         .unwrap();
@@ -250,6 +255,8 @@ fn workflow_decl(
         success_retention_ms: None,
         error_retention_ms: None,
         concurrency_limit: None,
+        admission_mode: None,
+        queue_depth_limit: None,
     }
 }
 
@@ -344,60 +351,7 @@ fn assemble_test_params(sys_digest: String) -> of_config::RuntimeParams {
             service: "sys".to_string(),
             entrypoint: "Entrypoint".to_string(),
         },
-        facades: of_config::FacadeRefs {
-            kv: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            r2: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            assets: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            pg: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            d1: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            queue: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            k2: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            ratelimit: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            email: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            images: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            vectorize: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            browser: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            ai: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-        },
+        facades: sys_facades(),
         system_workers: vec![of_config::SystemWorkerRef {
             service_name: "sys".to_string(),
             main_module: "sys.js".to_string(),
@@ -1286,24 +1240,7 @@ fn experimental_params(sys_digest: &str) -> of_config::RuntimeParams {
         egress: endpoint(),
         egress_policy: of_config::EgressPolicy::default(),
         deny_outbound: endpoint(),
-        facades: of_config::FacadeRefs {
-            kv: endpoint(),
-            r2: endpoint(),
-            assets: endpoint(),
-            pg: endpoint(),
-            d1: endpoint(),
-            queue: of_config::ServiceEndpoint {
-                service: "facade-queue".into(),
-                entrypoint: "QueueFacade".into(),
-            },
-            k2: endpoint(),
-            ratelimit: endpoint(),
-            email: endpoint(),
-            images: endpoint(),
-            vectorize: endpoint(),
-            browser: endpoint(),
-            ai: endpoint(),
-        },
+        facades: sys_facades(),
         system_workers: vec![of_config::SystemWorkerRef {
             service_name: "sys".to_string(),
             main_module: "sys.js".to_string(),
@@ -1562,60 +1499,7 @@ fn binding_backend_dir_derives_per_tenant_socket() {
             service: "sys".to_string(),
             entrypoint: "Entrypoint".to_string(),
         },
-        facades: of_config::FacadeRefs {
-            kv: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            r2: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            assets: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            pg: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            d1: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            queue: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            k2: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            ratelimit: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            email: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            images: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            vectorize: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            browser: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-            ai: of_config::ServiceEndpoint {
-                service: "sys".into(),
-                entrypoint: "Entrypoint".into(),
-            },
-        },
+        facades: sys_facades(),
         system_workers: vec![of_config::SystemWorkerRef {
             service_name: "sys".to_string(),
             main_module: "sys.js".to_string(),
@@ -1733,60 +1617,7 @@ fn binding_backend_dir_rekeys_fingerprint() {
                         service: "sys".to_string(),
                         entrypoint: "Entrypoint".to_string(),
                     },
-                    facades: of_config::FacadeRefs {
-                        kv: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        r2: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        assets: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        pg: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        d1: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        queue: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        k2: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        ratelimit: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        email: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        images: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        vectorize: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        browser: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                        ai: of_config::ServiceEndpoint {
-                            service: "sys".into(),
-                            entrypoint: "Entrypoint".into(),
-                        },
-                    },
+                    facades: sys_facades(),
                     system_workers: vec![],
                     disk_services: vec![],
                     system_compat_date: "2024-01-01".to_string(),

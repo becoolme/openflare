@@ -278,6 +278,13 @@ async fn run() -> ExitCode {
         }
         None => None,
     };
+    // mTLS certificate backend — a pure credential-file reader like PG;
+    // construction never touches the network.
+    let mtls_backend = config.mtls.as_ref().map(|m| {
+        std::sync::Arc::new(of_provider::mtls::MtlsBackend::new(std::sync::Arc::new(
+            of_provider::mtls::MtlsCredentialStore::new(m.certificates_file.clone()),
+        )))
+    });
     // MIG-15: pg-wire proxy shares the credential store — the `tcp`
     // payload per credentialRef is its upstream identity source.
     let pg_proxy = match (&config.pg_proxy, &pg_backend) {
@@ -644,6 +651,7 @@ async fn run() -> ExitCode {
         let d1 = d1_client.clone();
         let queue_client = queue_client.clone();
         let pg = pg_backend.clone();
+        let mtls = mtls_backend.clone();
         let vectorize = vectorize.clone();
         let signer = signer.clone();
         let assets = assets.clone();
@@ -704,6 +712,7 @@ async fn run() -> ExitCode {
                 ai: ai_service.clone(),
                 pg: pg.clone(),
                 vectorize: vectorize.clone(),
+                mtls: mtls.clone(),
             });
             // RV-R67: one quota per listener (bounded by live tenants).
             let quota = Arc::new(of_provider::quota::TenantQuota::new_with_inflight(

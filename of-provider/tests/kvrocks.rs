@@ -4,6 +4,9 @@
 
 mod support;
 
+#[path = "support/redis_conn.rs"]
+mod redis_conn;
+
 use of_provider::context::ResourceKind;
 use of_provider::kv::{KvProvider, KvPutOptions, KvrocksKvProvider};
 use support::*;
@@ -44,7 +47,7 @@ async fn kvrocks_round_trip() {
         return;
     };
     let client = redis::Client::open(url).unwrap();
-    let conn = client.get_multiplexed_async_connection().await.unwrap();
+    let conn = redis_conn::connect(&client).await;
     let provider = KvrocksKvProvider::new(conn);
     let ctx = ctx();
     let options = KvPutOptions {
@@ -80,7 +83,7 @@ async fn kvrocks_purge_is_index_bounded_and_scoped() {
         return;
     };
     let client = redis::Client::open(url).unwrap();
-    let conn = client.get_multiplexed_async_connection().await.unwrap();
+    let conn = redis_conn::connect(&client).await;
     let provider = KvrocksKvProvider::new(conn);
 
     let uniq = chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default();
@@ -149,7 +152,7 @@ async fn kvrocks_sweep_reaps_expired_index_members() {
         return;
     };
     let client = redis::Client::open(url).unwrap();
-    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let mut conn = redis_conn::connect(&client).await;
     let provider = KvrocksKvProvider::new(conn.clone());
     let ctx = ctx();
     let uniq = format!(

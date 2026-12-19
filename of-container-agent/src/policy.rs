@@ -11,9 +11,10 @@ use serde_json::{Map, Value};
 
 mod standalone;
 pub(crate) use standalone::{
-    assert_backup_helper_create, assert_restore_helper_create, assert_standalone_create,
-    BackupHelperCreateExpectation, RestoreHelperCreateExpectation, StandaloneCreateExpectation,
-    BACKUP_HELPER_ENTRYPOINT, BACKUP_HELPER_ROLE, RESTORE_HELPER_CAP_ADD, RESTORE_HELPER_CMD,
+    assert_backup_helper_create, assert_exec_helper_installer_create, assert_restore_helper_create,
+    assert_standalone_create, BackupHelperCreateExpectation, ExecHelperInstallerCreateExpectation,
+    RestoreHelperCreateExpectation, StandaloneCreateExpectation, BACKUP_HELPER_ENTRYPOINT,
+    BACKUP_HELPER_ROLE, EXEC_HELPER_ROLE, RESTORE_HELPER_CAP_ADD, RESTORE_HELPER_CMD,
     RESTORE_HELPER_LABEL_OP, RESTORE_HELPER_ROLE, STANDALONE_CAP_ADD,
 };
 

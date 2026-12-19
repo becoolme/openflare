@@ -185,6 +185,7 @@ fn emit_config(
     tenant: &TenantDesired,
     worker_id: &str,
     port: u16,
+    cron_port: u16,
     cache_addr: &str,
 ) -> PathBuf {
     let manifest_raw = std::fs::read_to_string(facade_root().join("manifest.json")).unwrap();
@@ -274,7 +275,6 @@ fn emit_config(
             }
         }
     }
-    let cron_port = free_ports(1)[0];
     let text = out
         .text
         .replace(
@@ -365,7 +365,7 @@ fn real_workerd_cache_lifecycle() {
     let _serial = SMOKE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
-    let mut ports = free_ports(2).into_iter();
+    let mut ports = free_ports(3).into_iter();
     let port = ports.next().unwrap();
     let cache_port = ports.next().unwrap();
     let tenant = tenant_json("w-c1-1", "team-c1");
@@ -374,6 +374,7 @@ fn real_workerd_cache_lifecycle() {
         &tenant,
         "w-c1-1",
         port,
+        ports.next().unwrap(),
         &format!("127.0.0.1:{cache_port}"),
     );
     let proc = spawn(
@@ -488,7 +489,7 @@ fn real_workerd_cache_tenant_isolation() {
     let _serial = SMOKE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
-    let mut ports = free_ports(4).into_iter();
+    let mut ports = free_ports(6).into_iter();
     let port_a = ports.next().unwrap();
     let port_b = ports.next().unwrap();
     let cache_a = ports.next().unwrap();
@@ -501,6 +502,7 @@ fn real_workerd_cache_tenant_isolation() {
         &ta,
         "w-c1-a",
         port_a,
+        ports.next().unwrap(),
         &format!("127.0.0.1:{cache_a}"),
     );
     std::fs::create_dir_all(dir.join("b")).unwrap();
@@ -509,6 +511,7 @@ fn real_workerd_cache_tenant_isolation() {
         &tb,
         "w-c1-b",
         port_b,
+        ports.next().unwrap(),
         &format!("127.0.0.1:{cache_b}"),
     );
     let mut proc_a = spawn(
@@ -574,9 +577,10 @@ fn real_workerd_cache_absent() {
     let _serial = SMOKE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
-    let port = free_port();
+    let ports = free_ports(2);
+    let port = ports[0];
     let tenant = tenant_json("w-c1-0", "team-none");
-    let cfg = emit_config(&dir, &tenant, "w-c1-0", port, "");
+    let cfg = emit_config(&dir, &tenant, "w-c1-0", port, ports[1], "");
     let proc = spawn(&bin, &cfg, &dir, &[]);
     assert!(wait_ready(port));
     let (_, body) = http(port, "/put?k=/a&v=hi");
@@ -623,7 +627,7 @@ fn real_workerd_cache_unix_socket() {
         }
         Err(e) => panic!("probe unix bind in {:?}: {e}", rel_dir),
     }
-    let mut ports = free_ports(1).into_iter();
+    let mut ports = free_ports(2).into_iter();
     let port = ports.next().unwrap();
     let tenant = tenant_json("w-c1u-1", "team-c1u");
     let cfg = emit_config(
@@ -631,6 +635,7 @@ fn real_workerd_cache_unix_socket() {
         &tenant,
         "w-c1u-1",
         port,
+        ports.next().unwrap(),
         &format!("unix:{}", sock.display()),
     );
     let proc = spawn(

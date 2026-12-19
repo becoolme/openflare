@@ -271,6 +271,7 @@ Node.
 | --- | --- | --- |
 | `build` | CLI build effect | `[build] command` is omitted from the normalized runtime config, but the CLI reads it from a static `wrangler.toml`/`wrangler.json`/`wrangler.jsonc` and runs it through `sh -c` before `of check`, `of build`, `of deploy`, and the initial `of dev` deploy for a non-vite project; `of dev` can run it again for watched rebuilds. `of check` is therefore not side-effect-free for such a project. `cwd` selects an in-project command directory and `watch_dir` scopes dev rebuilds. |
 | `placement`, including `placement.mode` | accepted but unapplied hint | accepted and dropped as a whole. Smart Placement and region hints have no scheduling effect and do not change the normalized bundle input. |
+| `keep_vars` | control-plane deploy hint | validated as a boolean and omitted from the normalized runtime config; control-plane deploy sends `keepVars: true` so remote-only vars survive, while standalone deploys ignore it. |
 | `containers` | normalized runtime setting (partial) | the strict digest-pinned subset is normalized and projected into the worker-version input. This is packaging validation, not proof of a live container deployment or control-plane rollout of this form; see [Containers](bindings/containers.md). |
 | `containers[].name`, `containers[].image_build_context`, `containers[].image_vars`, `containers[].rollout`, `containers[].constraints`, `containers[].ssh` | unsupported fields | fail closed with `OF_CONFIG_UNSUPPORTED_FIELD`; nested image build keys do the same. |
 
@@ -296,6 +297,7 @@ means the documented strict subset.
 | `services` | supported — see [Service bindings](bindings/service-bindings.md); `binding`, `service`, `entrypoint` (named entrypoint), `props` (JSON object for `ctx.props`, max 8 KiB); validated at pack | `project_cfg.rs:788` |
 | `worker_loaders` | supported — see [Worker loaders](bindings/worker-loaders.md); per-entry key `binding` only | `project_cfg.rs:820` |
 | `analytics_engine_datasets` | supported — see [Analytics Engine](bindings/analytics-engine.md); per-entry keys `binding`, `dataset`, `remote` | `project_cfg.rs:821` |
+| `mtls_certificates` | partial — client-certificate outbound fetch; per-entry keys `binding`, `certificate_id` (26 lowercase alphanumeric characters); key material never in toml — the provider reads it from the render-inputs credential channel (`mtls-certificates.json`). `env.<binding>.fetch()` relays through `facade-mtls` and the provider, which presents the certificate; redirects pass through unhandled and the egress policy applies. See [mTLS certificates](bindings/mtls-certificates.md) | `project_cfg.rs` `mtls_certificates` arm |
 | `pg` | supported — of-native Postgres binding (`binding`, `id`, `endpoint`, `tenant_slug`, `read_only`); credentials never in toml. Control-plane deploy resolves `id` as a plane PG tenant resource name/id; the provider credential payload remains authoritative for endpoint/slug/readOnly. See [PG](bindings/pg.md) | `project_cfg.rs:846` |
 | `queues` | supported — see [Queues](bindings/queues.md); `producers` (`binding`, `queue`, `delivery_delay`) and `consumers` (`queue`, `max_batch_size`, `max_batch_timeout`, `max_retries`, `dead_letter_queue`, `retry_delay`, `max_concurrency`) | `project_cfg.rs:875` |
 | `unsafe` | partial — `[[unsafe.bindings]]` with `type = "unsafe_eval"` only: `env.<name>` is workerd's `UnsafeEval` object (`.eval`, `.newFunction`, `.newAsyncFunction`, `.newWasmModule`); global `eval`/`new Function` stay blocked in request handlers. Other `type` values fail closed (every other binding kind has a first-class key or no runtime support); other `[unsafe]` keys (`capnp`, `metadata`, …) inject raw workerd/upload structures and are refused | `project_cfg.rs:972` |
@@ -314,7 +316,7 @@ means the documented strict subset.
 | `triggers` | supported — `crons` only; see [Cron Triggers](bindings/cron-triggers.md) | `project_cfg.rs:1179` |
 | `route` / `routes` | supported — pattern strings or `{ pattern }` → `routeHostnames`; `{ pattern, custom_domain = true }` → `customDomains` (bare FQDN claim, `enabled = false` drops it); `zone_name`/`zone_id`/`previews_enabled` accepted and ignored; `route` and `routes` are mutually exclusive (`OF_CONFIG_INVALID`) | `project_cfg.rs:1591`, `route_to_hostname` `:555` |
 | `assets` | supported — see [Static assets](bindings/static-assets.md); `directory`, `binding`, `html_handling`, `not_found_handling`, `run_worker_first`, `base_path` | `project_cfg.rs:1235` |
-| `workflows` | supported — see [Workflows](bindings/workflows.md); `name`, `binding`, `class_name`, `script_name`, `limits.steps` | `project_cfg.rs:1269` |
+| `workflows` | supported — see [Workflows](bindings/workflows.md); `name`, `binding`, `class_name`, `script_name`, `limits.steps`, `admission_mode`, `queue_depth_limit` | `project_cfg/workflows.rs` |
 | `tail_consumers` | supported — see [Tail Workers](bindings/tail-workers.md); `service` table or legacy string entries; distinct same-tenant already-deployed consumers, deduped, max 16; empty list valid | `project_cfg.rs:1352` |
 | `streaming_tail_consumers` | supported — Streaming Tail Workers; per-entry key `service` only; same same-tenant resolution as `tail_consumers`, rendered as workerd `streamingTails` designators so the consumer's `tailStream()` receives the event stream; one channel per consumer | `project_cfg.rs` `streaming_tail_consumers` |
 | `limits` | supported — see [Per-worker quotas](quotas.md); `cpu_ms` (1..300000) and `subrequests` (0..10000); other keys rejected | `project_cfg.rs:1393` |
@@ -326,6 +328,7 @@ means the documented strict subset.
 | `no_bundle` | supported — `false` (default) bundles `main` + its import graph into one esModule via rolldown (the Rust bundler behind rolldown-vite), matching wrangler's esbuild step: `cloudflare:*`/`node:*` specifiers, bare Node builtins under `nodejs_compat`, and rule-typed files stay external and ship as wire modules; dynamic `import()` code-splits into lazily loaded esModule chunks. Imports under dot-prefixed directories fail closed unless they are inside the dot-directory build root that contains `main`; `.git` and `.of` are never module sources. pnpm's `node_modules/.pnpm` store counts as ordinary dependencies. `true` keeps the directory-scan module table (wrangler's unbundled upload shape) | `project_cfg.rs`; `bundle.rs`; `worker_pkg.rs` `gather_bundled` |
 | `find_additional_modules` | supported — when bundling, unimported files matching `rules` under `base_dir` also ship as wire modules (CF default: `true` under `no_bundle`, `false` otherwise; here it must be explicit when bundling is on) | `project_cfg.rs`; `worker_pkg.rs` `gather_bundled` |
 | `minify` | supported — forwarded to the bundler's minifier | `bundle.rs` |
+| `upload_source_maps` | supported — minified bundled workers emit a hidden source-map v3 document for the entry module. Control-plane `of deploy` uploads it as private version metadata so exception stack traces can be remapped. `false` opts out of generation and upload. Local development log remapping is not implemented. Source maps for lazily imported non-entry chunks are not uploaded yet | `bundle.rs`; `worker_pkg.rs`; control-plane deploy in `of.rs` |
 | `keep_names` | supported — forwarded to the bundler (default `true`, like wrangler) | `bundle.rs` |
 | `define` | supported — `{ IDENT: "<js expression>" }` identifier replacement at bundle time; values are code snippets, never secrets | `project_cfg.rs`; `bundle.rs` |
 | `jsx_factory`, `jsx_fragment` | supported — classic JSX pragma forwarded to the transform (wrangler/esbuild semantics; without them the transform keeps automatic-runtime JSX) | `bundle.rs` |
@@ -450,14 +453,18 @@ Accepted but unapplied hints:
 - `preserve_file_names` — wire modules keep deterministic
   project-relative names; there is no content-hash naming step for the
   knob to steer.
-- `upload_source_maps` — the bundler emits no sourcemap upload for the
-  knob to steer.
 
 Ignored metadata and transport fields:
 
-`account_id`, `workers_dev`, `send_metrics`, `keep_vars`,
+`account_id`, `workers_dev`, `send_metrics`,
 `cwd`, `config`, `$schema`, `configPath`, `userConfigPath`,
 `topLevelName`, `definedEnvironments`.
+
+`keep_vars` is validated as a boolean and is not part of the normalized
+runtime config. Control-plane `of deploy` reads the resolved value and
+sends `keepVars: true` on version creation so remote-only vars survive
+(local vars still overwrite same-name remote vars). Standalone deploys
+ignore it.
 
 Also accepted and then dropped inside supported blocks:
 
@@ -480,7 +487,7 @@ Any other top-level key → `OF_CONFIG_UNSUPPORTED_FIELD`
 
 That includes, non-exhaustively: `ai_search`,
 `ai_search_namespaces`,
-`mtls_certificates`, `pipelines`, `dispatch_namespaces`,
+`pipelines`, `dispatch_namespaces`,
 `wasm_modules`, `text_blobs`, `data_blobs`, `migrations_pattern`,
 `logpush`, `site`, `preview_id` (top level),
 `node_compat`. Inside `routes[]` objects, CF carries `custom_domain`,

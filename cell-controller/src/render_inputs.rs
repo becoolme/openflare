@@ -60,6 +60,12 @@ pub struct TenantInputs {
     /// never enters an isolate's env.
     #[serde(default)]
     pub pg: std::collections::BTreeMap<String, PgCredential>,
+    /// `certificateId → provider certificate payload` for mTLS
+    /// certificate bindings. Written to `mtls-certificates.json` —
+    /// provider-side only; the private key never enters an isolate's
+    /// env or the signed snapshot.
+    #[serde(default)]
+    pub mtls: std::collections::BTreeMap<String, MtlsCredential>,
     #[serde(default)]
     pub unavailable: Vec<String>,
 }
@@ -133,6 +139,19 @@ pub struct PgTcpCredential {
     pub sslrootcert: Option<String>,
 }
 
+/// One mTLS certificate payload — trusted-side only. `certificate_pem`
+/// is the leaf-first PEM chain the upstream expects; `private_key_pem`
+/// is the unencrypted PKCS#8/SEC1/PKCS#1 key. `revision` is the rotation
+/// fence the signed binding's `certificateRevision` must equal — a
+/// mismatch or absence fails the binding closed provider-side.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MtlsCredential {
+    pub revision: u64,
+    pub certificate_pem: String,
+    pub private_key_pem: String,
+}
+
 /// The exact libpq `sslmode` vocabulary the runtime honors.
 const SSLMODES: &[&str] = &[
     "disable",
@@ -150,6 +169,9 @@ const MAX_TENANTS: usize = 1024;
 const MAX_REF_LEN: usize = 256;
 const MAX_VALUE_LEN: usize = 64 * 1024;
 const MAX_FINGERPRINT_LEN: usize = 128;
+/// Mirrors the control-plane per-team certificate cap — the payload
+/// must never carry more than a team's full inventory.
+const MAX_MTLS_PER_TENANT: usize = 100;
 
 impl RenderInputsPayload {
     pub fn validate(&self) -> Result<(), String> {
@@ -169,6 +191,31 @@ impl RenderInputsPayload {
                 }
                 if v.len() > MAX_VALUE_LEN {
                     return Err("value too large".into());
+                }
+            }
+            if t.mtls.len() > MAX_MTLS_PER_TENANT {
+                return Err("too many mtls certificates".into());
+            }
+            for (certificate_id, cert) in &t.mtls {
+                if certificate_id.len() != 26
+                    || !certificate_id
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                {
+                    return Err("mtls certificate id invalid".into());
+                }
+                if cert.revision == 0 {
+                    return Err("mtls certificate revision invalid".into());
+                }
+                if cert.certificate_pem.len() > MAX_VALUE_LEN
+                    || !cert.certificate_pem.contains("-----BEGIN CERTIFICATE-----")
+                {
+                    return Err("mtls certificate pem outside bounds".into());
+                }
+                if cert.private_key_pem.len() > MAX_VALUE_LEN
+                    || !cert.private_key_pem.contains("PRIVATE KEY-----")
+                {
+                    return Err("mtls private key pem outside bounds".into());
                 }
             }
             for credential in t.pg.values() {
@@ -422,11 +469,17 @@ pub const CONTAINER_REGISTRY_CREDENTIALS_FILE: &str = "container-registry-creden
 /// atomically replaced (same rules as render-inputs.json).
 pub const PG_CREDENTIALS_FILE: &str = "pg-credentials.json";
 
+/// Provider-facing mTLS certificate file — `{tenants: {tenantId:
+/// {certificateId: {revision, certificatePem, privateKeyPem}}}}`, 0600,
+/// atomically replaced (same rules as pg-credentials.json). Consumed
+/// only by of-provider; the private key never enters an isolate.
+pub const MTLS_CREDENTIALS_FILE: &str = "mtls-certificates.json";
+
 /// Materialize a payload into `<dir>/render-inputs.json` together with
-/// the PG and container-registry credential files. All three documents
-/// are staged as fsynced temp files first and renamed (credentials
+/// the PG, container-registry and mTLS credential files. All four
+/// documents are staged as fsynced temp files first and renamed (credentials
 /// before render-inputs) only once every stage succeeded, so a failed
-/// write leaves the previous three-file generation untouched and the
+/// write leaves the previous four-file generation untouched and the
 /// host never renders new vars/secrets against stale credentials.
 /// Secrets for `unavailable` tenants are dropped (B5): referencing
 /// generations then hit host's render-inputs-unavailable, unaffected
@@ -510,6 +563,33 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
     }
     let pg_doc = serde_json::json!({ "tenants": pg });
 
+    // mTLS certificate material in its own provider-only file (same
+    // rule as pg). Unavailable tenants lose their mtls map entirely.
+    let mut mtls = serde_json::Map::new();
+    for (team, t) in &payload.tenants {
+        if t.unavailable.is_empty() && !t.mtls.is_empty() {
+            mtls.insert(
+                team.clone(),
+                serde_json::Value::Object(
+                    t.mtls
+                        .iter()
+                        .map(|(k, v)| {
+                            (
+                                k.clone(),
+                                serde_json::json!({
+                                    "revision": v.revision,
+                                    "certificatePem": v.certificate_pem,
+                                    "privateKeyPem": v.private_key_pem,
+                                }),
+                            )
+                        })
+                        .collect(),
+                ),
+            );
+        }
+    }
+    let mtls_doc = serde_json::json!({ "tenants": mtls });
+
     let registry_credentials =
         serde_json::Map::from_iter(payload.container_registry.iter().filter_map(
             |(credential_ref, credential)| {
@@ -531,9 +611,9 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
         ));
     let registry_doc = serde_json::json!({ "credentials": registry_credentials });
 
-    // Stage all three documents as fsynced temp files FIRST: every
+    // Stage all four documents as fsynced temp files FIRST: every
     // fallible write (disk full, permissions) fails here, before any
-    // target is replaced, so the previous three-file set stays intact
+    // target is replaced, so the previous four-file set stays intact
     // as one generation. The rename phase then replaces the credential
     // files first and render-inputs.json LAST — the host renders new
     // vars/secrets only after the credentials they reference are
@@ -560,12 +640,23 @@ pub fn write_render_inputs(dir: &Path, payload: &RenderInputsPayload) -> Result<
         0o600,
     )
     .map_err(|e| format!("{CONTAINER_REGISTRY_CREDENTIALS_FILE}: {e}"))?;
+    let staged_mtls = of_securefs::stage_write(
+        &dir.join(MTLS_CREDENTIALS_FILE),
+        serde_json::to_string(&mtls_doc)
+            .unwrap_or_default()
+            .as_bytes(),
+        0o600,
+    )
+    .map_err(|e| format!("{MTLS_CREDENTIALS_FILE}: {e}"))?;
     staged_pg
         .commit()
         .map_err(|e| format!("{PG_CREDENTIALS_FILE}: {e}"))?;
     staged_registry
         .commit()
         .map_err(|e| format!("{CONTAINER_REGISTRY_CREDENTIALS_FILE}: {e}"))?;
+    staged_mtls
+        .commit()
+        .map_err(|e| format!("{MTLS_CREDENTIALS_FILE}: {e}"))?;
     staged_render
         .commit()
         .map_err(|e| format!("{RENDER_INPUTS_FILE}: {e}"))
@@ -1022,5 +1113,99 @@ mod tests {
         );
         assert!(unknown.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn mtls_payload() -> RenderInputsPayload {
+        serde_json::from_str(
+            r#"{"fingerprint":"fp","tenants":{"t1":{"vars":{},"secrets":{},"mtls":{"aaaaaaaaaaaaaaaaaaaaaaaaaa":{"revision":3,"certificatePem":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n","privateKeyPem":"-----BEGIN PRIVATE KEY-----\nMC4CAQ\n-----END PRIVATE KEY-----\n"}}}}}"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn mtls_certificates_written_provider_side_only() {
+        let dir = tmp("mtls-write");
+        write_render_inputs(&dir, &mtls_payload()).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(MTLS_CREDENTIALS_FILE)).unwrap(),
+        )
+        .unwrap();
+        let entry = &doc["tenants"]["t1"]["aaaaaaaaaaaaaaaaaaaaaaaaaa"];
+        assert_eq!(entry["revision"], 3);
+        assert!(entry["certificatePem"]
+            .as_str()
+            .unwrap()
+            .contains("BEGIN CERTIFICATE"));
+        assert!(entry["privateKeyPem"]
+            .as_str()
+            .unwrap()
+            .contains("PRIVATE KEY"));
+        // 0600 — private key material
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(dir.join(MTLS_CREDENTIALS_FILE))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+        }
+        // the host-visible render inputs must NEVER carry key material:
+        // neither the mtls map nor any PEM bytes leak across.
+        let host_doc = std::fs::read_to_string(dir.join(RENDER_INPUTS_FILE)).unwrap();
+        assert!(!host_doc.contains("PRIVATE KEY"));
+        assert!(!host_doc.contains("BEGIN CERTIFICATE"));
+        assert!(!host_doc.contains("aaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unavailable_tenant_mtls_is_omitted() {
+        let dir = tmp("mtls-unavail");
+        let p: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"fp","tenants":{"bad":{"vars":{},"secrets":{},"unavailable":["x"],"mtls":{"aaaaaaaaaaaaaaaaaaaaaaaaaa":{"revision":1,"certificatePem":"-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n","privateKeyPem":"-----BEGIN PRIVATE KEY-----\ny\n-----END PRIVATE KEY-----\n"}}},"good":{"vars":{},"secrets":{},"mtls":{"bbbbbbbbbbbbbbbbbbbbbbbbbb":{"revision":1,"certificatePem":"-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n","privateKeyPem":"-----BEGIN PRIVATE KEY-----\ny\n-----END PRIVATE KEY-----\n"}}}}}"#,
+        )
+        .unwrap();
+        write_render_inputs(&dir, &p).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join(MTLS_CREDENTIALS_FILE)).unwrap(),
+        )
+        .unwrap();
+        assert!(doc["tenants"].get("bad").is_none());
+        assert!(doc["tenants"]["good"]["bbbbbbbbbbbbbbbbbbbbbbbbbb"].is_object());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mtls_validation_rejects_bad_shape() {
+        // revision 0 — the fence could never match a positive control-
+        // plane revision, silently bricking the binding.
+        let bad_revision: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"fp","tenants":{"t":{"vars":{},"secrets":{},"mtls":{"aaaaaaaaaaaaaaaaaaaaaaaaaa":{"revision":0,"certificatePem":"-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n","privateKeyPem":"-----BEGIN PRIVATE KEY-----\ny\n-----END PRIVATE KEY-----\n"}}}}}"#,
+        )
+        .unwrap();
+        assert!(bad_revision.validate().is_err());
+        // non-canonical certificate id
+        let bad_id: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"fp","tenants":{"t":{"vars":{},"secrets":{},"mtls":{"short":{"revision":1,"certificatePem":"-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n","privateKeyPem":"-----BEGIN PRIVATE KEY-----\ny\n-----END PRIVATE KEY-----\n"}}}}}"#,
+        )
+        .unwrap();
+        assert!(bad_id.validate().is_err());
+        // certificate pem without a certificate block
+        let bad_pem: RenderInputsPayload = serde_json::from_str(
+            r#"{"fingerprint":"fp","tenants":{"t":{"vars":{},"secrets":{},"mtls":{"aaaaaaaaaaaaaaaaaaaaaaaaaa":{"revision":1,"certificatePem":"garbage","privateKeyPem":"-----BEGIN PRIVATE KEY-----\ny\n-----END PRIVATE KEY-----\n"}}}}}"#,
+        )
+        .unwrap();
+        assert!(bad_pem.validate().is_err());
+        // unknown fields in the entry fail closed (deny_unknown_fields)
+        assert!(serde_json::from_str::<RenderInputsPayload>(
+            r#"{"fingerprint":"fp","tenants":{"t":{"vars":{},"secrets":{},"mtls":{"aaaaaaaaaaaaaaaaaaaaaaaaaa":{"revision":1,"certificatePem":"-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n","privateKeyPem":"-----BEGIN PRIVATE KEY-----\ny\n-----END PRIVATE KEY-----\n","extra":1}}}}}"#,
+        )
+        .is_err());
+        // the well-formed payload validates
+        assert!(mtls_payload().validate().is_ok());
     }
 }

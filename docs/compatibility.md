@@ -201,7 +201,7 @@ Any unrecognized wrangler key fails the deploy with
 Notable Cloudflare features with no OpenFlare counterpart: Workers AI
 (`ai`), AI Search (`ai_search`,
 `ai_search_namespaces`), Pipelines, dispatch namespaces
-(`dispatch_namespaces`), `mtls_certificates`, and the legacy
+(`dispatch_namespaces`), and the legacy
 `wasm_modules`/`text_blobs`/`data_blobs` upload keys (their modern
 replacement — `rules` module typing with `Text`/`Data`/`CompiledWasm`
 + full-tree module discovery — is supported).

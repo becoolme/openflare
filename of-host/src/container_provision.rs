@@ -809,6 +809,7 @@ mod tests {
             observability: None,
             quotas: WorkerQuotas::platform_default(),
             preview: None,
+            traffic_split: Vec::new(),
         }
     }
 

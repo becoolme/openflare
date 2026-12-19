@@ -3112,6 +3112,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "of-container-exec-helper"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "tempfile",
+]
+
+[[package]]
 name = "of-container-gateway"
 version = "0.1.0"
 dependencies = [
@@ -3247,6 +3255,7 @@ dependencies = [
  "bytes",
  "chrono",
  "futures-core",
+ "futures-util",
  "hex",
  "hmac 0.12.1",
  "http-body",
@@ -3264,6 +3273,7 @@ dependencies = [
  "reqwest",
  "rusqlite",
  "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha1",
@@ -3280,6 +3290,7 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
  "webpki-roots",
+ "x509-parser",
 ]
 
 [[package]]

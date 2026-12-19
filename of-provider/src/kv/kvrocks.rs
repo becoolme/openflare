@@ -45,7 +45,7 @@ use crate::error::ProviderError;
 use crate::limits::{KV_MAX_KEY_BYTES, KV_MAX_LIST_LIMIT, KV_MAX_VALUE_BYTES};
 use async_trait::async_trait;
 use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, RedisError};
+use redis::{AsyncCommands, AsyncConnectionConfig, RedisError};
 use std::time::Duration;
 
 use super::{KvEntry, KvListPage, KvListRow, KvProvider, KvPutOptions};
@@ -172,6 +172,16 @@ fn map_redis(write: bool, error: &RedisError) -> ProviderError {
 /// a down kvrocks costs one bounded dial per window, not one per request.
 const RECONNECT_COOLDOWN: Duration = Duration::from_secs(1);
 
+/// The client library caps connects at 1 s and replies at 500 ms by
+/// default. Both bounds belong to this provider (`connect_timeout` and
+/// `with_timeout`), so the library caps are off: a reply slower than
+/// 500 ms must not turn into an unknown write outcome and a redial.
+fn connection_config() -> AsyncConnectionConfig {
+    AsyncConnectionConfig::new()
+        .set_connection_timeout(None)
+        .set_response_timeout(None)
+}
+
 #[derive(Debug)]
 struct ManagedState {
     /// `(generation, connection)`; `None` = needs (re)connect.
@@ -214,7 +224,8 @@ impl Managed {
         }
         let dial = tokio::time::timeout(
             self.connect_timeout,
-            self.client.get_multiplexed_async_connection(),
+            self.client
+                .get_multiplexed_async_connection_with_config(&connection_config()),
         )
         .await;
         match dial {
@@ -447,10 +458,13 @@ impl KvrocksKvProvider {
         command_timeout: Duration,
     ) -> Result<Self, ProviderError> {
         let client = redis::Client::open(url).map_err(|_| ProviderError::KvUnavailable)?;
-        let conn = tokio::time::timeout(connect_timeout, client.get_multiplexed_async_connection())
-            .await
-            .map_err(|_| ProviderError::KvUnavailable)?
-            .map_err(|_| ProviderError::KvUnavailable)?;
+        let conn = tokio::time::timeout(
+            connect_timeout,
+            client.get_multiplexed_async_connection_with_config(&connection_config()),
+        )
+        .await
+        .map_err(|_| ProviderError::KvUnavailable)?
+        .map_err(|_| ProviderError::KvUnavailable)?;
         Ok(Self::new(conn).with_timeout(command_timeout))
     }
 

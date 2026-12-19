@@ -25,13 +25,17 @@
 //! `shared/postgres-tenant-gateway-hot-config-protocol-golden.json`.
 
 pub mod compute_desired;
+pub(crate) mod container_service_binding;
 pub mod envelope;
 pub mod error;
 pub mod fence;
 #[cfg(test)]
 mod golden_fixture;
+pub(crate) mod mtls_binding;
+mod names;
 pub mod preview_token;
 mod strict;
+pub mod traffic_split;
 
 pub use envelope::{
     compute_envelope_digest, sign, verify, ExpectedScope, RevisionGuard, SignParams,

@@ -37,13 +37,19 @@ use crate::canonical::utf16_cmp;
 use crate::egress::{EgressPolicy, EGRESS_POLICY_BINDING};
 use crate::error::ConfigError;
 use crate::escape::capnp_text;
+pub(crate) use crate::facade_bindings::{emit_facade_binding, emit_r2_bucket_binding};
 use crate::manifest::{valid_compat_date, valid_compat_flag, valid_module_name, MAX_COMPAT_FLAGS};
+use crate::traffic_split::{
+    expand_traffic_split_tenant, log_worker_id, validate_traffic_split_for_render,
+};
+use crate::workflow_targets::{wf_defining_id, wf_engine_service_name, wf_targets};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use snapshot_protocol::compute_desired::{
     valid_dns_label, BindingDesired, ContainerPortDesired, ContainerServiceBinding, RunWorkerFirst,
     StandaloneContainerDesired, TenantDesired, WorkerDesired, WorkerQuotas, MAX_IDENTIFIER_LEN,
 };
+use snapshot_protocol::traffic_split::traffic_split_origin;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 /// Maximum length of a capnp service/worker name.
@@ -176,6 +182,11 @@ pub struct FacadeRefs {
     /// inner `fetcher` service is this facade → provider's configured
     /// upstream inference adapter.
     pub ai: ServiceEndpoint,
+    /// `mtlsCertificate` bindings → plain service binding to this
+    /// facade's `MtlsCertificate` entrypoint; the facade relays the
+    /// upstream fetch through the provider, which presents the client
+    /// certificate. The isolate never sees key material.
+    pub mtls: ServiceEndpoint,
 }
 
 /// A system module referenced by content digest (the artifact for a
@@ -558,6 +569,13 @@ pub struct SkippedWorkerReason {
 /// process. All checks fail closed before any output is produced.
 pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedConfig, ConfigError> {
     validate_params(input.params)?;
+    let expanded = expand_traffic_split_tenant(input.tenant);
+    let input = &TenantRenderInput {
+        tenant: &expanded,
+        revision: input.revision,
+        bundles: input.bundles,
+        params: input.params,
+    };
     validate_tenant(input.tenant)?;
 
     let bundles = match_bundles(input.tenant, input.bundles)?;
@@ -646,6 +664,7 @@ pub fn render_tenant_config(input: &TenantRenderInput<'_>) -> Result<RenderedCon
         ("facades.vectorize", &input.params.facades.vectorize),
         ("facades.browser", &input.params.facades.browser),
         ("facades.ai", &input.params.facades.ai),
+        ("facades.mtls", &input.params.facades.mtls),
     ] {
         // An endpoint must resolve to a defined system worker — and can
         // never be an internal service (`binding-backend`/`outbound-network`
@@ -1644,7 +1663,7 @@ fn emit_tenant_worker(
             // matches the tail worker's BODY_TOKEN binding.
             let token = crate::request_body::capture_token(
                 &input.params.log_tail.pepper,
-                &worker.worker_id,
+                log_worker_id(input.tenant, worker),
             );
             out.push_str(&format!(
                 "        (name = {}, esModule = {}),\n",
@@ -1707,10 +1726,12 @@ fn emit_tenant_worker(
     // its `WorkflowBinding` entrypoint (miniflare wrapped-binding
     // wiring). The module itself resolves via config.extensions.
     for wf in &worker.workflows {
+        let admission_inner =
+            crate::workflows::wrapped_admission_inner(wf.admission_mode.as_deref());
         out.push_str(&format!(
             "        (name = {}, wrapped = (moduleName = {}, innerBindings = [
             (name = \"binding\", service = (name = {}, entrypoint = \"WorkflowBinding\")),
-            (name = \"createConfirmMs\", json = \"\\\"10000\\\"\")
+            (name = \"createConfirmMs\", json = \"\\\"10000\\\"\"){admission_inner}
         ])),\n",
             capnp_text(&wf.binding),
             capnp_text(crate::workflows::WRAPPED_BINDING_MODULE),
@@ -1923,7 +1944,8 @@ fn emit_tail_worker(
     if input.params.log_tail.pepper.is_empty() {
         return Err(ConfigError::Identifier("logTailPepper"));
     }
-    let token = crate::logs::log_token(&input.params.log_tail.pepper, &worker.worker_id);
+    let log_id = log_worker_id(input.tenant, worker);
+    let token = crate::logs::log_token(&input.params.log_tail.pepper, log_id);
     // OBS carries the sampling/gate settings the collector applies
     // per-invocation; absent `observability` renders no binding and
     // the JS defaults (rate 1, invocation logs on) keep legacy
@@ -1951,7 +1973,7 @@ fn emit_tail_worker(
             "        (name = \"BODY_TOKEN\", text = {}),\n",
             capnp_text(&crate::request_body::capture_token(
                 &input.params.log_tail.pepper,
-                &worker.worker_id,
+                log_id,
             ))
         ),
         None => String::new(),
@@ -1970,7 +1992,7 @@ fn emit_tail_worker(
         capnp_text(&input.params.system_compat_date),
         capnp_text(crate::logs::TAIL_WORKER_JS),
         capnp_text(crate::logs::LOGSINK_SERVICE),
-        capnp_text(&worker.worker_id),
+        capnp_text(log_id),
         capnp_text(&token),
         cell_binding,
         obs_binding,
@@ -2198,20 +2220,39 @@ fn emit_binding(
             // same-worker designator omits serviceName (workerd
             // default: the actor class lives in this worker); a
             // `serviceWorkerId` names the DECLARING worker's service.
-            // Resolution was proven in validate_tenant (fail closed).
+            // A traffic-split version instance owns no DO classes of its
+            // own: its same-worker binding resolves back to the declaring
+            // production worker's service.
             let svc = d.service_worker_id.as_deref();
-            if svc.is_none() || svc == Some(worker.worker_id.as_str()) {
+            let declares_here = worker
+                .durable_object_classes
+                .iter()
+                .any(|c| c.class_name == d.class_name);
+            if (svc.is_none() || svc == Some(worker.worker_id.as_str())) && declares_here {
                 out.push_str(&format!(
                     "        (name = {}, durableObjectNamespace = (className = {})),\n",
                     capnp_text(&d.name),
                     capnp_text(&d.class_name),
                 ));
             } else {
+                let declaring = if svc.is_none() || svc == Some(worker.worker_id.as_str()) {
+                    traffic_split_origin(input.tenant, &worker.worker_id)
+                        .filter(|origin| {
+                            origin
+                                .durable_object_classes
+                                .iter()
+                                .any(|c| c.class_name == d.class_name)
+                        })
+                        .map(|origin| origin.worker_id.as_str())
+                        .unwrap_or_default()
+                } else {
+                    svc.unwrap_or_default()
+                };
                 out.push_str(&format!(
                     "        (name = {}, durableObjectNamespace = (className = {}, serviceName = {})),\n",
                     capnp_text(&d.name),
                     capnp_text(&d.class_name),
-                    capnp_text(&worker_service_name(svc.unwrap_or_default())),
+                    capnp_text(&worker_service_name(declaring)),
                 ));
             }
         }
@@ -2231,6 +2272,24 @@ fn emit_binding(
                 capnp_text(&hd.name),
                 capnp_text(&obj),
             ));
+        }
+        BindingDesired::MtlsCertificate(m) => {
+            // Same privilege rule as PG: the tenant's binding is a plain
+            // service binding to facade-mtls, which alone holds
+            // BINDING_BACKEND. `namespaceResourceId` pins the certificate
+            // id; the rotation fence (`certificateRevision`) is verified
+            // provider-side against the credential file — it never
+            // travels the facade wire.
+            emit_facade_binding(
+                out,
+                &m.name,
+                &input.params.facades.mtls,
+                &m.certificate_id,
+                worker,
+                input,
+                &m.permissions,
+                &m.name,
+            )?;
         }
         BindingDesired::Pg(pg) => {
             // Tenant workers never hold `binding-backend` directly —
@@ -2406,104 +2465,6 @@ fn egress_policy_json(input: &TenantRenderInput<'_>) -> Result<String, ConfigErr
     let mut policy = input.params.egress_policy.clone();
     policy.internal_tcp_targets = internal_tcp_targets(input);
     policy.to_policy_json()
-}
-
-/// Emit `(name = <b>, service = (name = <facade>, entrypoint = <ep>,
-/// props = (json = "<canonical json>"))` — the facade ctx.props contract per
-/// `third_party/open-compute` `bindings/protocol.d.ts`
-/// (`ResourceBindingProps`), with of mappings documented in
-/// `doc/platform/workers-runtime-config.md`.
-fn emit_facade_binding(
-    out: &mut String,
-    binding_name: &str,
-    facade: &ServiceEndpoint,
-    resource_id: &str,
-    worker: &WorkerDesired,
-    input: &TenantRenderInput<'_>,
-    permissions: &snapshot_protocol::compute_desired::BindingPermissions,
-    props_binding_name: &str,
-) -> Result<(), ConfigError> {
-    emit_facade_binding_as(
-        out,
-        "service",
-        binding_name,
-        facade,
-        resource_id,
-        worker,
-        input,
-        permissions,
-        props_binding_name,
-    )
-}
-
-/// Native workerd `r2Bucket` binding to the R2 facade. `Worker.Binding.r2Bucket`
-/// is a `ServiceDesignator`, so the facade/props contract is identical to
-/// [`emit_facade_binding`]; the difference is the tenant-facing surface.
-/// workerd supplies the real `R2Bucket` class (R2ObjectBody results,
-/// httpMetadata/customMetadata option parsing, `delete(key | keys[])`) and
-/// speaks its native R2 wire to the facade's `fetch()`, which the vendored
-/// native adapter serves. A plain `service` binding would instead expose the
-/// raw `R2Transport` RPC methods to the tenant: string bodies are rejected
-/// (stream-only), `get` returns `{meta, body}` without `text()`, and
-/// `delete("k")` posts `{keys: "k"}` which the provider rejects.
-fn emit_r2_bucket_binding(
-    out: &mut String,
-    binding_name: &str,
-    facade: &ServiceEndpoint,
-    resource_id: &str,
-    worker: &WorkerDesired,
-    input: &TenantRenderInput<'_>,
-    permissions: &snapshot_protocol::compute_desired::BindingPermissions,
-    props_binding_name: &str,
-) -> Result<(), ConfigError> {
-    emit_facade_binding_as(
-        out,
-        "r2Bucket",
-        binding_name,
-        facade,
-        resource_id,
-        worker,
-        input,
-        permissions,
-        props_binding_name,
-    )
-}
-
-fn emit_facade_binding_as(
-    out: &mut String,
-    binding_field: &str,
-    binding_name: &str,
-    facade: &ServiceEndpoint,
-    resource_id: &str,
-    worker: &WorkerDesired,
-    input: &TenantRenderInput<'_>,
-    permissions: &snapshot_protocol::compute_desired::BindingPermissions,
-    props_binding_name: &str,
-) -> Result<(), ConfigError> {
-    let props = String::from_utf8(canonical_bytes(&json!({
-        // Wire format `<workerId>~<bindingName>` — matches
-        // of-provider::identity::parse_binding_id (single path segment).
-        // Authorization always names the *declared* binding, even when
-        // the env key is a fixed router constant (T31f/F1).
-        "bindingId": format!("{}~{}", worker.worker_id, props_binding_name),
-        "descriptorSha256": worker.active_version.artifact_digest,
-        "instanceId": input.tenant.tenant_id,
-        "namespaceResourceId": resource_id,
-        "permissions": {"read": permissions.read, "write": permissions.write},
-        "resourceSpecGeneration": input.revision,
-        "versionId": worker.active_version.version_id,
-        "workerId": worker.worker_id,
-    })))
-    .expect("canonical props are utf8");
-    out.push_str(&format!(
-        "        (name = {}, {} = (name = {}, entrypoint = {}, props = (json = {}))),\n",
-        capnp_text(binding_name),
-        binding_field,
-        capnp_text(&facade.service),
-        capnp_text(&facade.entrypoint),
-        capnp_text(&props),
-    ));
-    Ok(())
 }
 
 /// MIG-16: emit a `ratelimit` binding as a plain service binding to the
@@ -2917,7 +2878,12 @@ fn emit_system_worker(
             capnp_text(BINDING_BACKEND_SERVICE),
         ));
     }
-    if system.service_name == params.egress.service {
+    let is_egress = system.service_name == params.egress.service;
+    // facade-mtls evaluates the same egress policy for its relayed
+    // upstream fetches — the policy is meaningless if the mTLS path
+    // could bypass it.
+    let is_mtls = system.service_name == params.facades.mtls.service;
+    if is_egress || is_mtls {
         // The egress worker gets the typed policy as canonical JSON in a
         // text binding; it re-validates the document and fails closed.
         bindings.push(format!(
@@ -2925,6 +2891,8 @@ fn emit_system_worker(
             capnp_text(EGRESS_POLICY_BINDING),
             capnp_text(&egress_policy_json(input)?),
         ));
+    }
+    if is_egress {
         // IMG2: `cf.image` fetch options transform through the shared
         // facade-images worker — wired unconditionally because cf.image
         // is a fetch option, not a declared binding (a tenant that never
@@ -3394,44 +3362,6 @@ fn emit_wfops_facade(
     Ok(())
 }
 
-fn wf_engine_service_name(worker_id: &str, wf_name: &str) -> String {
-    format!("wf-engine-{worker_id}-{wf_name}")
-}
-
-/// W7: the DEFINING worker of a workflow declaration — engine
-/// service, DO storage, loopback and ops facade all render under it
-/// (CF `script_name` ownership: the instance belongs to the target
-/// script, not the binding one). `None`/self ⇒ the declarer.
-fn wf_defining_id<'a>(
-    worker: &'a WorkerDesired,
-    wf: &'a snapshot_protocol::compute_desired::WorkflowDesired,
-) -> &'a str {
-    wf.service_worker_id
-        .as_deref()
-        .unwrap_or(worker.worker_id.as_str())
-}
-
-/// Every `(declaring worker, declaration)` pair whose engine renders
-/// under `target_wid` — the worker's own declarations plus foreign
-/// `script_name` declarations resolved onto it. Same-tenant
-/// containment and (target, name) uniqueness are proven in
-/// `validate_tenant` — a dangling target can never reach render.
-fn wf_targets<'a>(
-    input: &'a TenantRenderInput<'_>,
-    target_wid: &str,
-) -> Vec<(
-    &'a WorkerDesired,
-    &'a snapshot_protocol::compute_desired::WorkflowDesired,
-)> {
-    input
-        .tenant
-        .workers
-        .iter()
-        .flat_map(|w| w.workflows.iter().map(move |wf| (w, wf)))
-        .filter(|(w, wf)| wf_defining_id(w, wf) == target_wid)
-        .collect()
-}
-
 /// W1: emit one internal workflows Engine service. Mirrors miniflare
 /// WORKFLOWS_PLUGIN wiring: vendored `binding.worker.js` as
 /// `workflows.mjs`, an `Engine` DO namespace (`enableSql`,
@@ -3512,30 +3442,7 @@ fn emit_workflow_engine(
             worker, wf,
         ))),
     ));
-    if let Some(steps) = wf.limits_steps {
-        out.push_str(&format!(
-            "        (name = \"STEP_LIMIT\", json = \"{}\"),\n",
-            steps,
-        ));
-    }
-    if let Some(ms) = wf.success_retention_ms {
-        out.push_str(&format!(
-            "        (name = \"WORKFLOW_SUCCESS_RETENTION_MS\", text = \"{}\"),\n",
-            ms,
-        ));
-    }
-    if let Some(ms) = wf.error_retention_ms {
-        out.push_str(&format!(
-            "        (name = \"WORKFLOW_ERROR_RETENTION_MS\", text = \"{}\"),\n",
-            ms,
-        ));
-    }
-    if let Some(limit) = wf.concurrency_limit {
-        out.push_str(&format!(
-            "        (name = \"WORKFLOW_CONCURRENCY_LIMIT\", text = \"{}\"),\n",
-            limit,
-        ));
-    }
+    out.push_str(&crate::workflows::engine_env_overrides(wf));
     out.push_str("      ],\n");
     out.push_str(&format!(
         "      durableObjectNamespaces = [\n        (className = \"Engine\", uniqueKey = {}, enableSql = true, preventEviction = true),\n        (className = \"Coordinator\", uniqueKey = {}, enableSql = true, preventEviction = true),\n      ],\n",
@@ -3569,7 +3476,7 @@ fn cache_enabled(worker: &WorkerDesired) -> bool {
 fn emit_cachectl_shim(out: &mut String, worker: &WorkerDesired, input: &TenantRenderInput<'_>) {
     let scope = serde_json::json!({
         "tenantId": input.tenant.tenant_id,
-        "workerId": worker.worker_id,
+        "workerId": log_worker_id(input.tenant, worker),
     });
     let mut bindings = format!(
         "        (name = \"OF_CACHE_SCOPE\", json = {}),\n        (name = \"OF_CACHE_TOKEN\", fromEnvironment = {}),\n",
@@ -3947,6 +3854,7 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
         {
             return Err(ConfigError::Identifier("workerId"));
         }
+        validate_traffic_split_for_render(worker)?;
         let version = &worker.active_version;
         if !is_lower_hex(&version.artifact_digest) {
             return Err(ConfigError::Digest("artifactDigest"));
@@ -4151,8 +4059,12 @@ fn validate_tenant(tenant: &TenantDesired) -> Result<(), ConfigError> {
                     return Err(ConfigError::Identifier("bindings.className"));
                 }
                 let target = d.service_worker_id.as_deref().unwrap_or(&worker.worker_id);
+                let origin_id = traffic_split_origin(tenant, &worker.worker_id)
+                    .map(|origin| origin.worker_id.as_str());
                 let declares = tenant.workers.iter().any(|w| {
-                    w.worker_id == target
+                    (w.worker_id == target
+                        || (d.service_worker_id.is_none()
+                            && origin_id.is_some_and(|id| w.worker_id == id)))
                         && w.durable_object_classes
                             .iter()
                             .any(|c| c.class_name == d.class_name)
@@ -4251,6 +4163,7 @@ fn validate_params(params: &RuntimeParams) -> Result<(), ConfigError> {
         ("facades.pg", &params.facades.pg),
         ("facades.vectorize", &params.facades.vectorize),
         ("facades.ai", &params.facades.ai),
+        ("facades.mtls", &params.facades.mtls),
     ] {
         if !valid_service_name(&endpoint.service) {
             return Err(ConfigError::Identifier(field));

@@ -11,6 +11,9 @@
 
 mod support;
 
+#[path = "support/redis_conn.rs"]
+mod redis_conn;
+
 use of_provider::context::ResourceKind;
 use of_provider::error::ProviderError;
 use of_provider::kv::{KvProvider, KvrocksKvProvider};
@@ -227,7 +230,7 @@ fn fake_redis_with_corrupt_page(corrupt_page: bool) -> FakeRedis {
 
 async fn provider_for(srv: &FakeRedis) -> KvrocksKvProvider {
     let client = redis::Client::open(format!("redis://{}/", srv.addr)).unwrap();
-    let conn = client.get_multiplexed_async_connection().await.unwrap();
+    let conn = redis_conn::connect(&client).await;
     KvrocksKvProvider::new(conn).without_read_retry()
 }
 
