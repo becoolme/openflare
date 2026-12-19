@@ -7,7 +7,6 @@
     "cell-controller::clippy::empty_line_after_doc_comments": 1,
     "cell-controller::clippy::if_same_then_else": 1,
     "cell-controller::clippy::int_plus_one": 1,
-    "cell-controller::clippy::large_enum_variant": 1,
     "cell-controller::clippy::manual_div_ceil": 1,
     "cell-controller::clippy::manual_is_multiple_of": 2,
     "cell-controller::clippy::needless_borrow": 1,

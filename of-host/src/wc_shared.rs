@@ -26,7 +26,7 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, StatusCode, Version};
-use redis::aio::ConnectionManager;
+use redis::aio::{ConnectionManager, ConnectionManagerConfig};
 use redis::AsyncCommands;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -969,7 +969,14 @@ impl RedisSharedTier {
             }
             *last = Some(std::time::Instant::now());
         }
-        let manager = self.cmd(self.client.get_connection_manager()).await?;
+        // `cmd` applies the configured timeout to connects and commands, so
+        // the client library's own caps (1 s and 500 ms) are turned off.
+        let config = ConnectionManagerConfig::new()
+            .set_connection_timeout(None)
+            .set_response_timeout(None);
+        let manager = self
+            .cmd(self.client.get_connection_manager_with_config(config))
+            .await?;
         *self.conn.lock().await = Some(manager.clone());
         Ok(manager)
     }
@@ -1988,27 +1995,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn redis_tier_lazy_connect_degrades_fast_and_backs_off() {
-        // Nothing listens on port 1: the first lazy connect must fail within
-        // the command timeout, and an immediate retry must be suppressed by
-        // the backoff (no second blocking connect).
-        let tier = RedisSharedTier::new("redis://127.0.0.1:1", 100).unwrap();
-        let base = "t\u{1f}w\u{1f}v\u{1f}default\u{1f}/lazy?";
-        let first = std::time::Instant::now();
-        assert!(tier
-            .get(base, &HeaderMap::new(), SystemTime::now())
-            .await
-            .is_err());
-        assert!(first.elapsed() < Duration::from_secs(2));
-        let second = std::time::Instant::now();
-        assert!(tier
-            .get(base, &HeaderMap::new(), SystemTime::now())
-            .await
-            .is_err());
-        assert!(second.elapsed() < Duration::from_millis(100));
-    }
-
-    #[tokio::test]
     async fn redis_tag_index_is_capped_expiring_and_cleaned_when_configured() {
         let Ok(url) = std::env::var("OF_TEST_REDIS_URL") else {
             return;
@@ -2181,3 +2167,6 @@ mod tests {
         assert!(!exists(&tier, &tenant_tag_registry_key(&tenant)).await);
     }
 }
+
+#[cfg(test)]
+mod connection_tests;

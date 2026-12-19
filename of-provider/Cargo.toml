@@ -20,7 +20,7 @@ hmac = "0.12"
 libc = "0.2"
 md5 = "0.7"
 quick-xml = { version = "0.41", features = ["serialize"] }
-redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
+redis = { version = "1.8", default-features = false, features = ["tokio-comp"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
 rustls = "0.23"
 rustls-pki-types = "1"
