@@ -1,0 +1,11 @@
+{
+  "name": "openflare-conformance-cloudflare-tooling",
+  "private": true,
+  "license": "MIT",
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "wrangler": "4.173.1"
+  }
+}

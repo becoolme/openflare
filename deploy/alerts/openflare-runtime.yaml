@@ -1,0 +1,61 @@
+# Prometheus alert rules for the openflare runtime data plane.
+# Metrics are exposed by cell-controller and of-host. Tune `for:` to the
+# cell's controller/report cadence before production use.
+groups:
+  - name: openflare-d1-failover
+    rules:
+      - alert: OpenflareD1PromoteFailures
+        expr: increase(of_cell_d1_promote_total{outcome="failed"}[15m]) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: Manual D1 promotion failed
+          runbook: docs/d1-failover-drill.md
+      - alert: OpenflareD1AutoPromoteFailures
+        expr: increase(of_cell_d1_auto_total{outcome="promote_failed"}[15m]) > 0
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: Automatic D1 failover failed to promote
+          runbook: docs/d1-failover-drill.md
+      - alert: OpenflareD1AutoProbeFlapping
+        expr: increase(of_cell_d1_auto_total{outcome="probe_failed"}[10m]) > 20
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: D1 writer health probe is flapping
+          runbook: docs/d1-failover-drill.md
+
+  - name: openflare-do-alarms
+    rules:
+      - alert: OpenflareDoAlarmWakeFailures
+        expr: increase(of_cell_do_alarm_wake_total{outcome="failed"}[10m]) > 3
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: DO alarm wake requests are failing
+          runbook: docs/runtime-alerts.md
+      - alert: OpenflareDoAlarmUnassigned
+        expr: increase(of_cell_do_alarm_wake_total{outcome="unassigned"}[15m]) > 0
+        for: 15m
+        labels: { severity: critical }
+        annotations:
+          summary: Due DO alarms have no assigned pod
+          runbook: docs/runtime-alerts.md
+      - alert: OpenflareDoAlarmsStuckDue
+        expr: increase(of_cell_do_alarm_due_total[30m]) > 0 and increase(of_cell_do_alarm_wake_total{outcome="ok"}[30m]) == 0
+        for: 30m
+        labels: { severity: critical }
+        annotations:
+          summary: Due DO alarms are not being acknowledged by a wake
+          runbook: docs/runtime-alerts.md
+
+  - name: openflare-scale-to-zero
+    rules:
+      - alert: OpenflareAlarmWakeSlow
+        expr: histogram_quantile(0.95, sum by (le) (rate(of_host_wake_seconds_bucket{source="alarm"}[10m]))) > 30
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: DO alarm wakes take longer than 30s at p95
+          runbook: docs/runtime-alerts.md

@@ -1,0 +1,9 @@
+{
+  "code": "E_CONTAINER_EXEC_INVALID",
+  "durationMs": 3,
+  "message": "invalid path",
+  "opId": "op_exec_01",
+  "status": "FAILED",
+  "stderrTruncated": false,
+  "stdoutTruncated": false
+}

@@ -1,0 +1,11 @@
+# OPTIONAL: change the per-database D1 size cap (`of-sql`'s
+# `PRAGMA max_page_count`, in 4 KiB pages). Unset, it stays at the
+# 10 GiB default (2,621,440 pages). Set the variable in the shell or in
+# a `.env` file next to this file, then recreate `of-sql`:
+#   OF_SQL_MAX_PAGE_COUNT=5242880 \
+#     docker compose -f docker-compose.yml -f docker-compose.sql-cap.yml up -d of-sql
+# `docker compose restart` keeps the old environment; use `up -d`.
+services:
+  of-sql:
+    environment:
+      OF_SQL_MAX_PAGE_COUNT: "${OF_SQL_MAX_PAGE_COUNT:-2621440}"
