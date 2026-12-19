@@ -78,12 +78,129 @@ fn host_equals(host: &str, value: &str) -> bool {
     host == value
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CanonicalText {
+    Missing,
+    Invalid,
+    Valid(String),
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+// Percent-decode one layer into bytes, then require UTF-8. Malformed
+// triplets and invalid UTF-8 have no canonical form.
+fn percent_decode(raw: &str) -> Option<String> {
+    let input = raw.as_bytes();
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' {
+            let hi = hex_digit(*input.get(i + 1)?)?;
+            let lo = hex_digit(*input.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(input[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+// Canonical request paths are rooted, have no duplicate separators and have
+// dot segments resolved after one percent-decoding pass. `*` is the valid
+// asterisk-form request target, not a path, and is left alone.
+fn normalize_path(decoded: &str) -> String {
+    if decoded.is_empty() {
+        return "/".into();
+    }
+    if decoded == "*" {
+        return decoded.into();
+    }
+    let mut collapsed = String::with_capacity(decoded.len() + 1);
+    if !decoded.starts_with('/') {
+        collapsed.push('/');
+    }
+    let mut last_was_slash = false;
+    for ch in decoded.chars() {
+        if ch == '/' {
+            if !last_was_slash {
+                collapsed.push(ch);
+            }
+            last_was_slash = true;
+        } else {
+            collapsed.push(ch);
+            last_was_slash = false;
+        }
+    }
+    let trailing_slash =
+        collapsed.ends_with('/') || collapsed.ends_with("/.") || collapsed.ends_with("/..");
+    let mut segments = Vec::new();
+    for segment in collapsed.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                segments.pop();
+            }
+            _ => segments.push(segment),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&segments.join("/"));
+    if trailing_slash && !out.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
+fn canonical_path(raw: &str) -> Option<String> {
+    percent_decode(raw).map(|decoded| normalize_path(&decoded))
+}
+
+fn canonical_query(raw: &str) -> Option<String> {
+    percent_decode(raw)
+}
+
 pub struct Visitor<'a> {
     pub ip: Option<IpAddr>,
     pub country: Option<&'a str>,
     pub asn: Option<u32>,
     pub host: &'a str,
     pub req: &'a Request,
+    path: CanonicalText,
+    query: CanonicalText,
+}
+impl<'a> Visitor<'a> {
+    pub fn new(
+        ip: Option<IpAddr>,
+        country: Option<&'a str>,
+        asn: Option<u32>,
+        host: &'a str,
+        req: &'a Request,
+    ) -> Self {
+        let path =
+            canonical_path(req.uri().path()).map_or(CanonicalText::Invalid, CanonicalText::Valid);
+        let query = match req.uri().query() {
+            None => CanonicalText::Missing,
+            Some(raw) => canonical_query(raw).map_or(CanonicalText::Invalid, CanonicalText::Valid),
+        };
+        Self {
+            ip,
+            country,
+            asn,
+            host,
+            req,
+            path,
+            query,
+        }
+    }
 }
 impl Visitor<'_> {
     fn matches(&self, c: &Condition, policy: &Compiled) -> bool {
@@ -93,6 +210,15 @@ impl Visitor<'_> {
             Op::Contains => s.contains(value),
             _ => s == value,
         };
+        // A request whose path or query cannot be canonicalized is treated
+        // as matching every condition on that field. Rules are restrictive
+        // or observational, so malformed encodings can never become a
+        // negative-match bypass.
+        if (c.field == Field::Path && self.path == CanonicalText::Invalid)
+            || (c.field == Field::Query && self.query == CanonicalText::Invalid)
+        {
+            return true;
+        }
         let found = match c.field {
             Field::Ip => self
                 .ip
@@ -111,8 +237,14 @@ impl Visitor<'_> {
                 text(self.host)
             }),
             Field::Method => Some(text(self.req.method().as_str())),
-            Field::Path => Some(text(self.req.uri().path())),
-            Field::Query => self.req.uri().query().map(text),
+            Field::Path => match &self.path {
+                CanonicalText::Valid(path) => Some(text(path)),
+                CanonicalText::Missing | CanonicalText::Invalid => None,
+            },
+            Field::Query => match &self.query {
+                CanonicalText::Valid(query) => Some(text(query)),
+                CanonicalText::Missing | CanonicalText::Invalid => None,
+            },
             Field::Header | Field::Agent => {
                 let name = if c.field == Field::Agent {
                     "user-agent"
@@ -264,6 +396,51 @@ fn applies(r: &Rule, resource: &str, port: &str, host: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn request(uri: &str) -> Request {
+        Request::builder()
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    fn string_rule(action: Action, field: Field, op: Op, value: &str) -> Policy {
+        Policy {
+            lists: Default::default(),
+            rules: vec![Rule {
+                id: "r".into(),
+                resource: String::new(),
+                host: String::new(),
+                port: String::new(),
+                action,
+                simulate: false,
+                rate: 1,
+                period: 60,
+                burst: 1,
+                groups: vec![vec![Condition {
+                    field,
+                    op,
+                    name: String::new(),
+                    value: value.into(),
+                }]],
+            }],
+        }
+    }
+
+    fn status(engine: &Engine, policy: &Compiled, uri: &str) -> Option<u16> {
+        let req = request(uri);
+        let target = RouteTarget::Worker(crate::route::WorkerRoute {
+            tenant_id: "t".into(),
+            worker_id: "w".into(),
+            ..Default::default()
+        });
+        engine.check(
+            policy,
+            &target,
+            Visitor::new(None, None, None, "app.example.com", &req),
+        )
+    }
+
     #[test]
     fn edge_security_bucket_refills_and_isolates() {
         let mut b = Buckets::default();
@@ -294,13 +471,7 @@ mod tests {
             .header("x-tag", "b")
             .body(axum::body::Body::empty())
             .unwrap();
-        let visitor = Visitor {
-            req: &req,
-            ip: None,
-            country: None,
-            asn: None,
-            host: "www.example.org",
-        };
+        let visitor = Visitor::new(None, None, None, "www.example.org", &req);
         let p = Compiled::new(&Policy {
             rules: vec![],
             lists: Default::default(),
@@ -333,6 +504,173 @@ mod tests {
     }
 
     #[test]
+    fn edge_security_canonicalizes_paths_and_queries() {
+        let path_cases: &[(&str, &str)] = &[
+            ("/", "/"),
+            ("", "/"),
+            ("*", "*"),
+            ("/admin", "/admin"),
+            ("/%61dmin", "/admin"),
+            ("/%2eenv", "/.env"),
+            ("/%2E%2e%2Fadmin", "/admin"),
+            ("/%2fadmin", "/admin"),
+            ("/foo/../admin", "/admin"),
+            ("/foo/../../admin", "/admin"),
+            ("/foo/./admin/", "/foo/admin/"),
+            ("//admin", "/admin"),
+            ("/foo//admin//", "/foo/admin/"),
+            ("foo/../admin", "/admin"),
+            ("/%e4%b8%ad", "/\u{4e2d}"),
+        ];
+        for (raw, expected) in path_cases {
+            assert_eq!(
+                canonical_path(raw).as_deref(),
+                Some(*expected),
+                "path {raw:?}"
+            );
+        }
+        for raw in ["/%", "/%2", "/%zz", "/%ff", "/%c3%28"] {
+            assert_eq!(canonical_path(raw), None, "path {raw:?}");
+        }
+
+        let query_cases: &[(&str, &str)] = &[
+            ("", ""),
+            ("q=%61", "q=a"),
+            ("x=%2f%2E", "x=/."),
+            ("plus+stays", "plus+stays"),
+            ("unicode=%e4%b8%ad", "unicode=\u{4e2d}"),
+        ];
+        for (raw, expected) in query_cases {
+            assert_eq!(
+                canonical_query(raw).as_deref(),
+                Some(*expected),
+                "query {raw:?}"
+            );
+        }
+        for raw in ["%", "%2", "q=%zz", "q=%ff", "q=%c3%28"] {
+            assert_eq!(canonical_query(raw), None, "query {raw:?}");
+        }
+    }
+
+    #[test]
+    fn edge_security_encoded_and_normalized_spellings_match_block_rules() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "/admin",
+                &[
+                    "/%61dmin",
+                    "/%2e%2e/admin",
+                    "/foo/../admin",
+                    "//admin",
+                    "/%2fadmin",
+                    "/%2E%2e%2Fadmin",
+                ],
+            ),
+            (
+                "/.env",
+                &["/%2eenv", "/%2Eenv", "/foo/../.env", "//.env", "/%2f.env"],
+            ),
+        ];
+        for (protected, aliases) in cases {
+            let policy = string_rule(Action::Block, Field::Path, Op::Is, protected);
+            let compiled = Compiled::new(&policy).unwrap();
+            let engine = Engine::default();
+            assert_eq!(status(&engine, &compiled, protected), Some(403));
+            for uri in *aliases {
+                assert_eq!(
+                    status(&engine, &compiled, uri),
+                    Some(403),
+                    "{uri} must canonicalize to {protected}"
+                );
+            }
+        }
+
+        let policy = string_rule(Action::Block, Field::Path, Op::Is, "/admin");
+        let compiled = Compiled::new(&policy).unwrap();
+        let engine = Engine::default();
+        for uri in ["/public", "/foo/admin", "/administrator"] {
+            assert_eq!(status(&engine, &compiled, uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn edge_security_encoded_queries_match_block_rules() {
+        let policy = string_rule(Action::Block, Field::Query, Op::Is, "token=secret");
+        let compiled = Compiled::new(&policy).unwrap();
+        let engine = Engine::default();
+        for uri in ["/public?token=%73ecret", "/public?token=%73%65cret"] {
+            assert_eq!(status(&engine, &compiled, uri), Some(403), "{uri}");
+        }
+        assert_eq!(status(&engine, &compiled, "/public?token=other"), None);
+
+        let policy = string_rule(Action::Block, Field::Query, Op::Is, "token=/");
+        let compiled = Compiled::new(&policy).unwrap();
+        let engine = Engine::default();
+        assert_eq!(status(&engine, &compiled, "/public?token=%2F"), Some(403));
+    }
+
+    #[test]
+    fn edge_security_encoded_paths_consume_limit_budget() {
+        let policy = string_rule(Action::Limit, Field::Path, Op::Is, "/admin");
+        let compiled = Compiled::new(&policy).unwrap();
+        let engine = Engine::default();
+        assert_eq!(status(&engine, &compiled, "/%61dmin"), None);
+        assert_eq!(status(&engine, &compiled, "/foo/../admin"), Some(429));
+
+        let policy = string_rule(Action::Limit, Field::Path, Op::Is, "/admin");
+        let compiled = Compiled::new(&policy).unwrap();
+        let engine = Engine::default();
+        assert_eq!(status(&engine, &compiled, "/public"), None);
+        assert_eq!(status(&engine, &compiled, "/public"), None);
+    }
+
+    #[test]
+    fn edge_security_malformed_path_and_query_fail_closed() {
+        let policy = string_rule(Action::Block, Field::Path, Op::Is, "/admin");
+        let compiled = Compiled::new(&policy).unwrap();
+        let engine = Engine::default();
+        for uri in ["/%ff", "/%zz", "/%"] {
+            assert_eq!(status(&engine, &compiled, uri), Some(403), "{uri}");
+        }
+
+        let policy = string_rule(Action::Block, Field::Query, Op::Is, "token=secret");
+        let compiled = Compiled::new(&policy).unwrap();
+        let engine = Engine::default();
+        for uri in ["/public?token=%ff", "/public?token=%zz", "/public?token=%"] {
+            assert_eq!(status(&engine, &compiled, uri), Some(403), "{uri}");
+        }
+
+        let req = request("/%ff?token=%ff");
+        let empty = Compiled::new(&Policy {
+            rules: vec![],
+            lists: Default::default(),
+        })
+        .unwrap();
+        let visitor = Visitor::new(None, None, None, "app.example.com", &req);
+        for (field, op, value) in [
+            (Field::Path, Op::Is, "/admin"),
+            (Field::Path, Op::Not, "/public"),
+            (Field::Path, Op::Prefix, "/admin"),
+            (Field::Path, Op::Contains, "admin"),
+            (Field::Query, Op::Missing, ""),
+            (Field::Query, Op::Not, "token=public"),
+        ] {
+            assert!(
+                visitor.matches(
+                    &Condition {
+                        field,
+                        op,
+                        name: String::new(),
+                        value: value.into(),
+                    },
+                    &empty,
+                ),
+                "{field:?} {op:?} must fail closed"
+            );
+        }
+    }
+
+    #[test]
     fn edge_security_host_operators_are_explicit_for_wildcards_and_literals() {
         let req = Request::new(axum::body::Body::empty());
         let policy = Compiled::new(&Policy {
@@ -348,14 +686,7 @@ mod tests {
                 "name": ""
             }))
             .unwrap();
-            Visitor {
-                req: &req,
-                ip: None,
-                country: None,
-                asn: None,
-                host,
-            }
-            .matches(&condition, &policy)
+            Visitor::new(None, None, None, host, &req).matches(&condition, &policy)
         };
         let cases: &[(&str, &str, &str, bool)] = &[
             // A wildcard host pattern matches subdomains at any depth, but
@@ -457,13 +788,7 @@ mod tests {
             engine.check(
                 &Compiled::new(p).unwrap(),
                 &t,
-                Visitor {
-                    req: &req,
-                    ip: "192.0.2.5".parse().ok(),
-                    host,
-                    country,
-                    asn: Some(123),
-                },
+                Visitor::new("192.0.2.5".parse().ok(), country, Some(123), host, &req),
             )
         };
         assert_eq!(check(&p, None, "example.com"), None);
@@ -505,13 +830,13 @@ mod tests {
         Engine::default().check(
             &Compiled::new(policy).unwrap(),
             &target,
-            Visitor {
-                req: &req,
-                ip: Some(ip.parse().unwrap()),
-                country: None,
-                asn: None,
-                host: "app.example.com",
-            },
+            Visitor::new(
+                Some(ip.parse().unwrap()),
+                None,
+                None,
+                "app.example.com",
+                &req,
+            ),
         ) == Some(403)
     }
 
