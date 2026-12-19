@@ -330,6 +330,72 @@ fn exec_helper_digest_changes_host_fingerprint_not_app_hash() {
 }
 
 #[tokio::test]
+async fn exec_helper_introduction_uses_bounded_host_migration() {
+    let mut h = Harness::with_config(|config| config.host_rollout_concurrency = 1);
+    h.runner.exec_helper = None;
+    let spec = with_fast_health(stateless(1));
+    h.runner
+        .set_assignment(assignment(vec![spec.clone()]), Inputs::default());
+    h.tick(Duration::ZERO).await;
+    h.mark_all_healthy();
+    h.tick(Duration::from_secs(1)).await;
+    let old = live_containers(&h, "c1");
+    assert_eq!(old.len(), 1);
+    let old = old[0].clone();
+
+    let helper = crate::standalone::exec_helper::ExecHelper::for_tests();
+    let helper_volume = helper.volume().to_string();
+    assert!(h.docker.state().create_bodies[&old]["HostConfig"]["Mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|mount| mount["Source"] != helper_volume));
+
+    h.restart(|_| {});
+    h.runner.exec_helper = Some(helper);
+    h.runner
+        .set_assignment(assignment(vec![spec]), Inputs::default());
+    let calls = h.tick(Duration::from_secs(1)).await;
+    assert_eq!(count_calls(&calls, "create ofc-"), 1, "{calls:?}");
+    assert_eq!(count_calls(&calls, "stop ofc-"), 0, "{calls:?}");
+    assert!(h.runner.containers[&("t1".to_string(), "c1".to_string())]
+        .host_migration
+        .is_some());
+    assert!(h.docker.state().containers[&old].running);
+
+    let names = live_containers(&h, "c1");
+    assert_eq!(names.len(), 2, "{names:?}");
+    let replacement = names
+        .iter()
+        .find(|name| **name != old)
+        .expect("helper replacement missing")
+        .clone();
+    assert!(
+        h.docker.state().create_bodies[&replacement]["HostConfig"]["Mounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|mount| mount["Source"] == helper_volume)
+    );
+
+    h.mark_all_healthy();
+    let calls = h.tick(Duration::from_secs(1)).await;
+    assert!(
+        calls.iter().any(|call| call == &format!("stop {old}")),
+        "{calls:?}"
+    );
+    assert!(h
+        .docker
+        .state()
+        .containers
+        .get(&old)
+        .is_none_or(|c| !c.running));
+    assert!(h.runner.containers[&("t1".to_string(), "c1".to_string())]
+        .host_migration
+        .is_none());
+}
+
+#[tokio::test]
 async fn filesystem_exec_uses_the_adopted_mount_after_a_runner_restart() {
     let mut h = exec_harness();
     h.runner

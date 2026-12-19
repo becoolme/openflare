@@ -419,17 +419,19 @@ async fn container_exec_reads_symlinked_paths_without_toctou() {
         eprintln!("skipping: Docker daemon is not reachable");
         return;
     }
-    if !docker_runtimes(&socket)
-        .iter()
-        .any(|runtime| runtime == "runc")
-    {
-        eprintln!("skipping: Docker runtimes must include runc");
+    let runtimes = docker_runtimes(&socket);
+    let runtime = if runtimes.iter().any(|runtime| runtime == "runsc") {
+        "runsc"
+    } else if runtimes.iter().any(|runtime| runtime == "runc") {
+        "runc"
+    } else {
+        eprintln!("skipping: Docker runtimes must include runsc or runc");
         return;
-    }
+    };
 
     let names = names();
     let root = tempfile::tempdir().unwrap();
-    let config = config(&root, socket.clone(), "runc");
+    let config = config(&root, socket.clone(), runtime);
     for dir in [
         &config.standalone_dir,
         &config.render_inputs_dir,
