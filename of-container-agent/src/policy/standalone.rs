@@ -807,7 +807,8 @@ fn assert_mounts(
     let mounts = mounts
         .as_array()
         .ok_or_else(|| reject("Mounts must be an array"))?;
-    let mut seen = BTreeSet::new();
+    let mut seen_sources = BTreeSet::new();
+    let mut seen_targets = BTreeSet::new();
     for mount in mounts {
         let mount = object(Some(mount), "Mounts entry")?;
         only_keys(
@@ -819,7 +820,7 @@ fn assert_mounts(
             return Err(reject("only named volume mounts are allowed"));
         }
         let source = mount.get("Source").and_then(Value::as_str).unwrap_or("");
-        if !expected.volume_names.contains(source) || !seen.insert(source.to_string()) {
+        if !expected.volume_names.contains(source) || !seen_sources.insert(source.to_string()) {
             return Err(reject(format!(
                 "volume {source} is not runner-owned for this instance"
             )));
@@ -828,15 +829,20 @@ fn assert_mounts(
         if !target.starts_with('/') || target == "/" {
             return Err(reject("mount target must be absolute and not /"));
         }
-        if target.starts_with(crate::standalone::exec_helper::MOUNT_PATH_PREFIX) {
-            let digest_valid = exec_helper_digest.is_some_and(|digest| {
-                digest.len() == 64
-                    && digest
-                        .bytes()
-                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            });
-            let expected_source =
-                exec_helper_digest.map(crate::standalone::exec_helper::volume_name_for_digest);
+        if !seen_targets.insert(target.to_string()) {
+            return Err(reject("mount targets must be unique"));
+        }
+        let digest_valid = exec_helper_digest.is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        });
+        let expected_source =
+            exec_helper_digest.map(crate::standalone::exec_helper::volume_name_for_digest);
+        let helper_side = crate::standalone::exec_helper::is_helper_volume(source)
+            || target.starts_with(crate::standalone::exec_helper::MOUNT_PATH_PREFIX);
+        if helper_side {
             let no_copy = mount
                 .get("VolumeOptions")
                 .and_then(|options| options.get("NoCopy"))
@@ -1027,6 +1033,41 @@ mod tests {
 
         let (mut value, expected, _) = body_with_exec_helper();
         value["Labels"][crate::standalone::naming::LABEL_EXEC_HELPER] = json!("abcd");
+        assert!(assert_standalone_create(&value, &expected).is_err());
+    }
+
+    #[test]
+    fn exec_helper_volume_cannot_use_an_ordinary_or_shadowed_mount() {
+        let helper_target = "/ofx-0123456789abcdef0123456789abcdef";
+
+        let (mut value, expected, _) = body_with_exec_helper();
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mount| mount["Target"] == helper_target)
+            .unwrap()["Target"] = json!("/data2");
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        let (mut value, expected, _) = body_with_exec_helper();
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mount| mount["Source"] == "ofv-t1-vol-1")
+            .unwrap()["Target"] = json!(helper_target);
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        let (mut value, mut expected, _) = body_with_exec_helper();
+        expected.volume_names.insert("ofv-t1-vol-2".to_string());
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "Type": "volume",
+                "Source": "ofv-t1-vol-2",
+                "Target": "/data",
+            }));
         assert!(assert_standalone_create(&value, &expected).is_err());
     }
 

@@ -111,9 +111,9 @@ fn static_linux_elf64(bytes: &[u8]) -> bool {
         return false;
     }
     for index in 0..usize::from(count) {
-        let Some(offset) = program_headers.checked_add(
-            index.saturating_mul(usize::from(entry_size)),
-        ) else {
+        let Some(offset) =
+            program_headers.checked_add(index.saturating_mul(usize::from(entry_size)))
+        else {
             return false;
         };
         let Some(end) = offset.checked_add(usize::from(entry_size)) else {
