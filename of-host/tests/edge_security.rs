@@ -41,7 +41,8 @@ fn policy(action: &str) -> snapshot_protocol::edge::Policy {
                 [{"field": "path", "name": "", "op": "is", "value": "/.env"}],
                 [{"field": "path", "name": "", "op": "prefix", "value": "/.git/"}],
                 [{"field": "path", "name": "", "op": "is", "value": "/admin"}],
-                [{"field": "query", "name": "", "op": "is", "value": "token=secret"}]
+                [{"field": "query", "name": "", "op": "is", "value": "token=secret"}],
+                [{"field": "query", "name": "", "op": "is", "value": "token=/"}]
             ]
         }]
     }))
@@ -88,7 +89,13 @@ async fn canonical_path_and_query_spellings_hit_block_and_limit_rules() {
         let (status, _, body) = http_get(ig.addr, "app.example.com", path, &[]).await;
         assert_eq!(status, 403, "{path}: {body}");
     }
-    for path in ["/public?token=%73ecret", "/public?token=%73%65cret"] {
+    for path in [
+        "/public?token=%73ecret",
+        "/public?token=%73%65cret",
+        "/public?token=%2F",
+        "/public?token=%ff",
+        "/public?token=%zz",
+    ] {
         let (status, _, body) = http_get(ig.addr, "app.example.com", path, &[]).await;
         assert_eq!(status, 403, "{path}: {body}");
     }

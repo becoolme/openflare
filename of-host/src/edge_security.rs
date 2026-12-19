@@ -629,6 +629,16 @@ mod tests {
     }
 
     #[test]
+    fn edge_security_condition_values_are_canonical_plaintext() {
+        let policy = string_rule(Action::Block, Field::Path, Op::Is, "/%61dmin");
+        let compiled = Compiled::new(&policy).unwrap();
+        let engine = Engine::default();
+        assert_eq!(status(&engine, &compiled, "/admin"), None);
+        assert_eq!(status(&engine, &compiled, "/%61dmin"), None);
+        assert_eq!(status(&engine, &compiled, "/%2561dmin"), Some(403));
+    }
+
+    #[test]
     fn edge_security_encoded_paths_consume_limit_budget() {
         let policy = string_rule(Action::Limit, Field::Path, Op::Is, "/admin");
         let compiled = Compiled::new(&policy).unwrap();
