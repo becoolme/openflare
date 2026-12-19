@@ -42,10 +42,10 @@ pub struct InstancePlan<'a> {
     pub app_hash: &'a str,
     /// Runtime/quota fingerprint used to create this instance.
     pub host_hash: &'a str,
-    /// `(digest, volume)` of the trusted mediated-exec helper to mount
-    /// read-only. Older instances have none and are replaced under the new
-    /// target fingerprint.
-    pub exec_helper: Option<(&'a str, &'a str)>,
+    /// `(digest, volume, mount path)` of the trusted mediated-exec helper to
+    /// mount read-only. Older instances have none and are replaced under the
+    /// new target fingerprint. The mount path is unpredictable per instance.
+    pub exec_helper: Option<(&'a str, &'a str, &'a str)>,
 }
 
 pub struct BuiltCreate {
@@ -148,7 +148,17 @@ pub fn build(plan: &InstancePlan<'_>, inputs: &Inputs) -> Result<BuiltCreate, St
         Some(name)
     };
 
-    if let Some((digest, volume)) = plan.exec_helper {
+    if let Some((digest, volume, mount_path)) = plan.exec_helper {
+        if !exec_helper::valid_mount_path(mount_path) {
+            return Err("exec helper mount path is not an unpredictable root directory".into());
+        }
+        if spec
+            .volumes
+            .iter()
+            .any(|volume| volume.mount_path == mount_path)
+        {
+            return Err("tenant volume collides with the exec helper mount".into());
+        }
         labels.insert(
             naming::LABEL_EXEC_HELPER.to_string(),
             Value::String(digest.to_string()),
@@ -156,7 +166,7 @@ pub fn build(plan: &InstancePlan<'_>, inputs: &Inputs) -> Result<BuiltCreate, St
         mounts.push(json!({
             "Type": "volume",
             "Source": volume,
-            "Target": exec_helper::MOUNT_TARGET,
+            "Target": mount_path,
             "ReadOnly": true,
             "VolumeOptions": { "NoCopy": true },
         }));
@@ -319,8 +329,9 @@ mod tests {
         let spec = container("c1", "d1");
         let digest = "a".repeat(64);
         let volume = exec_helper::volume_name_for_digest(&digest);
+        let mount_path = "/ofx-0123456789abcdef0123456789abcdef";
         let mut plan = plan(&spec, "runsc");
-        plan.exec_helper = Some((&digest, &volume));
+        plan.exec_helper = Some((&digest, &volume, mount_path));
         let built = build(&plan, &Inputs::default()).unwrap();
         assert_eq!(
             built.body["Labels"][naming::LABEL_EXEC_HELPER],
@@ -330,7 +341,7 @@ mod tests {
             .as_array()
             .unwrap()
             .iter()
-            .find(|mount| mount["Target"] == exec_helper::MOUNT_TARGET)
+            .find(|mount| mount["Target"] == mount_path)
             .expect("helper mount missing");
         assert_eq!(mount["Type"], "volume");
         assert_eq!(mount["Source"], json!(volume));

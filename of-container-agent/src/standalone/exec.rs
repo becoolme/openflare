@@ -301,11 +301,14 @@ impl ExecCommand {
     /// helper receives one extra byte of output budget so the Docker-side cap
     /// can still distinguish a full stream from a truncated one while the
     /// helper itself bounds what the container can emit.
-    fn filesystem_argv(&self) -> Result<Vec<String>, String> {
+    fn filesystem_argv(&self, mount_path: &str) -> Result<Vec<String>, String> {
         self.validate()?;
+        if !exec_helper::valid_mount_path(mount_path) {
+            return Err("exec helper mount path is untrusted".into());
+        }
         match self.kind.as_str() {
             T_READ_FILE | T_LIST_DIRECTORY => Ok(vec![
-                exec_helper::container_path(),
+                exec_helper::container_path(mount_path),
                 self.kind.clone(),
                 self.path.clone().unwrap_or_default(),
                 (MAX_STDOUT_BYTES + 1).to_string(),
@@ -395,15 +398,22 @@ pub async fn run<D: DockerApi>(
     instance: String,
     command: ExecCommand,
     timeout: Duration,
+    helper_mount_path: Option<String>,
 ) -> Result<ExecOutput, (String, String)> {
     command
         .validate()
         .map_err(|error| (E_INVALID.into(), error))?;
     let filesystem = matches!(command.kind.as_str(), T_READ_FILE | T_LIST_DIRECTORY);
     let argv = if filesystem {
+        let Some(mount_path) = helper_mount_path.as_deref() else {
+            return Err((
+                E_EXEC.into(),
+                "instance has no trusted exec helper mount".into(),
+            ));
+        };
         command
-            .filesystem_argv()
-            .map_err(|error| (E_INVALID.into(), error))?
+            .filesystem_argv(mount_path)
+            .map_err(|error| (E_EXEC.into(), error))?
     } else {
         command.argv().map_err(|error| (E_INVALID.into(), error))?
     };
@@ -477,29 +487,32 @@ mod tests {
         assert_eq!(marker["atomicFilesystemReads"], true);
     }
 
+    const TEST_MOUNT: &str = "/ofx-0123456789abcdef0123456789abcdef";
+
     #[test]
     fn filesystem_commands_use_one_trusted_helper_invocation() {
         let read = command(T_READ_FILE);
         assert_eq!(
-            read.filesystem_argv().unwrap(),
-            [
-                "/run/openflare-exec/of-container-exec-helper",
-                "readFile",
-                "/etc/os-release",
-                &(MAX_STDOUT_BYTES + 1).to_string(),
+            read.filesystem_argv(TEST_MOUNT).unwrap(),
+            vec![
+                exec_helper::container_path(TEST_MOUNT),
+                "readFile".into(),
+                "/etc/os-release".into(),
+                (MAX_STDOUT_BYTES + 1).to_string(),
             ]
         );
         assert!(read.argv().is_err());
+        assert!(read.filesystem_argv("/run/openflare-exec").is_err());
 
         let mut ls = command(T_LIST_DIRECTORY);
         ls.path = Some("/".into());
         assert_eq!(
-            ls.filesystem_argv().unwrap(),
-            [
-                "/run/openflare-exec/of-container-exec-helper",
-                "listDirectory",
-                "/",
-                &(MAX_STDOUT_BYTES + 1).to_string(),
+            ls.filesystem_argv(TEST_MOUNT).unwrap(),
+            vec![
+                exec_helper::container_path(TEST_MOUNT),
+                "listDirectory".into(),
+                "/".into(),
+                (MAX_STDOUT_BYTES + 1).to_string(),
             ]
         );
     }
@@ -526,7 +539,7 @@ mod tests {
             .await
             .unwrap();
         let read = command(T_READ_FILE);
-        let argv = read.filesystem_argv().unwrap();
+        let argv = read.filesystem_argv(TEST_MOUNT).unwrap();
         for (exit_code, expected) in [
             (HELPER_EXIT_FORBIDDEN, E_FORBIDDEN),
             (HELPER_EXIT_UNTRUSTED, E_EXEC),
@@ -540,6 +553,7 @@ mod tests {
                 "instance".into(),
                 read.clone(),
                 Duration::from_secs(1),
+                Some(TEST_MOUNT.into()),
             )
             .await
             .unwrap_err();

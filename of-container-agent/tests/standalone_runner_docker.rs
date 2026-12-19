@@ -5,7 +5,10 @@
 //! Linux host build of the runner-supplied helper. Run explicitly with:
 //!
 //! ```text
-//! cargo build -p of-container-exec-helper && \
+//! # Pick aarch64-unknown-linux-musl instead on an ARM Linux host.
+//! musl_target=x86_64-unknown-linux-musl; \
+//! cargo build -p of-container-exec-helper --target "$musl_target" && \
+//! cp "target/$musl_target/debug/of-container-exec-helper" target/debug/ && \
 //! OF_CONTAINER_RUNNER_DOCKER_TESTS=1 \
 //!   cargo test -p of-container-agent --test standalone_runner_docker -- --ignored
 //! ```
@@ -404,7 +407,7 @@ async fn container_exec_reads_symlinked_paths_without_toctou() {
         return;
     }
     if cfg!(not(target_os = "linux")) {
-        eprintln!("skipping: the mediated exec helper must be a Linux executable");
+        eprintln!("skipping: the mediated exec helper must be a static Linux executable");
         return;
     }
     let socket = socket();

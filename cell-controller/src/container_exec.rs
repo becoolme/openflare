@@ -290,17 +290,31 @@ impl ContainerExecExecutor {
     }
 
     pub fn runner_ready(&self) -> bool {
+        self.runner_ready_for(true)
+    }
+
+    /// Whether the advertised runner contract is sufficient for one command
+    /// class. Only path-reading commands need the atomic in-container helper;
+    /// `postgresDump` uses the same fixed non-filesystem argv in both runner
+    /// generations and can continue across the version-1/version-2 rollout.
+    fn runner_ready_for(&self, filesystem: bool) -> bool {
         let marker = std::fs::read(self.dir.join(RUNNER_MARKER))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
         let Some(marker) = marker else {
             return false;
         };
+        let version = marker.get("version").and_then(|v| v.as_u64());
+        if !filesystem {
+            return version == Some(MARKER_VERSION as u64)
+                || (version == Some(1)
+                    && marker.get("canonicalizesPaths").and_then(|v| v.as_bool()) == Some(true));
+        }
         // Atomic filesystem reads are a security capability, not a cosmetic
         // runner implementation detail. A controller that understands the
         // realpath-to-read race must fail closed with an older runner rather
         // than let a workload swap the target between two Docker execs.
-        marker.get("version").and_then(|v| v.as_u64()) == Some(MARKER_VERSION as u64)
+        version == Some(MARKER_VERSION as u64)
             && marker
                 .get("atomicFilesystemReads")
                 .and_then(|v| v.as_bool())
@@ -476,7 +490,8 @@ impl ContainerExecExecutor {
         if request_path.exists() {
             return ContainerExecExecution::Defer;
         }
-        if !self.runner_ready() {
+        let filesystem = matches!(payload.command.kind.as_str(), "readFile" | "listDirectory");
+        if !self.runner_ready_for(filesystem) {
             tracing::debug!(op_id = %op.id, "container exec runner marker missing");
             return ContainerExecExecution::Defer;
         }
@@ -658,6 +673,35 @@ mod tests {
         assert!(
             !executor.runner_ready(),
             "a v1 runner must never receive filesystem ops: it canonicalizes and reads in separate execs"
+        );
+    }
+
+    #[tokio::test]
+    async fn postgres_dump_remains_available_across_the_runner_rollout() {
+        let root = tempfile::tempdir().unwrap();
+        let executor = ContainerExecExecutor::new(root.path());
+        let dir = root.path().join(DIR);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join(RUNNER_MARKER),
+            serde_json::to_vec(&serde_json::json!({"version": 1, "canonicalizesPaths": true}))
+                .unwrap(),
+        )
+        .unwrap();
+
+        let mut op = op();
+        op.payload["command"] = serde_json::json!({
+            "type": "postgresDump",
+            "database": "appdb",
+            "user": "postgres"
+        });
+        assert!(matches!(
+            executor.execute(&op).await,
+            ContainerExecExecution::Defer
+        ));
+        assert!(
+            dir.join(format!("op1{REQUEST_SUFFIX}")).exists(),
+            "a non-filesystem command was blocked by a filesystem-only capability gap"
         );
     }
 

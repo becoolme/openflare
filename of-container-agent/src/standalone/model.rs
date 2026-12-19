@@ -115,16 +115,10 @@ pub fn valid_mount_path(path: &str) -> bool {
             return false;
         }
     }
-    if path == "/run" {
+    if path.starts_with(super::exec_helper::MOUNT_PATH_PREFIX) {
         return false;
     }
-    for forbidden in [
-        "/proc",
-        "/sys",
-        "/dev",
-        "/run/secrets",
-        super::exec_helper::MOUNT_TARGET,
-    ] {
+    for forbidden in ["/proc", "/sys", "/dev", "/run/secrets"] {
         if path == forbidden || path.starts_with(&format!("{forbidden}/")) {
             return false;
         }
@@ -776,10 +770,9 @@ pub(crate) mod tests {
             "/dev",
             "/sys/fs",
             "/a:b",
-            "/run",
             "/run/secrets/x",
-            "/run/openflare-exec",
-            "/run/openflare-exec/injected",
+            "/ofx-0123456789abcdef0123456789abcdef",
+            "/ofx-user-controlled",
         ] {
             assert!(!valid_mount_path(bad), "{bad}");
         }

@@ -828,7 +828,7 @@ fn assert_mounts(
         if !target.starts_with('/') || target == "/" {
             return Err(reject("mount target must be absolute and not /"));
         }
-        if target == crate::standalone::exec_helper::MOUNT_TARGET {
+        if target.starts_with(crate::standalone::exec_helper::MOUNT_PATH_PREFIX) {
             let digest_valid = exec_helper_digest.is_some_and(|digest| {
                 digest.len() == 64
                     && digest
@@ -837,12 +837,18 @@ fn assert_mounts(
             });
             let expected_source =
                 exec_helper_digest.map(crate::standalone::exec_helper::volume_name_for_digest);
-            if mount.get("ReadOnly") != Some(&Value::Bool(true))
+            let no_copy = mount
+                .get("VolumeOptions")
+                .and_then(|options| options.get("NoCopy"))
+                == Some(&Value::Bool(true));
+            if !crate::standalone::exec_helper::valid_mount_path(target)
+                || mount.get("ReadOnly") != Some(&Value::Bool(true))
+                || !no_copy
                 || !digest_valid
                 || expected_source.as_deref() != Some(source)
             {
                 return Err(reject(
-                    "the mediated exec helper mount must be its read-only digest volume",
+                    "the mediated exec helper mount must be its read-only digest volume at a valid unpredictable path",
                 ));
             }
         }
@@ -969,7 +975,7 @@ mod tests {
             .push(json!({
                 "Type": "volume",
                 "Source": volume.clone(),
-                "Target": crate::standalone::exec_helper::MOUNT_TARGET,
+                "Target": "/ofx-0123456789abcdef0123456789abcdef",
                 "ReadOnly": true,
                 "VolumeOptions": { "NoCopy": true },
             }));
@@ -988,8 +994,17 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|mount| mount["Target"] == crate::standalone::exec_helper::MOUNT_TARGET)
+            .find(|mount| mount["Target"] == "/ofx-0123456789abcdef0123456789abcdef")
             .unwrap()["ReadOnly"] = json!(false);
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        let (mut value, expected, _) = body_with_exec_helper();
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mount| mount["Target"] == "/ofx-0123456789abcdef0123456789abcdef")
+            .unwrap()["VolumeOptions"]["NoCopy"] = json!(false);
         assert!(assert_standalone_create(&value, &expected).is_err());
 
         let (mut value, mut expected, _) = body_with_exec_helper();
@@ -999,7 +1014,7 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|mount| mount["Target"] == crate::standalone::exec_helper::MOUNT_TARGET)
+            .find(|mount| mount["Target"] == "/ofx-0123456789abcdef0123456789abcdef")
             .unwrap()["Source"] = json!(wrong_volume);
         assert!(assert_standalone_create(&value, &expected).is_err());
 

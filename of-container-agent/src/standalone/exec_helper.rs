@@ -18,16 +18,39 @@ use super::docker::DockerApi;
 use super::naming;
 use super::tar::{self, TarFile};
 
-pub const MOUNT_TARGET: &str = "/run/openflare-exec";
+pub const MOUNT_PATH_PREFIX: &str = "/ofx-";
 pub const HELPER_FILE_NAME: &str = "of-container-exec-helper";
 pub const INSTALL_TARGET: &str = "/helper";
 const INSTALL_HOSTNAME: &str = "openflare-exec-helper-installer";
 const MAX_HELPER_BYTES: u64 = 32 * 1024 * 1024;
 
-/// Fixed in-container executable path. The digest lives in the volume name,
-/// not the file name, so the argv is independent of rollout state.
-pub fn container_path() -> String {
-    format!("{MOUNT_TARGET}/{HELPER_FILE_NAME}")
+/// Executable path below one instance's helper mount.
+pub fn container_path(mount_path: &str) -> String {
+    format!("{mount_path}/{HELPER_FILE_NAME}")
+}
+
+/// Helper mounts are random root-level directories. The parent (`/`) cannot
+/// be renamed inside the container, and the mounted directory itself cannot
+/// be renamed or replaced either. Randomness matters because the tenant image
+/// must not be able to pre-create a symlink at the mount destination.
+pub fn valid_mount_path(path: &str) -> bool {
+    let Some(random) = path.strip_prefix(MOUNT_PATH_PREFIX) else {
+        return false;
+    };
+    random.len() == 32
+        && random
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+pub fn random_mount_path() -> Result<String, String> {
+    use std::io::Read as _;
+
+    let mut bytes = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|error| format!("exec helper mount randomness unavailable: {error}"))?;
+    Ok(format!("{MOUNT_PATH_PREFIX}{}", hex::encode(bytes)))
 }
 
 pub fn volume_name_for_digest(digest: &str) -> String {
@@ -45,10 +68,94 @@ pub struct ExecHelper {
     volume: String,
 }
 
+fn static_linux_elf64(bytes: &[u8]) -> bool {
+    let u16le = |offset: usize| {
+        offset
+            .checked_add(2)
+            .and_then(|end| bytes.get(offset..end))
+            .map(|bytes| u16::from_le_bytes([bytes[0], bytes[1]]))
+    };
+    let u32le = |offset: usize| {
+        offset
+            .checked_add(4)
+            .and_then(|end| bytes.get(offset..end))
+            .map(|bytes| u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    let u64le = |offset: usize| {
+        offset
+            .checked_add(8)
+            .and_then(|end| bytes.get(offset..end))
+            .map(|bytes| {
+                u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ])
+            })
+    };
+    if bytes.len() < 64
+        || bytes[..4] != [0x7f, b'E', b'L', b'F']
+        || bytes[4] != 2 // ELFCLASS64
+        || bytes[5] != 1 // little-endian
+        || bytes[6] != 1 // current ELF version
+        || !matches!(u16le(16), Some(2 | 3))
+    // ET_EXEC or static ET_DYN
+    {
+        return false;
+    }
+    let Some(program_headers) = u64le(32).and_then(|offset| usize::try_from(offset).ok()) else {
+        return false;
+    };
+    let (Some(entry_size), Some(count)) = (u16le(54), u16le(56)) else {
+        return false;
+    };
+    if count == 0 || usize::from(entry_size) < 56 {
+        return false;
+    }
+    for index in 0..usize::from(count) {
+        let Some(offset) = program_headers.checked_add(
+            index.saturating_mul(usize::from(entry_size)),
+        ) else {
+            return false;
+        };
+        let Some(end) = offset.checked_add(usize::from(entry_size)) else {
+            return false;
+        };
+        if end > bytes.len() {
+            return false;
+        }
+        let Some(kind) = u32le(offset) else {
+            return false;
+        };
+        if kind == 3 {
+            // PT_INTERP means the tenant image supplies the interpreter and
+            // libraries before helper code runs, so the binary is not trusted.
+            return false;
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+fn test_static_elf64() -> Vec<u8> {
+    let mut bytes = vec![0u8; 120];
+    bytes[..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    bytes[4] = 2;
+    bytes[5] = 1;
+    bytes[6] = 1;
+    bytes[16..18].copy_from_slice(&2u16.to_le_bytes());
+    bytes[32..40].copy_from_slice(&64u64.to_le_bytes());
+    bytes[54..56].copy_from_slice(&56u16.to_le_bytes());
+    bytes[56..58].copy_from_slice(&1u16.to_le_bytes());
+    bytes[64..68].copy_from_slice(&1u32.to_le_bytes());
+    bytes
+}
+
 impl ExecHelper {
     fn from_bytes(bytes: Vec<u8>) -> Result<Self, String> {
         if bytes.is_empty() || bytes.len() as u64 > MAX_HELPER_BYTES {
             return Err("exec helper binary is empty or exceeds the size bound".into());
+        }
+        if !static_linux_elf64(&bytes) {
+            return Err("exec helper binary is not a static little-endian 64-bit Linux ELF".into());
         }
         let digest = hex::encode(Sha256::digest(&bytes));
         Ok(Self {
@@ -90,7 +197,7 @@ impl ExecHelper {
 
     #[cfg(test)]
     pub fn for_tests() -> Self {
-        Self::from_bytes(b"test exec helper".to_vec()).unwrap()
+        Self::from_bytes(test_static_elf64()).unwrap()
     }
 
     pub fn digest(&self) -> &str {
@@ -266,14 +373,38 @@ mod tests {
     use crate::standalone::model::tests::digest_image;
 
     #[test]
-    fn helper_volume_and_container_path_are_fixed() {
+    fn helper_binaries_must_be_static_linux_elf64() {
+        assert!(static_linux_elf64(&test_static_elf64()));
+        let mut dynamic = test_static_elf64();
+        dynamic[64..68].copy_from_slice(&3u32.to_le_bytes());
+        assert!(!static_linux_elf64(&dynamic));
+        assert!(ExecHelper::from_bytes(dynamic).is_err());
+        for malformed in [
+            Vec::new(),
+            b"not an elf".to_vec(),
+            test_static_elf64()[..80].to_vec(),
+        ] {
+            assert!(!static_linux_elf64(&malformed));
+        }
+    }
+
+    #[test]
+    fn helper_mount_paths_are_unpredictable_root_directories() {
         let helper = ExecHelper::for_tests();
         assert!(helper.volume().starts_with("ofxh-"));
         assert_eq!(helper.digest().len(), 64);
+        let first = random_mount_path().unwrap();
+        let second = random_mount_path().unwrap();
+        assert!(valid_mount_path(&first), "{first}");
+        assert!(valid_mount_path(&second), "{second}");
+        assert_ne!(first, second);
         assert_eq!(
-            container_path(),
-            "/run/openflare-exec/of-container-exec-helper"
+            container_path(&first),
+            format!("{first}/of-container-exec-helper")
         );
+        for bad in ["/ofx-", "/ofx-nothex", "/run/openflare-exec", "/"] {
+            assert!(!valid_mount_path(bad), "{bad}");
+        }
     }
 
     #[tokio::test]

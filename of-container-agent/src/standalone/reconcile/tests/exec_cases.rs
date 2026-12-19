@@ -66,9 +66,24 @@ fn script_exec(h: &Harness, argv: &[&str], output: crate::standalone::docker::Ex
     );
 }
 
-fn helper_argv(kind: &str, path: &str) -> Vec<String> {
+fn helper_mount_path(h: &Harness, instance: &str) -> String {
+    let helper_volume = crate::standalone::exec_helper::ExecHelper::for_tests()
+        .volume()
+        .to_string();
+    let state = h.docker.state();
+    state.create_bodies[instance]["HostConfig"]["Mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|mount| mount["Source"] == helper_volume)
+        .and_then(|mount| mount["Target"].as_str())
+        .expect("instance lacks its helper mount")
+        .to_string()
+}
+
+fn helper_argv(mount_path: &str, kind: &str, path: &str) -> Vec<String> {
     vec![
-        crate::standalone::exec_helper::container_path(),
+        crate::standalone::exec_helper::container_path(mount_path),
         kind.into(),
         path.into(),
         (exec::MAX_STDOUT_BYTES + 1).to_string(),
@@ -77,14 +92,13 @@ fn helper_argv(kind: &str, path: &str) -> Vec<String> {
 
 fn script_helper_exec(
     h: &Harness,
+    instance: &str,
     kind: &str,
     path: &str,
     output: crate::standalone::docker::ExecOutput,
 ) {
-    h.docker
-        .state()
-        .exec_results
-        .insert(helper_argv(kind, path), output);
+    let argv = helper_argv(&helper_mount_path(h, instance), kind, path);
+    h.docker.state().exec_results.insert(argv, output);
 }
 
 #[tokio::test]
@@ -98,6 +112,7 @@ async fn exec_runs_fixed_argv_in_owned_running_instance() {
         .clone();
     script_helper_exec(
         &h,
+        &instance,
         exec::T_READ_FILE,
         "/etc/os-release",
         exec_output(0, b"NAME=postgis\n"),
@@ -115,11 +130,15 @@ async fn exec_runs_fixed_argv_in_owned_running_instance() {
     )
     .unwrap();
     assert_eq!(stdout, b"NAME=postgis\n");
-    let execs = &h.docker.state().execs;
+    let execs = h.docker.state().execs.clone();
     assert_eq!(execs.len(), 1, "{execs:?}");
     assert_eq!(
         execs[0].1,
-        helper_argv(exec::T_READ_FILE, "/etc/os-release")
+        helper_argv(
+            &helper_mount_path(&h, &instance),
+            exec::T_READ_FILE,
+            "/etc/os-release",
+        )
     );
 }
 
@@ -153,6 +172,9 @@ async fn exec_refuses_canonical_targets_in_forbidden_mounts() {
     h.runner
         .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
     h.tick(Duration::ZERO).await;
+    let instance = h.runner.containers[&("t1".to_string(), "c1".to_string())].instances[0]
+        .name
+        .clone();
     h.docker.take_calls();
 
     for (op, kind, input) in [
@@ -167,6 +189,7 @@ async fn exec_refuses_canonical_targets_in_forbidden_mounts() {
     ] {
         script_helper_exec(
             &h,
+            &instance,
             kind,
             input,
             exec_output(exec::HELPER_EXIT_FORBIDDEN, b""),
@@ -180,9 +203,13 @@ async fn exec_refuses_canonical_targets_in_forbidden_mounts() {
         assert_eq!(result.code.as_deref(), Some(exec::E_FORBIDDEN), "{op}");
     }
 
-    let execs = &h.docker.state().execs;
+    let execs = h.docker.state().execs.clone();
     assert_eq!(execs.len(), 4, "{execs:?}");
-    let helper = crate::standalone::exec_helper::container_path();
+    let mount_path = helper_mount_path(&h, &instance);
+    assert!(crate::standalone::exec_helper::valid_mount_path(
+        &mount_path
+    ));
+    let helper = crate::standalone::exec_helper::container_path(&mount_path);
     assert!(
         execs
             .iter()
@@ -197,10 +224,14 @@ async fn filesystem_exec_passes_lexical_paths_only_to_the_trusted_helper() {
     h.runner
         .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
     h.tick(Duration::ZERO).await;
+    let instance = h.runner.containers[&("t1".to_string(), "c1".to_string())].instances[0]
+        .name
+        .clone();
     h.docker.take_calls();
 
     script_helper_exec(
         &h,
+        &instance,
         exec::T_READ_FILE,
         "/app/data-link/file.txt",
         exec_output(0, b"inside the volume\n"),
@@ -214,6 +245,7 @@ async fn filesystem_exec_passes_lexical_paths_only_to_the_trusted_helper() {
 
     script_helper_exec(
         &h,
+        &instance,
         exec::T_LIST_DIRECTORY,
         "/app/data-link",
         exec_output(0, b"total 0\n"),
@@ -225,15 +257,23 @@ async fn filesystem_exec_passes_lexical_paths_only_to_the_trusted_helper() {
     let list_result = settle_exec(&mut h, &dir, "op_exec_allowed_list").await;
     assert_eq!(list_result.status, "DONE", "{list_result:?}");
 
-    let execs = &h.docker.state().execs;
+    let execs = h.docker.state().execs.clone();
     assert_eq!(
         execs[0].1,
-        helper_argv(exec::T_READ_FILE, "/app/data-link/file.txt"),
+        helper_argv(
+            &helper_mount_path(&h, &instance),
+            exec::T_READ_FILE,
+            "/app/data-link/file.txt",
+        ),
         "the lexical path belongs inside the trusted helper: {execs:?}"
     );
     assert_eq!(
         execs[1].1,
-        helper_argv(exec::T_LIST_DIRECTORY, "/app/data-link"),
+        helper_argv(
+            &helper_mount_path(&h, &instance),
+            exec::T_LIST_DIRECTORY,
+            "/app/data-link",
+        ),
         "the lexical path belongs inside the trusted helper: {execs:?}"
     );
 }
@@ -266,7 +306,7 @@ async fn postgres_dump_does_not_use_path_resolution() {
     assert_eq!(result.status, "DONE", "{result:?}");
     assert_eq!(result.exit_code, Some(0), "{result:?}");
 
-    let execs = &h.docker.state().execs;
+    let execs = h.docker.state().execs.clone();
     assert_eq!(execs.len(), 1, "{execs:?}");
     assert_eq!(
         execs[0].1,
@@ -287,6 +327,42 @@ fn exec_helper_digest_changes_host_fingerprint_not_app_hash() {
     assert_ne!(with.hash, without.hash);
     assert_eq!(with.app_hash, without.app_hash);
     assert_ne!(with.host_hash, without.host_hash);
+}
+
+#[tokio::test]
+async fn filesystem_exec_uses_the_adopted_mount_after_a_runner_restart() {
+    let mut h = exec_harness();
+    h.runner
+        .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+    h.tick(Duration::ZERO).await;
+    let instance = h.runner.containers[&("t1".to_string(), "c1".to_string())].instances[0]
+        .name
+        .clone();
+    script_helper_exec(
+        &h,
+        &instance,
+        exec::T_READ_FILE,
+        "/etc/os-release",
+        exec_output(0, b"NAME=postgis\n"),
+    );
+
+    h.restart(|_| {});
+    h.runner
+        .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
+    h.tick(Duration::ZERO).await;
+    assert!(
+        h.runner.containers[&("t1".to_string(), "c1".to_string())]
+            .instances
+            .iter()
+            .any(|candidate| candidate.name == instance),
+        "restart did not adopt the original instance"
+    );
+
+    let req = exec_request("op_exec_adopted");
+    let dir = drop_exec_request(&h, &req);
+    let result = settle_exec(&mut h, &dir, "op_exec_adopted").await;
+    assert_eq!(result.status, "DONE", "{result:?}");
+    assert_eq!(result.instance.as_deref(), Some(instance.as_str()));
 }
 
 #[tokio::test]
@@ -318,16 +394,35 @@ async fn filesystem_exec_prefers_a_replica_with_the_current_helper_mount() {
     h.runner
         .set_assignment(assignment(vec![spec]), Inputs::default());
     h.tick(Duration::ZERO).await;
-    let state = h
-        .runner
-        .containers
-        .get_mut(&("t1".to_string(), "c1".to_string()))
-        .unwrap();
-    assert_eq!(state.instances.len(), 2);
-    state.instances[0].exec_helper_digest = None;
-    let current_replica = state.instances[1].name.clone();
+    let (replica_names, current_replica) = {
+        let state = h
+            .runner
+            .containers
+            .get_mut(&("t1".to_string(), "c1".to_string()))
+            .unwrap();
+        assert_eq!(state.instances.len(), 2);
+        let replica_names: Vec<String> = state
+            .instances
+            .iter()
+            .map(|instance| instance.name.clone())
+            .collect();
+        state.instances[0].exec_helper_digest = None;
+        (replica_names, state.instances[1].name.clone())
+    };
+    let mount_paths: Vec<String> = replica_names
+        .iter()
+        .map(|instance| helper_mount_path(&h, instance))
+        .collect();
+    assert!(
+        mount_paths
+            .iter()
+            .all(|path| crate::standalone::exec_helper::valid_mount_path(path)),
+        "{mount_paths:?}"
+    );
+    assert_ne!(mount_paths[0], mount_paths[1]);
     script_helper_exec(
         &h,
+        &current_replica,
         exec::T_READ_FILE,
         "/etc/os-release",
         exec_output(0, b"NAME=postgis\n"),

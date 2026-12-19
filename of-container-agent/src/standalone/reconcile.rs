@@ -661,6 +661,10 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         }
     }
 
+    pub(crate) fn exec_helper_present(&self) -> bool {
+        self.exec_helper.is_some()
+    }
+
     #[cfg(test)]
     pub fn in_memory_ipam(config: RunnerConfig, docker: D, firewall: F, prober: P) -> Self {
         let pool = config.subnet_pool;
@@ -1531,6 +1535,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             spec,
             &self.config.runtime,
             self.config.enforce_disk_quota,
+            self.exec_helper.as_ref().map(ExecHelper::digest),
         )
     }
 
@@ -1540,6 +1545,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         spec: &StandaloneContainerDesired,
         runtime: &str,
         enforce_disk_quota: bool,
+        exec_helper_digest: Option<&str>,
     ) -> Result<TargetFingerprint, String> {
         let (env, files) = create::resolve_env(tenant, spec, &self.inputs)?;
         let mut secrets = Sha256::new();
@@ -1578,8 +1584,8 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         if self.gateway.is_some() {
             hashed["gatewayDns"] = json!(true);
         }
-        if let Some(helper) = &self.exec_helper {
-            hashed["execHelperDigest"] = json!(helper.digest());
+        if let Some(digest) = exec_helper_digest {
+            hashed["execHelperDigest"] = json!(digest);
         }
         let mut app = hashed.clone();
         if let Some(object) = app.as_object_mut() {
@@ -1594,11 +1600,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         Ok(TargetFingerprint {
             hash: naming::spec_hash(&hashed),
             app_hash: naming::spec_hash(&app),
-            host_hash: host_settings_hash(
-                runtime,
-                enforce_disk_quota,
-                self.exec_helper.as_ref().map(ExecHelper::digest),
-            ),
+            host_hash: host_settings_hash(runtime, enforce_disk_quota, exec_helper_digest),
         })
     }
 
@@ -1770,6 +1772,11 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             spec,
             &recorded.runtime,
             recorded.enforce_disk_quota,
+            // Pre-label instances predate the mediated-exec helper. Their
+            // baseline must therefore exclude even the helper this upgraded
+            // runner is about to mount, or the first security rollout would
+            // misclassify the replacement as an application deploy.
+            None,
         ) else {
             return false;
         };
@@ -2456,6 +2463,11 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 self.exec_helper_provisioned = true;
             }
         }
+        let exec_helper_mount_path = if self.exec_helper.is_some() {
+            Some(exec_helper::random_mount_path()?)
+        } else {
+            None
+        };
         let name = naming::instance_name(&key.0, &key.1, &spec.deployment_id, replica, generation);
         let ip = self.ipam.allocate(&name, &spec.network_id)?;
         let dns = self.container_dns(&spec.network_id);
@@ -2473,10 +2485,11 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 spec_hash: &target.hash,
                 app_hash: &target.app_hash,
                 host_hash: &target.host_hash,
-                exec_helper: self
-                    .exec_helper
-                    .as_ref()
-                    .map(|helper| (helper.digest(), helper.volume())),
+                exec_helper: self.exec_helper.as_ref().and_then(|helper| {
+                    exec_helper_mount_path
+                        .as_deref()
+                        .map(|mount_path| (helper.digest(), helper.volume(), mount_path))
+                }),
             },
             &self.inputs,
         );
@@ -4135,14 +4148,16 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             .exec_helper
             .as_ref()
             .map(|helper| (helper.digest().to_string(), helper.volume().to_string()));
-        let trusted_instance = |digest: &Option<String>, volumes: &[String]| {
-            current_helper.as_ref().is_some_and(|(digest_now, volume)| {
+        let trusted_instance = |digest: &Option<String>, mount_path: &Option<String>| {
+            current_helper.as_ref().is_some_and(|(digest_now, _)| {
                 digest.as_deref() == Some(digest_now.as_str())
-                    && volumes.iter().any(|mounted| mounted == volume)
+                    && mount_path
+                        .as_deref()
+                        .is_some_and(exec_helper::valid_mount_path)
             })
         };
-        let mut target: Option<(String, Option<String>, Vec<String>)> = None;
-        let mut untrusted: Option<(String, Option<String>, Vec<String>)> = None;
+        let mut target: Option<(String, Option<String>, Option<String>)> = None;
+        let mut untrusted: Option<(String, Option<String>, Option<String>)> = None;
         for instance in candidates {
             if let Some(replica) = request.replica {
                 if instance.replica != replica {
@@ -4157,10 +4172,13 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             }
             match self.docker.inspect(&instance.name).await {
                 Ok(Some(inspected)) if inspected.running => {
+                    let mount_path = current_helper
+                        .as_ref()
+                        .and_then(|(_, volume)| inspected.volume_mounts.get(volume).cloned());
                     let candidate = (
                         instance.name.clone(),
                         instance.exec_helper_digest.clone(),
-                        inspected.volume_names.clone(),
+                        mount_path,
                     );
                     if filesystem && !trusted_instance(&candidate.1, &candidate.2) {
                         if untrusted.is_none() {
@@ -4182,7 +4200,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 }
             }
         }
-        let Some((instance, instance_helper, instance_volumes)) = target.or(untrusted) else {
+        let Some((instance, instance_helper, helper_mount_path)) = target.or(untrusted) else {
             return Self::exec_failed(
                 dir,
                 id,
@@ -4190,24 +4208,13 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 "container has no running instance on this cell".into(),
             );
         };
-        if matches!(
-            request.command.kind.as_str(),
-            exec::T_READ_FILE | exec::T_LIST_DIRECTORY
-        ) {
-            let trusted = self.exec_helper.as_ref().is_some_and(|helper| {
-                instance_helper.as_deref() == Some(helper.digest())
-                    && instance_volumes
-                        .iter()
-                        .any(|volume| volume == helper.volume())
-            });
-            if !trusted {
-                return Self::exec_failed(
-                    dir,
-                    id,
-                    exec::E_EXEC,
-                    "instance does not carry the runner's atomic exec helper".into(),
-                );
-            }
+        if filesystem && !trusted_instance(&instance_helper, &helper_mount_path) {
+            return Self::exec_failed(
+                dir,
+                id,
+                exec::E_EXEC,
+                "instance does not carry the runner's atomic exec helper".into(),
+            );
         }
         let budget_ms = request
             .timeout_ms
@@ -4226,6 +4233,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             instance.clone(),
             request.command.clone(),
             Duration::from_millis(budget_ms),
+            helper_mount_path,
         ));
         self.execs.insert(
             id.to_string(),
@@ -5624,6 +5632,7 @@ mod tests {
             let labels = container.body["Labels"].as_object_mut().unwrap();
             labels.remove(naming::LABEL_APP_SPEC);
             labels.remove(naming::LABEL_HOST_SPEC);
+            labels.remove(naming::LABEL_EXEC_HELPER);
         }
         h.restart(use_runc);
         h.runner
