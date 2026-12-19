@@ -91,7 +91,6 @@
     "of-sql::clippy::type_complexity": 5,
     "of-sql::clippy::unnecessary_cast": 1,
     "of-sql::clippy::unnecessary_lazy_evaluations": 2,
-    "of-sql::clippy::unnecessary_mut_passed": 4,
     "of-sql::clippy::while_let_on_iterator": 1,
     "snapshot-protocol::clippy::doc_lazy_continuation": 6,
     "snapshot-protocol::clippy::unnecessary_map_or": 6

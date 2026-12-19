@@ -612,6 +612,23 @@ struct EngineInner {
     timeline: Vec<crate::timeline::TimelineEntry>,
 }
 
+/// Hook installation needs exclusive connection access before BEGIN.
+/// Clear it even when BEGIN or a later transaction step returns early.
+struct DeadlineGuard<'a>(&'a mut EngineInner);
+
+impl<'a> DeadlineGuard<'a> {
+    fn new(inner: &'a mut EngineInner, deadline: Instant) -> Self {
+        security::arm_deadline(&mut inner.conn, deadline);
+        Self(inner)
+    }
+}
+
+impl Drop for DeadlineGuard<'_> {
+    fn drop(&mut self) {
+        security::disarm_deadline(&mut self.0.conn);
+    }
+}
+
 /// T36: persistence state held by the engine (maintained under the inner lock -- all persistence
 /// operations and the local commit share the single-writer critical section, so ordering is naturally serial).
 struct PersistSlot {
@@ -729,13 +746,13 @@ impl RusqliteEngine {
             return Err(EngineError::AlreadyOpen);
         }
 
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             db_file,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
                 | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
         )?;
-        let internal = security::configure(&conn)?;
+        let internal = security::configure(&mut conn)?;
         internal.set(true);
         // T36: wal_capture disables auto-checkpoint -- the WAL may only shrink on our explicit
         // checkpoint, making the file byte watermark a monotonic sequence (capture correctness).
@@ -837,13 +854,13 @@ impl RusqliteEngine {
             "file:{}?immutable=1",
             crate::follower::sqlite_uri_path(&path)
         );
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             uri,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_URI
                 | OpenFlags::SQLITE_OPEN_FULL_MUTEX,
         )?;
-        let internal = security::configure(&conn)?;
+        let internal = security::configure(&mut conn)?;
         // Same heap bounds as the writable open path: a read-only
         // replica still runs tenant SQL (sorters, materialized CTEs)
         // whose temp B-trees must spill to file, not the heap.
@@ -1620,11 +1637,10 @@ impl RusqliteEngine {
             }
         }
 
-        let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
         let deadline = ctx.deadline;
-
-        // Per-statement timeout: the progress handler periodically checks the deadline (section 3 R5)
-        security::arm_deadline(&tx, deadline);
+        let guard = DeadlineGuard::new(&mut inner, deadline);
+        let inner = &mut *guard.0;
+        let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
 
         let mut out = Vec::with_capacity(stmts.len());
         // Running serialized size of the whole batch result (the two
@@ -1668,7 +1684,7 @@ impl RusqliteEngine {
                 // DDL and write-pragmas — the write side of the read/write
                 // split is sqlite's own verdict, not the endpoint used.
                 let readonly = st.readonly();
-                let cols: Vec<String> = st.column_names().iter().map(|s| s.to_string()).collect();
+                let cols: Vec<String> = st.column_names().map(|s| s.to_string()).collect();
                 let params: Vec<Value> = params_input
                     .unwrap_or_default()
                     .iter()
@@ -2006,7 +2022,7 @@ impl RusqliteEngine {
                     // (serial under the lock; failure fences and does not ack); without persistence the old semantics are kept.
                     if inner.persist.is_some() {
                         // the conn borrow was released along with tx -- call directly on inner.
-                        match self.persist_commit(&mut inner, ctx.deadline) {
+                        match self.persist_commit(inner, ctx.deadline) {
                             Ok(_) => Ok(out),
                             Err(e) => Err(e),
                         }
@@ -2020,7 +2036,7 @@ impl RusqliteEngine {
                 }
             }
         };
-        security::disarm_deadline(&mut inner.conn);
+        drop(guard);
         result
     }
 
@@ -2049,14 +2065,12 @@ impl RusqliteEngine {
         }
         let mut inner = self.lock_inner(ctx.deadline)?;
         self.ensure_lease(&mut inner, ctx.deadline)?;
-        let tx = inner
-            .conn
-            .unchecked_transaction()
-            .map_err(EngineError::Sqlite)?;
-        security::arm_deadline(&tx, ctx.deadline);
+        let guard = DeadlineGuard::new(&mut inner, ctx.deadline);
+        let inner = &mut *guard.0;
+        let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
         let result = dump_sql(&tx, ctx.deadline);
         drop(tx); // read-only: always rolled back
-        security::disarm_deadline(&mut inner.conn);
+        drop(guard);
         // T35c: a concurrent DROP while the export ran must not return a
         // dump of a database the control plane already removed.
         if self.dropped.load(Ordering::SeqCst) {
@@ -2162,9 +2176,10 @@ impl RusqliteEngine {
             }
         }
 
-        let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
         let deadline = ctx.deadline;
-        security::arm_deadline(&tx, deadline);
+        let guard = DeadlineGuard::new(&mut inner, deadline);
+        let inner = &mut *guard.0;
+        let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
 
         let before_changes = tx.total_changes();
         let mut outcome = ImportOutcome {
@@ -2298,7 +2313,7 @@ impl RusqliteEngine {
                     Ok(()) => {
                         mark_committed();
                         if inner.persist.is_some() {
-                            match self.persist_commit(&mut inner, ctx.deadline) {
+                            match self.persist_commit(inner, ctx.deadline) {
                                 Ok(_) => Ok(outcome),
                                 Err(e) => Err(e),
                             }
@@ -2312,7 +2327,7 @@ impl RusqliteEngine {
                 }
             }
         };
-        security::disarm_deadline(&mut inner.conn);
+        drop(guard);
         result
     }
 
@@ -2347,15 +2362,15 @@ impl RusqliteEngine {
             self.ensure_lease(&mut inner, ctx.deadline)?;
             self.db_file.clone()
         };
-        let conn = Connection::open_with_flags(
+        let mut conn = Connection::open_with_flags(
             &db_file,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )
         .map_err(EngineError::Sqlite)?;
         conn.busy_timeout(std::time::Duration::from_millis(500))
             .map_err(EngineError::Sqlite)?;
-        let tx = conn.unchecked_transaction().map_err(EngineError::Sqlite)?;
-        security::arm_deadline(&tx, ctx.deadline);
+        security::arm_deadline(&mut conn, ctx.deadline);
+        let tx = conn.transaction().map_err(EngineError::Sqlite)?;
         // Subset validation inside the SAME snapshot as the generation: a
         // named table that does not exist as a user table must fail the
         // export closed. Silently skipping it would produce an artifact that
@@ -2443,8 +2458,9 @@ impl RusqliteEngine {
             .as_ref()
             .map(|s| (s.persister.clone(), s.handle.lsn + 1));
 
+        let guard = DeadlineGuard::new(&mut inner, ctx.deadline);
+        let inner = &mut *guard.0;
         let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
-        security::arm_deadline(&tx, ctx.deadline);
         // Drop guard: the bypass flag is reset whether f returns early / Errs / panics.
         struct FlagReset(security::InternalFlag);
         impl Drop for FlagReset {
@@ -2482,7 +2498,7 @@ impl RusqliteEngine {
                     Ok(()) => {
                         mark_committed();
                         if inner.persist.is_some() {
-                            match self.persist_commit(&mut inner, ctx.deadline) {
+                            match self.persist_commit(inner, ctx.deadline) {
                                 Ok(_) => Ok(v),
                                 Err(e) => Err(e),
                             }
@@ -2495,7 +2511,7 @@ impl RusqliteEngine {
             }
         };
         drop(_guard);
-        security::disarm_deadline(&mut inner.conn);
+        drop(guard);
         result
     }
 
@@ -2522,9 +2538,9 @@ impl RusqliteEngine {
         self.ensure_lease(&mut inner, ctx.deadline)?;
         let internal = inner.internal.clone();
 
+        let guard = DeadlineGuard::new(&mut inner, ctx.deadline);
         let result = {
-            let tx = inner.conn.transaction().map_err(EngineError::Sqlite)?;
-            security::arm_deadline(&tx, ctx.deadline);
+            let tx = guard.0.conn.transaction().map_err(EngineError::Sqlite)?;
             // Drop guard: the bypass flag is reset whether f returns, Errs or panics.
             struct FlagReset(security::InternalFlag);
             impl Drop for FlagReset {
@@ -2548,7 +2564,7 @@ impl RusqliteEngine {
             }
             // `tx` is dropped here: an intentionally uncommitted read transaction.
         };
-        security::disarm_deadline(&inner.conn);
+        drop(guard);
         result
     }
 
@@ -4428,25 +4444,4 @@ mod blob_budget_tests {
 }
 
 #[cfg(test)]
-mod stats_deadline_tests {
-    use super::*;
-
-    /// Issue #999: the bounded stats path must fail fast on an expired
-    /// deadline instead of waiting on the engine mutex unboundedly.
-    #[test]
-    fn stats_sync_until_rejects_an_expired_deadline() {
-        let tmp = tempfile::tempdir().unwrap();
-        let e = RusqliteEngine::open_file(&tmp.path().join("stats.sqlite"), "stats-deadline-test")
-            .unwrap();
-        assert!(matches!(
-            e.stats_sync_until(Some(std::time::Instant::now())),
-            Err(EngineError::DeadlineExceeded)
-        ));
-        assert!(e
-            .stats_sync_until(Some(
-                std::time::Instant::now() + std::time::Duration::from_secs(5)
-            ))
-            .is_ok());
-        assert!(e.stats_sync().is_ok());
-    }
-}
+mod stats_deadline_tests;
