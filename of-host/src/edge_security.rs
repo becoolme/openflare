@@ -24,6 +24,9 @@ pub struct Compiled {
     policy: Policy,
     nets: HashMap<String, Vec<Cidr>>,
     inline: HashMap<String, Cidr>,
+    // Path condition values in the form `normalized_path` produces, keyed
+    // by the value as written in the rule.
+    paths: HashMap<String, String>,
 }
 impl Compiled {
     pub fn new(policy: &Policy) -> Result<Self, CompileError> {
@@ -36,12 +39,16 @@ impl Compiled {
             nets.insert(name.clone(), parsed);
         }
         let mut inline = HashMap::new();
+        let mut paths = HashMap::new();
         for rule in &policy.rules {
             for group in &rule.groups {
                 for condition in group {
                     if condition.field == Field::Ip && condition.op != Op::Missing {
                         let cidr = network(&condition.value).ok_or(CompileError)?;
                         inline.insert(condition.value.clone(), cidr);
+                    }
+                    if condition.field == Field::Path {
+                        paths.insert(condition.value.clone(), normalized_value(&condition.value));
                     }
                 }
             }
@@ -50,6 +57,7 @@ impl Compiled {
             inline,
             policy: policy.clone(),
             nets,
+            paths,
         })
     }
 }
@@ -64,6 +72,77 @@ fn network(s: &str) -> Option<Cidr> {
     } else {
         Cidr::parse(&format!("{}/{}", ip, if ip.is_ipv4() { 32 } else { 128 })).ok()
     }
+}
+
+// Path conditions compare the path the way the asset router
+// (`facade/router-core.ts`) and URL-parsing worker code resolve it, so
+// equivalent spellings of one path match the same rules:
+//
+// 1. `\` is a path separator, and `.`/`..` segments (including their
+//    percent-encoded `%2e` forms) are removed, as WHATWG URL parsing does
+//    for `new URL(request.url).pathname`.
+// 2. Each segment is percent-decoded like `decodeURIComponent`; a
+//    malformed escape or non-UTF-8 result keeps the segment as written
+//    (`of_provider::assets::decode_segment`, shared with asset routing).
+// 3. Repeated slashes collapse to one, as the router does after decoding.
+fn normalized_path(raw: &str) -> String {
+    let Some(rest) = raw.strip_prefix('/') else {
+        // Only the asterisk form (`OPTIONS *`) has no leading slash.
+        return raw.to_string();
+    };
+    let rest = rest.replace('\\', "/");
+    let parts: Vec<&str> = rest.split('/').collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(parts.len());
+    for (i, part) in parts.iter().enumerate() {
+        let last = i + 1 == parts.len();
+        if is_double_dot(part) {
+            kept.pop();
+            if last {
+                kept.push("");
+            }
+        } else if is_single_dot(part) {
+            if last {
+                kept.push("");
+            }
+        } else {
+            kept.push(part);
+        }
+    }
+    let mut out = String::with_capacity(raw.len());
+    for part in kept {
+        out.push('/');
+        out.push_str(&of_provider::assets::decode_segment(part));
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    collapse_slashes(out)
+}
+// A rule value gets the same separator, decoding and slash treatment as
+// the request path. It is left otherwise as written, because `contains`
+// values are fragments rather than whole paths.
+fn normalized_value(raw: &str) -> String {
+    let raw = raw.replace('\\', "/");
+    let decoded: Vec<String> = raw
+        .split('/')
+        .map(of_provider::assets::decode_segment)
+        .collect();
+    collapse_slashes(decoded.join("/"))
+}
+fn collapse_slashes(mut s: String) -> String {
+    while s.contains("//") {
+        s = s.replace("//", "/");
+    }
+    s
+}
+fn is_single_dot(s: &str) -> bool {
+    s == "." || s.eq_ignore_ascii_case("%2e")
+}
+fn is_double_dot(s: &str) -> bool {
+    matches!(
+        s.to_ascii_lowercase().as_str(),
+        ".." | ".%2e" | "%2e." | "%2e%2e"
+    )
 }
 
 // Host equality has one wildcard form: `*.example.org` matches subdomains
@@ -88,11 +167,12 @@ pub struct Visitor<'a> {
 impl Visitor<'_> {
     fn matches(&self, c: &Condition, policy: &Compiled) -> bool {
         let value = c.value.as_str();
-        let text = |s: &str| match c.op {
+        let compare = |s: &str, value: &str| match c.op {
             Op::Prefix => s.starts_with(value),
             Op::Contains => s.contains(value),
             _ => s == value,
         };
+        let text = |s: &str| compare(s, value);
         let found = match c.field {
             Field::Ip => self
                 .ip
@@ -111,7 +191,10 @@ impl Visitor<'_> {
                 text(self.host)
             }),
             Field::Method => Some(text(self.req.method().as_str())),
-            Field::Path => Some(text(self.req.uri().path())),
+            Field::Path => Some(compare(
+                &normalized_path(self.req.uri().path()),
+                policy.paths.get(value).map_or(value, String::as_str),
+            )),
             Field::Query => self.req.uri().query().map(text),
             Field::Header | Field::Agent => {
                 let name = if c.field == Field::Agent {
@@ -139,33 +222,42 @@ impl Visitor<'_> {
 struct Buckets {
     map: HashMap<Key, (Instant, f64)>,
     // Global and per-team bounds. Overflow only recycles the inserting
-    // team's oldest bucket while it is over its own allocation.
+    // team's oldest bucket while it is over its own allocation, and never
+    // a bucket that is still cooling down.
     order: HashMap<String, VecDeque<Key>>,
     teams: VecDeque<String>,
 }
 type Key = (String, String, String, Option<IpAddr>, bool, u32, u32, u32);
+const TEAM_BUCKETS: usize = 10_000;
+const MAX_BUCKETS: usize = 100_000;
+// Buckets examined per insertion when the table is full. Bounds the work
+// done under the lock; buckets passed over rotate to the back of their
+// queue, so the next insertion examines different ones.
+const EVICTION_SCAN: usize = 64;
 impl Buckets {
     fn take(&mut self, key: Key, now: Instant) -> bool {
         let (_, _, _, _, _, rate, period, burst) = key;
         if !self.map.contains_key(&key) {
             let team = &key.0;
-            if self.order.get(team).is_some_and(|q| q.len() >= 10_000) {
-                if let Some(old) = self.order.get_mut(team).and_then(VecDeque::pop_front) {
-                    self.map.remove(&old);
-                }
-            } else if self.map.len() >= 100_000 {
-                if let Some(first) = self.teams.pop_front() {
-                    if let Some(q) = self.order.get_mut(&first) {
-                        if let Some(old) = q.pop_front() {
-                            self.map.remove(&old);
-                        }
-                        if q.is_empty() {
-                            self.order.remove(&first);
-                        } else {
-                            self.teams.push_back(first);
-                        }
-                    }
-                }
+            let mut budget = EVICTION_SCAN;
+            let room = if self
+                .order
+                .get(team)
+                .is_some_and(|q| q.len() >= TEAM_BUCKETS)
+            {
+                self.evict_from(team, &mut budget, now)
+            } else if self.map.len() >= MAX_BUCKETS {
+                self.evict_any(&mut budget, now)
+            } else {
+                true
+            };
+            // Every bucket examined is still cooling down. Evicting one
+            // would hand its key a fresh burst before its penalty ends,
+            // so the new key is refused instead: it gets a bucket once a
+            // cooldown ends or an idle bucket can be recycled. The table
+            // stays within its bounds either way.
+            if !room {
+                return false;
             }
             self.order
                 .entry(team.clone())
@@ -176,9 +268,7 @@ impl Buckets {
                 .push_back(key.clone());
         }
         let (last, tokens) = self.map.entry(key).or_insert((now, burst as f64));
-        *tokens = (*tokens
-            + now.saturating_duration_since(*last).as_secs_f64() * rate as f64 / period as f64)
-            .min(burst as f64);
+        *tokens = refilled(*tokens, *last, now, rate, period, burst);
         *last = now;
         if *tokens < 1.0 {
             return false;
@@ -186,6 +276,62 @@ impl Buckets {
         *tokens -= 1.0;
         true
     }
+    // A cooling bucket would refuse its key's next request. Dropping it
+    // would reset the key to a full burst, so eviction skips it.
+    fn cooling(&self, key: &Key, now: Instant) -> bool {
+        let (_, _, _, _, _, rate, period, burst) = *key;
+        self.map
+            .get(key)
+            .is_some_and(|&(last, tokens)| refilled(tokens, last, now, rate, period, burst) < 1.0)
+    }
+    // Evict the team's oldest bucket that is not cooling, examining at most
+    // `budget` buckets. Returns whether one was evicted.
+    fn evict_from(&mut self, team: &str, budget: &mut usize, now: Instant) -> bool {
+        let Some(mut q) = self.order.remove(team) else {
+            return false;
+        };
+        let mut evicted = false;
+        let mut left = q.len();
+        while *budget > 0 && left > 0 {
+            *budget -= 1;
+            left -= 1;
+            let Some(old) = q.pop_front() else { break };
+            if self.cooling(&old, now) {
+                q.push_back(old);
+            } else {
+                self.map.remove(&old);
+                evicted = true;
+                break;
+            }
+        }
+        if q.is_empty() {
+            self.teams.retain(|t| t != team);
+        } else {
+            self.order.insert(team.to_string(), q);
+        }
+        evicted
+    }
+    // Global pressure: take teams round-robin, as before, and evict the
+    // first bucket that is not cooling, sharing one scan budget.
+    fn evict_any(&mut self, budget: &mut usize, now: Instant) -> bool {
+        for _ in 0..self.teams.len() {
+            let Some(team) = self.teams.pop_front() else {
+                break;
+            };
+            self.teams.push_back(team.clone());
+            if self.evict_from(&team, budget, now) {
+                return true;
+            }
+            if *budget == 0 {
+                break;
+            }
+        }
+        false
+    }
+}
+fn refilled(tokens: f64, last: Instant, now: Instant, rate: u32, period: u32, burst: u32) -> f64 {
+    (tokens + now.saturating_duration_since(last).as_secs_f64() * rate as f64 / period as f64)
+        .min(burst as f64)
 }
 #[derive(Default)]
 pub struct Engine {
@@ -432,7 +578,7 @@ mod tests {
                     false,
                     1,
                     60,
-                    1
+                    2
                 ),
                 now
             ));
@@ -473,6 +619,175 @@ mod tests {
         assert_eq!(check(&p, Some("CA"), "example.com"), None);
         assert_eq!(engine.drain().len(), 2);
         assert!(engine.drain().is_empty());
+    }
+
+    fn bucket(team: &str, n: u32, burst: u32) -> Key {
+        (
+            team.into(),
+            "w".into(),
+            "r".into(),
+            Some(IpAddr::V4(n.into())),
+            false,
+            1,
+            60,
+            burst,
+        )
+    }
+
+    #[test]
+    fn edge_security_team_eviction_keeps_cooling_buckets() {
+        let mut b = Buckets::default();
+        let now = Instant::now();
+        let limited = bucket("t", u32::MAX, 1);
+        assert!(b.take(limited.clone(), now));
+        assert!(!b.take(limited.clone(), now));
+        // Idle-enough buckets (one token left) fill the team's allocation
+        // and keep recycling each other; the cooling bucket stays.
+        for n in 0..10_050 {
+            assert!(b.take(bucket("t", n, 2), now));
+        }
+        assert!(b.map.len() <= 10_000);
+        assert!(!b.take(limited, now));
+    }
+
+    #[test]
+    fn edge_security_team_of_cooling_buckets_refuses_new_keys() {
+        let mut b = Buckets::default();
+        let now = Instant::now();
+        for n in 0..10_000 {
+            assert!(b.take(bucket("t", n, 1), now));
+        }
+        // No bucket can be recycled without ending a cooldown early, so
+        // the new key is refused and the table does not grow.
+        assert!(!b.take(bucket("t", 10_000, 1), now));
+        assert_eq!(b.map.len(), 10_000);
+        // Once cooldowns end, buckets are recycled again.
+        let later = now + std::time::Duration::from_secs(60);
+        assert!(b.take(bucket("t", 10_000, 1), later));
+        assert_eq!(b.map.len(), 10_000);
+    }
+
+    #[test]
+    fn edge_security_global_eviction_keeps_cooling_buckets() {
+        let mut b = Buckets::default();
+        let now = Instant::now();
+        let limited = bucket("a", u32::MAX, 1);
+        assert!(b.take(limited.clone(), now));
+        assert!(!b.take(limited.clone(), now));
+        for n in 0..100_100u32 {
+            let team = format!("b{}", n % 11);
+            assert!(b.take(bucket(&team, n, 2), now));
+        }
+        assert!(b.map.len() <= 100_000);
+        assert!(!b.take(limited, now));
+    }
+
+    #[test]
+    fn edge_security_path_rules_match_the_normalized_path() {
+        let policy = |op: &str, value: &str| {
+            Compiled::new(
+                &serde_json::from_value(serde_json::json!({
+                    "lists": {},
+                    "rules": [{
+                        "id": "r", "action": "block", "resource": "", "port": "", "host": "",
+                        "rate": 1, "period": 60, "burst": 1, "simulate": false,
+                        "groups": [[{"field": "path", "name": "", "op": op, "value": value}]]
+                    }]
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+        let blocked = |p: &Compiled, path: &str| {
+            let req = Request::builder()
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            let target = RouteTarget::Container(crate::route::ContainerRoute {
+                tenant_id: "t".into(),
+                container_id: "app".into(),
+                port_name: "web".into(),
+            });
+            Engine::default().check(
+                p,
+                &target,
+                Visitor {
+                    req: &req,
+                    ip: None,
+                    country: None,
+                    asn: None,
+                    host: "app.example.com",
+                },
+            ) == Some(403)
+        };
+        let is = policy("is", "/admin");
+        let prefix = policy("prefix", "/admin/");
+        let not = policy("not", "/admin");
+        for path in [
+            "/admin",
+            "/%61dmin",
+            "/%61%64%6D%69%6E",
+            "//admin",
+            "/./admin",
+            "/x/../admin",
+            "/x/%2e%2E/admin",
+            "/%2e/admin",
+            "/../admin",
+            "/x/.%2e/admin",
+        ] {
+            assert!(blocked(&is, path), "is {path:?}");
+            assert!(!blocked(&not, path), "not {path:?}");
+            let nested = format!("{path}/panel");
+            assert!(blocked(&prefix, &nested), "prefix {nested:?}");
+            let doubled = format!("{path}//panel");
+            assert!(blocked(&prefix, &doubled), "prefix {doubled:?}");
+        }
+        for path in [
+            "/administrator",
+            "/ADMIN",
+            "/x/admin",
+            "/admin%zz",
+            "/admin/..",
+        ] {
+            assert!(!blocked(&is, path), "is {path:?}");
+            assert!(blocked(&not, path), "not {path:?}");
+        }
+        // Rule values are decoded the same way, so an encoded value keeps
+        // matching both spellings of its path.
+        let encoded = policy("is", "/caf%C3%A9");
+        assert!(blocked(&encoded, "/caf%c3%a9"));
+        assert!(blocked(&encoded, "/caf%C3%A9"));
+        let contains = policy("contains", "%2Fsecret");
+        assert!(blocked(&contains, "/a/secret"));
+        assert!(blocked(&contains, "/a%2Fsecret"));
+    }
+
+    #[test]
+    fn edge_security_normalized_path_matches_router_resolution() {
+        // Expected values are what `new URL(url).pathname` followed by
+        // `normalizePath` in `facade/router-core.ts` resolves.
+        for (raw, want) in [
+            ("/", "/"),
+            ("//", "/"),
+            ("/a/", "/a/"),
+            ("/a//b///c", "/a/b/c"),
+            ("/a/./b", "/a/b"),
+            ("/a/b/..", "/a/"),
+            ("/a/b/.", "/a/b/"),
+            ("/..", "/"),
+            ("/a/%2E%2e/b", "/b"),
+            ("/a%2Fb", "/a/b"),
+            ("/%2F%2Fevil", "/evil"),
+            ("/a%20b", "/a b"),
+            ("/a%zzb/%41", "/a%zzb/A"),
+            ("/%ff", "/%ff"),
+            ("/a%2f..", "/a/.."),
+            ("/a\\b", "/a/b"),
+            ("/x\\..\\admin", "/admin"),
+        ] {
+            assert_eq!(normalized_path(raw), want, "{raw:?}");
+        }
+        assert_eq!(normalized_path("*"), "*");
     }
 
     fn ip_policy(list: &[&str], inline: Option<&str>) -> Policy {
