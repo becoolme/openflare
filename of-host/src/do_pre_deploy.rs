@@ -1,0 +1,684 @@
+//! Issue #1307: pre-deploy DO snapshot driver, pin listing and the
+//! authenticated host admin restore operation.
+//!
+//! The snapshot runs while the old generation still serves (the
+//! supervisor dispatches it off-actor before the serialized switch
+//! opens). Each class is snapshotted under its old lease epoch; a
+//! recent committed snapshot is reused by pinning it instead of
+//! copying. Success pins the snapshot on the placement record; failures
+//! and timeouts return results to the actor, which counts/logs them and
+//! either continues (default) or keeps the old generation serving
+//! (strict).
+//!
+//! Restore is an explicit operator action: the chosen pinned snapshot is
+//! restored only after the class is stopped and fenced, the replaced
+//! directory is kept as a backup generation, and the replaced data's
+//! WAL chain is detached from the restored baseline.
+
+use crate::do_migration::admin::AdminState;
+use crate::do_migration::{MigError, Migrator};
+use crate::do_placement::{PlacementEpoch, PlacementError, PlacementScope};
+use crate::do_placement_store::{ManifestDoPlacement, PreDeployPin, PreDeployPinPolicy, SnapRef};
+use crate::supervisor::DoSnapCtx;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
+use serde::Deserialize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+/// One class the incoming version keeps whose owning worker version
+/// changed (or whose config digest differs on hand-built specs without
+/// a relaunch context).
+#[derive(Debug, Clone)]
+pub struct PreDeployClassPlan {
+    pub scope: PlacementScope,
+    pub epoch: PlacementEpoch,
+    pub replaced_version: String,
+    pub version: String,
+}
+
+/// Outcome of one class's pre-deploy snapshot.
+#[derive(Debug)]
+pub enum PreDeployClassOutcome {
+    Committed {
+        snap: SnapRef,
+    },
+    Reused {
+        snap: SnapRef,
+    },
+    /// The class never stored anything: workerd creates the class
+    /// directory on the first object, so there is nothing to copy.
+    Empty,
+    Failed(String),
+    Timeout,
+}
+
+#[derive(Debug)]
+pub struct PreDeployClassResult {
+    pub scope: PlacementScope,
+    pub outcome: PreDeployClassOutcome,
+    pub elapsed_ms: u64,
+    /// Whether this attempt switched the class's WAL label with
+    /// `on_snapshot_begin`; the actor folds the matching commit/failure
+    /// WAL callback on the actor thread.
+    pub wal_touched: bool,
+}
+
+impl PreDeployClassResult {
+    pub fn is_failure(&self) -> bool {
+        matches!(
+            self.outcome,
+            PreDeployClassOutcome::Failed(_) | PreDeployClassOutcome::Timeout
+        )
+    }
+}
+
+fn policy_from_ctx(ctx: &DoSnapCtx) -> PreDeployPinPolicy {
+    PreDeployPinPolicy {
+        keep: ctx.pre_deploy_keep.max(1),
+        retention_ms: ctx.pre_deploy_retention_ms,
+    }
+}
+
+fn snapshot_one(
+    ctx: &DoSnapCtx,
+    plan: &PreDeployClassPlan,
+    now_ms: u64,
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> (PreDeployClassOutcome, bool) {
+    if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+        return (PreDeployClassOutcome::Timeout, false);
+    }
+    let policy = policy_from_ctx(ctx);
+    let rec = match ctx.placement.record(&plan.scope) {
+        Ok(Some(r)) => r,
+        Ok(None) => {
+            return (
+                PreDeployClassOutcome::Failed("no placement record".into()),
+                false,
+            )
+        }
+        Err(e) => return (PreDeployClassOutcome::Failed(e.to_string()), false),
+    };
+    if rec.epoch != plan.epoch.0 || rec.holder != ctx.placement.holder() {
+        return (
+            PreDeployClassOutcome::Failed(format!(
+                "placement record moved before snapshot (epoch {}, holder {})",
+                rec.epoch,
+                if rec.holder.is_empty() {
+                    "fenced"
+                } else {
+                    "foreign"
+                }
+            )),
+            false,
+        );
+    }
+    // Only a class without any committed snapshot counts as unused. A
+    // missing directory for a class that had data stays a failure.
+    if rec.snapshot.is_none() && matches!(plan.scope.class_dir.try_exists(), Ok(false)) {
+        return (PreDeployClassOutcome::Empty, false);
+    }
+    let reuse_window = ctx.pre_deploy_reuse_ms;
+    if let Some(cur) = &rec.snapshot {
+        let fresh = reuse_window > 0 && now_ms.saturating_sub(cur.at_ms) <= reuse_window;
+        if fresh {
+            // Reuse only a snapshot whose manifest is still present;
+            // otherwise fall through to a fresh copy instead of pinning
+            // a ref a restore could never load.
+            let present = match of_objstore::block_on_store(ctx.store.get(&cur.manifest_key)) {
+                Ok(Some(_)) => true,
+                Ok(None) => {
+                    tracing::warn!(
+                        tenant = %plan.scope.tenant,
+                        class = %plan.scope.class_key,
+                        "recent snapshot manifest missing during pre-deploy reuse check; taking a fresh snapshot"
+                    );
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tenant = %plan.scope.tenant,
+                        class = %plan.scope.class_key,
+                        %e,
+                        "recent snapshot manifest unreadable during pre-deploy reuse check; taking a fresh snapshot"
+                    );
+                    false
+                }
+            };
+            if present {
+                if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    return (PreDeployClassOutcome::Timeout, false);
+                }
+                return match ctx.placement.pin_committed_pre_deploy_snapshot(
+                    &plan.scope,
+                    cur,
+                    &plan.replaced_version,
+                    &plan.version,
+                    policy,
+                ) {
+                    Ok(()) => (PreDeployClassOutcome::Reused { snap: cur.clone() }, false),
+                    Err(e) => (PreDeployClassOutcome::Failed(e.to_string()), false),
+                };
+            }
+        }
+    }
+    let seq = match &rec.snapshot {
+        Some(cur) if cur.epoch == rec.epoch && cur.seq >= now_ms => cur.seq.saturating_add(1),
+        _ => now_ms,
+    };
+    if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+        return (PreDeployClassOutcome::Timeout, false);
+    }
+    let wal_started = if let Some(wal) = &ctx.wal {
+        wal.on_snapshot_begin(&plan.scope.class_key, seq);
+        true
+    } else {
+        false
+    };
+    let image_hook: Option<std::sync::Arc<dyn Fn() + Send + Sync>> = ctx.wal.as_ref().map(|w| {
+        let key = plan.scope.class_key.clone();
+        let w = w.clone();
+        std::sync::Arc::new(move || w.on_snapshot_image_taken(&key, seq))
+            as std::sync::Arc<dyn Fn() + Send + Sync>
+    });
+    let res = crate::do_snapshot::upload_snapshot_pre_deploy(
+        &ctx.store,
+        &ctx.placement,
+        &plan.scope,
+        plan.epoch,
+        seq,
+        &ctx.tmp_root,
+        deadline,
+        cancel,
+        &plan.replaced_version,
+        &plan.version,
+        policy,
+        image_hook
+            .as_ref()
+            .map(|f| f.as_ref() as &(dyn Fn() + Send + Sync)),
+    );
+    let outcome = match res {
+        Ok(snap) => PreDeployClassOutcome::Committed { snap },
+        Err(crate::do_snapshot::DoSnapOp::Timeout) => PreDeployClassOutcome::Timeout,
+        Err(e) => PreDeployClassOutcome::Failed(e.to_string()),
+    };
+    (outcome, wal_started)
+}
+
+/// Run all class snapshots sequentially on the caller's blocking thread.
+/// The overall deadline bounds the step: once passed, remaining classes
+/// are reported as timed out without touching the store.
+pub fn run_pre_deploy_snapshots(
+    ctx: &DoSnapCtx,
+    plans: &[PreDeployClassPlan],
+    deadline: Instant,
+    cancel: &AtomicBool,
+) -> Vec<PreDeployClassResult> {
+    let mut out = Vec::with_capacity(plans.len());
+    for plan in plans {
+        let t0 = Instant::now();
+        let (outcome, wal_touched) = if Instant::now() >= deadline || cancel.load(Ordering::SeqCst)
+        {
+            (PreDeployClassOutcome::Timeout, false)
+        } else {
+            snapshot_one(ctx, plan, ctx.placement.now_ms(), deadline, cancel)
+        };
+        out.push(PreDeployClassResult {
+            scope: plan.scope.clone(),
+            outcome,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            wal_touched,
+        });
+    }
+    out
+}
+
+/// A listed pre-deploy pin with the write-time loss estimate
+/// (`now - snapshot_at_ms`) an operator sees before confirming restore.
+#[derive(Debug, Clone)]
+pub struct PreDeployPinView {
+    pub pin: PreDeployPin,
+    pub writes_lost_ms: u64,
+}
+
+pub fn list_pre_deploy_snapshots(
+    placement: &ManifestDoPlacement,
+    scope: &PlacementScope,
+) -> Result<Vec<PreDeployPinView>, PlacementError> {
+    let now = placement.now_ms();
+    let pins = placement.pre_deploy_pins(scope)?;
+    Ok(pins
+        .into_iter()
+        .rev()
+        .map(|pin| PreDeployPinView {
+            writes_lost_ms: now.saturating_sub(pin.snapshot.at_ms),
+            pin,
+        })
+        .collect())
+}
+
+/// Outcome of a successful pre-deploy restore.
+#[derive(Debug)]
+pub struct PreDeployRestoreOutcome {
+    pub restored: SnapRef,
+    pub replaced_version: String,
+    pub version: String,
+    pub writes_lost_ms: u64,
+    pub fenced_epoch: u64,
+    pub resumed_epoch: Option<u64>,
+}
+
+/// Restore the pinned pre-deploy snapshot `(epoch, seq)` for `scope`.
+///
+/// The class is fenced first (dead-marker reserved for `reserved_for`)
+/// and the local writer is frozen/awaited dead via `alive` before the
+/// class directory is replaced. The replaced directory is kept as a
+/// rotated backup generation by the shared restore placement path; the
+/// restored directory contains only snapshot files. The placement record
+/// then points at the restored snapshot with `writer_epoch = 0`, so the
+/// replaced data's WAL chain can never be adopted, and the fence is
+/// released/re-acquired for the local actor to resume.
+pub fn restore_pre_deploy_snapshot(
+    migrator: &Migrator,
+    scope: &PlacementScope,
+    epoch: u64,
+    seq: u64,
+    reserved_for: &str,
+    alive: impl FnMut() -> bool,
+    freeze_notify: impl FnOnce(),
+) -> Result<PreDeployRestoreOutcome, MigError> {
+    let rec = migrator
+        .placement
+        .record(scope)
+        .map_err(MigError::Placement)?
+        .ok_or_else(|| MigError::Precondition("no placement record".into()))?;
+    let now = migrator.placement.now_ms();
+    let pin = rec
+        .pre_deploy_pins
+        .iter()
+        .find(|p| p.snapshot.epoch == epoch && p.snapshot.seq == seq)
+        .cloned()
+        .ok_or_else(|| {
+            MigError::Precondition("no pinned pre-deploy snapshot at epoch/seq".into())
+        })?;
+    if pin.expires_at_ms <= now {
+        return Err(MigError::Precondition(
+            "pre-deploy snapshot pin expired".into(),
+        ));
+    }
+    if !rec.holder.is_empty() && rec.holder != migrator.placement.holder() {
+        return Err(MigError::Precondition(
+            "class is held by another host; fence or stop it first".into(),
+        ));
+    }
+    if rec.holder.is_empty()
+        && rec.reserve_until_ms > now
+        && rec
+            .reserved_for
+            .as_deref()
+            .is_some_and(|t| t != reserved_for)
+    {
+        return Err(MigError::Precondition(
+            "class is reserved for another operation".into(),
+        ));
+    }
+    let writes_lost_ms = now.saturating_sub(pin.snapshot.at_ms);
+    let fenced_epoch = rec.epoch;
+    migrator
+        .placement
+        .fence_for_migration(
+            scope,
+            PlacementEpoch(fenced_epoch),
+            reserved_for,
+            migrator.reserve_ms,
+        )
+        .map_err(MigError::Placement)?;
+    let t0 = Instant::now();
+    let drive = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut alive = alive;
+        freeze_notify();
+        migrator.wait_writer_dead(&mut alive, t0 + migrator.stage_timeout)?;
+        if let Some(parent) = scope.class_dir.parent() {
+            let replay_tmp = parent.join(format!(
+                "{}{}",
+                scope.class_key,
+                crate::do_placement::WAL_REPLAY_STAGE_SUFFIX
+            ));
+            let _ = std::fs::remove_dir_all(replay_tmp);
+        }
+        let deadline = t0 + migrator.stage_timeout;
+        crate::do_snapshot::restore_snapshot_forced(
+            &migrator.store,
+            &pin.snapshot,
+            scope,
+            Some(deadline),
+        )
+        .map_err(MigError::Snap)?;
+        // Only after the replaced dir is safely staged and placed do we
+        // drop any old replay-pending marker; a failed restore leaves the
+        // previous dir and its marker untouched for the rollback retry.
+        crate::do_snapshot::clear_replay_pending(scope);
+        migrator
+            .placement
+            .commit_restored_snapshot(scope, fenced_epoch, pin.snapshot.clone())
+            .map_err(MigError::Placement)?;
+        let lease = migrator.rollback_source(scope, fenced_epoch, reserved_for)?;
+        Ok::<PreDeployRestoreOutcome, MigError>(PreDeployRestoreOutcome {
+            restored: pin.snapshot.clone(),
+            replaced_version: pin.replaced_version.clone(),
+            version: pin.version.clone(),
+            writes_lost_ms,
+            fenced_epoch,
+            resumed_epoch: Some(lease.epoch.0),
+        })
+    }));
+    match drive {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => {
+            migrator.rollback_after_failed_migration(
+                scope,
+                fenced_epoch,
+                reserved_for,
+                &e.to_string(),
+            );
+            Err(e)
+        }
+        Err(payload) => {
+            migrator.rollback_after_failed_migration(
+                scope,
+                fenced_epoch,
+                reserved_for,
+                "panic in pre-deploy restore drive after fence",
+            );
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+// ---- authenticated host admin HTTP operations (loopback control listener) ----
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreDeployListReq {
+    pub tenant_id: String,
+    pub worker_id: String,
+    pub unique_key: String,
+}
+
+/// `POST /v1/do/pre-deploy-snapshots` — list a class's active pinned
+/// pre-deploy snapshots with their write-loss estimate. Same loopback
+/// control-listener trust model as `/v1/do/migrate`.
+pub async fn admin_list_pre_deploy(
+    State(st): State<AdminState>,
+    Json(req): Json<PreDeployListReq>,
+) -> impl IntoResponse {
+    let scope = match crate::do_migration::admin::resolve_scope(
+        &st,
+        &req.tenant_id,
+        &req.worker_id,
+        &req.unique_key,
+    ) {
+        Ok(s) => s,
+        Err((code, body)) => return (code, Json(body)).into_response(),
+    };
+    let placement = st.migrator.placement.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let views = list_pre_deploy_snapshots(&placement, &scope)?;
+        let now = placement.now_ms();
+        Ok::<_, PlacementError>((views, now))
+    })
+    .await;
+    match outcome {
+        Ok(Ok((views, now))) => {
+            let snapshots: Vec<serde_json::Value> = views
+                .into_iter()
+                .map(|v| {
+                    let p = v.pin;
+                    serde_json::json!({
+                        "epoch": p.snapshot.epoch,
+                        "seq": p.snapshot.seq,
+                        "manifest": p.snapshot.manifest_key,
+                        "files": p.snapshot.files,
+                        "bytes": p.snapshot.bytes,
+                        "snapshotAtMs": p.snapshot.at_ms,
+                        "pinnedAtMs": p.pinned_at_ms,
+                        "expiresAtMs": p.expires_at_ms,
+                        "replacedVersion": p.replaced_version,
+                        "version": p.version,
+                        "writesLostMs": v.writes_lost_ms,
+                        "writesLostMsAtMs": now,
+                    })
+                })
+                .collect();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({"ok": true, "snapshots": snapshots})),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({"error": e.to_string()})),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PreDeployRestoreReq {
+    pub tenant_id: String,
+    pub worker_id: String,
+    pub unique_key: String,
+    pub epoch: u64,
+    pub seq: u64,
+    #[serde(default)]
+    pub confirm: bool,
+}
+
+enum RestoreDrive {
+    NeedsConfirm {
+        writes_lost_ms: u64,
+        snapshot_at_ms: u64,
+        replaced_version: String,
+        version: String,
+    },
+    Done(PreDeployRestoreOutcome),
+}
+
+/// `POST /v1/do/pre-deploy-restore` — restore a chosen pinned pre-deploy
+/// snapshot. Requires explicit `confirm: true`; without it the response
+/// reports how much write time would be lost. The class is stopped,
+/// fenced, the chosen snapshot restored, and the old directory kept as a
+/// backup generation.
+pub async fn admin_restore_pre_deploy(
+    State(st): State<AdminState>,
+    Json(req): Json<PreDeployRestoreReq>,
+) -> impl IntoResponse {
+    let scope = match crate::do_migration::admin::resolve_scope(
+        &st,
+        &req.tenant_id,
+        &req.worker_id,
+        &req.unique_key,
+    ) {
+        Ok(s) => s,
+        Err((code, body)) => return (code, Json(body)).into_response(),
+    };
+    let migrator = st.migrator.clone();
+    let registry = st.registry.clone();
+    let rt = registry.get(&req.tenant_id);
+    let tenant = req.tenant_id.clone();
+    let resp_tenant = tenant.clone();
+    let worker = req.worker_id.clone();
+    let key = req.unique_key.clone();
+    let freeze_key = key.clone();
+    let epoch = req.epoch;
+    let seq = req.seq;
+    let confirm = req.confirm;
+    let reserved_for = format!("{}:restore", migrator.placement.holder());
+    let started = Instant::now();
+    let outcome = tokio::task::spawn_blocking(move || {
+        // Precondition/confirmation read before any fence or freeze.
+        let rec = migrator
+            .placement
+            .record(&scope)
+            .map_err(MigError::Placement)?
+            .ok_or_else(|| MigError::Precondition("no placement record".into()))?;
+        let now = migrator.placement.now_ms();
+        let pin = rec
+            .pre_deploy_pins
+            .iter()
+            .find(|p| p.snapshot.epoch == epoch && p.snapshot.seq == seq)
+            .cloned()
+            .ok_or_else(|| {
+                MigError::Precondition("no pinned pre-deploy snapshot at epoch/seq".into())
+            })?;
+        if pin.expires_at_ms <= now {
+            return Err(MigError::Precondition(
+                "pre-deploy snapshot pin expired".into(),
+            ));
+        }
+        if !confirm {
+            return Ok(RestoreDrive::NeedsConfirm {
+                writes_lost_ms: now.saturating_sub(pin.snapshot.at_ms),
+                snapshot_at_ms: pin.snapshot.at_ms,
+                replaced_version: pin.replaced_version,
+                version: pin.version,
+            });
+        }
+        let out = {
+            let registry = registry.clone();
+            let tenant2 = tenant.clone();
+            let freeze_rt = rt.clone();
+            restore_pre_deploy_snapshot(
+                &migrator,
+                &scope,
+                epoch,
+                seq,
+                &reserved_for,
+                move || {
+                    registry
+                        .get(&tenant2)
+                        .map(|r| r.active_pid() != 0)
+                        .unwrap_or(false)
+                },
+                move || {
+                    if let Some(rt) = freeze_rt {
+                        rt.request_do_freeze(freeze_key);
+                    }
+                },
+            )
+            .map(|mut out| {
+                // The restore drive already re-acquired the next epoch;
+                // record its real value for the response.
+                out.resumed_epoch = migrator
+                    .placement
+                    .record(&scope)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.epoch);
+                out
+            })?
+        };
+        Ok(RestoreDrive::Done(out))
+    })
+    .await;
+    let outcome = match outcome {
+        Ok(r) => r,
+        Err(e) => Err(MigError::Precondition(format!("join: {e}"))),
+    };
+    match outcome {
+        Ok(RestoreDrive::NeedsConfirm {
+            writes_lost_ms,
+            snapshot_at_ms,
+            replaced_version,
+            version,
+        }) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "confirmation required",
+                "confirmationRequired": true,
+                "writesLostMs": writes_lost_ms,
+                "snapshotAtMs": snapshot_at_ms,
+                "replacedVersion": replaced_version,
+                "version": version,
+            })),
+        )
+            .into_response(),
+        Ok(RestoreDrive::Done(out)) => {
+            crate::metrics::registry().inc(
+                "of_host_do_pre_deploy_restores_total",
+                &[("tenant", resp_tenant.as_str()), ("outcome", "ok")],
+                1.0,
+            );
+            crate::metrics::registry().observe(
+                "of_host_do_pre_deploy_restore_seconds",
+                &[("tenant", resp_tenant.as_str())],
+                started.elapsed().as_secs_f64(),
+            );
+            tracing::warn!(
+                tenant = %resp_tenant,
+                worker = %worker,
+                class = %key,
+                epoch = out.restored.epoch,
+                seq = out.restored.seq,
+                writes_lost_ms = out.writes_lost_ms,
+                replaced_version = %out.replaced_version,
+                restored_version = %out.version,
+                "do pre-deploy snapshot RESTORED by admin (old dir kept as backup generation; WAL chain detached)"
+            );
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "ok": true,
+                    "epoch": out.restored.epoch,
+                    "seq": out.restored.seq,
+                    "manifest": out.restored.manifest_key,
+                    "writesLostMs": out.writes_lost_ms,
+                    "replacedVersion": out.replaced_version,
+                    "version": out.version,
+                    "fencedEpoch": out.fenced_epoch,
+                    "resumedEpoch": out.resumed_epoch,
+                    "backupKept": true,
+                })),
+            )
+                .into_response()
+        }
+        Err(MigError::Precondition(msg)) => {
+            crate::metrics::registry().inc(
+                "of_host_do_pre_deploy_restores_total",
+                &[
+                    ("tenant", resp_tenant.as_str()),
+                    ("outcome", "precondition"),
+                ],
+                1.0,
+            );
+            (
+                StatusCode::CONFLICT,
+                Json(serde_json::json!({"error": msg})),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            crate::metrics::registry().inc(
+                "of_host_do_pre_deploy_restores_total",
+                &[("tenant", resp_tenant.as_str()), ("outcome", "failed")],
+                1.0,
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({"error": e.to_string()})),
+            )
+                .into_response()
+        }
+    }
+}

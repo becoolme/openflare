@@ -31,6 +31,10 @@ use of_objstore::{ObjectStore, StoreError};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
+mod gc;
+mod pins;
+pub use pins::{pin_matches, PreDeployPin, PreDeployPinPolicy};
+
 /// Object key for the placement record of a class.
 pub fn placement_key(class_key: &str) -> String {
     format!("do/{class_key}/placement")
@@ -126,6 +130,10 @@ pub struct PlacementRecord {
     /// (bounded to the rolling-upgrade window; see §6.10).
     #[serde(default)]
     pub writer_epoch: u64,
+    /// Issue #1307: pre-deploy snapshots pinned against post-commit GC,
+    /// bounded by count and expiry. Survives restarts and lease changes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_deploy_pins: Vec<PreDeployPin>,
 }
 
 /// DO1-r3: identity of the ONE snapshot an operator accepted as the
@@ -154,7 +162,7 @@ pub enum SnapKind {
     Final,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapRef {
     /// Manifest object key (`do/{key}/{epoch}/snap-{seq}.json`).
     pub manifest_key: String,
@@ -555,164 +563,6 @@ impl ManifestDoPlacement {
             })
     }
 
-    /// The per-delete guard for `gc_superseded_snapshots` (the same
-    /// re-check shape as `do_wal::gc_segments`' `holds_lease`).
-    fn snap_gc_still_current(&self, scope: &PlacementScope, cur: &SnapRef, fenced: bool) -> bool {
-        match self.get(scope) {
-            Ok(Some((rec, _))) => Self::rec_names_commit(&rec, &self.holder, cur, fenced),
-            _ => false,
-        }
-    }
-
-    /// Issue #421: bounded GC of superseded DO snapshot objects,
-    /// run after a successful snapshot commit.
-    ///
-    /// Retention: the just-committed snapshot, the previously
-    /// committed snapshot (a reader one commit behind stays
-    /// readable, and it is the WAL replay anchor generation before
-    /// the current baseline), and any operator-accepted baseline
-    /// pinned on the current record. Everything strictly older —
-    /// same epoch or prior epochs, including uploads whose commit
-    /// failed — is deleted. Never deleted:
-    /// - objects of a NEWER epoch (a successor that fenced us out;
-    ///   the `do_wal::gc_segments` rule),
-    /// - objects with `(epoch, seq)` newer than the just-committed
-    ///   snapshot under our epoch (an in-flight upload whose commit
-    ///   has not landed yet; a failed same-epoch upload is reaped
-    ///   once a later commit passes its seq),
-    /// - keys that do not parse as snapshot objects of this class.
-    ///
-    /// `(epoch, seq)` compares epoch-first, so a successor on a
-    /// slower clock (seq below its predecessor's) is still newer.
-    /// The record is re-read before every delete: if it no longer
-    /// names this commit, the pass aborts and the newer commit's GC
-    /// owns the sweep. Best-effort by design — the commit already
-    /// landed, so GC failures never fail it; leftovers are retried
-    /// on the next successful commit, at most
-    /// [`SNAP_GC_MAX_DELETES_PER_PASS`] deletes per pass.
-    fn gc_superseded_snapshots(
-        &self,
-        scope: &PlacementScope,
-        cur: &SnapRef,
-        prev: Option<&SnapRef>,
-        fenced: bool,
-    ) {
-        // Fresh read: confirm the record still names this commit
-        // and fold any accepted baseline into the keep set.
-        let Some((rec, _)) = (match self.get(scope) {
-            Ok(v) => v,
-            Err(e) => {
-                tracing::warn!(
-                    class_key = %scope.class_key, error = %e,
-                    "do snapshot gc: record re-read failed; skipping pass"
-                );
-                return;
-            }
-        }) else {
-            return;
-        };
-        let accepted = rec.accepted_baseline;
-        if !Self::rec_names_commit(&rec, &self.holder, cur, fenced) {
-            return; // superseded already — the newer commit GCs
-        }
-        let cur_id = (cur.epoch, cur.seq);
-        let mut keep: Vec<(u64, u64)> = vec![cur_id];
-        if let Some(p) = prev {
-            keep.push((p.epoch, p.seq));
-        }
-        if let Some(acc) = accepted {
-            keep.push((acc.epoch, acc.seq));
-        }
-        let class_prefix = format!("do/{}/", scope.class_key);
-        let children =
-            match of_objstore::block_on_store(self.store.list_children(&class_prefix, "/")) {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(
-                        class_key = %scope.class_key, error = %e,
-                        "do snapshot gc: epoch listing failed; retry next commit"
-                    );
-                    return;
-                }
-            };
-        // A truncated child listing only defers unseen epoch dirs to
-        // the next pass — every delete below is decided from the
-        // known keep set, never from listing completeness.
-        let mut attempts = 0usize;
-        let mut deleted = 0usize;
-        for cp in &children.common_prefixes {
-            if attempts >= SNAP_GC_MAX_DELETES_PER_PASS {
-                break;
-            }
-            let Some(rest) = cp.strip_prefix(&class_prefix) else {
-                continue;
-            };
-            let Ok(epoch) = rest.trim_end_matches('/').parse::<u64>() else {
-                continue; // wal/ and any non-epoch directory
-            };
-            if epoch > cur.epoch {
-                continue; // successor epoch — never touched
-            }
-            let page = match of_objstore::block_on_store(self.store.list(cp)) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(
-                        class_key = %scope.class_key, error = %e,
-                        "do snapshot gc: epoch listing failed; retry next commit"
-                    );
-                    continue;
-                }
-            };
-            for entry in page.entries {
-                if attempts >= SNAP_GC_MAX_DELETES_PER_PASS {
-                    break;
-                }
-                if entry.key == cur.manifest_key
-                    || prev.is_some_and(|p| entry.key == p.manifest_key)
-                {
-                    continue;
-                }
-                let Some(id) = parse_snap_key(&scope.class_key, &entry.key) else {
-                    continue;
-                };
-                if id >= cur_id || keep.contains(&id) {
-                    continue;
-                }
-                // Re-check before every delete: a fence or a newer
-                // commit landing mid-pass aborts the sweep — a
-                // stale holder must never delete a successor's
-                // snapshot stream (RV-R24, as in `gc_segments`).
-                if !self.snap_gc_still_current(scope, cur, fenced) {
-                    if deleted > 0 {
-                        tracing::info!(
-                            class_key = %scope.class_key,
-                            epoch = cur.epoch, seq = cur.seq, deleted,
-                            "do snapshot gc aborted mid-pass (record moved)"
-                        );
-                    }
-                    return;
-                }
-                attempts += 1;
-                match of_objstore::block_on_store(self.store.delete(&entry.key)) {
-                    Ok(()) => deleted += 1,
-                    Err(e) => {
-                        tracing::warn!(
-                            class_key = %scope.class_key, key = %entry.key, error = %e,
-                            "do snapshot gc delete failed; retry next commit"
-                        );
-                    }
-                }
-            }
-        }
-        if deleted > 0 {
-            tracing::info!(
-                class_key = %scope.class_key,
-                epoch = cur.epoch, seq = cur.seq, deleted,
-                "do snapshot gc removed superseded snapshot objects"
-            );
-        }
-    }
-
     /// DO1-r3: operator-accepted stale baseline for a transferred
     /// class whose `Final` snapshot never committed (lost source
     /// cell, exhausted retry). CAS pins `{epoch, seq, at_ms}` of the
@@ -956,6 +806,7 @@ impl ManifestDoPlacement {
                     .saturating_add(reserve_ms),
                 accepted_baseline: rec.accepted_baseline,
                 writer_epoch: rec.writer_epoch,
+                pre_deploy_pins: rec.pre_deploy_pins.clone(),
             };
             let body = serde_json::to_vec(&next).map_err(|e| {
                 PlacementError::Store(std::io::Error::new(std::io::ErrorKind::Other, e))
@@ -1153,6 +1004,7 @@ impl DoPlacement for ManifestDoPlacement {
                         reserve_until_ms: 0,
                         accepted_baseline: None,
                         writer_epoch: 0,
+                        pre_deploy_pins: Vec::new(),
                     };
                     let body = serde_json::to_vec(&rec).map_err(|e| {
                         PlacementError::Store(std::io::Error::new(std::io::ErrorKind::Other, e))
@@ -1226,6 +1078,7 @@ impl DoPlacement for ManifestDoPlacement {
                         reserve_until_ms: 0,
                         accepted_baseline: rec.accepted_baseline,
                         writer_epoch: rec.writer_epoch,
+                        pre_deploy_pins: rec.pre_deploy_pins.clone(),
                     };
                     let body = serde_json::to_vec(&next).map_err(|e| {
                         PlacementError::Store(std::io::Error::new(std::io::ErrorKind::Other, e))
@@ -1325,6 +1178,7 @@ impl DoPlacement for ManifestDoPlacement {
                 reserve_until_ms: 0,
                 accepted_baseline: rec.accepted_baseline,
                 writer_epoch: rec.writer_epoch,
+                pre_deploy_pins: rec.pre_deploy_pins.clone(),
             };
             let body = serde_json::to_vec(&next).map_err(|e| {
                 PlacementError::Store(std::io::Error::new(std::io::ErrorKind::Other, e))
@@ -1679,6 +1533,7 @@ mod tests {
             reserve_until_ms: 0,
             accepted_baseline: None,
             writer_epoch: 0,
+            pre_deploy_pins: Vec::new(),
         };
         match ManifestDoPlacement::renew_exhaustion_error(
             Some(&rec(1, "cell-a")),
