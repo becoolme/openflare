@@ -149,6 +149,19 @@ impl MtlsCredentialStore {
         state.tenants.get(tenant)?.get(certificate_id).cloned()
     }
 
+    fn reject_file(&self, fingerprint: MtlsCredentialFingerprint, message: &'static str) {
+        let should_log = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let should_log = state.fingerprint != Some(fingerprint);
+            state.tenants.clear();
+            state.fingerprint = Some(fingerprint);
+            should_log
+        };
+        if should_log {
+            tracing::error!("{}", message);
+        }
+    }
+
     fn reload(&self) {
         let meta = match std::fs::metadata(&self.path) {
             Ok(m) => m,
@@ -169,22 +182,15 @@ impl MtlsCredentialStore {
         {
             use std::os::unix::fs::MetadataExt;
             if meta.mode() & 0o077 != 0 {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.fingerprint != Some(fingerprint) {
-                    tracing::error!("mtls credentials file has insecure permissions — refused");
-                }
-                state.tenants.clear();
-                state.fingerprint = Some(fingerprint);
+                self.reject_file(
+                    fingerprint,
+                    "mtls credentials file has insecure permissions — refused",
+                );
                 return;
             }
         }
         if meta.len() > MTLS_CREDENTIAL_FILE_MAX {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if state.fingerprint != Some(fingerprint) {
-                tracing::error!("mtls credentials file too large — refused");
-            }
-            state.tenants.clear();
-            state.fingerprint = Some(fingerprint);
+            self.reject_file(fingerprint, "mtls credentials file too large — refused");
             return;
         }
         {
