@@ -169,16 +169,20 @@ impl MtlsCredentialStore {
         {
             use std::os::unix::fs::MetadataExt;
             if meta.mode() & 0o077 != 0 {
-                tracing::error!("mtls credentials file has insecure permissions — refused");
                 let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.fingerprint != Some(fingerprint) {
+                    tracing::error!("mtls credentials file has insecure permissions — refused");
+                }
                 state.tenants.clear();
                 state.fingerprint = Some(fingerprint);
                 return;
             }
         }
         if meta.len() > MTLS_CREDENTIAL_FILE_MAX {
-            tracing::error!("mtls credentials file too large — refused");
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.fingerprint != Some(fingerprint) {
+                tracing::error!("mtls credentials file too large — refused");
+            }
             state.tenants.clear();
             state.fingerprint = Some(fingerprint);
             return;
@@ -670,7 +674,8 @@ mod tests {
         let cert_pem = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n";
         let key_pem = "-----BEGIN PRIVATE KEY-----\ny\n-----END PRIVATE KEY-----\n";
         let (_dir, path) = write_store(store_json(cert_pem, key_pem, serde_json::json!(1)));
-        let original_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let original_meta = std::fs::metadata(&path).unwrap();
+        let original_mtime = original_meta.modified().unwrap();
         let store = MtlsCredentialStore::new(path.clone());
         assert_eq!(
             store.lookup("team-a", CERT_ID).and_then(|c| c.revision),
@@ -682,6 +687,7 @@ mod tests {
         // `(mtime, len)` can observe this rotation once mtime is restored.
         let rotated =
             serde_json::to_vec(&store_json(cert_pem, key_pem, serde_json::json!(2))).unwrap();
+        assert_eq!(rotated.len() as u64, original_meta.len());
         std::fs::write(&path, rotated).unwrap();
         let file = std::fs::File::open(&path).unwrap();
         file.set_times(std::fs::FileTimes::new().set_modified(original_mtime))
