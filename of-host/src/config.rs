@@ -1966,9 +1966,9 @@ pub struct IngressConfig {
     pub switch_hold_ms: u64,
     /// #1268: hard ceiling (ms) on one request held through a serialized
     /// DO switch, measured from switch start (covers post-drain
-    /// placement/swap/reload); must be >= `switchHoldMs` when enabled.
-    #[serde(default = "default_switch_hold_max_ms")]
-    pub switch_hold_max_ms: u64,
+    /// placement/swap/reload). Unset: `effective_switch_hold_max_ms`.
+    #[serde(default)]
+    pub switch_hold_max_ms: Option<u64>,
     /// W4-r2: per-tenant bound on simultaneously held requests.
     #[serde(default = "default_switch_hold_reqs")]
     pub switch_hold_max_reqs: usize,
@@ -2393,9 +2393,6 @@ fn default_max_connections() -> usize {
 fn default_switch_hold_ms() -> u64 {
     10_000
 }
-fn default_switch_hold_max_ms() -> u64 {
-    30_000
-}
 fn default_switch_hold_reqs() -> usize {
     256
 }
@@ -2438,13 +2435,13 @@ impl IngressConfig {
         );
         ensure_range!(self.switch_hold_ms, "ingress.switchHoldMs", 0, 300_000, err);
         ensure_range!(
-            self.switch_hold_max_ms,
+            self.effective_switch_hold_max_ms(),
             "ingress.switchHoldMaxMs",
             1,
             600_000,
             err
         );
-        if self.switch_hold_ms > 0 && self.switch_hold_max_ms < self.switch_hold_ms {
+        if self.switch_hold_ms > 0 && self.effective_switch_hold_max_ms() < self.switch_hold_ms {
             return Err(ConfigError::Invalid(
                 "ingress.switchHoldMaxMs must be >= ingress.switchHoldMs",
             ));
@@ -2559,6 +2556,15 @@ fn valid_dev_allowed_host(host: &str) -> bool {
     host == "localhost" || snapshot_protocol::compute_desired::valid_hostname(host)
 }
 
+impl IngressConfig {
+    /// #1268: an unset ceiling follows a `switchHoldMs` above 30 s, so a
+    /// config written before the key existed still validates.
+    pub fn effective_switch_hold_max_ms(&self) -> u64 {
+        self.switch_hold_max_ms
+            .unwrap_or(self.switch_hold_ms.max(30_000))
+    }
+}
+
 impl Default for IngressConfig {
     fn default() -> Self {
         Self {
@@ -2568,7 +2574,7 @@ impl Default for IngressConfig {
             header_read_timeout_ms: default_header_read_timeout_ms(),
             max_connections: default_max_connections(),
             switch_hold_ms: default_switch_hold_ms(),
-            switch_hold_max_ms: default_switch_hold_max_ms(),
+            switch_hold_max_ms: None,
             switch_hold_max_reqs: default_switch_hold_reqs(),
             switch_hold_max_bytes: default_switch_hold_bytes(),
             forwarded_proto: ForwardedProtoMode::default(),

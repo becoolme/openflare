@@ -13,6 +13,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
+use crate::supervisor::{HoldPermit, TenantRuntime};
+
 /// W4-r2: ingress request-hold gate for the serialized DO switch
 /// window. `supervisor` empties `routing` while the old generation
 /// drains — without a gate every request in that (~seconds) window
@@ -319,6 +321,135 @@ impl Default for SwitchHoldParams {
             budget: Duration::from_secs(10),
             max_reqs: 256,
             max_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+/// #1268: how long a held caller may wait past its own budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoldExtend {
+    /// Stop at the caller's own budget.
+    Never,
+    /// Wait for the switch up to the gate's hard deadline.
+    UntilSwitchCeiling,
+}
+
+impl TenantRuntime {
+    /// MIG-11: resolve `lookup` to a slot, holding through the
+    /// serialized-switch window while the gate is active — bounded by
+    /// `budget` and the shared per-tenant hold ceilings. This is the
+    /// ONE implementation of the gate wait every routed entry point
+    /// uses (ingress, cron trigger, queue dispatch, wfops).
+    ///
+    /// `extend` picks the deadline of a held caller (#1268):
+    /// [`HoldExtend::Never`] stops at `budget`. The control-plane
+    /// dispatches use it: their callers run under fixed timeouts and
+    /// redeliver on the typed switching 503, so a longer hold would eat
+    /// the time left for the handler itself.
+    /// [`HoldExtend::UntilSwitchCeiling`] (ingress) waits for the switch
+    /// up to the gate's hard deadline, and never less than `budget`.
+    ///
+    /// - `Ok(Hit(_))` — resolved (immediately, or after the window
+    ///   closed and routes landed);
+    /// - `Ok(NotDeclared)` — a generation IS serving (`serving`) yet
+    ///   `lookup` misses: the target was never declared — the
+    ///   caller's normal 404 path;
+    /// - `Ok(NoServing)` — the gate is NOT active and nothing serves
+    ///   (`serving == false`): the tenant has no live generation —
+    ///   retryable not-ready, never a 404;
+    /// - `Err(Capacity|Timeout)` — the window was open but the wait
+    ///   could not complete within bounds.
+    ///
+    /// The wake is registered+enabled BEFORE `active()` is re-checked
+    /// (`notify_waiters` keeps no permit), so an `end()` landing
+    /// between the lookup miss and the wait can never be lost. The
+    /// [`HoldPermit`] drops with the call — the waiter slot frees
+    /// before the caller dispatches.
+    pub async fn resolve_through_switch<T>(
+        self: &Arc<Self>,
+        declared_bytes: usize,
+        budget: Duration,
+        max_reqs: usize,
+        max_bytes: usize,
+        extend: HoldExtend,
+        lookup: impl Fn(&TenantRuntime) -> Option<T>,
+    ) -> Result<SwitchResolve<T>, SwitchHoldReject> {
+        let request_deadline = tokio::time::Instant::now() + budget;
+        let mut permit: Option<HoldPermit> = None;
+        loop {
+            if let Some(t) = lookup(self) {
+                return Ok(SwitchResolve::Hit(t));
+            }
+            let notified = self.switch_gate.cleared();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.switch_gate.active() {
+                // `end()` may have landed routes just before our miss
+                // — one last lookup before the genuine-absence answer.
+                // `serving` is the typed split between "declared
+                // nowhere" (404) and "nothing serving" (retryable
+                // 503): the actor writes it `false` BEFORE emptying
+                // the maps and `true` only AFTER a live install, so
+                // `true` here proves a full generation's routes stand
+                // behind the miss.
+                return Ok(match lookup(self) {
+                    Some(t) => SwitchResolve::Hit(t),
+                    None if self.serving() => SwitchResolve::NotDeclared,
+                    None => SwitchResolve::NoServing,
+                });
+            }
+            if permit.is_none() {
+                match self.try_switch_hold(declared_bytes, max_reqs, max_bytes) {
+                    Some(p) => permit = Some(p),
+                    None => {
+                        self.switch_gate.record_reject(SwitchHoldReject::Capacity);
+                        return Err(SwitchHoldReject::Capacity);
+                    }
+                }
+                self.switch_gate.record_hold();
+                let r = crate::metrics::registry();
+                r.inc(
+                    "of_host_switch_held_requests_total",
+                    &[("tenant", self.tenant_id())],
+                    1.0,
+                );
+                r.set(
+                    "of_host_switch_held_inflight",
+                    &[("tenant", self.tenant_id())],
+                    self.switch_gate.held() as f64,
+                );
+            }
+            if let Some(hook) = self
+                .switch_gate
+                .pre_wait_hook
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                hook();
+            }
+            // No hard deadline is recorded when holding is disabled (or
+            // for synthetic windows), so a zero budget still expires
+            // immediately as documented.
+            let ceiling = match extend {
+                HoldExtend::Never => None,
+                HoldExtend::UntilSwitchCeiling => self.switch_gate.hard_deadline(),
+            };
+            let effective_deadline = ceiling
+                .map(tokio::time::Instant::from_std)
+                .map_or(request_deadline, |hard| hard.max(request_deadline));
+            let remaining =
+                effective_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                // Re-check before turning a close race into a 503: if
+                // the gate just ended, fall through to the lookup.
+                if !self.switch_gate.active() {
+                    continue;
+                }
+                self.switch_gate.record_reject(SwitchHoldReject::Timeout);
+                return Err(SwitchHoldReject::Timeout);
+            }
+            let _ = tokio::time::timeout(remaining, notified).await;
         }
     }
 }

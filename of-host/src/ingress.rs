@@ -2677,6 +2677,7 @@ async fn handle_routed(
                     hold_deadline.saturating_duration_since(tokio::time::Instant::now()),
                     state.switch_hold_max_reqs,
                     state.switch_hold_max_bytes,
+                    crate::supervisor::HoldExtend::UntilSwitchCeiling,
                     |rt| rt.endpoint_slot(&target.endpoint_worker_id),
                 )
                 .await

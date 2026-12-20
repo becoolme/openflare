@@ -646,7 +646,9 @@ async fn run_async(
     // but crosses `switchHoldMs` in later stages still serves held
     // requests (up to `switchHoldMaxMs`), instead of 503ing them.
     sup_params.switch_hold_hard_budget = if config.ingress.switch_hold_ms > 0 {
-        Some(Duration::from_millis(config.ingress.switch_hold_max_ms))
+        Some(Duration::from_millis(
+            config.ingress.effective_switch_hold_max_ms(),
+        ))
     } else {
         None
     };

@@ -45,9 +45,14 @@ async fn do_switch_hold_survives_past_switch_hold_budget() {
     // A request arrives just as the gate closes on the old routes.
     let rt = actor.runtime.clone();
     let held = tokio::spawn(async move {
-        rt.resolve_through_switch(0, Duration::from_millis(100), 256, 1 << 20, |rt| {
-            rt.endpoint_slot("w1")
-        })
+        rt.resolve_through_switch(
+            0,
+            Duration::from_millis(100),
+            256,
+            1 << 20,
+            HoldExtend::UntilSwitchCeiling,
+            |rt| rt.endpoint_slot("w1"),
+        )
         .await
     });
 
@@ -98,9 +103,14 @@ async fn switch_hold_hard_deadline_times_out_and_counts_reject() {
     rt.switch_gate.begin_switch(Some(Duration::from_millis(60)));
     let t0 = tokio::time::Instant::now();
     let res = rt
-        .resolve_through_switch(0, Duration::from_millis(500), 8, 1 << 20, |rt| {
-            rt.endpoint_slot("w1")
-        })
+        .resolve_through_switch(
+            0,
+            Duration::from_millis(5),
+            8,
+            1 << 20,
+            HoldExtend::UntilSwitchCeiling,
+            |rt| rt.endpoint_slot("w1"),
+        )
         .await;
     assert!(
         matches!(res, Err(SwitchHoldReject::Timeout)),
@@ -111,8 +121,8 @@ async fn switch_hold_hard_deadline_times_out_and_counts_reject() {
         "waiter must hold to the hard ceiling, not return immediately"
     );
     assert!(
-        t0.elapsed() < Duration::from_millis(450),
-        "waiter must time out at the gate hard ceiling, not its 500ms request budget"
+        t0.elapsed() < Duration::from_secs(5),
+        "waiter must time out at the gate hard ceiling, not wait for the switch"
     );
     let (held, timeout, capacity) = rt.switch_gate.window_counts();
     assert_eq!(held, 1);
@@ -147,4 +157,31 @@ async fn switch_gate_window_summary_records_stages_and_counts() {
     );
     assert!(gate.take_summary().is_none(), "summary taken once");
     gate.end();
+}
+
+/// #1268: the ceiling only ever lengthens an ingress hold (a request that
+/// arrives after it still gets its own budget), and control-plane dispatches
+/// keep their own budget while the ceiling is far away.
+#[tokio::test]
+async fn switch_hold_ceiling_only_extends_ingress_waits() {
+    for (ceiling, extend) in [
+        (Duration::ZERO, HoldExtend::UntilSwitchCeiling),
+        (Duration::from_secs(60), HoldExtend::Never),
+    ] {
+        let rt = TenantRuntime::new("t");
+        rt.switch_gate.begin_switch(Some(ceiling));
+        let t0 = tokio::time::Instant::now();
+        let res = rt
+            .resolve_through_switch(0, Duration::from_millis(60), 8, 1 << 20, extend, |rt| {
+                rt.endpoint_slot("w1")
+            })
+            .await;
+        assert!(matches!(res, Err(SwitchHoldReject::Timeout)), "{extend:?}");
+        let waited = t0.elapsed();
+        assert!(
+            waited >= Duration::from_millis(40) && waited < Duration::from_secs(30),
+            "{extend:?} must wait out its own budget, waited {waited:?}"
+        );
+        rt.switch_gate.end();
+    }
 }

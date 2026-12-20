@@ -366,7 +366,7 @@ impl EndpointSlot {
 // W4-r2 / #1268: request-hold gate and params live in `switch_hold`;
 // re-exported here so existing `crate::supervisor::*` paths stay stable.
 pub use crate::switch_hold::{
-    SwitchGate, SwitchHoldParams, SwitchHoldReject, SwitchResolve, SwitchWindowSummary,
+    HoldExtend, SwitchGate, SwitchHoldParams, SwitchHoldReject, SwitchResolve, SwitchWindowSummary,
 };
 
 /// W4-r3 P0-1: RAII lease on one held-request accounting slot. A
@@ -876,118 +876,6 @@ impl TenantRuntime {
                 runtime: self.clone(),
                 bytes,
             })
-    }
-
-    /// MIG-11: resolve `lookup` to a slot, holding through the
-    /// serialized-switch window while the gate is active — bounded by
-    /// `budget` and the shared per-tenant hold ceilings. This is the
-    /// ONE implementation of the gate wait every routed entry point
-    /// uses (ingress, cron trigger, queue dispatch, wfops).
-    ///
-    /// - `Ok(Hit(_))` — resolved (immediately, or after the window
-    ///   closed and routes landed);
-    /// - `Ok(NotDeclared)` — a generation IS serving (`serving`) yet
-    ///   `lookup` misses: the target was never declared — the
-    ///   caller's normal 404 path;
-    /// - `Ok(NoServing)` — the gate is NOT active and nothing serves
-    ///   (`serving == false`): the tenant has no live generation —
-    ///   retryable not-ready, never a 404;
-    /// - `Err(Capacity|Timeout)` — the window was open but the wait
-    ///   could not complete within bounds.
-    ///
-    /// The wake is registered+enabled BEFORE `active()` is re-checked
-    /// (`notify_waiters` keeps no permit), so an `end()` landing
-    /// between the lookup miss and the wait can never be lost. The
-    /// [`HoldPermit`] drops with the call — the waiter slot frees
-    /// before the caller dispatches.
-    pub async fn resolve_through_switch<T>(
-        self: &Arc<Self>,
-        declared_bytes: usize,
-        budget: Duration,
-        max_reqs: usize,
-        max_bytes: usize,
-        lookup: impl Fn(&TenantRuntime) -> Option<T>,
-    ) -> Result<SwitchResolve<T>, SwitchHoldReject> {
-        let request_deadline = tokio::time::Instant::now() + budget;
-        let mut permit: Option<HoldPermit> = None;
-        loop {
-            if let Some(t) = lookup(self) {
-                return Ok(SwitchResolve::Hit(t));
-            }
-            let notified = self.switch_gate.cleared();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !self.switch_gate.active() {
-                // `end()` may have landed routes just before our miss
-                // — one last lookup before the genuine-absence answer.
-                // `serving` is the typed split between "declared
-                // nowhere" (404) and "nothing serving" (retryable
-                // 503): the actor writes it `false` BEFORE emptying
-                // the maps and `true` only AFTER a live install, so
-                // `true` here proves a full generation's routes stand
-                // behind the miss.
-                return Ok(match lookup(self) {
-                    Some(t) => SwitchResolve::Hit(t),
-                    None if self.serving() => SwitchResolve::NotDeclared,
-                    None => SwitchResolve::NoServing,
-                });
-            }
-            if permit.is_none() {
-                match self.try_switch_hold(declared_bytes, max_reqs, max_bytes) {
-                    Some(p) => permit = Some(p),
-                    None => {
-                        self.switch_gate.record_reject(SwitchHoldReject::Capacity);
-                        return Err(SwitchHoldReject::Capacity);
-                    }
-                }
-                self.switch_gate.record_hold();
-                let r = crate::metrics::registry();
-                r.inc(
-                    "of_host_switch_held_requests_total",
-                    &[("tenant", self.tenant_id())],
-                    1.0,
-                );
-                r.set(
-                    "of_host_switch_held_inflight",
-                    &[("tenant", self.tenant_id())],
-                    self.switch_gate.held() as f64,
-                );
-            }
-            if let Some(hook) = self
-                .switch_gate
-                .pre_wait_hook
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
-                hook();
-            }
-            // #1268: while the serialized switch is actually in
-            // progress, let the hold last until the switch closes the
-            // gate, bounded by the separate hard ceiling the actor
-            // recorded at switch start. The per-request budget is
-            // still the deadline for a gate without a hard ceiling
-            // (synthetic/test windows) and for holding disabled
-            // (the actor records no hard deadline when holding is off,
-            // so a zero budget expires immediately as documented).
-            let effective_deadline = self
-                .switch_gate
-                .hard_deadline()
-                .map(tokio::time::Instant::from_std)
-                .unwrap_or(request_deadline);
-            let remaining =
-                effective_deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                // Re-check before turning a close race into a 503: if
-                // the gate just ended, fall through to the lookup.
-                if !self.switch_gate.active() {
-                    continue;
-                }
-                self.switch_gate.record_reject(SwitchHoldReject::Timeout);
-                return Err(SwitchHoldReject::Timeout);
-            }
-            let _ = tokio::time::timeout(remaining, notified).await;
-        }
     }
 
     /// T37b: dispatch-endpoint slot of a consumer worker
@@ -14084,9 +13972,14 @@ mod tests {
         actor.runtime.switch_gate.begin();
         let rt = actor.runtime.clone();
         let held = tokio::spawn(async move {
-            rt.resolve_through_switch(0, Duration::from_secs(10), 256, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            rt.resolve_through_switch(
+                0,
+                Duration::from_secs(10),
+                256,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -14658,9 +14551,14 @@ mod tests {
         rt.switch_gate.begin();
         let rt2 = rt.clone();
         let waiter = tokio::spawn(async move {
-            rt2.resolve_through_switch(0, Duration::from_secs(5), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            rt2.resolve_through_switch(
+                0,
+                Duration::from_secs(5),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -14689,16 +14587,26 @@ mod tests {
         rt.switch_gate.begin();
         let rt2 = rt.clone();
         let held = tokio::spawn(async move {
-            rt2.resolve_through_switch(0, Duration::from_secs(5), 1, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            rt2.resolve_through_switch(
+                0,
+                Duration::from_secs(5),
+                1,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(5), 1, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(5),
+                1,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(
             matches!(res, Err(SwitchHoldReject::Capacity)),
@@ -14721,16 +14629,26 @@ mod tests {
         let rt = TenantRuntime::new("t");
         rt.switch_gate.begin();
         let res = rt
-            .resolve_through_switch(0, Duration::from_millis(30), 1, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_millis(30),
+                1,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(matches!(res, Err(SwitchHoldReject::Timeout)));
         rt.switch_gate.end();
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(5), 1, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(5),
+                1,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(
             matches!(res, Ok(SwitchResolve::NoServing)),
@@ -14749,9 +14667,14 @@ mod tests {
         let rt = TenantRuntime::new("t");
         // Deployed tenant, nothing ever installed → NoServing.
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(1), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(1),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(matches!(res, Ok(SwitchResolve::NoServing)));
         // A serving generation that never declared `w2` → NotDeclared.
@@ -14760,16 +14683,26 @@ mod tests {
             crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
         )]));
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(1), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w2")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(1),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w2"),
+            )
             .await;
         assert!(matches!(res, Ok(SwitchResolve::NotDeclared)));
         // Declared worker still hits.
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(1), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(1),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(matches!(res, Ok(SwitchResolve::Hit(_))));
         // And after the serving generation is gone (crash / failed
@@ -14777,9 +14710,14 @@ mod tests {
         // launch-failure regression this enum exists to catch.
         rt.test_uninstall();
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(1), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(1),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(matches!(res, Ok(SwitchResolve::NoServing)));
     }
@@ -14794,9 +14732,14 @@ mod tests {
         rt.switch_gate.begin();
         let rt2 = rt.clone();
         let waiter = tokio::spawn(async move {
-            rt2.resolve_through_switch(0, Duration::from_secs(60), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            rt2.resolve_through_switch(
+                0,
+                Duration::from_secs(60),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await
         });
         for _ in 0..50 {

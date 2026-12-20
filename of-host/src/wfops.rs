@@ -219,6 +219,7 @@ async fn dispatch(State(state): State<Arc<WfopsState>>, body: Bytes) -> Response
             state.hold.budget,
             state.hold.max_reqs,
             state.hold.max_bytes,
+            crate::supervisor::HoldExtend::Never,
             |rt| rt.wfops_endpoint_slot(&body.worker_id),
         )
         .await

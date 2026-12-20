@@ -127,7 +127,13 @@ launch/swap/reload until routes are installed. While a switch is in
 progress, a held request waits for the switch to finish up to
 `ingress.switchHoldMaxMs` measured from switch start, not only
 `ingress.switchHoldMs`; this keeps a switch that finishes a stage late
-from rejecting requests that arrived early in the window.
+from rejecting requests that arrived early in the window. A request that
+arrives late in the window always gets at least its own `switchHoldMs`.
+
+Cron triggers, queue deliveries and workflow operations are held for at most
+`switchHoldMs` and are not extended to the ceiling. Their callers run under
+fixed timeouts, and the retryable `503` they get instead leaves the event
+undelivered, so it can be sent again after the switch.
 
 **What the hold does not cover.** It does not hold requests when
 `switchHoldMs = 0` (holding disabled: immediate `503` with reason
@@ -166,7 +172,7 @@ The hold is configured in the `[ingress]` section of `of-host.toml`:
 ```toml
 [ingress]
 switchHoldMs = 10000          # drain budget / old-generation switch-hold budget
-switchHoldMaxMs = 30000       # hard ceiling on one held request from switch start
+switchHoldMaxMs = 30000       # ceiling on the extended wait, from switch start
 switchHoldMaxReqs = 256       # per-tenant cap on simultaneously held requests
 switchHoldMaxBytes = 33554432 # per-tenant cap on held request bodies (declared bytes)
 
@@ -177,7 +183,7 @@ doSwitchWaitUntilGraceMs = 2000 # waitUntil drain on the switch path; must be < 
 | Key | Default | Range | Meaning |
 | --- | --- | --- | --- |
 | `ingress.switchHoldMs` | `10000` | `0`-`300000` | Base serialized-switch budget. Caps the old generation's drain at `switchHoldMs - doSwitchWaitUntilGraceMs`. `0` disables holding: every request that arrives mid-switch gets an immediate `503` (`reason="timeout"`). |
-| `ingress.switchHoldMaxMs` | `30000` | `1`-`600000` | Hard ceiling on how long one request may be held while the switch gate is open, measured from switch start. Must be >= `switchHoldMs` when holding is on. |
+| `ingress.switchHoldMaxMs` | `30000`, or `switchHoldMs` if that is larger | `1`-`600000` | Ceiling on the extended wait of requests held while the switch gate is open, measured from switch start. Must be >= `switchHoldMs` when both are set and holding is on. |
 | `ingress.switchHoldMaxReqs` | `256` | `1`-`1000000` | Held requests per tenant. Beyond it, new arrivals get an immediate `503` (`reason="capacity"`). |
 | `ingress.switchHoldMaxBytes` | `33554432` (32 MiB) | `1`-`17179869184` | Sum of the declared body sizes (`Content-Length`) of held requests per tenant. Beyond it, an immediate `503` (`reason="capacity"`). |
 | `supervisor.doSwitchWaitUntilGraceMs` | `2000` | `0`-`30000` | How long a draining old generation may keep running pending `ctx.waitUntil` work on the switch path. Must be strictly less than `switchHoldMs` (when holding is on), or the host refuses to start. |
