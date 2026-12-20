@@ -354,7 +354,7 @@ fn of_check_and_dry_run_accept_the_sandbox_flag() {
         .current_dir(repo_root())
         .env("OF_CF_CONFIG_SANDBOX_TIMEOUT_MS", "5000")
         .env_remove("OF_WORKERD_BIN")
-        .env_remove("OF_WORKERD_BIN")
+        .env_remove("OF_CF_CONFIG_SANDBOX_LOADER")
         .output()
         .expect("spawn of");
     assert!(!out.status.success());
@@ -490,6 +490,9 @@ export default defineConfig({
             .env("OF_BUNDLER", &bundler)
             .env("OF_CF_CONFIG_SANDBOX_TIMEOUT_MS", "5000")
             .env("HOME", install_dir.path())
+            .env_remove("OF_CF_CONFIG_SANDBOX_LOADER")
+            .env_remove("OF_CF_CONFIG_LOADER")
+            .env_remove("OF_WRANGLER_CONFIG_LOADER")
             .output()
             .expect("spawn copied of");
         assert!(

@@ -196,7 +196,11 @@ accident. `OF_CF_CONFIG_SANDBOX_LOADER` remains as an explicit
 development override. `@cloudflare/config` is still a project dependency
 for `cloudflare.config.*`: both bundling and trusted-side validation
 resolve it from the worker project, never from the embedded driver's
-cache location.
+cache location. That package is imported by the host-side driver with the
+invoking user's privileges when validation and conversion run. Worker mode
+therefore isolates evaluation of the config module; it is not a
+supply-chain sandbox for a malicious or compromised `@cloudflare/config`
+install, so dependency sources and lockfiles still need to be trusted.
 
 One evaluation has a 5 s wall-clock deadline
 (`OF_CF_CONFIG_SANDBOX_TIMEOUT_MS`, 100..30000 ms); on timeout the whole

@@ -336,6 +336,11 @@ job instead of turning the suite into silent skips.
   run against real projects; `worker` is opt-in per command.
 - **workerd must be installed wherever deploys run.** It is the same
   pinned binary `of serve` uses, but the sandbox does not download it.
+- **Trusted-side package execution.** The host-side validation/conversion
+  step imports the worker project's `@cloudflare/config` with the invoking
+  user's privileges. Worker mode isolates the config module itself; it is
+  not a supply-chain sandbox for a malicious or compromised copy of that
+  package.
 - **Package version drift.** Evaluation-time definitions and trusted-side
   validation both resolve `@cloudflare/config` from the worker project,
   but the dynamic-worker's definition resolver is mirrored inside the
