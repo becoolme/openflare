@@ -1,9 +1,9 @@
-//! MIG-13-r2 / M4: REAL workerd proof that the swap-write form the
-//! supervisor uses — `of_securefs::atomic_write` (same-dir tmp +
-//! rename) over the watched `config.live.capnp` — makes `--watch`
-//! reload and emit the `of-switch` listen event on the control
-//! stream. That marker is the serialized-switch completion signal;
-//! without it the whole prewarm contract is unprovable.
+//! MIG-13-r2 / M4: REAL workerd proof that the production prewarm
+//! swap — a precompiled final config renamed over the watched binary
+//! plus the comment-only env-file trigger — makes `--watch` reload and
+//! emit the `of-switch` listen event on the control stream. That
+//! marker is the serialized-switch completion signal; without it the
+//! whole prewarm contract is unprovable.
 //!
 //! The test also proves the single-writer split: the twin config
 //! (prewarm_variant) opens ONLY the scratch DO dirs, and real DO
@@ -19,7 +19,7 @@
 //! `EADDRINUSE` on unix (stale socket FILES survive the old image;
 //! TCP's `SO_REUSEADDR` has no stale-pathname concept). The unix
 //! proof lives in `tests/m13r5_swap_unix_workerd.rs`; this file keeps
-//! TCP for the rename→marker/storage contract only.
+//! TCP for the compiled-swap marker/storage contract only.
 //!
 //! Gated on `OF_WORKERD_BIN`:
 //!   OF_WORKERD_BIN=<workerd> cargo test -p of-host \
@@ -244,7 +244,7 @@ async fn await_marker(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires OF_WORKERD_BIN"]
-async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
+async fn watch_compiled_swap_emits_marker_and_opens_real_storage() {
     init_logs();
     let bin = std::env::var("OF_WORKERD_BIN").expect("OF_WORKERD_BIN unset");
     assert!(Path::new(&bin).exists(), "OF_WORKERD_BIN missing: {bin}");
@@ -287,17 +287,30 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
         "final config must declare the marker"
     );
 
-    // Watched file = the live twin — written through the same
-    // atomic_write the supervisor uses.
-    let live_config = work_dir.join("config.live.capnp");
-    of_securefs::atomic_write(&live_config, twin_tcp.as_bytes(), 0o600).unwrap();
+    // Compile both configs before launch exactly like the supervisor's
+    // prewarm episode. The warm process starts on the encoded twin;
+    // the encoded final is already complete when the swap begins.
+    let files = of_host::prewarm::PrewarmFiles::new(&work_dir);
+    std::fs::write(&files.live_text, twin_tcp.as_bytes()).unwrap();
+    std::fs::write(&files.final_text, final_tcp.as_bytes()).unwrap();
+    of_host::prewarm::write_initial_trigger(&files).unwrap();
+    of_host::prewarm::compile_configs(
+        Path::new(&bin),
+        &files,
+        true,
+        None,
+        &BTreeMap::new(),
+        of_config::isolation::ProcessRlimits::INHERITED,
+    )
+    .await
+    .expect("twin and final configs compile");
 
     let mut worker_classes = BTreeMap::new();
     worker_classes.insert(WORKER_ID.to_string(), vec![CLASS_UKEY.to_string()]);
     let spec = of_host::spec::TenantLaunchSpec {
         tenant_id: "t1".into(),
         binary: PathBuf::from(&bin),
-        config_path: live_config.clone(),
+        config_path: files.live_binary.clone(),
         config_digest: "m13r2".into(),
         work_dir: work_dir.clone(),
         external_addrs: vec![],
@@ -317,7 +330,12 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
         waituntil_endpoint: ports
             .get("of-wu")
             .map(|p| WorkerEndpoint::Tcp(format!("127.0.0.1:{p}").parse().unwrap())),
-        extra_args: vec!["--experimental".into(), "--watch".into()],
+        extra_args: vec![
+            "--experimental".into(),
+            "--watch".into(),
+            "--binary".into(),
+            files.env_file_arg(),
+        ],
         relaunch: None,
         do_storage: Some(of_host::spec::DoStorageSpec {
             tenant_dir: tenant_dir.clone(),
@@ -359,11 +377,11 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
         real_class.display()
     );
 
-    // M4: same-dir tmp + rename over the watched file — the exact
-    // write form swap_finalize uses.
-    of_securefs::atomic_write(&live_config, final_tcp.as_bytes(), 0o600).unwrap();
+    // M4: install the already compiled final artifact and fire the
+    // trigger — the exact activation swap_finalize uses.
+    of_host::prewarm::activate_compiled_config(&files).unwrap();
 
-    // The marker lands iff --watch reloaded on the rename.
+    // The marker lands iff --watch reloaded on the trigger.
     assert!(
         await_marker(
             &mut lines,
@@ -371,7 +389,7 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
             Duration::from_secs(20)
         )
         .await,
-        "no of-switch listen after rename swap — --watch missed it"
+        "no of-switch listen after compiled swap — --watch missed it"
     );
     assert!(pid_alive(pid), "same process must survive the reload");
 
@@ -384,5 +402,5 @@ async fn watch_rename_swap_emits_marker_and_opens_real_storage() {
     .await;
 
     of_host::launch::terminate_child(&mut launched.child, pid, Duration::from_secs(2)).await;
-    eprintln!("M13R2-SWAP-OK rename-triggered reload, marker seen, storage split proven");
+    eprintln!("M13R2-SWAP-OK compiled-config reload, marker seen, storage split proven");
 }
