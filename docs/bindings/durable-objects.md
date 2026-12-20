@@ -355,7 +355,8 @@ connect-phase failures (the host never received the request, for example
 while the pod restarts).
 
 Cells report the `doPreDeployRestore` capability bit in the desired ACK when
-the relay is wired (`[[pods]]` loopback bases present); the control plane only
+the relay is wired (valid `[[pods]]` loopback bases, so the relay executor
+initialised; a missing or invalid pod map leaves the bit off); the control plane only
 dispatches these kinds onto cells that claim it. The confirmed-restore relay
 timeout is 90 seconds, which covers the host drive bounded by the placement
 stage timeout of default configurations (30s lease + 2×5s margin = 40s) with
