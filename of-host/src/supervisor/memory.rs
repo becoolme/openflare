@@ -89,14 +89,16 @@ impl Actor {
         // generation stays reduced across retries.
         let tenant = crate::exclusion::filtered_tenant(&rl.tenant, &self.excluded)
             .unwrap_or_else(|| rl.tenant.clone());
-        Some(asm.assemble(&tenant, rl.revision, gen).map(|mut s| {
-            if !self.excluded.is_empty() {
-                s.config_digest = desired.config_digest.clone();
-            }
-            // Only the converger sets this; the next restart needs it.
-            s.relaunch = desired.relaunch.clone();
-            Box::new(s)
-        }))
+        Some(
+            off_worker(|| asm.assemble(&tenant, rl.revision, gen)).map(|mut s| {
+                if !self.excluded.is_empty() {
+                    s.config_digest = desired.config_digest.clone();
+                }
+                // Only the converger sets this; the next restart needs it.
+                s.relaunch = desired.relaunch.clone();
+                Box::new(s)
+            }),
+        )
     }
 
     /// Prewarm `attempt`, first moving it to a fresh dir when its own was
@@ -125,5 +127,18 @@ impl Actor {
             let _ = std::fs::remove_dir_all(&fresh.work_dir);
         }
         started
+    }
+}
+
+/// Run blocking work from the actor without holding a runtime worker.
+/// An assemble re-reads and hashes every embedded module (tens of MB);
+/// done in place it stalled every task queued behind that worker,
+/// ingress included, for about a second on each limit restart.
+pub(super) fn off_worker<T>(work: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(work)
+        }
+        _ => work(),
     }
 }

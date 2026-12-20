@@ -6790,7 +6790,7 @@ impl Actor {
             return Err("every worker was excluded as a config-load failure".to_string());
         };
         let gen = self.deps.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
-        match asm.assemble(&tenant, rl.revision, gen) {
+        match memory::off_worker(|| asm.assemble(&tenant, rl.revision, gen)) {
             Ok(mut spec) => {
                 spec.relaunch = desired.relaunch.clone();
                 Ok(Box::new(spec))
