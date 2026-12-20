@@ -9,10 +9,14 @@
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::{reject_case_insensitive_duplicates, reject_host_path_binds, PolicyError};
+use super::{
+    mount_paths_overlap, normalize_mount_path, reject_case_insensitive_duplicates,
+    reject_host_path_binds, PolicyError,
+};
 
 /// Capabilities a standalone container may hold (everything else dropped).
 pub const STANDALONE_CAP_ADD: [&str; 7] = [
@@ -809,6 +813,8 @@ fn assert_mounts(
         .ok_or_else(|| reject("Mounts must be an array"))?;
     let mut seen_sources = BTreeSet::new();
     let mut seen_targets = BTreeSet::new();
+    let mut helper_target: Option<String> = None;
+    let mut ordinary_targets = Vec::new();
     for mount in mounts {
         let mount = object(Some(mount), "Mounts entry")?;
         only_keys(
@@ -826,10 +832,15 @@ fn assert_mounts(
             )));
         }
         let target = mount.get("Target").and_then(Value::as_str).unwrap_or("");
-        if !target.starts_with('/') || target == "/" {
+        let normalized = normalize_mount_path(target)
+            .ok_or_else(|| reject("mount target must be an absolute canonical path"))?;
+        if normalized.to_str() != Some(target) {
+            return Err(reject("mount target must be a canonical path"));
+        }
+        if normalized.as_path() == Path::new("/") {
             return Err(reject("mount target must be absolute and not /"));
         }
-        if !seen_targets.insert(target.to_string()) {
+        if !seen_targets.insert(normalized) {
             return Err(reject("mount targets must be unique"));
         }
         let digest_valid = exec_helper_digest.is_some_and(|digest| {
@@ -857,10 +868,23 @@ fn assert_mounts(
                     "the mediated exec helper mount must be its read-only digest volume at a valid unpredictable path",
                 ));
             }
+            helper_target = Some(target.to_string());
+        } else {
+            ordinary_targets.push(target.to_string());
         }
         if let Some(options) = mount.get("VolumeOptions") {
             let options = object(Some(options), "VolumeOptions")?;
             only_keys(options, &["NoCopy"], "VolumeOptions")?;
+        }
+    }
+    if let Some(helper_target) = helper_target {
+        if ordinary_targets
+            .iter()
+            .any(|target| mount_paths_overlap(target, &helper_target))
+        {
+            return Err(reject(
+                "tenant volume mount overlaps the mediated exec helper mount",
+            ));
         }
     }
     Ok(())
@@ -1069,6 +1093,26 @@ mod tests {
                 "Target": "/data",
             }));
         assert!(assert_standalone_create(&value, &expected).is_err());
+
+        for shadow in [
+            "/".to_string(),
+            format!("{helper_target}/"),
+            format!("{helper_target}/sub"),
+            format!("/data/../{helper_target}"),
+            "/data/".to_string(),
+        ] {
+            let (mut value, expected, _) = body_with_exec_helper();
+            value["HostConfig"]["Mounts"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|mount| mount["Source"] == "ofv-t1-vol-1")
+                .unwrap()["Target"] = json!(shadow);
+            assert!(
+                assert_standalone_create(&value, &expected).is_err(),
+                "accepted {shadow}"
+            );
+        }
     }
 
     #[test]
