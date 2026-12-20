@@ -330,7 +330,6 @@ pub fn restore_pre_deploy_snapshot(
         let mut alive = alive;
         freeze_notify();
         migrator.wait_writer_dead(&mut alive, t0 + migrator.stage_timeout)?;
-        crate::do_snapshot::clear_replay_pending(scope);
         if let Some(parent) = scope.class_dir.parent() {
             let replay_tmp = parent.join(format!(
                 "{}{}",
@@ -347,6 +346,9 @@ pub fn restore_pre_deploy_snapshot(
             Some(deadline),
         )
         .map_err(MigError::Snap)?;
+        // Only after the replaced dir is safely staged and placed do we
+        // drop any old replay-pending marker; a failed restore leaves the
+        // previous dir and its marker untouched for the rollback retry.
         crate::do_snapshot::clear_replay_pending(scope);
         migrator
             .placement

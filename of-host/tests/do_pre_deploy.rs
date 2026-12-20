@@ -556,6 +556,89 @@ async fn admin_routes_list_require_confirmation_and_restore_chosen_pin() {
     assert_eq!(read_value(&fx.db), "original");
 }
 
+#[tokio::test]
+async fn recent_snapshot_with_missing_manifest_is_not_reused() {
+    let fx = Fx::new("reuse-missing");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let recent = upload_snapshot(
+        &fx.store,
+        &fx.plc,
+        &fx.scope,
+        lease.epoch,
+        wall_ms(),
+        &fx.dir.path().join("snap-tmp"),
+        SnapKind::Periodic,
+        None,
+    )
+    .unwrap();
+    fx.store.delete(&recent.manifest_key).await.unwrap();
+    let ctx = fx.snap_ctx(false, 60_000, 60_000);
+    let plan = PreDeployClassPlan {
+        scope: fx.scope.clone(),
+        epoch: lease.epoch,
+        replaced_version: "v-old".into(),
+        version: "v-new".into(),
+    };
+    let results = run_pre_deploy_snapshots(
+        &ctx,
+        &[plan],
+        Instant::now() + Duration::from_secs(30),
+        &AtomicBool::new(false),
+    );
+    match &results[0].outcome {
+        PreDeployClassOutcome::Committed { snap } => {
+            assert!(snap.seq > recent.seq, "a fresh snapshot was copied");
+        }
+        other => panic!("missing manifest must not be reused: {other:?}"),
+    }
+    assert!(fx
+        .store
+        .get(
+            &fx.plc.record(&fx.scope).unwrap().unwrap().pre_deploy_pins[0]
+                .snapshot
+                .manifest_key
+        )
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn restore_precondition_refuses_reservation_for_another_operation() {
+    let fx = Fx::new("restore-reserved");
+    let lease = fx.plc.acquire(&fx.scope).unwrap();
+    let _snap = predeploy_upload(&fx, lease.epoch, 77, "v-old", "v-new", 3, 60_000).await;
+    fx.plc
+        .fence_for_migration(&fx.scope, lease.epoch, "other-op", 60_000)
+        .unwrap();
+    let mig = Migrator {
+        store: fx.store.clone(),
+        placement: fx.plc.clone(),
+        tmp_root: fx.dir.path().join("mig-tmp"),
+        stage_timeout: Duration::from_secs(5),
+        reserve_ms: 60_000,
+        poll: Duration::from_millis(5),
+    };
+    let err = restore_pre_deploy_snapshot(
+        &mig,
+        &fx.scope,
+        lease.epoch.0,
+        77,
+        "cell-test:restore",
+        || false,
+        || {},
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("reserved for another operation"),
+        "unexpected error: {err}"
+    );
+    // The other reservation is untouched.
+    let rec = fx.plc.record(&fx.scope).unwrap().unwrap();
+    assert_eq!(rec.reserved_for.as_deref(), Some("other-op"));
+    assert_eq!(read_value(&fx.db), "original");
+}
+
 /// Measurement acceptance for issue #1307. Ignored by default because it
 /// creates and copies a database of about 1 GB. Run with:
 /// `cargo test -p of-host --test do_pre_deploy measure_pre_deploy_snapshot_one_gb -- --ignored --nocapture`
