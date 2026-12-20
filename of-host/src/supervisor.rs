@@ -3737,16 +3737,18 @@ impl Actor {
                 // end-to-end instead of re-warming every attempt — and
                 // its spent gen dir is retired deterministically.
                 self.prewarm_burned = true;
-                self.retire_prewarm_dir(&ctx.work_dir);
                 if failure.reason == "prewarm-compile" {
                     // Compilation is only optimization prep; the serialized
-                    // launch never uses those artifacts, so do not charge
-                    // a switch failure and backoff first.
+                    // launch never uses those artifacts, so do not charge a
+                    // switch failure and backoff first. The fallback REUSES
+                    // this dir — scrub only the compile-only additions.
+                    crate::prewarm::scrub_compile_only_episode(&ctx.work_dir);
                     let attempt = ctx.attempt.clone();
                     let desired = ctx.desired.clone();
                     self.launch_after_preflight(attempt, &desired);
                     return;
                 }
+                self.retire_prewarm_dir(&ctx.work_dir);
                 // M1-r2: ONE failure path — the classic switch-failure
                 // handler owns attribution, the worker-exclusion step,
                 // the switch-fail streak/latch, and the active=None
@@ -4156,10 +4158,8 @@ impl Actor {
             let _ = std::fs::remove_dir_all(dir);
             return;
         }
-        let _ = std::fs::remove_dir_all(dir.join("prewarm-disks"));
+        crate::prewarm::scrub_compile_only_episode(dir);
         let _ = std::fs::remove_dir_all(dir.join("preflight-disks"));
-        let _ = std::fs::remove_file(dir.join("config.live.capnp"));
-        crate::prewarm::remove_compile_artifacts(dir);
         let _ = std::fs::remove_file(dir.join("config.preflight.capnp"));
         if let Ok(entries) = std::fs::read_dir(dir.join("sock")) {
             for e in entries.flatten() {
@@ -18788,23 +18788,27 @@ mod tests {
         assert_eq!(actor.runtime.stats.launch_fails.load(Ordering::Relaxed), 1);
     }
 
-    /// Compiler failure burns prewarm and falls back without a switch failure.
+    /// Compiler failure falls back without a switch failure, and the
+    /// fallback's own generation dir survives the episode scrub.
     #[tokio::test]
     async fn prewarm_compile_failure_falls_back_serialized() {
         let dir = tmpdir("prewarm-compile-fallback");
+        std::fs::write(dir.join("config.capnp"), "final").unwrap();
+        std::fs::write(dir.join("config.live.capnp"), "twin").unwrap();
         let mut actor = test_actor(SupervisorDeps::default());
         actor.prewarm = Some(prewarm_ctx(&dir, 8, None));
-        let failure = SpawnFailure {
-            reason: "prewarm-compile",
-            detail: None,
-        };
         actor.on_ev(Ev::PrewarmDone {
             seq: 8,
-            result: Err(failure),
+            result: Err(SpawnFailure {
+                reason: "prewarm-compile",
+                detail: None,
+            }),
         });
         assert!(actor.prewarm_burned);
         assert!(actor.pending.is_some(), "serialized fallback launched");
         assert!(actor.runtime.stats.launch_fails.load(Ordering::Relaxed) == 0);
+        assert!(dir.join("config.capnp").exists(), "fallback dir survives");
+        assert!(!dir.join("config.live.capnp").exists(), "episode scrubbed");
         if let Some(p) = actor.pending.take() {
             p.task.abort();
         }

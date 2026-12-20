@@ -121,9 +121,21 @@ pub fn activate_compiled_config(files: &PrewarmFiles) -> io::Result<()> {
     )
 }
 
+/// Scrub everything a compile-only episode added to a generation dir
+/// the serialized fallback then reuses: the twin scratch disks, the
+/// twin text and every compiled artifact. The assembled configs and
+/// preflight artifacts stay — the fallback needs them exactly like a
+/// prewarmless attempt. The whole dir must NOT be removed here: it is
+/// the fallback's own work dir.
+pub fn scrub_compile_only_episode(dir: &Path) {
+    let _ = std::fs::remove_dir_all(dir.join("prewarm-disks"));
+    let _ = std::fs::remove_file(dir.join(LIVE_TEXT_FILE));
+    remove_compile_artifacts(dir);
+}
+
 /// Remove compiled artifacts and any compiler temporary files left by an
 /// aborted prewarm episode. Missing files are expected and ignored.
-pub fn remove_compile_artifacts(dir: &Path) {
+fn remove_compile_artifacts(dir: &Path) {
     let _ = std::fs::remove_file(dir.join(LIVE_BINARY_FILE));
     let _ = std::fs::remove_file(dir.join(FINAL_BINARY_FILE));
     let _ = std::fs::remove_file(dir.join(RELOAD_TRIGGER_FILE));
