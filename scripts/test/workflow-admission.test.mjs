@@ -232,10 +232,15 @@ test('workflow admission bounds waking waiters and keeps creates admitted', asyn
   assert.equal(await c.state('w3'), 'queued')
   assert.equal(count('queued'), 2)
 
-  // Draining the slot reaches the fresh create queued behind the older row.
+  // Draining the slot reaches the fresh create queued behind the older row,
+  // and then the deferred waiter it already requeued.
   await c.release('w2')
   assert.equal(await c.state('fresh'), 'active')
   assert.equal(count('queued'), 1)
+  assert.equal(count('active'), 1)
+  await c.release('fresh')
+  assert.equal(await c.state('w3'), 'active')
+  assert.equal(count('queued'), 0)
   assert.equal(count('active'), 1)
 })
 
