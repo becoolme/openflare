@@ -32,6 +32,12 @@ fn forwarded_proto_trusts_canonicalized_dual_stack_peer() {
     assert!(!policy.peer_is_trusted(&ip("::ffff:192.0.2.1")));
     assert!(!ForwardedProto::FixedHttp.peer_is_trusted(&ip("::ffff:10.0.0.1")));
     assert!(!ForwardedProto::FixedHttps.peer_is_trusted(&ip("::ffff:10.0.0.1")));
+    // Native IPv6 peers still match IPv6 trusted ranges.
+    let v6 = ForwardedProto::TrustedHeader {
+        trusted: vec![cidr("2001:db8::/32")],
+    };
+    assert!(v6.peer_is_trusted(&ip("2001:db8::1")));
+    assert!(!v6.peer_is_trusted(&ip("::ffff:10.0.0.1")));
 }
 
 #[test]
@@ -60,6 +66,10 @@ fn geoip_lookup_treats_canonicalized_dual_stack_peer_as_trusted() {
         trusted,
         cloudflare: vec![cidr("104.16.0.0/13")],
     };
+    assert_eq!(
+        geoip_lookup_ip(&cf_policy, &mapped, &HeaderMap::new()),
+        None
+    );
     let mut cf_headers = xff("203.0.113.7, 104.16.1.2");
     cf_headers.insert(
         axum::http::HeaderName::from_static("cf-connecting-ip"),
