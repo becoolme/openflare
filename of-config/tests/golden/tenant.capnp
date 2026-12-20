@@ -289,7 +289,7 @@ const config :Workerd.Config = (
       compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
       limits = (cpuMs = 2000, memoryMb = 192, subRequests = 64),
       modules = [
-        (name = "facade/facade-mtls.js", esModule = embed "sys/73f725545bb64aa2a09ee2be926ed831defc7290d970e3a0e15119395cc1894a"),
+        (name = "facade/facade-mtls.js", esModule = embed "sys/4f0772da9291b2e6cabc23f83b4a0423c4f4cb8399296b98d174cbe7406c5b7a"),
         (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
         (name = "facade/egress/ip.js", esModule = embed "sys/6575c6e66245aebea369d5e97ae7ffc6783652044ed2adc2be462c9df3e7b97b"),
         (name = "facade/egress/policy.js", esModule = embed "sys/e6dc4ee5d55668354c4a180e570142fb0a0df195e6228baa038c4d7a96d72fef"),

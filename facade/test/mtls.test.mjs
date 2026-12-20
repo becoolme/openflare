@@ -91,6 +91,27 @@ test("input Request object contributes method, headers and body", async () => {
   assert.equal(new TextDecoder().decode(req.body), "abc");
 });
 
+test("init.headers replaces rather than merges input Request headers", async () => {
+  const { binding, requests } = mtls();
+  const source = new Request("https://api.example.com/", {
+    method: "PUT",
+    headers: {
+      authorization: "Bearer old",
+      "x-tenant": "1",
+      "content-type": "text/plain",
+    },
+    body: "abc",
+  });
+  await binding.fetch(source, { headers: { "x-init": "2" } });
+  const req = requests[0];
+  assert.equal(req.headers["x-init"], "2");
+  assert.equal(req.headers.authorization, undefined);
+  assert.equal(req.headers["x-tenant"], undefined);
+  assert.equal(req.headers["content-type"], undefined);
+  // The body still comes from the input Request when init does not carry one.
+  assert.equal(new TextDecoder().decode(req.body), "abc");
+});
+
 test("forgery headers never reach the provider", async () => {
   const { binding, requests } = mtls();
   await binding.fetch("https://api.example.com/", {

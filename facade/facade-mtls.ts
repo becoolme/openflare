@@ -191,13 +191,12 @@ export class MtlsCertificate extends WorkerEntrypoint {
     if (!isMethodToken(method) || FORBIDDEN_METHODS.has(method)) {
       throw bindingError("MTLS_METHOD_INVALID");
     }
-    const headers = new Headers(source?.headers);
-    if (init?.headers !== undefined) {
-      // init headers REPLACE the input's, per the fetch spec's request
-      // constructor merge semantics for the fields it carries.
-      const override = new Headers(init.headers as HeadersInit);
-      override.forEach((value, key) => headers.set(key, value));
-    }
+    // init headers REPLACE the input's, per the fetch spec's request
+    // constructor semantics for the fields it carries.
+    const headers =
+      init?.headers !== undefined
+        ? new Headers(init.headers as HeadersInit)
+        : new Headers(source?.headers);
     const body = init?.body !== undefined ? init.body : source?.body ?? null;
     if ((method === "GET" || method === "HEAD") && body !== null && body !== undefined) {
       throw bindingError("MTLS_BODY_NOT_ALLOWED");
