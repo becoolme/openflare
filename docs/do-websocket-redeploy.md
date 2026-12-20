@@ -11,10 +11,11 @@ it does not change production behavior.
 The current behavior is crude but correct: the client can observe the close,
 reconnect, and re-establish application state. A transparent migration has to
 preserve a live ordered byte stream, WebSocket frame and compression state,
+the in-memory pipe and coupling machinery behind `ctx.acceptWebSocket`,
 workerd's hibernation-manager state, event ordering, and single ownership of
 the object. The pinned open-source workerd has no export/import interface for
-that state. Its in-process hibernation works because the live `kj::WebSocket`
-object never leaves the process, not because the state is serializable.
+that state. Its in-process hibernation works because all of those live objects
+never leave the process, not because the state is serializable.
 
 The cost of a correct implementation is a multi-month runtime and host
 project with a large permanent compatibility surface. The cheapest options
@@ -48,7 +49,7 @@ by a Worker without Durable Objects, and outbound WebSockets remain outside
 the candidate set even if a future handover exists; their JavaScript or peer
 state is not migratable by the mechanisms discussed here.
 
-The ingress terminates the client connection, forwards the upgrade to the
+The ingress accepts the client connection, forwards the upgrade to the
 tenant workerd process, and then relays bytes without parsing WebSocket frames
 (`of-host/src/ingress.rs`, `pump_relay`). On a serialized Durable Object
 switch, upgraded sessions are force-closed with `1001` and do not count as
@@ -84,24 +85,33 @@ Relevant upstream facts:
 
 1. `WebSocket::HibernationPackage` in `src/workerd/api/web-socket.h` is an
    in-memory C++ struct. It contains the URL, subprotocol, extensions string,
-   serialized attachment, close state, half-open policy, and a forked promise
-   for a pump that was active at hibernation. It is not a wire format, and the
-   promise is not serializable.
+   serialized attachment, `closedOutgoingConnection` flag, half-open policy,
+   and a forked promise for a pump that was active at hibernation. It is not a
+   wire format, and the promise is not serializable.
 2. `LegacyHibernationManagerImpl` keeps the live `kj::WebSocket` in each
-   `HibernatableWebSocket`. This is the crucial object. It owns the connection
-   endpoint, read loop, frame parser state, close handshake state, and any
-   compression state. In-process hibernation only moves JavaScript object
-   properties into a package; it does not serialize or move the connection.
-3. `ActorContainer::save_manager()` and `finish_eviction()` in
+   `HibernatableWebSocket`. In the normal Durable Object path that endpoint is
+   usually the server end of an in-memory `kj::newWebSocketPipe()`, not the
+   kernel connection. `Response::send()` couples the client end of that pipe
+   to the network WebSocket endpoint for the incoming request with two pump
+   tasks. The pipe carries complete `kj::WebSocket::Message` values; frame
+   parsing, fragmentation, compression, and the network fd belong to the
+   separate network endpoint owned by those pump/proxy tasks.
+3. In-process hibernation preserves all of those process-local pieces at once:
+   the manager's pipe end, the other pipe end, the network endpoint, and the
+   coupling pumps. It captures per-socket API state in a package, but it does
+   not serialize or move the connection. There is no single fd that
+   represents the accepted Durable Object socket.
+4. `ActorContainer::save_manager()` and `finish_eviction()` in
    `src/workerd/server/server/actor.rs` retain the manager object in the same
    process and pass it to a replacement actor after idle eviction. That is why
    the existing real-workerd test passes. Process exit drops the container,
-   manager, sockets, and event-loop tasks together.
-4. `HibernatableWebSocketEventMessage` in
+   manager, pipes, network endpoint, sockets, and event-loop tasks together.
+5. `HibernatableWebSocketEventMessage` in
    `src/workerd/io/worker-interface.capnp` serializes one message, close, or
    error event for delivery. It does not serialize the socket, its attachment,
-   tags, negotiated extensions, parser state, or ownership.
-5. There are code-update building blocks: the `onHibernate` reason includes
+   tags, negotiated extensions, pipe or coupling state, parser state, or
+   ownership.
+6. There are code-update building blocks: the `onHibernate` reason includes
    `codeUpdated`; `Worker::Actor::HibernationManager` has
    `beginLoopbackHandoff()`, ownership identity, and holder-token methods; and
    `HibernatableWebSocketCustomEvent` can let a replacement actor adopt the
@@ -109,10 +119,10 @@ Relevant upstream facts:
    only building blocks. The production eviction path uses reason `inactive`;
    the loopback handoff entry point is exercised by tests, not wired into a
    stock server code-update lifecycle.
-6. `workerd --watch` is not a hot actor reload. `src/workerd/server/server/entry.rs`
+7. `workerd --watch` is not a hot actor reload. `src/workerd/server/server/entry.rs`
    tears down the server/factory and starts a fresh run when the config
    changes. It does not preserve actor or WebSocket state.
-7. Upstream's experimental cluster mode is evidence that even workerd's own
+8. Upstream's experimental cluster mode is evidence that even workerd's own
    object-migration machinery does not solve this: `src/workerd/server/workerd.capnp`
    says that WebSockets accepted by an object close as the object is handed
    off. Cluster handoff migrates storage leadership, not live WebSockets.
@@ -140,56 +150,73 @@ that the state is absent at the commit point.
   queued input event, and no unflushed storage write. These cannot be exported
   as arbitrary execution state. The object must reach a hibernated/quiescent
   state before migration, or its sockets must close.
-- Tracing context (`userSpanContext`) if exact observability continuity is
-  required.
 
-### Per-socket user-visible state
+### Per-socket API and manager state
 
-- Tags. In the pinned workerd, at most 10 distinct tags per connection, each
-  at most 256 characters.
+- Tags. In the pinned workerd, at most 10 distinct tags per connection. The
+  implementation rejects tags whose UTF-8 representation exceeds 256 bytes,
+  although its error text describes the limit as characters.
 - Serialized attachment bytes. The pinned implementation uses V8 value
   serializer version 15 and enforces `MAX_ATTACHMENT_SIZE = 16 KiB`. The bytes
   can be copied, but their application-level schema is not typechecked across
   versions.
 - URL and negotiated subprotocol strings.
-- Negotiated extensions string. This is not enough by itself: if
-  permessage-deflate was negotiated, the live compression state also matters.
+- Negotiated extensions string. This is not enough by itself: when the
+  compatibility settings enable WebSocket compression and permessage-deflate
+  was negotiated, the live compression state also matters.
 - Close state: whether the local end queued a Close frame, whether a close or
   error event was already dispatched, close code/reason/cleanliness, and the
   half-open policy.
 - Per-socket last auto-response timestamp.
 - Auto-response write serialization state. workerd uses a write barrier so an
   auto-response cannot interleave incorrectly with ordinary sends.
+- Per-socket tracing context (`userSpanContext`) if exact observability
+  continuity is required.
 
 ### Network and protocol state
 
-- The connection endpoint itself. For a Unix-domain or TCP socket, fd passing
-  can preserve kernel ordering and buffers only if userland parser state is
-  also accounted for.
-- WebSocket frame parser state: partial frames, fragmented messages, buffered
-  bytes already read from the kernel but not yet consumed, control frames
-  interleaved inside fragments, and close handshake state.
-- Compression state. `HibernationPackage` stores only the negotiated extension
-  string. If permessage-deflate uses context takeover, the deflate/inflate
-  dictionary and stream state are live zlib state, not a serialized property.
-  Reconstructing that state across processes is not supported by the current
-  workerd API and is not a portable zlib feature.
-- Outgoing queue state. Messages passed to `ws.send()` may be in workerd pump
-  tasks, in userland buffers, in the kernel, or already transmitted but not yet
-  processed by the client. A controlled migration does not need a client TCP
-  acknowledgement if the same logical connection truly survives, but it does
-  need to know that workerd no longer owns any unflushed userland bytes.
+- The in-memory pipe endpoints. In the normal Durable Object path the object
+  accepts one end of `kj::newWebSocketPipe()`. Each direction is process-local
+  message handoff state with blocked send/receive waiters, close and
+  disconnect state, byte counters, and pump registrations. Neither endpoint is
+  a kernel fd, so there is no single accepted-socket fd to pass.
+- The coupling state. Two pump tasks connect the pipe's client end to the
+  network endpoint for the incoming request. Messages can be inside either
+  pump, inside a pipe handoff, or inside the network endpoint. Detaching and
+  reattaching one end without preserving ordering in both directions would
+  reorder or drop messages.
+- The external network endpoint. This object owns the upstream fd, frame
+  parser, partial frames, fragmented messages, buffered bytes already read
+  from the kernel but not yet consumed, control frames interleaved inside
+  fragments, and close handshake state. fd passing can preserve kernel ordering
+  and buffers for this endpoint only if all of that userland state is also
+  accounted for.
+- Compression state on the external endpoint. `HibernationPackage` stores only
+  the extensions string seen by the API object. If permessage-deflate uses
+  context takeover, the deflate/inflate dictionary and stream state are live
+  zlib state, not a serialized property. Reconstructing that state across
+  processes is not supported by the current workerd API and is not a portable
+  zlib feature. If both directions negotiated no-context-takeover,
+  cross-message dictionary state need not move, but a fragmented message in
+  progress still has compressor/parser state. The plain `permessage-deflate`
+  offer normally used by clients does not disable context takeover.
+- Outgoing queue state. Messages passed to `ws.send()` may be in the pipe, in
+  workerd pump tasks, in network userland buffers, in the kernel, or already
+  transmitted but not yet processed by the client. A controlled migration does
+  not need a client TCP acknowledgement if the same logical connection truly
+  survives, but it does need to know that the old workerd no longer owns any
+  unflushed userland bytes.
 
 ### In-flight event state
 
 `LegacyHibernationManagerImpl::readLoop()` receives one complete message,
 builds a hibernatable event, and awaits its delivery before reading the next
-message. A socket can therefore have one message already read from the network
-but not yet delivered to `webSocketMessage`. Close and error events have the
-same problem. Migrating the fd without migrating such an event loses it;
-replaying it after delivery duplicates it. The migration state must include
-the event payload, type, event id, timeout, and delivery outcome, or the
-commit protocol must prove that no such event exists.
+message. A socket can therefore have one message already consumed from the
+network/pipe path but not yet delivered to `webSocketMessage`. Close and error
+events have the same problem. Migrating the fd without migrating such an event
+loses it; replaying it after delivery duplicates it. The migration state must
+include the event payload, type, event id, timeout, and delivery outcome, or
+the commit protocol must prove that no such event exists.
 
 ### Host state
 
@@ -212,11 +239,13 @@ boundary must be defined in terms of workerd events:
 1. Stop admitting new work for the candidate object.
 2. Wait, with a hard budget, for active handlers and input-gated events to
    finish. If the budget expires, close the socket with `1001`.
-3. Suspend each hibernation-manager read loop at a point after the previous
-   event completed and before the next frame is consumed. If a message was
-   already read but not delivered, either transfer it as an explicit event or
-   close the socket. If the read loop has consumed part of a frame or message,
-   close the socket unless the parser state can be exported exactly.
+3. Suspend the network-to-pipe pump before it consumes the next wire frame,
+   and suspend each hibernation-manager read loop after the previous event
+   completed and before it consumes the next complete pipe message. If a
+   complete message was already read but not delivered, either transfer it as
+   an explicit event or close the socket. If the network endpoint has consumed
+   part of a frame or fragmented message, close the socket unless that parser
+   state can be exported exactly.
 4. Run the object's hibernation path. `onHibernate` may flush application
    state, but it must finish inside the same bounded switch budget.
 5. Flush storage and the output gate. Then drain queued WebSocket sends and
@@ -231,15 +260,17 @@ boundary must be defined in terms of workerd events:
 
 This is a distributed-systems commit even when both processes are on one host.
 The fd is only one input. The difficult part is proving that no userland byte,
-frame, event, or write exists outside the checkpoint.
+frame, pipe message, event, or write exists outside the checkpoint.
 
 Large messages make host-side buffering an unacceptable substitute. The
 ordinary workerd WebSocket path allows received messages up to 32 MiB (with a
-larger local-development compatibility option). Buffering even one such
-message per socket for 256 tenant sessions would be gigabytes per tenant. A
-host design must primarily use TCP backpressure and must close sockets caught
-in the middle of a large fragmented message; it cannot promise migration for
-every active socket.
+larger local-development compatibility option). The pinned capnproto
+dependency also defaults `kj::WebSocket::receive()` to 32 MiB, which is the
+call the hibernation manager uses. Buffering even one such message per socket
+for 256 tenant sessions would be gigabytes per tenant. A host design must
+primarily use TCP backpressure and must close sockets caught in the middle of
+a large fragmented message; it cannot promise migration for every active
+socket.
 
 ## 3. Who should own the client connection?
 
@@ -250,26 +281,31 @@ least logically, and hands a representation to the new generation.
 
 **Advantages**
 
-- The host already owns the client TCP/TLS endpoint, so the client-visible
-  connection can survive process replacement.
+- The host already owns the client-side HTTP connection endpoint, so the
+  client-visible connection can survive process replacement.
 - The host can control frame boundaries, apply byte accounting, enforce idle
   and maximum-duration deadlines, and answer protocol ping/pong while the
   backend is paused.
 - No kernel fd has to move if the downstream protocol is message-oriented.
+  workerd's own `kj::WebSocket` pipe abstraction is already message-oriented,
+  so a custom in-workerd transport over such a channel is architecturally
+  compatible in principle.
 
 **Problems**
 
 - Parsing is not enough. The host still cannot know when workerd delivered or
   processed a message. This option only works if the downstream path becomes
-  an explicitly acknowledged message channel, not a replayed WebSocket byte
-  stream.
+  an ordered, flow-controlled, explicitly acknowledged message channel, not a
+  replayed WebSocket byte stream.
 - The host must implement fragmentation, control-frame interleaving, close
   handshakes, protocol errors, and permessage-deflate. Compression is stateful
   and endpoint-specific. Passing `Sec-WebSocket-Extensions` through is no
   longer correct once the host terminates the stream.
 - Terminating compression adds memory and CPU per connection. Refusing
   extensions is simpler but changes handshake behavior and can materially
-  increase bandwidth for existing applications.
+  increase bandwidth for existing applications. Memory moved into the host
+  must still be attributed to tenant quotas; otherwise compression state and
+  frame buffers become a way to spend memory outside the tenant process limit.
 - A full inbound message can be tens of MiB. The host cannot safely buffer
   unbounded messages during a switch; it must rely on backpressure and close
   sockets caught mid-message.
@@ -285,7 +321,8 @@ patch.
 ### Option B: workerd hands over sockets and hibernation state, for example by fd passing
 
 The host keeps both ends of its tunnel. The old workerd process passes the
-workerd-side endpoint and a hibernation checkpoint to the new workerd process.
+external upstream fd, a hibernation checkpoint, and enough coupling state for
+the new workerd process to reconstruct the pipe-to-network path.
 
 **Advantages**
 
@@ -298,11 +335,16 @@ workerd-side endpoint and a hibernation checkpoint to the new workerd process.
 
 **Problems**
 
-- workerd does not expose the underlying fd or a constructor that adopts one
-  as an already-upgraded hibernatable server WebSocket.
+- The accepted server end is normally an in-memory pipe end, not the network
+  fd. fd passing therefore cannot move the object-facing endpoint at all. The
+  design must transfer or recreate the pipe, both coupling pumps, and the
+  network endpoint as one ordered system.
+- workerd does not expose the underlying network fd or a constructor that
+  adopts one as an already-upgraded server WebSocket, much less an API that
+  reattaches it to a migrated in-memory pipe.
 - fd passing does not transfer bytes already read into userland, partial frame
-  parser state, fragmented-message state, or zlib compression state. Those are
-  the hard parts, not the fd.
+  parser state, fragmented-message state, pipe handoff state, or zlib compression
+  state. Those are the hard parts, not the fd.
 - The hibernation manager's write barriers, pending events, read-loop tasks,
   and loopback ownership are process-local objects. A wire format and a
   two-phase ownership protocol must be designed.
@@ -314,10 +356,13 @@ workerd-side endpoint and a hibernation checkpoint to the new workerd process.
   often (`web-socket`, the hibernation manager, actor lifecycle, and server
   actor machinery).
 
-**Verdict:** the smallest transparent option in steady-state overhead, but a
-high-risk workerd fork project. A prototype is only meaningful after patching
-workerd enough to expose checkpoint state; at that point much of the risky
-work has already been done. Do not choose this as the first implementation.
+**Verdict:** the lowest steady-state overhead of the transparent cross-process
+options, but not a small implementation and not viable as literally stated:
+there is no accepted-object fd to pass. It is a high-risk workerd fork project
+that first has to redesign the pipe/coupling topology. A prototype is only
+meaningful after patching workerd enough to expose checkpoint state; at that
+point much of the risky work has already been done. Do not choose this as the
+first implementation.
 
 ### Option C: the JavaScript facade implements the hibernation API over a host channel, with no workerd patch
 
@@ -407,8 +452,9 @@ replacement actor adopt the same hibernation manager.
 
 **Advantages**
 
-- The live `kj::WebSocket` never crosses a process boundary, so frame parser
-  and compression state do not need serialization.
+- The live pipe endpoints, network endpoint, coupling pumps, frame parser,
+  and compression state never cross a process boundary, so none of them need
+  serialization.
 - This is the model implied by upstream's ownership tokens, loopback handoff,
   manager adoption checks, and `codeUpdated` hibernation reason.
 - It most closely matches the Cloudflare deployment semantics described in
@@ -509,12 +555,24 @@ per tenant by default. These limits must not reset when a logical session
 migrates. In particular the 4 hour maximum remains measured from the original
 handshake, not from the handover.
 
+Under the recommended no-handover behavior, the answer for existing sockets is
+simple: no client messages are accepted during the switch because every socket
+closes when the switch starts. New WebSocket handshakes are ordinary held HTTP
+requests, bounded per tenant by `ingress.switchHoldMaxReqs` (256 by default),
+the initial `ingress.switchHoldMs` wait, and the `ingress.switchHoldMaxMs`
+ceiling (30 seconds by default). The 32 MiB `ingress.switchHoldMaxBytes` body
+budget is not a WebSocket-message budget; upgrade handshakes do not carry the
+message stream. There is no additional hidden WebSocket message buffer.
+
 A future handover design should use these rules:
 
 - **Inbound bytes:** use TCP backpressure as the primary bound. Do not buffer
   unbounded messages in the host. Account every byte or frame that is read,
-  with hard per-socket and per-tenant caps. Any socket that exceeds a cap or
-  is caught mid-message at the handoff deadline closes with `1001`.
+  with hard per-socket and per-tenant caps. A future design should start no
+  higher than the existing 32 MiB per-tenant switch-hold aggregate unless
+  measurements justify otherwise; one maximum-size message can consume most or
+  all of that budget. Any socket that exceeds a cap or is caught mid-message
+  at the handoff deadline closes with `1001`.
 - **Messages:** preserve workerd's message-size enforcement. A handover must
   not create a second, larger effective limit by buffering fragments outside
   workerd.
@@ -548,7 +606,7 @@ with the codebase.
 | Work item | Rough size | Rough effort | Carry cost |
 | --- | ---: | ---: | --- |
 | Close-spread / reconnect mitigation measurement and implementation | 300-800 lines plus tests | 1-3 person-weeks | None in workerd |
-| workerd fd-passing handover | 3k-6k lines in workerd plus 1.5k-3k in of-host | 12-24 person-weeks after a successful feasibility spike | High; touches active upstream actor/WebSocket code |
+| workerd fd-passing handover | 3k-6k lines in workerd plus 1.5k-3k in of-host if compressed or partial-frame sockets fail closed; exact compressed migration is a further unknown | 12-24 person-weeks after a successful feasibility spike | High; touches active upstream actor/WebSocket code |
 | Host-terminated WebSocket plus acknowledged downstream channel | 6k-10k lines in of-host plus runtime integration and conformance tests | 16-30 person-weeks | Medium in workerd, high permanent data-plane surface |
 | JavaScript facade implementation without workerd patch | 8k-15k lines across host, generated facade, protocol, and tests | 16-32 person-weeks | No fork patch, but very high compatibility maintenance |
 | In-process multi-version code-update handover | 3k-6k in workerd plus 4k-8k in of-host lifecycle/routing/accounting | 20-40 person-weeks | High initially, potentially lower if aligned with upstream direction |
@@ -570,6 +628,32 @@ The steady-state cost differs sharply by design:
 - the facade adds the same host cost plus JavaScript object mediation and a
   larger conformance burden.
 
+These memory and latency figures are order-of-magnitude estimates, not
+benchmarks:
+
+- A cross-process snapshot is dominated by user-visible metadata. Tags can add
+  up to about 2.5 KiB per socket and the attachment up to 16 KiB, so roughly
+  19 KiB per socket before event payloads and framing. At the default 256
+  tenant sessions that is about 4.7 MiB of transient migration data per
+  tenant. fd passing adds no per-frame forwarding cost after commit.
+- A host-terminated uncompressed connection needs parser/control state and
+  read/write buffers on the order of single-digit to low tens of KiB per
+  socket, depending on implementation. With permessage-deflate context
+  takeover, zlib state is much larger: at the default maximum window and
+  memory level, the deflate side alone is on the order of 256 KiB and the
+  inflate side adds further state and window memory. Use several hundred KiB
+  per compressed socket as the conservative upper-end planning figure; 300 KiB
+  is a useful round number. At 256 compressed sessions that is roughly 75 MiB
+  of compression state per tenant before frame buffers. Compression memory
+  moves out of workerd when the host becomes the compression endpoint, but the
+  host then carries it for every compressed connection, even when no deploy is
+  happening. Parsing, copying and reframing adds CPU work and plausibly small
+  tens of microseconds per frame on a modern host, but that must be measured.
+- The facade pays the host cost and then adds another IPC/queue hop plus
+  JavaScript object mediation. Its added latency is plausibly tens to hundreds
+  of microseconds per message on a same-host channel, again workload-dependent
+  and in need of measurement.
+
 That steady-state tax is one reason transparent migration is poor value for a
 redeploy-time optimization.
 
@@ -578,15 +662,19 @@ redeploy-time optimization.
 A meaningful prototype of the unresolved question is not possible at
 throwaway cost with the pinned workerd.
 
-The only experiment possible with unpatched workerd is the negative one:
-connect to generation A, kill or replace the process, and observe that the
-upstream connection dies. Re-creating a fresh upstream handshake to generation
-B is the already removed transparent tunnel; measuring it again would only
-re-prove known loss and would not test a candidate solution. The actual
-unknowns are inside workerd: how to stop a read loop before it consumes a
-partial frame, how to export buffered parser/compression state, how to drain
-or transfer pending events and writes, and how to fence ownership. There is
-no API surface on which a small external harness can exercise those steps.
+The only cross-process experiment possible with unpatched workerd is the
+negative one: connect to generation A, kill or replace the process, and
+observe that the upstream connection dies. Re-creating a fresh upstream
+handshake to generation B is the already removed transparent tunnel; measuring
+it again would only re-prove known loss and would not test a candidate
+solution. An in-process loopback prototype is possible, but it would only
+reproduce the eviction/adoption mechanism already covered by workerd tests and
+`of-host/tests/do_native_ws_hibernation.rs`; it would not answer the process
+boundary. The actual unknowns are inside workerd: how to stop the network pump
+before it consumes a partial frame, how to export pipe handoff state and buffered
+parser/compression state, how to drain or transfer coupling pumps, pending
+events and writes, and how to fence ownership. There is no API surface on
+which a small external harness can exercise those steps.
 
 A prototype that answers those questions would first require a substantial
 workerd patch or a host-terminated protocol implementation. At that point it
