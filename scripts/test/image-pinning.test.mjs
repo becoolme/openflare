@@ -163,7 +163,7 @@ function exactArgName(reference) {
   return match ? match[1] : null;
 }
 
-test("production dockerfile base image defaults are digest-pinned", () => {
+test("production dockerfile base images are digest-pinned and use one rust toolchain tag", () => {
   const directory = join(root, "deploy", "docker");
   const files = collectDockerfiles(directory);
   assert.ok(
