@@ -49,7 +49,8 @@ with `of.toml` is rejected because that format has no environment blocks.
 `of` evaluates the `cf` CLI's programmatic config through Cloudflare's
 own loader instead of shipping an evaluator:
 
-1. `scripts/load-cloudflare-config.mjs` imports `@cloudflare/config`,
+1. The embedded copy of `scripts/load-cloudflare-config.mjs` resolves and
+   imports `@cloudflare/config` from the config file's directory upward,
    calls `registerConfigHooks()` and `loadAndParseConfig(path, { mode,
    isPreview })`, then `convertToWranglerConfig(result.data)` and prints
    `{raw, dependencies}` as JSON.
@@ -68,13 +69,17 @@ above. A lower-precedence file next to it is not read or evaluated.
   (Node >= 22.15) and, for a `.ts` config, Node's built-in TypeScript
   type stripping (Node >= 22.18; this repo pins Node 24).
 - **`@cloudflare/config` must be resolvable from the config file**, i.e.
-  installed in the project, exactly like the `cf` CLI expects. The repo
-  root carries it as a devDependency for tests and local use; standalone
-  installs must ship `node_modules` next to the project or the loader
-  fails with `OF_CONFIG_LOADER_FAILED`.
-- The helper script itself is resolved from `OF_CF_CONFIG_LOADER`, then
-  a `scripts/load-cloudflare-config.mjs` found by walking up from the
-  `of` executable (repo `target/<profile>/of` → repo root).
+  installed in the project or one of its parent directories, exactly like
+  the `cf` CLI expects. The repo root carries it as a devDependency for
+  tests and local examples. `of` does not embed `@cloudflare/config`
+  itself, so a project missing that dependency fails with
+  `OF_CONFIG_LOADER_FAILED`.
+- `of` binaries embed the exact `scripts/load-cloudflare-config.mjs` they
+  were built from and materialize it to a private, content-addressed cache
+  file at run time. A fresh single-file install and `of upgrade` therefore
+  need neither a source checkout nor a separately installed companion
+  script, and an upgrade cannot reuse an older loader by accident.
+  `OF_CF_CONFIG_LOADER` remains as an explicit development override.
 
 ### `--env` is the eval `mode`
 
@@ -197,7 +202,7 @@ test matrix: [config-sandbox-spike.md](config-sandbox-spike.md).
 | thrown import / missing `@cloudflare/config` / unsupported Node (exit 3) | `OF_CONFIG_LOADER_FAILED` |
 | helper exceeded the deadline | `OF_CONFIG_LOADER_TIMEOUT` |
 | helper printed invalid JSON or no `raw` object | `OF_CONFIG_LOADER_FAILED` |
-| helper script or `OF_CF_CONFIG_LOADER` target missing | `OF_CONFIG_LOADER_FAILED` |
+| `OF_CF_CONFIG_LOADER` target missing or embedded helper cannot be materialized | `OF_CONFIG_LOADER_FAILED` |
 | sandbox bundle/startup/evaluation/payload failure | `OF_CONFIG_LOADER_FAILED` (message carries the phase) |
 | sandbox evaluation exceeded `OF_CF_CONFIG_SANDBOX_TIMEOUT_MS` | `OF_CONFIG_LOADER_TIMEOUT` |
 | sandbox missing workerd (`--config-sandbox=worker`) | `OF_CONFIG_LOADER_FAILED` (install workerd or use `node`) |
@@ -507,6 +512,10 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 
 ## Changelog
 
+- 2026-12-19: the `cloudflare.config.ts` / `.js` helper is embedded in
+  `of`, content-addressed by exact bytes, and resolves `@cloudflare/config`
+  upward from the project config. Fresh installs and upgrades no longer
+  depend on a checkout or companion script.
 - 2026-12-17: split migration classification into CLI build effects,
   normalized runtime settings, accepted-but-unapplied hints, and
   unsupported fields. Documented that `[build] command` can execute

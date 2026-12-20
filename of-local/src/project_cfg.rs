@@ -9,10 +9,11 @@
 //!   * `of.toml` (the legacy native standalone manifest) is still read,
 //!     but only when no Wrangler/Cloudflare config is present;
 //!   * `cloudflare.config.ts` / `.js` (the `cf` CLI programmatic format) are
-//!     evaluated by Cloudflare's official `@cloudflare/config` loader in a
-//!     restricted Node child process (`scripts/load-cloudflare-config.mjs`),
-//!     converted to the wrangler shape, then normalized by the exact same
-//!     path as a wrangler file — no second mapping table;
+//!     evaluated by Cloudflare's official `@cloudflare/config` loader through
+//!     an embedded copy of `scripts/load-cloudflare-config.mjs` in a
+//!     restricted Node child process, converted to the wrangler shape, then
+//!     normalized by the exact same path as a wrangler file — no second
+//!     mapping table;
 //!   * `wrangler.config.ts` / `.js` (Wrangler's own programmatic format) are
 //!     evaluated by an embedded copy of `scripts/load-wrangler-config.mjs`
 //!     in the same restricted Node child process (or in the workerd worker
@@ -171,10 +172,11 @@ pub fn missing_config_message(dir: &Path, cmd: Option<&str>) -> String {
     m
 }
 /// Node helper that evaluates a `cloudflare.config.*` through the official
-/// loader and prints `{raw, dependencies}`. Resolved next to the `of`
-/// executable (repo `target/<profile>/of` → repo root) or overridden with
-/// `OF_CF_CONFIG_LOADER`.
-const CF_CONFIG_LOADER_SCRIPT: &str = "scripts/load-cloudflare-config.mjs";
+/// loader and prints `{raw, dependencies}`. The exact source file is embedded
+/// at compile time, so an installed or upgraded binary always carries the
+/// matching loader. Development can still point `OF_CF_CONFIG_LOADER` at
+/// another file explicitly.
+const CF_CONFIG_LOADER_EMBEDDED: &[u8] = include_bytes!("../../scripts/load-cloudflare-config.mjs");
 const CF_CONFIG_LOADER_ENV: &str = "OF_CF_CONFIG_LOADER";
 const CF_NODE_ENV: &str = "OF_NODE_BIN";
 /// Test/ops knob for the child-process deadline (bounded; default 60 s).
@@ -677,42 +679,53 @@ pub fn is_config_basename(name: &str) -> bool {
 // network access. A real sandbox is tracked as follow-up work; nothing
 // here claims otherwise.
 
-/// Resolve the loader script: `OF_CF_CONFIG_LOADER` override, then a
-/// `scripts/` directory found by walking up from the `of` executable
-/// (repo `target/<profile>/of` → repo root), then the crate's own repo
-/// root (works when the loader is driven from tests).
-fn cf_config_loader_script() -> Result<PathBuf, ProjectConfigError> {
-    if let Ok(v) = std::env::var(CF_CONFIG_LOADER_ENV) {
+/// Resolve an embedded Node config loader. Its explicit override wins;
+/// otherwise materialize the byte-exact embedded copy into the per-user
+/// content-addressed cache. The cache is verified before every use, so a
+/// standalone install never depends on a source checkout or companion file.
+fn embedded_config_loader_script(
+    override_env: &'static str,
+    embedded: &'static [u8],
+    cache_name: &str,
+    description: &str,
+) -> Result<PathBuf, ProjectConfigError> {
+    if let Ok(v) = std::env::var(override_env) {
         let p = PathBuf::from(v);
         if p.is_file() {
-            return Ok(p);
+            // The child runs with the worker project as its cwd, so resolve
+            // a relative override against the parent's cwd now. Do not
+            // canonicalize away symlinks: an override is the exact file the
+            // developer selected.
+            return std::path::absolute(&p).map_err(|e| {
+                invalid_code(
+                    "OF_CONFIG_LOADER_FAILED",
+                    "configLoader",
+                    &format!("cannot make {override_env} absolute: {e}"),
+                )
+            });
         }
         return Err(invalid_code(
             "OF_CONFIG_LOADER_FAILED",
             "configLoader",
-            &format!("{} does not point at a file", CF_CONFIG_LOADER_ENV),
+            &format!("{override_env} does not point at a file"),
         ));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        for anc in exe.ancestors() {
-            let cand = anc.join(CF_CONFIG_LOADER_SCRIPT);
-            if cand.is_file() {
-                return Ok(cand);
-            }
-        }
-    }
-    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
-    let cand = repo.join(CF_CONFIG_LOADER_SCRIPT);
-    if cand.is_file() {
-        return Ok(cand);
-    }
-    Err(invalid_code(
-        "OF_CONFIG_LOADER_FAILED",
-        "configLoader",
-        &format!(
-            "cannot find {CF_CONFIG_LOADER_SCRIPT} next to the of executable — install it or set {CF_CONFIG_LOADER_ENV}"
-        ),
-    ))
+    crate::embedded_resource::materialize(cache_name, embedded, 0o600, "mjs").map_err(|e| {
+        invalid_code(
+            "OF_CONFIG_LOADER_FAILED",
+            "configLoader",
+            &format!("cannot materialize the embedded {description}: {e}"),
+        )
+    })
+}
+
+fn cf_config_loader_script() -> Result<PathBuf, ProjectConfigError> {
+    embedded_config_loader_script(
+        CF_CONFIG_LOADER_ENV,
+        CF_CONFIG_LOADER_EMBEDDED,
+        "of-cloudflare-config-loader",
+        "cloudflare config loader",
+    )
 }
 
 /// Node binary: `OF_NODE_BIN` override (must be a file), else `node` from
@@ -1147,7 +1160,13 @@ fn run_cf_config_loader(
     warn_node_config_evaluation(config_file);
 
     let mut cmd = std::process::Command::new(&node);
-    cmd.arg(&script).arg(&config_path);
+    // The embedded helper lives in a cache directory, so a bare import there
+    // could never see the project's node_modules. This flag enables the
+    // parentURL argument the helper uses to resolve @cloudflare/config as
+    // though the config file itself had imported it.
+    cmd.arg("--experimental-import-meta-resolve")
+        .arg(&script)
+        .arg(&config_path);
     if let Some(name) = env_name {
         cmd.arg("--mode").arg(name);
     }
@@ -1455,40 +1474,12 @@ fn load_cf_project_config_inner(
 }
 
 fn wrangler_config_loader_script() -> Result<PathBuf, ProjectConfigError> {
-    if let Ok(v) = std::env::var(WRANGLER_CONFIG_LOADER_ENV) {
-        let p = PathBuf::from(v);
-        if p.is_file() {
-            // The child runs with the worker project as its cwd, so resolve
-            // a relative override against the parent's cwd now. Do not
-            // canonicalize away symlinks: an override is the exact file the
-            // developer selected.
-            return std::path::absolute(&p).map_err(|e| {
-                invalid_code(
-                    "OF_CONFIG_LOADER_FAILED",
-                    "configLoader",
-                    &format!("cannot make {WRANGLER_CONFIG_LOADER_ENV} absolute: {e}"),
-                )
-            });
-        }
-        return Err(invalid_code(
-            "OF_CONFIG_LOADER_FAILED",
-            "configLoader",
-            &format!("{WRANGLER_CONFIG_LOADER_ENV} does not point at a file"),
-        ));
-    }
-    crate::embedded_resource::materialize(
-        "of-wrangler-config-loader",
+    embedded_config_loader_script(
+        WRANGLER_CONFIG_LOADER_ENV,
         WRANGLER_CONFIG_LOADER_EMBEDDED,
-        0o600,
-        "mjs",
+        "of-wrangler-config-loader",
+        "wrangler config loader",
     )
-    .map_err(|e| {
-        invalid_code(
-            "OF_CONFIG_LOADER_FAILED",
-            "configLoader",
-            &format!("cannot materialize the embedded wrangler config loader: {e}"),
-        )
-    })
 }
 
 /// Evaluate a `wrangler.config.ts`/`.js` in the selected sandbox and
@@ -6129,6 +6120,46 @@ console.log("after the payload");
     }
 
     #[test]
+    fn cf_loader_is_embedded_and_materialized_exactly() {
+        let _lock = cf_env_lock();
+        let _override = EnvVarGuard::remove(CF_CONFIG_LOADER_ENV);
+        let path = cf_config_loader_script().unwrap();
+        assert_eq!(
+            fs::read(&path).unwrap(),
+            CF_CONFIG_LOADER_EMBEDDED,
+            "the cache must contain the byte-exact embedded loader"
+        );
+        assert!(
+            path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                n.starts_with("of-cloudflare-config-loader-") && n.ends_with(".mjs")
+            }),
+            "unexpected embedded loader path: {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+    }
+
+    #[test]
+    fn cf_loader_override_still_wins() {
+        let _lock = cf_env_lock();
+        let dir = tempfile::tempdir().unwrap();
+        let stub = dir.path().join("override-loader.mjs");
+        fs::write(&stub, "// test override\n").unwrap();
+        let _override = EnvVarGuard::set(CF_CONFIG_LOADER_ENV, stub.to_str().unwrap());
+        assert_eq!(
+            cf_config_loader_script().unwrap(),
+            std::path::absolute(&stub).unwrap()
+        );
+    }
+
+    #[test]
     fn cf_config_loader_script_missing_fails_closed() {
         if !require_node("cf_config_loader_script_missing_fails_closed") {
             return;
@@ -6400,6 +6431,12 @@ console.log("after the payload");
         let _loader = EnvVarGuard::set(WRANGLER_CONFIG_LOADER_ENV, stub);
         assert_eq!(
             wrangler_config_loader_script().unwrap(),
+            std::path::absolute(stub).unwrap()
+        );
+
+        let _cf_loader = EnvVarGuard::set(CF_CONFIG_LOADER_ENV, stub);
+        assert_eq!(
+            cf_config_loader_script().unwrap(),
             std::path::absolute(stub).unwrap()
         );
 
