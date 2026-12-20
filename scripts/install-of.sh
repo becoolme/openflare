@@ -92,7 +92,9 @@ fi
 
 asset="of-$platform"
 base=${OF_RELEASE_BASE:-https://github.com/$repo/releases/download/$tag}
-curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$base/$asset" -o "$tmp/$asset" || fail "download failed: $base/$asset"
+# The binary is tens of MB: abort a stalled transfer (under 1 KB/s for 60 s)
+# quickly, but let a slow link that still makes progress finish.
+curl -fsSL --retry 3 --connect-timeout 10 --speed-limit 1024 --speed-time 60 --max-time 1800 "$base/$asset" -o "$tmp/$asset" || fail "download failed: $base/$asset"
 curl -fsSL --retry 3 --connect-timeout 10 --max-time 120 "$base/$asset.sha256" -o "$tmp/$asset.sha256" || fail "checksum download failed: $base/$asset.sha256"
 
 expected=$(awk 'NF { print tolower($1); exit }' "$tmp/$asset.sha256")

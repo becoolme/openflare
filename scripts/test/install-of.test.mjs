@@ -185,6 +185,13 @@ test('installer bounds every curl transfer', () => {
   assert.ok(calls.length > 0, 'installer has no curl transfer calls')
   for (const call of calls) {
     assert.match(call, /--connect-timeout 10(?:\s|$)/)
-    assert.match(call, /--max-time 120(?:\s|$)/)
+    const maxTime = Number(call.match(/--max-time (\d+)(?:\s|$)/)?.[1])
+    if (call.includes('-o "$tmp/$asset" ')) {
+      // A slow but moving download of the binary must not hit a short cap.
+      assert.match(call, /--speed-limit 1024 --speed-time 60(?:\s|$)/)
+      assert.equal(maxTime, 1800)
+    } else {
+      assert.equal(maxTime, 120)
+    }
   }
 })
