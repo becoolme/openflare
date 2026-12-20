@@ -1847,20 +1847,14 @@ enum Ev {
     },
     Exited {
         id: u64,
+        /// The process ended with status 0.
+        success: bool,
     },
     /// PT1-r2: heartbeat probe completed off-actor. `seq` disambiguates
     /// a late result from a re-issued probe for the same generation.
-    ProbeResult {
-        gen: u64,
-        seq: u64,
-        ok: bool,
-    },
+    ProbeResult { gen: u64, seq: u64, ok: bool },
     /// DO failover stage 4a: private-socket liveness probe landed.
-    LiveProbeResult {
-        gen: u64,
-        seq: u64,
-        ok: bool,
-    },
+    LiveProbeResult { gen: u64, seq: u64, ok: bool },
     /// MIG-12: an aggregate waitUntil probe landed off-actor. `seq`
     /// binds the result to the in-flight `wu_probe` slot — a stale
     /// seq (probe re-issued, or the generation already reaped) is
@@ -2187,6 +2181,7 @@ pub fn spawn_supervisor(
         held_departing: Vec::new(),
         carried_leases: Vec::new(),
         carried_lost: Default::default(),
+        carried_clean: Default::default(),
         do_pipeline: params.do_pipeline,
         do_snap_due: std::collections::BTreeMap::new(),
         do_snap_ok_at: std::collections::BTreeMap::new(),
@@ -2480,6 +2475,9 @@ struct Actor {
     /// pipeline sees `Carry::Lost` and takes the acquire-failure
     /// path.
     carried_lost: std::collections::BTreeSet<(String, String)>,
+    /// #1298: `(worker, class_key)` whose carried lease comes from a
+    /// generation that exited cleanly (`Carry::LeaseClean`).
+    carried_clean: std::collections::BTreeSet<(String, String)>,
     /// MIG-17: bounded per-class placement pipeline tuning, from
     /// `SupervisorParams::do_pipeline`.
     do_pipeline: crate::do_switch_pipeline::PipeCfg,
@@ -3432,7 +3430,7 @@ impl Actor {
     fn on_ev(&mut self, ev: Ev) {
         match ev {
             Ev::Launched { seq, result } => self.on_launched(seq, result),
-            Ev::Exited { id } => self.on_exited(id),
+            Ev::Exited { id, success } => self.on_exited(id, success),
             Ev::ProbeResult { gen, seq, ok } => self.on_probe_result(gen, seq, ok),
             Ev::LiveProbeResult { gen, seq, ok } => self.on_live_probe_result(gen, seq, ok),
             Ev::WuProbeResult {
@@ -4337,7 +4335,7 @@ impl Actor {
         }
     }
 
-    fn on_exited(&mut self, id: u64) {
+    fn on_exited(&mut self, id: u64, success: bool) {
         if self.active.as_ref().is_some_and(|g| g.id == id) {
             // Scale-to-zero: the serving generation died while a
             // hibernation was quiescing — that is a REAL crash (the
@@ -4467,6 +4465,9 @@ impl Actor {
             // renew via `service_do_leases` until the launch consumes
             // them; EVERYTHING else (held-departing, transfer,
             // delete) takes the original path untouched.
+            // #1298: only a requested stop that workerd completed by
+            // itself proves the databases were closed properly.
+            let clean = success && gen.sigterm_at.is_some() && !gen.killed;
             let mut carried: Vec<DoLeaseEntry> = Vec::new();
             let release: Vec<DoLeaseEntry> = gen
                 .leases
@@ -4489,6 +4490,14 @@ impl Actor {
                 .collect();
             Self::release_leases(&*self.deps.placement, &self.tenant_id, &release);
             self.held_departing.extend(held);
+            for l in &carried {
+                let pair = (l.scope.worker.clone(), l.scope.class_key.clone());
+                if clean {
+                    self.carried_clean.insert(pair);
+                } else {
+                    self.carried_clean.remove(&pair);
+                }
+            }
             self.carried_leases.extend(carried);
             if !self.dir_referenced(&gen.work_dir) {
                 let _ = std::fs::remove_dir_all(&gen.work_dir);
@@ -7071,6 +7080,7 @@ impl Actor {
                         .map(|l| ((l.scope.worker.clone(), l.scope.class_key.clone()), l))
                         .collect();
                 let carried_lost = std::mem::take(&mut self.carried_lost);
+                let carried_clean = std::mem::take(&mut self.carried_clean);
                 let mut forced_release: Vec<DoLeaseEntry> = Vec::new();
                 let mut inputs: Vec<crate::do_switch_pipeline::PipeIn> = Vec::new();
                 for (worker_id, keys) in &do_spec.worker_classes {
@@ -7093,6 +7103,9 @@ impl Actor {
                         // switch) is released now — the pipeline's
                         // plain acquire mints a fresh epoch.
                         let carry = match (transfer_src.is_some(), carried_map.remove(&pair)) {
+                            (false, Some(l)) if carried_clean.contains(&pair) => {
+                                crate::do_switch_pipeline::Carry::LeaseClean(l.epoch)
+                            }
                             (false, Some(l)) => crate::do_switch_pipeline::Carry::Lease(l.epoch),
                             (true, Some(l)) => {
                                 forced_release.push(l);
@@ -9049,6 +9062,7 @@ impl Actor {
     /// when voided). Used by abort/freeze/do_storage-None paths —
     /// every exit from the carry leaves no lease dangling.
     fn drain_carried(&mut self) {
+        self.carried_clean.clear();
         if self.carried_leases.is_empty() && self.carried_lost.is_empty() {
             return;
         }
@@ -9902,8 +9916,8 @@ fn spawn_exit_watcher(
     ev_tx: mpsc::Sender<Ev>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let _ = child.inner.wait().await;
-        let _ = ev_tx.send(Ev::Exited { id }).await;
+        let success = child.inner.wait().await.is_ok_and(|s| s.success());
+        let _ = ev_tx.send(Ev::Exited { id, success }).await;
     })
 }
 
@@ -11830,6 +11844,7 @@ impl SupervisorHost {
 mod tests {
     use super::*;
 
+    mod clean_exit_carry;
     mod cold_start;
     mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
@@ -12386,6 +12401,7 @@ mod tests {
             held_departing: Vec::new(),
             carried_leases: Vec::new(),
             carried_lost: Default::default(),
+            carried_clean: Default::default(),
             do_pipeline: params.do_pipeline,
             do_snap_due: Default::default(),
             do_snap_ok_at: Default::default(),
@@ -14370,7 +14386,7 @@ mod tests {
     #[tokio::test]
     async fn switch_failed_crash_relaunches_on_tick() {
         let mut actor = switch_failed_actor("408-sf-crash").await;
-        actor.on_exited(1);
+        actor.on_exited(1, true);
         assert_eq!(
             actor.state,
             TenantState::Crashed,
@@ -14426,7 +14442,7 @@ mod tests {
             TenantState::Draining,
             "SwitchFailed + BeginDrain must enter Draining"
         );
-        actor.on_exited(1);
+        actor.on_exited(1, true);
         actor.on_tick();
         assert_eq!(actor.state, TenantState::Stopped);
     }
@@ -14446,7 +14462,7 @@ mod tests {
         if circuit {
             actor.fail_threshold = 1;
         }
-        actor.on_exited(1);
+        actor.on_exited(1, true);
         if circuit {
             assert_eq!(actor.state, TenantState::CircuitOpen);
             assert!(
@@ -14540,7 +14556,7 @@ mod tests {
         // (`do_wait_since` cleared so `on_exited` does not dispatch
         // that launch itself — the test feeds its verdict directly.)
         actor.do_wait_since = None;
-        actor.on_exited(1);
+        actor.on_exited(1, true);
         assert!(actor.draining.is_empty());
         actor.on_launch_failed(SpawnFailure {
             reason: "ready-timeout",
@@ -19182,7 +19198,7 @@ mod tests {
             actor.runtime.routing.load().contains_key("w0"),
             "early-flip route published"
         );
-        actor.on_exited(1);
+        actor.on_exited(1, true);
         let p = actor.pending.as_ref().expect("install consume dispatched");
         assert!(p.prewarm_swap, "pending marks the warm consume");
         let seq = p.seq;
@@ -19268,7 +19284,7 @@ mod tests {
         // A request holds the slot across the consume — the settle
         // sees it, but no NEW acquisition is possible once closed.
         let guard = slot.acquire().expect("slot live before consume");
-        actor.on_exited(1);
+        actor.on_exited(1, true);
         assert!(slot.is_closed(), "early slot closed at consume");
         assert!(slot.acquire().is_none(), "no new acquisition after close");
         assert!(
@@ -19385,7 +19401,7 @@ mod tests {
         );
         assert_eq!(actor.draining.len(), 1, "old generation draining");
         assert!(actor.runtime.switch_gate.active());
-        actor.on_exited(1);
+        actor.on_exited(1, true);
         assert_eq!(
             calls.load(Ordering::Relaxed),
             1,
@@ -19440,7 +19456,7 @@ mod tests {
             "swap_finalize must not run while the old generation drains"
         );
         assert!(actor.runtime.switch_gate.active());
-        actor.on_exited(1);
+        actor.on_exited(1, true);
         assert!(actor.draining.is_empty());
         assert!(
             actor.prewarm.is_none(),
@@ -20132,7 +20148,7 @@ mod tests {
         actor.desired_spec = Some(Box::new(desired.clone()));
         actor.launch_after_preflight(Box::new(desired.clone()), &desired);
         assert!(actor.runtime.routing.load().contains_key("w0"));
-        actor.on_exited(1);
+        actor.on_exited(1, true);
         let p = actor.pending.as_ref().expect("swap dispatched");
         assert!(p.prewarm_swap);
         let seq = p.seq;
@@ -20327,7 +20343,7 @@ mod tests {
             }],
         );
         actor.do_wait_since = Some(Instant::now());
-        actor.on_exited(gen_id);
+        actor.on_exited(gen_id, true);
         assert!(
             actor.carried_leases.is_empty(),
             "carry consumed by the pending launch"
@@ -20409,7 +20425,7 @@ mod tests {
                 expires_at_ms: wall_now_ms() + 60_000,
             }],
         );
-        actor.on_exited(gen_id);
+        actor.on_exited(gen_id, true);
         assert_eq!(spy.fences.load(Ordering::SeqCst), 1, "classic release");
         assert!(actor.carried_leases.is_empty());
     }
@@ -20483,7 +20499,7 @@ mod tests {
             }],
         );
         actor.do_wait_since = Some(Instant::now());
-        actor.on_exited(gen_id);
+        actor.on_exited(gen_id, true);
         assert!(
             actor.carried_leases.is_empty(),
             "a transferred class departs, never carries"
@@ -20927,7 +20943,10 @@ mod tests {
         assert_no_switch_artifacts(&tenant_dir, "w", &key);
         // The old generation exits (reaped) — only NOW does the lease
         // fence.
-        actor.on_ev(Ev::Exited { id: gen_id });
+        actor.on_ev(Ev::Exited {
+            id: gen_id,
+            success: true,
+        });
         assert_eq!(
             plc.record(&scope).unwrap().unwrap().holder,
             "",

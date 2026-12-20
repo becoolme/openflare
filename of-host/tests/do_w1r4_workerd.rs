@@ -999,6 +999,35 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
     let (st0, _, _) = http_get(ig.addr, "wf.test", "/status?id=x", &[]).await;
     assert!(st0 != 503, "gen1 must serve before the switch: {st0}");
 
+    // Commit a baseline, then write past it: the switch must keep the
+    // newer local data, and after a clean exit of the real workerd it
+    // must do so without a full content scan (#1298).
+    let create = || async {
+        let (st, _, body) = http_get(ig.addr, "wf.test", "/create", &[]).await;
+        assert_eq!(st, 200, "create failed: {body}");
+        body.split('"').nth(3).expect("instance id").to_string()
+    };
+    let mut ids = vec![create().await];
+    let scope = of_host::do_placement::PlacementScope {
+        tenant: "t1".into(),
+        worker: WORKER_ID.into(),
+        class_key: WF_UKEY.into(),
+        class_dir: r1.tenant_dir.join(WORKER_ID).join(WF_UKEY),
+    };
+    let epoch = plc_a.record(&scope).unwrap().expect("gen-1 lease").epoch;
+    of_host::do_snapshot::upload_snapshot(
+        &store,
+        &plc_a,
+        &scope,
+        of_host::do_placement::PlacementEpoch(epoch),
+        1,
+        &fx.dir.path().join("baseline-tmp"),
+        of_host::do_placement_store::SnapKind::Periodic,
+        None,
+    )
+    .expect("baseline snapshot");
+    ids.push(create().await);
+
     // Apply gen-2 → serialized DO switch begins.
     let r2 = render_wf_spec(&fx, 2, WF_MODULE, "2026-09-08");
     h1.send(SupervisorCmd::Apply(Box::new(r2.spec))).await;
@@ -1024,6 +1053,15 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
     assert!(
         statuses.len() > 2,
         "switch gap collapsed — hold window untested"
+    );
+    for id in &ids {
+        let (st, _, body) = http_get(ig.addr, "wf.test", &format!("/status?id={id}"), &[]).await;
+        assert_eq!(st, 200, "instance {id} lost by the switch: {body}");
+    }
+    let metrics = of_host::metrics::registry().render();
+    assert!(
+        metrics.contains("of_host_do_restore_scan_skipped_total{tenant=\"t1\"} 1"),
+        "a clean switch must skip the content scan"
     );
     ig.stop().await;
     h1.send(SupervisorCmd::Stop).await;

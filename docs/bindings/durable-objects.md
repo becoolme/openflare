@@ -158,6 +158,20 @@ of pinning the old one until their session ends. Each force-closed socket
 increments `of_host_ws_force_closed_total`. Ordinary in-flight requests
 still drain normally up to the cap.
 
+**Checking the local data.** The new generation never launches on a class
+directory that has not been checked. The full check reads every database from
+end to end, so its cost grows with the stored data. `of-host` skips that scan
+only when the previous generation held the same placement lease, was the last
+writer of the directory, stopped on request with exit status 0 (not
+force-killed), and left no unfinished replay. Each database then gets a quick
+check: the file exists, its header is valid, and its length covers every page
+the header counts. A database that fails the quick check sends the directory
+through the full check. The full check also still runs after a crash, a forced
+kill, a host restart, a takeover by another host, a class transfer, and when a
+launch is retried. `of_host_do_restore_scan_skipped_total` counts the skipped
+scans. Damage inside a page, with an intact header and length, is not noticed
+by the quick check.
+
 Each serialized switch closes with one structured host log line,
 `"serialized DO switch summary"`, reporting `total_ms` (gate open to
 install/abandon), per-stage `drain_ms`, `waituntil_ms`,

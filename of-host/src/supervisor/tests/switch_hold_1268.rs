@@ -59,7 +59,7 @@ async fn do_switch_hold_survives_past_switch_hold_budget() {
     // Drain completes promptly (inside the cap). Later stages
     // (placement + warm swap/reload) take past switchHoldMs.
     actor.do_wait_since = None;
-    actor.on_exited(1);
+    actor.on_exited(1, true);
     assert!(actor.draining.is_empty(), "old generation exited");
     tokio::time::sleep(Duration::from_millis(160)).await;
     assert!(
