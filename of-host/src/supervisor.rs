@@ -3600,9 +3600,8 @@ impl Actor {
             .map_err(|e| format!("reload trigger write: {e}"))?;
         let mut spec = attempt.clone();
         spec.config_path = files.live_binary.clone();
-        spec.extra_args.push("--watch".to_string());
-        spec.extra_args.push("--binary".to_string());
-        spec.extra_args.push(files.env_file_arg());
+        spec.extra_args
+            .extend(["--watch".into(), "--binary".into(), files.env_file_arg()]);
         self.seq += 1;
         let seq = self.seq;
         let ev_tx = self.ev_tx.clone();
@@ -3613,30 +3612,10 @@ impl Actor {
         let kill_grace = self.kill_grace;
         let work_dir = spec.work_dir.clone();
         let compile_files = files.clone();
-        let compile_final = spec.do_storage.is_some();
-        let compile_binary = spec.binary.clone();
-        let compile_isolation = spec.isolation;
-        let compile_base_env = spec.base_env.clone();
-        let compile_rlimits = spec.limits.rlimits;
-        let compile_tenant = spec.tenant_id.clone();
         let child_pid = Arc::new(AtomicU32::new(0));
         let task_pid = child_pid.clone();
         let task = tokio::spawn(async move {
-            let compile_started = Instant::now();
-            let compiled = crate::prewarm::compile_configs(
-                &compile_binary,
-                &compile_files,
-                compile_final,
-                compile_isolation,
-                &compile_base_env,
-                compile_rlimits,
-            )
-            .await;
-            crate::metrics::registry().observe(
-                "of_host_prewarm_compile_seconds",
-                &[("tenant", &compile_tenant)],
-                compile_started.elapsed().as_secs_f64(),
-            );
+            let compiled = crate::prewarm::compile_for_launch(&spec, &compile_files).await;
             let result = match compiled {
                 Ok(()) => {
                     launch_one(
@@ -3759,6 +3738,15 @@ impl Actor {
                 // its spent gen dir is retired deterministically.
                 self.prewarm_burned = true;
                 self.retire_prewarm_dir(&ctx.work_dir);
+                if failure.reason == "prewarm-compile" {
+                    // Compilation is only optimization prep; the serialized
+                    // launch never uses those artifacts, so do not charge
+                    // a switch failure and backoff first.
+                    let attempt = ctx.attempt.clone();
+                    let desired = ctx.desired.clone();
+                    self.launch_after_preflight(attempt, &desired);
+                    return;
+                }
                 // M1-r2: ONE failure path — the classic switch-failure
                 // handler owns attribution, the worker-exclusion step,
                 // the switch-fail streak/latch, and the active=None
@@ -4171,20 +4159,8 @@ impl Actor {
         let _ = std::fs::remove_dir_all(dir.join("prewarm-disks"));
         let _ = std::fs::remove_dir_all(dir.join("preflight-disks"));
         let _ = std::fs::remove_file(dir.join("config.live.capnp"));
-        let _ = std::fs::remove_file(dir.join(crate::prewarm::LIVE_BINARY_FILE));
-        let _ = std::fs::remove_file(dir.join(crate::prewarm::FINAL_BINARY_FILE));
-        let _ = std::fs::remove_file(dir.join(crate::prewarm::RELOAD_TRIGGER_FILE));
+        crate::prewarm::remove_compile_artifacts(dir);
         let _ = std::fs::remove_file(dir.join("config.preflight.capnp"));
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().into_owned();
-                if name.starts_with(".config.live.bin.compile-")
-                    || name.starts_with(".config.final.bin.compile-")
-                {
-                    let _ = std::fs::remove_file(e.path());
-                }
-            }
-        }
         if let Ok(entries) = std::fs::read_dir(dir.join("sock")) {
             for e in entries.flatten() {
                 if e.file_name().to_str().is_some_and(|n| n.ends_with(".sock")) {
@@ -10245,11 +10221,9 @@ async fn swap_finalize(
             detail: Some(format!("{e}")),
         });
     }
-    // The final config was compiled while the old generation still
-    // served. Activating it is only an atomic rename plus the tiny
-    // trigger rewrite — the reload still re-initializes workers, but
-    // the exec'd image no longer spends the serialized switch parsing
-    // a large text config or re-reading every embedded module file.
+    // The final config was compiled while the old generation served;
+    // activation is only an atomic rename plus the tiny trigger rewrite,
+    // so the exec'd image skips the large text parse and module reads.
     if let Err(e) = crate::prewarm::activate_compiled_config(&files) {
         let _ = terminate_child(&mut gen.child.inner, gen.pid, kill_grace).await;
         return Err(SpawnFailure {
@@ -18814,6 +18788,28 @@ mod tests {
         assert_eq!(actor.runtime.stats.launch_fails.load(Ordering::Relaxed), 1);
     }
 
+    /// Compiler failure burns prewarm and falls back without a switch failure.
+    #[tokio::test]
+    async fn prewarm_compile_failure_falls_back_serialized() {
+        let dir = tmpdir("prewarm-compile-fallback");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.prewarm = Some(prewarm_ctx(&dir, 8, None));
+        let failure = SpawnFailure {
+            reason: "prewarm-compile",
+            detail: None,
+        };
+        actor.on_ev(Ev::PrewarmDone {
+            seq: 8,
+            result: Err(failure),
+        });
+        assert!(actor.prewarm_burned);
+        assert!(actor.pending.is_some(), "serialized fallback launched");
+        assert!(actor.runtime.stats.launch_fails.load(Ordering::Relaxed) == 0);
+        if let Some(p) = actor.pending.take() {
+            p.task.abort();
+        }
+    }
+
     /// M3: a prewarm SPAWN in flight is a launch attempt — a stray
     /// `start_pending_launch` (retry tick, monitor restart) must not
     /// stack a third workerd on (old gen + warm spawn).
@@ -19007,19 +19003,14 @@ mod tests {
         )
         .await
         .expect("swap completes");
-        assert_eq!(
-            std::fs::read_to_string(&files.live_binary).unwrap(),
-            "FINAL"
-        );
+        let live = std::fs::read_to_string(&files.live_binary).unwrap();
+        assert_eq!(live, "FINAL");
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&files.live_binary)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        let mode = std::fs::metadata(&files.live_binary)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
         let mut gen = gen;
         let _ = terminate_child(&mut gen.child.inner, gen.pid, Duration::from_millis(100)).await;
     }

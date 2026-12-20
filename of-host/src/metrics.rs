@@ -530,7 +530,7 @@ fn declare_all(r: &Registry) {
     // prewarm surface was invisible in exposition. Declare all three.
     r.declare_histogram(
         "of_host_prewarm_seconds",
-        "Prewarm spawn-to-ready duration per tenant.",
+        "Prewarm episode duration per tenant: config compile, spawn, ready.",
         DURATION_BUCKETS,
     );
     r.declare_histogram(

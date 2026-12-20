@@ -29,9 +29,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use crate::spec::TenantIsolation;
+use crate::spec::{TenantIsolation, TenantLaunchSpec};
 use of_config::isolation::ProcessRlimits;
 
 /// Text twin input. It remains beside the compiled artifacts as the
@@ -121,6 +121,26 @@ pub fn activate_compiled_config(files: &PrewarmFiles) -> io::Result<()> {
     )
 }
 
+/// Remove compiled artifacts and any compiler temporary files left by an
+/// aborted prewarm episode. Missing files are expected and ignored.
+pub fn remove_compile_artifacts(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(LIVE_BINARY_FILE));
+    let _ = std::fs::remove_file(dir.join(FINAL_BINARY_FILE));
+    let _ = std::fs::remove_file(dir.join(RELOAD_TRIGGER_FILE));
+    let prefixes = [
+        format!(".{}.compile-", LIVE_BINARY_FILE),
+        format!(".{}.compile-", FINAL_BINARY_FILE),
+    ];
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for e in entries.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn recording_compile_workerd(dir: &Path) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
@@ -153,6 +173,31 @@ pub(crate) fn compiled_swap_files_for_test(dir: &Path, final_text: &str) -> Prew
     std::fs::write(&files.final_text, final_text).unwrap();
     write_initial_trigger(&files).unwrap();
     files
+}
+
+/// Compile the artifacts one launch spec needs and record the elapsed
+/// admission-plus-compile time. Secrets stay out of the compiler: only
+/// the spec's non-secret base environment is passed through.
+pub async fn compile_for_launch(
+    spec: &TenantLaunchSpec,
+    files: &PrewarmFiles,
+) -> Result<(), String> {
+    let started = Instant::now();
+    let compiled = compile_configs(
+        &spec.binary,
+        files,
+        spec.do_storage.is_some(),
+        spec.isolation,
+        &spec.base_env,
+        spec.limits.rlimits,
+    )
+    .await;
+    crate::metrics::registry().observe(
+        "of_host_prewarm_compile_seconds",
+        &[("tenant", &spec.tenant_id)],
+        started.elapsed().as_secs_f64(),
+    );
+    compiled
 }
 
 /// Compile the twin config and, when `final_needed`, the final config.

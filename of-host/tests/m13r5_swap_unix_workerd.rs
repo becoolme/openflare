@@ -354,7 +354,7 @@ fn unix_spec(
     bin: &str,
     gen_dir: &Path,
     sock_dir: &Path,
-    files: &of_host::prewarm::PrewarmFiles,
+    config_path: &Path,
     tenant_dir: &Path,
 ) -> of_host::spec::TenantLaunchSpec {
     let mut worker_classes = BTreeMap::new();
@@ -362,7 +362,7 @@ fn unix_spec(
     of_host::spec::TenantLaunchSpec {
         tenant_id: "t1".into(),
         binary: PathBuf::from(bin),
-        config_path: files.live_binary.clone(),
+        config_path: config_path.to_path_buf(),
         config_digest: "m13r5".into(),
         work_dir: gen_dir.to_path_buf(),
         external_addrs: vec![],
@@ -386,12 +386,7 @@ fn unix_spec(
         limits: of_host::spec::ResourceLimits::default(),
         heartbeat_endpoint: None,
         waituntil_endpoint: Some(WorkerEndpoint::Unix(sock_dir.join("of-wu.sock"))),
-        extra_args: vec![
-            "--experimental".into(),
-            "--watch".into(),
-            "--binary".into(),
-            files.env_file_arg(),
-        ],
+        extra_args: vec!["--experimental".into()],
         relaunch: None,
         do_storage: Some(of_host::spec::DoStorageSpec {
             tenant_dir: tenant_dir.to_path_buf(),
@@ -447,7 +442,10 @@ async fn boot_twin(bin: &str, tag: &str) -> TwinBoot {
     )
     .await
     .expect("twin and final configs compile");
-    let spec = unix_spec(bin, &gen_dir, &sock_dir, &files, &tenant_dir);
+    let mut spec = unix_spec(bin, &gen_dir, &sock_dir, &files.final_text, &tenant_dir);
+    spec.config_path = files.live_binary.clone();
+    spec.extra_args
+        .extend(["--watch".into(), "--binary".into(), files.env_file_arg()]);
     let launched = ProcessWorkerdLauncher::default()
         .launch(&spec)
         .await
