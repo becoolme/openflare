@@ -82,6 +82,7 @@ pub mod initial_snapshot;
 pub mod introspect;
 pub mod launch;
 pub mod logs;
+pub mod memory_headroom;
 pub mod metrics;
 pub mod monitor;
 pub mod network_ingress;

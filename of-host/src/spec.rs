@@ -15,6 +15,8 @@ use std::path::PathBuf;
 pub struct ResourceLimits {
     /// Max process RSS in bytes.
     pub max_rss_bytes: Option<u64>,
+    /// Room above `max_rss_bytes` while the machine has free memory.
+    pub rss_burst: Option<crate::memory_headroom::RssBurst>,
     /// Max open file descriptors.
     pub max_fds: Option<u64>,
     /// Kernel-enforced rlimits applied before exec. The default is the
