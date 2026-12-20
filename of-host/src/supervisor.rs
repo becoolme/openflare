@@ -7437,7 +7437,9 @@ impl Actor {
                 let tenant = self.tenant_id.clone();
                 let live_config = ctx.live_config.clone();
                 let final_config = ctx.attempt.config_path.clone();
-                let swap_needed = warm.swap_needed;
+                // A standby process keeps its listeners, so the workers
+                // it already serves are not interrupted.
+                let reloads = warm.swap_needed && !warm.standby;
                 // M2-r2: the pre-reload waitUntil bound — same cap the
                 // do-switch drain applies to the OLD generation.
                 let wu_grace = self.wait_until_grace.min(self.do_switch_wait_until_grace);
@@ -7455,7 +7457,7 @@ impl Actor {
                     .chain(warm.early.cron.values())
                     .cloned()
                     .collect();
-                if swap_needed {
+                if reloads {
                     // MIG-13-r3: close the early slots BEFORE the maps
                     // empty — a resolver that already grabbed a slot
                     // `Arc` can then never acquire after the settle
@@ -19193,6 +19195,59 @@ mod tests {
         assert!(!dir.join("config.live.capnp").exists());
         assert!(gen.child.inner.try_wait().unwrap().is_none(), "still runs");
         let _ = terminate_child(&mut gen.child.inner, gen.pid, Duration::from_millis(100)).await;
+    }
+
+    /// Workers the standby process already serves keep their route
+    /// through the activation; a failed one takes it back.
+    #[tokio::test]
+    async fn standby_keeps_early_routes_until_it_fails() {
+        let dir = tmpdir("standby-early");
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.runtime.test_set_state(TenantState::Ready);
+        actor.preflight_ok_digest = Some("d".into());
+        let old_dir = tmpdir("standby-early-old");
+        actor.active = Some(fake_live_gen(&old_dir, wall_now_ms() + 120_000).await);
+        let (mut warm, far) = fake_standby_gen(&dir).await;
+        let slot = Arc::new(EndpointSlot {
+            endpoint: WorkerEndpoint::Unix(dir.join("early.sock")),
+            regular_in_flight: AtomicUsize::new(0),
+            upgraded_in_flight: AtomicUsize::new(0),
+            upgraded_close: Arc::new(UpgradedCloseSignal::new()),
+            closed: AtomicBool::new(false),
+            drain_notify: actor.runtime.drain_notify.clone(),
+        });
+        warm.early.routing = Arc::new(BTreeMap::from([("w0".to_string(), slot.clone())]));
+        let mut ctx = prewarm_ctx(&dir, 6, Some(warm));
+        ctx.standby = true;
+        actor.prewarm = Some(ctx);
+        let desired_dir = tmpdir("standby-early-desired");
+        let mut desired = test_spec(&desired_dir);
+        desired.do_storage = Some(crate::spec::DoStorageSpec {
+            tenant_dir: desired_dir.join("do"),
+            worker_classes: Default::default(),
+            transfer_sources: Default::default(),
+        });
+        actor.desired_spec = Some(Box::new(desired.clone()));
+        actor.launch_after_preflight(Box::new(desired.clone()), &desired);
+        actor.on_exited(1, true);
+        let seq = actor.pending.as_ref().expect("activation dispatched").seq;
+        assert!(slot.acquire().is_some(), "still served");
+        assert!(actor.runtime.routing.load().contains_key("w0"));
+        drop(far);
+        let ev = tokio::time::timeout(Duration::from_secs(10), actor.ev_rx.recv())
+            .await
+            .expect("activation finishes")
+            .expect("event received");
+        let Ev::Launched { result, .. } = ev else {
+            panic!("expected Ev::Launched");
+        };
+        assert!(result.is_err());
+        actor.on_ev(Ev::Launched {
+            seq,
+            result: result.map(|_| unreachable!()),
+        });
+        assert!(slot.is_closed() && actor.runtime.routing.load().is_empty());
+        assert!(actor.prewarm_burned && actor.retry_at.is_some());
     }
 
     /// No answer, or a closed channel: the process may hold the storage
