@@ -311,7 +311,7 @@ impl RestoreRequest {
         if !(1..=30).contains(&self.pre_restore_grace_days) {
             return Err("invalid preRestoreGraceDays".into());
         }
-        age::x25519::Recipient::from_str(&self.recipient_public_key)
+        volume_backup::X25519Recipient::from_str(&self.recipient_public_key)
             .map_err(|_| "recipientPublicKey is not an age x25519 recipient".to_string())?;
         if self.deadline_unix_ms <= unix_ms() {
             return Err("deadline already passed".into());
@@ -415,7 +415,7 @@ pub fn load_identity(
     identity_dir: &Path,
     recipient_public_key: &str,
 ) -> Result<age::x25519::Identity, String> {
-    let recipient = age::x25519::Recipient::from_str(recipient_public_key)
+    let recipient = volume_backup::X25519Recipient::from_str(recipient_public_key)
         .map_err(|_| "recipientPublicKey is not an age x25519 recipient".to_string())?;
     if recipient.to_string() != recipient_public_key {
         return Err("recipientPublicKey is not canonical".into());

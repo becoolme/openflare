@@ -166,8 +166,9 @@ pub enum ForwardedProto {
 impl ForwardedProto {
     /// Whether `peer` may supply the trusted `x-forwarded-*` values.
     fn peer_is_trusted(&self, peer: &std::net::IpAddr) -> bool {
+        let peer = canon_ip(*peer);
         match self {
-            Self::TrustedHeader { trusted } => trusted.iter().any(|c| c.contains(peer)),
+            Self::TrustedHeader { trusted } => trusted.iter().any(|c| c.contains(&peer)),
             Self::FixedHttp | Self::FixedHttps => false,
         }
     }
@@ -1252,6 +1253,12 @@ pub enum IngressError {
     /// Worker socket missing on the live generation.
     #[error("worker_unavailable")]
     WorkerUnavailable,
+    /// #1268: worker unavailable because the serialized-switch hold
+    /// rejected this request (`timeout` or `capacity`). Same wire
+    /// code/status as `WorkerUnavailable`; the platform log event
+    /// carries the reject reason so `of logs` can distinguish it.
+    #[error("worker_unavailable")]
+    WorkerUnavailableHold(crate::supervisor::SwitchHoldReject),
     /// Request body exceeds the configured cap.
     #[error("payload_too_large")]
     PayloadTooLarge,
@@ -1300,7 +1307,7 @@ impl IngressError {
                 "tenant wake capacity exhausted",
             ),
             Self::PreviewForbidden(reason) => (StatusCode::FORBIDDEN, *reason),
-            Self::WorkerUnavailable => (
+            Self::WorkerUnavailable | Self::WorkerUnavailableHold(_) => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "worker unavailable on this generation",
             ),
@@ -1336,7 +1343,7 @@ impl IngressError {
             Self::WakeFailed => Some(C::WakeFailed),
             Self::WakeCapacity => Some(C::WakeCapacity),
             Self::WsCapacity => Some(C::WsCapacity),
-            Self::WorkerUnavailable => Some(C::WorkerUnavailable),
+            Self::WorkerUnavailable | Self::WorkerUnavailableHold(_) => Some(C::WorkerUnavailable),
             Self::UpstreamConnect => Some(C::UpstreamConnect),
             Self::UpstreamTimeout => Some(C::UpstreamTimeout),
             Self::UpstreamError => Some(C::UpstreamError),
@@ -1349,7 +1356,7 @@ impl IngressError {
             Self::UpstreamConnect => Some("connect"),
             Self::UpstreamTimeout => Some("timeout"),
             Self::UpstreamError => Some("upstream"),
-            Self::WorkerUnavailable => Some("worker_unavailable"),
+            Self::WorkerUnavailable | Self::WorkerUnavailableHold(_) => Some("worker_unavailable"),
             Self::TenantUnavailable(_) => Some("tenant_unavailable"),
             Self::CircuitOpen => Some("circuit_open"),
             Self::WakeTimeout => Some("wake_timeout"),
@@ -1360,6 +1367,18 @@ impl IngressError {
             Self::PayloadTooLarge => Some("payload_too_large"),
             Self::PreviewForbidden(_) => Some("preview_forbidden"),
             _ => Some("error"),
+        }
+    }
+
+    /// Platform-authored log message for the typed error. #1268: a
+    /// switch-hold rejection appends its reason (`timeout` or
+    /// `capacity`) so `of logs` names why the request was refused.
+    pub fn platform_message(&self) -> String {
+        match self {
+            Self::WorkerUnavailableHold(reason) => {
+                format!("request failed: {self} (reason={})", reason.as_str())
+            }
+            _ => format!("request failed: {self}"),
         }
     }
 }
@@ -2030,13 +2049,14 @@ async fn proxy_inner(
         req.extensions_mut().insert(ResolvedGeo(record));
     }
     let target = match target {
-        crate::route::RouteTarget::Worker(w) => w,
+        crate::route::RouteTarget::Worker(w) => w.route_for_request(),
         crate::route::RouteTarget::Container(ctr) => {
             let ctr = ctr.clone();
             drop(routes);
             return proxy_container(state, peer, req, &host, &ctr).await;
         }
     };
+    let target = target.as_ref();
 
     // B12: request accounting starts once routing resolves to a
     // concrete platform worker_id — pre-route failures (bad/unknown
@@ -2315,7 +2335,7 @@ async fn proxy_inner(
                     &target.worker_id,
                     code,
                     Some(e.status_and_detail().0.as_u16()),
-                    &format!("request failed: {e}"),
+                    &e.platform_message(),
                 );
             }
             Err(e)
@@ -2657,27 +2677,20 @@ async fn handle_routed(
                     hold_deadline.saturating_duration_since(tokio::time::Instant::now()),
                     state.switch_hold_max_reqs,
                     state.switch_hold_max_bytes,
-                    |rt| rt.endpoint_slot(&target.worker_id),
+                    crate::supervisor::HoldExtend::UntilSwitchCeiling,
+                    |rt| rt.endpoint_slot(&target.endpoint_worker_id),
                 )
                 .await
             {
                 Ok(v) => v,
                 Err(reason) => {
+                    let reason_label = reason.as_str();
                     crate::metrics::registry().inc(
                         "of_host_switch_hold_rejects_total",
-                        &[
-                            ("tenant", &target.tenant_id),
-                            (
-                                "reason",
-                                match reason {
-                                    crate::supervisor::SwitchHoldReject::Capacity => "capacity",
-                                    crate::supervisor::SwitchHoldReject::Timeout => "timeout",
-                                },
-                            ),
-                        ],
+                        &[("tenant", &target.tenant_id), ("reason", reason_label)],
                         1.0,
                     );
-                    return Err(IngressError::WorkerUnavailable);
+                    return Err(IngressError::WorkerUnavailableHold(reason));
                 }
             };
             let slot = match resolved {
@@ -3720,11 +3733,12 @@ fn geoip_lookup_ip(
     peer: &std::net::IpAddr,
     inbound: &HeaderMap,
 ) -> Option<std::net::IpAddr> {
+    let peer = canon_ip(*peer);
     let peer_is_untrusted_client = client_ip_policy
         .trusted_cidrs()
-        .is_none_or(|cidrs| !cidrs.iter().any(|c| c.contains(peer)));
-    resolve_client_ip(client_ip_policy, peer, inbound)
-        .or_else(|| peer_is_untrusted_client.then(|| canon_ip(*peer)))
+        .is_none_or(|cidrs| !cidrs.iter().any(|c| c.contains(&peer)));
+    resolve_client_ip(client_ip_policy, &peer, inbound)
+        .or_else(|| peer_is_untrusted_client.then_some(peer))
 }
 
 fn trim_ascii_ows(mut bytes: &[u8]) -> &[u8] {
@@ -4785,12 +4799,8 @@ mod cf_blob_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v-test".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         let inbound = cf_inbound(&[
             ("cf-ipcountry", "JP"),
@@ -4895,6 +4905,9 @@ mod cf_blob_tests {
         assert!(STRIP_PREFIXES.iter().any(|p| CF_BLOB_HEADER.starts_with(p)));
     }
 }
+
+#[cfg(test)]
+mod dual_stack_cidr_tests;
 
 #[cfg(test)]
 mod ws_tests {
@@ -5031,12 +5044,8 @@ mod ws_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v-test".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         scrubbed_headers(
             inbound,
@@ -5232,12 +5241,8 @@ mod ws_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         let out = scrub_for(Some(&target));
         assert_public_ingress_scrubbed(&out);
@@ -5305,11 +5310,7 @@ mod ws_tests {
                 tenant_id: "team-a".into(),
                 worker_id: "w".into(),
                 version_id: "v".into(),
-                assets_first: false,
-                images: false,
-                preview: None,
-                cache: None,
-                traffic_collect_paths: false,
+                ..Default::default()
             }),
         ] {
             let mut table = RouteTable::test_route("app.example.com", target);
@@ -5655,12 +5656,8 @@ mod ws_tests {
         let target = crate::route::WorkerRoute {
             tenant_id: "t".into(),
             worker_id: "w".into(),
-            assets_first: false,
-            images: false,
-            preview: None,
             version_id: "v-test".into(),
-            cache: None,
-            traffic_collect_paths: false,
+            ..Default::default()
         };
         scrubbed_headers(
             inbound,

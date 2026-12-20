@@ -7,7 +7,6 @@
     "cell-controller::clippy::empty_line_after_doc_comments": 1,
     "cell-controller::clippy::if_same_then_else": 1,
     "cell-controller::clippy::int_plus_one": 1,
-    "cell-controller::clippy::large_enum_variant": 1,
     "cell-controller::clippy::manual_div_ceil": 1,
     "cell-controller::clippy::manual_is_multiple_of": 2,
     "cell-controller::clippy::needless_borrow": 1,
@@ -91,7 +90,6 @@
     "of-sql::clippy::type_complexity": 5,
     "of-sql::clippy::unnecessary_cast": 1,
     "of-sql::clippy::unnecessary_lazy_evaluations": 2,
-    "of-sql::clippy::unnecessary_mut_passed": 4,
     "of-sql::clippy::while_let_on_iterator": 1,
     "snapshot-protocol::clippy::doc_lazy_continuation": 6,
     "snapshot-protocol::clippy::unnecessary_map_or": 6

@@ -64,17 +64,28 @@ pub struct SupervisorParams {
     /// `min(wait_until_grace, do_switch_wait_until_grace)`; `0`
     /// disables the wait there (idle → same-turn SIGTERM).
     pub do_switch_wait_until_grace: Duration,
-    /// #410: per-request switch-hold budget (`ingress.switchHoldMs`,
+    /// #410: switch-hold drain budget (`ingress.switchHoldMs`,
     /// wired in the binary; `None` = holding disabled, so do_switch
     /// drains keep the plain `drain_timeout`). A do_switch drain's
     /// deadline is capped at `budget - effective do-switch grace`
-    /// (and at `drain_timeout`): held requests 503 at the budget, so
-    /// an old generation still busy when its capped deadline passes
-    /// is force-killed inside the hold window instead of stretching
-    /// the gate by the full drain timeout. Upgraded (WebSocket)
-    /// guards never count toward this idle wait on the do_switch
-    /// path at all — they are force-closed with 1001 by the slot.
+    /// (and at `drain_timeout`): an old generation still busy when
+    /// its capped deadline passes is force-killed inside the switch
+    /// window instead of stretching the gate by the full drain
+    /// timeout. Upgraded (WebSocket) guards never count toward this
+    /// idle wait on the do_switch path at all — they are force-closed
+    /// with 1001 by the slot.
     pub switch_hold_budget: Option<Duration>,
+    /// #1268: hard ceiling for a request held through a serialized DO
+    /// switch (`ingress.switchHoldMaxMs`, wired in the binary;
+    /// `None` = no separate ceiling). The gate records the absolute
+    /// deadline when the serialized switch opens; held requests wait
+    /// for the switch to finish (including placement and the warm
+    /// swap/reload after the old generation drains) until this
+    /// deadline, instead of timing out at the old per-wait budget
+    /// while the switch is still progressing normally. On expiry the
+    /// request still returns `SwitchHoldReject::Timeout` and ingress
+    /// reports `worker_unavailable` with the reject reason.
+    pub switch_hold_hard_budget: Option<Duration>,
     /// Resource sampling interval (default 5 s).
     pub monitor_interval: Duration,
     /// T13/M4: consecutive switch-launch failures allowed before the
@@ -162,6 +173,7 @@ impl Default for SupervisorParams {
             wait_until_grace: Duration::from_secs(30),
             do_switch_wait_until_grace: Duration::from_secs(2),
             switch_hold_budget: Some(Duration::from_secs(10)),
+            switch_hold_hard_budget: Some(Duration::from_secs(30)),
             monitor_interval: Duration::from_secs(5),
             max_switch_failures: 5,
             preflight_timeout: Duration::from_secs(15),
@@ -351,160 +363,11 @@ impl EndpointSlot {
     }
 }
 
-/// W4-r2: ingress request-hold gate for the serialized DO switch
-/// window. `supervisor` empties `routing` while the old generation
-/// drains — without a gate every request in that (~seconds) window
-/// 503s, INCLUDING workers with no DO at all. While `active`, the
-/// ingress holds requests under a bounded count/bytes/budget and
-/// forwards them once `end_switch_hold` lands the new routes.
-/// Cleared on install AND on every path that abandons the switch —
-/// a stuck-true gate would hold requests until their own budget
-/// instead of failing fast.
-#[derive(Default)]
-pub struct SwitchGate {
-    active: AtomicBool,
-    notify: Notify,
-    /// In-flight held requests — per-tenant bound enforced by ingress.
-    held_reqs: AtomicUsize,
-    /// Sum of declared Content-Length across held requests.
-    held_bytes: AtomicUsize,
-    /// Test seam (`#[doc(hidden)]`, MIG-11): fires inside the shared
-    /// hold loop AFTER the gate was found active and the permit
-    /// acquired, but BEFORE the notified wait — the exact slice where
-    /// a lost `end()` used to cost the whole budget. Lives on the
-    /// gate (not IngressState) so every held entry point — ingress,
-    /// cron trigger, queue dispatch, wfops — exercises the same wake
-    /// ordering. Never set outside tests.
-    #[doc(hidden)]
-    pub pre_wait_hook: std::sync::Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
-}
-
-impl SwitchGate {
-    /// Whether the serialized-switch window is open.
-    pub fn active(&self) -> bool {
-        self.active.load(Ordering::Acquire)
-    }
-    /// Wake reservation for the window closing (install or abandon).
-    /// W4-r3: `notify_waiters` stores NO permit — the caller MUST
-    /// `enable()` the returned [`Notified`], THEN re-check `active()`,
-    /// and only then await it. Enabling first makes an `end()` that
-    /// lands between the `endpoint_slot` miss and the wait reachable
-    /// to us — otherwise the request would sleep out its whole budget.
-    pub fn cleared(&self) -> tokio::sync::futures::Notified<'_> {
-        self.notify.notified()
-    }
-    /// Try to account one held request; `false` when a bound is hit.
-    /// The caller MUST release with [`Self::unhold`] — normally via
-    /// [`HoldPermit`]'s Drop so a cancelled request future cannot
-    /// leak the slot (W4-r3 P0-1). Both ceilings CAS — a
-    /// load-then-add pair can overshoot under concurrent holds
-    /// (W4-r3 P0-3).
-    pub fn try_hold(&self, bytes: usize, max_reqs: usize, max_bytes: usize) -> bool {
-        if self
-            .held_reqs
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < max_reqs).then_some(n + 1)
-            })
-            .is_err()
-        {
-            return false;
-        }
-        if self
-            .held_bytes
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |b| {
-                b.checked_add(bytes).filter(|v| *v <= max_bytes)
-            })
-            .is_err()
-        {
-            self.held_reqs.fetch_sub(1, Ordering::SeqCst);
-            return false;
-        }
-        true
-    }
-    /// Release a held-request accounting slot.
-    fn unhold(&self, bytes: usize) {
-        self.held_reqs.fetch_sub(1, Ordering::SeqCst);
-        self.held_bytes.fetch_sub(bytes, Ordering::SeqCst);
-    }
-    /// Held-request count (metrics gauge).
-    pub fn held(&self) -> usize {
-        self.held_reqs.load(Ordering::Acquire)
-    }
-    /// Sum of declared Content-Length across held requests.
-    pub fn held_bytes(&self) -> usize {
-        self.held_bytes.load(Ordering::Acquire)
-    }
-    #[doc(hidden)] // tests drive the window without a full supervisor
-    pub fn begin(&self) {
-        self.active.store(true, Ordering::Release);
-    }
-    #[doc(hidden)]
-    pub fn end(&self) {
-        if self.active.swap(false, Ordering::AcqRel) {
-            self.notify.notify_waiters();
-        }
-    }
-}
-
-/// MIG-11: why a bounded serialized-switch hold did NOT wait out the
-/// window — the routed entry points map each variant onto a typed
-/// 503 (ingress `worker_unavailable`; control-plane `*_SWITCHING`
-/// + Retry-After).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwitchHoldReject {
-    /// Per-tenant hold ceilings (count/bytes) were exhausted.
-    Capacity,
-    /// The wait budget expired with the switch window still open.
-    Timeout,
-}
-
-/// MIG-11-r2: outcome of [`TenantRuntime::resolve_through_switch`]
-/// once the switch window is over — the typed split between "the
-/// target genuinely does not exist on the serving generation" (404)
-/// and "the tenant is deployed but no generation is serving right
-/// now" (retryable 503). Review found the pre-fix `Ok(None)` folded
-/// both into the caller's 404 path: after a failed serialized-switch
-/// launch (gate `end()` + empty route map + state still `Ready`)
-/// every cron trigger answered `OF_CRON_UNKNOWN_WORKER`, which the
-/// controller treats as non-retryable — silently losing that
-/// minute's trigger.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SwitchResolve<T> {
-    /// Route lookup hit — a live slot (or one landed during the wait).
-    Hit(T),
-    /// A generation IS serving but its route map does not declare the
-    /// target — genuine absence, the caller's normal 404 path.
-    NotDeclared,
-    /// The tenant is deployed but NO generation is serving right now
-    /// (launch failed / crashed / serialized-switch gap / drain) —
-    /// retryable not-ready, NEVER a 404.
-    NoServing,
-}
-
-/// MIG-11: bounded serialized-switch hold ceilings shared by every
-/// routed entry point — mirrors `[ingress]` `switchHold*` config so
-/// the control-plane dispatches (cron/queue/wfops) wait under the
-/// same per-tenant bounds as ingress requests.
-#[derive(Clone, Copy, Debug)]
-pub struct SwitchHoldParams {
-    /// Per-waiter hold budget (default 10 s — the measured
-    /// drain+launch+ready gap with margin).
-    pub budget: Duration,
-    /// Per-tenant bound on simultaneously held waiters.
-    pub max_reqs: usize,
-    /// Per-tenant bound on declared bytes held.
-    pub max_bytes: usize,
-}
-
-impl Default for SwitchHoldParams {
-    fn default() -> Self {
-        Self {
-            budget: Duration::from_secs(10),
-            max_reqs: 256,
-            max_bytes: 32 * 1024 * 1024,
-        }
-    }
-}
+// W4-r2 / #1268: request-hold gate and params live in `switch_hold`;
+// re-exported here so existing `crate::supervisor::*` paths stay stable.
+pub use crate::switch_hold::{
+    HoldExtend, SwitchGate, SwitchHoldParams, SwitchHoldReject, SwitchResolve, SwitchWindowSummary,
+};
 
 /// W4-r3 P0-1: RAII lease on one held-request accounting slot. A
 /// request future can be dropped at ANY await point (client
@@ -1013,94 +876,6 @@ impl TenantRuntime {
                 runtime: self.clone(),
                 bytes,
             })
-    }
-
-    /// MIG-11: resolve `lookup` to a slot, holding through the
-    /// serialized-switch window while the gate is active — bounded by
-    /// `budget` and the shared per-tenant hold ceilings. This is the
-    /// ONE implementation of the gate wait every routed entry point
-    /// uses (ingress, cron trigger, queue dispatch, wfops).
-    ///
-    /// - `Ok(Hit(_))` — resolved (immediately, or after the window
-    ///   closed and routes landed);
-    /// - `Ok(NotDeclared)` — a generation IS serving (`serving`) yet
-    ///   `lookup` misses: the target was never declared — the
-    ///   caller's normal 404 path;
-    /// - `Ok(NoServing)` — the gate is NOT active and nothing serves
-    ///   (`serving == false`): the tenant has no live generation —
-    ///   retryable not-ready, never a 404;
-    /// - `Err(Capacity|Timeout)` — the window was open but the wait
-    ///   could not complete within bounds.
-    ///
-    /// The wake is registered+enabled BEFORE `active()` is re-checked
-    /// (`notify_waiters` keeps no permit), so an `end()` landing
-    /// between the lookup miss and the wait can never be lost. The
-    /// [`HoldPermit`] drops with the call — the waiter slot frees
-    /// before the caller dispatches.
-    pub async fn resolve_through_switch<T>(
-        self: &Arc<Self>,
-        declared_bytes: usize,
-        budget: Duration,
-        max_reqs: usize,
-        max_bytes: usize,
-        lookup: impl Fn(&TenantRuntime) -> Option<T>,
-    ) -> Result<SwitchResolve<T>, SwitchHoldReject> {
-        let deadline = tokio::time::Instant::now() + budget;
-        let mut permit: Option<HoldPermit> = None;
-        loop {
-            if let Some(t) = lookup(self) {
-                return Ok(SwitchResolve::Hit(t));
-            }
-            let notified = self.switch_gate.cleared();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if !self.switch_gate.active() {
-                // `end()` may have landed routes just before our miss
-                // — one last lookup before the genuine-absence answer.
-                // `serving` is the typed split between "declared
-                // nowhere" (404) and "nothing serving" (retryable
-                // 503): the actor writes it `false` BEFORE emptying
-                // the maps and `true` only AFTER a live install, so
-                // `true` here proves a full generation's routes stand
-                // behind the miss.
-                return Ok(match lookup(self) {
-                    Some(t) => SwitchResolve::Hit(t),
-                    None if self.serving() => SwitchResolve::NotDeclared,
-                    None => SwitchResolve::NoServing,
-                });
-            }
-            if permit.is_none() {
-                permit = Some(
-                    self.try_switch_hold(declared_bytes, max_reqs, max_bytes)
-                        .ok_or(SwitchHoldReject::Capacity)?,
-                );
-                let r = crate::metrics::registry();
-                r.inc(
-                    "of_host_switch_held_requests_total",
-                    &[("tenant", self.tenant_id())],
-                    1.0,
-                );
-                r.set(
-                    "of_host_switch_held_inflight",
-                    &[("tenant", self.tenant_id())],
-                    self.switch_gate.held() as f64,
-                );
-            }
-            if let Some(hook) = self
-                .switch_gate
-                .pre_wait_hook
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
-                hook();
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(SwitchHoldReject::Timeout);
-            }
-            let _ = tokio::time::timeout(remaining, notified).await;
-        }
     }
 
     /// T37b: dispatch-endpoint slot of a consumer worker
@@ -2423,6 +2198,7 @@ pub fn spawn_supervisor(
         wait_until_grace: params.wait_until_grace,
         do_switch_wait_until_grace: params.do_switch_wait_until_grace,
         switch_hold_budget: params.switch_hold_budget,
+        switch_hold_hard_budget: params.switch_hold_hard_budget,
         wu_probe_seq: 0,
         do_usage_poll_interval: params.do_usage_poll_interval,
         next_do_usage_poll: Instant::now() + params.do_usage_poll_interval,
@@ -2572,6 +2348,9 @@ struct Actor {
     /// #410: switch-hold budget bounding do_switch drain deadlines,
     /// from `SupervisorParams::switch_hold_budget` (`None` = off).
     switch_hold_budget: Option<Duration>,
+    /// #1268: separate hard ceiling on how long the gate may hold a
+    /// request, recorded on `SwitchGate` when the switch opens.
+    switch_hold_hard_budget: Option<Duration>,
     /// MIG-12: monotonically increasing waitUntil-probe id —
     /// separates a stale `Ev::WuProbeResult` from the in-flight probe
     /// registered on the draining generation.
@@ -3698,6 +3477,9 @@ impl Actor {
             .as_ref()
             .map(|p| p.desired_digest.clone())
             .unwrap_or_default();
+        if pending.as_ref().is_some_and(|p| p.prewarm_swap) {
+            self.runtime.switch_gate.finish_swap_stage(Instant::now());
+        }
         match result {
             Ok(mut gen) => {
                 let Some(p) = pending else {
@@ -3977,6 +3759,39 @@ impl Actor {
         }
     }
 
+    /// #1268: close the serialized-switch gate and emit ONE structured
+    /// summary line for the window: total gap, per-stage durations,
+    /// and held/rejected request counts. Calling it when no window was
+    /// opened is just an idempotent `gate.end()`.
+    fn end_switch_window(&mut self, outcome: &'static str) {
+        self.runtime.switch_gate.end();
+        let Some(summary) = self.runtime.switch_gate.take_summary() else {
+            return;
+        };
+        let stage_ms = |stage: &'static str| -> u64 {
+            summary
+                .stages
+                .get(stage)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        };
+        tracing::info!(
+            tenant = %self.tenant_id,
+            outcome,
+            total_ms = summary.total.as_millis() as u64,
+            drain_ms = stage_ms("drain_to_sigterm"),
+            waituntil_ms = stage_ms("waituntil_wait"),
+            sigterm_to_exit_ms = stage_ms("sigterm_to_exit"),
+            placement_ms = stage_ms("placement"),
+            swap_ms = stage_ms("swap"),
+            exit_to_ready_ms = stage_ms("exit_to_ready"),
+            held_requests = summary.held,
+            rejected_timeout = summary.rejected_timeout,
+            rejected_capacity = summary.rejected_capacity,
+            "serialized DO switch summary"
+        );
+    }
+
     fn install_gen(&mut self, gen: PendingGen, launched_for: &str) {
         // Issue #401: the attempt resolved (installed below, or
         // killed as unwanted) — free its launch slot either way.
@@ -4058,9 +3873,15 @@ impl Actor {
         // store and this flag still sees `serving == false` and
         // reports not-ready rather than a false "not declared" 404.
         self.runtime.set_serving(true);
+        // #1268: record the exit→ready stage before the summary line.
+        if let Some(t) = self.do_switch_exit_at {
+            self.runtime
+                .switch_gate
+                .record_stage("exit_to_ready", t.elapsed());
+        }
         // W4-r2: routes are live — release held requests now, not at
         // the end of install bookkeeping.
-        self.runtime.switch_gate.end();
+        self.end_switch_window("ok");
         self.runtime
             .set_serving_digest(live.spec.config_digest.clone());
         self.runtime.mark_served();
@@ -4131,23 +3952,13 @@ impl Actor {
             );
             // MIG-11: last serialized-switch stage — old writer's exit
             // → new generation installed-and-serving.
-            let exit_to_ready = self
-                .do_switch_exit_at
-                .take()
-                .map(|t| t.elapsed().as_secs_f64());
-            if let Some(v) = exit_to_ready {
+            if let Some(t) = self.do_switch_exit_at.take() {
                 r.observe(
                     "of_host_do_switch_stage_seconds",
                     &[("tenant", &self.tenant_id), ("stage", "exit_to_ready")],
-                    v,
+                    t.elapsed().as_secs_f64(),
                 );
             }
-            tracing::info!(
-                tenant = %self.tenant_id,
-                wait_ms = (waited * 1000.0) as u64,
-                exit_to_ready_ms = exit_to_ready.map(|v| (v * 1000.0) as u64),
-                "serialized DO switch complete"
-            );
         }
         self.maybe_sweep_do_dirs();
         self.window.reset();
@@ -4257,7 +4068,7 @@ impl Actor {
     ///     fallback still runs, but worst-case drain+relaunch far
     ///     exceeds a request's hold budget, so requests get the
     ///     retryable 503 now instead of burning it).
-    fn revoke_early_routes(&mut self) {
+    fn revoke_early_routes(&mut self, outcome: &'static str) {
         if self.active.is_some() {
             return;
         }
@@ -4276,7 +4087,7 @@ impl Actor {
         self.runtime
             .wfop_token_routing
             .store(Arc::new(BTreeMap::new()));
-        self.runtime.switch_gate.end();
+        self.end_switch_window(outcome);
     }
 
     /// MIG-13-r3: deterministic cleanup for an abandoned prewarm
@@ -4334,12 +4145,12 @@ impl Actor {
             // failed `!swap_needed` install left them routable to the
             // just-killed warm process. The one helper clears them
             // (serving=false first, slots closed, gate released).
-            self.revoke_early_routes();
+            self.revoke_early_routes("failed");
         }
         // W4-r2: a failed switch launch leaves NO serving generation
         // (the old one was already drained) — release held requests
         // so they 503 now instead of burning their full budget.
-        self.runtime.switch_gate.end();
+        self.end_switch_window("failed");
         // MIG-11: a failed switch has no "ready" — drop the
         // exit→ready anchor so a later unrelated install cannot
         // record a bogus multi-day stage.
@@ -4544,7 +4355,7 @@ impl Actor {
             // `NoServing` instead.
             self.runtime.set_serving(false);
             // W4-r2: a mid-switch crash abandons the window — release.
-            self.runtime.switch_gate.end();
+            self.end_switch_window("crashed");
             // MIG-11: the abandoned window's stage anchor must not
             // leak into a later install's exit→ready observation.
             self.do_switch_exit_at = None;
@@ -4602,11 +4413,15 @@ impl Actor {
             // (consumed by install_gen).
             if gen.do_switch {
                 if let Some(t) = gen.sigterm_at {
+                    let elapsed = t.elapsed();
                     crate::metrics::registry().observe(
                         "of_host_do_switch_stage_seconds",
                         &[("tenant", &self.tenant_id), ("stage", "sigterm_to_exit")],
-                        t.elapsed().as_secs_f64(),
+                        elapsed.as_secs_f64(),
                     );
+                    self.runtime
+                        .switch_gate
+                        .record_stage("sigterm_to_exit", elapsed);
                 }
                 self.do_switch_exit_at = Some(Instant::now());
             }
@@ -4761,7 +4576,7 @@ impl Actor {
                 &[("tenant", &self.tenant_id), ("outcome", "failed")],
                 1.0,
             );
-            self.revoke_early_routes();
+            self.revoke_early_routes("failed");
             if let Some(ctx) = ctx {
                 self.retire_prewarm_dir(&ctx.work_dir);
             }
@@ -4806,7 +4621,7 @@ impl Actor {
             // MIG-13-r3: early-flip routes may already be live —
             // revoke them (fail closed) and retire the spent gen dir
             // deterministically, same as every other abandon path.
-            self.revoke_early_routes();
+            self.revoke_early_routes("aborted");
             self.retire_prewarm_dir(&work_dir);
             tracing::warn!(
                 tenant = %self.tenant_id,
@@ -5706,11 +5521,15 @@ impl Actor {
                     }
                     signal_process_group(gen.pid, libc::SIGTERM);
                     if gen.do_switch {
+                        let elapsed = now.duration_since(gen.entered_at);
                         crate::metrics::registry().observe(
                             "of_host_do_switch_stage_seconds",
                             &[("tenant", &self.tenant_id), ("stage", "drain_to_sigterm")],
-                            now.duration_since(gen.entered_at).as_secs_f64(),
+                            elapsed.as_secs_f64(),
                         );
+                        self.runtime
+                            .switch_gate
+                            .record_stage("drain_to_sigterm", elapsed);
                     }
                     gen.sigterm_at = Some(now);
                     continue;
@@ -5796,21 +5615,29 @@ impl Actor {
                     }
                     signal_process_group(gen.pid, libc::SIGTERM);
                     if gen.do_switch {
+                        let elapsed = now.duration_since(gen.entered_at);
                         crate::metrics::registry().observe(
                             "of_host_do_switch_stage_seconds",
                             &[("tenant", &self.tenant_id), ("stage", "drain_to_sigterm")],
-                            now.duration_since(gen.entered_at).as_secs_f64(),
+                            elapsed.as_secs_f64(),
                         );
+                        self.runtime
+                            .switch_gate
+                            .record_stage("drain_to_sigterm", elapsed);
                         // MIG-12-r2: sub-stage — the post-idle
                         // waitUntil wait INSIDE drain_to_sigterm.
                         // Only observed when the generation actually
                         // entered the wait (wu_idle_since armed).
                         if let Some(idle_since) = gen.wu_idle_since {
+                            let waituntil = now.duration_since(idle_since);
                             crate::metrics::registry().observe(
                                 "of_host_do_switch_stage_seconds",
                                 &[("tenant", &self.tenant_id), ("stage", "waituntil_wait")],
-                                now.duration_since(idle_since).as_secs_f64(),
+                                waituntil.as_secs_f64(),
                             );
+                            self.runtime
+                                .switch_gate
+                                .record_stage("waituntil_wait", waituntil);
                         }
                     }
                     gen.sigterm_at = Some(now);
@@ -6339,7 +6166,7 @@ impl Actor {
         self.runtime.set_serving(false);
         // W4-r2: tenant drain abandons any open switch window —
         // held requests release into the honest not-ready surface.
-        self.runtime.switch_gate.end();
+        self.end_switch_window("aborted");
         self.abort_pending();
         let now = Instant::now();
         if let Some(active) = self.active.take() {
@@ -6421,7 +6248,7 @@ impl Actor {
         // revoked through the one helper so held requests never
         // resolve to a killed socket. When `active` is alive the maps
         // belong to it and stay untouched.
-        self.revoke_early_routes();
+        self.revoke_early_routes("aborted");
         // Pre-spawn leases only: no child exists for this set yet
         // (the spawn task that would own it is the dying entry
         // above, already holding its own moved leases), so fencing
@@ -7114,7 +6941,15 @@ impl Actor {
                     // caller as a genuine-absence 404. With the gate
                     // already active, every entry point sees either a
                     // live slot or a held window, never a false 404.
-                    self.runtime.switch_gate.begin();
+                    // Holding disabled (`switchHoldMs = 0`) also
+                    // disables the separate hard ceiling.
+                    let hold_enabled = self.switch_hold_budget.is_some_and(|b| !b.is_zero());
+                    let hard = if hold_enabled {
+                        self.switch_hold_hard_budget
+                    } else {
+                        None
+                    };
+                    self.runtime.switch_gate.begin_switch(hard);
                     self.enter_draining(old, Instant::now(), true);
                     // MIG-11-r2: `serving` drops BEFORE the maps
                     // empty — inside the gate every waiter holds, but
@@ -7331,11 +7166,13 @@ impl Actor {
                 // switch hold — the serial path had no equivalent
                 // stage (it WAS the whole gap).
                 if let Some(t) = self.do_switch_exit_at {
+                    let elapsed = t.elapsed();
                     crate::metrics::registry().observe(
                         "of_host_do_switch_stage_seconds",
                         &[("tenant", &self.tenant_id), ("stage", "placement")],
-                        t.elapsed().as_secs_f64(),
+                        elapsed.as_secs_f64(),
                     );
+                    self.runtime.switch_gate.record_stage("placement", elapsed);
                 }
                 tracing::info!(
                     tenant = %self.tenant_id,
@@ -7579,6 +7416,7 @@ impl Actor {
                 // #409: preset the warm pid so an aborted swap's
                 // leases release only after that pid is reaped.
                 let child_pid = Arc::new(AtomicU32::new(warm.gen.pid));
+                self.runtime.switch_gate.mark_swap_started(Instant::now());
                 let task = tokio::spawn(async move {
                     let result = swap_finalize(
                         warm,
@@ -9726,7 +9564,7 @@ impl Actor {
         };
         self.runtime.set_serving(false);
         self.runtime.clear_routes();
-        self.runtime.switch_gate.end();
+        self.end_switch_window("aborted");
         self.runaway = None;
         self.runaway_kill = None;
         self.probe_in_flight = None;
@@ -11967,6 +11805,8 @@ impl SupervisorHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
 
@@ -12488,6 +12328,7 @@ mod tests {
             wait_until_grace: params.wait_until_grace,
             do_switch_wait_until_grace: params.do_switch_wait_until_grace,
             switch_hold_budget: params.switch_hold_budget,
+            switch_hold_hard_budget: params.switch_hold_hard_budget,
             wu_probe_seq: 0,
             do_usage_poll_interval: params.do_usage_poll_interval,
             next_do_usage_poll: Instant::now(),
@@ -14131,9 +13972,14 @@ mod tests {
         actor.runtime.switch_gate.begin();
         let rt = actor.runtime.clone();
         let held = tokio::spawn(async move {
-            rt.resolve_through_switch(0, Duration::from_secs(10), 256, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            rt.resolve_through_switch(
+                0,
+                Duration::from_secs(10),
+                256,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -14705,9 +14551,14 @@ mod tests {
         rt.switch_gate.begin();
         let rt2 = rt.clone();
         let waiter = tokio::spawn(async move {
-            rt2.resolve_through_switch(0, Duration::from_secs(5), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            rt2.resolve_through_switch(
+                0,
+                Duration::from_secs(5),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -14736,16 +14587,26 @@ mod tests {
         rt.switch_gate.begin();
         let rt2 = rt.clone();
         let held = tokio::spawn(async move {
-            rt2.resolve_through_switch(0, Duration::from_secs(5), 1, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            rt2.resolve_through_switch(
+                0,
+                Duration::from_secs(5),
+                1,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await
         });
         tokio::time::sleep(Duration::from_millis(20)).await;
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(5), 1, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(5),
+                1,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(
             matches!(res, Err(SwitchHoldReject::Capacity)),
@@ -14768,16 +14629,26 @@ mod tests {
         let rt = TenantRuntime::new("t");
         rt.switch_gate.begin();
         let res = rt
-            .resolve_through_switch(0, Duration::from_millis(30), 1, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_millis(30),
+                1,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(matches!(res, Err(SwitchHoldReject::Timeout)));
         rt.switch_gate.end();
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(5), 1, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(5),
+                1,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(
             matches!(res, Ok(SwitchResolve::NoServing)),
@@ -14796,9 +14667,14 @@ mod tests {
         let rt = TenantRuntime::new("t");
         // Deployed tenant, nothing ever installed → NoServing.
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(1), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(1),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(matches!(res, Ok(SwitchResolve::NoServing)));
         // A serving generation that never declared `w2` → NotDeclared.
@@ -14807,16 +14683,26 @@ mod tests {
             crate::endpoint::WorkerEndpoint::Tcp("127.0.0.1:1".parse().unwrap()),
         )]));
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(1), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w2")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(1),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w2"),
+            )
             .await;
         assert!(matches!(res, Ok(SwitchResolve::NotDeclared)));
         // Declared worker still hits.
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(1), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(1),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(matches!(res, Ok(SwitchResolve::Hit(_))));
         // And after the serving generation is gone (crash / failed
@@ -14824,9 +14710,14 @@ mod tests {
         // launch-failure regression this enum exists to catch.
         rt.test_uninstall();
         let res = rt
-            .resolve_through_switch(0, Duration::from_secs(1), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            .resolve_through_switch(
+                0,
+                Duration::from_secs(1),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await;
         assert!(matches!(res, Ok(SwitchResolve::NoServing)));
     }
@@ -14841,9 +14732,14 @@ mod tests {
         rt.switch_gate.begin();
         let rt2 = rt.clone();
         let waiter = tokio::spawn(async move {
-            rt2.resolve_through_switch(0, Duration::from_secs(60), 8, 1 << 20, |rt| {
-                rt.endpoint_slot("w1")
-            })
+            rt2.resolve_through_switch(
+                0,
+                Duration::from_secs(60),
+                8,
+                1 << 20,
+                HoldExtend::Never,
+                |rt| rt.endpoint_slot("w1"),
+            )
             .await
         });
         for _ in 0..50 {
@@ -17480,17 +17376,15 @@ mod tests {
         let (mut host, store) = purge_host(&dir);
         of_objstore::block_on_store(store.put(&format!("do/{ukey}/obj"), b"x")).unwrap();
         let mut declarer = taint_worker("wdecl", vec![], false);
-        declarer.workflows = vec![snapshot_protocol::compute_desired::WorkflowDesired {
-            service_worker_id: Some("wdef".to_string()),
-            name: "pipe".to_string(),
-            binding: "PIPE".to_string(),
-            class_name: "Pipe".to_string(),
-            unique_key: ukey.clone(),
-            limits_steps: Some(0),
-            success_retention_ms: None,
-            error_retention_ms: None,
-            concurrency_limit: None,
-        }];
+        declarer.workflows = vec![serde_json::from_value(serde_json::json!({
+            "serviceWorkerId": "wdef",
+            "name": "pipe",
+            "binding": "PIPE",
+            "className": "Pipe",
+            "uniqueKey": ukey,
+            "limitsSteps": 0
+        }))
+        .unwrap()];
         let defining = taint_worker("wdef", vec![], false);
         let tenant = snapshot_protocol::compute_desired::TenantDesired {
             networks: Vec::new(),
@@ -18528,9 +18422,9 @@ mod tests {
                 subrequests: 0,
                 outbound_connections: 0,
             },
+            traffic_split: Vec::new(),
         }
     }
-
     fn taint_tenant(
         workers: Vec<snapshot_protocol::compute_desired::WorkerDesired>,
     ) -> std::collections::BTreeSet<String> {

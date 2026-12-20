@@ -6,16 +6,18 @@
 //! through Docker's exec API. There is never a shell: argv is passed to
 //! Docker as an array, so shell metacharacters cannot reinterpret it.
 //!
-//! The primitive is deliberately small. v1 templates are:
+//! The primitive is deliberately small. v2 templates are:
 //!
-//! - `readFile` → `realpath <path>`, then `cat -- <resolved>`
-//! - `listDirectory` → `realpath <path>`, then `ls -la -- <resolved>`
+//! - `readFile` → read-only trusted helper `readFile <path>`
+//! - `listDirectory` → read-only trusted helper `listDirectory <path>`
 //! - `postgresDump` → `pg_dump --no-password --format=plain --username=<user> --dbname=<database>`
 //!
-//! Filesystem paths are canonicalized inside the container before the read.
-//! Resolution is fail closed: an unresolvable, malformed or forbidden
-//! canonical path is a mediation failure, never a fallback to the lexical
-//! request path.
+//! The trusted filesystem helper opens the requested path once, validates the
+//! canonical path of that open descriptor, and reads only the opened object.
+//! A workload rename or symlink swap can therefore no longer race a separate
+//! canonicalization probe. Resolution remains fail closed: an unresolvable,
+//! malformed, deleted or forbidden canonical path is a mediation failure,
+//! never a fallback to the lexical request path.
 //!
 //! Output is base64 in the result because exec output is bytes, not text.
 //! The stream caps are part of the contract; a larger stream is truncated
@@ -29,6 +31,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use super::docker::{DockerApi, ExecOutput};
+use super::exec_helper;
 use super::model::Assignment;
 use super::volume_backup::safe_id;
 
@@ -36,7 +39,7 @@ pub const DIR: &str = "container-exec";
 pub const RUNNER_MARKER: &str = "runner.json";
 pub const REQUEST_SUFFIX: &str = ".request.json";
 pub const RESULT_SUFFIX: &str = ".result.json";
-pub const MARKER_VERSION: u32 = 1;
+pub const MARKER_VERSION: u32 = 2;
 
 pub const MAX_STDOUT_BYTES: usize = 512 * 1024;
 pub const MAX_STDERR_BYTES: usize = 64 * 1024;
@@ -55,11 +58,11 @@ pub const T_READ_FILE: &str = "readFile";
 pub const T_LIST_DIRECTORY: &str = "listDirectory";
 pub const T_POSTGRES_DUMP: &str = "postgresDump";
 
-/// `realpath` prints one canonical path plus its newline. The cap is loose
-/// enough for the 1024-byte path bound and small enough that a hostile or
-/// broken resolver cannot grow the mediation channel.
-const REALPATH_STDOUT_CAP: usize = 2048;
-const REALPATH_STDERR_CAP: usize = 1024;
+// Exit codes in the read-only helper's internal contract. Ordinary command
+// failures (a missing file, a directory passed to readFile) remain DONE with
+// the helper's nonzero exit code; these two are mediation failures instead.
+pub const HELPER_EXIT_FORBIDDEN: i64 = 43;
+pub const HELPER_EXIT_UNTRUSTED: i64 = 44;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -148,13 +151,14 @@ pub fn unix_ms() -> u64 {
         .unwrap_or(0)
 }
 
-pub fn write_marker(standalone_dir: &Path) -> io::Result<()> {
+pub fn write_marker(standalone_dir: &Path, atomic_filesystem_reads: bool) -> io::Result<()> {
     let dir = dir(standalone_dir);
     std::fs::create_dir_all(&dir)?;
     let body = serde_json::json!({
         "version": MARKER_VERSION,
         "commands": [T_READ_FILE, T_LIST_DIRECTORY, T_POSTGRES_DUMP],
         "canonicalizesPaths": true,
+        "atomicFilesystemReads": atomic_filesystem_reads,
         "maxStdoutBytes": MAX_STDOUT_BYTES,
         "maxStderrBytes": MAX_STDERR_BYTES,
     });
@@ -275,9 +279,7 @@ impl ExecCommand {
     }
 
     /// Fixed argv template for commands that do not read through a
-    /// caller-selected filesystem path. Filesystem commands must use
-    /// [`Self::resolution_argv`] and then [`Self::final_argv`] instead: the
-    /// lexical request path is never executed directly.
+    /// caller-selected filesystem path.
     fn argv(&self) -> Result<Vec<String>, String> {
         self.validate()?;
         match self.kind.as_str() {
@@ -291,38 +293,25 @@ impl ExecCommand {
                 ),
                 format!("--dbname={}", self.database.clone().unwrap_or_default()),
             ]),
-            _ => Err("filesystem commands require path resolution".into()),
+            _ => Err("filesystem commands use the trusted helper".into()),
         }
     }
 
-    /// Canonicalization probe for a filesystem command. There is no `--`
-    /// here: BusyBox `realpath` takes no options and would treat it as another
-    /// input path. Validation already requires an absolute path, so the value
-    /// cannot be mistaken for an option.
-    fn resolution_argv(&self) -> Result<Vec<String>, String> {
+    /// One atomic trusted-helper invocation for a filesystem command. The
+    /// helper receives one extra byte of output budget so the Docker-side cap
+    /// can still distinguish a full stream from a truncated one while the
+    /// helper itself bounds what the container can emit.
+    fn filesystem_argv(&self, mount_path: &str) -> Result<Vec<String>, String> {
         self.validate()?;
+        if !exec_helper::valid_mount_path(mount_path) {
+            return Err("exec helper mount path is untrusted".into());
+        }
         match self.kind.as_str() {
             T_READ_FILE | T_LIST_DIRECTORY => Ok(vec![
-                "realpath".into(),
+                exec_helper::container_path(mount_path),
+                self.kind.clone(),
                 self.path.clone().unwrap_or_default(),
-            ]),
-            _ => Err("command has no filesystem path".into()),
-        }
-    }
-
-    /// Fixed read/list argv for an already canonicalized in-container path.
-    /// The user-controlled values are positional data, never interpreted by
-    /// a shell and never parsed as options because `--` terminates option
-    /// parsing where supported.
-    fn final_argv(&self, resolved_path: &str) -> Result<Vec<String>, String> {
-        self.validate()?;
-        match self.kind.as_str() {
-            T_READ_FILE => Ok(vec!["cat".into(), "--".into(), resolved_path.into()]),
-            T_LIST_DIRECTORY => Ok(vec![
-                "ls".into(),
-                "-la".into(),
-                "--".into(),
-                resolved_path.into(),
+                (MAX_STDOUT_BYTES + 1).to_string(),
             ]),
             _ => Err("command has no filesystem path".into()),
         }
@@ -400,101 +389,53 @@ async fn exec_once<D: DockerApi>(
     }
 }
 
-/// `realpath` output is machine input to the mediation boundary, not text
-/// for the caller. Accept exactly one bounded UTF-8 line; anything else is
-/// treated as an untrusted resolver rather than parsed leniently.
-fn parse_realpath_output(output: &ExecOutput) -> Result<String, (String, String)> {
-    let untrusted = || {
-        (
-            E_EXEC.into(),
-            "path resolver returned untrusted output".to_string(),
-        )
-    };
-    if output.exit_code != 0 {
-        return Err((E_EXEC.into(), "path resolution failed".into()));
-    }
-    if output.stdout_truncated {
-        return Err(untrusted());
-    }
-    let text = std::str::from_utf8(&output.stdout).map_err(|_| untrusted())?;
-    let Some(line) = text.strip_suffix('\n') else {
-        return Err(untrusted());
-    };
-    if line.is_empty() || line.contains('\n') || line.len() > 1024 {
-        return Err(untrusted());
-    }
-    Ok(line.to_string())
-}
-
-fn check_resolved_path(path: &str, allow_root: bool) -> Result<(), (String, String)> {
-    if forbidden_path(path) {
-        return Err((E_FORBIDDEN.into(), "resolved path is forbidden".into()));
-    }
-    if !valid_path(path, allow_root) {
-        return Err((
-            E_EXEC.into(),
-            "path resolver returned a non-canonical or invalid path".into(),
-        ));
-    }
-    Ok(())
-}
-
-fn remaining_timeout(
-    started: std::time::Instant,
-    timeout: Duration,
-) -> Result<Duration, (String, String)> {
-    match timeout.checked_sub(started.elapsed()) {
-        Some(remaining) if !remaining.is_zero() => Ok(remaining),
-        _ => Err((E_TIMEOUT.into(), "exec timed out".into())),
-    }
-}
-
 /// Execute the mediated command in `instance`. The caller has already
-/// verified ownership and deadline. Filesystem commands first resolve their
-/// target inside the container, re-check the canonical form, and only then
-/// run the read/list template against that canonical path.
+/// verified ownership, helper availability and deadline. Filesystem commands
+/// are one Docker exec into the read-only helper, so canonicalization and the
+/// bounded read/list share one trusted process and one opened descriptor.
 pub async fn run<D: DockerApi>(
     mut docker: D,
     instance: String,
     command: ExecCommand,
     timeout: Duration,
+    helper_mount_path: Option<String>,
 ) -> Result<ExecOutput, (String, String)> {
     command
         .validate()
         .map_err(|error| (E_INVALID.into(), error))?;
-    let started = std::time::Instant::now();
-    let argv = match command.kind.as_str() {
-        T_READ_FILE | T_LIST_DIRECTORY => {
-            let resolution_argv = command
-                .resolution_argv()
-                .map_err(|error| (E_INVALID.into(), error))?;
-            let resolution = exec_once(
-                &mut docker,
-                &instance,
-                &resolution_argv,
-                timeout,
-                REALPATH_STDOUT_CAP,
-                REALPATH_STDERR_CAP,
-            )
-            .await?;
-            let resolved = parse_realpath_output(&resolution)?;
-            check_resolved_path(&resolved, command.kind == T_LIST_DIRECTORY)?;
-            command
-                .final_argv(&resolved)
-                .map_err(|error| (E_INVALID.into(), error))?
-        }
-        _ => command.argv().map_err(|error| (E_INVALID.into(), error))?,
+    let filesystem = matches!(command.kind.as_str(), T_READ_FILE | T_LIST_DIRECTORY);
+    let argv = if filesystem {
+        let Some(mount_path) = helper_mount_path.as_deref() else {
+            return Err((
+                E_EXEC.into(),
+                "instance has no trusted exec helper mount".into(),
+            ));
+        };
+        command
+            .filesystem_argv(mount_path)
+            .map_err(|error| (E_EXEC.into(), error))?
+    } else {
+        command.argv().map_err(|error| (E_INVALID.into(), error))?
     };
-    let remaining = remaining_timeout(started, timeout)?;
-    exec_once(
+    let output = exec_once(
         &mut docker,
         &instance,
         &argv,
-        remaining,
+        timeout,
         MAX_STDOUT_BYTES,
         MAX_STDERR_BYTES,
     )
-    .await
+    .await?;
+    if filesystem && output.exit_code == HELPER_EXIT_FORBIDDEN {
+        return Err((E_FORBIDDEN.into(), "resolved path is forbidden".into()));
+    }
+    if filesystem && output.exit_code == HELPER_EXIT_UNTRUSTED {
+        return Err((
+            E_EXEC.into(),
+            "exec helper could not establish a trusted opened path".into(),
+        ));
+    }
+    Ok(output)
 }
 
 pub fn done_result(
@@ -535,33 +476,45 @@ mod tests {
     }
 
     #[test]
-    fn runner_marker_advertises_path_canonicalization() {
+    fn runner_marker_advertises_atomic_filesystem_reads() {
         let root = tempfile::tempdir().unwrap();
-        write_marker(root.path()).unwrap();
+        write_marker(root.path(), true).unwrap();
         let marker: serde_json::Value =
             serde_json::from_slice(&std::fs::read(dir(root.path()).join(RUNNER_MARKER)).unwrap())
                 .unwrap();
         assert_eq!(marker["version"], MARKER_VERSION);
         assert_eq!(marker["canonicalizesPaths"], true);
+        assert_eq!(marker["atomicFilesystemReads"], true);
     }
 
+    const TEST_MOUNT: &str = "/ofx-0123456789abcdef0123456789abcdef";
+
     #[test]
-    fn filesystem_commands_resolve_before_reading() {
+    fn filesystem_commands_use_one_trusted_helper_invocation() {
         let read = command(T_READ_FILE);
         assert_eq!(
-            read.resolution_argv().unwrap(),
-            ["realpath", "/etc/os-release"]
-        );
-        assert_eq!(
-            read.final_argv("/etc/os-release").unwrap(),
-            ["cat", "--", "/etc/os-release"]
+            read.filesystem_argv(TEST_MOUNT).unwrap(),
+            vec![
+                exec_helper::container_path(TEST_MOUNT),
+                "readFile".into(),
+                "/etc/os-release".into(),
+                (MAX_STDOUT_BYTES + 1).to_string(),
+            ]
         );
         assert!(read.argv().is_err());
+        assert!(read.filesystem_argv("/run/openflare-exec").is_err());
 
         let mut ls = command(T_LIST_DIRECTORY);
         ls.path = Some("/".into());
-        assert_eq!(ls.resolution_argv().unwrap(), ["realpath", "/"]);
-        assert_eq!(ls.final_argv("/").unwrap(), ["ls", "-la", "--", "/"]);
+        assert_eq!(
+            ls.filesystem_argv(TEST_MOUNT).unwrap(),
+            vec![
+                exec_helper::container_path(TEST_MOUNT),
+                "listDirectory".into(),
+                "/".into(),
+                (MAX_STDOUT_BYTES + 1).to_string(),
+            ]
+        );
     }
 
     fn output(exit_code: i64, stdout: &[u8]) -> ExecOutput {
@@ -576,47 +529,41 @@ mod tests {
         }
     }
 
-    #[test]
-    fn realpath_output_requires_exactly_one_bounded_utf8_line() {
-        assert_eq!(
-            parse_realpath_output(&output(0, b"/data/file\n")).unwrap(),
-            "/data/file"
-        );
-        for stdout in [
-            &b"/data/file"[..],
-            b"/data/file\n/other\n",
-            b"\xff\n",
-            b"\n",
-        ] {
-            assert!(
-                parse_realpath_output(&output(0, stdout)).is_err(),
-                "{stdout:?}"
-            );
-        }
-        assert!(parse_realpath_output(&output(1, b"/data/file\n")).is_err());
-        let mut truncated = output(0, b"/data/file\n");
-        truncated.stdout_truncated = true;
-        assert!(parse_realpath_output(&truncated).is_err());
-    }
+    #[tokio::test]
+    async fn helper_mediation_exit_codes_fail_closed() {
+        use crate::standalone::docker::mock::MockDocker;
 
-    #[test]
-    fn resolved_paths_recheck_kernel_and_secret_mounts() {
-        for path in [
-            "/proc/1/environ",
-            "/proc",
-            "/sys/kernel",
-            "/dev/null",
-            "/run/secrets/db-password",
+        let mut docker = MockDocker::default();
+        docker
+            .create("instance", &serde_json::json!({"HostConfig": {}}))
+            .await
+            .unwrap();
+        let read = command(T_READ_FILE);
+        let argv = read.filesystem_argv(TEST_MOUNT).unwrap();
+        for (exit_code, expected) in [
+            (HELPER_EXIT_FORBIDDEN, E_FORBIDDEN),
+            (HELPER_EXIT_UNTRUSTED, E_EXEC),
         ] {
-            let (code, _) = check_resolved_path(path, true).unwrap_err();
-            assert_eq!(code, E_FORBIDDEN, "{path}");
+            docker
+                .state()
+                .exec_results
+                .insert(argv.clone(), output(exit_code, b"mediation failure"));
+            let (code, _) = run(
+                docker.clone(),
+                "instance".into(),
+                read.clone(),
+                Duration::from_secs(1),
+                Some(TEST_MOUNT.into()),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(code, expected);
         }
-        assert!(check_resolved_path("/data/file", false).is_ok());
-        assert!(check_resolved_path("/", true).is_ok());
-        for path in ["/data/../etc/passwd", "/data//file", "relative"] {
-            let (code, _) = check_resolved_path(path, true).unwrap_err();
-            assert_eq!(code, E_EXEC, "{path}");
-        }
+        assert_eq!(
+            docker.state().execs.len(),
+            2,
+            "filesystem mediation must remain one Docker exec"
+        );
     }
 
     #[test]

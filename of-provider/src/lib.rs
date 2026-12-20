@@ -24,6 +24,7 @@ pub mod config;
 pub mod context;
 pub mod cursor;
 pub mod d1;
+pub(crate) mod deny;
 pub mod desired;
 pub mod desired_file;
 pub mod egress_guard;
@@ -38,6 +39,8 @@ pub mod kv;
 pub mod limits;
 pub mod listeners;
 pub mod metrics;
+pub mod mtls;
+pub(crate) mod mtls_route;
 pub mod pg;
 #[cfg(test)]
 pub(crate) mod pgmock;

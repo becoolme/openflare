@@ -14,6 +14,9 @@
 //! tests never need a deployed Kvrocks or Redis: the fixture is a loopback
 //! listener created in-process.
 
+#[path = "support/redis_conn.rs"]
+mod redis_conn;
+
 use of_provider::error::ProviderError;
 use of_provider::kv::KvrocksKvProvider;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -139,7 +142,7 @@ fn fake_redis(members: Vec<String>) -> FakeRedis {
 
 async fn provider_for(srv: &FakeRedis) -> KvrocksKvProvider {
     let client = redis::Client::open(format!("redis://{}/", srv.addr)).unwrap();
-    let conn = client.get_multiplexed_tokio_connection().await.unwrap();
+    let conn = redis_conn::connect(&client).await;
     KvrocksKvProvider::new(conn).without_read_retry()
 }
 

@@ -152,6 +152,11 @@ const WORKERS = [
   // forwards inference calls to the provider's configured upstream adapter
   // (responses stream through — no buffered drain).
   { serviceName: "facade-ai", entrypoint: "AiFacade", entry: "facade-ai.ts", needsBindingBackend: true },
+  // CF mTLS certificate binding — plain service binding (`env.MTLS.fetch`).
+  // Relays the upstream fetch through the provider, which presents the
+  // client certificate; key material never enters an isolate. The body
+  // streams both ways, so the budget matches the egress posture.
+  { serviceName: "facade-mtls", entrypoint: "MtlsCertificate", entry: "facade-mtls.ts", needsBindingBackend: true, cpuMs: EGRESS_CPU_MS, memoryMb: EGRESS_MEMORY_MB, subRequests: HEAVY_SUBREQUESTS },
   // MIG-16: in-process Rate Limiting binding — pure RPC entrypoint, no
   // binding-backend (state is local to the workerd process).
   { serviceName: "facade-ratelimit", entrypoint: "RateLimiter", entry: "facade-ratelimit.ts", needsBindingBackend: false },

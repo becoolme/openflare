@@ -1,9 +1,7 @@
-//! OpenFlare build artifacts for the untrusted-build → trusted-runner
-//! handoff.
+//! OpenFlare build artifacts for the untrusted-build → trusted-runner handoff.
 //!
 //! `of build --format openflare-artifact` consumes the exact worker
-//! normalization/gather/bundle pipeline used by deploys, then publishes a
-//! deterministic directory:
+//! normalization/gather/bundle pipeline used by deploys, then publishes a deterministic directory:
 //!
 //! ```text
 //! manifest.json                    canonical JSON, schema version 1
@@ -24,16 +22,16 @@
 //! explicit logical target, while the exact `{"autoProvision": true}` object
 //! records an omitted wrangler resource identifier. The trusted runner must
 //! resolve both shapes with the same control-plane translation rules used by
-//! `of deploy` before calling the plane API. Cell/team identifiers are
-//! deliberately absent.
+//! `of deploy` before calling the plane API. Cell/team identifiers are deliberately absent.
 //!
 //! Hostname provenance, additive Durable Object migrations, workflow
 //! declarations and explicit `flagship.json` apps are part of the logical
 //! deployment document because control-plane `of deploy` supports them.
 //! Durable Object rename/delete/transfer lifecycle steps remain build errors:
 //! the plane requires explicit lifecycle operations for those rather than a
-//! declarative deploy replay. Worker tags are represented exactly; the plane
-//! version API persists them.
+//! declarative deploy replay. Worker container declarations are build errors
+//! until the schema and plane deploy contract can represent them. Worker tags
+//! are represented exactly; the plane version API persists them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -70,8 +68,7 @@ const MAX_ASSET_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 /// No single artifact payload can legitimately exceed the largest file the
 /// format allows, the bundle stored document.
 const MAX_ARTIFACT_FILE_BYTES: u64 = MAX_BUNDLE_DOCUMENT_BYTES;
-/// `manifest.json` plus one bundle, one asset manifest and at most 8192
-/// asset objects.
+/// `manifest.json` plus one bundle, one asset manifest and at most 8192 asset objects.
 const MAX_ARTIFACT_FILES: usize = MAX_ASSET_FILES + 3;
 /// The exact layout has five directories. The bound only stops a hostile tree
 /// from forcing an unbounded directory walk before the layout check runs.
@@ -183,8 +180,7 @@ impl ArtifactHostnames {
 
 /// One explicitly file-provided Flagship app definition. `config` is the
 /// exact serialized module config produced by `flagship.json` normalization;
-/// apps that are bound but expected to pre-exist in the plane store are not
-/// materialized here.
+/// apps that are bound but expected to pre-exist in the plane store are not materialized here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ArtifactFlagshipApp {
@@ -531,6 +527,11 @@ fn build_artifact_bytes(
     }
     if let Some(name) = &overrides.name {
         logical_meta.name = name.clone();
+    }
+    if !logical_meta.containers.is_empty() {
+        return Err(artifact_error(
+            "openflare-artifact cannot represent container declarations",
+        ));
     }
     plane::valid_plane_id("worker name", &logical_meta.name)?;
 
@@ -2000,8 +2001,7 @@ fn verify_assets(dir: &Path, manifest: &ArtifactManifest) -> Result<(), String> 
     // Equality with the typed fields is not enough: an untrusted producer
     // controls both copies, so a bogus mode would pass the comparison above
     // and then drive asset request normalization for the tenant. Require
-    // membership in the same allowed sets the producer and the plane
-    // pre-upload validator enforce.
+    // membership in the same allowed sets the producer and the plane pre-upload validator enforce.
     if !html.is_some_and(|v| worker_pkg::ALLOWED_HTML_HANDLING.contains(&v)) {
         return Err(artifact_error("asset manifest htmlHandling is invalid"));
     }

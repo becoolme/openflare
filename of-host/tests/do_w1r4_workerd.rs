@@ -155,14 +155,6 @@ export default {
 };
 "#;
 
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 fn facade_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../facade")
 }
@@ -213,12 +205,19 @@ struct Rendered {
     spec: of_host::spec::TenantLaunchSpec,
 }
 
+fn worker_port(rt: &TenantRuntime) -> u16 {
+    let slot = rt.endpoint_slot(WORKER_ID).expect("worker route installed");
+    match slot.endpoint() {
+        WorkerEndpoint::Tcp(addr) => addr.port(),
+        endpoint => panic!("expected tcp worker endpoint, got {endpoint}"),
+    }
+}
+
 /// Render the REAL capnp for the workflow tenant, materialize embeds,
-/// rewrite the single unix socket to a pre-allocated TCP port — same
-/// post-processing contract as workerd_entry_smoke (what is under
-/// test is storage lifecycle, not the address family). `gen` makes
-/// each attempt's work dir unique like the production assembler.
-fn render_wf_spec(fx: &Fixture, port: u16, gen: u64, module: &str, compat: &str) -> Rendered {
+/// rewrite the unix sockets to ephemeral loopback TCP binds (what is
+/// under test is storage lifecycle, not the address family). `gen`
+/// makes each attempt's work dir unique like the production assembler.
+fn render_wf_spec(fx: &Fixture, gen: u64, module: &str, compat: &str) -> Rendered {
     let work_dir = fx
         .dir
         .path()
@@ -308,34 +307,33 @@ fn render_wf_spec(fx: &Fixture, port: u16, gen: u64, module: &str, compat: &str)
         }
     }
 
-    // unix sockets → pre-allocated TCP ports (sandbox forbids unix
-    // bind; the listen event reports port only, and a nonzero spec
-    // port resolves without an event address — ready.rs). The wfops
-    // endpoint also gets its own port: nothing connects to it in these
-    // tests, but workerd must still bind it — an unbound `unix:sock/`
-    // path with a missing parent dir kills the whole generation
-    // (the W3-r2 standalone cascade).
+    // unix sockets → ephemeral TCP ports (the sandbox forbids unix
+    // binds). Port 0 makes workerd allocate atomically at bind time;
+    // probing then releasing a fixed port can hand the same number to
+    // two sockets or lose it to another process before workerd starts.
+    // The wfops endpoint also gets its own bind: nothing connects to it
+    // in these tests, but workerd must still bind it — an unbound
+    // `unix:sock/` path with a missing parent dir kills the whole
+    // generation (the W3-r2 standalone cascade).
     let mut text = out.text.clone();
     let wfops_addr = format!("unix:sock/{WORKER_ID}-wfops.sock");
     assert!(
         text.contains(&wfops_addr),
         "wfops socket addr missing:\n{text}"
     );
-    let wfops_port = free_port();
-    text = text.replace(&wfops_addr, &format!("127.0.0.1:{wfops_port}"));
+    text = text.replace(&wfops_addr, "127.0.0.1:0");
     let unix_addr = format!("unix:sock/{WORKER_ID}.sock");
     assert!(
         text.contains(&unix_addr),
         "unix socket addr missing:\n{text}"
     );
-    text = text.replace(&unix_addr, &format!("127.0.0.1:{port}"));
+    text = text.replace(&unix_addr, "127.0.0.1:0");
     let cron_addr = format!("unix:sock/{WORKER_ID}-cron.sock");
     assert!(
         text.contains(&cron_addr),
         "cron socket addr missing:\n{text}"
     );
-    let cron_port = free_port();
-    text = text.replace(&cron_addr, &format!("127.0.0.1:{cron_port}"));
+    text = text.replace(&cron_addr, "127.0.0.1:0");
 
     let config_path = work_dir.join("config.capnp");
     std::fs::write(&config_path, &text).unwrap();
@@ -360,7 +358,7 @@ fn render_wf_spec(fx: &Fixture, port: u16, gen: u64, module: &str, compat: &str)
         images_endpoints: Default::default(),
         worker_endpoints: BTreeMap::from([(
             WORKER_ID.to_string(),
-            WorkerEndpoint::Tcp(format!("127.0.0.1:{port}").parse().unwrap()),
+            WorkerEndpoint::Tcp("127.0.0.1:0".parse().unwrap()),
         )]),
         qconsumer_endpoints: BTreeMap::new(),
         // The supervisor's ready check rejects any `sock-wfops-*`
@@ -369,11 +367,11 @@ fn render_wf_spec(fx: &Fixture, port: u16, gen: u64, module: &str, compat: &str)
         // never drive ops through it.
         wfops_endpoints: BTreeMap::from([(
             WORKER_ID.to_string(),
-            WorkerEndpoint::Tcp(format!("127.0.0.1:{wfops_port}").parse().unwrap()),
+            WorkerEndpoint::Tcp("127.0.0.1:0".parse().unwrap()),
         )]),
         cron_endpoints: BTreeMap::from([(
             WORKER_ID.to_string(),
-            WorkerEndpoint::Tcp(format!("127.0.0.1:{cron_port}").parse().unwrap()),
+            WorkerEndpoint::Tcp("127.0.0.1:0".parse().unwrap()),
         )]),
         // These tests never drive `/v1/wfops` — an empty token map is
         // correct (the endpoint exists only to satisfy the ready-check
@@ -432,8 +430,7 @@ async fn workflow_resumes_through_supervisor_restart() {
 
     let fx = Fixture::new();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
-    let port_a = free_port();
-    let r1 = render_wf_spec(&fx, port_a, 1, WF_MODULE, "2026-09-08");
+    let r1 = render_wf_spec(&fx, 1, WF_MODULE, "2026-09-08");
     let tenant_dir = r1.tenant_dir.clone();
     let marker = tenant_dir
         .join(WORKER_ID)
@@ -454,6 +451,7 @@ async fn workflow_resumes_through_supervisor_restart() {
     );
     let rt1 = h1.runtime();
     wait_state(&rt1, TenantState::Ready, Duration::from_secs(20)).await;
+    let port_a = worker_port(&rt1);
 
     // The sweep already ran post-install; give it a monitor tick too —
     // engine storage + its lease marker must both survive.
@@ -486,8 +484,7 @@ async fn workflow_resumes_through_supervisor_restart() {
 
     // --- holder B (new process → new holder id): restart ---
     let plc_b = holder("b", store.clone());
-    let port_b = free_port();
-    let r2 = render_wf_spec(&fx, port_b, 2, WF_MODULE, "2026-09-08");
+    let r2 = render_wf_spec(&fx, 2, WF_MODULE, "2026-09-08");
     let t0 = std::time::Instant::now();
     let h2 = of_host::supervisor::spawn_supervisor(
         TenantRuntime::new("t1"),
@@ -501,6 +498,7 @@ async fn workflow_resumes_through_supervisor_restart() {
     );
     let rt2 = h2.runtime();
     wait_state(&rt2, TenantState::Ready, Duration::from_secs(20)).await;
+    let port_b = worker_port(&rt2);
     eprintln!("restart acquire+launch took {:?}", t0.elapsed());
 
     // The instance resumes from the persisted engine state — poll
@@ -561,8 +559,7 @@ async fn workflow_resumes_when_restart_lands_past_sleep_deadline() {
 
     let fx = Fixture::new();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
-    let port_a = free_port();
-    let r1 = render_wf_spec(&fx, port_a, 1, WF_MODULE_SLOW, "2024-09-25");
+    let r1 = render_wf_spec(&fx, 1, WF_MODULE_SLOW, "2024-09-25");
     let plc_a = holder("a", store.clone());
     let h1 = of_host::supervisor::spawn_supervisor(
         TenantRuntime::new("t1"),
@@ -576,6 +573,7 @@ async fn workflow_resumes_when_restart_lands_past_sleep_deadline() {
     );
     let rt1 = h1.runtime();
     wait_state(&rt1, TenantState::Ready, Duration::from_secs(20)).await;
+    let port_a = worker_port(&rt1);
 
     let (st, _, body) = http_get(
         std::net::SocketAddr::from(([127, 0, 0, 1], port_a)),
@@ -632,8 +630,7 @@ async fn workflow_resumes_when_restart_lands_past_sleep_deadline() {
     tokio::time::sleep(Duration::from_secs(16)).await;
 
     let plc_b = holder("b", store.clone());
-    let port_b = free_port();
-    let r2 = render_wf_spec(&fx, port_b, 2, WF_MODULE_SLOW, "2024-09-25");
+    let r2 = render_wf_spec(&fx, 2, WF_MODULE_SLOW, "2024-09-25");
     let h2 = of_host::supervisor::spawn_supervisor(
         TenantRuntime::new("t1"),
         r2.spec,
@@ -646,6 +643,7 @@ async fn workflow_resumes_when_restart_lands_past_sleep_deadline() {
     );
     let rt2 = h2.runtime();
     wait_state(&rt2, TenantState::Ready, Duration::from_secs(20)).await;
+    let port_b = worker_port(&rt2);
 
     // inst1 is polled (any touch resumes via the constructor hook);
     // inst2 is NEVER touched after restart — if it completes, the only
@@ -731,8 +729,7 @@ export default {
 
     let fx = Fixture::new();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
-    let port_a = free_port();
-    let r1 = render_wf_spec(&fx, port_a, 1, WF_MODULE_ERR, "2024-09-25");
+    let r1 = render_wf_spec(&fx, 1, WF_MODULE_ERR, "2024-09-25");
     let plc_a = holder("a", store.clone());
     let h1 = of_host::supervisor::spawn_supervisor(
         TenantRuntime::new("t1"),
@@ -746,6 +743,7 @@ export default {
     );
     let rt1 = h1.runtime();
     wait_state(&rt1, TenantState::Ready, Duration::from_secs(20)).await;
+    let port_a = worker_port(&rt1);
 
     let (st, _, body) = http_get(
         std::net::SocketAddr::from(([127, 0, 0, 1], port_a)),
@@ -785,8 +783,7 @@ export default {
     // Restart — the resume path must early-return at the Errored
     // gate: the instance stays errored, the run never re-executes.
     let plc_b = holder("b", store.clone());
-    let port_b = free_port();
-    let r2 = render_wf_spec(&fx, port_b, 2, WF_MODULE_ERR, "2024-09-25");
+    let r2 = render_wf_spec(&fx, 2, WF_MODULE_ERR, "2024-09-25");
     let h2 = of_host::supervisor::spawn_supervisor(
         TenantRuntime::new("t1"),
         r2.spec,
@@ -799,6 +796,7 @@ export default {
     );
     let rt2 = h2.runtime();
     wait_state(&rt2, TenantState::Ready, Duration::from_secs(20)).await;
+    let port_b = worker_port(&rt2);
     for _ in 0..10 {
         let (_, _, body) = http_get(
             std::net::SocketAddr::from(([127, 0, 0, 1], port_b)),
@@ -842,8 +840,7 @@ async fn restart_during_resume_does_not_double_run() {
 
     let fx = Fixture::new();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
-    let port_a = free_port();
-    let r1 = render_wf_spec(&fx, port_a, 1, WF_MODULE_RESTART, "2024-09-25");
+    let r1 = render_wf_spec(&fx, 1, WF_MODULE_RESTART, "2024-09-25");
     let plc_a = holder("a", store.clone());
     let h1 = of_host::supervisor::spawn_supervisor(
         TenantRuntime::new("t1"),
@@ -857,6 +854,7 @@ async fn restart_during_resume_does_not_double_run() {
     );
     let rt1 = h1.runtime();
     wait_state(&rt1, TenantState::Ready, Duration::from_secs(20)).await;
+    let port_a = worker_port(&rt1);
 
     let (st, _, body) = http_get(
         std::net::SocketAddr::from(([127, 0, 0, 1], port_a)),
@@ -959,8 +957,7 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
 
     let fx = Fixture::new();
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
-    let port_a = free_port();
-    let r1 = render_wf_spec(&fx, port_a, 1, WF_MODULE, "2026-09-08");
+    let r1 = render_wf_spec(&fx, 1, WF_MODULE, "2026-09-08");
     let plc_a = holder("a", store.clone());
     let registry = of_host::supervisor::TenantRegistry::new();
     let rt = TenantRuntime::new("t1");
@@ -1003,8 +1000,7 @@ async fn serialized_switch_holds_requests_until_new_gen_serves() {
     assert!(st0 != 503, "gen1 must serve before the switch: {st0}");
 
     // Apply gen-2 → serialized DO switch begins.
-    let port_b = free_port();
-    let r2 = render_wf_spec(&fx, port_b, 2, WF_MODULE, "2026-09-08");
+    let r2 = render_wf_spec(&fx, 2, WF_MODULE, "2026-09-08");
     h1.send(SupervisorCmd::Apply(Box::new(r2.spec))).await;
 
     // Fire requests through the whole drain→launch→ready window:

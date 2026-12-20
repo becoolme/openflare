@@ -229,10 +229,11 @@ jobs:
           /usr/bin/arch -x86_64 /usr/bin/true
 
       # Exercise the artifact through the same installer a fresh install
-      # uses. The checkout's helper script and in-repo bundler build tree are
-      # then moved away and no loader override is set. TypeScript and
-      # JavaScript programmatic configs must both check and build; TOML is
-      # the static control and must not depend on Node at all.
+      # uses. Both checkout helper scripts and the in-repo bundler build tree
+      # are then moved away and no loader override is set. TypeScript and
+      # JavaScript programmatic wrangler configs and a programmatic
+      # cloudflare.config.ts must check and build; TOML is the static control
+      # and must not depend on Node at all.
       - name: Smoke test installed artifact
         run: |
           set -euo pipefail
@@ -254,8 +255,11 @@ jobs:
             sh scripts/install-of.sh "$OF_RELEASE_TAG" >/dev/null
           test -x "$smoke/prefix/of"
           restore_checkout() {
-            if [ -f "$smoke/checkout-loader.mjs" ]; then
-              mv "$smoke/checkout-loader.mjs" scripts/load-wrangler-config.mjs
+            if [ -f "$smoke/checkout-wrangler-loader.mjs" ]; then
+              mv "$smoke/checkout-wrangler-loader.mjs" scripts/load-wrangler-config.mjs
+            fi
+            if [ -f "$smoke/checkout-cloudflare-loader.mjs" ]; then
+              mv "$smoke/checkout-cloudflare-loader.mjs" scripts/load-cloudflare-config.mjs
             fi
             if [ -d of-bundler/target.artifact-smoke ] && [ ! -e of-bundler/target ]; then
               mv of-bundler/target.artifact-smoke of-bundler/target
@@ -269,13 +273,15 @@ jobs:
             fi
           }
           trap 'stop_release_server; restore_checkout' EXIT
-          mv scripts/load-wrangler-config.mjs "$smoke/checkout-loader.mjs"
+          mv scripts/load-wrangler-config.mjs "$smoke/checkout-wrangler-loader.mjs"
+          mv scripts/load-cloudflare-config.mjs "$smoke/checkout-cloudflare-loader.mjs"
           test -d of-bundler/target
           test ! -e of-bundler/target.artifact-smoke
           mv of-bundler/target of-bundler/target.artifact-smoke
           test ! -e scripts/load-wrangler-config.mjs
+          test ! -e scripts/load-cloudflare-config.mjs
           test ! -e of-bundler/target
-          unset OF_WRANGLER_CONFIG_LOADER OF_NODE_BIN
+          unset OF_WRANGLER_CONFIG_LOADER OF_CF_CONFIG_LOADER OF_NODE_BIN
 
           write_entry() {
             cat > "$1/src.js" <<'EOF'
@@ -317,6 +323,54 @@ jobs:
           main = "./src.js"
           compatibility_date = "2025-01-01"
           no_bundle = true
+          EOF
+
+          # The Cloudflare programmatic format needs @cloudflare/config in
+          # the project. This minimal implementation has the loader contract
+          # the helper calls, so the smoke exercises project-local package
+          # resolution without needing an npm install in the release job.
+          mkdir -p "$smoke/project-cf/node_modules/@cloudflare/config"
+          write_entry "$smoke/project-cf"
+          cat > "$smoke/project-cf/node_modules/@cloudflare/config/package.json" <<'EOF'
+          {"name":"@cloudflare/config","version":"0.0.0-smoke","type":"module","exports":{".":{"types":"./index.d.mts","import":"./index.mjs"}}}
+          EOF
+          cat > "$smoke/project-cf/node_modules/@cloudflare/config/index.mjs" <<'EOF'
+          import { pathToFileURL } from "node:url";
+
+          export function defineConfig(factory) {
+            return factory;
+          }
+
+          export function registerConfigHooks() {}
+
+          export async function loadAndParseConfig(configPath, options = {}) {
+            const mod = await import(pathToFileURL(configPath).href);
+            let config = mod.default;
+            if (typeof config === "function") config = await config(options);
+            return { config, dependencies: [configPath] };
+          }
+
+          export function convertToWranglerConfig(config) {
+            if (config.marker !== "release-cf-smoke") {
+              throw new Error("the project-local package was not used");
+            }
+            return {
+              name: config.mode === "staging" ? "release-smoke-cf" : "release-smoke-wrong-mode",
+              main: config.main,
+              compatibility_date: config.compatibilityDate,
+              no_bundle: true,
+            };
+          }
+          EOF
+          cat > "$smoke/project-cf/cloudflare.config.ts" <<'EOF'
+          import { defineConfig } from "@cloudflare/config";
+
+          export default defineConfig(({ mode }) => ({
+            marker: "release-cf-smoke",
+            main: "./src.js",
+            compatibilityDate: "2025-01-01",
+            mode,
+          }));
           EOF
 
           # A same-version forced upgrade exercises the real upgrade path:
@@ -388,10 +442,17 @@ jobs:
             for project in ts js toml; do
               (
                 cd "$smoke/project-$project" || exit 1
-                "$ofbin" check . >/dev/null
-                "$ofbin" build . >/dev/null
+                "$ofbin" check --config-sandbox=node . >/dev/null
+                "$ofbin" build --config-sandbox=node . >/dev/null
               )
             done
+            (
+              cd "$smoke/project-cf" || exit 1
+              "$ofbin" check --env staging --config-sandbox=node . >"$smoke/cf-check.out"
+              grep -q "release-smoke-cf" "$smoke/cf-check.out"
+              "$ofbin" build --env staging --config-sandbox=node . >"$smoke/cf-build.out"
+              grep -q "release-smoke-cf" "$smoke/cf-build.out"
+            )
           done
 
           fake_node="$smoke/fake-node"

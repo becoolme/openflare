@@ -81,11 +81,14 @@ test("release smoke tests programmatic and static configs with the installed art
     "wrangler.config.ts",
     "wrangler.config.js",
     "wrangler.toml",
-    "checkout-loader.mjs",
+    "cloudflare.config.ts",
+    "checkout-wrangler-loader.mjs",
+    "checkout-cloudflare-loader.mjs",
     "of-bundler/target.artifact-smoke",
     "test ! -e scripts/load-wrangler-config.mjs",
+    "test ! -e scripts/load-cloudflare-config.mjs",
     "test ! -e of-bundler/target",
-    "unset OF_WRANGLER_CONFIG_LOADER OF_NODE_BIN",
+    "unset OF_WRANGLER_CONFIG_LOADER OF_CF_CONFIG_LOADER OF_NODE_BIN",
     "upgrade \"$OF_RELEASE_TAG\" --force",
     "$smoke/upgrade-prefix/of",
     "Node.js >= 22.6",
@@ -97,8 +100,22 @@ test("release smoke tests programmatic and static configs with the installed art
     assert.ok(smoke.includes(required), `smoke step is missing ${required}`);
   }
   assert.match(smoke, /for ofbin in "\$smoke\/prefix\/of" "\$smoke\/upgrade-prefix\/of"/);
-  assert.match(smoke, /"\$ofbin" check \./);
-  assert.match(smoke, /"\$ofbin" build \./);
+  for (const command of ["check", "build"]) {
+    assert.ok(
+      smoke.includes(`"$ofbin" ${command} --config-sandbox=node . >/dev/null`),
+      `smoke step must ${command} the wrangler fixtures`,
+    );
+    assert.ok(
+      smoke.includes(
+        `"$ofbin" ${command} --env staging --config-sandbox=node . >"$smoke/cf-${command}.out"`,
+      ),
+      `smoke step must ${command} the cloudflare.config.ts fixture`,
+    );
+    assert.ok(
+      smoke.includes(`grep -q "release-smoke-cf" "$smoke/cf-${command}.out"`),
+      `smoke step must verify the cloudflare.config.ts ${command} output`,
+    );
+  }
   const staticControl = /PATH="\$smoke\/failing-node-bin:\$PATH" OF_NODE_BIN="\$smoke\/missing-node" \\\n\s+"\$smoke\/prefix\/of" (check|build) \./g;
   assert.equal(
     smoke.match(staticControl)?.length,

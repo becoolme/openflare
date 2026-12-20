@@ -18,7 +18,7 @@ use rolldown::plugin::{
     HookResolveIdReturn, HookTransformArgs, HookTransformOutput, HookTransformReturn, HookUsage,
     Plugin, PluginContext, SharedLoadPluginContext, SharedTransformPluginContext,
 };
-use rolldown_common::{ImportKind, ModuleType, Output, ResolvedExternal};
+use rolldown_common::{ImportKind, ModuleType, Output, ResolvedExternal, SourceMapType};
 
 #[path = "../../of-local/src/bundle_spec.rs"]
 mod spec;
@@ -455,6 +455,10 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
                 .unwrap_or_else(|| entry.to_string()),
         )),
         minify: spec.opts.minify.map(RawMinifyOptions::Bool),
+        // Hidden keeps `//# sourceMappingURL` out of the worker module:
+        // the map travels out of band in the control-plane version
+        // upload rather than as a publicly fetchable `.map` asset.
+        sourcemap: spec.opts.source_map.then_some(SourceMapType::Hidden),
         define: Some(
             spec.opts
                 .define
@@ -530,6 +534,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
     // resolve to these, so they must not be mistaken for file externals.
     let mut emitted = BTreeSet::new();
     let mut main_source = None;
+    let mut source_map = None;
     let mut chunks = Vec::new();
     // Every file-backed module in the graph (entry, relative imports,
     // JSON modules, `node_modules` packages) — the `dependencies` the
@@ -555,6 +560,15 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
             dependencies.insert(raw.to_string());
         }
         if chunk.is_entry {
+            if spec.opts.source_map {
+                source_map = Some(
+                    chunk
+                        .map
+                        .as_ref()
+                        .ok_or("entry source map missing")?
+                        .to_json_string(),
+                );
+            }
             main_source = Some(chunk.code.clone());
             emitted.insert(entry_name.clone());
         } else {
@@ -635,6 +649,7 @@ async fn run(spec: &BundleSpec) -> Result<BundledSpec, String> {
 
     Ok(BundledSpec {
         main_source,
+        source_map,
         chunks,
         externals: externals.into_iter().collect(),
         dependencies: dependencies.into_iter().collect(),
@@ -708,6 +723,52 @@ mod tests {
             "{:?}",
             b.dependencies
         );
+    }
+
+    #[test]
+    fn minified_entry_emits_hidden_source_map_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("helper.ts"),
+            "export function helper(x: number): number {\n  return x + 1;\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("index.ts"),
+            "import { helper } from './helper.ts';\nexport default {\n  fetch() { return new Response(String(helper(1))) }\n};\n",
+        )
+        .unwrap();
+        let opts = BundleOptsSpec {
+            minify: Some(true),
+            source_map: true,
+            ..Default::default()
+        };
+        let b = run_spec_with(dir.path(), "index.ts", "", &[], opts);
+        assert!(
+            !b.main_source.contains("sourceMappingURL"),
+            "{}",
+            b.main_source
+        );
+        let text = b.source_map.expect("entry source map");
+        let map: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(map["version"], 3);
+        assert_eq!(map["file"], "index.ts");
+        assert!(map.get("sections").is_none());
+        assert!(map["mappings"].as_str().is_some_and(|m| !m.is_empty()));
+        let sources: Vec<&str> = map["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s.as_str())
+            .collect();
+        assert!(sources.iter().any(|s| s.ends_with("index.ts")), "{sources:?}");
+        assert!(
+            sources.iter().any(|s| s.ends_with("helper.ts")),
+            "{sources:?}"
+        );
+
+        let plain = run_spec(dir.path(), "index.ts", "", &[]);
+        assert_eq!(plain.source_map, None);
     }
 
     #[test]

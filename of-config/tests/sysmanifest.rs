@@ -214,6 +214,7 @@ fn minimal() -> serde_json::Value {
         "facade-vectorize",
         "facade-browser",
         "facade-ai",
+        "facade-mtls",
         "of-egress",
         "of-no-network",
     ] {

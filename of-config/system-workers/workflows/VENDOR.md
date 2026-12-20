@@ -34,9 +34,14 @@ the same slot miniflare uses (`index.js` `#assembleConfig`).
   `WorkflowBinding` (the service entrypoint the wrapped binding calls);
   it remains the byte-pinned upstream+W1/W2 reference.
 - `binding.of.worker.js` is the OF engine fork (same exports) emitted
-  as `workflows.mjs`; it adds terminal-instance retention cleanup.
-- `wrapped-binding.worker.js` exports `makeBinding` (the
+  as `workflows.mjs`; it adds terminal-instance retention cleanup,
+  opt-in queued admission, and bounded queue re-entry for waking
+  instances.
+- `wrapped-binding.worker.js` exports `makeBinding` (the upstream
   `WrappedBinding` factory; produces the `env.WF`-shaped API).
+- `wrapped-binding.of.worker.js` is the emitted OF wrapper fork. It confirms
+  create durability and, for queued admission, treats a durable `queued`
+  status as a successful create instead of waiting for the instance to start.
 - `zod.worker.js` exports `z` (the zod namespace the engine imports
   as `miniflare:zod`). `miniflare:shared` (`index.worker.js`) is NOT
   vendored — nothing in the import closure references it
@@ -68,15 +73,47 @@ deadline without changing the upstream reference file:
   inherit a stale cleanup deadline.
 
 The fork also exports a `Coordinator` Durable Object per Workflow. It keeps
-an SQLite table of active instance ids and caps them at
-`WORKFLOW_CONCURRENCY_LIMIT` (default 4,500). `create()` fails with
-`workflow.concurrency_limit` when full; terminal status, explicit delete, or
-retention cleanup releases the slot idempotently.
+durable per-instance admission rows in SQLite and caps `active` rows at
+`WORKFLOW_CONCURRENCY_LIMIT` (default 4,500). In the default reject mode,
+`create()` fails with `workflow.concurrency_limit` when full, preserving the
+original deployment behavior.
+
+`WORKFLOW_ADMISSION_MODE=queue` opts into queued admission. The mode is
+persisted beside each new instance's metadata, so changing the deployment
+value does not rewrite the admission semantics of instances already created.
+`create()` then persists instance metadata before user code starts, leaves
+over-capacity instances in `queued` status, and promotes them in FIFO order
+when a slot is released. `WORKFLOW_QUEUE_DEPTH_LIMIT` bounds queued rows
+(default 10,000); overload fails with `workflow.queue_full`.
+Promotions are durable handoffs: the coordinator marks the row active and
+retry-wakes the engine through its own alarm until the engine acknowledges that user code
+started, so a workerd restart does not lose the wakeup. Rows whose engine
+metadata never appears are abandoned after a bounded retry window.
+
+In queued mode the engine releases its active slot when a durable wait is
+pending outside step execution (`step.sleep`, a retry delay, or
+`step.waitForEvent`). After the wait resolves, user code is still gated by
+the coordinator: it reacquires immediately when capacity is free, otherwise
+enters the FIFO scheduler only if another queued row fits under the depth
+bound. A waking instance that finds the bound full stays in `waiting` and
+retries through its admission wait loop until room opens. While deferred it
+keeps an engine alarm armed, because the coordinator only wakes queued rows;
+a process restart therefore still resumes it. It is never
+rejected and waking waves cannot grow queued rows past the bound while new
+creates keep sharing the same bounded queue. Engine init/replay makes the
+same atomic reacquire check before invoking
+`USER_WORKFLOW.run`, covering actor eviction, event delivery, alarms and
+process restarts. Terminal status, explicit delete, termination and retention
+cleanup remove both active slots and queued entries. A terminal transition
+also persists a short retry alarm for the concurrency release before using
+the long retention alarm, so a crash or coordinator RPC failure in the small
+terminal-release window cannot leak a slot until retention expiry.
 
 The signed workflow declaration can set `successRetentionMs` /
-`errorRetentionMs` (max 30 days) and `concurrencyLimit`. Per-instance
-`create({retention})` overrides are persisted before init and used at the
-terminal transition. Absent values use seven days and 4,500.
+`errorRetentionMs` (max 30 days), `concurrencyLimit`, `admissionMode` and
+`queueDepthLimit`. Per-instance `create({retention})` overrides are persisted
+before init and used at the terminal transition. Absent values use seven
+days, 4,500, reject mode and a 10,000-create queue bound.
 
 ## Local patch: W1-r5 durable resume (binding.worker.js only)
 

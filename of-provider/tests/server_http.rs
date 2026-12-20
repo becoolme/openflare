@@ -11,7 +11,7 @@ use of_provider::kv::{self, MemoryKvProvider};
 use of_provider::limits::{KV_FRAME_CONTENT_TYPE, R2_FRAME_CONTENT_TYPE, R2_JSON_CONTENT_TYPE};
 use of_provider::quota::TenantQuota;
 use of_provider::r2::{MemoryR2Provider, R2Provider};
-use of_provider::server::{tenant_router, tenant_router_with_quota, TenantService};
+use of_provider::server::{tenant_router, TenantService};
 use of_provider::unixsock;
 use of_provider::vectorize::VectorizeStore;
 use snapshot_protocol::compute_desired::{
@@ -20,7 +20,6 @@ use snapshot_protocol::compute_desired::{
 use std::sync::Arc;
 use support::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::sync::oneshot;
 
 fn service_fixture() -> (Fixture, Arc<TenantService>) {
     service_fixture_with_r2(Arc::new(MemoryR2Provider::new()))
@@ -64,6 +63,7 @@ fn service_fixture_with_r2(
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     (f, svc)
 }
@@ -97,13 +97,6 @@ fn r2_path(op: &str) -> String {
     format!("/internal/bindings/v1/r2/{}~BUCKET/{op}", WORKER)
 }
 
-fn header_ref(headers: &[(String, String)]) -> Vec<(&str, &str)> {
-    headers
-        .iter()
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect()
-}
-
 fn put_frame(header: &serde_json::Value, value: &[u8]) -> Vec<u8> {
     let header_bytes = serde_json::to_vec(header).unwrap();
     let mut frame = (header_bytes.len() as u32).to_be_bytes().to_vec();
@@ -115,38 +108,6 @@ fn put_frame(header: &serde_json::Value, value: &[u8]) -> Vec<u8> {
 /// Spawn the tenant router over loopback TCP through the same
 /// `unixsock::serve` drain path used by the production unix listener
 /// (unix `bind()` is denied in the test sandbox).
-async fn spawn_tenant(svc: Arc<TenantService>) -> (std::net::SocketAddr, oneshot::Sender<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let socket = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        unixsock::serve(listener, tenant_router(svc), async move {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap();
-    });
-    (socket, tx)
-}
-
-/// Spawn the quota-wired production router over the same loopback drain path.
-async fn spawn_tenant_with_quota(
-    svc: Arc<TenantService>,
-    quota: Arc<TenantQuota>,
-) -> (std::net::SocketAddr, oneshot::Sender<()>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let socket = listener.local_addr().unwrap();
-    let (tx, rx) = oneshot::channel::<()>();
-    tokio::spawn(async move {
-        unixsock::serve(listener, tenant_router_with_quota(svc, quota), async move {
-            let _ = rx.await;
-        })
-        .await
-        .unwrap();
-    });
-    (socket, tx)
-}
-
 #[tokio::test]
 async fn kv_protocol_end_to_end() {
     let (_f, svc) = service_fixture();
@@ -855,6 +816,7 @@ async fn missing_snapshot_fails_closed_over_http() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     let (socket, shutdown) = spawn_tenant(svc).await;
     let (status, _, body) = http_post(
@@ -988,6 +950,7 @@ fn perm_service_with_vectorize_and_timeout(
         ai: None,
         pg: None,
         vectorize,
+        mtls: None,
     })
 }
 
@@ -1587,6 +1550,7 @@ async fn saturated_tenant_permits_answer_429() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     // Hold the only global permit — the next request must 429 fast.
     let held = svc.global_permits.clone().try_acquire_owned().unwrap();
@@ -1647,6 +1611,7 @@ fn service_fixture_mp() -> (Fixture, Arc<TenantService>) {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     (f, svc)
 }
@@ -1687,6 +1652,7 @@ fn service_fixture_readonly_r2() -> (Fixture, Arc<TenantService>) {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     (f, svc)
 }
@@ -2071,6 +2037,7 @@ async fn multipart_complete_outer_timeout_is_result_unknown() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     let (socket, shutdown) = spawn_tenant(svc).await;
     let (status, created) = mp_create(socket, "mp/t").await;
@@ -2155,6 +2122,7 @@ fn tenant_svc(tenant_permits: usize, global: &Arc<tokio::sync::Semaphore>) -> Ar
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     })
 }
 
@@ -2265,6 +2233,7 @@ async fn kv_body_read_deadline_returns_typed_busy() {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     let (socket, shutdown) = spawn_tenant(svc).await;
 

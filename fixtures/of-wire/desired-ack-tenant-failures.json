@@ -34,6 +34,7 @@
     "unsafeEval": true,
     "vectorize": true,
     "versionMetadata": true,
+    "versionTrafficSplits": true,
     "workerLoader": true,
     "workflows": true,
     "workflowsCrossWorker": true,

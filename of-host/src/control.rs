@@ -11,10 +11,11 @@
 //!
 //! — NO `address` field, and `port` is 0 for unix sockets. `address`
 //! is therefore optional: when absent the host resolves the endpoint
-//! from its own rendered spec (never guessed from the event); when
-//! present it must match the spec exactly. Unknown fields are
-//! tolerated (workerd may add fields across releases); every known
-//! field is still whitelist-validated.
+//! from its own rendered spec, apart from the OS-assigned port of an
+//! ephemeral TCP bind; when present it must agree with the spec and
+//! the numeric port.
+//! Unknown fields are tolerated (workerd may add fields across
+//! releases); every known field is still whitelist-validated.
 
 use serde::Deserialize;
 
@@ -29,11 +30,13 @@ pub const MAX_TOTAL: usize = 16 * 1024;
 pub struct ListenEvent {
     /// Socket name from the capnp (`sock-<workerId>` for tenant workers).
     pub socket: String,
-    /// Reported port — 0 for unix sockets (measured on real workerd).
+    /// Reported port — 0 for unix sockets, the bound port for TCP
+    /// sockets (measured on real workerd).
     pub port: u16,
-    /// Raw `address` field — OPTIONAL: real workerd omits it for unix
-    /// sockets. `None` means "the named socket is listening"; the
-    /// endpoint comes from the spec, never from the event.
+    /// Raw `address` field — OPTIONAL: real workerd omits it. `None`
+    /// means "the named socket is listening"; the endpoint comes from
+    /// the spec, apart from the OS-assigned port of an ephemeral TCP
+    /// bind.
     pub address: Option<String>,
 }
 

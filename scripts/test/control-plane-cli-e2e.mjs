@@ -1466,6 +1466,8 @@ const server = http.createServer((req, res) => {
             binding: b.binding ?? b.name,
             unique_key: createHash('sha256').update(`${workerId}:workflow:${b.name}`).digest('hex'),
             limits_steps: b.limitsSteps ?? null,
+            admission_mode: b.admissionMode ?? null,
+            queue_depth_limit: b.queueDepthLimit ?? null,
             service_worker_id: b.scriptName && b.scriptName !== w.name ? wid(w.team, b.scriptName) : null,
             success_retention_ms: null,
             error_retention_ms: null,
@@ -1702,7 +1704,7 @@ try {
   }
   mkdirSync(join(tmp, 'wf'))
   writeFileSync(join(tmp, 'wf', 'main.js'), 'import { WorkflowEntrypoint } from "cloudflare:workers";\nexport class OrderFlow extends WorkflowEntrypoint { async run() {} }\nexport default { async fetch() { return new Response("ok") } }\n')
-  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nlimitsSteps=10\n')
+  writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\nlimitsSteps=10\nadmissionMode="queue"\nqueueDepthLimit=250\n')
   mkdirSync(join(tmp, 'wf-bad'))
   writeFileSync(join(tmp, 'wf-bad', 'main.js'), 'export class OrderFlow { async run() {} }\nexport default {}\n')
   writeFileSync(join(tmp, 'wf-bad', 'of.toml'), 'name="wf-bad-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[[workflows]]\nname="order-flow"\nbinding="WF"\nclassName="OrderFlow"\n')
@@ -1756,6 +1758,26 @@ new_sqlite_classes=["Counter"]
 [[migrations]]
 tag="v2"
 new_classes=["KvCounter"]
+`)
+  mkdirSync(join(tmp, 'containersw'))
+  writeFileSync(join(tmp, 'containersw', 'main.js'), `export class ContainerActor {}
+export default {}
+`)
+  writeFileSync(join(tmp, 'containersw', 'wrangler.toml'), `name="containers-worker"
+main="main.js"
+compatibility_date="2026-04-01"
+no_bundle=true
+
+[durable_objects]
+bindings=[{name="CONTAINER_ACTOR",class_name="ContainerActor"}]
+
+[[migrations]]
+tag="v1"
+new_sqlite_classes=["ContainerActor"]
+
+[[containers]]
+class_name="ContainerActor"
+image="nginx@sha256:${'a'.repeat(64)}"
 `)
   mkdirSync(join(tmp, 'assetsw'))
   mkdirSync(join(tmp, 'assetsw', 'public'))
@@ -2132,6 +2154,11 @@ new_classes=["KvCounter"]
   const deployBodiesBeforeBadTag = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', '--tag', 'x'.repeat(129), join(tmp, 'w')]), /--tag must be at most 128 UTF-16 code units/)
   assert.equal(deployBodies.length, deployBodiesBeforeBadTag)
+  const requestsBeforeContainerDeploy = requests.length
+  assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'containersw')]), /does not support worker container declarations/)
+  assert.match(await runErr(['deploy', '--profile', 'e2e', '--dry-run', join(tmp, 'containersw')]), /does not support worker container declarations/)
+  assert.equal(requests.length, requestsBeforeContainerDeploy)
+  assert.equal(workers.has('e2e:containers-worker'), false)
   const rb = JSON.parse(await run(['rollback', '--profile', 'e2e', '--worker', 'e2e', release7.versionId]))
   assert.equal(rb.activated, true)
   await run(['hostnames', 'add', '--profile', 'e2e', '--worker', 'e2e', 'e2e.example.com'])
@@ -3163,10 +3190,14 @@ new_classes=["KvCounter"]
   assert.equal(wfDeploy.workflowsSynced, 1)
   assert.equal(workflowPosts.at(-1).body.name, 'order-flow')
   assert.equal(workflowPosts.at(-1).body.limitsSteps, 10)
+  assert.equal(workflowPosts.at(-1).body.admissionMode, 'queue')
+  assert.equal(workflowPosts.at(-1).body.queueDepthLimit, 250)
   assert.equal((deployBodies.at(-1).bindings ?? []).some((x) => x.name === 'WF'), false)
   assert.equal(JSON.parse(await run(['workflows', 'list', '--worker', 'wf-worker', '--profile', 'e2e'])).workflows.length, 1)
-  const wfUpsert = JSON.parse(await run(['workflows', 'upsert', 'order-flow', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--limits-steps', '20', '--profile', 'e2e']))
+  const wfUpsert = JSON.parse(await run(['workflows', 'upsert', 'order-flow', '--worker', 'wf-worker', '--class-name', 'OrderFlow', '--binding', 'WF', '--limits-steps', '20', '--admission-mode', 'queue', '--queue-depth-limit', '300', '--profile', 'e2e']))
   assert.equal(wfUpsert.workflow.limits_steps, 20)
+  assert.equal(wfUpsert.workflow.admission_mode, 'queue')
+  assert.equal(wfUpsert.workflow.queue_depth_limit, 300)
   writeFileSync(join(tmp, 'wf', 'of.toml'), 'name="wf-worker"\nmainModule="main.js"\ncompatibilityDate="2024-09-25"\n\n[vars]\nWF="conflict"\n')
   const wfDeployBodiesBeforeConflict = deployBodies.length
   assert.match(await runErr(['deploy', '--profile', 'e2e', join(tmp, 'wf')]), /existing workflow declaration 'order-flow' uses binding 'WF'/)

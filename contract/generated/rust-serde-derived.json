@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
-  "source": "snapshot-protocol/src/compute_desired.rs",
-  "sourceSha256": "55452bc351ea73bc174a598332a9a6d4e70ae6aceaf346d5b08b776cabdb3606",
+  "source": "snapshot-protocol/src/compute_desired.rs, snapshot-protocol/src/container_service_binding.rs, snapshot-protocol/src/mtls_binding.rs",
+  "sourceSha256": "66e77d7f8158ab7d9f8798d294e64399f701671dfb56efff48a4e7bc874a2588",
   "structs": [
     {
       "name": "AiBinding",
@@ -1525,6 +1525,63 @@
           "name": "namespace_id",
           "wireName": "namespaceId",
           "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "permissions",
+          "wireName": "permissions",
+          "type": "BindingPermissions",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        }
+      ]
+    },
+    {
+      "name": "MtlsCertificateBinding",
+      "fields": [
+        {
+          "name": "name",
+          "wireName": "name",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "certificate_id",
+          "wireName": "certificateId",
+          "type": "String",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": false,
+            "skipSerializingIf": [],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "certificate_revision",
+          "wireName": "certificateRevision",
+          "type": "u64",
           "optional": false,
           "serde": {
             "renames": [],
@@ -3170,6 +3227,21 @@
           }
         },
         {
+          "name": "traffic_split",
+          "wireName": "trafficSplit",
+          "type": "Vec<TrafficSplitDesired>",
+          "optional": false,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Vec::is_empty"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
           "name": "network_id",
           "wireName": "networkId",
           "type": "Option<String>",
@@ -3390,6 +3462,36 @@
             "denyUnknownFields": false,
             "tag": null
           }
+        },
+        {
+          "name": "admission_mode",
+          "wireName": "admissionMode",
+          "type": "Option<String>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
+        },
+        {
+          "name": "queue_depth_limit",
+          "wireName": "queueDepthLimit",
+          "type": "Option<u32>",
+          "optional": true,
+          "serde": {
+            "renames": [],
+            "defaults": true,
+            "skipSerializingIf": [
+              "Option::is_none"
+            ],
+            "denyUnknownFields": false,
+            "tag": null
+          }
         }
       ]
     }
@@ -3410,6 +3512,7 @@
           "Vec::is_empty",
           "Option::is_none",
           "Option::is_none",
+          "Vec::is_empty",
           "Option::is_none",
           "is_false",
           "Option::is_none",
@@ -3448,7 +3551,8 @@
         "VersionMetadata",
         "Ai",
         "Browser",
-        "ContainerService"
+        "ContainerService",
+        "MtlsCertificate"
       ]
     },
     {
@@ -3512,7 +3616,6 @@
         "renames": [],
         "defaults": true,
         "skipSerializingIf": [
-          "Option::is_none",
           "Option::is_none",
           "Option::is_none",
           "Option::is_none",
@@ -3580,6 +3683,7 @@
         "PreviewRoutes",
         "PreviewSideEffects",
         "PreviewSecretBinding",
+        "TrafficSplit",
         "StandaloneContainer",
         "NetworkScope",
         "ContainerServiceTarget"
@@ -3630,6 +3734,8 @@
         "renames": [],
         "defaults": true,
         "skipSerializingIf": [
+          "Option::is_none",
+          "Option::is_none",
           "Option::is_none",
           "Option::is_none",
           "Option::is_none",

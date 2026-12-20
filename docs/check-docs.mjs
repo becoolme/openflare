@@ -8,7 +8,9 @@
 //    docs/) must exist.
 // 3. Support tiers are only Drop-in / Partial / Unsupported — the
 //    binding page `**Status:` line must match the overview table row.
-// 4. Platform codes referenced in docs ("platform code `x`" or
+// 4. Migration-classification rows for build, placement and containers
+//    stay documented and backed by normalization fixtures.
+// 5. Platform codes referenced in docs ("platform code `x`" or
 //    "code `x`") must be documented in docs/log-codes.md — the same
 //    consistency rule the of-host tests enforce.
 
@@ -38,7 +40,7 @@ const REQUIRED_SECTIONS = [
 
 // Repo-relative path prefixes worth existence-checking.
 const PATH_RE =
-  /`((?:examples|of-[a-z]+|cell-controller|facade|snapshot-protocol|shared|third_party|deploy|docs|site)\/[\w./-]+?)`/g;
+  /`((?:examples|of-[a-z]+|cell-controller|facade|snapshot-protocol|shared|third_party|deploy|docs|site|scripts)\/[\w./-]+?)`/g;
 
 function checkPaths(file, text) {
   for (const m of text.matchAll(PATH_RE)) {
@@ -61,8 +63,12 @@ for (const m of readme.matchAll(/\|\s*[^\n]*?\|\s*(\w[\w-]*)\s*\|\s*[^\n]*\|/g))
     // check every cell that looks like a tier position instead, below.
   }
 }
-// Stricter: every data row's second column must be a tier.
-for (const line of readme.split("\n")) {
+// Stricter: every data row in the binding matrix's second column must be a
+// tier. The non-binding migration-classification table below the matrix uses
+// CLI classes rather than binding tiers, so it is deliberately outside this
+// scan.
+const bindingMatrix = readme.split("### Non-binding wrangler keys")[0];
+for (const line of bindingMatrix.split("\n")) {
   if (!line.startsWith("|") || /^\|\s*-/.test(line) || /Status/.test(line) && /Why/.test(line)) continue;
   const cells = line.split("|").map((c) => c.trim()).filter(Boolean);
   if (cells.length < 2) continue;
@@ -112,7 +118,108 @@ for (const f of ["wrangler-config.md", "compatibility.md", "cli-reference.md"]) 
   checkPaths(`docs/${f}`, readFileSync(p, "utf8"));
 }
 
-// ---- 4: platform codes must be documented in log-codes.md ----
+// ---- 4: migration-classification documentation stays pinned to fixtures ----
+// Issue-level regression checks: `build`, `placement`, and `containers` were
+// historically lumped into one ignored/unsupported bucket even though the CLI
+// treats them differently. Keep the user-facing rows and the normalization
+// fixtures in lockstep.
+const wranglerConfig = readFileSync(join(docsDir, "wrangler-config.md"), "utf8");
+const requireWranglerText = (needle) => {
+  if (!wranglerConfig.includes(needle)) {
+    fail("docs/wrangler-config.md", `missing migration-classification text: ${needle}`);
+  }
+};
+for (const needle of [
+  "## Migration classification at a glance",
+  "## Normalized runtime settings",
+  "## Rejected / unsupported fields",
+  "| `build` | CLI build effect |",
+  "`of check` is therefore not side-effect-free",
+  "| `placement`, including `placement.mode` | accepted but unapplied hint |",
+  "| `containers` | normalized runtime setting (partial) |",
+  "## CLI build effects",
+  "### Containers",
+  "image_build_context",
+  "rollout",
+]) {
+  requireWranglerText(needle);
+}
+const rejectedSection = wranglerConfig.split("## Rejected")[1]?.split("## Changelog")[0] ?? "";
+if (rejectedSection.includes("`containers`")) {
+  fail("docs/wrangler-config.md", "Rejected section still classifies `containers` as unsupported");
+}
+if (!readme.includes("| [Containers](containers.md) | Partial |")) {
+  fail("docs/bindings/README.md", "overview missing a Partial Containers row");
+}
+if (!readme.includes("| `build` | CLI build effect |")) {
+  fail("docs/bindings/README.md", "non-binding key table missing the CLI build effect row");
+}
+if (!readme.includes("| `placement`, including `placement.mode` | accepted but unapplied hint |")) {
+  fail("docs/bindings/README.md", "non-binding key table missing the placement hint row");
+}
+for (const line of readme.split("\n")) {
+  if (line.includes("| Unsupported |") && (line.includes("`containers`") || line.includes("`placement.mode`"))) {
+    fail("docs/bindings/README.md", `unsupported row still contains containers or placement: ${line}`);
+  }
+}
+const compatibility = readFileSync(join(docsDir, "compatibility.md"), "utf8");
+if (!compatibility.includes("| Containers | Partial | [bindings/containers.md](bindings/containers.md) |")) {
+  fail("docs/compatibility.md", "summary missing a Partial Containers row");
+}
+if (!compatibility.includes("(`placement` is an accepted but unapplied hint)")) {
+  fail("docs/compatibility.md", "platform differences missing the unapplied placement classification");
+}
+const compatibilityUnsupported = compatibility.split("## Unsupported bindings")[1]?.split("## Error taxonomy")[0] ?? "";
+if (compatibilityUnsupported.includes("`containers`")) {
+  fail("docs/compatibility.md", "unsupported-bindings section still classifies `containers` as unsupported");
+}
+for (const [file, text] of [
+  ["docs/compatibility.md", compatibility],
+  ["docs/cli-reference.md", readFileSync(join(docsDir, "cli-reference.md"), "utf8")],
+]) {
+  if (!text.includes("`[build] command` also runs through `sh -c`")) {
+    fail(file, "config-sandbox warning omits static custom-build execution");
+  }
+}
+const containersPath = join(bindingsDir, "containers.md");
+if (!existsSync(containersPath)) {
+  fail("docs/bindings/containers.md", "missing containers binding page");
+} else {
+  const containersPage = readFileSync(containersPath, "utf8");
+  for (const needle of [
+    "minimum declaration accepted by the standalone packaging path",
+    "compatibility_date = \"2026-04-01\"",
+    "new_sqlite_classes",
+    "containers_pid_namespace",
+    "`max_instances` is an optional integer in `0..=1024`",
+    "`of dev` never wires the container data plane",
+    "image_build_context",
+    "rollout",
+    "of check` performs offline packaging",
+    "Control-plane deploys and `of build --format openflare-artifact` fail",
+  ]) {
+    if (!containersPage.includes(needle)) {
+      fail("docs/bindings/containers.md", `missing container documentation text: ${needle}`);
+    }
+  }
+}
+const vectorFile = JSON.parse(readFileSync(join(root, "shared/of-project-config-vectors.json"), "utf8"));
+const vectorNames = new Set(vectorFile.vectors.map((vector) => vector.name));
+for (const name of [
+  "build command table is omitted from normalized config",
+  "placement smart hint is accepted and dropped",
+  "containers strict default declaration normalized",
+  "containers durable_object named images normalized",
+  "containers rollout key rejected",
+  "containers image_build_context rejected",
+  "containers nested image dockerfile rejected",
+]) {
+  if (!vectorNames.has(name)) {
+    fail("shared/of-project-config-vectors.json", `missing migration-classification vector: ${name}`);
+  }
+}
+
+// ---- 5: platform codes must be documented in log-codes.md ----
 const logCodes = readFileSync(join(docsDir, "log-codes.md"), "utf8");
 const docFiles = [
   join(docsDir, "compatibility.md"),

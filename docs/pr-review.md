@@ -26,14 +26,17 @@ apply.
 1. List open, non-draft PRs in both repositories, with `mergeable`,
    `mergeStateStatus`, head SHA and failing checks.
 2. Skip PRs already in the merge queue and PRs whose head changed while you
-   were reviewing; pick them up next round.
+   were reviewing; pick them up next round. Skip PRs labelled `blocked`
+   unless their blocker has changed: the dependency merged, the owner
+   decided, or the head moved (see "Deferring a PR").
 3. Fix the most blocked PRs first: merge conflicts, then failing required
    checks. One or two per round is enough; finish them properly.
 4. Review every PR you will merge (see below), then enqueue the green ones in
    ascending PR number, or batch them (see "Batching") when the backlog is
    large.
 5. Report in a few lines: what you fixed, what you enqueued or merged, and
-   what is still blocked and why.
+   what is still blocked and why. Every PR you report as blocked carries the
+   `blocked` label and a comment that says why.
 
 ## Reviewing a diff
 
@@ -48,7 +51,23 @@ Review the diff against main, not the description.
   a blocker.
 - Cross-repository contract: a Runtime protocol or schema change needs the
   matching Control change and an `OPENFLARE_CONTRACT_REV` bump; Control
-  generated files must come from that pinned Runtime revision.
+  generated files must come from that pinned Runtime revision. The pinned
+  revision must also build in every image Control CI builds from it (the
+  all-in-one e2e jobs build Runtime Dockerfiles); if it does not, fix Runtime
+  first and pin its merge commit, not the PR head.
+- Dependency bumps: a bump of one crate or package from a family that moves
+  together (for example `arrow` with `parquet`) needs the whole family. Look
+  for two majors of the same crate in the lockfile, and for data written by
+  one component and read by another (a writer and a reader on different
+  library majors can disagree on the file format even when both compile). A
+  major bump with API changes is a migration: do it in its own PR, or defer
+  the bump PR (see "Deferring a PR").
+- Caches and derived state: for a cache invalidated by triggers, version
+  counters or ETags, compare the set of inputs that invalidate it with
+  everything the producer actually reads, including tables reached through
+  helpers. Check that columns named in trigger bodies exist (PL/pgSQL
+  resolves `NEW.<column>` only when the trigger runs), and that a write
+  committed during a render cannot leave a stale entry marked fresh.
 - End-to-end flow: follow the feature from API or UI to the Runtime and back.
   Open one issue per missing link that the PR does not cover.
 - Tests: new behaviour has a test that fails without the change. Reject
@@ -68,10 +87,12 @@ checks, conflicts and small findings. Every functional fix comes with a
 regression test that fails without it. Do not merge a PR with a known
 functional problem and plan to fix it later.
 
-Hold a PR only for a real design or product decision; even then, prefer
+Hold a PR only for a real design or product decision, a dependency that
+has not landed, or work too large for the PR's scope; even then, prefer
 landing the companion change yourself and say what you chose in a PR
-comment. If the PR's approach is wrong and cannot be fixed within its scope,
-close it with a short reason and open an issue or a replacement PR.
+comment. A held PR is deferred as "Deferring a PR" describes. If the PR's
+approach is wrong and cannot be fixed within its scope, close it with a
+short reason and open an issue or a replacement PR.
 
 - Work in a temporary `git worktree`; remove it and any temporary refs
   afterwards.
@@ -79,7 +100,13 @@ close it with a short reason and open an issue or a replacement PR.
   or force-push a shared PR branch. If a history rewrite is unavoidable, use
   `--force-with-lease=<branch>:<full expected sha>`.
 - Hand-written files keep both sides' intent. Regenerate generated files with
-  their generator; never hand-merge them.
+  their generator; never hand-merge them. After resolving a conflict in
+  prose, search the PR's text for statements that main has since made false
+  (for example a key the PR still lists as ignored after main started
+  supporting it).
+- Merging main can bring in new gates (registries, ratchets, inventories).
+  Run them on the merged tree, and add entries in place; do not re-sort or
+  reformat a registry file to add one entry.
 - Do not update a branch only to catch up with main; the merge queue tests
   each PR on top of main.
 - Keep fixes inside the PR's scope. Revert unrelated changes produced by
@@ -91,6 +118,37 @@ close it with a short reason and open an issue or a replacement PR.
   remaining risk. Leave a short comment saying what you changed and why.
 - After pushing, the PR goes through review and CI again at the new head
   before it is merged.
+
+## Deferring a PR
+
+When you recommend not handling a PR for now, record that on the PR instead
+of only in your round report, so the next reviewer does not redo the same
+investigation. Typical reasons: it waits on another PR or a pin bump, it
+needs an owner decision, or it needs a migration larger than its scope (for
+example a dependency major with API changes). A failing check or conflict
+you can fix yourself is not a reason to defer.
+
+1. Leave one comment that says:
+   - what blocks the PR, linking the PR, issue or decision it waits on;
+   - what you tried and what happened (commands and the error or failing
+     test, with no machine details);
+   - what would unblock it and the next step (for example "bump to datafusion
+     56 in a separate PR, then rebase this one").
+2. Add the label: `gh pr edit <N> --add-label blocked`. Both repositories
+   define `blocked` ("waiting on a decision or dependency").
+3. If the blocker has no issue or PR yet, open one and link it, so the
+   dependency is tracked somewhere other than the deferred PR.
+4. Stop any watcher that would enqueue the PR, and dequeue it if it is
+   queued.
+
+Findings that point at an exploitable vulnerability are not written in the
+comment; fix them through a neutral PR (see "Trust and safety") and say only
+that the PR waits on it.
+
+Each round, check `blocked` PRs only for a change in their blocker. When it
+clears, remove the label (`gh pr edit <N> --remove-label blocked`), say so in
+a short comment, and handle the PR as usual. Update the comment, rather than
+adding a new one, if the reason changes.
 
 ## Local checks before pushing
 
@@ -105,6 +163,10 @@ Run the checks CI runs for the touched area, with the same flags:
 - Behaviour that depends on Linux or on running as root (permissions,
   ownership, namespaces) must be tested in a Linux container, not only on
   macOS. Note which cases were skipped where.
+- A local failure is environmental only if the same test also fails on
+  `origin/main` in the same setup (for example a test that needs a helper
+  binary you have not built). List such tests in the Test plan as not run
+  locally, with the reason; never count them as passed.
 - Clean up afterwards as AGENTS.md "Clean up after local testing" describes.
 
 ## Merging
@@ -115,8 +177,12 @@ Run the checks CI runs for the touched area, with the same flags:
   investigate if they fail again.
 - Enqueue with `gh pr merge <N> --match-head-commit <reviewed sha>` so a
   later push cannot slip in unreviewed.
-- To push a fix to a PR that is already enqueued, dequeue it first, then
-  re-review and enqueue the new head after CI passes.
+- To push a fix to a PR that is already enqueued, stop any watcher that
+  would enqueue it and dequeue it first, then re-review and enqueue the new
+  head after CI passes.
+- A watcher that waits for checks and then enqueues must pass the reviewed
+  SHA, and give up if the head changes, a required check fails or the PR
+  conflicts. It must not enqueue on its own judgement of what to merge.
 - Respect stacked PRs and the merge order stated in `Notes`.
 
 ## Batching

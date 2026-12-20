@@ -96,12 +96,26 @@ impl Authorizer {
                 return Err(deny(ForbiddenReason::BindingIdMismatch));
             }
         }
-        let worker = view
-            .workers
-            .get(&identity.binding_worker_id)
-            .ok_or_else(|| deny(ForbiddenReason::WorkerNotFound))?;
+        let worker = match view.workers.get(&identity.binding_worker_id) {
+            Some(worker) => worker,
+            // Synthetic traffic-split instances render under a derived
+            // worker id but reuse the production worker's bindings. Map
+            // the derived id back to its owning view so the active,
+            // split, and draining pins authorize the call (a draining
+            // split version therefore survives rollback).
+            None => {
+                let owner = view
+                    .synthetic_workers
+                    .get(&identity.binding_worker_id)
+                    .ok_or_else(|| deny(ForbiddenReason::WorkerNotFound))?;
+                view.workers
+                    .get(owner)
+                    .ok_or_else(|| deny(ForbiddenReason::WorkerNotFound))?
+            }
+        };
         let Some(pin) = std::iter::once(&worker.active)
             .chain(worker.draining.iter())
+            .chain(worker.traffic_split.iter())
             .find(|p| p.version_id == identity.version_id)
         else {
             return Err(deny(ForbiddenReason::VersionMismatch));

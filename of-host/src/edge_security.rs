@@ -5,7 +5,7 @@ use of_config::Cidr;
 use snapshot_protocol::edge::{Action, Condition, Field, Op, Policy, Rule};
 use std::{
     collections::{HashMap, VecDeque},
-    net::IpAddr,
+    net::{IpAddr, Ipv6Addr},
     sync::Mutex,
     time::Instant,
 };
@@ -187,6 +187,15 @@ impl Buckets {
         true
     }
 }
+// The address a rate-limit bucket is keyed on. IPv4-mapped IPv6 addresses
+// count as IPv4, and IPv6 is masked to its /64 prefix, because one host
+// usually holds a whole /64 and could otherwise rotate through it.
+fn rate_limit_ip(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6(Ipv6Addr::from(u128::from(v6) & (u128::MAX << 64))),
+        v4 => v4,
+    }
+}
 #[derive(Default)]
 pub struct Engine {
     buckets: Mutex<Buckets>,
@@ -194,7 +203,7 @@ pub struct Engine {
 }
 impl Engine {
     pub fn drain(&self) -> Vec<serde_json::Value> {
-        std::mem::take(&mut *self.events.lock().unwrap())
+        std::mem::take(&mut *self.events.lock().unwrap_or_else(|e| e.into_inner()))
     }
     pub fn check(&self, p: &Compiled, t: &RouteTarget, v: Visitor<'_>) -> Option<u16> {
         let team = t.tenant_id();
@@ -219,12 +228,12 @@ impl Engine {
                     continue;
                 }
                 if limit
-                    && self.buckets.lock().unwrap().take(
+                    && self.buckets.lock().unwrap_or_else(|e| e.into_inner()).take(
                         (
                             team.into(),
                             resource.into(),
                             r.id.clone(),
-                            v.ip,
+                            v.ip.map(rate_limit_ip),
                             r.simulate,
                             r.rate,
                             r.period,
@@ -235,7 +244,7 @@ impl Engine {
                 {
                     continue;
                 }
-                let mut events = self.events.lock().unwrap();
+                let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
                 if events.len() < 512 {
                     let time = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
@@ -405,6 +414,49 @@ mod tests {
                 "host {host:?}, op {op:?}, value {value:?}"
             );
         }
+    }
+
+    #[test]
+    fn edge_security_rate_limit_keys_canonicalize_and_mask_ipv6() {
+        let target = RouteTarget::Container(crate::route::ContainerRoute {
+            tenant_id: "t".into(),
+            container_id: "app".into(),
+            port_name: "web".into(),
+        });
+        let policy: Policy = serde_json::from_value(serde_json::json!({
+            "lists": {},
+            "rules": [{
+                "id": "r", "action": "limit", "resource": "", "port": "", "host": "",
+                "rate": 1, "period": 60, "burst": 1, "simulate": false, "groups": []
+            }]
+        }))
+        .unwrap();
+        let compiled = Compiled::new(&policy).unwrap();
+        let req = Request::new(axum::body::Body::empty());
+        let check = |engine: &Engine, ip: &str| {
+            engine.check(
+                &compiled,
+                &target,
+                Visitor {
+                    req: &req,
+                    ip: Some(ip.parse().unwrap()),
+                    country: None,
+                    asn: None,
+                    host: "app.example.com",
+                },
+            )
+        };
+        let engine = Engine::default();
+        assert_eq!(check(&engine, "2001:db8:1:2::1"), None);
+        assert_eq!(
+            check(&engine, "2001:db8:1:2:abcd:ef01:2345:6789"),
+            Some(429)
+        );
+        assert_eq!(check(&engine, "2001:db8:1:3::1"), None);
+
+        let engine = Engine::default();
+        assert_eq!(check(&engine, "::ffff:203.0.113.10"), None);
+        assert_eq!(check(&engine, "203.0.113.10"), Some(429));
     }
 
     #[test]

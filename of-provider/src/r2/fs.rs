@@ -26,6 +26,7 @@ use crate::limits::{
 };
 use async_trait::async_trait;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use super::wire::{
@@ -88,7 +89,11 @@ fn read_object_with_header_len_and_cap(
     body: bool,
     max_body_bytes: Option<u64>,
 ) -> std::io::Result<Option<StoredObjectRead>> {
-    let mut f = match std::fs::File::open(path) {
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)
+    {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -710,18 +715,24 @@ impl FsR2Inner {
         Ok(lock)
     }
 
-    /// Drop the object-lock entry iff the caller is its last user:
-    /// the map's `Arc` plus the caller's clone are the only two
-    /// references (`strong_count == 2`), checked under the map lock
-    /// so no clone can slip in between check and removal. A
-    /// concurrent waiter keeps the entry alive and the last finisher
-    /// removes it, so entries never accumulate per distinct key.
-    fn drop_object_lock_if_last(&self, path: &std::path::Path, lock: &Arc<Mutex<()>>) {
+    /// Drop the object-lock entry iff the caller is its last user.
+    /// The caller's clone is taken by value and dropped under the map
+    /// lock before the refcount is checked, so two back-to-back
+    /// finishers cannot both count their own clone and both keep the
+    /// entry. Holding the map lock across the check means no
+    /// `object_lock` caller can clone the map entry before removal; a
+    /// concurrent waiter already holds its own reference and keeps the
+    /// entry alive for that waiter to remove when it finishes.
+    fn drop_object_lock_if_last(&self, path: &std::path::Path, lock: Arc<Mutex<()>>) {
         let key = format!("{}", path.display());
         let mut map = self.object_locks.lock().unwrap_or_else(|e| e.into_inner());
+        if !map.get(&key).is_some_and(|held| Arc::ptr_eq(held, &lock)) {
+            return;
+        }
+        drop(lock);
         if map
             .get(&key)
-            .is_some_and(|held| Arc::ptr_eq(held, lock) && Arc::strong_count(lock) == 2)
+            .is_some_and(|held| Arc::strong_count(held) == 1)
         {
             map.remove(&key);
         }
@@ -745,7 +756,7 @@ impl FsR2Inner {
             let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             f()
         };
-        self.drop_object_lock_if_last(path, &lock);
+        self.drop_object_lock_if_last(path, lock);
         result
     }
 
@@ -2076,6 +2087,11 @@ impl FsR2Inner {
 }
 
 #[cfg(test)]
+mod object_lock_tests;
+#[cfg(test)]
+mod security_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -2339,68 +2355,6 @@ mod tests {
         assert!(
             provider.inner.object_locks.lock().unwrap().is_empty(),
             "per-object lock entries must not accumulate per distinct key"
-        );
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    /// Issue #620: the per-object lock map has a hard ceiling while
-    /// every entry is referenced by an in-flight writer; a new
-    /// distinct key is refused before allocating an entry, an
-    /// already-locked key still resolves, and once the held clones
-    /// drop the idle entries are reclaimed and the map drains.
-    #[test]
-    fn object_lock_map_is_capped_and_drains_when_idle() {
-        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .expect("crate dir has a workspace parent")
-            .join("target/tmp-issue620-object-lock-cap")
-            .join(uuid::Uuid::now_v7().hyphenated().to_string());
-        std::fs::create_dir_all(&base).unwrap();
-        let root = base.join("r2");
-        let provider = FsR2Provider::new(root.clone(), 64 * 1024 * 1024).unwrap();
-        let inner = &provider.inner;
-        let bdir = root
-            .join(of_securefs::segment_encode("t1"))
-            .join(of_securefs::segment_encode("b1"));
-        let mut held = Vec::new();
-        for i in 0..MAX_OBJECT_LOCKS {
-            held.push(
-                inner
-                    .object_lock(&object_path(&bdir, &format!("key-{i}")))
-                    .unwrap(),
-            );
-        }
-
-        let existing = inner.object_lock(&object_path(&bdir, "key-0")).unwrap();
-        assert!(Arc::ptr_eq(&existing, &held[0]));
-        drop(existing);
-
-        let new_path = object_path(&bdir, "one-too-many");
-        assert!(
-            matches!(
-                inner.object_lock(&new_path),
-                Err(ProviderError::R2Overloaded)
-            ),
-            "saturated object-lock map must refuse a new distinct key"
-        );
-        assert!(
-            !inner
-                .object_locks
-                .lock()
-                .unwrap()
-                .contains_key(&format!("{}", new_path.display())),
-            "refused key must not allocate a lock entry"
-        );
-
-        // Idle entries are reclaimed before the ceiling is enforced,
-        // and a completed locked section drops its own entry.
-        drop(held);
-        inner
-            .with_object_lock(&new_path, || Ok::<(), ProviderError>(()))
-            .unwrap();
-        assert!(
-            inner.object_locks.lock().unwrap().is_empty(),
-            "idle object-lock entries must drain"
         );
         let _ = std::fs::remove_dir_all(&base);
     }

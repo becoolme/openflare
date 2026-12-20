@@ -10,6 +10,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 
+use super::mounts::volume_mount_targets;
 use super::naming;
 use crate::docker_control::{percent_encode, DockerControl};
 
@@ -47,6 +48,10 @@ pub struct Inspected {
     pub memory_max_bytes: Option<u64>,
     /// Names of the Docker named volumes mounted into the container.
     pub volume_names: Vec<String>,
+    /// Named volume -> in-container mount destination, as configured in the
+    /// container's mount namespace. Mediated exec uses this to locate its
+    /// unpredictable helper mount rather than trusting a stable tenant-visible path.
+    pub volume_mounts: BTreeMap<String, String>,
 }
 
 /// Disk usage of one local volume, from `GET /system/df`.
@@ -289,22 +294,6 @@ impl RealDocker {
     }
 }
 
-/// Names of `Type: volume` entries in a Docker mounts array (`key` is `Name`
-/// in inspect output, `Source` in a create body).
-fn volume_mount_names(mounts: Option<&Value>, key: &str) -> Vec<String> {
-    mounts
-        .and_then(Value::as_array)
-        .map(|mounts| {
-            mounts
-                .iter()
-                .filter(|mount| mount.get("Type").and_then(Value::as_str) == Some("volume"))
-                .filter_map(|mount| mount.get(key).and_then(Value::as_str))
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// `Volumes` of a `/system/df` response. `UsageData.Size` is `-1` when Docker
 /// could not size a volume; such volumes are left out.
 pub(crate) fn parse_volume_sizes(value: &Value) -> BTreeMap<String, VolumeSize> {
@@ -518,6 +507,7 @@ impl DockerApi for RealDocker {
         }
         let value = parse(&body, "container inspect")?;
         let state = value.get("State").cloned().unwrap_or(Value::Null);
+        let volume_mounts = volume_mount_targets(value.get("Mounts"), "Name", "Destination");
         Ok(Some(Inspected {
             running: state
                 .get("Running")
@@ -533,7 +523,8 @@ impl DockerApi for RealDocker {
                 .pointer("/HostConfig/Memory")
                 .and_then(Value::as_u64)
                 .filter(|bytes| *bytes > 0),
-            volume_names: volume_mount_names(value.get("Mounts"), "Name"),
+            volume_names: volume_mounts.keys().cloned().collect(),
+            volume_mounts,
         }))
     }
 
@@ -1393,17 +1384,19 @@ pub mod mock {
                 .collect())
         }
         async fn inspect(&mut self, name: &str) -> io::Result<Option<Inspected>> {
-            Ok(self.state().containers.get(name).map(|c| Inspected {
-                running: c.running,
-                exit_code: c.exit_code,
-                started_at: None,
-                memory_max_bytes: c.body["HostConfig"]["Memory"]
-                    .as_u64()
-                    .filter(|bytes| *bytes > 0),
-                volume_names: super::volume_mount_names(
-                    c.body.pointer("/HostConfig/Mounts"),
-                    "Source",
-                ),
+            Ok(self.state().containers.get(name).map(|c| {
+                let volume_mounts =
+                    volume_mount_targets(c.body.pointer("/HostConfig/Mounts"), "Source", "Target");
+                Inspected {
+                    running: c.running,
+                    exit_code: c.exit_code,
+                    started_at: None,
+                    memory_max_bytes: c.body["HostConfig"]["Memory"]
+                        .as_u64()
+                        .filter(|bytes| *bytes > 0),
+                    volume_names: volume_mounts.keys().cloned().collect(),
+                    volume_mounts,
+                }
             }))
         }
         async fn volume_sizes(&mut self) -> io::Result<BTreeMap<String, VolumeSize>> {

@@ -14,6 +14,9 @@ From `examples/standalone-workflow/wrangler.toml`:
 name = "order-flow"
 binding = "WF"
 class_name = "OrderFlow"
+# Optional queued-admission rollout:
+# admission_mode = "queue"
+# queue_depth_limit = 10000
 ```
 
 ## Where it runs
@@ -55,9 +58,9 @@ entry from config does not delete the plane row or its instances. Use
 `of workflows delete <workflow> --worker <name> --profile <p>` to remove a
 declaration explicitly. `of workflows list --worker <name>` reads the current
 rows and `of workflows upsert` creates or updates one declaration. The CLI
-currently exposes `className`, `binding`, `limitsSteps` and `scriptName`; the
-server-minted `uniqueKey` remains stable because it is derived from defining
-worker plus workflow name.
+currently exposes `className`, `binding`, `limitsSteps`, `scriptName`,
+`admissionMode` and `queueDepthLimit`; the server-minted `uniqueKey` remains
+stable because it is derived from defining worker plus workflow name.
 
 Read-only observability rides the same command family:
 `of workflows stats <workflow> --worker <name>` shows op counters plus the
@@ -90,12 +93,32 @@ never reported as success.
 
 ## Known differences from Cloudflare
 
-- **Per-Workflow concurrency limit.** A per-Workflow coordinator DO caps
-  active instances (default 4,500; `concurrencyLimit` in the signed
-  workflow declaration can lower it to 1). `create()` over the cap fails
-  with `workflow.concurrency_limit` instead of queueing. The slot is
-  released on completion/error/termination or explicit delete. This is a
-  per-Workflow cap, not Cloudflare's account-wide quota.
+- **Per-Workflow concurrency limit and opt-in queued admission.** A
+  per-Workflow coordinator DO caps active instances (default 4,500;
+  `concurrencyLimit` in the signed workflow declaration can lower it to 1).
+  With the default `admission_mode = "reject"` behavior, `create()` over the
+  cap fails with `workflow.concurrency_limit`; existing deployments keep this
+  behavior when the field is absent. With `admission_mode = "queue"`
+  (`admissionMode` in `of.toml` and plane declarations), `create()` instead
+  persists the instance in `queued` status and the coordinator starts it in
+  FIFO order when a slot is released. `queue_depth_limit` / `queueDepthLimit`
+  bounds queued rows (default 10,000, max 100,000); a create beyond that
+  bound fails with `workflow.queue_full`. Instances already admitted that are
+  returning from a wait are never rejected at that bound; if no queued row
+  fits they stay in the waiting state and retry until room opens, so a wake
+  wave cannot exceed the bound or permanently block later creates.
+- **Wait-time slot release in queued-admission mode.** When a running
+  instance reaches a durable wait outside step execution - `step.sleep`, a
+  step retry delay, or `step.waitForEvent` - it releases its active slot so a
+  queued instance can start. The wait may complete at any time, but user code
+  does not resume until the instance reacquires a slot; if none is free it
+  re-enters the FIFO scheduler. Completion, error, termination, explicit
+  delete, and terminal retention cleanup remove admissions and queue entries.
+  This behavior is enabled only with `admission_mode = "queue"`; legacy
+  reject mode keeps slots for the whole run. The mode is persisted with each
+  instance at creation, so editing the declaration later does not rewrite the
+  admission semantics of instances that already exist. Both caps are
+  per-Workflow, not Cloudflare's account-wide quota.
 - **No per-instance subrequest budget.** Cloudflare defaults to 10,000
   subrequests per Workflow instance (configurable up to 10 million via
   `limits.subrequests`); this runtime currently enforces only workerd's
@@ -140,13 +163,16 @@ never reported as success.
   engine is a DO and its alarms cannot wake the host
   (`of-host/src/hibernate.rs`, `StructuralWorkflow`).
 - `[[workflows]]` entries accept only `name`, `binding`, `class_name`,
-  `script_name` and `limits.steps` — anything else fails closed.
+  `script_name`, `limits.steps`, `admission_mode` and `queue_depth_limit` -
+  anything else fails closed.
 
 ## Unsupported keys and error shape
 
 - Unknown `workflows[]` keys → `OF_CONFIG_UNSUPPORTED_FIELD`
   (`workflows[0].<key>`), including `limits.<other>` than `steps`.
 - `limits.steps` outside 1–100,000 → `OF_CONFIG_INVALID`.
+- `admission_mode` must be `reject` or `queue`; `queue_depth_limit` is
+  1..=100,000. Invalid values fail closed with `OF_CONFIG_INVALID`.
 - A `class_name` that is not an exported `WorkflowEntrypoint` subclass
   fails the deploy with a typed worker error (not a wrangler schema
   error).
