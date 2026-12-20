@@ -54,20 +54,28 @@ pub struct ContainerInstanceQuota {
     pub image_digest: String,
 }
 
+/// Process-local quota serializers keyed by workerd application. Entries are
+/// weak so a long-lived agent does not retain every key it has ever admitted;
+/// dead entries are swept whenever a quota lock is requested.
 #[derive(Clone, Debug, Default)]
 pub struct ContainerQuotaLocks {
     locks: std::sync::Arc<
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>,
+        std::sync::Mutex<
+            std::collections::HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
     >,
 }
 
 impl ContainerQuotaLocks {
     pub fn lock_for(&self, key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         let mut locks = self.locks.lock().unwrap_or_else(|error| error.into_inner());
-        locks
-            .entry(key.to_string())
-            .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(existing) = locks.get(key).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(key.to_string(), std::sync::Arc::downgrade(&lock));
+        lock
     }
 }
 
@@ -1325,6 +1333,30 @@ mod tests {
 mod quota_identity_tests {
     use super::*;
     use std::collections::BTreeMap;
+
+    #[test]
+    fn container_quota_locks_reuse_live_locks_and_prune_dead_entries() {
+        let locks = ContainerQuotaLocks::default();
+        let first = locks.lock_for("key-a");
+        let second = locks.lock_for("key-a");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        let first_guard = first.try_lock().unwrap();
+        let other = locks.lock_for("key-b");
+        let other_guard = other.try_lock().unwrap();
+        drop(first_guard);
+        drop(other_guard);
+        drop(first);
+        drop(second);
+        drop(other);
+
+        let sweep = locks.lock_for("key-c");
+        let entries = locks.locks.lock().unwrap();
+        assert!(!entries.contains_key("key-a"));
+        assert!(!entries.contains_key("key-b"));
+        assert!(entries.contains_key("key-c"));
+        drop(entries);
+        drop(sweep);
+    }
 
     #[test]
     fn workerd_container_name_maps_exact_unique_key_and_actor_shape() {
