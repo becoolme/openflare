@@ -26,6 +26,10 @@
 //! All entry-file and index IO runs on the blocking threadpool
 //! (`spawn_blocking`); nothing here blocks a tokio worker.
 
+mod write_gate;
+#[cfg(test)]
+mod write_gate_tests;
+
 use crate::context::BindingContext;
 use crate::error::ProviderError;
 use crate::limits::{KV_MAX_KEY_BYTES, KV_MAX_LIST_LIMIT, KV_MAX_VALUE_BYTES};
@@ -35,6 +39,7 @@ use std::path::{Path, PathBuf};
 
 use super::{KvEntry, KvListPage, KvListRow, KvProvider, KvPutOptions};
 use crate::key_index::{Index, IndexEntryParser, OrphanScan};
+use write_gate::{drop_ns_gate_if_idle, NsGates, NsWriteGate, NsWriteGuard};
 
 const MAX_HEADER_BYTES: u64 = 64 * 1024;
 
@@ -215,59 +220,6 @@ fn open_entry_head(
     Ok(Some((f, key, metadata, expires, declared)))
 }
 
-/// Per-namespace in-process writer/purge gate (issue #593): the
-/// fs KV backend had no gate at all, so a namespace purge could
-/// report complete while a concurrent `put` recreated the
-/// namespace directory. Writers register before their first
-/// filesystem write under the namespace directory and hold the
-/// registration until the write commits; a purge claims the gate,
-/// waits for registrations to drain, then deletes. Layered under
-/// the cross-process flock + generation guard in
-/// [`crate::purge`], which fences writers in the provider process
-/// from a purge running in the cell-controller process (and vice
-/// versa): flock merges per process on macOS/BSD, so neither layer
-/// alone covers both same-process and cross-process racing.
-#[derive(Debug)]
-struct NsWriteGate {
-    state: std::sync::Mutex<NsGateState>,
-    drained: std::sync::Condvar,
-}
-
-#[derive(Debug)]
-struct NsGateState {
-    active_writers: usize,
-    purging: bool,
-}
-
-impl NsWriteGate {
-    fn new() -> Self {
-        Self {
-            state: std::sync::Mutex::new(NsGateState {
-                active_writers: 0,
-                purging: false,
-            }),
-            drained: std::sync::Condvar::new(),
-        }
-    }
-}
-
-/// One registered namespace writer. Holds no lock while alive —
-/// only the registration — so it can move into the write's
-/// `spawn_blocking` closure without blocking the purge drain.
-struct NsWriteGuard {
-    gate: std::sync::Arc<NsWriteGate>,
-}
-
-impl Drop for NsWriteGuard {
-    fn drop(&mut self) {
-        let mut state = self.gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.active_writers = state.active_writers.saturating_sub(1);
-        if state.active_writers == 0 {
-            self.gate.drained.notify_all();
-        }
-    }
-}
-
 /// How long a bounded purge pass waits for in-flight writers
 /// (in-process drain, then the cross-process exclusive flock)
 /// before reporting incomplete. A `put` is one entry write plus
@@ -290,10 +242,9 @@ pub struct FsKvProvider {
     /// the use site so tests can exercise the bound with few namespaces.
     max_retained_orphan_scans: usize,
     /// Per-namespace writer/purge gates (issue #593), keyed by
-    /// namespace directory. Entries are dropped by
-    /// `purge_namespace` once idle so the map does not grow per
-    /// namespace ever seen.
-    ns_gates: std::sync::Mutex<std::collections::HashMap<PathBuf, std::sync::Arc<NsWriteGate>>>,
+    /// namespace directory. Writer guards and completed purge passes
+    /// drop idle entries so the map does not grow per namespace seen.
+    ns_gates: NsGates,
 }
 
 impl FsKvProvider {
@@ -304,7 +255,7 @@ impl FsKvProvider {
             root,
             orphan_scans: std::sync::Mutex::new(std::collections::HashMap::new()),
             max_retained_orphan_scans: MAX_RETAINED_ORPHAN_SCANS,
-            ns_gates: std::sync::Mutex::new(std::collections::HashMap::new()),
+            ns_gates: NsGates::default(),
         })
     }
 
@@ -326,26 +277,7 @@ impl FsKvProvider {
         }
         state.active_writers = state.active_writers.saturating_add(1);
         drop(state);
-        Ok(NsWriteGuard { gate })
-    }
-
-    /// Drop the namespace-gate map entry iff it is idle (same
-    /// discipline as the R2 bucket gates): removing an idle entry
-    /// can never split mutual exclusion, because a later writer
-    /// re-creates a fresh gate and no holder exists in between.
-    fn drop_ns_gate_if_idle(&self, dir: &Path) {
-        let mut map = self.ns_gates.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(gate) = map.get(dir) else {
-            return;
-        };
-        if std::sync::Arc::strong_count(gate) != 1 {
-            return;
-        }
-        let state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.active_writers == 0 && !state.purging {
-            drop(state);
-            map.remove(dir);
-        }
+        Ok(NsWriteGuard::new(gate, dir, &self.ns_gates))
     }
 }
 
@@ -1230,9 +1162,14 @@ impl FsKvProvider {
             .join(of_securefs::segment_encode(namespace_id));
         let gate = self.ns_gate(&dir);
         let purge_dir = dir.clone();
-        let outcome = blocking(move || purge_namespace_block(&purge_dir, &gate, max_files)).await;
-        self.drop_ns_gate_if_idle(&dir);
-        outcome
+        let gates = self.ns_gates.clone();
+        blocking(move || {
+            let outcome = purge_namespace_block(&purge_dir, &gate, max_files);
+            drop(gate);
+            drop_ns_gate_if_idle(&gates, &dir);
+            outcome
+        })
+        .await
     }
 }
 
