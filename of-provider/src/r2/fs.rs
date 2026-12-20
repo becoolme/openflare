@@ -2088,6 +2088,8 @@ impl FsR2Inner {
 
 #[cfg(test)]
 mod object_lock_tests;
+#[cfg(test)]
+mod security_tests;
 
 #[cfg(test)]
 mod tests {
