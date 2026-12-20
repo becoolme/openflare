@@ -439,6 +439,16 @@ fn declare_all(r: &Registry) {
         "DO snapshot commit attempts by outcome (ok/failed/final/final-          failed/final-retry-failed/final-retried-ok/final-fenced/            final-exhausted/final-dir-missing).",
     );
     r.declare_counter(
+        "of_host_do_snapshot_damaged_total",
+        "DO snapshots not committed because the local database is damaged \
+         (earlier snapshots are kept).",
+    );
+    r.declare_counter(
+        "of_host_do_snapshot_check_unfinished_total",
+        "DO snapshots committed although integrity_check ran out of time \
+         (the page structure was checked).",
+    );
+    r.declare_counter(
         "of_host_do_replaced_backup_prune_failures_total",
         "Replaced-backup generations skipped during pruning because \
          removal or sizing failed (retried on the next rotation pass).",

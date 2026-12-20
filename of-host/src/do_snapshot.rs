@@ -30,6 +30,8 @@ use std::sync::Arc;
 
 mod local_check;
 use local_check::{sha256_hex, sqlite_health, SqliteHealth};
+mod commit_check;
+pub(crate) use commit_check::check_before_commit;
 
 #[derive(Debug)]
 pub enum DoSnapOp {
@@ -38,6 +40,9 @@ pub enum DoSnapOp {
     Snap(SnapError),
     Fenced,
     Corrupt(String),
+    /// The staged copy of the local databases failed its check, so the
+    /// snapshot was not committed and the committed ones stay in place.
+    Damaged(String),
     /// A stale-provenance hint collides with local data that cannot be
     /// proven stale. Neither serving nor replacing is provably safe.
     AmbiguousLocal(String),
@@ -56,6 +61,7 @@ impl std::fmt::Display for DoSnapOp {
             Self::Snap(e) => write!(f, "snap: {e}"),
             Self::Fenced => write!(f, "placement fenced"),
             Self::Corrupt(e) => write!(f, "corrupt: {e}"),
+            Self::Damaged(e) => write!(f, "local database damaged, snapshot not committed: {e}"),
             Self::AmbiguousLocal(e) => write!(f, "ambiguous local data: {e}"),
             Self::Timeout => write!(f, "restore deadline exceeded"),
         }
@@ -125,6 +131,7 @@ fn upload_staged(
     if let Some(h) = image_hook {
         h();
     }
+    check_before_commit(scope, seq, &meta, stage, kind)?;
     // Upload payload objects first, manifest LAST — a manifest is
     // only valid once every listed object exists.
     upload_staged_files(store, &scope.class_key, epoch.0, seq, &meta, stage)?;
