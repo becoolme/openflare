@@ -46,12 +46,21 @@ impl Drop for DirGuard {
     }
 }
 
+static ALLOC_PORTS: std::sync::Mutex<std::collections::BTreeSet<u16>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
 fn free_port() -> u16 {
-    std::net::TcpListener::bind(("127.0.0.1", 0))
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    for _ in 0..64 {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        if ALLOC_PORTS.lock().unwrap().insert(port) {
+            return port;
+        }
+    }
+    panic!("free_port: 64 consecutive duplicate allocations");
 }
 
 struct WorkerProc {
@@ -126,20 +135,38 @@ fn http_once(port: u16, path: &str) -> std::io::Result<(u16, String)> {
     Ok((status, body))
 }
 
-fn http(port: u16, path: &str) -> (u16, String) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    loop {
-        match http_once(port, path) {
-            Ok(r) => return r,
-            Err(e) => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "http {path} never connected: {e}"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(50));
-            }
-        }
+fn http(port: u16, path: &str, proc: &WorkerProc) -> (u16, String) {
+    http_once(port, path).unwrap_or_else(|e| {
+        panic!(
+            "http {path} failed after workerd reported ready: {e}\n-- workerd log --\n{}",
+            log_text(proc)
+        )
+    })
+}
+
+/// Rewrite every rendered unix socket under `sock/` to its own loopback
+/// TCP port. Returns the rewritten config and the port by socket file name.
+fn rewrite_unix_sockets_to_tcp(text: &str) -> (String, BTreeMap<String, u16>) {
+    const PREFIX: &str = "unix:sock/";
+    let mut rewritten = String::with_capacity(text.len());
+    let mut ports = BTreeMap::new();
+    let mut cursor = 0;
+    while let Some(offset) = text[cursor..].find(PREFIX) {
+        let addr_start = cursor + offset;
+        rewritten.push_str(&text[cursor..addr_start]);
+        let file_start = addr_start + PREFIX.len();
+        let rest = &text[file_start..];
+        let file_len = rest
+            .find('"')
+            .expect("unix socket address must be quoted in rendered capnp");
+        let file = &rest[..file_len];
+        assert!(!file.is_empty(), "empty unix socket file in rendered capnp");
+        let port = *ports.entry(file.to_string()).or_insert_with(free_port);
+        rewritten.push_str(&format!("127.0.0.1:{port}"));
+        cursor = file_start + file_len;
     }
+    rewritten.push_str(&text[cursor..]);
+    (rewritten, ports)
 }
 
 /// Build the two-worker tenant + config. Always returns after asserting
@@ -290,12 +317,27 @@ fn render_write(dir: &Path) -> (PathBuf, u16, u16) {
         }
     }
 
-    // Unix sockets → loopback TCP (the sandbox forbids unix bind).
-    let prod_port = free_port();
-    let tail_port = free_port();
-    let mut text = out.text.clone();
-    text = text.replace("unix:sock/wprod.sock", &format!("127.0.0.1:{prod_port}"));
-    text = text.replace("unix:sock/wtail.sock", &format!("127.0.0.1:{tail_port}"));
+    // Unix sockets → loopback TCP (the sandbox forbids unix bind). The
+    // render includes a cron socket per worker even when neither worker has
+    // a configured schedule; rewrite every one, not only the two ingress
+    // sockets this test drives directly.
+    let (text, socket_ports) = rewrite_unix_sockets_to_tcp(&out.text);
+    assert!(
+        !text.contains("unix:sock/"),
+        "socket rewrite missed a unix socket:\n{text}"
+    );
+    let prod_port = socket_ports
+        .get("wprod.sock")
+        .copied()
+        .expect("producer ingress socket missing from render");
+    let tail_port = socket_ports
+        .get("wtail.sock")
+        .copied()
+        .expect("consumer ingress socket missing from render");
+    assert_ne!(
+        prod_port, tail_port,
+        "producer and consumer ingress sockets must not share a port"
+    );
     let path = dir.join("cfg.capnp");
     std::fs::write(&path, text).unwrap();
     (path, prod_port, tail_port)
@@ -318,35 +360,123 @@ fn spawn(bin: &Path, cfg: &Path, dir: &Path) -> WorkerProc {
     WorkerProc { child, log_path }
 }
 
+fn log_text(proc: &WorkerProc) -> String {
+    std::fs::read(&proc.log_path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default()
+}
+
+fn log_listening(log: &str, port: u16) -> bool {
+    let needle = format!("127.0.0.1:{port}");
+    log.lines().any(|line| {
+        line.contains("Listening on ")
+            && line.match_indices(&needle).any(|(i, _)| {
+                line[i + needle.len()..]
+                    .chars()
+                    .next()
+                    .map_or(true, |c| !c.is_ascii_digit())
+            })
+    })
+}
+
+enum ListenWait {
+    Ready,
+    Exited,
+    TimedOut,
+}
+
+fn wait_ready(proc: &mut WorkerProc, ports: &[u16]) -> ListenWait {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        let log = log_text(proc);
+        if matches!(proc.child.try_wait(), Ok(Some(_))) {
+            return ListenWait::Exited;
+        }
+        if ports.iter().all(|port| {
+            log_listening(&log, *port) && std::net::TcpStream::connect(("127.0.0.1", *port)).is_ok()
+        }) {
+            return ListenWait::Ready;
+        }
+        if std::time::Instant::now() >= deadline {
+            return ListenWait::TimedOut;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
+struct RenderedProc {
+    proc: WorkerProc,
+    prod_port: u16,
+    tail_port: u16,
+}
+
+/// `free_port` releases its probe listener before workerd binds the port,
+/// so another process can win the race. Retry with fresh ports, and make
+/// every exhausted or timed-out boot print workerd's own log rather than a
+/// bare connection-refused error.
+fn spawn_rendered(bin: &Path, dir: &Path) -> RenderedProc {
+    let mut last_log = String::new();
+    for _ in 0..5 {
+        let (cfg, prod_port, tail_port) = render_write(dir);
+        let mut proc = spawn(bin, &cfg, dir);
+        match wait_ready(&mut proc, &[prod_port, tail_port]) {
+            ListenWait::Ready => {
+                return RenderedProc {
+                    proc,
+                    prod_port,
+                    tail_port,
+                };
+            }
+            ListenWait::Exited => last_log = log_text(&proc),
+            ListenWait::TimedOut => panic!(
+                "workerd did not report every listener within 60s\n-- workerd log --\n{}",
+                log_text(&proc)
+            ),
+        }
+    }
+    panic!(
+        "workerd exited before listening on every port after 5 attempts\n-- workerd log --\n{last_log}"
+    );
+}
+
 #[test]
 fn real_workerd_delivers_tail_events_to_the_declared_consumer() {
     let dir = smoke_root();
     let _guard = DirGuard(dir.clone());
-    let (cfg, prod_port, tail_port) = render_write(&dir);
 
     let Some(bin) = workerd_bin() else {
+        let _ = render_write(&dir);
         eprintln!(
             "assembled tail designators verified; set OF_WORKERD_BIN to run the \
              real-workerd delivery assertion"
         );
         return;
     };
-    let proc = spawn(&bin, &cfg, &dir);
+    let RenderedProc {
+        proc,
+        prod_port,
+        tail_port,
+    } = spawn_rendered(&bin, &dir);
 
-    let (status, body) = http(prod_port, "/hello");
+    let (status, body) = http(prod_port, "/hello", &proc);
     assert_eq!(
         (status, body.as_str()),
         (200, "producer-ok"),
-        "producer ingress; log: {:?}",
-        proc.log_path
+        "producer ingress\n-- workerd log --\n{}",
+        log_text(&proc)
     );
 
     // Tail delivery is asynchronous and best-effort: poll briefly.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut batches: Vec<serde_json::Value> = Vec::new();
     while std::time::Instant::now() < deadline {
-        let (st, body) = http(tail_port, "/events");
-        assert_eq!(st, 200, "consumer /events status: {body}");
+        let (st, body) = http(tail_port, "/events", &proc);
+        assert_eq!(
+            st,
+            200,
+            "consumer /events status: {body}\n-- workerd log --\n{}",
+            log_text(&proc)
+        );
         batches = serde_json::from_str(&body).unwrap_or_default();
         if !batches.is_empty() {
             break;
@@ -355,8 +485,8 @@ fn real_workerd_delivers_tail_events_to_the_declared_consumer() {
     }
     assert!(
         !batches.is_empty(),
-        "tail consumer received no TailEvent; workerd log: {:?}",
-        proc.log_path
+        "tail consumer received no TailEvent\n-- workerd log --\n{}",
+        log_text(&proc)
     );
 
     let ev = &batches[0];
