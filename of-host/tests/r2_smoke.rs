@@ -310,6 +310,7 @@ fn spawn_provider(
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     });
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread()

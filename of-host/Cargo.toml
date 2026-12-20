@@ -16,7 +16,7 @@ dev-stub = []
 [dependencies]
 arc-swap = "1"
 base64 = "0.22"
-arrow = "59"
+arrow = "60"
 async-trait = "0.1"
 axum = "0.8"
 bytes = "1"
@@ -30,9 +30,9 @@ hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 libc = "0.2"
 maxminddb = "0.33"
-parquet = { version = "59", default-features = false, features = ["arrow", "zstd"] }
+parquet = { version = "60", default-features = false, features = ["arrow", "zstd"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
-redis = { version = "0.27", default-features = false, features = ["tokio-comp", "connection-manager"] }
+redis = { version = "1.8", default-features = false, features = ["tokio-comp", "connection-manager"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -51,7 +51,7 @@ of-objstore = { path = "../of-objstore" }
 of-sql = { path = "../of-sql" }
 # W6-r2: reclaim-time empty-DB check (`_cf_KV.INSTANCE_METADATA`)
 # in wf_delete — same pinned version as of-sql, no new dependency.
-rusqlite = { version = "0.40.2", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 svg-hush = "0.9.7"
 uuid = { version = "1", features = ["v4"] }
 

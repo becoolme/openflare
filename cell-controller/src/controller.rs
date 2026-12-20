@@ -18,6 +18,8 @@
 //!   (`/readyz` fails + cron triggers stop — the already-running pods own
 //!   their own fail-closed enforcement; see the design doc).
 
+mod capabilities;
+
 use crate::ack::{AckError, AckReport, AckSink, AckStatus, FenceProof};
 use crate::assign::{assign_workers, PodAssignment};
 use crate::cron::{CronRunner, CronTickOutcome};
@@ -232,6 +234,10 @@ struct ControllerState {
     /// settle grace for the revision being rolled out. Scoped by key so
     /// a new revision gets a fresh window and a stuck one is bounded.
     settle_started: Option<(u64, String, DateTime<Utc>)>,
+    /// Whether each live pod last reported edge security v2 support.
+    edge_security_v2_pods: BTreeMap<String, bool>,
+    /// The edge security v2 bit carried by the last ACK.
+    edge_security_v2_acked: bool,
 }
 
 /// Result of one convergence pass over the pod set.
@@ -808,10 +814,7 @@ impl CellController {
             if failed.contains(pod_id) {
                 continue;
             }
-            let probed = self.deps.channel.probe(pod_id).await.map(|result| {
-                crate::pod::filter_probe_failures_for_assignment(result, Some(assignment))
-            });
-            match probed {
+            match self.probe_pod(pod_id, Some(assignment)).await {
                 Ok(result)
                     if result.ready
                         && result.loaded_revision == Some(verified.revision)
@@ -1153,6 +1156,7 @@ impl CellController {
                 None
             }
         };
+        let capabilities = self.ack_capabilities();
         let build = |tenant_failures: Option<Vec<TenantFailure>>| AckReport {
             revision,
             payload_digest: payload_digest.clone(),
@@ -1167,7 +1171,7 @@ impl CellController {
             // reason exceeds 256 units (RV-R68).
             reason: crate::ack::bounded_reason(reason.clone()),
             applied_at: now,
-            capabilities: Some(self.deps.capabilities.clone()),
+            capabilities: Some(capabilities.clone()),
             tenant_failures,
         };
         let report = build(Some(tenant_failures));
@@ -1280,27 +1284,6 @@ impl CellController {
     pub fn dispatch_handle(&self) -> QueueDispatchHandle {
         QueueDispatchHandle {
             state: self.state.clone(),
-        }
-    }
-
-    /// Restore support is proven by the co-located runner marker, which can
-    /// appear after this controller starts. The reconcile loop refreshes this
-    /// one bit instead of freezing a false negative into every later ACK.
-    /// Because capabilities only ride desired ACKs, a changed bit also makes
-    /// the current applied revision eligible for the existing exact-report
-    /// re-ack path; otherwise a marker appearing/disappearing on an otherwise
-    /// idle cell could leave the control plane's stored bit stale forever.
-    pub fn set_container_volume_restore_capability(&mut self, enabled: bool) {
-        if self.deps.capabilities.container_volume_restore == enabled {
-            return;
-        }
-        self.deps.capabilities.container_volume_restore = enabled;
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(applied) = &mut state.applied {
-            if applied.ack_delivered && !applied.ack_terminal && applied.pending_report.is_some() {
-                applied.ack_delivered = false;
-                applied.next_ack_after = DateTime::<Utc>::MIN_UTC;
-            }
         }
     }
 
@@ -1519,12 +1502,11 @@ impl CellController {
         let pod_ids = self.deps.channel.pods();
         let mut results = Vec::with_capacity(pod_ids.len());
         for pod_id in &pod_ids {
-            let probed = self.deps.channel.probe(pod_id).await.map(|result| {
-                crate::pod::filter_probe_failures_for_assignment(result, assignments.get(pod_id))
-            });
+            let probed = self.probe_pod(pod_id, assignments.get(pod_id)).await;
             results.push((pod_id.clone(), probed));
         }
         self.refresh_takeover(&results, &assignments);
+        self.refresh_edge_security_v2(&pod_ids);
         // `Some(set)` = the pod PROVED the applied revision this tick
         // (its fresh failure set is authoritative); `None` = the pod
         // is unobservable — probe error, not-ready, or still on an

@@ -90,6 +90,8 @@ pub struct AckReport {
 pub struct AckCapabilities {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge_security: bool,
+    /// Every live host enforces v2 policy fields. The controller derives
+    /// this from the hosts' `/readyz` answers; a configured value is ignored.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub edge_security_v2: bool,
     /// Cron delivery wired (pods + single-replica lease).
@@ -193,6 +195,13 @@ pub struct AckCapabilities {
     /// `deny_unknown_fields`. Omitted while false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queue_delivery_delay: bool,
+    /// Queue message retention configuration is understood by this
+    /// generation's of-sql queue backend. The control plane only sends
+    /// `QUEUE_CONFIG` retention operations to cells that claim it.
+    /// Omitted while false; an older control plane strips the unknown
+    /// capability key rather than rejecting the ack (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queue_message_retention: bool,
     /// `workerLoader` bindings render to the pinned fork's
     /// `workerLoader = (maxWorkers=N)` capnp — a cell on an older
     /// workerd pin would fail to parse the whole worker config, so the
@@ -409,6 +418,13 @@ pub struct AckCapabilities {
     /// this generation. Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_stopped_state: bool,
+    /// `WorkerDesired.trafficSplit` weighted version routing is
+    /// understood: the cell serves each listed version and chooses per
+    /// request by percentage. A cell omitting this bit causes the
+    /// control plane to reject split activation at publish time (409,
+    /// fail closed). Omitted while false (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub version_traffic_splits: bool,
 }
 
 /// `standaloneContainersPublicTcp` capability body.
@@ -815,6 +831,24 @@ mod tests {
             wire["capabilities"]["containerStoppedState"],
             serde_json::json!(true)
         );
+    }
+
+    #[test]
+    fn version_traffic_splits_bit_is_camel_cased_and_omitted_while_false() {
+        let off = serde_json::to_value(AckCapabilities::default()).unwrap();
+        assert!(off.get("versionTrafficSplits").is_none());
+        let on = serde_json::to_value(AckCapabilities {
+            version_traffic_splits: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(on["versionTrafficSplits"], serde_json::json!(true));
+        let back: AckCapabilities = serde_json::from_value(serde_json::json!({
+            "cron": true,
+            "assets": true
+        }))
+        .unwrap();
+        assert!(!back.version_traffic_splits);
     }
 
     #[test]

@@ -18,10 +18,21 @@
 # It also ships the standalone public TCP ingress (`of-tcp-ingress`,
 # containers-public-tcp-design). It runs as its own opt-in container on the
 # host network with no capabilities: the operator's port pool is >= 1024.
-FROM rust:1.93.0-bookworm@sha256:d0a4aa3ca2e1088ac0c81690914a0d810f2eee188197034edf366ed010a2b382 AS builder
+FROM rust:1.100.1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 WORKDIR /build
 COPY . .
 RUN set -eux; \
+    case "$(uname -m)" in \
+      x86_64) musl_target=x86_64-unknown-linux-musl ;; \
+      aarch64) musl_target=aarch64-unknown-linux-musl ;; \
+      *) echo "unsupported exec-helper build architecture" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "${musl_target}"; \
+    cargo build --release --locked -p of-container-exec-helper --target "${musl_target}"; \
+    if readelf -l "target/${musl_target}/release/of-container-exec-helper" | grep -q INTERP; then \
+      echo "exec helper is dynamically linked" >&2; exit 1; \
+    fi; \
+    install -D -m 0755 "target/${musl_target}/release/of-container-exec-helper" /out/of-container-exec-helper; \
     cargo build --release --locked -p of-container-agent \
       --bin of-container-agent-supervisor --bin of-container-runner; \
     cargo build --release --locked -p of-container-gateway \
@@ -45,6 +56,7 @@ RUN set -eux; \
     install -d -o of -g of -m 0700 /data /tmp
 COPY --from=builder /out/of-container-agent-supervisor /usr/local/bin/of-container-agent-supervisor
 COPY --from=builder /out/of-container-runner /usr/local/bin/of-container-runner
+COPY --from=builder /out/of-container-exec-helper /usr/local/bin/of-container-exec-helper
 COPY --from=builder /out/of-container-gateway /usr/local/bin/of-container-gateway
 COPY --from=builder /out/of-tcp-ingress /usr/local/bin/of-tcp-ingress
 RUN set -eux; \

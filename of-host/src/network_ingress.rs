@@ -302,7 +302,11 @@ async fn handle(
     else {
         return reject(StatusCode::NOT_FOUND, "unknown_host");
     };
-    let Some(target) = routes.load().lookup(key, &label).cloned() else {
+    let Some(target) = routes
+        .load()
+        .lookup(key, &label)
+        .map(|target| target.route_for_request().into_owned())
+    else {
         return reject(StatusCode::NOT_FOUND, "unknown_worker");
     };
     let host = format!("{label}{INTERNAL_SUFFIX}");

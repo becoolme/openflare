@@ -316,6 +316,7 @@ impl CachePurgeExecutor {
             return failed(op, "cache purge fan-out incomplete");
         }
         CellOpAck {
+            bookmark: None,
             seq: op.seq,
             status: "DONE",
             result: Some(serde_json::json!({
@@ -331,6 +332,7 @@ fn failed(op: &CellOp, error: &str) -> CellOpAck {
     // Bounded fixed-phrase errors — host/backend detail never leaks
     // into the control-plane registry row.
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "FAILED",
         result: None,

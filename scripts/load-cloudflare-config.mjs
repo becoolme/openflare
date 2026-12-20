@@ -1,7 +1,7 @@
 // load-cloudflare-config.mjs -- evaluate a `cloudflare.config.ts`/`.js` file
 // with Cloudflare's own loader and print the wrangler-shaped config as JSON.
 //
-//   node scripts/load-cloudflare-config.mjs <configPath> [--mode M] [--preview]
+//   node --experimental-import-meta-resolve scripts/load-cloudflare-config.mjs <configPath> [--mode M] [--preview]
 //
 // stdout (exit 0):
 //   {"raw": <wrangler RawConfig>, "dependencies": ["<abs path>", ...]}
@@ -24,6 +24,7 @@
 
 import { readFileSync, writeSync } from "node:fs";
 import { extname, isAbsolute, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 
 const MAX_CONFIG_BYTES = 256 * 1024;
 const MAX_ISSUES = 20;
@@ -110,6 +111,17 @@ function nodeIsSupported() {
   return major > MIN_NODE[0] || (major === MIN_NODE[0] && minor >= MIN_NODE[1]);
 }
 
+// Bare-specifier imports inside this helper would normally resolve beside
+// the helper, not beside the config. `of` starts Node with
+// --experimental-import-meta-resolve, whose parentURL argument lets us use
+// Node's complete package-resolution algorithm as if the config itself had
+// imported @cloudflare/config. That keeps the project dependency authoritative
+// even when this helper was materialized into of's embedded-resource cache.
+function importCloudflareConfig(configPath) {
+  const parent = pathToFileURL(configPath).href;
+  return import(import.meta.resolve("@cloudflare/config", parent));
+}
+
 async function main() {
   const { configPath, mode, isPreview } = parseArgs(process.argv.slice(2));
   const absolute = isAbsolute(configPath) ? configPath : resolve(process.cwd(), configPath);
@@ -137,11 +149,11 @@ async function main() {
 
   let api;
   try {
-    api = await import("@cloudflare/config");
+    api = await importCloudflareConfig(absolute);
   } catch (error) {
     emitError(
       "OF_CONFIG_LOADER_FAILED",
-      `@cloudflare/config is not resolvable from ${absolute} -- install it in the project (${error?.code ?? error?.message ?? "import failed"})`,
+      `@cloudflare/config is not resolvable from ${absolute} -- install it in the project or one of its parent directories (${error?.code ?? error?.message ?? "import failed"})`,
     );
     process.exit(3);
   }
@@ -153,16 +165,11 @@ async function main() {
     process.exit(3);
   }
 
-  let loaded;
-  try {
-    loaded = await api.loadAndParseConfig(absolute, { mode, isPreview });
-  } catch (error) {
-    emitError("OF_CONFIG_LOADER_FAILED", `loading the config failed: ${error?.message ?? error}`);
-    process.exit(3);
-  }
-
-  if (!loaded?.result?.success) {
-    const issues = projectIssues(loaded?.result?.error);
+  // @cloudflare/config >= 1.0 throws ConfigValidationError on a schema
+  // failure and returns `{ config, dependencies }`; 1.0.0-rc.3 returned
+  // `{ result: <zod safeParse>, dependencies }`. Accept both shapes.
+  const rejectInvalid = (zodIssues) => {
+    const issues = projectIssues({ issues: zodIssues });
     const first = issues[0];
     emitError(
       "OF_CONFIG_INVALID",
@@ -170,11 +177,34 @@ async function main() {
       issues,
     );
     process.exit(2);
+  };
+
+  let loaded;
+  try {
+    loaded = await api.loadAndParseConfig(absolute, { mode, isPreview });
+  } catch (error) {
+    if (error?.name === "ConfigValidationError" && Array.isArray(error.issues)) {
+      rejectInvalid(error.issues);
+    }
+    emitError("OF_CONFIG_LOADER_FAILED", `loading the config failed: ${error?.message ?? error}`);
+    process.exit(3);
+  }
+
+  let parsed;
+  if (loaded && "result" in loaded) {
+    if (!loaded.result?.success) rejectInvalid(loaded.result?.error?.issues);
+    parsed = loaded.result.data;
+  } else {
+    parsed = loaded?.config;
+  }
+  if (parsed === undefined || parsed === null) {
+    emitError("OF_CONFIG_LOADER_FAILED", "loadAndParseConfig returned no config");
+    process.exit(3);
   }
 
   let raw;
   try {
-    raw = api.convertToWranglerConfig(loaded.result.data);
+    raw = api.convertToWranglerConfig(parsed);
   } catch (error) {
     emitError("OF_CONFIG_LOADER_FAILED", `convertToWranglerConfig failed: ${error?.message ?? error}`);
     process.exit(3);

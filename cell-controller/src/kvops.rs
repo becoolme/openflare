@@ -71,6 +71,7 @@ fn now_ms() -> i64 {
 
 fn failed(op: &CellOp, error: &str) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "FAILED",
         result: None,
@@ -80,6 +81,7 @@ fn failed(op: &CellOp, error: &str) -> CellOpAck {
 
 fn expired(op: &CellOp, error: &str) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "EXPIRED",
         result: None,
@@ -118,6 +120,7 @@ fn provider_failed(op: &CellOp, e: ProviderError) -> CellOpAck {
 fn done(op: &CellOp, result: serde_json::Value) -> CellOpAck {
     match serde_json::to_vec(&result) {
         Ok(bytes) if bytes.len() <= KV_OP_RESULT_MAX_BYTES => CellOpAck {
+            bookmark: None,
             seq: op.seq,
             status: "DONE",
             result: Some(result),
@@ -261,6 +264,7 @@ impl KvOpsExecutor {
                 .as_secs() as i64;
             if now >= deadline {
                 return CellOpAck {
+                    bookmark: None,
                     seq: op.seq,
                     status: "EXPIRED",
                     result: None,

@@ -2,7 +2,7 @@
 // Load `cloudflare.config.ts` / `.js` or `wrangler.config.ts` / `.js` in a
 // workerd dynamic worker.
 //
-//   node scripts/load-cloudflare-config-worker.mjs <configPath>
+//   node --experimental-import-meta-resolve scripts/load-cloudflare-config-worker.mjs <configPath>
 //        [--format cloudflare|wrangler] [--mode M] [--preview]
 //        [--timeout-ms N] [--bundler PATH] [--workerd PATH]
 //
@@ -21,14 +21,16 @@
 //   64 invalid command line (never seen by of itself)
 //
 // Chain: of-bundler → workerd `workerLoader` dynamic worker (own isolate: no
-// host FS, no outbound network) → JSON → trusted side.
+// host FS, no outbound network) → JSON → for cloudflare.config, a second
+// dynamic worker with the same isolation that validates and converts → JSON.
 //
 // `--format cloudflare` (default) aliases `@cloudflare/config` to a
 // Workers-safe shim and every `with { type: "cf-worker" }` specifier to a
 // module exporting the path; the wrapper mirrors @cloudflare/config's
-// definition resolver (nested defineWorker/defineContainer factories), and
-// this process validates with CloudflareConfigSchema and converts on the
-// trusted side.
+// definition resolver (nested defineWorker/defineContainer factories). The
+// project's own `@cloudflare/config` then validates with
+// CloudflareConfigSchema and converts, in an isolate of its own: the package
+// comes from the checkout, so it is no more trusted than the config.
 //
 // `--format wrangler` aliases `wrangler` to a Workers-safe defineConfig shim;
 // the wrapper invokes a default-exported config factory (if present) and
@@ -45,8 +47,9 @@
 //     port stolen between binding and workerd's listen can only fail
 //     startup (fail closed) — never route a config into another sandbox.
 //
-// The config never runs in this process. This script only executes fixed
-// code (bundler, workerd, zod, convertToWranglerConfig).
+// Nothing from the project runs in this process: neither the config nor the
+// packages it installs. This script only starts of-bundler and workerd and
+// reads JSON back.
 
 import { spawn } from "node:child_process";
 import {
@@ -64,7 +67,7 @@ import { createRequire } from "node:module";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SHIM = join(HERE, "shims/cloudflare-config-public.mjs");
@@ -75,6 +78,8 @@ const MAX_TIMEOUT_MS = 30_000;
 const MAX_CONFIG_BYTES = 256 * 1024;
 const MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
 const MAX_PAYLOAD_BYTES = 512 * 1024;
+// Conversion may expand a config slightly; `raw` stays bounded as well.
+const MAX_CONVERTED_BYTES = 2 * MAX_PAYLOAD_BYTES;
 const MAX_ISSUES = 20;
 const MAX_MESSAGE_CHARS = 500;
 const MAX_LOG_BYTES = 16 * 1024;
@@ -105,6 +110,30 @@ const ENV_ALLOW = [
   "COMSPEC",
   "PATHEXT",
 ];
+
+// Project package resolution
+
+/**
+ * Resolve an ESM package entry as though imported from the worker project.
+ * For cloudflare.config evaluation `of` starts this driver with
+ * --experimental-import-meta-resolve, whose parentURL argument makes Node
+ * apply its complete package-exports resolution as though the config
+ * itself had imported the package.
+ */
+function resolveProjectModule(projectDir, specifier) {
+  const parent = pathToFileURL(join(projectDir, "of-config-sandbox-resolve.js")).href;
+  try {
+    const resolved = import.meta.resolve(specifier, parent);
+    if (!resolved.startsWith("file:")) {
+      throw new Error(`unsupported non-file resolution ${resolved}`);
+    }
+    return realpathSync(fileURLToPath(resolved));
+  } catch (e) {
+    throw new Error(
+      `${specifier} is not resolvable from the worker project (${e?.code ?? e?.message ?? "error"})`,
+    );
+  }
+}
 
 // ── stderr contract ────────────────────────────────────────────────────
 
@@ -222,7 +251,7 @@ async function waitReady(port, deadline, nonce) {
 }
 
 /** Run a helper with a bounded deadline; returns captured streams. */
-function run(cmd, args, { input, timeoutMs, detached = true, cwd } = {}) {
+function run(cmd, args, { input, timeoutMs, detached = true, cwd, maxBytes = MAX_LOG_BYTES } = {}) {
   return new Promise((ok) => {
     const child = spawn(cmd, args, {
       cwd,
@@ -235,11 +264,11 @@ function run(cmd, args, { input, timeoutMs, detached = true, cwd } = {}) {
     let truncated = false;
     let timedOut = false;
     const collect = (sink) => (d) => {
-      if (captured >= MAX_LOG_BYTES) {
+      if (captured >= maxBytes) {
         truncated = true;
         return;
       }
-      const room = Math.min(d.length, MAX_LOG_BYTES - captured);
+      const room = Math.min(d.length, maxBytes - captured);
       sink.push(d.subarray(0, room));
       captured += room;
       if (room < d.length) truncated = true;
@@ -347,23 +376,11 @@ function resolveSpecifier(spec, projectDir) {
   }
 }
 
-async function bundle({ projectDir, configFile, format, bundler, workDir }) {
-  const source = readFileSync(join(projectDir, configFile), "utf8");
-  let alias;
-  try {
-    alias =
-      format === "wrangler"
-        ? { "wrangler$": WRANGLER_SHIM }
-        : {
-            "@cloudflare/config$": SHIM,
-            ...cfWorkerAliases(source, projectDir, workDir),
-          };
-  } catch (e) {
-    return { ok: false, phase: "bundle", error: e.message, code: e.code };
-  }
+/** Run of-bundler for one entry. Executes no project code. */
+async function runBundler({ bundler, root, entry, alias, cwd, what }) {
   const spec = {
-    root: projectDir,
-    entry: configFile,
+    root,
+    entry,
     main_dir: "",
     rule_prefix: "",
     rule_globs: [],
@@ -373,6 +390,9 @@ async function bundle({ projectDir, configFile, format, bundler, workDir }) {
   const res = await run(bundler, [], {
     input: JSON.stringify(spec),
     timeoutMs: BUNDLE_TIMEOUT_MS,
+    cwd,
+    // stdout is the bundle itself; JSON escaping can double its size.
+    maxBytes: 2 * MAX_BUNDLE_BYTES,
   });
   const tookMs = ms(started);
   if (res.timedOut) {
@@ -385,6 +405,9 @@ async function bundle({ projectDir, configFile, format, bundler, workDir }) {
       phase: "bundle",
       error: `of-bundler exited ${res.code}: ${truncate(res.stderr || res.stdout, 300)}`,
     };
+  }
+  if (res.truncated) {
+    return { ok: false, tookMs, phase: "bundle", error: `${what} bundle exceeds ${MAX_BUNDLE_BYTES} bytes` };
   }
   let outcome;
   try {
@@ -414,11 +437,48 @@ async function bundle({ projectDir, configFile, format, bundler, workDir }) {
       ok: false,
       tookMs,
       phase: "bundle",
-      error: `config bundle exceeds ${MAX_BUNDLE_BYTES} bytes`,
+      error: `${what} bundle exceeds ${MAX_BUNDLE_BYTES} bytes`,
     };
   }
+  return { ok: true, tookMs, bundled, chunkList };
+}
+
+async function bundle({ projectDir, configFile, format, bundler, workDir }) {
+  const source = readFileSync(join(projectDir, configFile), "utf8");
+  let alias;
+  try {
+    alias =
+      format === "wrangler"
+        ? { "wrangler$": WRANGLER_SHIM }
+        : {
+            "@cloudflare/config$": SHIM,
+            "@cloudflare/config/public$": resolveProjectModule(projectDir, "@cloudflare/config/public"),
+            ...cfWorkerAliases(source, projectDir, workDir),
+          };
+  } catch (e) {
+    return { ok: false, phase: "bundle", error: e.message, code: e.code };
+  }
+  const built = await runBundler({
+    bundler,
+    root: projectDir,
+    entry: configFile,
+    alias,
+    cwd: projectDir,
+    what: "config",
+  });
+  if (!built.ok) return built;
+  const { tookMs, bundled, chunkList } = built;
+  // Packages such as @cloudflare/config document the attribute in JSDoc
+  // (`* import x from "./w.ts" with { type: "cf-worker" }`), and the bundler
+  // keeps those comments. Only code may trip the check, so drop block
+  // comments and whole-line `//` comments before scanning.
+  const withoutComments = (code) =>
+    code.replace(/\/\*[\s\S]*?\*\//g, "").replace(/^[ \t]*\/\/.*$/gm, "");
   const survivingAttribute = [bundled.main_source, ...chunkList.map((chunk) => chunk?.[1])]
-    .some((code) => typeof code === "string" && /type\s*:\s*["']cf-worker["']/.test(code));
+    .some(
+      (code) =>
+        typeof code === "string" && /type\s*:\s*["']cf-worker["']/.test(withoutComments(code)),
+    );
   if (survivingAttribute) {
     return {
       ok: false,
@@ -435,11 +495,21 @@ async function bundle({ projectDir, configFile, format, bundler, workDir }) {
   // dependencies for cache/reload purposes. Files imported from a sibling
   // directory stay in the list (the Node loader tracks them too).
   const workDirReal = realpathSync(workDir);
+  const helperShims = new Set();
+  for (const shim of [SHIM, WRANGLER_SHIM]) {
+    helperShims.add(shim);
+    try {
+      helperShims.add(realpathSync(shim));
+    } catch {
+      // An override driver is not required to carry the stock shims.
+    }
+  }
   const deps = [
     ...new Set(
       dependencies.filter(
         (d) =>
           !d.includes("/node_modules/") &&
+          !helperShims.has(d) &&
           !d.startsWith(`${workDirReal}/`) &&
           !d.startsWith(`${workDir}/`),
       ),
@@ -454,6 +524,35 @@ async function bundle({ projectDir, configFile, format, bundler, workDir }) {
   };
 }
 
+/**
+ * Bundle the project's own validator and converter for the second dynamic
+ * worker. The entry lives in the private work dir; only the alias points
+ * into the project.
+ */
+async function bundleConverter({ projectDir, bundler, workDir }) {
+  let alias;
+  try {
+    alias = { "@cloudflare/config$": resolveProjectModule(projectDir, "@cloudflare/config") };
+  } catch (e) {
+    return { ok: false, phase: "bundle", error: e.message };
+  }
+  const entry = "convert-entry.mjs";
+  writeFileSync(
+    join(workDir, entry),
+    'export { CloudflareConfigSchema, convertToWranglerConfig } from "@cloudflare/config";\n',
+  );
+  const built = await runBundler({
+    bundler,
+    root: realpathSync(workDir),
+    entry,
+    alias,
+    cwd: projectDir,
+    what: "@cloudflare/config",
+  });
+  if (!built.ok) return built;
+  return { ok: true, source: built.bundled.main_source, chunks: built.chunkList };
+}
+
 // ── step 2: dynamic worker evaluation ──────────────────────────────────
 
 const WRAPPER = `import "./sandbox-env.js";
@@ -464,7 +563,7 @@ import { WorkerEntrypoint } from "cloudflare:workers";
 // definition may be a value or a factory, references are resolved to names,
 // a cf-worker entrypoint namespace collapses to its specifier string, and
 // container references are checked against the containers array. Zod
-// validation stays on the trusted side (this output is untrusted JSON).
+// validation runs in the converter isolate (this output is untrusted JSON).
 function isRecord(value) {
   return typeof value === "object" && value !== null;
 }
@@ -609,7 +708,7 @@ export default class extends WorkerEntrypoint {
     } catch (error) {
       return jsonError(error);
     }
-    // Cap the payload so a hostile config cannot make the trusted side
+    // Cap the payload so a hostile config cannot make the next step
     // buffer without bound.
     if (new TextEncoder().encode(body).length > ${MAX_PAYLOAD_BYTES}) {
       return new Response(
@@ -673,6 +772,50 @@ export default class extends WorkerEntrypoint {
 }
 `;
 
+// Validates and converts with the project's own @cloudflare/config. Runs in
+// a separate isolate from the config, so a config cannot tamper with the
+// validator, and the package gets no more access than the config does.
+const CONVERTER = `import { CloudflareConfigSchema, convertToWranglerConfig } from "./convert-entry.js";
+import { WorkerEntrypoint } from "cloudflare:workers";
+
+const json = (value) =>
+  new Response(JSON.stringify(value), { headers: { "content-type": "application/json" } });
+
+function invalid(issues) {
+  return json({
+    ok: false,
+    code: "OF_CONFIG_INVALID",
+    total: issues.length,
+    issues: issues.slice(0, ${MAX_ISSUES}).map((issue) => ({
+      code: issue?.code,
+      message: issue?.message,
+      path: Array.isArray(issue?.path) ? issue.path.map(String) : [],
+    })),
+  });
+}
+
+export default class extends WorkerEntrypoint {
+  async fetch(req) {
+    const payload = await req.json();
+    if (payload?.ok !== true) {
+      return json({ ok: false, code: "OF_CONFIG_SANDBOX_EVAL_FAILED", message: payload?.message });
+    }
+    if (Array.isArray(payload.issues) && payload.issues.length > 0) return invalid(payload.issues);
+    const parsed = CloudflareConfigSchema.safeParse(payload.config);
+    if (!parsed.success) return invalid(parsed.error.issues);
+    try {
+      return json({ ok: true, raw: await convertToWranglerConfig(parsed.data) });
+    } catch (error) {
+      return json({
+        ok: false,
+        code: "OF_CONFIG_SANDBOX_CONVERT_FAILED",
+        message: "convertToWranglerConfig failed: " + (error?.message ?? error),
+      });
+    }
+  }
+}
+`;
+
 function sandboxEnvSource(ctx) {
   return `// Injected before the config module evaluates: workerd has no process, so
 // the Node path's allowlisted environment is provided explicitly and frozen.
@@ -685,18 +828,70 @@ globalThis.process = Object.freeze({
 `;
 }
 
-function bootstrapSource({ format, source, chunks, envSource, cpuMs, nonce }) {
-  const modules = {
-    "eval-config.js": format === "wrangler" ? WRANGLER_WRAPPER : WRAPPER,
-    "sandbox-env.js": envSource,
-    "config-entry.js": source,
-  };
+function moduleMap(fixed, chunks) {
+  const modules = { ...fixed };
   for (const [name, code] of chunks) {
     if (typeof name === "string" && typeof code === "string" && modules[name] === undefined) {
       modules[name] = code;
     }
   }
+  return modules;
+}
+
+function bootstrapSource({ format, source, chunks, converter, envSource, cpuMs, nonce }) {
+  const modules = moduleMap(
+    {
+      "eval-config.js": format === "wrangler" ? WRANGLER_WRAPPER : WRAPPER,
+      "sandbox-env.js": envSource,
+      "config-entry.js": source,
+    },
+    chunks,
+  );
+  const convertModules = converter
+    ? moduleMap({ "convert-config.js": CONVERTER, "convert-entry.js": converter.source }, converter.chunks)
+    : null;
   return `const MODULES = ${JSON.stringify(modules)};
+const CONVERT_MODULES = ${JSON.stringify(convertModules)};
+
+const worker = (mainModule, modules, extra = {}) => async () => ({
+  compatibilityDate: ${JSON.stringify(COMPAT_DATE)},
+  mainModule,
+  modules,
+  // No outbound network. Must be explicit: left out, the worker inherits
+  // the network access of the worker that loads it.
+  globalOutbound: null,
+  // Backstop only: upstream workerd ignores this, and the pinned fork
+  // terminates the isolate without completing the RPC. The caller's
+  // wall-clock deadline is the actual bound.
+  limits: { cpuMs: ${Math.max(100, Math.min(cpuMs, 60_000))} },
+  ...extra,
+});
+
+const reply = (status, body) =>
+  new Response(typeof body === "string" ? body : JSON.stringify(body), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+
+// The cap inside the isolate is only as good as the code running next to
+// it, so it is enforced again here, outside.
+async function call(stub, body, maxChars) {
+  const res = await stub.getEntrypoint().fetch(
+    new Request("http://config.invalid/", { method: "POST", body }),
+  );
+  const text = await res.text();
+  if (text.length > maxChars) {
+    return {
+      status: 413,
+      text: JSON.stringify({
+        ok: false,
+        code: "OF_CONFIG_SANDBOX_PAYLOAD_TOO_LARGE",
+        message: "config payload exceeds " + maxChars + " bytes",
+      }),
+    };
+  }
+  return { status: res.status, text };
+}
 
 export default {
   async fetch(req, env, ctx) {
@@ -705,31 +900,31 @@ export default {
     // and bind, the probe can never match and startup fails closed instead
     // of POSTing this run's config into a sibling sandbox.
     if (req.method === "GET") return new Response(${JSON.stringify(nonce)});
-    const code = {
-      compatibilityDate: ${JSON.stringify(COMPAT_DATE)},
-      mainModule: "eval-config.js",
-      modules: MODULES,
-      // Backstop only: upstream workerd ignores this, and the pinned fork
-      // terminates the isolate without completing the RPC. The caller's
-      // wall-clock deadline is the actual bound.
-      limits: { cpuMs: ${Math.max(100, Math.min(cpuMs, 60_000))} },
-    };
-    const stub = env.LOADER.get("cf-config", async () => code);
-    let inner;
+    let evaluated;
     try {
-      inner = await stub.getEntrypoint().fetch(
-        new Request("http://config.invalid/", { method: "POST", body: await req.text() }),
-      );
+      const stub = env.LOADER.get("cf-config", worker("eval-config.js", MODULES));
+      evaluated = await call(stub, await req.text(), ${MAX_PAYLOAD_BYTES});
     } catch (e) {
-      return new Response(
-        JSON.stringify({ ok: false, code: "OF_CONFIG_SANDBOX_EVAL_FAILED", message: String(e) }),
-        { status: 500, headers: { "content-type": "application/json" } },
-      );
+      return reply(500, { ok: false, code: "OF_CONFIG_SANDBOX_EVAL_FAILED", message: String(e) });
     }
-    return new Response(await inner.text(), {
-      status: inner.status,
-      headers: { "content-type": "application/json" },
-    });
+    if (evaluated.status !== 200 || CONVERT_MODULES === null) {
+      return reply(evaluated.status, evaluated.text);
+    }
+    try {
+      // The package imports a few Node built-ins at module scope.
+      const stub = env.LOADER.get(
+        "cf-config-convert",
+        worker("convert-config.js", CONVERT_MODULES, { compatibilityFlags: ["nodejs_compat"] }),
+      );
+      const converted = await call(stub, evaluated.text, ${MAX_CONVERTED_BYTES});
+      return reply(converted.status === 200 ? 200 : 500, converted.text);
+    } catch (e) {
+      return reply(200, {
+        ok: false,
+        code: "OF_CONFIG_SANDBOX_CONVERT_FAILED",
+        message: "@cloudflare/config from the worker project could not be run in the sandbox: " + e,
+      });
+    }
   },
 };
 `;
@@ -860,9 +1055,9 @@ async function evalInWorkerd({ workDir, workerd, ctx, timeoutMs, nonce }) {
   }
 }
 
-// ── step 3: trusted validation + conversion ────────────────────────────
+// ── step 3: read the converter's verdict ───────────────────────────────
 
-function projectIssues(issues) {
+function projectIssues(issues, total = issues.length) {
   const projected = [];
   for (const issue of issues.slice(0, MAX_ISSUES)) {
     const path = Array.isArray(issue?.path) ? issue.path.join(".") : "";
@@ -871,50 +1066,33 @@ function projectIssues(issues) {
     if (path) entry.path = path;
     projected.push(entry);
   }
-  if (issues.length > MAX_ISSUES) {
-    projected.push({ code: "too_many_issues", message: `${issues.length - MAX_ISSUES} more not shown` });
+  if (total > MAX_ISSUES) {
+    projected.push({ code: "too_many_issues", message: `${total - MAX_ISSUES} more not shown` });
   }
   return projected;
 }
 
-async function trustedConvert(config, workerIssues) {
-  let api;
-  try {
-    api = await import("@cloudflare/config");
-  } catch (e) {
-    return {
-      ok: false,
-      code: "OF_CONFIG_LOADER_FAILED",
-      message: `@cloudflare/config is not resolvable next to the sandbox driver (${e?.code ?? e?.message ?? "import failed"})`,
-    };
+/** The reply comes from project code in the sandbox: check its shape. */
+function readConverted(reply) {
+  if (reply?.ok === true && reply.raw && typeof reply.raw === "object" && !Array.isArray(reply.raw)) {
+    return { ok: true, raw: reply.raw };
   }
-  const issues = Array.isArray(workerIssues) ? [...workerIssues] : [];
-  if (issues.length > 0) {
-    const projected = projectIssues(issues);
-    const first = projected[0];
+  if (reply?.code === "OF_CONFIG_INVALID" && Array.isArray(reply.issues)) {
+    const issues = projectIssues(reply.issues, Number.isSafeInteger(reply.total) ? reply.total : undefined);
+    const first = issues[0];
     return {
       ok: false,
       code: "OF_CONFIG_INVALID",
-      issues: projected,
-      message: first?.path ? `${first.path}: ${first.message}` : (first?.message ?? "config definition is not valid"),
-    };
-  }
-  const parsed = api.CloudflareConfigSchema.safeParse(config);
-  if (!parsed.success) {
-    const projected = projectIssues(parsed.error.issues);
-    const first = projected[0];
-    return {
-      ok: false,
-      code: "OF_CONFIG_INVALID",
-      issues: projected,
+      issues,
       message: first?.path ? `${first.path}: ${first.message}` : (first?.message ?? "config did not parse"),
     };
   }
-  try {
-    return { ok: true, raw: api.convertToWranglerConfig(parsed.data) };
-  } catch (e) {
-    return { ok: false, code: "OF_CONFIG_LOADER_FAILED", message: `convertToWranglerConfig failed: ${e?.message ?? e}` };
-  }
+  return {
+    ok: false,
+    code: "OF_CONFIG_LOADER_FAILED",
+    phase: reply?.code === "OF_CONFIG_SANDBOX_EVAL_FAILED" ? "eval" : "convert",
+    message: truncate(reply?.message ?? "config conversion failed"),
+  };
 }
 
 // ── main ───────────────────────────────────────────────────────────────
@@ -975,17 +1153,17 @@ async function main() {
       platform: process.platform,
     };
 
-    const bundled = await bundle({
-      projectDir,
-      configFile,
-      format: args.format,
-      bundler: args.bundler,
-      workDir,
-    });
-    if (!bundled.ok) {
-      emitError("OF_CONFIG_LOADER_FAILED", bundled.error, {
-        phase: bundled.phase,
-        ...(bundled.code ? { detail: bundled.code } : {}),
+    const [bundled, converter] = await Promise.all([
+      bundle({ projectDir, configFile, format: args.format, bundler: args.bundler, workDir }),
+      args.format === "wrangler"
+        ? { ok: true }
+        : bundleConverter({ projectDir, bundler: args.bundler, workDir }),
+    ]);
+    for (const built of [bundled, converter]) {
+      if (built.ok) continue;
+      emitError("OF_CONFIG_LOADER_FAILED", built.error, {
+        phase: built.phase,
+        ...(built.code ? { detail: built.code } : {}),
       });
     }
 
@@ -998,6 +1176,7 @@ async function main() {
         format: args.format,
         source: bundled.source,
         chunks: bundled.chunks,
+        converter: converter.source ? converter : null,
         envSource: sandboxEnvSource(ctx),
         cpuMs: args.timeoutMs,
         nonce,
@@ -1043,16 +1222,15 @@ async function main() {
     } catch {
       emitError("OF_CONFIG_LOADER_FAILED", "the config worker returned non-JSON", { phase: "eval" });
     }
-    if (!payload || payload.ok !== true) {
-      const code = typeof payload?.code === "string" ? payload.code : "OF_CONFIG_SANDBOX_EVAL_FAILED";
-      emitError("OF_CONFIG_LOADER_FAILED", truncate(payload?.message ?? "config evaluation failed"), {
-        phase: "eval",
-        detail: code,
-      });
-    }
-
     let raw;
     if (args.format === "wrangler") {
+      if (!payload || payload.ok !== true) {
+        const code = typeof payload?.code === "string" ? payload.code : "OF_CONFIG_SANDBOX_EVAL_FAILED";
+        emitError("OF_CONFIG_LOADER_FAILED", truncate(payload?.message ?? "config evaluation failed"), {
+          phase: "eval",
+          detail: code,
+        });
+      }
       if (payload.config === null || typeof payload.config !== "object" || Array.isArray(payload.config)) {
         emitError(
           "OF_CONFIG_LOADER_FAILED",
@@ -1062,12 +1240,12 @@ async function main() {
       }
       raw = payload.config;
     } else {
-      const converted = await trustedConvert(payload.config, payload.issues);
+      const converted = readConverted(payload);
       if (!converted.ok) {
         if (converted.code === "OF_CONFIG_INVALID") {
           emitError("OF_CONFIG_INVALID", converted.message, { issues: converted.issues });
         }
-        emitError("OF_CONFIG_LOADER_FAILED", converted.message, { phase: "convert" });
+        emitError("OF_CONFIG_LOADER_FAILED", converted.message, { phase: converted.phase });
       }
       raw = converted.raw;
     }

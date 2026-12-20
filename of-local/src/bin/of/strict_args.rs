@@ -196,7 +196,7 @@ fn scan_strict_args<'a>(
                 Some((name, _)) => (format!("--{name}"), true),
                 None => (format!("--{raw_name}"), false),
             };
-            if name == "--yes" && !spec.destructive {
+            if name == "--yes" && !spec.destructive && spec.command != "deploy" {
                 return Err("--yes only applies to destructive commands".into());
             }
             if !allowed.contains(&name.as_str()) {

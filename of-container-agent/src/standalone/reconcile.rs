@@ -37,6 +37,7 @@ use sha2::{Digest, Sha256};
 use super::create::{self, InstancePlan, SECRETS_MOUNT};
 use super::docker::DockerApi;
 use super::exec::{self, ExecRequest, ExecResult};
+use super::exec_helper::{self, ExecHelper};
 use super::gateway::{
     ContainerEntry, GatewayMap, GatewayMapWriter, InstanceEntry, NetworkEntry, MAP_VERSION,
 };
@@ -162,7 +163,7 @@ impl HostSettings {
     }
 
     fn hash(&self) -> String {
-        host_settings_hash(&self.runtime, self.enforce_disk_quota)
+        host_settings_hash(&self.runtime, self.enforce_disk_quota, None)
     }
 }
 
@@ -296,11 +297,19 @@ enum HostMigrationNeed {
     Existing,
 }
 
-fn host_settings_hash(runtime: &str, enforce_disk_quota: bool) -> String {
-    naming::spec_hash(&json!({
+fn host_settings_hash(
+    runtime: &str,
+    enforce_disk_quota: bool,
+    exec_helper_digest: Option<&str>,
+) -> String {
+    let mut hashed = json!({
         "runtime": runtime,
         "quota": enforce_disk_quota,
-    }))
+    });
+    if let Some(digest) = exec_helper_digest {
+        hashed["execHelperDigest"] = json!(digest);
+    }
+    naming::spec_hash(&hashed)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,6 +361,9 @@ struct Instance {
     secret_volume: Option<String>,
     app_hash: Option<String>,
     host_hash: Option<String>,
+    /// Digest label of the read-only mediated-exec helper mounted at create.
+    /// Instances without the current value are never used for filesystem ops.
+    exec_helper_digest: Option<String>,
 }
 
 /// Progress of a stopped desired state's instance retirement. Unlike ordinary
@@ -468,6 +480,13 @@ pub struct Runner<D, F, P> {
     restores: BTreeMap<String, RestoreJob>,
     /// In-flight mediated exec jobs by op id.
     execs: BTreeMap<String, ExecJob>,
+    /// Trusted mediated-exec helper image payload installed next to the
+    /// runner. `None` means filesystem ops and new helper mounts fail closed.
+    exec_helper: Option<ExecHelper>,
+    /// The digest-owned helper volume was populated by this process.
+    exec_helper_provisioned: bool,
+    /// Next permitted sweep of digest-owned helper volumes no instance uses.
+    exec_helper_volume_sweep_at: Option<Instant>,
     /// Helper containers whose removal failed; retried by the sweep.
     backup_helper_cleanup: BTreeSet<String>,
     /// When the helper sweep may run next; `None` until a helper backup or
@@ -586,6 +605,13 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             .public_tcp_dir
             .as_deref()
             .map(PublicTcpMapWriter::new);
+        let exec_helper = match ExecHelper::load() {
+            Ok(helper) => helper,
+            Err(error) => {
+                tracing::warn!(%error, "mediated exec helper unavailable");
+                None
+            }
+        };
         Self {
             config,
             docker,
@@ -606,6 +632,9 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             backups: BTreeMap::new(),
             restores: BTreeMap::new(),
             execs: BTreeMap::new(),
+            exec_helper,
+            exec_helper_provisioned: false,
+            exec_helper_volume_sweep_at: None,
             backup_helper_cleanup: BTreeSet::new(),
             backup_helper_sweep_at: None,
             restore_helper_cleanup: BTreeSet::new(),
@@ -630,6 +659,10 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             )),
             prepared_images: BTreeSet::new(),
         }
+    }
+
+    pub(crate) fn exec_helper_present(&self) -> bool {
+        self.exec_helper.is_some()
     }
 
     #[cfg(test)]
@@ -707,7 +740,11 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         };
         self.load_host_files();
         self.load_image_authority();
-        let current_host = host_settings_hash(&self.config.runtime, self.config.enforce_disk_quota);
+        let current_host = host_settings_hash(
+            &self.config.runtime,
+            self.config.enforce_disk_quota,
+            self.exec_helper.as_ref().map(ExecHelper::digest),
+        );
         if let Some(halt) = self
             .host_halt
             .as_ref()
@@ -819,8 +856,9 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             self.update_proxy(key, spec);
         }
 
-        // 6. Volume tombstones.
+        // 6. Volume tombstones and unused mediated-exec helper volumes.
         self.purge_volumes(&assignment, &desired).await;
+        self.sweep_exec_helper_volumes(now).await;
 
         // 7. Unused networks, then the firewall for what is left.
         self.drop_unused_networks(&desired).await;
@@ -1292,7 +1330,11 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         let Some(halt) = self.host_halt.clone() else {
             return;
         };
-        let current = host_settings_hash(&self.config.runtime, self.config.enforce_disk_quota);
+        let current = host_settings_hash(
+            &self.config.runtime,
+            self.config.enforce_disk_quota,
+            self.exec_helper.as_ref().map(ExecHelper::digest),
+        );
         let still_present =
             halt.target_host_hash == current && self.containers.contains_key(&halt.key);
         if !still_present {
@@ -1403,6 +1445,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 .unwrap_or_default();
             let app_hash = label(naming::LABEL_APP_SPEC);
             let host_hash = label(naming::LABEL_HOST_SPEC);
+            let exec_helper_digest = label(naming::LABEL_EXEC_HELPER);
             let secret_volume = Some(naming::secret_volume_name(&item.name));
             state.instances.push(Instance {
                 name: item.name.clone(),
@@ -1430,6 +1473,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 secret_volume,
                 app_hash,
                 host_hash,
+                exec_helper_digest,
             });
         }
         Ok(())
@@ -1491,6 +1535,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             spec,
             &self.config.runtime,
             self.config.enforce_disk_quota,
+            self.exec_helper.as_ref().map(ExecHelper::digest),
         )
     }
 
@@ -1500,6 +1545,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         spec: &StandaloneContainerDesired,
         runtime: &str,
         enforce_disk_quota: bool,
+        exec_helper_digest: Option<&str>,
     ) -> Result<TargetFingerprint, String> {
         let (env, files) = create::resolve_env(tenant, spec, &self.inputs)?;
         let mut secrets = Sha256::new();
@@ -1538,15 +1584,23 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         if self.gateway.is_some() {
             hashed["gatewayDns"] = json!(true);
         }
+        if let Some(digest) = exec_helper_digest {
+            hashed["execHelperDigest"] = json!(digest);
+        }
         let mut app = hashed.clone();
         if let Some(object) = app.as_object_mut() {
             object.remove("runtime");
             object.remove("quota");
+            // The helper is host runtime supply-chain state. Its upgrade uses
+            // the bounded host-migration machinery rather than looking like a
+            // user application deploy, but the full replacement hash still
+            // includes it above so old mounts are never reused as current.
+            object.remove("execHelperDigest");
         }
         Ok(TargetFingerprint {
             hash: naming::spec_hash(&hashed),
             app_hash: naming::spec_hash(&app),
-            host_hash: host_settings_hash(runtime, enforce_disk_quota),
+            host_hash: host_settings_hash(runtime, enforce_disk_quota, exec_helper_digest),
         })
     }
 
@@ -1718,6 +1772,11 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             spec,
             &recorded.runtime,
             recorded.enforce_disk_quota,
+            // Pre-label instances predate the mediated-exec helper. Their
+            // baseline must therefore exclude even the helper this upgraded
+            // runner is about to mount, or the first security rollout would
+            // misclassify the replacement as an application deploy.
+            None,
         ) else {
             return false;
         };
@@ -2391,6 +2450,24 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
         egress: &BTreeMap<String, Egress>,
         now: Instant,
     ) -> Result<Instance, String> {
+        if let Some(helper) = self.exec_helper.clone() {
+            if !self.exec_helper_provisioned {
+                exec_helper::ensure(
+                    &mut self.docker,
+                    &helper,
+                    &spec.image,
+                    &self.config.runtime,
+                    self.config.mode == Mode::MultiTenant,
+                )
+                .await?;
+                self.exec_helper_provisioned = true;
+            }
+        }
+        let exec_helper_mount_path = if self.exec_helper.is_some() {
+            Some(exec_helper::random_mount_path()?)
+        } else {
+            None
+        };
         let name = naming::instance_name(&key.0, &key.1, &spec.deployment_id, replica, generation);
         let ip = self.ipam.allocate(&name, &spec.network_id)?;
         let dns = self.container_dns(&spec.network_id);
@@ -2408,6 +2485,11 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 spec_hash: &target.hash,
                 app_hash: &target.app_hash,
                 host_hash: &target.host_hash,
+                exec_helper: self.exec_helper.as_ref().and_then(|helper| {
+                    exec_helper_mount_path
+                        .as_deref()
+                        .map(|mount_path| (helper.digest(), helper.volume(), mount_path))
+                }),
             },
             &self.inputs,
         );
@@ -2453,6 +2535,10 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             secret_volume: built.secret_volume.clone(),
             app_hash: Some(target.app_hash.clone()),
             host_hash: Some(target.host_hash.clone()),
+            exec_helper_digest: self
+                .exec_helper
+                .as_ref()
+                .map(|helper| helper.digest().to_string()),
         })
     }
 
@@ -2588,6 +2674,44 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             self.proxy.set_backends(&port_key, backends);
         }
         self.proxy.retain_container(&key.0, &key.1, &keep);
+    }
+
+    async fn sweep_exec_helper_volumes(&mut self, now: Instant) {
+        if self
+            .exec_helper_volume_sweep_at
+            .is_some_and(|sweep_at| now < sweep_at)
+        {
+            return;
+        }
+        self.exec_helper_volume_sweep_at = Some(now + Duration::from_secs(60));
+        let mut active = BTreeSet::new();
+        if let Some(helper) = &self.exec_helper {
+            active.insert(helper.volume().to_string());
+        }
+        active.extend(
+            self.containers
+                .values()
+                .flat_map(|state| state.instances.iter().chain(state.retiring.iter()))
+                .filter_map(|instance| instance.exec_helper_digest.as_deref())
+                .map(exec_helper::volume_name_for_digest),
+        );
+        match self.docker.list_instances().await {
+            Ok(listed) => {
+                for item in listed {
+                    if item.labels.get(naming::LABEL_ROLE).map(String::as_str)
+                        == Some(crate::policy::EXEC_HELPER_ROLE)
+                    {
+                        if let Err(error) = self.docker.remove(&item.name).await {
+                            tracing::warn!(%error, installer = %item.name, "exec helper installer removal failed");
+                        }
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(%error, "exec helper installer sweep failed"),
+        }
+        if let Err(error) = exec_helper::sweep_volumes(&mut self.docker, &active).await {
+            tracing::warn!(%error, "exec helper volume sweep failed");
+        }
     }
 
     async fn purge_volumes(
@@ -4016,7 +4140,24 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             .map(|state| state.instances.clone())
             .unwrap_or_default();
         candidates.sort_by_key(|instance| (instance.replica, instance.name.clone()));
-        let mut target: Option<String> = None;
+        let filesystem = matches!(
+            request.command.kind.as_str(),
+            exec::T_READ_FILE | exec::T_LIST_DIRECTORY
+        );
+        let current_helper = self
+            .exec_helper
+            .as_ref()
+            .map(|helper| (helper.digest().to_string(), helper.volume().to_string()));
+        let trusted_instance = |digest: &Option<String>, mount_path: &Option<String>| {
+            current_helper.as_ref().is_some_and(|(digest_now, _)| {
+                digest.as_deref() == Some(digest_now.as_str())
+                    && mount_path
+                        .as_deref()
+                        .is_some_and(exec_helper::valid_mount_path)
+            })
+        };
+        let mut target: Option<(String, Option<String>, Option<String>)> = None;
+        let mut untrusted: Option<(String, Option<String>, Option<String>)> = None;
         for instance in candidates {
             if let Some(replica) = request.replica {
                 if instance.replica != replica {
@@ -4031,7 +4172,21 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             }
             match self.docker.inspect(&instance.name).await {
                 Ok(Some(inspected)) if inspected.running => {
-                    target = Some(instance.name.clone());
+                    let mount_path = current_helper
+                        .as_ref()
+                        .and_then(|(_, volume)| inspected.volume_mounts.get(volume).cloned());
+                    let candidate = (
+                        instance.name.clone(),
+                        instance.exec_helper_digest.clone(),
+                        mount_path,
+                    );
+                    if filesystem && !trusted_instance(&candidate.1, &candidate.2) {
+                        if untrusted.is_none() {
+                            untrusted = Some(candidate);
+                        }
+                        continue;
+                    }
+                    target = Some(candidate);
                     break;
                 }
                 Ok(_) => {}
@@ -4045,7 +4200,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 }
             }
         }
-        let Some(instance) = target else {
+        let Some((instance, instance_helper, helper_mount_path)) = target.or(untrusted) else {
             return Self::exec_failed(
                 dir,
                 id,
@@ -4053,6 +4208,14 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
                 "container has no running instance on this cell".into(),
             );
         };
+        if filesystem && !trusted_instance(&instance_helper, &helper_mount_path) {
+            return Self::exec_failed(
+                dir,
+                id,
+                exec::E_EXEC,
+                "instance does not carry the runner's atomic exec helper".into(),
+            );
+        }
         let budget_ms = request
             .timeout_ms
             .min(request.deadline_unix_ms.saturating_sub(now_unix_ms))
@@ -4070,6 +4233,7 @@ impl<D: DockerApi + Clone + 'static, F: FirewallApi, P: Prober> Runner<D, F, P> 
             instance.clone(),
             request.command.clone(),
             Duration::from_millis(budget_ms),
+            helper_mount_path,
         ));
         self.execs.insert(
             id.to_string(),
@@ -4182,6 +4346,7 @@ mod tests {
         /// changing host-level settings exactly as a process restart would.
         fn restart(&mut self, edit: impl FnOnce(&mut RunnerConfig)) {
             let ipam = self.runner.ipam.state().clone();
+            let exec_helper = self.runner.exec_helper.clone();
             let mut config = self.runner.config.clone();
             edit(&mut config);
             let pool = config.subnet_pool;
@@ -4196,6 +4361,7 @@ mod tests {
                 ),
             );
             drop(old);
+            self.runner.exec_helper = exec_helper;
             for network in ipam.networks.keys() {
                 self.runner.ipam.ensure_network(network).unwrap();
             }
@@ -5466,6 +5632,7 @@ mod tests {
             let labels = container.body["Labels"].as_object_mut().unwrap();
             labels.remove(naming::LABEL_APP_SPEC);
             labels.remove(naming::LABEL_HOST_SPEC);
+            labels.remove(naming::LABEL_EXEC_HELPER);
         }
         h.restart(use_runc);
         h.runner
@@ -6197,6 +6364,7 @@ mod tests {
         let ipam = h.runner.ipam.state().clone();
         // Second runner over the same Docker state and IPAM table.
         let config = h.runner.config.clone();
+        let exec_helper = h.runner.exec_helper.clone();
         drop(std::mem::replace(
             &mut h.runner,
             Runner::with_ipam(
@@ -6207,6 +6375,7 @@ mod tests {
                 Ipam::in_memory(crate::standalone::ipam::Pool::default()),
             ),
         ));
+        h.runner.exec_helper = exec_helper;
         for (network, subnet) in &ipam.networks {
             let got = h.runner.ipam.ensure_network(network).unwrap();
             assert_eq!(got, *subnet);
@@ -6248,323 +6417,7 @@ mod tests {
     }
 
     // ---- mediated exec ---------------------------------------------------
-
-    fn exec_request(op: &str) -> exec::ExecRequest {
-        exec::ExecRequest {
-            op_id: op.into(),
-            exec_id: format!("cex_{op}"),
-            tenant: "t1".into(),
-            container_id: "c1".into(),
-            replica: None,
-            command: exec::ExecCommand {
-                kind: exec::T_READ_FILE.into(),
-                path: Some("/etc/os-release".into()),
-                database: None,
-                user: None,
-            },
-            timeout_ms: 5_000,
-            deadline_unix_ms: exec::unix_ms() + 30_000,
-        }
-    }
-
-    fn drop_exec_request(h: &Harness, request: &exec::ExecRequest) -> std::path::PathBuf {
-        let dir = exec::dir(&h.runner.config.standalone_dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join(format!("{}{}", request.op_id, exec::REQUEST_SUFFIX)),
-            serde_json::to_vec(request).unwrap(),
-        )
-        .unwrap();
-        dir
-    }
-
-    async fn settle_exec(h: &mut Harness, dir: &std::path::Path, op: &str) -> exec::ExecResult {
-        let path = dir.join(format!("{op}{}", exec::RESULT_SUFFIX));
-        for _ in 0..200 {
-            h.runner.tick_execs(h.now).await;
-            if path.exists() {
-                return serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        panic!("exec {op} never finished");
-    }
-
-    fn exec_output(exit_code: i64, stdout: &[u8]) -> crate::standalone::docker::ExecOutput {
-        crate::standalone::docker::ExecOutput {
-            exit_code,
-            stdout: stdout.to_vec(),
-            stderr: Vec::new(),
-            stdout_bytes: stdout.len() as u64,
-            stderr_bytes: 0,
-            stdout_truncated: false,
-            stderr_truncated: false,
-        }
-    }
-
-    fn script_exec(h: &Harness, argv: &[&str], output: crate::standalone::docker::ExecOutput) {
-        h.docker.state().exec_results.insert(
-            argv.iter().map(|part| (*part).to_string()).collect(),
-            output,
-        );
-    }
-
-    #[tokio::test]
-    async fn exec_runs_fixed_argv_in_owned_running_instance() {
-        let mut h = Harness::new();
-        h.runner
-            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
-        h.tick(Duration::ZERO).await;
-        let instance = h.runner.containers[&("t1".to_string(), "c1".to_string())].instances[0]
-            .name
-            .clone();
-        script_exec(
-            &h,
-            &["realpath", "/etc/os-release"],
-            exec_output(0, b"/etc/os-release\n"),
-        );
-        script_exec(
-            &h,
-            &["cat", "--", "/etc/os-release"],
-            exec_output(0, b"NAME=postgis\n"),
-        );
-        let req = exec_request("op_exec_1");
-        let dir = drop_exec_request(&h, &req);
-        h.docker.take_calls();
-        let result = settle_exec(&mut h, &dir, "op_exec_1").await;
-        assert_eq!(result.status, "DONE");
-        assert_eq!(result.instance.as_deref(), Some(instance.as_str()));
-        assert_eq!(result.exit_code, Some(0));
-        let stdout = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            result.stdout_base64.unwrap(),
-        )
-        .unwrap();
-        assert_eq!(stdout, b"NAME=postgis\n");
-        let execs = &h.docker.state().execs;
-        assert_eq!(
-            execs[0].1,
-            vec!["realpath".to_string(), "/etc/os-release".to_string()]
-        );
-        assert_eq!(
-            execs[1].1,
-            vec![
-                "cat".to_string(),
-                "--".to_string(),
-                "/etc/os-release".to_string()
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn exec_rejects_secret_paths_and_foreign_containers_before_docker() {
-        let mut h = Harness::new();
-        h.runner
-            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
-        h.tick(Duration::ZERO).await;
-        h.docker.take_calls();
-
-        let mut secret = exec_request("op_exec_secret");
-        secret.command.path = Some("/run/secrets/db-password".into());
-        let dir = drop_exec_request(&h, &secret);
-        let result = settle_exec(&mut h, &dir, "op_exec_secret").await;
-        assert_eq!(result.status, "FAILED");
-        assert_eq!(result.code.as_deref(), Some(exec::E_INVALID));
-
-        let mut foreign = exec_request("op_exec_foreign");
-        foreign.container_id = "other".into();
-        drop_exec_request(&h, &foreign);
-        let result = settle_exec(&mut h, &dir, "op_exec_foreign").await;
-        assert_eq!(result.status, "FAILED");
-        assert_eq!(result.code.as_deref(), Some(exec::E_NOT_FOUND));
-        assert!(h.docker.state().execs.is_empty());
-    }
-
-    #[tokio::test]
-    async fn exec_refuses_symlinks_resolving_into_forbidden_mounts() {
-        let mut h = Harness::new();
-        h.runner
-            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
-        h.tick(Duration::ZERO).await;
-        h.docker.take_calls();
-
-        for (op, kind, input, resolved) in [
-            (
-                "op_exec_secret_link",
-                exec::T_LIST_DIRECTORY,
-                "/app/secrets",
-                "/run/secrets",
-            ),
-            (
-                "op_exec_proc_link",
-                exec::T_READ_FILE,
-                "/app/proc-environ",
-                "/proc/1/environ",
-            ),
-            (
-                "op_exec_sys_link",
-                exec::T_LIST_DIRECTORY,
-                "/app/sys",
-                "/sys/kernel",
-            ),
-            (
-                "op_exec_dev_link",
-                exec::T_READ_FILE,
-                "/app/null",
-                "/dev/null",
-            ),
-        ] {
-            script_exec(
-                &h,
-                &["realpath", input],
-                exec_output(0, format!("{resolved}\n").as_bytes()),
-            );
-            let mut request = exec_request(op);
-            request.command.kind = kind.into();
-            request.command.path = Some(input.into());
-            let dir = drop_exec_request(&h, &request);
-            let result = settle_exec(&mut h, &dir, op).await;
-            assert_eq!(result.status, "FAILED", "{op}");
-            assert_eq!(result.code.as_deref(), Some(exec::E_FORBIDDEN), "{op}");
-        }
-
-        let execs = &h.docker.state().execs;
-        assert_eq!(execs.len(), 4, "{execs:?}");
-        assert!(
-            execs
-                .iter()
-                .all(|(_, argv)| argv.first().map(String::as_str) == Some("realpath")),
-            "a forbidden canonical path reached the read/list command: {execs:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn exec_follows_legitimate_symlinks_to_canonical_allowed_paths() {
-        let mut h = Harness::new();
-        h.runner
-            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
-        h.tick(Duration::ZERO).await;
-        h.docker.take_calls();
-
-        script_exec(
-            &h,
-            &["realpath", "/app/data-link/file.txt"],
-            exec_output(0, b"/data/file.txt\n"),
-        );
-        script_exec(
-            &h,
-            &["cat", "--", "/data/file.txt"],
-            exec_output(0, b"inside the volume\n"),
-        );
-        let mut request = exec_request("op_exec_allowed_link");
-        request.command.path = Some("/app/data-link/file.txt".into());
-        let dir = drop_exec_request(&h, &request);
-        let result = settle_exec(&mut h, &dir, "op_exec_allowed_link").await;
-        assert_eq!(result.status, "DONE");
-        assert_eq!(result.exit_code, Some(0));
-        let stdout = base64::Engine::decode(
-            &base64::engine::general_purpose::STANDARD,
-            result.stdout_base64.unwrap(),
-        )
-        .unwrap();
-        assert_eq!(stdout, b"inside the volume\n");
-
-        script_exec(
-            &h,
-            &["realpath", "/app/data-link"],
-            exec_output(0, b"/data\n"),
-        );
-        script_exec(
-            &h,
-            &["ls", "-la", "--", "/data"],
-            exec_output(0, b"total 0\n"),
-        );
-        let mut list_request = exec_request("op_exec_allowed_list");
-        list_request.command.kind = exec::T_LIST_DIRECTORY.into();
-        list_request.command.path = Some("/app/data-link".into());
-        let dir = drop_exec_request(&h, &list_request);
-        let list_result = settle_exec(&mut h, &dir, "op_exec_allowed_list").await;
-        assert_eq!(list_result.status, "DONE", "{list_result:?}");
-        assert_eq!(list_result.exit_code, Some(0), "{list_result:?}");
-
-        let execs = &h.docker.state().execs;
-        assert_eq!(
-            execs[1].1,
-            vec![
-                "cat".to_string(),
-                "--".to_string(),
-                "/data/file.txt".to_string()
-            ],
-            "the final read must use the canonical path, not the lexical symlink: {execs:?}"
-        );
-        assert_eq!(
-            execs[3].1,
-            vec![
-                "ls".to_string(),
-                "-la".to_string(),
-                "--".to_string(),
-                "/data".to_string()
-            ],
-            "the final listing must use the canonical path, not the lexical symlink: {execs:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn postgres_dump_does_not_use_path_resolution() {
-        let mut h = Harness::new();
-        h.runner
-            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
-        h.tick(Duration::ZERO).await;
-        h.docker.take_calls();
-
-        let argv = [
-            "pg_dump",
-            "--no-password",
-            "--format=plain",
-            "--username=postgres",
-            "--dbname=app",
-        ];
-        script_exec(&h, &argv, exec_output(0, b"CREATE TABLE t;\n"));
-        let mut request = exec_request("op_exec_pg_dump");
-        request.command = exec::ExecCommand {
-            kind: exec::T_POSTGRES_DUMP.into(),
-            path: None,
-            database: Some("app".into()),
-            user: Some("postgres".into()),
-        };
-        let dir = drop_exec_request(&h, &request);
-        let result = settle_exec(&mut h, &dir, "op_exec_pg_dump").await;
-        assert_eq!(result.status, "DONE", "{result:?}");
-        assert_eq!(result.exit_code, Some(0), "{result:?}");
-
-        let execs = &h.docker.state().execs;
-        assert_eq!(execs.len(), 1, "{execs:?}");
-        assert_eq!(
-            execs[0].1,
-            argv.iter()
-                .map(|part| (*part).to_string())
-                .collect::<Vec<_>>(),
-            "postgresDump must keep its fixed argv and never invoke realpath"
-        );
-    }
-
-    #[tokio::test]
-    async fn exec_reports_no_running_instance() {
-        let mut h = Harness::new();
-        h.runner
-            .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
-        h.tick(Duration::ZERO).await;
-        let instance = h.runner.containers[&("t1".to_string(), "c1".to_string())].instances[0]
-            .name
-            .clone();
-        h.docker.exit(&instance, 1);
-        let req = exec_request("op_exec_down");
-        let dir = drop_exec_request(&h, &req);
-        let result = settle_exec(&mut h, &dir, "op_exec_down").await;
-        assert_eq!(result.status, "FAILED");
-        assert_eq!(result.code.as_deref(), Some(exec::E_NOT_FOUND));
-        assert!(h.docker.state().execs.is_empty());
-    }
+    mod exec_cases;
 
     // ---- volume backups -------------------------------------------------
 
@@ -6866,6 +6719,7 @@ mod tests {
         );
         // Restart: a new runner over the same Docker state.
         let config = h.runner.config.clone();
+        let exec_helper = h.runner.exec_helper.clone();
         drop(std::mem::replace(
             &mut h.runner,
             Runner::with_ipam(
@@ -6876,6 +6730,7 @@ mod tests {
                 Ipam::in_memory(crate::standalone::ipam::Pool::default()),
             ),
         ));
+        h.runner.exec_helper = exec_helper;
         h.runner
             .set_assignment(assignment(vec![container("c1", "d1")]), Inputs::default());
         h.tick(Duration::ZERO).await;
@@ -7408,7 +7263,7 @@ mod tests {
         dir: &std::path::Path,
         op: &str,
         plaintext: Vec<u8>,
-        recipient: age::x25519::Recipient,
+        recipient: crate::standalone::volume_backup::X25519Recipient,
     ) -> (u64, String) {
         let path = dir.join(format!("{op}{}", volume_restore::SPOOL_SUFFIX));
         let (tx, rx) = tokio::sync::mpsc::channel(2);

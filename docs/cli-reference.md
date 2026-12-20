@@ -52,10 +52,12 @@ The error shape is:
 
 `code` is stable for a given failure class. Plane HTTP errors propagate the
 plane's error code when it has a safe shape, otherwise they use `PLANE_API`;
-transport failures use `PLANE_UNREACHABLE`, usage-prefixed command-line errors
-use `USAGE`, and other client-side failures use `CLI_ERROR`. `details` is optional; plane
-errors include the HTTP `status`. `message` is terminal-control sanitized and
-is safe to print.
+transport failures use `PLANE_UNREACHABLE`, typed project-config diagnostics
+propagate their `OF_CONFIG_*` code and `details.field` (for example
+`alias.demo-lib`), usage-prefixed command-line errors use `USAGE`, and other
+client-side failures use `CLI_ERROR`. `details` is optional; plane errors
+include the HTTP `status`. `message` is terminal-control sanitized and is safe
+to print.
 
 The current JSON pass covers read-only list, get, info, stats, status,
 inspection and diagnostic commands. Commands that already accepted `--json`
@@ -146,7 +148,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of d1 stats` | `--database-id <value>` `--json` `--profile <value>` | `--json` |
 | `of d1 time-travel` (destructive) | `--at <value>` `--bookmark <value>` `--database-id <value>` `--dry-run` `--profile <value>` `--timestamp <value>` `--wait-ms <value>` (default: `10000`) `--yes` | exempt: `write-command-pending` |
 | `of delete` (destructive) | `--name <value>` `--profile <value>` `--root <value>` `--worker <value>` `--yes` | exempt: `write-command-pending` |
-| `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` | `--json` |
+| `of deploy` | `--cell <value>` `--config-sandbox <node\|worker>` (default: `node`) `--dry-run` `--env <value>` `--json` `--name <value>` `--preview` `--profile <value>` `--root <value>` `--secrets-file <value>` `--site <value>` `--strict` `--tag <value>` `--team <value>` `--token-file <value>` `--url <value>` `--var <value>` `--yes` | `--json` |
 | `of dev` | `--allow-unpinned-workerd` `--env <value>` `--facade-dist <value>` `--listen <value>` `--no-color` `--no-logs` `--no-watch` `--of-host-bin <value>` `--of-provider-bin <value>` `--of-sql-bin <value>` `--root <value>` `--stub` `--test` `--var <value>` `--verbose` `--workerd <value>` | exempt: `long-running` |
 | `of do-failover-fence` | `--class <value>` `--expect-epoch <value>` `--reserved-for <value>` `--root <value>` `--tenant <value>` `--worker <value>` | exempt: `write-command-pending` |
 | `of do-key` | `--json` `--root <value>` | `--json` |
@@ -259,7 +261,7 @@ _`cargo run -p of-local --bin of -- __catalog --markdown` and replace this block
 | `of workflows instances` | `--json` `--profile <value>` | `--json` |
 | `of workflows list` | `--json` `--profile <value>` `--worker <value>` | `--json` |
 | `of workflows stats` | `--json` `--profile <value>` `--worker <value>` | `--json` |
-| `of workflows upsert` | `--binding <value>` `--class-name <value>` `--limits-steps <value>` `--profile <value>` `--script-name <value>` `--worker <value>` | exempt: `write-command-pending` |
+| `of workflows upsert` | `--admission-mode <reject\|queue>` `--binding <value>` `--class-name <value>` `--limits-steps <value>` `--profile <value>` `--queue-depth-limit <value>` `--script-name <value>` `--worker <value>` | exempt: `write-command-pending` |
 <!-- END OF CLI CATALOG -->
 
 ## Control-plane login and profiles
@@ -654,15 +656,16 @@ alias, and the aliases are mutually exclusive. Delivery delay is an integer
 are random per incarnation: after a completed purge, recreating the same name
 does not reuse the old physical queue id. Wrangler's `--jurisdiction` and
 `--message-retention-period-secs` create/update options are outside the
-OpenFlare plane schema (OpenFlare retention is fixed at four days) and fail as
-unknown options rather than being silently dropped. Wrangler's Worker-consumer
-`queues consumer add|remove <queue> <script>` management commands are likewise
-not plane-native CLI operations here: OpenFlare deploy treats the declared
-consumer set in worker configuration as authoritative. Wrangler's `queues info`
-and `queues consumer http list` inspection commands likewise have no separate
-plane read API; use `queues list` for catalog fields and `queues stats` for the
-live snapshot. Wrangler HTTP-consumer `--batch-size` and
-`--visibility-timeout-secs` are per-pull settings in this plane rather than
+current OpenFlare plane schema and fail as unknown options rather than being
+silently dropped. The runtime retention range is no longer fixed at four days;
+control-plane retention mutation remains a separate gated rollout. Wrangler's
+Worker-consumer `queues consumer add|remove <queue> <script>` management
+commands are likewise not plane-native CLI operations here: OpenFlare deploy
+treats the declared consumer set in worker configuration as authoritative.
+Wrangler's `queues info` and `queues consumer http list` inspection commands
+likewise have no separate plane read API; use `queues list` for catalog fields
+and `queues stats` for the live snapshot. Wrangler HTTP-consumer `--batch-size`
+and `--visibility-timeout-secs` are per-pull settings in this plane rather than
 stored consumer configuration, and `--retry-delay-secs` is represented by the
 delay on each retry acknowledgement; those create-time flags therefore fail as
 unknown options instead of being silently dropped. Wrangler's consumer-list,
@@ -931,7 +934,11 @@ See [Secrets Store](bindings/secrets-store.md#control-plane-deploy-and-secret-ma
 Control-plane Vectorize deploys resolve `index_name` to existing
 server-minted plane indexes and fail closed on missing or immutable-spec
 mismatches. `of vectorize list|create|delete` manages those indexes; delete
-waits for the plane's `STORAGE_PURGE` cell operation. See
+waits for the plane's `STORAGE_PURGE` cell operation. Data-plane commands
+(`insert`, `upsert`, `query`, `get-by-ids`, `delete-vectors`) and
+metadata-index commands are not exposed yet: the control plane has no
+Vectorize data-plane API, so they are blocked on plane API design and the CLI
+reports that explicitly rather than calling nonexistent routes. See
 [Vectorize](bindings/vectorize.md#control-plane-deploy-and-index-management).
 
 Control-plane Workflows declarations are mutable plane rows rather than
@@ -961,6 +968,19 @@ non-string value is limited to 16 KiB when JSON-encoded. `--var` overrides
 remain string values, matching their CLI input shape. Standalone deploys keep
 the legacy compatibility behavior of JSON-encoding non-string vars into text
 bindings.
+
+Before uploading a control-plane deploy, `of` compares local vars and secret
+keys with the worker detail (`vars`, `jsonVars`, `secretKeys`) and prints a
+diff of vars that will be removed, changed, or added, plus configured secret
+keys missing remotely. Values that look like secrets or are long are redacted,
+and secret values are never fetched or printed. On an interactive terminal it
+prompts when vars would be removed or changed; `--yes` skips the prompt,
+non-interactive deploys print the diff and continue, and `--strict` fails when
+vars would be removed. `keep_vars = true` sends `keepVars: true` so the plane
+merges per key and keeps remote-only vars. The diff's `varsRevision` is sent
+as `expectedVarsRevision`; on HTTP 409 an interactive deploy refetches and
+re-confirms, while `--yes` and non-interactive runs fail with a clear retry
+message. Standalone deploys are unaffected.
 
 Control-plane `versions list` prints the plane's version records as JSON.
 `rollback` activates an existing version through the plane and publishes the
@@ -1008,5 +1028,9 @@ default Node loader; it needs `OF_WORKERD_BIN` and fails closed without
 one. In Node mode `of` prints a stderr warning before evaluating an
 executable config because project code can access files and the network
 with the invoking user's privileges; never run `of check` on untrusted pull
-requests in Node mode. Static wrangler files and `of.toml` are read as
-before. See [config-sandbox-spike.md](config-sandbox-spike.md).
+requests in Node mode. Independently of the config sandbox, a static
+`[build] command` also runs through `sh -c` where the custom-build hook
+applies, before `of check`, `of build`, `of deploy` and `of dev`, so
+those commands must not run on untrusted checkouts either. Static wrangler
+files and `of.toml` are otherwise read as before. See
+[config-sandbox-spike.md](config-sandbox-spike.md).

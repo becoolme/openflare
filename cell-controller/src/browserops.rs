@@ -60,6 +60,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 fn failed(op: &CellOp, error: &str) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "FAILED",
         result: None,
@@ -69,6 +70,7 @@ fn failed(op: &CellOp, error: &str) -> CellOpAck {
 
 fn expired(op: &CellOp) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "EXPIRED",
         result: None,
@@ -702,6 +704,7 @@ impl BrowserRunExecutor {
         };
         if inline_len <= self.max_result_bytes {
             return BrowserRunExecution::Terminal(CellOpAck {
+                bookmark: None,
                 seq: op.seq,
                 status: "DONE",
                 result: Some(inline),
@@ -743,6 +746,7 @@ impl BrowserRunExecutor {
             },
         });
         BrowserRunExecution::Terminal(CellOpAck {
+            bookmark: None,
             seq: op.seq,
             status: "DONE",
             result: Some(result),

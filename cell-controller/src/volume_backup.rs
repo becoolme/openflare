@@ -410,6 +410,7 @@ pub enum VolumeBackupExecution {
 /// `FAILED` ack: `error = "<code>: <message>"` (bounded).
 pub fn failed_ack(seq: i64, code: &str, message: &str) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq,
         status: "FAILED",
         result: None,
@@ -427,6 +428,7 @@ pub fn done_ack(
     duration_ms: u64,
 ) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq,
         status: "DONE",
         result: Some(serde_json::json!({
@@ -455,6 +457,7 @@ fn failed(op: &CellOp, code: &str, message: &str) -> CellOpAck {
 
 fn expired(op: &CellOp) -> CellOpAck {
     CellOpAck {
+        bookmark: None,
         seq: op.seq,
         status: "EXPIRED",
         result: None,

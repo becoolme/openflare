@@ -25,6 +25,7 @@ host/provider configuration, not per-binding provider plug-ins.
 | [R2](r2.md) | Partial | head/get/put/delete/list plus the full multipart chain. Conditional writes (`onlyIf`) depend on the backend (`s3.conditionalWrites`); `jurisdiction`, `storage_class` and other `r2_buckets` keys are rejected. |
 | [D1](d1.md) | Partial | workerd's own `d1-api` surface on top of `of-sql` (single-writer SQLite, fs/S3 persistence). An opt-in read-only follower materializes a replica from the object-store chain; `/query` reads can be bookmark-routed to it, while writes and `dump()` stay on the writer. Time Travel is an offline restore command (no online API/UI). `database_id`/`database_name` are user-side identifiers; the real database id is server-derived. |
 | [Durable Objects](durable-objects.md) | Partial | SQLite storage (`new_sqlite_classes`, `new_classes` on the same store), alarms, `renamed_classes`/`deleted_classes`, same-tenant `script_name`. `transferred_classes` is rejected; a DO tenant never hibernates or scales to zero. |
+| [Containers](containers.md) | Partial | Strict digest-pinned `[[containers]]` declarations attached to same-worker SQLite Durable Object classes. Standalone packaging and the container-enabled host path are implemented; control-plane rollout of this wrangler/Durable Object form is pending; control-plane deploys and `of build --format openflare-artifact` fail closed, while wrangler image-build keys, mutable tag-only references, rollout policy, constraints and SSH fail closed. |
 | [Queues](queues.md) | Partial | Producers and consumers with retries, retry delay, concurrency caps and dead-letter queues on `of-sql`. Queue names are display names; ids are server-derived; delivery is at-least-once through a dispatcher. |
 | [Cron Triggers](cron-triggers.md) | Drop-in | `triggers.crons` (5-field expressions) delivered to `scheduled()` at most once per `(worker, version, scheduledTime)`; cron triggers wake a hibernated tenant. |
 | [Workflows](workflows.md) | Partial | Vendored Cloudflare engine (miniflare lineage) running as a Durable Object in the tenant workerd. `class_name` must export a `WorkflowEntrypoint` subclass (deploy-time gate); `limits.steps` capped at 100,000. |
@@ -48,9 +49,23 @@ host/provider configuration, not per-binding provider plug-ins.
 | [Images](images.md) | Partial | `[images] binding` → a `wrapped` binding over `cloudflare-internal:images-api` reaching the `facade-images` system worker on a vendored jSquash WASM engine. `info()` and `transform()` work (PNG/JPEG/WebP/AVIF out, GIF/BMP/AVIF in); `/cdn-cgi/image/<opts>/<src>` path transforms and the `cf.image` fetch option are implemented through the same engine (same-origin source only); SVG sources on the two fetch paths sanitize via svg-hush like upstream. Remaining gaps — `hosted.*`, `draw_text`, animated output — fail closed. |
 | [E-mail sending](send-email.md) | Partial | `[[send_email]]` / `[bindings.send_email.*]` → a `wrapped` binding over `cloudflare-internal:send-email` reaching `facade-email`, which relays through an upstream adapter (`log`/`resend`/`cf`/`smtp`). `send()` resolves `{messageId}` and throws `Error` with `.code` on failure; `destination_address` vs `allowed_destination_addresses` are mutually exclusive. Outbound only — no Email Routing/Email Workers. |
 | [K2](k2.md) | Partial | `[[k2]] {binding, stream}` / `[bindings.k2.*]` → a `wrapped` binding over `cloudflare-internal:k2` reaching `facade-k2` → of-sql stream produce. `send()` is non-throwing (`{success}`/`{error:{code,retryable}}`); streamId is server-derived. Produce only — no consume method. |
+| [mTLS certificates](mtls-certificates.md) | Partial | `[[mtls_certificates]]` → `env.<binding>.fetch()` through `facade-mtls`; the provider presents the client certificate on the upstream TLS handshake, so the chain and private key never enter the isolate. Desired state carries only the certificate id plus a rotation fence; material rides the provider credential channel. Redirects pass through unhandled and non-public targets are refused unless the operator allowlists them. |
 | [Version metadata](version-metadata.md) | Drop-in | `[version_metadata] {binding}` / `[bindings].versionMetadata` → a `json` binding `{id, tag, timestamp}` for the worker's active version; `id`/`timestamp` from the version record, `tag` from `of deploy --tag`. |
 | [Browser](browser.md) | Partial | `[browser] {binding}` → a service binding to `facade-browser` (CF `/v1/*` protocol: `puppeteer.launch`/`connect`, sessions/history/limits) over the vendored kitesurf wasm engine — navigation, eval, screenshot, PDF work; it is not Chromium (no GPU/media/fingerprints/service workers). |
-| `mtls_certificates`, `pipelines`, `dispatch_namespaces`, `containers` (internal runtime render path only; user deploys still fail closed), `wasm_modules`, `text_blobs`, `data_blobs`, `placement.mode` | Unsupported | Same typed deploy error — the key names the field, e.g. `[OF_CONFIG_UNSUPPORTED_FIELD] ai is not supported by the OF runtime`. |
+| `pipelines`, `dispatch_namespaces`, `wasm_modules`, `text_blobs`, `data_blobs` | Unsupported | Same typed deploy error — the key names the field, e.g. `[OF_CONFIG_UNSUPPORTED_FIELD] pipelines is not supported by the OF runtime`. |
+
+### Non-binding wrangler keys
+
+These keys intentionally do not have binding rows. Their migration classes
+differ even though both are omitted from the signed runtime manifest:
+
+| Key | Migration class | Behavior |
+| --- | --- | --- |
+| `build` | CLI build effect | `[build] command` can execute through `sh -c` even during `of check`; it is not runtime configuration. |
+| `placement`, including `placement.mode` | accepted but unapplied hint | accepted and dropped as a whole; Smart Placement and region hints have no scheduling effect and do not change the normalized bundle input. |
+
+The detailed migration classes are pinned down in
+[`docs/wrangler-config.md`](../wrangler-config.md).
 
 The definitive list of accepted wrangler keys lives in
 [`docs/wrangler-config.md`](../wrangler-config.md); the platform-level

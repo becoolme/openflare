@@ -9,10 +9,14 @@
 
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
+use std::path::Path;
 
 use serde_json::{Map, Value};
 
-use super::{reject_case_insensitive_duplicates, reject_host_path_binds, PolicyError};
+use super::{
+    mount_paths_overlap, normalize_mount_path, reject_case_insensitive_duplicates,
+    reject_host_path_binds, PolicyError,
+};
 
 /// Capabilities a standalone container may hold (everything else dropped).
 pub const STANDALONE_CAP_ADD: [&str; 7] = [
@@ -55,6 +59,20 @@ pub struct BackupHelperCreateExpectation {
     pub op: String,
     pub volume_name: String,
     pub mount_path: String,
+}
+
+pub const EXEC_HELPER_ROLE: &str = "exec-helper";
+
+/// Expected shape of the never-started installer used only to copy the
+/// digest-pinned mediated-exec helper into its runner-owned volume. The
+/// business image is never executed; the container exists only so Docker's
+/// archive API has a mount namespace for the volume write.
+pub struct ExecHelperInstallerCreateExpectation {
+    pub image: String,
+    pub runtime: String,
+    pub multi_tenant: bool,
+    pub digest: String,
+    pub volume_name: String,
 }
 
 pub const RESTORE_HELPER_ROLE: &str = "volume-restore-helper";
@@ -262,7 +280,13 @@ pub(crate) fn assert_standalone_create(
         }
     }
     reject_host_path_binds(host)?;
-    assert_mounts(host, expected)?;
+    assert_mounts(
+        host,
+        expected,
+        labels
+            .get(crate::standalone::naming::LABEL_EXEC_HELPER)
+            .and_then(Value::as_str),
+    )?;
     let restart = object(host.get("RestartPolicy"), "RestartPolicy")?;
     if restart.len() != 1 || restart.get("Name").and_then(Value::as_str) != Some("no") {
         return Err(reject("RestartPolicy must be {Name: no}"));
@@ -443,6 +467,151 @@ pub(crate) fn assert_backup_helper_create(
     let log = object(host.get("LogConfig"), "LogConfig")?;
     if log.get("Type").and_then(Value::as_str) != Some("json-file") {
         return Err(reject("LogConfig.Type must be json-file"));
+    }
+    Ok(())
+}
+
+pub(crate) fn assert_exec_helper_installer_create(
+    body: &Value,
+    expected: &ExecHelperInstallerCreateExpectation,
+) -> Result<(), PolicyError> {
+    let top = body
+        .as_object()
+        .ok_or_else(|| reject("create body must be an object"))?;
+    only_keys(top, TOP_LEVEL, "create")?;
+    if top.contains_key("NetworkingConfig") {
+        return Err(reject("exec helper installer must not join a network"));
+    }
+    if top.get("Image").and_then(Value::as_str) != Some(expected.image.as_str())
+        || !of_config::valid_digest_image_reference(&expected.image)
+    {
+        return Err(reject("Image must be the expected digest reference"));
+    }
+    if top.get("Hostname").and_then(Value::as_str) != Some("openflare-exec-helper-installer") {
+        return Err(reject("exec helper installer hostname must be fixed"));
+    }
+    if !string_list(top.get("Env").unwrap_or(&Value::Null), "Env")?.is_empty()
+        || !string_list(top.get("Cmd").unwrap_or(&Value::Null), "Cmd")?.is_empty()
+    {
+        return Err(reject(
+            "exec helper installer env and command must be empty",
+        ));
+    }
+    if string_list(top.get("Entrypoint").unwrap_or(&Value::Null), "Entrypoint")?
+        != [BACKUP_HELPER_ENTRYPOINT.to_string()]
+    {
+        return Err(reject(
+            "exec helper installer entrypoint must be the fixed non-business argv",
+        ));
+    }
+
+    let labels = object(top.get("Labels"), "Labels")?;
+    for value in labels.values() {
+        value
+            .as_str()
+            .ok_or_else(|| reject("Labels values must be strings"))?;
+    }
+    let expected_labels = [
+        ("openflare.runner", "standalone"),
+        ("openflare.role", EXEC_HELPER_ROLE),
+        ("openflare.exec-helper", expected.digest.as_str()),
+    ];
+    if labels.len() != expected_labels.len()
+        || expected_labels
+            .iter()
+            .any(|(key, value)| labels.get(*key).and_then(Value::as_str) != Some(*value))
+    {
+        return Err(reject(
+            "exec helper installer labels must exactly match its owned purpose",
+        ));
+    }
+
+    let host = object(top.get("HostConfig"), "HostConfig")?;
+    only_keys(host, HELPER_HOST_CONFIG, "HostConfig")?;
+    assert_runtime_value(
+        host.get("Runtime").and_then(Value::as_str),
+        &expected.runtime,
+        expected.multi_tenant,
+    )?;
+    if host.get("Privileged") != Some(&Value::Bool(false)) {
+        return Err(reject("Privileged must be false"));
+    }
+    if host.get("PublishAllPorts") != Some(&Value::Bool(false)) {
+        return Err(reject("PublishAllPorts must be false"));
+    }
+    if !object(host.get("PortBindings"), "PortBindings")?.is_empty() {
+        return Err(reject("host port bindings are forbidden"));
+    }
+    if string_list(host.get("CapDrop").unwrap_or(&Value::Null), "CapDrop")? != ["ALL"] {
+        return Err(reject("CapDrop must be exactly [ALL]"));
+    }
+    if !string_list(host.get("CapAdd").unwrap_or(&Value::Null), "CapAdd")?.is_empty() {
+        return Err(reject("exec helper installer must not add capabilities"));
+    }
+    if string_list(
+        host.get("SecurityOpt").unwrap_or(&Value::Null),
+        "SecurityOpt",
+    )? != ["no-new-privileges"]
+    {
+        return Err(reject("SecurityOpt must be exactly [no-new-privileges]"));
+    }
+    if host.get("NetworkMode").and_then(Value::as_str) != Some("none") {
+        return Err(reject("exec helper installer NetworkMode must be none"));
+    }
+    assert_resources(host)?;
+    if host.get("ReadonlyRootfs") != Some(&Value::Bool(true)) {
+        return Err(reject(
+            "exec helper installer root filesystem must be read-only",
+        ));
+    }
+    let mounts = host
+        .get("Mounts")
+        .and_then(Value::as_array)
+        .ok_or_else(|| reject("exec helper installer needs exactly one volume mount"))?;
+    if mounts.len() != 1 {
+        return Err(reject(
+            "exec helper installer needs exactly one volume mount",
+        ));
+    }
+    let mount = object(mounts.first(), "Mounts entry")?;
+    only_keys(
+        mount,
+        &["Type", "Source", "Target", "ReadOnly", "VolumeOptions"],
+        "Mounts",
+    )?;
+    if mount.get("Type").and_then(Value::as_str) != Some("volume")
+        || mount.get("Source").and_then(Value::as_str) != Some(expected.volume_name.as_str())
+        || mount.get("Target").and_then(Value::as_str) != Some("/helper")
+        || mount.get("ReadOnly") != Some(&Value::Bool(false))
+    {
+        return Err(reject(
+            "exec helper installer mount must be the owned volume read-write",
+        ));
+    }
+    let options = object(mount.get("VolumeOptions"), "VolumeOptions")?;
+    only_keys(options, &["NoCopy"], "VolumeOptions")?;
+    if options.get("NoCopy") != Some(&Value::Bool(true)) {
+        return Err(reject(
+            "exec helper installer mount must not copy image data",
+        ));
+    }
+    let restart = object(host.get("RestartPolicy"), "RestartPolicy")?;
+    if restart.len() != 1 || restart.get("Name").and_then(Value::as_str) != Some("no") {
+        return Err(reject("RestartPolicy must be {Name: no}"));
+    }
+    let log = object(host.get("LogConfig"), "LogConfig")?;
+    only_keys(log, &["Type", "Config"], "LogConfig")?;
+    if log.get("Type").and_then(Value::as_str) != Some("json-file") {
+        return Err(reject("LogConfig.Type must be json-file"));
+    }
+    let log_config = object(log.get("Config"), "LogConfig.Config")?;
+    if log_config.len() != 2
+        || log_config.get("max-size").and_then(Value::as_str) != Some("1m")
+        || log_config.get("max-file").and_then(Value::as_str) != Some("1")
+    {
+        return Err(reject(
+            "exec helper installer log rotation must be exactly bounded",
+        ));
     }
     Ok(())
 }
@@ -634,6 +803,7 @@ fn assert_resources(host: &Map<String, Value>) -> Result<(), PolicyError> {
 fn assert_mounts(
     host: &Map<String, Value>,
     expected: &StandaloneCreateExpectation,
+    exec_helper_digest: Option<&str>,
 ) -> Result<(), PolicyError> {
     let Some(mounts) = host.get("Mounts") else {
         return Ok(());
@@ -641,7 +811,10 @@ fn assert_mounts(
     let mounts = mounts
         .as_array()
         .ok_or_else(|| reject("Mounts must be an array"))?;
-    let mut seen = BTreeSet::new();
+    let mut seen_sources = BTreeSet::new();
+    let mut seen_targets = BTreeSet::new();
+    let mut helper_target: Option<String> = None;
+    let mut ordinary_targets = Vec::new();
     for mount in mounts {
         let mount = object(Some(mount), "Mounts entry")?;
         only_keys(
@@ -653,18 +826,65 @@ fn assert_mounts(
             return Err(reject("only named volume mounts are allowed"));
         }
         let source = mount.get("Source").and_then(Value::as_str).unwrap_or("");
-        if !expected.volume_names.contains(source) || !seen.insert(source.to_string()) {
+        if !expected.volume_names.contains(source) || !seen_sources.insert(source.to_string()) {
             return Err(reject(format!(
                 "volume {source} is not runner-owned for this instance"
             )));
         }
         let target = mount.get("Target").and_then(Value::as_str).unwrap_or("");
-        if !target.starts_with('/') || target == "/" {
+        let normalized = normalize_mount_path(target)
+            .ok_or_else(|| reject("mount target must be an absolute canonical path"))?;
+        if normalized.to_str() != Some(target) {
+            return Err(reject("mount target must be a canonical path"));
+        }
+        if normalized.as_path() == Path::new("/") {
             return Err(reject("mount target must be absolute and not /"));
+        }
+        if !seen_targets.insert(normalized) {
+            return Err(reject("mount targets must be unique"));
+        }
+        let digest_valid = exec_helper_digest.is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        });
+        let expected_source =
+            exec_helper_digest.map(crate::standalone::exec_helper::volume_name_for_digest);
+        let helper_side = crate::standalone::exec_helper::is_helper_volume(source)
+            || target.starts_with(crate::standalone::exec_helper::MOUNT_PATH_PREFIX);
+        if helper_side {
+            let no_copy = mount
+                .get("VolumeOptions")
+                .and_then(|options| options.get("NoCopy"))
+                == Some(&Value::Bool(true));
+            if !crate::standalone::exec_helper::valid_mount_path(target)
+                || mount.get("ReadOnly") != Some(&Value::Bool(true))
+                || !no_copy
+                || !digest_valid
+                || expected_source.as_deref() != Some(source)
+            {
+                return Err(reject(
+                    "the mediated exec helper mount must be its read-only digest volume at a valid unpredictable path",
+                ));
+            }
+            helper_target = Some(target.to_string());
+        } else {
+            ordinary_targets.push(target.to_string());
         }
         if let Some(options) = mount.get("VolumeOptions") {
             let options = object(Some(options), "VolumeOptions")?;
             only_keys(options, &["NoCopy"], "VolumeOptions")?;
+        }
+    }
+    if let Some(helper_target) = helper_target {
+        if ordinary_targets
+            .iter()
+            .any(|target| mount_paths_overlap(target, &helper_target))
+        {
+            return Err(reject(
+                "tenant volume mount overlaps the mediated exec helper mount",
+            ));
         }
     }
     Ok(())
@@ -772,6 +992,127 @@ mod tests {
         assert_rejected(|b| b["HostConfig"]["Tmpfs"] = json!({"/var": "rw"}));
         assert_rejected(|b| b["User"] = json!("0"));
         assert_rejected(|b| b["Image"] = json!("ghcr.io/a/b:latest"));
+    }
+
+    fn body_with_exec_helper() -> (Value, StandaloneCreateExpectation, String) {
+        let digest = "c".repeat(64);
+        let volume = crate::standalone::exec_helper::volume_name_for_digest(&digest);
+        let mut value = body();
+        value["Labels"][crate::standalone::naming::LABEL_EXEC_HELPER] = json!(digest.clone());
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "Type": "volume",
+                "Source": volume.clone(),
+                "Target": "/ofx-0123456789abcdef0123456789abcdef",
+                "ReadOnly": true,
+                "VolumeOptions": { "NoCopy": true },
+            }));
+        let mut expected = expectation();
+        expected.volume_names.insert(volume);
+        (value, expected, digest)
+    }
+
+    #[test]
+    fn exec_helper_mount_must_match_its_digest_label() {
+        let (value, expected, _) = body_with_exec_helper();
+        assert_standalone_create(&value, &expected).unwrap();
+
+        let (mut value, expected, _) = body_with_exec_helper();
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mount| mount["Target"] == "/ofx-0123456789abcdef0123456789abcdef")
+            .unwrap()["ReadOnly"] = json!(false);
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        let (mut value, expected, _) = body_with_exec_helper();
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mount| mount["Target"] == "/ofx-0123456789abcdef0123456789abcdef")
+            .unwrap()["VolumeOptions"]["NoCopy"] = json!(false);
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        let (mut value, mut expected, _) = body_with_exec_helper();
+        let wrong_volume = format!("ofxh-{}", "b".repeat(16));
+        expected.volume_names.insert(wrong_volume.clone());
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mount| mount["Target"] == "/ofx-0123456789abcdef0123456789abcdef")
+            .unwrap()["Source"] = json!(wrong_volume);
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        let (mut value, expected, _) = body_with_exec_helper();
+        value["Labels"]
+            .as_object_mut()
+            .unwrap()
+            .remove(crate::standalone::naming::LABEL_EXEC_HELPER);
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        let (mut value, expected, _) = body_with_exec_helper();
+        value["Labels"][crate::standalone::naming::LABEL_EXEC_HELPER] = json!("abcd");
+        assert!(assert_standalone_create(&value, &expected).is_err());
+    }
+
+    #[test]
+    fn exec_helper_volume_cannot_use_an_ordinary_or_shadowed_mount() {
+        let helper_target = "/ofx-0123456789abcdef0123456789abcdef";
+
+        let (mut value, expected, _) = body_with_exec_helper();
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mount| mount["Target"] == helper_target)
+            .unwrap()["Target"] = json!("/data2");
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        let (mut value, expected, _) = body_with_exec_helper();
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|mount| mount["Source"] == "ofv-t1-vol-1")
+            .unwrap()["Target"] = json!(helper_target);
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        let (mut value, mut expected, _) = body_with_exec_helper();
+        expected.volume_names.insert("ofv-t1-vol-2".to_string());
+        value["HostConfig"]["Mounts"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({
+                "Type": "volume",
+                "Source": "ofv-t1-vol-2",
+                "Target": "/data",
+            }));
+        assert!(assert_standalone_create(&value, &expected).is_err());
+
+        for shadow in [
+            "/".to_string(),
+            format!("{helper_target}/"),
+            format!("{helper_target}/sub"),
+            format!("/data/../{helper_target}"),
+            "/data/".to_string(),
+        ] {
+            let (mut value, expected, _) = body_with_exec_helper();
+            value["HostConfig"]["Mounts"]
+                .as_array_mut()
+                .unwrap()
+                .iter_mut()
+                .find(|mount| mount["Source"] == "ofv-t1-vol-1")
+                .unwrap()["Target"] = json!(shadow);
+            assert!(
+                assert_standalone_create(&value, &expected).is_err(),
+                "accepted {shadow}"
+            );
+        }
     }
 
     #[test]

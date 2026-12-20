@@ -45,10 +45,12 @@ pub struct BundleOpts {
     pub compatibility_date: String,
     pub compatibility_flags: Vec<String>,
     /// Specifier rewrites applied before resolution (`key$` = exact,
-    /// otherwise prefix; values are absolute files). Deploy paths leave
-    /// this empty — it exists for out-of-band tooling such as the
-    /// `cloudflare.config.ts` sandbox spike.
+    /// otherwise prefix; values are absolute files). The config sandbox
+    /// uses exact `$` keys for its shims; wrangler `alias` entries are
+    /// resolved to exact `$` keys at pack time as well.
     pub alias: BTreeMap<String, String>,
+    /// Request a hidden source map for the emitted entry chunk.
+    pub source_map: bool,
 }
 
 /// The compiled mainModule plus lazily loaded code-split chunks and
@@ -56,6 +58,8 @@ pub struct BundleOpts {
 pub struct Bundled {
     /// Bundled ESM source for `mainModule`.
     pub main_source: String,
+    /// Source-map v3 JSON text for the entry chunk when requested.
+    pub source_map: Option<String>,
     /// `(module name, code)` for non-entry chunks produced by dynamic
     /// `import()` — shipped as extra ESM wire modules so the split
     /// stays lazy, matching wrangler's multi-file upload.
@@ -209,6 +213,7 @@ pub fn bundle_sync(
     rule_prefix: String,
     opts: BundleOpts,
 ) -> Result<Bundled, LocalError> {
+    let want_source_map = opts.source_map;
     let spec = BundleSpec {
         root: root.to_string_lossy().into_owned(),
         entry,
@@ -225,6 +230,7 @@ pub fn bundle_sync(
             compatibility_date: opts.compatibility_date,
             compatibility_flags: opts.compatibility_flags,
             alias: opts.alias,
+            source_map: want_source_map,
         },
     };
     let wire = serde_json::to_vec(&spec).map_err(|_| LocalError::Worker("bundle spec"))?;
@@ -253,11 +259,19 @@ pub fn bundle_sync(
     let outcome: BundleOutcome =
         serde_json::from_slice(&out.stdout).map_err(|_| LocalError::Worker("of-bundler output"))?;
     match (outcome.ok, outcome.err) {
-        (Some(b), None) => Ok(Bundled {
-            main_source: b.main_source,
-            chunks: b.chunks,
-            externals: b.externals,
-        }),
+        (Some(b), None) => {
+            if want_source_map && b.source_map.is_none() {
+                return Err(LocalError::Worker(
+                    "of-bundler output missing entry source map (rebuild the helper)",
+                ));
+            }
+            Ok(Bundled {
+                main_source: b.main_source,
+                source_map: b.source_map,
+                chunks: b.chunks,
+                externals: b.externals,
+            })
+        }
         (None, Some(e)) => Err(LocalError::WorkerOwned(format!("bundle: {e}"))),
         _ => Err(LocalError::Worker("of-bundler output")),
     }

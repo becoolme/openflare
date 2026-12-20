@@ -50,7 +50,7 @@ pub struct ContainerRoute {
 }
 
 /// A worker target.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkerRoute {
     /// Tenant owning the worker.
     pub tenant_id: String,
@@ -75,6 +75,14 @@ pub struct WorkerRoute {
     /// Version currently serving this route (cache key input; previews
     /// carry the preview version).
     pub version_id: String,
+    /// Internal workerd instance that actually serves this route. Equal
+    /// to `worker_id` normally; a weighted traffic split may pick a
+    /// deterministic synthetic instance for one of the alternate versions
+    /// while metrics/logs stay attributed to `worker_id`.
+    pub endpoint_worker_id: String,
+    /// Weighted traffic split candidates. Empty for the single-version
+    /// case (the route serves `activeVersion` as before).
+    pub traffic_split: Vec<TrafficSplitRoute>,
     /// Workers Cache config (absent = cache off). Resolved from the
     /// signed snapshot per worker; never from a client header.
     pub cache: Option<snapshot_protocol::compute_desired::CacheDesired>,
@@ -89,6 +97,74 @@ pub struct WorkerRoute {
 pub struct PreviewBinding {
     pub version_id: String,
     pub worker_id: String,
+}
+
+/// One weighted traffic-split route candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrafficSplitRoute {
+    /// Version served by this candidate.
+    pub version_id: String,
+    /// Workerd instance endpoint for this version (the production worker
+    /// for `activeVersion`, a synthetic instance for other versions).
+    pub endpoint_worker_id: String,
+    /// Integer request share; the snapshot validator proves the entries
+    /// sum to 100.
+    pub percentage: u32,
+}
+
+impl WorkerRoute {
+    /// Resolve a production request: single-version routes and preview
+    /// routes borrow unchanged; a weighted split picks one entry per
+    /// request.
+    pub fn route_for_request(&self) -> std::borrow::Cow<'_, WorkerRoute> {
+        if self.preview.is_some() || self.traffic_split.is_empty() {
+            std::borrow::Cow::Borrowed(self)
+        } else {
+            std::borrow::Cow::Owned(self.select_version(traffic_split_sample()))
+        }
+    }
+
+    /// Resolve a per-request route: for a single-version route this is a
+    /// clone of the same route; for a weighted split it picks one entry
+    /// proportional to `percentage` from a caller-supplied uniform sample.
+    pub fn select_version(&self, sample: u32) -> WorkerRoute {
+        if self.traffic_split.is_empty() {
+            return self.clone();
+        }
+        let total: u64 = self
+            .traffic_split
+            .iter()
+            .map(|e| u64::from(e.percentage))
+            .sum();
+        if total == 0 {
+            return self.clone();
+        }
+        let mut pick = u64::from(sample) % total;
+        for entry in &self.traffic_split {
+            let weight = u64::from(entry.percentage);
+            if pick < weight {
+                let mut route = self.clone();
+                route.version_id = entry.version_id.clone();
+                route.endpoint_worker_id = entry.endpoint_worker_id.clone();
+                return route;
+            }
+            pick -= weight;
+        }
+        self.clone()
+    }
+}
+
+/// Uniform random sample for one request's traffic-split choice. Uses the
+/// existing UUID v4 OS-random source; `select_version` takes it modulo the
+/// total weight (100).
+pub fn traffic_split_sample() -> u32 {
+    let bytes = uuid::Uuid::new_v4();
+    u32::from_le_bytes([
+        bytes.as_bytes()[0],
+        bytes.as_bytes()[1],
+        bytes.as_bytes()[2],
+        bytes.as_bytes()[3],
+    ])
 }
 
 /// Immutable host→target map. Swapped atomically (`ArcSwap`) on each
@@ -457,6 +533,22 @@ impl RouteTable {
                 snapshot_protocol::compute_desired::BindingDesired::Images(_)
             )
         });
+        let traffic_split: Vec<TrafficSplitRoute> = worker
+            .traffic_split
+            .iter()
+            .map(|entry| TrafficSplitRoute {
+                version_id: entry.version_id.clone(),
+                endpoint_worker_id: if entry.version_id == worker.active_version.version_id {
+                    worker.worker_id.clone()
+                } else {
+                    snapshot_protocol::traffic_split::traffic_split_instance_id(
+                        &worker.worker_id,
+                        &entry.version_id,
+                    )
+                },
+                percentage: entry.percentage,
+            })
+            .collect();
         WorkerRoute {
             tenant_id: tenant.tenant_id.clone(),
             worker_id: worker.worker_id.clone(),
@@ -464,6 +556,8 @@ impl RouteTable {
             images,
             preview: None,
             version_id: worker.active_version.version_id.clone(),
+            endpoint_worker_id: worker.worker_id.clone(),
+            traffic_split,
             cache: worker.cache.clone(),
             traffic_collect_paths: worker
                 .observability
@@ -612,6 +706,96 @@ mod tests {
         assert_eq!(published.security.get("t1"), Some(&applied));
     }
 
+    #[test]
+    fn traffic_split_target_selects_versions_by_weight() {
+        let desired: ComputeDesired = serde_json::from_value(serde_json::json!({
+            "schemaVersion": 1,
+            "cellId": "cell",
+            "revision": 1,
+            "tenants": [{
+                "tenantId": "t1",
+                "workers": [{
+                    "workerId": "w1",
+                    "name": "api",
+                    "activeVersion": {
+                        "versionId": "v1",
+                        "artifactDigest": "a".repeat(64),
+                        "compatibilityDate": "2026-01-01",
+                        "compatibilityFlags": []
+                    },
+                    "bindings": [],
+                    "routes": [{"hostname": "api.example.com"}],
+                    "crons": [],
+                    "trafficSplit": [
+                        {"versionId": "v1", "artifactDigest": "a".repeat(64), "percentage": 25},
+                        {"versionId": "v2", "artifactDigest": "b".repeat(64), "percentage": 75}
+                    ],
+                    "quotas": {"cpuMs": 50, "memoryMb": 128, "subrequests": 0, "outboundConnections": 0}
+                }]
+            }]
+        }))
+        .expect("split desired decodes");
+        let table = RouteTable::from_desired(&desired);
+        let route = table.lookup_worker("api.example.com").unwrap();
+        assert_eq!(route.worker_id, "w1");
+        assert_eq!(route.endpoint_worker_id, "w1");
+        assert_eq!(route.version_id, "v1");
+        assert_eq!(route.traffic_split.len(), 2);
+        assert_eq!(route.traffic_split[0].endpoint_worker_id, "w1");
+        let synthetic = snapshot_protocol::traffic_split::traffic_split_instance_id("w1", "v2");
+        assert_eq!(route.traffic_split[1].endpoint_worker_id, synthetic);
+
+        let mut v1 = 0;
+        let mut v2 = 0;
+        for sample in 0..100u32 {
+            let picked = route.select_version(sample);
+            assert_eq!(picked.worker_id, "w1");
+            if picked.version_id == "v1" {
+                v1 += 1;
+                assert_eq!(picked.endpoint_worker_id, "w1");
+            } else {
+                assert_eq!(picked.version_id, "v2");
+                assert_eq!(picked.endpoint_worker_id, synthetic);
+                v2 += 1;
+            }
+        }
+        assert_eq!((v1, v2), (25, 75));
+        // A zero-weight entry is never picked.
+        let zero = route.select_version(24);
+        assert_eq!(zero.version_id, "v1");
+        let zero = route.select_version(25);
+        assert_eq!(zero.version_id, "v2");
+    }
+
+    #[test]
+    fn single_version_target_keeps_active_behavior() {
+        let desired = desired_routes(1, &[("w1", "api.example.com")]);
+        let table = RouteTable::from_desired(&desired);
+        let route = table.lookup_worker("api.example.com").unwrap();
+        assert!(route.traffic_split.is_empty());
+        assert_eq!(route.endpoint_worker_id, "w1");
+        let picked = route.select_version(42);
+        assert_eq!(picked.version_id, route.version_id);
+        assert_eq!(picked.endpoint_worker_id, "w1");
+    }
+
+    #[test]
+    fn split_without_active_version_uses_synthetic_instances_only() {
+        let mut desired = desired_routes(1, &[("w1", "api.example.com")]);
+        desired.tenants[0].workers[0].traffic_split =
+            vec![snapshot_protocol::compute_desired::TrafficSplitDesired {
+                version_id: "v-new".into(),
+                artifact_digest: "b".repeat(64),
+                percentage: 100,
+            }];
+        let table = RouteTable::from_desired(&desired);
+        let route = table.lookup_worker("api.example.com").unwrap();
+        let synthetic = snapshot_protocol::traffic_split::traffic_split_instance_id("w1", "v-new");
+        let picked = route.select_version(0);
+        assert_eq!(picked.version_id, "v-new");
+        assert_eq!(picked.endpoint_worker_id, synthetic);
+    }
+
     fn preview_desired() -> ComputeDesired {
         use snapshot_protocol::compute_desired::{
             BindingDesired, PreviewDesired, RouteDesired, TenantDesired, VersionDesired,
@@ -662,6 +846,7 @@ mod tests {
                         observability: None,
                         quotas: quotas.clone(),
                         preview: None,
+                        traffic_split: Vec::new(),
                     },
                     WorkerDesired {
                         network_id: None,
@@ -684,6 +869,7 @@ mod tests {
                             worker_id: "w1".into(),
                             version_id: "of_preview".into(),
                         }),
+                        traffic_split: Vec::new(),
                     },
                     WorkerDesired {
                         network_id: None,
@@ -709,6 +895,7 @@ mod tests {
                         observability: None,
                         quotas,
                         preview: None,
+                        traffic_split: Vec::new(),
                     },
                 ],
                 flagship_apps: vec![],
@@ -842,6 +1029,7 @@ mod tests {
                         observability: None,
                         quotas: WorkerQuotas::platform_default(),
                         preview: None,
+                        traffic_split: Vec::new(),
                     },
                     WorkerDesired {
                         network_id: None,
@@ -864,6 +1052,7 @@ mod tests {
                             worker_id: "w1".into(),
                             version_id: "of_preview".into(),
                         }),
+                        traffic_split: Vec::new(),
                     },
                 ],
                 flagship_apps: vec![],
@@ -924,6 +1113,7 @@ mod tests {
                         subrequests: 0,
                         outbound_connections: 0,
                     },
+                    traffic_split: Vec::new(),
                 }],
                 flagship_apps: vec![],
             }],

@@ -25,6 +25,7 @@
     { "id": "secrets", "status": "partial", "smoke": { "state": "blocked", "owner": "runtime-runner", "reason": "harness lacks isolated secret provisioning/rotation and redaction probes", "unverifiedRef": 12 }, "obligation": "injected secret matches without leaking the fixture value" },
     { "id": "websockets", "status": "partial", "smoke": { "state": "blocked", "owner": "runtime-runner", "reason": "HTTP-only runner cannot drive a WebSocket client or hibernation lifecycle", "unverifiedRef": 13 }, "obligation": "upgrade, bidirectional message, close code" },
     { "id": "workflows", "status": "partial", "smoke": { "state": "blocked", "owner": "runtime-runner", "reason": "workflow orchestration is not connected to the standalone runner persistent store", "unverifiedRef": 14 }, "obligation": "create a run, persist a step, reach terminal state" },
+    { "id": "mtls-certificates", "status": "partial", "smoke": { "state": "unverified", "owner": "facade-mtls", "reason": "facade and provider mutual-TLS unit coverage exists but no deployable worker smoke case (needs a client-certificate fixture upstream)" }, "obligation": "fetch an upstream that requires a client certificate and observe the certificate on the handshake" },
     { "id": "pg", "status": "partial", "smoke": { "state": "unverified", "owner": "facade-pg", "reason": "facade unit coverage exists but no deployable worker smoke case" }, "obligation": "typed read-only query against isolated Postgres" },
     { "id": "vectorize", "status": "partial", "smoke": { "state": "unverified", "owner": "facade-vectorize", "reason": "no conformance worker case yet" }, "obligation": "query a preloaded vector index and observe the known id" },
     { "id": "analytics-engine", "status": "partial", "smoke": { "state": "unverified", "owner": "analytics", "reason": "write path exists but no query/readback fixture in conformance" }, "obligation": "write a tagged data point and, where supported, query it back" },
@@ -41,7 +42,6 @@
   "unsupported": [
     { "id": "ai", "keys": ["ai"], "reason": "unsupported field fails deploy in this runtime revision" },
     { "id": "ai-search", "keys": ["ai_search", "ai_search_namespaces"], "reason": "unsupported field fails deploy in this runtime revision" },
-    { "id": "mtls-certificates", "keys": ["mtls_certificates"], "reason": "unsupported field fails deploy" },
     { "id": "pipelines", "keys": ["pipelines"], "reason": "unsupported field fails deploy" },
     { "id": "dispatch-namespaces", "keys": ["dispatch_namespaces"], "reason": "user deploys fail closed" },
     { "id": "containers", "keys": ["containers"], "reason": "user deploys fail closed" },

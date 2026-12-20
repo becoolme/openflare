@@ -203,6 +203,7 @@ pub fn test_params() -> SupervisorParams {
         // their existing drain timings; supervisor unit tests set
         // the budget on the actor directly.
         switch_hold_budget: None,
+        switch_hold_hard_budget: None,
         monitor_interval: Duration::from_millis(50),
         max_switch_failures: 3,
         preflight_timeout: Duration::from_secs(5),
@@ -438,6 +439,7 @@ pub fn worker(worker_id: &str, hostname: &str, digest: &str) -> WorkerDesired {
             subrequests: 0,
             outbound_connections: 0,
         },
+        traffic_split: Vec::new(),
     }
 }
 

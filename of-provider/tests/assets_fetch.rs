@@ -73,6 +73,59 @@ fn remove_stored(root: &std::path::Path, name: &str) {
     walk(root, name);
 }
 
+/// Tenant service over one assets binding — shared by the two fixture
+/// builders so the constructor (and its backend set) stays in one place.
+fn service(
+    f: &Fixture,
+    store: AssetStore,
+    digest: &str,
+    base_path: Option<&str>,
+) -> Arc<TenantService> {
+    let d = desired(
+        7,
+        vec![tenant(
+            TENANT,
+            vec![worker(
+                WORKER,
+                VERSION,
+                DIGEST,
+                vec![BindingDesired::Assets(AssetsBinding {
+                    name: "SITE".into(),
+                    manifest_digest: digest.into(),
+                    permissions: BindingPermissions {
+                        read: true,
+                        write: false,
+                    },
+                    assets_first: None,
+                    run_worker_first: None,
+                    base_path: base_path.map(str::to_string),
+                })],
+            )],
+        )],
+    );
+    let store_state = store_with(f, &d, 7);
+    Arc::new(TenantService {
+        tenant_id: TENANT.to_string(),
+        authorizer: Arc::new(authorizer(store_state, 30_000)),
+        kv: Some(Arc::new(MemoryKvProvider::new())),
+        assets: Some(store),
+        r2: Some(Arc::new(MemoryR2Provider::new())),
+        signer: Arc::new(CursorSigner::new(b"cursor-secret")),
+        r2_max_object_bytes: 1024 * 1024,
+        permits: Arc::new(tokio::sync::Semaphore::new(64)),
+        global_permits: Arc::new(tokio::sync::Semaphore::new(512)),
+        body_read_timeout: std::time::Duration::from_secs(30),
+        d1: None,
+        queue: None,
+        k2: None,
+        email: None,
+        ai: None,
+        pg: None,
+        vectorize: None,
+        mtls: None,
+    })
+}
+
 fn env(files: &[(&str, &[u8])], not_found: &str, store_tenant: &str) -> Env {
     env_with_base(files, not_found, store_tenant, None)
 }
@@ -96,48 +149,7 @@ fn env_with_base(
         .put_manifest_verified(store_tenant, &digest, &mbytes)
         .unwrap();
     let f = fixture();
-    let d = desired(
-        7,
-        vec![tenant(
-            TENANT,
-            vec![worker(
-                WORKER,
-                VERSION,
-                DIGEST,
-                vec![BindingDesired::Assets(AssetsBinding {
-                    name: "SITE".into(),
-                    manifest_digest: digest.clone(),
-                    permissions: BindingPermissions {
-                        read: true,
-                        write: false,
-                    },
-                    assets_first: None,
-                    run_worker_first: None,
-                    base_path: base_path.map(str::to_string),
-                })],
-            )],
-        )],
-    );
-    let store_state = store_with(&f, &d, 7);
-    let svc = Arc::new(TenantService {
-        tenant_id: TENANT.to_string(),
-        authorizer: Arc::new(authorizer(store_state, 30_000)),
-        kv: Some(Arc::new(MemoryKvProvider::new())),
-        assets: Some(store),
-        r2: Some(Arc::new(MemoryR2Provider::new())),
-        signer: Arc::new(CursorSigner::new(b"cursor-secret")),
-        r2_max_object_bytes: 1024 * 1024,
-        permits: Arc::new(tokio::sync::Semaphore::new(64)),
-        global_permits: Arc::new(tokio::sync::Semaphore::new(512)),
-        body_read_timeout: std::time::Duration::from_secs(30),
-        d1: None,
-        queue: None,
-        k2: None,
-        email: None,
-        ai: None,
-        pg: None,
-        vectorize: None,
-    });
+    let svc = service(&f, store, &digest, base_path);
     Env {
         app: tenant_router(svc),
         digest,
@@ -1062,48 +1074,7 @@ async fn route_index_over_limit_returns_too_large_flag() {
         .put_manifest_verified(TENANT, &digest, &mbytes)
         .unwrap();
     let f = fixture();
-    let d = desired(
-        7,
-        vec![tenant(
-            TENANT,
-            vec![worker(
-                WORKER,
-                VERSION,
-                DIGEST,
-                vec![BindingDesired::Assets(AssetsBinding {
-                    name: "SITE".into(),
-                    manifest_digest: digest.clone(),
-                    permissions: BindingPermissions {
-                        read: true,
-                        write: false,
-                    },
-                    assets_first: None,
-                    run_worker_first: None,
-                    base_path: None,
-                })],
-            )],
-        )],
-    );
-    let store_state = store_with(&f, &d, 7);
-    let svc = Arc::new(TenantService {
-        tenant_id: TENANT.to_string(),
-        authorizer: Arc::new(authorizer(store_state, 30_000)),
-        kv: Some(Arc::new(MemoryKvProvider::new())),
-        assets: Some(store),
-        r2: Some(Arc::new(MemoryR2Provider::new())),
-        signer: Arc::new(CursorSigner::new(b"cursor-secret")),
-        r2_max_object_bytes: 1024 * 1024,
-        permits: Arc::new(tokio::sync::Semaphore::new(64)),
-        global_permits: Arc::new(tokio::sync::Semaphore::new(512)),
-        body_read_timeout: std::time::Duration::from_secs(30),
-        d1: None,
-        queue: None,
-        k2: None,
-        email: None,
-        ai: None,
-        pg: None,
-        vectorize: None,
-    });
+    let svc = service(&f, store, &digest, None);
     let app = tenant_router(svc);
     let res = probe(&app, "route-index", &digest, &[]).await;
     assert_eq!(res.status(), StatusCode::OK);

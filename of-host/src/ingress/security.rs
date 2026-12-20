@@ -23,14 +23,9 @@ pub(super) fn enforce(
         if let Some(r) = &record {
             cf.merge_geo(r);
         }
-        let visitor = crate::edge_security::Visitor {
-            identity: identity.as_deref(),
-            ip,
-            country: cf.country.as_deref(),
-            asn: cf.asn,
-            host,
-            req,
-        };
+        let visitor =
+            crate::edge_security::Visitor::new(ip, cf.country.as_deref(), cf.asn, host, req)
+                .with_identity(identity.as_deref());
         if let Some(status) = state.traffic.security.check(policy, target, visitor) {
             return Some(
                 (

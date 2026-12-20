@@ -84,13 +84,30 @@ standalone `of serve` loop (1 s cadence).
   share it, matching Cloudflare semantics.
 - Delivery is at-least-once by construction: a crash between delivery
   and settlement re-delivers after the message lease (~90 s default).
-- Messages are retained for at most four days from `created_at`, matching
-  Cloudflare's maximum retention. Dead-letter rows use four days from
-  `dead_at`. Expired rows are purged lazily by `send`, `claim` and
-  `metrics` in the same transaction (bounded to 2,000 rows per call),
-  and every read path also filters by the retention cutoff, so a larger
-  expired backlog is never visible or delivered. There is no
-  independent queue-storage sweeper.
+- Message retention is a per-queue policy. OpenFlare keeps the historical
+  four-day default for existing queue databases and for queues that do not
+  configure a value. The runtime accepts whole-second values from 60 seconds
+  through 1,209,600 seconds (14 days), persisted in the queue database. A
+  normal row expires when its age from `created_at` reaches the configured
+  value. `created_at` is the server enqueue time, not the client timestamp
+  and not the first time the row becomes visible; a delayed row can therefore
+  expire before its delay elapses. A row forwarded into a dead-letter queue is
+  a new normal row there and starts that queue's clock at forwarding time. A
+  row in the local dead-message audit table has an independent clock starting
+  at `dead_at`, the time it left the live queue. Delivery delay and HTTP-pull
+  visibility time do not extend retention.
+  Expired rows are purged lazily by `send`, `claim` and `metrics` in the
+  same transaction (bounded to 2,000 rows per call), and every read path
+  also filters by the retention cutoff, so reducing retention hides newly
+  expired rows immediately and a larger expired backlog is never visible
+  or delivered. There is no independent queue-storage sweeper.
+- Cloudflare does not have a universal four-day maximum. Cloudflare's
+  default is four days, paid plans can configure 60 seconds through 14
+  days, and free-plan queues are fixed at 24 hours. OpenFlare's runtime
+  policy range has no plan distinction. Before moving a
+  backlog, compare the source queue's effective retention with the target
+  runtime's `messageRetentionMs` metric; do not treat delivery delay as
+  retention.
 - Backend settlement errors keep the source message leased and apply a
   bounded exponential pause (up to 64 s) before the lane claims more work.
   Only source-queue `ack`/`retry`/`dead-letter` failures pause the lane: a
@@ -155,6 +172,23 @@ of queues update <name|queue-id> --delivery-delay-seconds <n>
 of queues send <name|queue-id> [body] [--file <f|->] [--content-type text|json|bytes] [--delay-secs <n>]
 of queues stats <name|queue-id>
 ```
+
+The runtime metric `messageRetentionMs` is the effective retention in
+milliseconds. Standalone operators can read it with
+`of queue-metrics --root <dir> --queue-name <name> --json`. Control-plane
+queue settings currently expose `deliveryDelaySeconds` only; that value does
+not extend retention. Control-plane retention mutation/stats and migration
+validation remain a separate rollout and must fail closed on cells that do
+not advertise `queueMessageRetention`.
+
+For that gated rollout, the cell-op kind is `QUEUE_CONFIG`. Its payload
+carries `tenantId`, `queueId` and integer `messageRetentionPeriodSeconds`;
+the executor adds the operation id as the wire `requestId` and posts to the
+of-sql `/queues/{id}/configure` operation. The wire operation requires the
+tenant, matching queue id, request id and retention value and rejects unknown
+fields. The scalar write is replay-safe for a retried operation; ordering
+distinct configuration changes is the cell-op channel's responsibility. It is
+not a tenant-facing endpoint.
 
 Control-plane queue ids are random per incarnation. Creating an existing
 name is idempotent while the row exists; after a completed delete, creating
@@ -278,6 +312,7 @@ Cloudflare's pull-consumer reference defines the payload and delivery
 behavior: <https://developers.cloudflare.com/queues/configuration/pull-consumers/>.
 ## Changelog
 
+- 2026-12-17: Corrected the Cloudflare retention comparison and documented runtime-configurable per-queue retention clocks, bounds and operator visibility.
 - 2026-12-12: Documented bounded HTTP pull replay retention and lazy receipt cleanup.
 - 2026-12-12: Scoped dead-letter targets to the owning tenant in snapshot validation, the dispatcher and `of-sql`.
 - 2026-11-29: Documented control-plane queue update, send, stats, asynchronous send semantics, and the UTF-8 body boundary.

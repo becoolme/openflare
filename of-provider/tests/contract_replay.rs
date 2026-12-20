@@ -90,6 +90,7 @@ fn contract_service(fixture: &serde_json::Value) -> Arc<TenantService> {
         ai: None,
         pg: None,
         vectorize: None,
+        mtls: None,
     })
 }
 

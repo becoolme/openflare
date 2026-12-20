@@ -345,6 +345,28 @@ const config :Workerd.Config = (
       ],
       globalOutbound = (name = "of-no-network", entrypoint = "DenyAll"),
     )),
+    (name = "facade-mtls", worker = (
+      compatibilityDate = "2026-09-08",
+      compatibilityFlags = ["experimental", "service_binding_extra_handlers"],
+      limits = (cpuMs = 2000, memoryMb = 192, subRequests = 64),
+      modules = [
+        (name = "facade/facade-mtls.js", esModule = embed "sys/4f0772da9291b2e6cabc23f83b4a0423c4f4cb8399296b98d174cbe7406c5b7a"),
+        (name = "facade/deadline.js", esModule = embed "sys/d925263ef73d0ce4655b8fce395403cddc9f67db4f121dadf44cbe3d475dfb94"),
+        (name = "facade/egress/ip.js", esModule = embed "sys/6575c6e66245aebea369d5e97ae7ffc6783652044ed2adc2be462c9df3e7b97b"),
+        (name = "facade/egress/policy.js", esModule = embed "sys/e6dc4ee5d55668354c4a180e570142fb0a0df195e6228baa038c4d7a96d72fef"),
+        (name = "facade/egress/shared.js", esModule = embed "sys/c2282ca3ae7a572b69f1683c0b7bebb9ef272f0583655a3eaa03890bb50c0076"),
+        (name = "facade/props.js", esModule = embed "sys/f89460a2990c7f42849f017de9e45e996b166a436ddc2916c6bb5f2e9f73e92c"),
+        (name = "third_party/open-compute/facade/bindings/json-body.js", esModule = embed "sys/d1386702d201992e704b8218a5b37327d2ae27abd056076c1c942376be0e226c"),
+        (name = "third_party/open-compute/facade/loader/python-snapshot.js", esModule = embed "sys/97154655cb68c44d37f225a18d0bf995387da9b48f0c27356eb3239553951d55"),
+        (name = "third_party/open-compute/facade/loader/shared.js", esModule = embed "sys/ad6ec6871acd01776f6fe414510e0126266f15f95480ce1172c3fa34babfef6e"),
+        (name = "third_party/open-compute/facade/loader/snapshot.js", esModule = embed "sys/197e8b61660cae5b8829f707ea091adbc206f9ceec3a2bdb105ecbd65cde0a58"),
+      ],
+      bindings = [
+        (name = "BINDING_BACKEND", service = "binding-backend"),
+        (name = "OF_EGRESS_POLICY", text = "{\"allow\":[{\"host\":\"api.openflare.internal\",\"port\":8443}],\"allowedPorts\":[80,443],\"denyNames\":[\"*.tenant.example\",\"blocked.example\"],\"internalTcpAllow\":[],\"internalTcpTargets\":[],\"requestTimeoutMs\":30000,\"tcpAllowedPorts\":[43],\"tcpConnectTimeoutMs\":10000,\"tcpIdleTimeoutMs\":60000,\"tcpMaxConcurrent\":64}"),
+      ],
+      globalOutbound = (name = "of-no-network", entrypoint = "DenyAll"),
+    )),
     (name = "facade-pg", worker = (
       compatibilityDate = "2026-09-08",
       compatibilityFlags = ["experimental", "service_binding_extra_handlers"],

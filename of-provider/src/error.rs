@@ -299,6 +299,32 @@ pub enum ProviderError {
     #[error("PG_RESULT_UNKNOWN")]
     PgResultUnknown,
 
+    /// mTLS certificate material absent, rotated away, revision-mismatched
+    /// or malformed — converges on the render-inputs poll, never retryable
+    /// into existence by the caller.
+    #[error("MTLS_CERTIFICATE_UNAVAILABLE")]
+    MtlsCertificateUnavailable,
+    /// mTLS leaf certificate's `notAfter` is in the past — a
+    /// distinguishable typed error per the binding contract; only a
+    /// control-plane rotation converges it.
+    #[error("MTLS_CERTIFICATE_EXPIRED")]
+    MtlsCertificateExpired,
+    /// mTLS leaf certificate's `notBefore` is in the future.
+    #[error("MTLS_CERTIFICATE_NOT_YET_VALID")]
+    MtlsCertificateNotYetValid,
+    /// mTLS target resolution refused by the public-only egress guard.
+    #[error("MTLS_TARGET_DENIED")]
+    MtlsTargetDenied,
+    /// mTLS upstream connect timed out or the request exceeded its budget.
+    #[error("MTLS_UPSTREAM_TIMEOUT")]
+    MtlsUpstreamTimeout,
+    /// mTLS upstream TCP/TLS session could not be established.
+    #[error("MTLS_UPSTREAM_CONNECT")]
+    MtlsUpstreamConnect,
+    /// mTLS upstream failed past connect (reset, protocol violation).
+    #[error("MTLS_UPSTREAM_ERROR")]
+    MtlsUpstreamError,
+
     /// Unclassified internal failure; never leaks details.
     #[error("INTERNAL_ERROR")]
     Internal,
@@ -350,6 +376,13 @@ impl ProviderError {
             Self::PgBackendUnavailable => "PG_BACKEND_UNAVAILABLE",
             Self::PgResponseTooLarge => "PG_RESPONSE_TOO_LARGE",
             Self::PgResultUnknown => "PG_RESULT_UNKNOWN",
+            Self::MtlsCertificateUnavailable => "MTLS_CERTIFICATE_UNAVAILABLE",
+            Self::MtlsCertificateExpired => "MTLS_CERTIFICATE_EXPIRED",
+            Self::MtlsCertificateNotYetValid => "MTLS_CERTIFICATE_NOT_YET_VALID",
+            Self::MtlsTargetDenied => "MTLS_TARGET_DENIED",
+            Self::MtlsUpstreamTimeout => "MTLS_UPSTREAM_TIMEOUT",
+            Self::MtlsUpstreamConnect => "MTLS_UPSTREAM_CONNECT",
+            Self::MtlsUpstreamError => "MTLS_UPSTREAM_ERROR",
             Self::Internal => "INTERNAL_ERROR",
         }
     }
@@ -382,6 +415,17 @@ impl ProviderError {
             Self::CapabilityUnsupported | Self::KvCorrupt | Self::R2ObjectMetadataInvalid => {
                 StatusCode::UNPROCESSABLE_ENTITY
             }
+            Self::MtlsCertificateNotYetValid | Self::MtlsCertificateExpired => {
+                // 422, not 5xx: the certificate itself is definitively
+                // outside its validity window — nothing about the
+                // service is transiently unavailable.
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+            Self::MtlsTargetDenied => StatusCode::FORBIDDEN,
+            Self::MtlsUpstreamTimeout | Self::MtlsUpstreamConnect | Self::MtlsUpstreamError => {
+                StatusCode::BAD_GATEWAY
+            }
+            Self::MtlsCertificateUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::PgTenantGone => StatusCode::NOT_FOUND,
             Self::PgWriteFenced => StatusCode::CONFLICT,
             Self::PgRateLimited => StatusCode::TOO_MANY_REQUESTS,
@@ -433,6 +477,18 @@ impl ProviderError {
             | ResourceKind::Vectorize => {
                 matches!(self, Self::ResourceUnavailable)
             }
+            ResourceKind::Mtls => matches!(
+                self,
+                // Rotation/deletion windows converge through
+                // render-inputs; upstream transport faults are the
+                // transient network classes. Validity-window errors are
+                // deliberate non-retryable signals.
+                Self::ResourceUnavailable
+                    | Self::MtlsCertificateUnavailable
+                    | Self::MtlsUpstreamTimeout
+                    | Self::MtlsUpstreamConnect
+                    | Self::MtlsUpstreamError
+            ),
             ResourceKind::Pg => matches!(
                 self,
                 Self::Protocol

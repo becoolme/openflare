@@ -41,6 +41,13 @@ function imageBasename(reference) {
   return colon === -1 ? base : base.slice(0, colon);
 }
 
+function imageTag(reference) {
+  const noDigest = reference.split("@")[0];
+  const lastSlash = noDigest.lastIndexOf("/");
+  const lastColon = noDigest.lastIndexOf(":");
+  return lastColon > lastSlash ? noDigest.slice(lastColon + 1) : "latest";
+}
+
 function outerInterpolationDefault(reference) {
   if (!reference.startsWith("${")) return null;
   let depth = 0;
@@ -156,7 +163,7 @@ function exactArgName(reference) {
   return match ? match[1] : null;
 }
 
-test("production dockerfile base image defaults are digest-pinned", () => {
+test("production dockerfile base images are digest-pinned and use one rust toolchain tag", () => {
   const directory = join(root, "deploy", "docker");
   const files = collectDockerfiles(directory);
   assert.ok(
@@ -165,6 +172,7 @@ test("production dockerfile base image defaults are digest-pinned", () => {
   );
 
   const seen = [];
+  const rustImages = [];
   for (const file of files) {
     const displayPath = relative(root, file);
     const lines = readFileSync(file, "utf8").split("\n");
@@ -221,6 +229,9 @@ test("production dockerfile base image defaults are digest-pinned", () => {
         `${displayPath}:${from.line} base image is mutable: ${image}`,
       );
       seen.push(image);
+      if (imageRepository(image) === "rust") {
+        rustImages.push({ displayPath, line: from.line, tag: imageTag(image) });
+      }
     }
   }
 
@@ -230,6 +241,16 @@ test("production dockerfile base image defaults are digest-pinned", () => {
       `Dockerfile inventory lost the pinned ${repository} image`,
     );
   }
+
+  const rustTags = new Set(rustImages.map((image) => image.tag));
+  const rustImageDetails = rustImages
+    .map((image) => `${image.displayPath}:${image.line} uses ${image.tag}`)
+    .join("; ");
+  assert.equal(
+    rustTags.size,
+    1,
+    `production Dockerfiles use multiple rust toolchain tags: ${rustImageDetails}`,
+  );
 });
 
 test("compose build image defaults are digest-pinned", () => {

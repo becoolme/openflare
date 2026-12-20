@@ -12,6 +12,7 @@
 use crate::authorize::Authorizer;
 use crate::context::{BindingContext, ResourceKind};
 use crate::cursor::{CursorInvalid, CursorSigner};
+use crate::deny::permit_denied_response;
 use crate::error::{error_response, ProviderError};
 use crate::identity::parse_request_identity;
 use crate::kv::{self, KvProvider};
@@ -75,6 +76,9 @@ pub struct TenantService {
     pub pg: Option<Arc<crate::pg::PgBackend>>,
     /// Vectorize index store (absent → vectorize ops fail closed).
     pub vectorize: Option<Arc<crate::vectorize::VectorizeStore>>,
+    /// mTLS upstream fetch backend (absent → mtls fetches fail closed
+    /// `MTLS_CERTIFICATE_UNAVAILABLE`).
+    pub mtls: Option<Arc<crate::mtls::MtlsBackend>>,
 }
 
 impl std::fmt::Debug for TenantService {
@@ -401,6 +405,8 @@ async fn dispatch(State(svc): State<Arc<TenantService>>, request: Request) -> Re
             "assets",
             error_response("BINDING_PROTOCOL_ERROR", StatusCode::NOT_FOUND, true, false),
         )
+    } else if path.starts_with("/internal/bindings/v1/mtls/") {
+        ("mtls", crate::mtls_route::dispatch(svc, request).await)
     } else if path.starts_with("/internal/bindings/v1/pg/") {
         ("pg", pg_dispatch(svc, request).await)
     } else if path.starts_with("/internal/pg/") {
@@ -476,61 +482,6 @@ async fn acquire_permits(
         .map_err(|_| "global")?
         .map_err(|_| "global")?;
     Ok((tenant, global))
-}
-
-/// RV-R28 #2: the refusal on permit exhaustion must carry the
-/// semantics of the binding family being called — the facade parses
-/// each family differently (D1 reads `success:false` at HTTP 200, the
-/// queue reads `{error:…}` with a status, KV/R2/PG/assets read the
-/// typed envelope plus `x-open-compute-error-code`). Emitting
-/// `KV_BUSY`/`R2_OVERLOADED` on a D1 or queue call made the facade
-/// parse the wrong shape.
-fn permit_denied_response(path: &str) -> Response<Body> {
-    if path.starts_with("/internal/bindings/v1/kv/") {
-        error_response("KV_BUSY", StatusCode::TOO_MANY_REQUESTS, true, false)
-    } else if path.starts_with("/internal/bindings/v1/r2/") {
-        error_response("R2_OVERLOADED", StatusCode::TOO_MANY_REQUESTS, true, false)
-    } else if path.starts_with("/internal/bindings/v1/d1/") {
-        if path.ends_with("/dump") {
-            d1_dump_error("provider busy; retry")
-        } else {
-            d1_wire_error("provider busy; retry")
-        }
-    } else if path.starts_with("/internal/bindings/v1/queue/") {
-        queue_wire_error(StatusCode::TOO_MANY_REQUESTS, "provider busy; retry")
-    } else if path.starts_with("/internal/bindings/v1/k2/") {
-        k2_wire_error(
-            StatusCode::TOO_MANY_REQUESTS,
-            "OVERLOADED",
-            "provider busy; retry",
-            true,
-        )
-    } else if path.starts_with("/internal/bindings/v1/vectorize/") {
-        vectorize_wire_error(StatusCode::TOO_MANY_REQUESTS, 3059, "provider busy; retry")
-    } else if path.starts_with("/internal/bindings/v1/pg/") {
-        error_response(
-            "PG_RATE_LIMITED",
-            StatusCode::TOO_MANY_REQUESTS,
-            true,
-            false,
-        )
-    } else if path.starts_with("/internal/assets/v1/") {
-        // `ASSET_STORAGE_UNAVAILABLE` is on the facade's error-code
-        // allowlist — a foreign code would still parse as this one.
-        error_response(
-            "ASSET_STORAGE_UNAVAILABLE",
-            StatusCode::SERVICE_UNAVAILABLE,
-            true,
-            false,
-        )
-    } else {
-        error_response(
-            "RESOURCE_UNAVAILABLE",
-            StatusCode::TOO_MANY_REQUESTS,
-            true,
-            false,
-        )
-    }
 }
 
 /// RV-R28 #2: a streamed response body may not stall without bound —
@@ -694,10 +645,11 @@ impl http_body::Body for PermitGuardBody {
 #[cfg(test)]
 mod tests {
     use super::{
-        acquire_permits, parse_d1_path, permit_denied_response, r2_delete, PermitGuardBody,
-        BODY_IDLE_TIMEOUT, BODY_SEND_DEADLINE,
+        acquire_permits, parse_d1_path, r2_delete, PermitGuardBody, BODY_IDLE_TIMEOUT,
+        BODY_SEND_DEADLINE,
     };
     use crate::context::{BindingContext, BindingResource, Permissions};
+    use crate::deny::permit_denied_response;
     use crate::error::ProviderError;
     use crate::limits::{R2_MAX_DELETE_BODY_BYTES, R2_MAX_DELETE_KEYS, R2_MAX_KEY_BYTES};
     use crate::r2::wire::{
@@ -1955,14 +1907,14 @@ fn parse_d1_path(path: &str) -> Option<(String, &'static str)> {
 }
 
 /// D1 error surface: HTTP 200 + `{success:false,error:"D1_ERROR: ..."}`.
-fn d1_wire_error(message: &str) -> Response<Body> {
+pub(crate) fn d1_wire_error(message: &str) -> Response<Body> {
     d1_wire_error_status(message, StatusCode::OK)
 }
 
 /// `dump()` errors must not be 200: d1-api only parses an error body when
 /// the status is not 200, and would otherwise return the JSON text as the
 /// dump itself.
-fn d1_dump_error(message: &str) -> Response<Body> {
+pub(crate) fn d1_dump_error(message: &str) -> Response<Body> {
     d1_wire_error_status(message, StatusCode::INTERNAL_SERVER_ERROR)
 }
 
@@ -2339,7 +2291,7 @@ fn parse_queue_path(path: &str) -> Option<(String, &'static str)> {
 }
 
 /// broker error surface: status code + `{"error": msg}` (turned into an exception on the workerd side).
-fn queue_wire_error(status: StatusCode, msg: &str) -> Response<Body> {
+pub(crate) fn queue_wire_error(status: StatusCode, msg: &str) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -2577,7 +2529,12 @@ fn parse_k2_path(path: &str) -> Option<(String, &'static str)> {
 /// K2 error surface: the CF `{success:false,error:{code,message,
 /// retryable}}` envelope the shim returns from `send()` — never a
 /// thrown exception on expected failure paths.
-fn k2_wire_error(status: StatusCode, code: &str, msg: &str, retryable: bool) -> Response<Body> {
+pub(crate) fn k2_wire_error(
+    status: StatusCode,
+    code: &str,
+    msg: &str,
+    retryable: bool,
+) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
@@ -2993,7 +2950,7 @@ async fn ai_dispatch(svc: Arc<TenantService>, request: Request) -> Response<Body
 /// Vectorize wire envelope: `{code:number, error:string}` — the
 /// upstream `cloudflare-internal:vectorize-api` shim maps any non-200
 /// `{code,error}` body to `<OP>_ERROR (code = N)`.
-fn vectorize_wire_error(status: StatusCode, code: u32, message: &str) -> Response<Body> {
+pub(crate) fn vectorize_wire_error(status: StatusCode, code: u32, message: &str) -> Response<Body> {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
