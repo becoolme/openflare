@@ -243,10 +243,7 @@
             "deadCount": 0,
             "messageRetentionMs": null
           },
-          "accept": true,
-          "value": null,
-          "emits": false,
-          "expect": "treated as unknown and omitted from the cell report"
+          "accept": false
         },
         {
           "id": "fraction",
@@ -5671,10 +5668,7 @@
         "deadCount": 0,
         "messageRetentionMs": null
       },
-      "accept": true,
-      "value": null,
-      "emits": false,
-      "expect": "treated as unknown and omitted from the cell report",
+      "accept": false,
       "kind": "serde-wire-input",
       "layer": "rust-unit",
       "adapter": "cell-report-queue-stats-serde",
@@ -6782,5 +6776,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "54a59aca240fdc01601b6c5aee1cdfd0f106d7b9afdae28ffa70e91ea081607a"
+  "planDigest": "e74ad93dd75a1d49caa9fd88e86ad43f5f9a096ae0451a853cda54e76cf61d3e"
 }
