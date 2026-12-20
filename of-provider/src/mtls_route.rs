@@ -7,7 +7,8 @@
 //! re-validated here: anything malformed fails closed. Tenant headers are
 //! re-filtered at this boundary too, and the body streams upstream with
 //! the inbound framing preserved (no body for body-less requests, a
-//! declared length kept instead of chunked re-framing).
+//! declared length kept instead of chunked re-framing; conflicting
+//! Content-Length and Transfer-Encoding framing is rejected).
 
 use crate::context::ResourceKind;
 use crate::error::error_response;
@@ -202,16 +203,38 @@ pub(crate) async fn dispatch(
     // guessed: a body-less GET/HEAD must not grow a chunked body, and a
     // sized body keeps its declared length instead of being re-framed
     // as chunked (some upstreams require content-length).
-    let declared_len = request
-        .headers()
-        .get(header::CONTENT_LENGTH)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok());
+    //
+    // Reject conflicting framing (RFC 9112 section 6.1): a request
+    // carrying both Content-Length and Transfer-Encoding is ambiguous
+    // and must not be relayed upstream with both framing signals.
+    if request.headers().contains_key(header::CONTENT_LENGTH)
+        && request.headers().contains_key(header::TRANSFER_ENCODING)
+    {
+        tracing::warn!(
+            binding_id,
+            "mtls request denied: conflicting framing headers"
+        );
+        return error_response(
+            "BINDING_PROTOCOL_ERROR",
+            StatusCode::BAD_REQUEST,
+            false,
+            false,
+        );
+    }
     let chunked = request
         .headers()
         .get(header::TRANSFER_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let declared_len = if chunked {
+        None
+    } else {
+        request
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+    };
     let has_body = declared_len.is_some_and(|len| len > 0) || chunked;
 
     // Stream the request body upstream — never buffered. Data frames
