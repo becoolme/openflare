@@ -177,9 +177,10 @@ The runtime metric `messageRetentionMs` is the effective retention in
 milliseconds. Standalone operators can read it with
 `of queue-metrics --root <dir> --queue-name <name> --json`. The control-plane
 CLI update command currently exposes `deliveryDelaySeconds` only; that value
-does not extend retention. Control-plane retention mutation/stats and migration
+does not extend retention. Control-plane retention mutation and migration
 validation are gated on the cell advertising `queueMessageRetention` and must
-fail closed otherwise.
+fail closed otherwise; retention stats treat absent `messageRetentionMs` as
+unknown.
 
 For that gated path, the cell-op kind is `QUEUE_CONFIG`. Its payload
 carries `tenantId`, `queueId` and integer `messageRetentionPeriodSeconds`;
