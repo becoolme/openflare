@@ -30,8 +30,6 @@ use std::sync::Arc;
 
 mod local_check;
 use local_check::{sha256_hex, sqlite_health, SqliteHealth};
-mod commit_check;
-pub(crate) use commit_check::check_before_commit;
 
 #[derive(Debug)]
 pub enum DoSnapOp {
@@ -131,7 +129,7 @@ fn upload_staged(
     if let Some(h) = image_hook {
         h();
     }
-    check_before_commit(scope, seq, &meta, stage, kind)?;
+    crate::do_snapshot_check::check_before_commit(scope, seq, &meta, stage, kind)?;
     // Upload payload objects first, manifest LAST — a manifest is
     // only valid once every listed object exists.
     upload_staged_files(store, &scope.class_key, epoch.0, seq, &meta, stage)?;

@@ -198,7 +198,7 @@ impl Migrator {
         // materialized output, not just on the source stat.
         let meta = of_sql::do_snap::snapshot_dir(&scope.class_dir, stage, fenced_epoch, seq)
             .map_err(|e| MigError::Snap(DoSnapOp::Snap(e)))?;
-        crate::do_snapshot::check_before_commit(scope, seq, &meta, stage, kind)
+        crate::do_snapshot_check::check_before_commit(scope, seq, &meta, stage, kind)
             .map_err(MigError::Snap)?;
         // Upload objects + manifest object (plain puts -- immutable keys).
         // Payloads stream from the staged copy, manifest LAST -- it is only

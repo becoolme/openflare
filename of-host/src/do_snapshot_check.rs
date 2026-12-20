@@ -1,7 +1,7 @@
 //! Check of a staged snapshot before it becomes a committed one (issue #1301).
 
-use super::DoSnapOp;
 use crate::do_placement::PlacementScope;
+use crate::do_snapshot::DoSnapOp;
 use of_sql::do_snap::{self, SnapError, SnapshotMeta};
 use std::path::Path;
 

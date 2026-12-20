@@ -65,6 +65,7 @@ pub mod do_placement;
 pub mod do_placement_store;
 pub mod do_purge;
 pub mod do_snapshot;
+mod do_snapshot_check;
 pub mod do_switch_pipeline;
 pub mod do_transfer;
 pub mod do_usage;
