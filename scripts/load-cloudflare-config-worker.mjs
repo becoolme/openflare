@@ -2,7 +2,7 @@
 // Load `cloudflare.config.ts` / `.js` or `wrangler.config.ts` / `.js` in a
 // workerd dynamic worker.
 //
-//   node scripts/load-cloudflare-config-worker.mjs <configPath>
+//   node --experimental-import-meta-resolve scripts/load-cloudflare-config-worker.mjs <configPath>
 //        [--format cloudflare|wrangler] [--mode M] [--preview]
 //        [--timeout-ms N] [--bundler PATH] [--workerd PATH]
 //
@@ -110,9 +110,10 @@ const ENV_ALLOW = [
 
 /**
  * Resolve an ESM package entry as though imported from the worker project.
- * `of` starts this driver with --experimental-import-meta-resolve, whose
- * parentURL argument uses Node's complete package-resolution algorithm
- * (including package exports) instead of a partial local reimplementation.
+ * For cloudflare.config evaluation `of` starts this driver with
+ * --experimental-import-meta-resolve, whose parentURL argument makes Node
+ * apply its complete package-exports resolution as though the config
+ * itself had imported the package.
  */
 function resolveProjectModule(projectDir, specifier) {
   const parent = pathToFileURL(join(projectDir, "of-config-sandbox-resolve.js")).href;

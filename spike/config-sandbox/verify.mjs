@@ -175,7 +175,10 @@ function workerArgs(configPath, extra = []) {
 }
 
 function runWorker(configPath, extra = [], options = {}) {
-  return run(WORKER_HELPER, workerArgs(configPath, extra), options);
+  return run(WORKER_HELPER, workerArgs(configPath, extra), {
+    ...options,
+    nodeArgs: ["--experimental-import-meta-resolve"],
+  });
 }
 
 function runNode(configPath, extra = [], options = {}) {

@@ -47,6 +47,7 @@ evaluation step without changing the resulting `RawConfig`.
         │
         │ 1. of-bundler (rolldown, platform=neutral, ESM)
         │    alias @cloudflare/config$  -> embedded cloudflare-config shim
+        │    alias @cloudflare/config/public$ -> project package public entry
         │    alias <cf-worker spec>$   -> generated module exporting the path
         ▼
  ESM modules (main + dynamic chunks)

@@ -1235,11 +1235,13 @@ fn run_config_sandbox(
     let timeout = cf_sandbox_timeout();
 
     let mut cmd = std::process::Command::new(&node);
-    // The embedded driver lives in a cache tree, so package resolution must
-    // be anchored at the worker project rather than at the driver's path.
-    cmd.arg("--experimental-import-meta-resolve")
-        .arg(&script)
-        .arg(&config_path);
+    // Cloudflare package resolution must be anchored at the worker project,
+    // not at the embedded driver's cache tree. Wrangler evaluation does not
+    // resolve that package, so do not add the flag requirement there.
+    if format == SandboxConfigFormat::Cloudflare {
+        cmd.arg("--experimental-import-meta-resolve");
+    }
+    cmd.arg(&script).arg(&config_path);
     if format != SandboxConfigFormat::Cloudflare {
         cmd.arg("--format").arg(format.as_str());
     }

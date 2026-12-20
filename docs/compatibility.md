@@ -193,9 +193,10 @@ These are not tied to one binding.
   host FS, no network, 5 s wall-clock deadline) with the same result.
   The worker-sandbox driver and both shims are embedded in `of`, so this
   mode needs no checkout or companion script either; `node` remains the
-  default and worker mode fails closed without workerd. Trusted-side
-  validation imports the worker project's `@cloudflare/config` on the host,
-  so worker mode is not a supply-chain sandbox for that package.
+  default and worker mode fails closed without workerd. The host-side
+  driver imports the worker project's `@cloudflare/config` for validation
+  and conversion, so worker mode is not a supply-chain sandbox for that
+  package.
   [`docs/wrangler-config.md`](wrangler-config.md) ·
   [sandbox design](config-sandbox-spike.md)
 
