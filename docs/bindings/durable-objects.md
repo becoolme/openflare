@@ -345,11 +345,14 @@ payload — and the pod is the same exclusion-aware rendezvous assignment used
 for workflow/cron delivery. `resourceKey` carries the unique key so ops for
 one class keep their ordering group. The host then applies the same placement
 lease fencing as a direct call. A confirmed restore is journaled before its
-ack and never re-driven: a relay transport failure is a terminal `FAILED`
-even when the host outcome is unknowable, because re-restoring the same
-snapshot could discard writes made after a first restore the ack never
-reported. Typed pre-fence host answers (placement held or reserved elsewhere,
-pod still converging) keep the op `PENDING` for retry instead.
+ack and never re-driven: once the request may have reached the host, a relay
+transport failure is a terminal `FAILED` even when the host outcome is
+unknowable, because re-restoring the same snapshot could discard writes made
+after a first restore the ack never reported. The two provably-unconsumed
+cases keep the op `PENDING` for retry instead: typed pre-fence host answers
+(placement held or reserved elsewhere, pod still converging) and
+connect-phase failures (the host never received the request, for example
+while the pod restarts).
 
 Cells report the `doPreDeployRestore` capability bit in the desired ACK when
 the relay is wired (`[[pods]]` loopback bases present); the control plane only
