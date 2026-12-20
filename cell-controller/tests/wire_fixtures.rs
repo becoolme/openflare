@@ -1106,8 +1106,8 @@ fn production_cell_controller_reports_do_pre_deploy_restore_capability() {
         .expect("production AckCapabilities literal end missing");
     let literal = &source[start..start + end];
     assert!(
-        literal.contains("do_pre_deploy_restore: !config.pods.is_empty(),"),
-        "the production capability set must report doPreDeployRestore from the pod wiring"
+        literal.contains("do_pre_deploy_restore: do_predeploy_exec.is_some(),"),
+        "the production capability set must report doPreDeployRestore only when the relay executor initialised"
     );
 }
 
