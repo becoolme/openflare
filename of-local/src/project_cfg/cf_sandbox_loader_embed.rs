@@ -1,6 +1,6 @@
 //! Embedded driver tree for `--config-sandbox=worker`.
 //!
-//! The worker-sandbox driver imports two sibling shim modules, so the three
+//! The worker-sandbox driver uses two sibling shim modules, so the three
 //! files are versioned and materialized as one content-addressed unit. This
 //! keeps single-file installs self-contained without letting a cache entry
 //! pair one driver version with another shim version.

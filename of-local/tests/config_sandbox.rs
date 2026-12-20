@@ -532,9 +532,10 @@ export default defineConfig({
         ("src.js", "export default {};\n"),
     ]);
 
-    // The copied binary's own directory and cwd contain no helper scripts.
-    // Successful evaluation therefore exercises the embedded driver and the
-    // shims materialized next to it, not files resolved from a checkout.
+    // The copied binary's own directory and cwd contain no helper scripts,
+    // and the child starts with an empty environment. The cache-tree
+    // assertions below prove the embedded driver and shims are materialized
+    // byte-exactly without companion files.
     let workerd = std::fs::canonicalize(workerd().unwrap()).unwrap();
     let bundler = std::fs::canonicalize(bundler().unwrap()).unwrap();
     assert_eq!(
