@@ -114,19 +114,44 @@ fn snapshot_one(
     if let Some(cur) = &rec.snapshot {
         let fresh = reuse_window > 0 && now_ms.saturating_sub(cur.at_ms) <= reuse_window;
         if fresh {
-            if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
-                return (PreDeployClassOutcome::Timeout, false);
-            }
-            return match ctx.placement.pin_committed_pre_deploy_snapshot(
-                &plan.scope,
-                cur,
-                &plan.replaced_version,
-                &plan.version,
-                policy,
-            ) {
-                Ok(()) => (PreDeployClassOutcome::Reused { snap: cur.clone() }, false),
-                Err(e) => (PreDeployClassOutcome::Failed(e.to_string()), false),
+            // Reuse only a snapshot whose manifest is still present;
+            // otherwise fall through to a fresh copy instead of pinning
+            // a ref a restore could never load.
+            let present = match of_objstore::block_on_store(ctx.store.get(&cur.manifest_key)) {
+                Ok(Some(_)) => true,
+                Ok(None) => {
+                    tracing::warn!(
+                        tenant = %plan.scope.tenant,
+                        class = %plan.scope.class_key,
+                        "recent snapshot manifest missing during pre-deploy reuse check; taking a fresh snapshot"
+                    );
+                    false
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        tenant = %plan.scope.tenant,
+                        class = %plan.scope.class_key,
+                        %e,
+                        "recent snapshot manifest unreadable during pre-deploy reuse check; taking a fresh snapshot"
+                    );
+                    false
+                }
             };
+            if present {
+                if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+                    return (PreDeployClassOutcome::Timeout, false);
+                }
+                return match ctx.placement.pin_committed_pre_deploy_snapshot(
+                    &plan.scope,
+                    cur,
+                    &plan.replaced_version,
+                    &plan.version,
+                    policy,
+                ) {
+                    Ok(()) => (PreDeployClassOutcome::Reused { snap: cur.clone() }, false),
+                    Err(e) => (PreDeployClassOutcome::Failed(e.to_string()), false),
+                };
+            }
         }
     }
     let seq = match &rec.snapshot {
@@ -276,6 +301,17 @@ pub fn restore_pre_deploy_snapshot(
     if !rec.holder.is_empty() && rec.holder != migrator.placement.holder() {
         return Err(MigError::Precondition(
             "class is held by another host; fence or stop it first".into(),
+        ));
+    }
+    if rec.holder.is_empty()
+        && rec.reserve_until_ms > now
+        && rec
+            .reserved_for
+            .as_deref()
+            .is_some_and(|t| t != reserved_for)
+    {
+        return Err(MigError::Precondition(
+            "class is reserved for another operation".into(),
         ));
     }
     let writes_lost_ms = now.saturating_sub(pin.snapshot.at_ms);
