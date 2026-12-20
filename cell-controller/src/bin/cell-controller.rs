@@ -505,6 +505,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Weighted version routing (`trafficSplit`) renders and is served
         // by this of-host generation -- unconditionally on.
         version_traffic_splits: true,
+        // DO pre-deploy snapshot list/restore relay: requires `[[pods]]`
+        // loopback bases (the op path posts to the pod's of-host control
+        // listener). No pods ⇒ ops can never be delivered ⇒ report
+        // not-capable (fail closed). Same wiring rule as `workflows_ops`.
+        do_pre_deploy_restore: !config.pods.is_empty(),
     };
     let mut controller = cell_controller::prod::build_controller(
         &config,
@@ -798,6 +803,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
+            // DO pre-deploy snapshot list/restore relay — same loopback
+            // pod map and exclusion-aware rendezvous delivery as wfops.
+            // The confirmed restore drive on of-host is bounded by the
+            // placement stage timeout (default lease 30s + 2×margin 5s ⇒
+            // 40s); 90s covers default deployments with headroom. A relay
+            // timeout is terminal-never-retried because the host may
+            // already be driving the fenced restore.
+            let do_predeploy_exec = if pods.is_empty() {
+                None
+            } else {
+                match cell_controller::do_predeploy::DoPreDeployExecutor::new(
+                    &pods,
+                    std::time::Duration::from_secs(15),
+                    std::time::Duration::from_secs(90),
+                ) {
+                    Ok(e) => Some(e.with_exclusions(pod_exclusions.clone())),
+                    Err(e) => {
+                        tracing::error!(%e, "do pre-deploy executor init failed — kinds disabled");
+                        None
+                    }
+                }
+            };
             // W4: D1 executor for the generic channel — same `[d1sql]`
             // config as the legacy task, independent wiring so one
             // failing executor never disables the other's kinds.
@@ -874,6 +901,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 && volume_backup_exec.is_none()
                 && volume_restore_exec.is_none()
                 && container_exec_exec.is_none()
+                && do_predeploy_exec.is_none()
             {
                 tracing::error!("no executor wired — cell-ops channel disabled");
                 return;
@@ -929,6 +957,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     volume_backup_exec.as_deref(),
                     volume_restore_exec.as_deref(),
                     container_exec_exec.as_deref(),
+                    do_predeploy_exec.as_ref(),
                     &mut seen,
                     &mut executed,
                     desired.as_ref(),

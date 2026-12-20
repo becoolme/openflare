@@ -235,6 +235,121 @@ fn cron_run_ack_fixtures() {
     }
 }
 
+/// DO pre-deploy snapshot cell-ops (issue #1317): the control plane mints
+/// the op payloads, the cell relays them to the pod's loopback host admin
+/// endpoints and answers with these typed, whitelisted DONE results.
+#[test]
+fn do_pre_deploy_fixtures() {
+    use cell_controller::do_predeploy::{
+        DoPreDeployListPayload, DoPreDeployRestorePayload, PreDeployRestoreConfirmation,
+        PreDeployRestoreResult, PreDeploySnapshot, PreDeploySnapshotListResult,
+    };
+    let key = "a".repeat(64);
+
+    // Op payloads the control plane mints (real serde wire names).
+    check(
+        "do-pre-deploy-list-op-payload.json",
+        serde_json::to_value(DoPreDeployListPayload {
+            unique_key: key.clone(),
+        })
+        .unwrap(),
+    );
+    check(
+        "do-pre-deploy-restore-op-payload.json",
+        serde_json::to_value(DoPreDeployRestorePayload {
+            unique_key: key.clone(),
+            epoch: 2,
+            seq: 1234567890,
+            confirm: true,
+        })
+        .unwrap(),
+    );
+    // The unconfirmed round trip may omit `confirm` entirely — it
+    // defaults to false (estimate-only, nothing changes).
+    let parsed: DoPreDeployRestorePayload = serde_json::from_value(json!({
+        "uniqueKey": key,
+        "epoch": 2,
+        "seq": 1234567890_u64
+    }))
+    .unwrap();
+    assert!(!parsed.confirm);
+
+    // List DONE result: one pinned snapshot with its write-loss estimate.
+    check(
+        "do-pre-deploy-ack-list-done.json",
+        ack(
+            11,
+            "DONE",
+            Some(
+                serde_json::to_value(PreDeploySnapshotListResult {
+                    snapshots: vec![PreDeploySnapshot {
+                        epoch: 2,
+                        seq: 1234567890,
+                        manifest: format!("do/{key}/2/snap-1234567890.json"),
+                        files: 3,
+                        bytes: 4096,
+                        snapshot_at_ms: 1234567000,
+                        pinned_at_ms: 1234567100,
+                        expires_at_ms: 123456789000,
+                        replaced_version: "v-old".into(),
+                        version: "v-new".into(),
+                        writes_lost_ms: 890,
+                        writes_lost_ms_at_ms: 1234567890,
+                    }],
+                })
+                .unwrap(),
+            ),
+            None,
+        ),
+    );
+
+    // Unconfirmed-restore DONE result: confirmation still required, carries
+    // the write-loss estimate; nothing was restored.
+    check(
+        "do-pre-deploy-ack-restore-confirmation.json",
+        ack(
+            12,
+            "DONE",
+            Some(
+                serde_json::to_value(PreDeployRestoreConfirmation {
+                    confirmation_required: true,
+                    writes_lost_ms: 1234,
+                    snapshot_at_ms: 1234567000,
+                    replaced_version: "v-old".into(),
+                    version: "v-new".into(),
+                })
+                .unwrap(),
+            ),
+            None,
+        ),
+    );
+
+    // Confirmed-restore DONE result: the fence/resume epochs and whether
+    // the replaced directory was kept as a backup generation.
+    check(
+        "do-pre-deploy-ack-restore-done.json",
+        ack(
+            13,
+            "DONE",
+            Some(
+                serde_json::to_value(PreDeployRestoreResult {
+                    epoch: 2,
+                    seq: 1234567890,
+                    manifest: format!("do/{key}/2/snap-1234567890.json"),
+                    writes_lost_ms: 1234,
+                    replaced_version: "v-old".into(),
+                    version: "v-new".into(),
+                    fenced_epoch: 4,
+                    resumed_epoch: Some(5),
+                    backup_kept: true,
+                })
+                .unwrap(),
+            ),
+            None,
+        ),
+    );
+}
+
 /// CONTAINER_EXEC: terminal ack and controller<->runner file protocol.
 /// The command template is fixed; output bytes are always base64.
 #[test]
@@ -633,6 +748,7 @@ fn desired_ack_fixture() {
             container_stopped_volume_archive: false,
             mtls_certificates: true,
             version_traffic_splits: true,
+            do_pre_deploy_restore: true,
         }),
     };
     let mut edge = report.capabilities.clone().unwrap();
@@ -949,6 +1065,49 @@ fn production_cell_controller_claims_mtls_certificates() {
     assert!(
         literal.contains("mtls_certificates: true,"),
         "the production capability set must claim mtlsCertificates"
+    );
+}
+
+#[test]
+fn do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_name() {
+    let definition: serde_json::Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-ack-do-pre-deploy-restore-capability.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed =
+            serde_json::from_value::<cell_controller::ack::AckCapabilities>(case["input"].clone());
+        assert_eq!(
+            parsed.is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "case {}",
+            case["id"]
+        );
+        if let Ok(caps) = parsed {
+            assert_eq!(caps.do_pre_deploy_restore, case["value"].as_bool().unwrap());
+            let wire = serde_json::to_value(caps).unwrap();
+            assert_eq!(
+                wire.get("doPreDeployRestore").is_some(),
+                case["emits"].as_bool().unwrap()
+            );
+            assert!(wire.get("do_pre_deploy_restore").is_none());
+        }
+    }
+}
+
+#[test]
+fn production_cell_controller_reports_do_pre_deploy_restore_capability() {
+    let source = include_str!("../src/bin/cell-controller.rs");
+    let start = source
+        .find("let capabilities = cell_controller::ack::AckCapabilities {")
+        .expect("production AckCapabilities literal missing");
+    let end = source[start..]
+        .find("\n    };")
+        .expect("production AckCapabilities literal end missing");
+    let literal = &source[start..start + end];
+    assert!(
+        literal.contains("do_pre_deploy_restore: !config.pods.is_empty(),"),
+        "the production capability set must report doPreDeployRestore from the pod wiring"
     );
 }
 

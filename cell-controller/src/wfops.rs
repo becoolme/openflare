@@ -748,6 +748,7 @@ pub async fn wfops_tick(
     volume_backup_exec: Option<&crate::volume_backup::VolumeBackupExecutor>,
     volume_restore_exec: Option<&crate::volume_restore::VolumeRestoreExecutor>,
     container_exec_exec: Option<&crate::container_exec::ContainerExecExecutor>,
+    do_predeploy_exec: Option<&crate::do_predeploy::DoPreDeployExecutor>,
     seen: &mut crate::execset::SeenSet,
     executed: &mut ExecutedSet,
     desired: Option<&snapshot_protocol::compute_desired::ComputeDesired>,
@@ -1015,6 +1016,19 @@ pub async fn wfops_tick(
                         None => continue,
                     }
                 }
+                // DO pre-deploy snapshot list/restore relay — the host
+                // admin endpoints are loopback-only, so the control plane
+                // reaches them through this channel. `Defer` proves nothing
+                // was consumed (pod still converging, or the placement is
+                // held/reserved elsewhere); a confirmed restore otherwise
+                // ends in a journaled terminal outcome, never re-driven.
+                k if crate::do_predeploy::is_do_pre_deploy_kind(k) => match do_predeploy_exec {
+                    Some(x) => match x.execute(op, desired, desired_expires_at).await {
+                        crate::do_predeploy::DoPreDeployExecution::Terminal(a) => a,
+                        crate::do_predeploy::DoPreDeployExecution::Defer => continue,
+                    },
+                    None => continue,
+                },
                 // Workflow kinds are explicit. Any other unknown/future
                 // kind remains PENDING untouched — old cells must not
                 // consume a newer control plane's op merely because a
@@ -1212,6 +1226,7 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            None,
             None,
             None,
             None,

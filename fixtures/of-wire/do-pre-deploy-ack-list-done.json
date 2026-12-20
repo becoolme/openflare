@@ -1,0 +1,22 @@
+{
+  "result": {
+    "snapshots": [
+      {
+        "bytes": 4096,
+        "epoch": 2,
+        "expiresAtMs": 123456789000,
+        "files": 3,
+        "manifest": "do/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/2/snap-1234567890.json",
+        "pinnedAtMs": 1234567100,
+        "replacedVersion": "v-old",
+        "seq": 1234567890,
+        "snapshotAtMs": 1234567000,
+        "version": "v-new",
+        "writesLostMs": 890,
+        "writesLostMsAtMs": 1234567890
+      }
+    ]
+  },
+  "seq": 11,
+  "status": "DONE"
+}
