@@ -178,6 +178,14 @@ pub struct RouteTable {
     // their previously applied policy rather than silently dropping it.
     rejected_security: HashSet<String>,
     map: Arc<HashMap<String, RouteTarget>>,
+    /// Configured worker hostnames withheld until their tenant first
+    /// serves. They are temporary cold-start gaps, never unknown hosts,
+    /// even when another tenant has already installed the first table.
+    pending: Arc<HashSet<String>>,
+    /// Whether this table is the first usable installation (or a later
+    /// one). The default table is not installed: a cold start whose
+    /// routes are all withheld has no definitive host answer yet.
+    installed: bool,
     /// Dev-only catch-all target — populated when the desired doc
     /// contains exactly ONE worker (the `of dev` shape). The ingress
     /// consults it only when its `devCatchAll` allow-list matches the
@@ -250,6 +258,18 @@ impl RouteTable {
             }
         }
         self.security.get(team).map(Arc::as_ref)
+    }
+
+    pub(crate) fn is_installed(&self) -> bool {
+        self.installed
+    }
+
+    pub(crate) fn host_pending(&self, host: &str) -> bool {
+        self.pending.contains(host)
+    }
+
+    pub(crate) fn mark_installed(&mut self) {
+        self.installed = true;
     }
 
     #[cfg(test)]
@@ -412,6 +432,8 @@ impl RouteTable {
             security,
             rejected_security,
             map: Arc::new(map),
+            pending: Arc::new(HashSet::new()),
+            installed: false,
             catch_all: (worker_count == 1)
                 .then_some(only_target)
                 .flatten()
@@ -438,24 +460,48 @@ impl RouteTable {
     /// Every other route comes verbatim from `next`. Container routes
     /// are never gated: the runner owns them, and worker readiness does
     /// not describe them.
+    ///
+    /// A withheld hostname on a tenant with no previously published
+    /// worker route is a cold-start `pending` entry: the ingress can
+    /// answer a retryable startup error instead of the definitive
+    /// unknown-host one. Once the tenant has worker routes live, new
+    /// hostnames stay invisible instead, preserving the exact previous
+    /// generation table through a switch. The table as a whole counts
+    /// as installed once it carries one hostname, or immediately when
+    /// the desired snapshot intentionally declares none.
     pub fn publish_when_ready(
         previous: &RouteTable,
         next: RouteTable,
         hold_back: impl Fn(&str) -> bool,
     ) -> RouteTable {
         let mut map: HashMap<String, RouteTarget> = HashMap::new();
+        let mut pending = HashSet::new();
+        let previously_serving: HashSet<&str> = previous
+            .map
+            .values()
+            .chain(previous.catch_all.iter())
+            .filter_map(|target| match target {
+                RouteTarget::Worker(_) => Some(target.tenant_id()),
+                RouteTarget::Container(_) => None,
+            })
+            .collect();
+        let next_empty = next.map.is_empty();
         // `next` is authoritative except for a held-back tenant's
         // worker routes: those resolve to the entry the previous
         // generation published, if any.
         for (host, target) in next.map.iter() {
             let held = matches!(target, RouteTarget::Worker(_)) && hold_back(target.tenant_id());
             if held {
-                if let Some(prev) = previous.map.get(host) {
-                    if matches!(prev, RouteTarget::Worker(_))
-                        && prev.tenant_id() == target.tenant_id()
-                    {
-                        map.insert(host.clone(), prev.clone());
-                    }
+                let previous_worker = previous.map.get(host).filter(|prev| {
+                    matches!(prev, RouteTarget::Worker(_)) && prev.tenant_id() == target.tenant_id()
+                });
+                if let Some(prev) = previous_worker {
+                    map.insert(host.clone(), prev.clone());
+                } else if !previously_serving.contains(target.tenant_id()) {
+                    // Cold-start gap only. A served tenant's new route
+                    // stays invisible (404) until its generation flips,
+                    // preserving the issue #411 previous-generation table.
+                    pending.insert(host.clone());
                 }
             } else {
                 map.insert(host.clone(), target.clone());
@@ -507,11 +553,14 @@ impl RouteTable {
                 security.insert(team.clone(), policy.clone());
             }
         }
+        let installed = previous.installed || !map.is_empty() || next_empty;
         Self {
             held_security,
             security,
             rejected_security: next.rejected_security,
             map: Arc::new(map),
+            pending: Arc::new(pending),
+            installed,
             catch_all,
         }
     }
@@ -1304,7 +1353,9 @@ mod tests {
         );
         // A ready tenant takes the new table verbatim.
         let ready = RouteTable::publish_when_ready(&previous, next.clone(), |_| false);
-        assert_eq!(ready, next);
+        let mut want = next.clone();
+        want.mark_installed();
+        assert_eq!(ready, want);
     }
 
     /// A held-back tenant keeps hostnames the new revision DROPPED; a

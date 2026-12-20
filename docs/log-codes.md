@@ -26,8 +26,11 @@ listed here.
 | `can_fetch_timeout` | 503 | same: `can_fetch` timed out |
 | `logs_rate_limited` | — | tenant exceeded the per-worker log rate limit; records were dropped |
 
-`payload_too_large`, `bad_host`, `unknown_host` and `dev_browser_forbidden`
-are client / pre-routing errors and do not produce platform events. At most
-one record per
+`payload_too_large`, `bad_host`, `unknown_host`, `host_starting` and
+`dev_browser_forbidden` are pre-routing outcomes and do not produce platform
+events. `host_starting` is the retryable 503 used before the first usable
+route table exists, or while a configured hostname is still waiting for its
+initial generation; once the table is installed an unconfigured hostname remains
+404 `unknown_host`. At most one record per
 `(worker, code)` per second is emitted; the number of coalesced events is
 attached to the next record.

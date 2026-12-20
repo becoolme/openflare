@@ -1175,8 +1175,9 @@ impl IngressState {
         })
     }
 
-    /// Swap the route table (converge output).
-    pub fn set_routes(&self, table: RouteTable) {
+    /// Swap the route table: a direct swap is an explicit installation.
+    pub fn set_routes(&self, mut table: RouteTable) {
+        table.mark_installed();
         self.routes.store(Arc::new(table));
     }
 
@@ -1243,6 +1244,9 @@ pub enum IngressError {
     /// Hostname has no route in the snapshot.
     #[error("unknown_host")]
     UnknownHost,
+    /// No usable first table yet, or this configured hostname is not ready.
+    #[error("host_starting")]
+    HostStarting,
     /// Dev ingress browser request cross-site initiator metadata cannot
     /// prove a local initiator.
     #[error("dev_browser_forbidden")]
@@ -1308,6 +1312,7 @@ impl IngressError {
         match self {
             Self::BadHost => (StatusCode::BAD_REQUEST, "malformed Host header"),
             Self::UnknownHost => (StatusCode::NOT_FOUND, "no route for host"),
+            Self::HostStarting => (StatusCode::SERVICE_UNAVAILABLE, "host is starting"),
             Self::DevBrowserForbidden => (
                 StatusCode::FORBIDDEN,
                 "cross-site browser requests are forbidden on the dev ingress",
@@ -1350,6 +1355,7 @@ impl IngressError {
         match self {
             Self::BadHost
             | Self::UnknownHost
+            | Self::HostStarting
             | Self::DevBrowserForbidden
             | Self::PayloadTooLarge
             | Self::PreviewForbidden(_)
@@ -2026,7 +2032,11 @@ async fn proxy_inner(
     let target = routes
         .lookup(&host)
         .or_else(|| dev_catch_all_target(&state, routes.as_ref(), &host))
-        .ok_or(IngressError::UnknownHost)?;
+        .ok_or_else(|| {
+            (!routes.is_installed() || routes.host_pending(&host))
+                .then_some(IngressError::HostStarting)
+                .unwrap_or(IngressError::UnknownHost)
+        })?;
     // PREVIEW ACCESS: a preview hostname is authenticated BEFORE any
     // tenant work. Missing/expired/mismatched tokens are a hard 403 —
     // there is no anonymous mode and no fallback to the production
