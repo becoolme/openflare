@@ -43,9 +43,9 @@ const MTLS_CREDENTIAL_FILE_MAX: u64 = 16 * 1024 * 1024;
 const MTLS_CHAIN_MAX: usize = 64 * 1024;
 /// Private key PEM cap.
 const MTLS_KEY_MAX: usize = 32 * 1024;
-/// Bounded cache of constructed TLS clients, keyed by certificate
-/// identity + revision + egress posture. On overflow the map is reset —
-/// construction cost is one TLS config build per cert generation.
+/// Bounded cache of constructed TLS clients, keyed by tenant, certificate
+/// identity, key-material digest, and egress posture. On overflow the map is
+/// reset; construction cost is one TLS config build per cache entry.
 const MTLS_CLIENT_CACHE_MAX: usize = 256;
 /// Tenant header count ceiling relayed upstream (matches the facade cap).
 pub const MTLS_MAX_HEADER_COUNT: usize = 128;
@@ -221,11 +221,15 @@ struct CachedClient {
     validity: ValidityWindow,
 }
 
+/// `(tenant_id, certificate_id, key-material digest, egress posture)` for the
+/// client cache.
+type ClientCacheKey = (String, String, [u8; 32], bool);
+
 /// mTLS upstream fetch backend. One instance per provider process.
 #[derive(Debug)]
 pub struct MtlsBackend {
     creds: Arc<MtlsCredentialStore>,
-    cache: Mutex<std::collections::HashMap<(String, u64, bool), CachedClient>>,
+    cache: Mutex<std::collections::HashMap<ClientCacheKey, CachedClient>>,
     enforce_public: bool,
     /// Test-only trust-root injection — always empty in production
     /// builds, where the webpki root store is the only trust anchor.
@@ -292,25 +296,32 @@ impl MtlsBackend {
             .map_err(|_| ProviderError::MtlsCertificateUnavailable)
     }
 
-    /// Client for `(certificate, material generation, posture)` —
-    /// constructed once per credential generation and cached; the
+    /// Client for `(tenant, certificate, material generation, posture)`.
+    /// Constructed once per tenant, credential generation, and posture; the
     /// validity window rides along so the per-request check never
-    /// re-parses the chain. The cache key carries a digest of the key
+    /// re-parses the chain. The cache key carries a full digest of the key
     /// material itself rather than the revision, because standalone
     /// entries are unfenced: a rotation that only rewrites the PEMs
     /// must still mint a fresh client.
     fn client_for(
         &self,
+        tenant_id: &str,
         certificate_id: &str,
         cred: &MtlsCredential,
         public_only: bool,
     ) -> Result<(reqwest::Client, ValidityWindow), ProviderError> {
         use sha2::Digest as _;
-        let digest = sha2::Sha256::digest(
-            format!("{}{}", cred.certificate_pem, cred.private_key_pem).as_bytes(),
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(cred.certificate_pem.as_bytes());
+        hasher.update([0]);
+        hasher.update(cred.private_key_pem.as_bytes());
+        let digest: [u8; 32] = hasher.finalize().into();
+        let key = (
+            tenant_id.to_string(),
+            certificate_id.to_string(),
+            digest,
+            public_only,
         );
-        let generation = u64::from_be_bytes(digest[..8].try_into().expect("8 bytes"));
-        let key = (certificate_id.to_string(), generation, public_only);
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(entry) = cache.get(&key) {
@@ -330,7 +341,7 @@ impl MtlsBackend {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= MTLS_CLIENT_CACHE_MAX {
             // Bounded reset — a tenant fleet cannot grow the map without
-            // bound; rebuild cost is one TLS config per generation.
+            // bound; rebuild cost is one TLS config per cache entry.
             cache.clear();
         }
         let entry = CachedClient { client, validity };
@@ -385,7 +396,8 @@ impl MtlsBackend {
             }
         }
         let public_only = self.enforce_public && !meta.allow_non_public;
-        let (client, validity) = self.client_for(&certificate_id, &cred, public_only)?;
+        let (client, validity) =
+            self.client_for(ctx.tenant_id(), &certificate_id, &cred, public_only)?;
         // Certificate validity window — checked per request against the
         // leaf so expiry and not-yet-valid are distinguishable typed
         // errors rather than opaque TLS handshake failures upstream.
@@ -536,9 +548,9 @@ mod tests {
         (cert.pem(), key.serialize_pem())
     }
 
-    fn ctx(revision: u64, cert_id: &str) -> BindingContext {
+    fn ctx_for_tenant(tenant: &str, revision: u64, cert_id: &str) -> BindingContext {
         BindingContext::grant(
-            "team-a".into(),
+            tenant.into(),
             "w-1".into(),
             "w-1:v1".into(),
             "w-1~MTLS".into(),
@@ -555,6 +567,10 @@ mod tests {
             1,
             tokio::time::Instant::now() + std::time::Duration::from_secs(30),
         )
+    }
+
+    fn ctx(revision: u64, cert_id: &str) -> BindingContext {
+        ctx_for_tenant("team-a", revision, cert_id)
     }
 
     fn write_store(entries: serde_json::Value) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -622,6 +638,89 @@ mod tests {
         let key_only =
             "-----BEGIN PRIVATE KEY-----\nMC4CAQAwBQYDK2VwBCIEIDz7\n-----END PRIVATE KEY-----\n";
         assert!(parse_chain_validity(key_only).is_none());
+    }
+
+    #[test]
+    fn client_cache_scopes_identical_material_by_tenant() {
+        use sha2::Digest as _;
+
+        let ca = mint_ca();
+        let (certificate_pem, private_key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
+        let cred = MtlsCredential {
+            revision: Some(1),
+            certificate_pem,
+            private_key_pem,
+        };
+        let (_dir, path) = write_store(serde_json::json!({"tenants": {}}));
+        let backend =
+            MtlsBackend::new_for_test(Arc::new(MtlsCredentialStore::new(path)), Vec::new(), false);
+
+        backend.client_for("team-a", CERT_ID, &cred, false).unwrap();
+        backend.client_for("team-b", CERT_ID, &cred, false).unwrap();
+        backend.client_for("team-a", CERT_ID, &cred, false).unwrap();
+
+        let mut hasher = sha2::Sha256::new();
+        hasher.update(cred.certificate_pem.as_bytes());
+        hasher.update([0]);
+        hasher.update(cred.private_key_pem.as_bytes());
+        let expected_digest: [u8; 32] = hasher.finalize().into();
+        let cache = backend.cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cache.len(), 2);
+        for tenant in ["team-a", "team-b"] {
+            assert!(
+                cache.contains_key(&(
+                    tenant.to_string(),
+                    CERT_ID.to_string(),
+                    expected_digest,
+                    false,
+                )),
+                "missing cache entry for {tenant}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn execute_scopes_identical_material_cache_by_tenant() {
+        let ca = mint_ca();
+        let (certificate_pem, private_key_pem) = mint_leaf(
+            &ca,
+            rcgen::ExtendedKeyUsagePurpose::ClientAuth,
+            Window::CurrentlyValid,
+        );
+        let entry = serde_json::json!({
+            "revision": 1,
+            "certificatePem": certificate_pem,
+            "privateKeyPem": private_key_pem,
+        });
+        let (_dir, path) = write_store(serde_json::json!({
+            "tenants": {
+                "team-a": {"aaaaaaaaaaaaaaaaaaaaaaaaaa": entry.clone()},
+                "team-b": {"aaaaaaaaaaaaaaaaaaaaaaaaaa": entry},
+            }
+        }));
+        let backend =
+            MtlsBackend::new_for_test(Arc::new(MtlsCredentialStore::new(path)), Vec::new(), true);
+
+        for tenant in ["team-a", "team-b"] {
+            let err = backend
+                .execute(
+                    &ctx_for_tenant(tenant, 1, CERT_ID),
+                    &meta("http://127.0.0.1:80/"),
+                    &[],
+                    None,
+                    None,
+                )
+                .await
+                .err()
+                .expect("the loopback target must be denied before network I/O");
+            assert_eq!(err.code(), "MTLS_TARGET_DENIED");
+        }
+        let cache = backend.cache.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(cache.len(), 2);
     }
 
     // ---------- end-to-end against a client-auth TLS server ----------
