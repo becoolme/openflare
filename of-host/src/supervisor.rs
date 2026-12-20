@@ -4388,6 +4388,8 @@ impl Actor {
             }
             let gen = self.active.take().expect("checked above");
             gen.watcher.abort();
+            // The crash retry owns the relaunch from here.
+            self.cancel_pre_deploy();
             // #431: the exit watcher reports `Ev::Exited` only after
             // `wait()` reaped the crashed child, so the writer is
             // provably dead by now. Fence its DO leases here — leaving
@@ -8968,6 +8970,7 @@ impl Actor {
             "do lease lost inside kill margin; stopping writer before expiry"
         );
         if let Some(gen) = self.active.take() {
+            self.cancel_pre_deploy();
             // Aborting the exit watcher drops the GroupChild — its
             // kill-on-drop guard SIGKILLs the process group.
             gen.watcher.abort();
@@ -9382,6 +9385,7 @@ impl Actor {
             && self.wake_run.is_none()
             && self.pending.is_none()
             && self.preflight.is_none()
+            && self.pre_deploy.is_none()
             && self.prewarm.is_none()
             && self.draining.is_empty()
             && self.retry_at.is_none()

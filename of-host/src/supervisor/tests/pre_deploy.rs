@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::do_placement_store::ManifestDoPlacement;
+use crate::do_pre_deploy::{PreDeployClassOutcome, PreDeployClassResult};
 use crate::supervisor::DoSnapCtx;
 
 const PD_KEY: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
@@ -360,4 +361,71 @@ async fn pre_deploy_timeout_stops_in_strict_mode_and_old_keeps_serving() {
         .as_deref()
         .is_some_and(|e| e.starts_with("pre-deploy-snapshot")));
     assert!(fx.actor.retry_at.is_some());
+}
+
+#[tokio::test]
+async fn crash_during_pre_deploy_snapshot_drops_the_late_result() {
+    for strict in [false, true] {
+        let tag = format!("pd-crash-{strict}");
+        let mut fx = pd_fixture(&tag, strict, 60_000, true);
+        let new_spec = fx.new_spec.clone();
+        fx.actor
+            .launch_after_preflight(Box::new(new_spec.clone()), &new_spec);
+        let seq = fx.actor.pre_deploy.as_ref().expect("snapshot running").seq;
+        fx.actor.on_exited(fx.old_id, false);
+        assert!(fx.actor.pre_deploy.is_none(), "crash ends the snapshot");
+        let retry_at = fx.actor.retry_at.expect("crash retry armed");
+        fx.actor.on_pre_deploy_snap_done(
+            seq,
+            vec![PreDeployClassResult {
+                scope: fx.scope.clone(),
+                outcome: PreDeployClassOutcome::Failed("old writer gone".into()),
+                elapsed_ms: 1,
+                wal_touched: false,
+            }],
+        );
+        assert_eq!(
+            fx.actor.retry_at,
+            Some(retry_at),
+            "a late result must not bypass or extend the crash backoff"
+        );
+        assert!(fx.actor.pending.is_none(), "no second launch");
+        assert!(fx.actor.pre_deploy_done.is_none());
+    }
+}
+
+#[tokio::test]
+async fn lease_loss_during_pre_deploy_snapshot_cancels_it() {
+    let mut fx = pd_fixture("pd-lease-lost", false, 60_000, false);
+    let new_spec = fx.new_spec.clone();
+    fx.actor
+        .launch_after_preflight(Box::new(new_spec.clone()), &new_spec);
+    let cancel = fx
+        .actor
+        .pre_deploy
+        .as_ref()
+        .expect("snapshot running")
+        .cancel
+        .clone();
+    fx.actor.lease_lost_kill_active();
+    assert!(fx.actor.pre_deploy.is_none());
+    assert!(cancel.load(Ordering::SeqCst), "blocking copy told to stop");
+}
+
+#[tokio::test]
+async fn strict_mode_deploys_a_class_that_never_stored_data() {
+    let tag = "pd-strict-empty";
+    let mut fx = pd_fixture(tag, true, 60_000, false);
+    std::fs::remove_dir_all(&fx.scope.class_dir).unwrap();
+    let new_spec = fx.new_spec.clone();
+    fx.actor
+        .launch_after_preflight(Box::new(new_spec.clone()), &new_spec);
+    let ev = next_pre_deploy_done(&mut fx.actor).await;
+    fx.actor.on_ev(ev);
+    assert_eq!(pre_deploy_metric(tag, "empty"), 1.0);
+    assert_eq!(pre_deploy_metric(tag, "failed"), 0.0);
+    assert!(
+        fx.actor.runtime.switch_gate.active(),
+        "an unused class does not block a strict deploy"
+    );
 }

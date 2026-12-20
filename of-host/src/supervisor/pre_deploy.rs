@@ -59,10 +59,9 @@ impl Actor {
         let Some(new_do) = &new_spec.do_storage else {
             return Vec::new();
         };
-        let Some(old_do) = &old.spec.do_storage else {
+        if old.spec.do_storage.is_none() {
             return Vec::new();
-        };
-        let _ = old_do;
+        }
         let mut plans = Vec::new();
         for (worker_id, keys) in &new_do.worker_classes {
             if !version_changed(&old.spec, new_spec, worker_id) {
@@ -288,6 +287,7 @@ impl Actor {
                 PreDeployClassOutcome::Reused { snap } => {
                     ("reused", Some(snap.bytes), Some(snap.seq), Some(snap.epoch))
                 }
+                PreDeployClassOutcome::Empty => ("empty", None, None, None),
                 PreDeployClassOutcome::Failed(_) => ("failed", None, None, None),
                 PreDeployClassOutcome::Timeout => ("timeout", None, None, None),
             };
@@ -335,6 +335,14 @@ impl Actor {
                         bytes,
                         elapsed_ms = r.elapsed_ms,
                         "do pre-deploy snapshot reused a recent committed snapshot"
+                    );
+                }
+                PreDeployClassOutcome::Empty => {
+                    tracing::info!(
+                        tenant = %self.tenant_id,
+                        worker = %r.scope.worker,
+                        class = %r.scope.class_key,
+                        "do pre-deploy snapshot skipped; the class has no data yet"
                     );
                 }
                 PreDeployClassOutcome::Failed(err) => {

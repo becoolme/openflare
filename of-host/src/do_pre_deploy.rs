@@ -42,8 +42,15 @@ pub struct PreDeployClassPlan {
 /// Outcome of one class's pre-deploy snapshot.
 #[derive(Debug)]
 pub enum PreDeployClassOutcome {
-    Committed { snap: SnapRef },
-    Reused { snap: SnapRef },
+    Committed {
+        snap: SnapRef,
+    },
+    Reused {
+        snap: SnapRef,
+    },
+    /// The class never stored anything: workerd creates the class
+    /// directory on the first object, so there is nothing to copy.
+    Empty,
     Failed(String),
     Timeout,
 }
@@ -109,6 +116,11 @@ fn snapshot_one(
             )),
             false,
         );
+    }
+    // Only a class without any committed snapshot counts as unused. A
+    // missing directory for a class that had data stays a failure.
+    if rec.snapshot.is_none() && matches!(plan.scope.class_dir.try_exists(), Ok(false)) {
+        return (PreDeployClassOutcome::Empty, false);
     }
     let reuse_window = ctx.pre_deploy_reuse_ms;
     if let Some(cur) = &rec.snapshot {

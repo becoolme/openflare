@@ -450,7 +450,7 @@ fn declare_all(r: &Registry) {
     );
     r.declare_counter(
         "of_host_do_pre_deploy_snapshots_total",
-        "Pre-deploy DO snapshot attempts by outcome (ok, reused, failed, timeout).",
+        "Pre-deploy DO snapshot attempts by outcome (ok, reused, empty, failed, timeout).",
     );
     r.declare_histogram(
         "of_host_do_pre_deploy_snapshot_seconds",

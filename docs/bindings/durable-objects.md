@@ -250,6 +250,8 @@ with an unchanged worker version takes no pre-deploy snapshot.
 - **Rapid deploys.** If a verified snapshot of the class was committed within
   the reuse window (default 60 seconds), that snapshot is pinned again
   instead of copying the class a second time.
+- **Unused classes.** A class that has never stored data has nothing to copy.
+  It counts as `outcome="empty"` and does not stop a strict deploy.
 - **Time limit and strict mode.** The step has a time limit (default 60
   seconds). By default, a failure or timeout logs a warning, bumps
   `of_host_do_pre_deploy_snapshots_total{outcome="failed"|"timeout"}`, and
