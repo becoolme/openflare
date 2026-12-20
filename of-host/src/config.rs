@@ -12,6 +12,9 @@ use snapshot_protocol::envelope::TrustedKey;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+mod limits;
+pub use limits::RssBurstConfig;
+
 /// Top-level host configuration.
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -1635,6 +1638,9 @@ pub struct LimitsConfig {
     /// Max child RSS bytes (`None` = unbounded).
     #[serde(default)]
     pub max_rss_bytes: Option<u64>,
+    /// Room above `maxRssBytes` while the machine has free memory.
+    #[serde(default)]
+    pub rss_burst: Option<RssBurstConfig>,
     /// Max child file descriptors (`None` = unbounded).
     #[serde(default)]
     pub max_fds: Option<u64>,
@@ -1666,6 +1672,7 @@ impl Default for LimitsConfig {
     fn default() -> Self {
         Self {
             max_rss_bytes: None,
+            rss_burst: None,
             max_fds: None,
             rlimit_nofile: default_rlimit_nofile(),
             rlimit_nproc: default_rlimit_nproc(),
@@ -1892,46 +1899,6 @@ impl CpuRunawayConfig {
             heartbeat_timeout: Duration::from_millis(self.heartbeat_timeout_ms),
             heartbeat_failures: self.heartbeat_failures,
         })
-    }
-}
-
-impl LimitsConfig {
-    /// Fail closed on numeric bounds that cannot express a useful
-    /// tenant cap. 0 is the documented explicit-inherit escape hatch;
-    /// nonzero values must stay inside the kernel-useful range.
-    pub fn validate(&self) -> Result<(), ConfigError> {
-        if self.rlimit_nofile != 0 && !(16..=1_048_576).contains(&self.rlimit_nofile) {
-            return Err(ConfigError::Parse(
-                "limits.rlimitNofile must be 0 or 16..1048576",
-            ));
-        }
-        if self.rlimit_nproc != 0 && !(16..=65_536).contains(&self.rlimit_nproc) {
-            return Err(ConfigError::Parse(
-                "limits.rlimitNproc must be 0 or 16..65536",
-            ));
-        }
-        if self.rlimit_fsize_bytes != 0 && !(1 << 20..=1 << 40).contains(&self.rlimit_fsize_bytes) {
-            return Err(ConfigError::Parse(
-                "limits.rlimitFsizeBytes must be 0 or 1MiB..1TiB",
-            ));
-        }
-        self.cgroup.validate()?;
-        self.cpu_runaway.validate()
-    }
-
-    /// Into spec limits.
-    pub fn resource_limits(&self) -> crate::spec::ResourceLimits {
-        crate::spec::ResourceLimits {
-            max_rss_bytes: self.max_rss_bytes,
-            max_fds: self.max_fds,
-            rlimits: of_config::isolation::ProcessRlimits {
-                max_open_files: (self.rlimit_nofile != 0).then_some(self.rlimit_nofile),
-                max_processes: (self.rlimit_nproc != 0).then_some(self.rlimit_nproc),
-                max_file_size_bytes: (self.rlimit_fsize_bytes != 0)
-                    .then_some(self.rlimit_fsize_bytes),
-            },
-            runaway: self.cpu_runaway.spec(),
-        }
     }
 }
 

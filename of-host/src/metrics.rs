@@ -527,6 +527,10 @@ fn declare_all(r: &Registry) {
         "of_host_prewarm_total",
         "Prewarm episodes by outcome (ok|failed|skipped|expired).",
     );
+    r.declare_counter(
+        "of_host_limit_restarts_total",
+        "Restarts caused by a resource limit, by reason (rss|rss_ceiling|memory_pressure|memory_unknown|fds).",
+    );
     // ---- scale to zero (doc/platform/workers-runtime-scale-to-zero.md §7) ----
     r.declare_counter(
         "of_host_hibernate_total",

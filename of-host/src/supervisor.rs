@@ -15,7 +15,7 @@ use crate::backoff::{FailureWindow, RestartBackoff};
 use crate::control::{ControlEventParser, JsonLineControlParser};
 use crate::endpoint::WorkerEndpoint;
 use crate::launch::{signal_process_group, terminate_child, LaunchError, WorkerdLauncher};
-use crate::monitor::{over_limit, ResourceSampler};
+use crate::monitor::ResourceSampler;
 use crate::ready::{launch_until_ready, ReadyError};
 use crate::spec::TenantLaunchSpec;
 use crate::state::{TenantState, Transition};
@@ -27,6 +27,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
+
+mod memory;
 
 /// Tunables for the supervisor actor.
 #[derive(Clone, Debug)]
@@ -2172,6 +2174,8 @@ pub fn spawn_supervisor(
         prewarm: None,
         prewarm_ttl: params.prewarm_ttl,
         prewarm_burned: false,
+        spent_dir: None,
+        burst_gen: None,
         preflight_seq: 0,
         pending_do_leases: Vec::new(),
         do_lease_wake: None,
@@ -2412,6 +2416,10 @@ struct Actor {
     /// serialized path instead of parking a second warm process.
     /// Reset when an Apply carries different desired content.
     prewarm_burned: bool,
+    /// Last desired work dir handed to a launch; not reusable.
+    spent_dir: Option<PathBuf>,
+    /// Generation last seen above the soft RSS limit (log once).
+    burst_gen: Option<u64>,
     /// MIG-9: monotonically increasing preflight id — separates a stale
     /// `Ev::PreflightDone` from the currently-registered ctx.
     preflight_seq: u64,
@@ -3503,6 +3511,8 @@ impl Actor {
                 // window), and restarts fenced the full leaseMs.
                 gen.leases = p.leases;
                 self.install_gen(gen, &launched_for, &p.cold_workers);
+                // The episode is over: the next restart may prewarm.
+                self.prewarm_burned = false;
             }
             Err(failure) => {
                 let Some(p) = pending else {
@@ -4674,7 +4684,6 @@ impl Actor {
         if let Some(fds) = usage.fds {
             self.runtime.stats.last_fds.store(fds, Ordering::Relaxed);
         }
-        let over_limit = over_limit(&usage, &limits);
         // P3c-1: bounded DO storage stats + lifecycle sweep on the
         // monitor cadence (idempotent; stat entries capped).
         if self
@@ -4686,18 +4695,7 @@ impl Actor {
             self.stat_do_dirs();
             self.maybe_sweep_do_dirs();
         }
-        if over_limit && self.pending.is_none() {
-            self.runtime
-                .stats
-                .over_limit_restarts
-                .fetch_add(1, Ordering::Relaxed);
-            tracing::warn!(
-                tenant = %self.tenant_id,
-                gen = active_gen_id,
-                "resource limit exceeded; starting graceful restart"
-            );
-            self.start_pending_launch(false);
-        }
+        self.enforce_limits(now, &usage);
 
         // PT1/PT1-r2 runaway watchdog — dual-signal kill. Only
         // evaluated while Ready (monitor tick); single-signal states
@@ -6928,7 +6926,7 @@ impl Actor {
                 // before the request hold begins; only the config
                 // swap that opens real DO storage stays serialized.
                 if self.prewarm.is_none() && !self.prewarm_burned && self.active.is_some() {
-                    match self.start_prewarm(&desired, full_desired) {
+                    match self.start_prewarm_fresh(&desired, full_desired) {
                         Ok(()) => return,
                         Err(why) => {
                             // Prewarm is an optimization — degrade to
@@ -7373,6 +7371,7 @@ impl Actor {
             // path end-to-end instead of warming a second process for
             // the same desired.
             self.prewarm_burned = true;
+            self.attempted_once = true;
             if let Some(warm) = ctx.warm {
                 let work_dir = warm.gen.spec.work_dir.clone();
                 let isolation = warm.gen.spec.isolation;
@@ -7481,43 +7480,21 @@ impl Actor {
         // warm episode (stale `*.sock`, `prewarm-disks`, the twin/live
         // configs), so the serialized retry MUST assemble into a fresh
         // `gen-<n>` dir; the spent one is retired by the abandon path.
-        let assembler = if self.attempted_once || self.prewarm_burned {
-            self.deps.assembler.clone()
-        } else {
-            None
-        };
+        let retry = self.attempted_once || self.prewarm_burned;
         self.attempted_once = true;
-        let spec = match (assembler, desired.relaunch.clone()) {
-            (Some(asm), Some(rl)) => {
-                let gen = self.deps.gen_counter.fetch_add(1, Ordering::Relaxed) + 1;
-                // MIG-4: `rl.tenant` is always the FULL desired tenant
-                // — `self.excluded` filters it on every rebuild so a
-                // reduced generation stays reduced across retries.
-                let tenant = crate::exclusion::filtered_tenant(&rl.tenant, &self.excluded)
-                    .unwrap_or_else(|| rl.tenant.clone());
-                match asm.assemble(&tenant, rl.revision, gen) {
-                    Ok(mut s) => {
-                        if !self.excluded.is_empty() {
-                            s.config_digest = desired.config_digest.clone();
-                            s.relaunch = desired.relaunch.clone();
-                        }
-                        Box::new(s)
-                    }
-                    Err(error) => {
-                        tracing::warn!(
-                            tenant = %self.tenant_id,
-                            %error,
-                            "retry reassembly failed"
-                        );
-                        self.on_launch_failed(SpawnFailure {
-                            reason: "assemble",
-                            detail: Some(error.to_string()),
-                        });
-                        return;
-                    }
-                }
+        self.spent_dir = Some(desired.work_dir.clone());
+        let fresh = retry.then(|| self.reassemble_fresh(&desired)).flatten();
+        let spec = match fresh {
+            Some(Ok(s)) => s,
+            Some(Err(error)) => {
+                tracing::warn!(tenant = %self.tenant_id, %error, "retry reassembly failed");
+                self.on_launch_failed(SpawnFailure {
+                    reason: "assemble",
+                    detail: Some(error.to_string()),
+                });
+                return;
             }
-            _ => desired.clone(),
+            None => desired.clone(),
         };
         let work_dir = spec.work_dir.clone();
         let desired_digest = self
@@ -11831,6 +11808,7 @@ mod tests {
     use super::*;
 
     mod cold_start;
+    mod memory_restart;
     mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
@@ -12369,6 +12347,8 @@ mod tests {
             prewarm: None,
             prewarm_ttl: params.prewarm_ttl,
             prewarm_burned: false,
+            spent_dir: None,
+            burst_gen: None,
             preflight_seq: 0,
             do_tenant_dir: None,
             undeploy: false,

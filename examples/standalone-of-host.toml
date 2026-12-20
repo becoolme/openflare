@@ -135,6 +135,8 @@ __OF_GEOIP_MMDB__
 
 [limits]
 # maxRssBytes = 268435456
+# A tenant over maxRssBytes restarts. [limits.rssBurst] (below) lets it run
+# up to a higher ceiling while the machine has free memory.
 # maxFds = 1024
 # Kernel-enforced before workerd exec (0 = inherit):
 # rlimitNofile = 4096
@@ -142,6 +144,12 @@ __OF_GEOIP_MMDB__
 # rlimitFsizeBytes = 4294967296
 # Optional Linux cgroup v2 placement; see platform-of-host.toml for the
 # delegated-root contract and the [limits.cgroup] fields.
+#
+# [limits.rssBurst]           # needs maxRssBytes; absent = restart at maxRssBytes
+# maxBytes = 2147483648       # always restart above this
+# reserveBytes = 536870912    # restart above maxRssBytes when less than this is available
+#                             # (host MemAvailable or cgroup v2 room, whichever is smaller;
+#                             # unknown counts as too little)
 
 [ingress]
 requestTimeoutMs = 30000
