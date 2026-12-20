@@ -126,6 +126,44 @@ test("hop-by-hop and framing headers are stripped", async () => {
   }
 });
 
+test("Connection-nominated hop-by-hop headers are stripped", async () => {
+  const { binding, requests } = mtls();
+  const headers = new Headers({
+    "x-kept": "yes",
+    "x-custom-hop": "drop-me",
+    "x-second-hop": "drop-me-too",
+  });
+  headers.append("connection", "x-custom-hop, X-Second-Hop");
+  headers.append("connection", "x-third-hop");
+  headers.set("x-third-hop", "drop-me-three");
+  await binding.fetch("https://api.example.com/", { headers });
+  const req = requests[0];
+  assert.equal(req.headers["connection"], undefined);
+  assert.equal(req.headers["x-custom-hop"], undefined);
+  assert.equal(req.headers["x-second-hop"], undefined);
+  assert.equal(req.headers["x-third-hop"], undefined);
+  assert.equal(req.headers["x-kept"], "yes");
+});
+
+test("Connection-nominated response headers are stripped", async () => {
+  const { binding } = mtls(undefined, () =>
+    new Response("payload", {
+      status: 200,
+      headers: {
+        connection: "x-upstream-hop, x-other-hop",
+        "x-upstream-hop": "drop-me",
+        "x-other-hop": "drop-me-too",
+        "x-kept-hop": "yes",
+      },
+    }),
+  );
+  const out = await binding.fetch("https://api.example.com/");
+  assert.equal(out.headers.get("connection"), null);
+  assert.equal(out.headers.get("x-upstream-hop"), null);
+  assert.equal(out.headers.get("x-other-hop"), null);
+  assert.equal(out.headers.get("x-kept-hop"), "yes");
+});
+
 test("GET and HEAD reject a body", async () => {
   const { binding } = mtls();
   await assert.rejects(() => binding.fetch("https://api.example.com/", { body: "x" }), /MTLS_BODY_NOT_ALLOWED/);

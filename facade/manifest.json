@@ -1,7 +1,7 @@
 {
   "schemaVersion": 3,
   "generatedBy": "facade/tools/gen-manifest.mjs",
-  "nodeVersion": "24",
+  "nodeVersion": "22",
   "externals": {
     "cloudflare:sockets": "workerd-provided external",
     "cloudflare:workers": "workerd-provided external"
@@ -943,8 +943,8 @@
           "name": "facade/facade-mtls.js",
           "dist": "facade/dist/facade/facade-mtls.js",
           "source": "facade/facade-mtls.ts",
-          "sourceSha256": "ff5492b7d8f27ee3d0761570b05b2fd219b0a88eae2ea8919f66b48abceca0dd",
-          "sha256": "73f725545bb64aa2a09ee2be926ed831defc7290d970e3a0e15119395cc1894a"
+          "sourceSha256": "a6971ccdb87aa4bbb5bd24859dd29bc028eedacdaf8e95cff1504fbd8a17831c",
+          "sha256": "79413055c4fad3f2fd7b3b1833de81182c04480c1e69e8bfcdafc3d6e00c098f"
         },
         {
           "name": "facade/props.js",
