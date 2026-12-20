@@ -97,6 +97,28 @@ async fn pending_hosts_stay_starting_after_the_first_partial_table() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_catch_all_counts_as_first_table_content() {
+    let state = state();
+    state.set_dev_catch_all(vec!["localhost".to_string()]);
+    let mut desired = desired();
+    desired.tenants.truncate(1);
+    desired.tenants[0].workers[0].routes.clear();
+    state.publish_converged_routes(&desired, &desired, None, |_| false);
+    let ig = start_ingress(&state).await;
+
+    // `of dev` usually declares no explicit hostname: its single-worker
+    // catch-all is still the first route-table content, so an allow-listed
+    // dev host gets the temporary response while that worker starts.
+    assert_error(ig.addr, "localhost", 503, "host_starting").await;
+
+    state.publish_converged_routes(&desired, &desired, None, |_| true);
+    assert_error(ig.addr, "localhost", 503, "tenant_unavailable").await;
+    assert_error(ig.addr, "unknown.test", 404, "unknown_host").await;
+
+    assert!(ig.stop().await);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn intentionally_empty_first_table_is_installed() {
     let state = state();
     let mut empty = desired();

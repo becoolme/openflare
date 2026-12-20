@@ -485,7 +485,7 @@ impl RouteTable {
                 RouteTarget::Container(_) => None,
             })
             .collect();
-        let next_empty = next.map.is_empty();
+        let next_empty = next.map.is_empty() && next.catch_all.is_none();
         // `next` is authoritative except for a held-back tenant's
         // worker routes: those resolve to the entry the previous
         // generation published, if any.
@@ -553,7 +553,7 @@ impl RouteTable {
                 security.insert(team.clone(), policy.clone());
             }
         }
-        let installed = previous.installed || !map.is_empty() || next_empty;
+        let installed = previous.installed || !map.is_empty() || catch_all.is_some() || next_empty;
         Self {
             held_security,
             security,
