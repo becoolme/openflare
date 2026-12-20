@@ -10,12 +10,14 @@
 //!   OF_WORKERD_BIN=/path/to/workerd cargo test -p of-host \
 //!       --test tail_consumers -- --nocapture
 
+mod common;
+
+use common::g1::{facade_root, free_port, spawn as spawn_workerd, WorkerProc};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use snapshot_protocol::compute_desired::TenantDesired;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 
 fn workerd_bin() -> Option<PathBuf> {
     std::env::var("OF_WORKERD_BIN").ok().map(PathBuf::from)
@@ -44,38 +46,6 @@ impl Drop for DirGuard {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
-}
-
-static ALLOC_PORTS: std::sync::Mutex<std::collections::BTreeSet<u16>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-
-fn free_port() -> u16 {
-    for _ in 0..64 {
-        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        if ALLOC_PORTS.lock().unwrap().insert(port) {
-            return port;
-        }
-    }
-    panic!("free_port: 64 consecutive duplicate allocations");
-}
-
-struct WorkerProc {
-    child: Child,
-    log_path: PathBuf,
-}
-impl Drop for WorkerProc {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn facade_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../facade")
 }
 
 const PRODUCER: &str = r#"
@@ -111,35 +81,11 @@ export default {
 };
 "#;
 
-fn http_once(port: u16, path: &str) -> std::io::Result<(u16, String)> {
-    use std::io::{Read, Write};
-    let mut s = std::net::TcpStream::connect(("127.0.0.1", port))?;
-    let req =
-        format!("GET {path} HTTP/1.1\r\nhost: x\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-    s.write_all(req.as_bytes())?;
-    let mut buf = Vec::new();
-    let mut tmp = [0u8; 8192];
-    loop {
-        match s.read(&mut tmp) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-        }
-    }
-    let text = String::from_utf8_lossy(&buf).to_string();
-    let status = text
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let body = text.split("\r\n\r\n").nth(1).unwrap_or("").to_string();
-    Ok((status, body))
-}
-
 fn http(port: u16, path: &str, proc: &WorkerProc) -> (u16, String) {
-    http_once(port, path).unwrap_or_else(|e| {
+    common::g1::http_once(port, path, std::time::Duration::from_secs(10)).unwrap_or_else(|e| {
         panic!(
             "http {path} failed after workerd reported ready: {e}\n-- workerd log --\n{}",
-            log_text(proc)
+            proc.log()
         )
     })
 }
@@ -171,7 +117,7 @@ fn rewrite_unix_sockets_to_tcp(text: &str) -> (String, BTreeMap<String, u16>) {
 
 /// Build the two-worker tenant + config. Always returns after asserting
 /// the rendered `tails` designators; the ports let the caller boot it.
-fn render_write(dir: &Path) -> (PathBuf, u16, u16) {
+fn render_write(dir: &Path) -> (PathBuf, u16, u16, Vec<u16>) {
     let mut bundles = Vec::new();
     let mut worker_json = Vec::new();
     for (id, name, module, hostname) in [
@@ -338,32 +284,10 @@ fn render_write(dir: &Path) -> (PathBuf, u16, u16) {
         prod_port, tail_port,
         "producer and consumer ingress sockets must not share a port"
     );
+    let listen_ports = socket_ports.values().copied().collect();
     let path = dir.join("cfg.capnp");
     std::fs::write(&path, text).unwrap();
-    (path, prod_port, tail_port)
-}
-
-fn spawn(bin: &Path, cfg: &Path, dir: &Path) -> WorkerProc {
-    let log_path = dir.join("workerd.log");
-    let log = std::fs::File::create(&log_path).unwrap();
-    let err = log.try_clone().unwrap();
-    let child = Command::new(bin)
-        .arg("serve")
-        .arg("--external-addr=binding-backend=127.0.0.1:1")
-        .arg(cfg)
-        .arg("--experimental")
-        .current_dir(dir)
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(err))
-        .spawn()
-        .expect("spawn workerd");
-    WorkerProc { child, log_path }
-}
-
-fn log_text(proc: &WorkerProc) -> String {
-    std::fs::read(&proc.log_path)
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default()
+    (path, prod_port, tail_port, listen_ports)
 }
 
 fn log_listening(log: &str, port: u16) -> bool {
@@ -388,7 +312,7 @@ enum ListenWait {
 fn wait_ready(proc: &mut WorkerProc, ports: &[u16]) -> ListenWait {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
-        let log = log_text(proc);
+        let log = proc.log();
         if matches!(proc.child.try_wait(), Ok(Some(_))) {
             return ListenWait::Exited;
         }
@@ -417,9 +341,9 @@ struct RenderedProc {
 fn spawn_rendered(bin: &Path, dir: &Path) -> RenderedProc {
     let mut last_log = String::new();
     for _ in 0..5 {
-        let (cfg, prod_port, tail_port) = render_write(dir);
-        let mut proc = spawn(bin, &cfg, dir);
-        match wait_ready(&mut proc, &[prod_port, tail_port]) {
+        let (cfg, prod_port, tail_port, listen_ports) = render_write(dir);
+        let mut proc = spawn_workerd(bin, &cfg, dir, &["--experimental".to_string()]);
+        match wait_ready(&mut proc, &listen_ports) {
             ListenWait::Ready => {
                 return RenderedProc {
                     proc,
@@ -427,10 +351,10 @@ fn spawn_rendered(bin: &Path, dir: &Path) -> RenderedProc {
                     tail_port,
                 };
             }
-            ListenWait::Exited => last_log = log_text(&proc),
+            ListenWait::Exited => last_log = proc.log(),
             ListenWait::TimedOut => panic!(
                 "workerd did not report every listener within 60s\n-- workerd log --\n{}",
-                log_text(&proc)
+                proc.log()
             ),
         }
     }
@@ -463,7 +387,7 @@ fn real_workerd_delivers_tail_events_to_the_declared_consumer() {
         (status, body.as_str()),
         (200, "producer-ok"),
         "producer ingress\n-- workerd log --\n{}",
-        log_text(&proc)
+        proc.log()
     );
 
     // Tail delivery is asynchronous and best-effort: poll briefly.
@@ -475,7 +399,7 @@ fn real_workerd_delivers_tail_events_to_the_declared_consumer() {
             st,
             200,
             "consumer /events status: {body}\n-- workerd log --\n{}",
-            log_text(&proc)
+            proc.log()
         );
         batches = serde_json::from_str(&body).unwrap_or_default();
         if !batches.is_empty() {
@@ -486,7 +410,7 @@ fn real_workerd_delivers_tail_events_to_the_declared_consumer() {
     assert!(
         !batches.is_empty(),
         "tail consumer received no TailEvent\n-- workerd log --\n{}",
-        log_text(&proc)
+        proc.log()
     );
 
     let ev = &batches[0];
