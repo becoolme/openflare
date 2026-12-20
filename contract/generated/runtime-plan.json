@@ -2,6 +2,89 @@
   "schemaVersion": 1,
   "definitions": [
     {
+      "file": "runtime-ack-mtls-certificates-capability.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.ack.mtlsCertificates",
+      "version": 1,
+      "owner": "mtls-certificates",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "cases": [
+        {
+          "id": "true",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": true
+          },
+          "accept": true,
+          "value": true,
+          "emits": true
+        },
+        {
+          "id": "false",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "absent",
+          "input": {
+            "cron": false,
+            "assets": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "null",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": null
+          },
+          "accept": false
+        },
+        {
+          "id": "string",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": "true"
+          },
+          "accept": false
+        },
+        {
+          "id": "number",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": 1
+          },
+          "accept": false
+        },
+        {
+          "id": "array",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "mtlsCertificates": []
+          },
+          "accept": false
+        }
+      ]
+    },
+    {
       "file": "runtime-ack-queue-retention-capability.v1.json",
       "schemaVersion": 1,
       "id": "runtime.ack.queueMessageRetention",
@@ -5165,6 +5248,144 @@
       "status": "supported"
     },
     {
+      "id": "runtime.ack.mtlsCertificates.absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": []
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": null
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": 1
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": "true"
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.mtlsCertificates.true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "mtlsCertificates": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "mtls-certificates",
+      "status": "supported"
+    },
+    {
       "id": "runtime.ack.queueMessageRetention.absent",
       "input": {
         "cron": false,
@@ -6776,5 +6997,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "e74ad93dd75a1d49caa9fd88e86ad43f5f9a096ae0451a853cda54e76cf61d3e"
+  "planDigest": "6f91f2c037f6c14ae5f7d8431f85245d5655eac2331ac356cc574417b852e9f7"
 }
