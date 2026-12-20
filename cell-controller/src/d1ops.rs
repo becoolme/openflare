@@ -1354,23 +1354,26 @@ pub fn normalize_execute_body(body: serde_json::Value) -> serde_json::Value {
 fn execute_payload(payload: &serde_json::Value) -> Result<(String, Option<String>), String> {
     match payload {
         serde_json::Value::Object(map) => {
-            let mut map = map.clone();
-            let session = match map.remove("session") {
-                None => None,
-                Some(serde_json::Value::String(session)) => Some(session),
-                Some(_) => return Err("execute session must be a string".into()),
+            let Some(session_value) = map.get("session") else {
+                // No constraint: serialize the borrowed statement exactly as
+                // before — no payload clone on the existing no-session path.
+                return Ok((serde_json::json!([payload]).to_string(), None));
             };
-            if let Some(session) = &session {
-                let valid = !session.is_empty()
-                    && session.len() <= 512
-                    && session.bytes().all(|b| b.is_ascii_graphic());
-                if !valid {
-                    return Err("execute session must be 1-512 visible ASCII characters".into());
-                }
+            let session = match session_value {
+                serde_json::Value::String(session) => session.clone(),
+                _ => return Err("execute session must be a string".into()),
+            };
+            let valid = !session.is_empty()
+                && session.len() <= 512
+                && session.bytes().all(|b| b.is_ascii_graphic());
+            if !valid {
+                return Err("execute session must be 1-512 visible ASCII characters".into());
             }
+            let mut without_session = map.clone();
+            without_session.remove("session");
             Ok((
-                serde_json::json!([serde_json::Value::Object(map)]).to_string(),
-                session,
+                serde_json::json!([serde_json::Value::Object(without_session)]).to_string(),
+                Some(session),
             ))
         }
         serde_json::Value::Array(_) => Ok((payload.to_string(), None)),

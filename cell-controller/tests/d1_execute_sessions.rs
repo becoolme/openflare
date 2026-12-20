@@ -185,6 +185,26 @@ async fn execute_without_session_sends_the_same_request_as_before() {
     server.abort();
 }
 
+#[tokio::test]
+async fn execute_array_payload_is_byte_for_byte_unchanged() {
+    let (base, requests, server) = recording_execute_server(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let exec = exec_at(&base, &dir, 2);
+    let payload = serde_json::json!([
+        {"sql": "select 1", "params": []},
+        {"sql": "select 2", "params": []}
+    ]);
+    let ack = exec
+        .execute(&op(1, D1OpKind::Execute, &"a".repeat(26), payload.clone()))
+        .await;
+    assert_eq!(ack.status, "DONE", "{:?}", ack.error);
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].session, None);
+    assert_eq!(requests[0].body_text, payload.to_string());
+    server.abort();
+}
+
 #[derive(Clone)]
 struct CellOpsPlaneState {
     op_row: serde_json::Value,
