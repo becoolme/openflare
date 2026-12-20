@@ -45,7 +45,7 @@ const MTLS_CHAIN_MAX: usize = 64 * 1024;
 const MTLS_KEY_MAX: usize = 32 * 1024;
 /// Bounded cache of constructed TLS clients, keyed by tenant, certificate
 /// identity, key-material digest, and egress posture. On overflow the map is
-/// reset; construction cost is one TLS config build per cert generation.
+/// reset; construction cost is one TLS config build per cache entry.
 const MTLS_CLIENT_CACHE_MAX: usize = 256;
 /// Tenant header count ceiling relayed upstream (matches the facade cap).
 pub const MTLS_MAX_HEADER_COUNT: usize = 128;
@@ -341,7 +341,7 @@ impl MtlsBackend {
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         if cache.len() >= MTLS_CLIENT_CACHE_MAX {
             // Bounded reset — a tenant fleet cannot grow the map without
-            // bound; rebuild cost is one TLS config per generation.
+            // bound; rebuild cost is one TLS config per cache entry.
             cache.clear();
         }
         let entry = CachedClient { client, validity };
