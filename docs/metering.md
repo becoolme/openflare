@@ -32,6 +32,10 @@ the field only when the worker has the matching series in the scrape; a series
 present at zero is a measured zero and serializes as `0`, while a worker with
 no series omits the field entirely. Omitting a field never means zero.
 
+Rollout order matters: a control plane whose batch schema predates these
+fields rejects the whole batch as unknown input, so the plane must accept
+`cpuMs` and `coldStarts` before cells that report them roll out.
+
 ## Durable Object metering
 
 The platform wrapper inside each tenant worker keeps per-class
