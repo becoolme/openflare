@@ -673,7 +673,10 @@ async fn run_async(
     )
     .with_forwarded_proto(config.ingress.forwarded_policy())
     // MIG-9: typed upstream client-IP trust — same rebuild chain.
-    .with_client_ip(config.ingress.client_ip_policy())
+    .with_client_ip_and_identity_proxies(
+        config.ingress.client_ip_policy(),
+        config.ingress.identity_proxies.clone(),
+    )
     // [geoip]: local MMDB fills `request.cf` geo/ASN fields the
     // verified upstream chain did not provide.
     .with_geoip(geoip.clone());

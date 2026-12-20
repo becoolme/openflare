@@ -1,0 +1,82 @@
+//! Capability bits that can change while the controller runs.
+//!
+//! Most bits are fixed at startup. These are refreshed: the container
+//! restore bit comes from the co-located runner, and the edge security v2 bit
+//! comes from the hosts. Capabilities only ride desired-state ACKs, so a
+//! changed bit also makes the current revision eligible for the existing
+//! exact-report re-ACK. Otherwise an idle cell would leave the control plane
+//! with a stale bit.
+
+use super::{CellController, ControllerState};
+use crate::ack::AckCapabilities;
+use crate::assign::PodAssignment;
+use crate::pod::{filter_probe_failures_for_assignment, PodError, PodProbeResult};
+use chrono::{DateTime, Utc};
+
+impl CellController {
+    /// Restore support is proven by the co-located runner marker, which can
+    /// appear after this controller starts. The reconcile loop refreshes this
+    /// one bit instead of freezing a false negative into every later ACK.
+    pub fn set_container_volume_restore_capability(&mut self, enabled: bool) {
+        if self.deps.capabilities.container_volume_restore == enabled {
+            return;
+        }
+        self.deps.capabilities.container_volume_restore = enabled;
+        re_ack(&mut self.state.lock().unwrap_or_else(|e| e.into_inner()));
+    }
+
+    /// Probe one pod and remember whether it enforces edge security v2. A
+    /// failed probe proves nothing, so the pod keeps its last answer.
+    pub(super) async fn probe_pod(
+        &self,
+        pod_id: &str,
+        assignment: Option<&PodAssignment>,
+    ) -> Result<PodProbeResult, PodError> {
+        let result = self.deps.channel.probe(pod_id).await?;
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .edge_security_v2_pods
+            .insert(pod_id.to_string(), result.edge_security_v2);
+        Ok(filter_probe_failures_for_assignment(result, assignment))
+    }
+
+    /// Capabilities for the next ACK. Records the derived bit it carries.
+    pub(super) fn ack_capabilities(&self) -> AckCapabilities {
+        let pods = self.deps.channel.pods();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let edge_security_v2 = edge_security_v2(&mut state, &pods);
+        state.edge_security_v2_acked = edge_security_v2;
+        AckCapabilities {
+            edge_security_v2,
+            ..self.deps.capabilities.clone()
+        }
+    }
+
+    /// Re-ACK the current revision when the hosts' answers no longer match
+    /// the bit in the last ACK.
+    pub(super) fn refresh_edge_security_v2(&self, pods: &[String]) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if edge_security_v2(&mut state, pods) != state.edge_security_v2_acked {
+            re_ack(&mut state);
+        }
+    }
+}
+
+/// The cell supports v2 policy only when every live pod says so. An older
+/// host rejects a snapshot that contains v2 fields, so a pod that has never
+/// answered counts as unsupported. Excluded pods are not in `pods`.
+fn edge_security_v2(state: &mut ControllerState, pods: &[String]) -> bool {
+    let known = &mut state.edge_security_v2_pods;
+    known.retain(|id, _| pods.contains(id));
+    !pods.is_empty() && pods.iter().all(|id| known.get(id) == Some(&true))
+}
+
+fn re_ack(state: &mut ControllerState) {
+    if let Some(applied) = &mut state.applied {
+        if applied.ack_delivered && !applied.ack_terminal && applied.pending_report.is_some() {
+            applied.ack_delivered = false;
+            applied.next_ack_after = DateTime::<Utc>::MIN_UTC;
+        }
+    }
+}

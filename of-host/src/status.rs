@@ -54,6 +54,15 @@ pub struct TenantFailure {
     pub detail: Option<String>,
 }
 
+/// Features this host build enforces. The controller claims one for the cell
+/// only when every host reports it; older hosts omit the object.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PodCapabilities {
+    /// Edge security policies with the v2 fields.
+    pub edge_security_v2: bool,
+}
+
 /// `/readyz` payload — the controller's probe contract
 /// (`PodReadyz` in cell-controller/file_channel.rs).
 #[derive(Clone, Debug, Serialize)]
@@ -73,6 +82,8 @@ pub struct PodReadyz {
     pub payload_digest: Option<String>,
     /// Per-worker readiness detail.
     pub workers: Vec<WorkerStatus>,
+    /// Features this host enforces.
+    pub capabilities: PodCapabilities,
     /// MIG-1: tenant-level failures observed while applying the loaded
     /// revision. Optional — old hosts simply omit it; the controller
     /// must not treat its absence as pod failure.
@@ -390,6 +401,9 @@ pub fn readyz_view(status: &HostStatus, registry: &Arc<TenantRegistry>) -> PodRe
         },
         reason: whitelist(blocked),
         workers,
+        capabilities: PodCapabilities {
+            edge_security_v2: true,
+        },
     }
 }
 

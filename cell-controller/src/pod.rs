@@ -86,6 +86,9 @@ pub struct PodProbeResult {
     /// `loaded_revision` — empty on old hosts (absence is not pod-level
     /// evidence either way).
     pub tenant_failures: Vec<TenantFailure>,
+    /// The host enforces edge security v2 policy fields. False on hosts that
+    /// do not report it.
+    pub edge_security_v2: bool,
 }
 
 /// Reasons a pod may report that are INFORMATIONAL (ready=true, e.g.
@@ -181,6 +184,8 @@ pub struct MemoryPodChannel {
     /// pod -> typed reason the scripted probe reports (e.g. the
     /// informational `hibernated`). Absent ⇒ `None`.
     probe_reason: Mutex<BTreeMap<String, String>>,
+    /// Pods whose probe reports edge security v2 support.
+    edge_security_v2: Mutex<BTreeSet<String>>,
 }
 
 #[derive(Debug)]
@@ -241,6 +246,19 @@ impl MemoryPodChannel {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(pod_id.to_string(), failures);
+    }
+
+    /// Script whether a pod's probe reports edge security v2 support.
+    pub fn set_edge_security_v2(&self, pod_id: &str, supported: bool) {
+        let mut pods = self
+            .edge_security_v2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if supported {
+            pods.insert(pod_id.to_string());
+        } else {
+            pods.remove(pod_id);
+        }
     }
 
     /// Script the `reason` a pod's probe reports (e.g. `hibernated`,
@@ -389,6 +407,11 @@ impl PodChannel for MemoryPodChannel {
                 .get(pod_id)
                 .cloned(),
             tenant_failures,
+            edge_security_v2: self
+                .edge_security_v2
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(pod_id),
         })
     }
 }
@@ -440,6 +463,7 @@ mod tests {
             loaded_digest: Some("digest".into()),
             reason: None,
             tenant_failures: failures,
+            edge_security_v2: false,
         }
     }
 

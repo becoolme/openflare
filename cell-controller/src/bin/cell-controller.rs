@@ -438,6 +438,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Standalone containers run only where the operator configured
         // the runner delivery dir (`[standalone]`).
         edge_security: true,
+        // Derived from the hosts by the controller.
+        edge_security_v2: false,
         standalone_containers: config.standalone.is_some(),
         container_stopped_state: config.standalone.is_some(),
         container_tcp_ports: config.standalone.is_some(),

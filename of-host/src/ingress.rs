@@ -163,6 +163,8 @@ pub enum ForwardedProto {
     TrustedHeader { trusted: Vec<of_config::Cidr> },
 }
 
+mod security;
+
 impl ForwardedProto {
     /// Whether `peer` may supply the trusted `x-forwarded-*` values.
     fn peer_is_trusted(&self, peer: &std::net::IpAddr) -> bool {
@@ -752,6 +754,7 @@ pub struct IngressState {
     /// MIG-7: trusted-source policy for the forwarded scheme.
     forwarded_proto: ForwardedProto,
     /// MIG-9: typed upstream client-IP trust (`cf-connecting-ip`).
+    identity_proxies: Vec<std::net::IpAddr>,
     client_ip: ClientIpPolicy,
     /// Local GeoIP database for `request.cf` geo/ASN fields —
     /// `None` disables lookups (config `geoip.enabled = false`).
@@ -837,6 +840,7 @@ impl IngressState {
             forwarded_proto: ForwardedProto::FixedHttp,
             // MIG-9 fail closed: `none` until config proves a trusted
             // source — `cf-connecting-ip` is never forged for clients.
+            identity_proxies: vec![],
             client_ip: ClientIpPolicy::None,
             geoip: None,
             ws_idle_timeout: WS_DEFAULT_IDLE_TIMEOUT,
@@ -959,6 +963,7 @@ impl IngressState {
             switch_hold_max_reqs: max_reqs,
             switch_hold_max_bytes: max_bytes,
             forwarded_proto: self.forwarded_proto.clone(),
+            identity_proxies: self.identity_proxies.clone(),
             client_ip: self.client_ip.clone(),
             geoip: self.geoip.clone(),
             ws_idle_timeout: self.ws_idle_timeout,
@@ -1000,6 +1005,7 @@ impl IngressState {
             switch_hold_max_reqs: self.switch_hold_max_reqs,
             switch_hold_max_bytes: self.switch_hold_max_bytes,
             forwarded_proto: policy,
+            identity_proxies: self.identity_proxies.clone(),
             client_ip: self.client_ip.clone(),
             geoip: self.geoip.clone(),
             ws_idle_timeout: self.ws_idle_timeout,
@@ -1031,6 +1037,14 @@ impl IngressState {
     /// `[ingress.clientIp]` config (rebuild pattern, same as
     /// [`Self::with_forwarded_proto`]).
     pub fn with_client_ip(self: &Arc<Self>, policy: ClientIpPolicy) -> Arc<Self> {
+        self.with_client_ip_and_identity_proxies(policy, self.identity_proxies.clone())
+    }
+
+    pub fn with_client_ip_and_identity_proxies(
+        self: &Arc<Self>,
+        policy: ClientIpPolicy,
+        identity_proxies: Vec<std::net::IpAddr>,
+    ) -> Arc<Self> {
         Arc::new(IngressState {
             routes: ArcSwap::new(self.routes.load_full()),
             registry: self.registry.clone(),
@@ -1041,6 +1055,7 @@ impl IngressState {
             switch_hold_max_reqs: self.switch_hold_max_reqs,
             switch_hold_max_bytes: self.switch_hold_max_bytes,
             forwarded_proto: self.forwarded_proto.clone(),
+            identity_proxies,
             client_ip: policy,
             geoip: self.geoip.clone(),
             ws_idle_timeout: self.ws_idle_timeout,
@@ -1083,6 +1098,7 @@ impl IngressState {
             switch_hold_max_reqs: self.switch_hold_max_reqs,
             switch_hold_max_bytes: self.switch_hold_max_bytes,
             forwarded_proto: self.forwarded_proto.clone(),
+            identity_proxies: self.identity_proxies.clone(),
             client_ip: self.client_ip.clone(),
             geoip: geo,
             ws_idle_timeout: self.ws_idle_timeout,
@@ -1131,6 +1147,7 @@ impl IngressState {
             switch_hold_max_reqs: self.switch_hold_max_reqs,
             switch_hold_max_bytes: self.switch_hold_max_bytes,
             forwarded_proto: self.forwarded_proto.clone(),
+            identity_proxies: self.identity_proxies.clone(),
             client_ip: self.client_ip.clone(),
             geoip: self.geoip.clone(),
             ws_idle_timeout: at_least(idle_timeout),
@@ -2021,27 +2038,8 @@ async fn proxy_inner(
         None => None,
     };
 
-    if let Some(policy) = routes.security_for(target) {
-        let ip = geoip_lookup_ip(&state.client_ip, &peer.ip(), req.headers());
-        let record = ip.and_then(|ip| state.geoip.as_ref()?.lookup(ip));
-        let mut cf = cf_metadata(&state.client_ip, &peer.ip(), req.headers());
-        if let Some(r) = &record {
-            cf.merge_geo(r);
-        }
-        let visitor =
-            crate::edge_security::Visitor::new(ip, cf.country.as_deref(), cf.asn, &host, &req);
-        if let Some(status) = state.traffic.security.check(policy, target, visitor) {
-            return Ok((
-                if status == 429 {
-                    StatusCode::TOO_MANY_REQUESTS
-                } else {
-                    StatusCode::FORBIDDEN
-                },
-                [("cache-control", "no-store")],
-            )
-                .into_response());
-        }
-        req.extensions_mut().insert(ResolvedGeo(record));
+    if let Some(response) = security::enforce(&state, &routes, target, peer, &host, &mut req) {
+        return Ok(response);
     }
     let target = match target {
         crate::route::RouteTarget::Worker(w) => w.route_for_request(),
