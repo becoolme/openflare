@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 fn run_helper(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_of-container-exec-helper"))
@@ -8,6 +9,28 @@ fn run_helper(args: &[&str]) -> std::process::Output {
         .stdin(Stdio::null())
         .output()
         .unwrap()
+}
+
+fn run_helper_with_timeout(args: &[&str], timeout: Duration) -> std::process::Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_of-container-exec-helper"))
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if started.elapsed() >= timeout {
+            child.kill().unwrap();
+            let output = child.wait_with_output().unwrap();
+            panic!("helper did not finish within {timeout:?}: {output:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -18,6 +41,26 @@ fn read_file_returns_exact_bounded_bytes() {
     let output = run_helper(&["readFile", file.to_str().unwrap(), "16"]);
     assert!(output.status.success(), "{output:?}");
     assert_eq!(output.stdout, b"abc\0def\n");
+}
+
+#[test]
+fn fifo_read_file_is_rejected_without_blocking() {
+    use std::ffi::CString;
+
+    let root = tempfile::tempdir().unwrap();
+    let fifo = root.path().join("fifo");
+    let path = CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+    // SAFETY: `path` is a valid NUL-terminated path for the call's duration.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+    let output = run_helper_with_timeout(
+        &["readFile", fifo.to_str().unwrap(), "16"],
+        Duration::from_secs(5),
+    );
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "FIFO bytes escaped");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not a regular file"), "{stderr}");
 }
 
 #[test]

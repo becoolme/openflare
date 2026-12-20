@@ -6,10 +6,10 @@
 //! Renaming the requested path or replacing one of its components after the
 //! open cannot substitute another filesystem object.
 
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, Read as _, Write as _};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -153,6 +153,12 @@ fn metadata_at(path: &Path) -> Result<Metadata, io::Error> {
 }
 
 fn write_file(mut file: File, cap: u64) -> Result<(), io::Error> {
+    if !file.metadata()?.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
     let mut limited = (&mut file).take(cap);
     let mut stdout = io::stdout().lock();
     io::copy(&mut limited, &mut stdout)?;
@@ -242,7 +248,16 @@ fn run() -> Result<ExitCode, ExitCode> {
         return Err(fail(EXIT_UNTRUSTED, "invalid output cap"));
     };
 
-    let file = match File::open(path) {
+    // O_NONBLOCK keeps a FIFO or device open from waiting for a writer or
+    // device event before the opened object's type can be checked. O_NOCTTY
+    // keeps a terminal device from becoming this process's controlling
+    // terminal. Neither flag changes reads from the regular files readFile
+    // accepts below.
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
         Ok(file) => file,
         Err(error) => return Err(fail(EXIT_COMMAND, &format!("open {path}: {error}"))),
     };
