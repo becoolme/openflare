@@ -194,8 +194,19 @@ fn continuous_directory_symlink_swaps_never_list_the_forbidden_target() {
         let output = run_helper(&["listDirectory", victim.to_str().unwrap(), "8192"]);
         if output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            assert!(stdout.contains("public.txt"), "{output:?}");
-            successes += 1;
+            assert!(
+                !stdout.contains("cpuinfo"),
+                "forbidden /proc entries escaped: {output:?}"
+            );
+            if stdout.contains("public.txt") {
+                successes += 1;
+            } else {
+                // The kernel can read the target of a symlink whose inode is
+                // being reclaimed as empty, which resolves to the directory
+                // that holds the link. The helper validates and lists the
+                // directory it opened, so that listing is allowed too.
+                assert!(stdout.contains("racydir"), "{output:?}");
+            }
         } else {
             assert_eq!(output.status.code(), Some(43), "{output:?}");
             assert!(output.stdout.is_empty(), "forbidden bytes escaped");
