@@ -128,6 +128,15 @@ entries are unfenced and rotation is a plain file edit picked up by hot
 reload. Standalone deploys pin `certificateRevision` to `1`, so an entry
 that does carry `revision` must use `1`.
 
+## Cell capability
+
+Desired-state ACKs report `capabilities.mtlsCertificates` only from cell
+generations that understand both the signed `mtlsCertificate` binding shape
+and the tenant `mtls` render-inputs credential payload. A cell that omits the
+bit or reports false must not receive a worker using this binding; the control
+plane refuses publication with `OF_CELL_CAPABILITY_MISSING` instead of letting
+an older cell reject the whole snapshot as an unknown binding type.
+
 ## Known differences from Cloudflare
 
 - The binding is a fetch relay, not an in-isolate TLS identity: the

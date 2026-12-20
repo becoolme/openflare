@@ -629,6 +629,7 @@ fn desired_ack_fixture() {
             container_exec: false,
             container_stopped_state: false,
             container_stopped_volume_archive: false,
+            mtls_certificates: true,
             version_traffic_splits: true,
         }),
     };
@@ -897,6 +898,42 @@ fn batched_tail_capability_is_optional_and_has_the_control_plane_wire_name() {
             assert!(wire.get("tail_consumers").is_none());
         }
     }
+}
+
+#[test]
+fn mtls_certificates_capability_is_optional_and_has_the_control_plane_wire_name() {
+    let definition: serde_json::Value = serde_json::from_str(include_str!(
+        "../../contract/definitions/runtime-ack-mtls-certificates-capability.v1.json"
+    ))
+    .unwrap();
+    for case in definition["cases"].as_array().unwrap() {
+        let parsed =
+            serde_json::from_value::<cell_controller::ack::AckCapabilities>(case["input"].clone());
+        assert_eq!(
+            parsed.is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "case {}",
+            case["id"]
+        );
+        if let Ok(caps) = parsed {
+            assert_eq!(caps.mtls_certificates, case["value"].as_bool().unwrap());
+            let wire = serde_json::to_value(caps).unwrap();
+            assert_eq!(
+                wire.get("mtlsCertificates").is_some(),
+                case["emits"].as_bool().unwrap()
+            );
+            assert!(wire.get("mtls_certificates").is_none());
+        }
+    }
+}
+
+#[test]
+fn production_cell_controller_claims_mtls_certificates() {
+    let source = include_str!("../src/bin/cell-controller.rs");
+    assert!(
+        source.contains("mtls_certificates: true,"),
+        "the production capability set must claim mtlsCertificates"
+    );
 }
 
 #[test]
