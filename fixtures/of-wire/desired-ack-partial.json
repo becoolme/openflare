@@ -39,7 +39,8 @@
     "workerLoader": true,
     "workflows": true,
     "workflowsCrossWorker": true,
-    "workflowsOps": true
+    "workflowsOps": true,
+    "workflowsQueueAdmission": true
   },
   "envelopeDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "fenceRevision": 5,
