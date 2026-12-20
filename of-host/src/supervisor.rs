@@ -11808,7 +11808,6 @@ mod tests {
     use super::*;
 
     mod cold_start;
-    mod memory_restart;
     mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
@@ -11820,6 +11819,7 @@ mod tests {
         ));
     }
     use write_executable::write_executable_script;
+    mod memory_restart;
 
     fn tmpdir(tag: &str) -> PathBuf {
         use std::sync::atomic::{AtomicU64, Ordering};
