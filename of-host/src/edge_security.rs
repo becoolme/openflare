@@ -145,9 +145,10 @@ struct TeamBuckets {
 #[derive(Default)]
 struct Buckets {
     map: HashMap<Key, (Instant, f64)>,
-    // Global and per-team bounds. Overflow recycles an idle bucket from the
+    // Global and per-team bounds. Overflow prefers a refilled bucket from the
     // inserting team while it is over its own allocation, and otherwise
-    // recycles an idle bucket from the oldest team at the global bound.
+    // prefers a refilled bucket from the oldest team at the global bound,
+    // falling back to the oldest bucket when none is idle.
     order: HashMap<String, TeamBuckets>,
     teams: VecDeque<String>,
 }
@@ -576,6 +577,39 @@ mod tests {
         assert!(b.map.contains_key(&victim));
         assert!(!b.take(victim.clone(), later));
         assert_eq!(b.map.len(), 10_000);
+    }
+
+    #[test]
+    fn edge_security_eviction_finds_idle_buckets_behind_active_ones() {
+        let mut b = Buckets::default();
+        let start = Instant::now();
+        let later = start + Duration::from_secs(120);
+        let key = |octet: u32, period: u32| -> Key {
+            (
+                "t".into(),
+                "app".into(),
+                "r".into(),
+                Some(IpAddr::V4(octet.into())),
+                false,
+                1,
+                period,
+                1,
+            )
+        };
+        let victim = key(1, 3600);
+        assert!(b.take(victim.clone(), start));
+        for n in 2..10_000 {
+            assert!(b.take(key(n, 3600), start));
+        }
+        let idle = key(10_000, 60);
+        assert!(b.take(idle.clone(), start));
+        assert_eq!(b.map.len(), 10_000);
+        assert!(!b.take(victim.clone(), later));
+        let replacement = key(20_000, 3600);
+        assert!(b.take(replacement.clone(), later));
+        assert!(b.map.contains_key(&victim));
+        assert!(b.map.contains_key(&replacement));
+        assert!(!b.map.contains_key(&idle));
     }
 
     #[test]
