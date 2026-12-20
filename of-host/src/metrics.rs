@@ -533,6 +533,11 @@ fn declare_all(r: &Registry) {
         "Prewarm spawn-to-ready duration per tenant.",
         DURATION_BUCKETS,
     );
+    r.declare_histogram(
+        "of_host_prewarm_compile_seconds",
+        "Prewarm config compile duration per tenant.",
+        DURATION_BUCKETS,
+    );
     r.declare_counter(
         "of_host_prewarm_total",
         "Prewarm episodes by outcome (ok|failed|skipped|expired).",

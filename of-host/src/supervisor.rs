@@ -1352,7 +1352,7 @@ pub struct SpawnFailure {
     /// `launch`, `timeout`, `exited`, `control`, `unexpected_socket`,
     /// `endpoint_mismatch`, `io`, `swap-io`, `swap-preclear`,
     /// `swap-child-exit`, `warm-exited`, `assemble`, `spawn`,
-    /// `ready-timeout`, `config-load`, `unexpected_port`.
+    /// `prewarm-compile`, `ready-timeout`, `config-load`, `unexpected_port`.
     pub reason: &'static str,
     /// T25/L16: bounded sanitized tail of the child's stderr (already
     /// secret-redacted at capture — safe for logs + status surface).
@@ -1472,8 +1472,8 @@ struct PrewarmCtx {
     /// Workers the warm generation launched without a warm generation,
     /// judged before the old generation started draining.
     cold_workers: BTreeSet<String>,
-    /// `<work_dir>/config.live.capnp` — the watched live file.
-    live_config: PathBuf,
+    /// Compiled-config file set for this prewarm episode.
+    files: crate::prewarm::PrewarmFiles,
     /// The attempt's own work dir — `dir_referenced` covers it.
     work_dir: PathBuf,
     /// #409: pid sink for the in-flight spawn task (see
@@ -1493,8 +1493,8 @@ struct PrewarmCtx {
 struct WarmGen {
     /// Spawned process (spec/pid/child/control/endpoints).
     gen: PendingGen,
-    /// `true` = the final config differs (real DO dirs) — the live
-    /// file must be rewritten post-exit and the `--watch` reload
+    /// `true` = the final config differs (real DO dirs) — the compiled
+    /// final artifact is activated post-exit and the `--watch` reload
     /// reopens real storage in-process. `false` = the new spec has no
     /// DO storage; the warm process is already final.
     swap_needed: bool,
@@ -3587,18 +3587,22 @@ impl Actor {
                 }
             }
         }
-        let live_config = attempt.work_dir.join("config.live.capnp");
+        let files = crate::prewarm::PrewarmFiles::new(&attempt.work_dir);
         let cold_workers = crate::cold_start::workers_without_warm_generation(
             self.active.as_ref().map(|g| &g.spec.worker_endpoints),
             &attempt.worker_endpoints,
         );
-        of_securefs::atomic_write(&live_config, variant.as_bytes(), 0o600)
+        of_securefs::atomic_write(&files.live_text, variant.as_bytes(), 0o600)
             .map_err(|e| format!("live config write: {e}"))?;
-        crate::assemble::chown_isolated(&live_config, attempt.isolation)
+        crate::assemble::chown_isolated(&files.live_text, attempt.isolation)
             .map_err(|e| format!("live config chown: {e}"))?;
+        crate::prewarm::write_initial_trigger(&files)
+            .map_err(|e| format!("reload trigger write: {e}"))?;
         let mut spec = attempt.clone();
-        spec.config_path = live_config.clone();
+        spec.config_path = files.live_binary.clone();
         spec.extra_args.push("--watch".to_string());
+        spec.extra_args.push("--binary".to_string());
+        spec.extra_args.push(files.env_file_arg());
         self.seq += 1;
         let seq = self.seq;
         let ev_tx = self.ev_tx.clone();
@@ -3608,20 +3612,50 @@ impl Actor {
         let probe_timeout = self.probe_timeout;
         let kill_grace = self.kill_grace;
         let work_dir = spec.work_dir.clone();
+        let compile_files = files.clone();
+        let compile_final = spec.do_storage.is_some();
+        let compile_binary = spec.binary.clone();
+        let compile_isolation = spec.isolation;
+        let compile_base_env = spec.base_env.clone();
+        let compile_rlimits = spec.limits.rlimits;
+        let compile_tenant = spec.tenant_id.clone();
         let child_pid = Arc::new(AtomicU32::new(0));
         let task_pid = child_pid.clone();
         let task = tokio::spawn(async move {
-            let result = launch_one(
-                seq,
-                Box::new(spec),
-                launcher,
-                probe,
-                ready_timeout,
-                probe_timeout,
-                kill_grace,
-                task_pid,
+            let compile_started = Instant::now();
+            let compiled = crate::prewarm::compile_configs(
+                &compile_binary,
+                &compile_files,
+                compile_final,
+                compile_isolation,
+                &compile_base_env,
+                compile_rlimits,
             )
             .await;
+            crate::metrics::registry().observe(
+                "of_host_prewarm_compile_seconds",
+                &[("tenant", &compile_tenant)],
+                compile_started.elapsed().as_secs_f64(),
+            );
+            let result = match compiled {
+                Ok(()) => {
+                    launch_one(
+                        seq,
+                        Box::new(spec),
+                        launcher,
+                        probe,
+                        ready_timeout,
+                        probe_timeout,
+                        kill_grace,
+                        task_pid,
+                    )
+                    .await
+                }
+                Err(error) => Err(SpawnFailure {
+                    reason: "prewarm-compile",
+                    detail: Some(error),
+                }),
+            };
             let _ = ev_tx.send(Ev::PrewarmDone { seq, result }).await;
         });
         self.prewarm = Some(PrewarmCtx {
@@ -3631,7 +3665,7 @@ impl Actor {
             task: Some(task),
             warm: None,
             cold_workers,
-            live_config,
+            files,
             work_dir,
             child_pid,
             started_at: Instant::now(),
@@ -4137,7 +4171,20 @@ impl Actor {
         let _ = std::fs::remove_dir_all(dir.join("prewarm-disks"));
         let _ = std::fs::remove_dir_all(dir.join("preflight-disks"));
         let _ = std::fs::remove_file(dir.join("config.live.capnp"));
+        let _ = std::fs::remove_file(dir.join(crate::prewarm::LIVE_BINARY_FILE));
+        let _ = std::fs::remove_file(dir.join(crate::prewarm::FINAL_BINARY_FILE));
+        let _ = std::fs::remove_file(dir.join(crate::prewarm::RELOAD_TRIGGER_FILE));
         let _ = std::fs::remove_file(dir.join("config.preflight.capnp"));
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with(".config.live.bin.compile-")
+                    || name.starts_with(".config.final.bin.compile-")
+                {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        }
         if let Ok(entries) = std::fs::read_dir(dir.join("sock")) {
             for e in entries.flatten() {
                 if e.file_name().to_str().is_some_and(|n| n.ends_with(".sock")) {
@@ -7390,7 +7437,6 @@ impl Actor {
             self.attempted_once = true;
             if let Some(warm) = ctx.warm {
                 let work_dir = warm.gen.spec.work_dir.clone();
-                let isolation = warm.gen.spec.isolation;
                 let desired_digest = self
                     .desired_spec
                     .as_ref()
@@ -7403,8 +7449,7 @@ impl Actor {
                 let probe_timeout = self.probe_timeout;
                 let kill_grace = self.kill_grace;
                 let tenant = self.tenant_id.clone();
-                let live_config = ctx.live_config.clone();
-                let final_config = ctx.attempt.config_path.clone();
+                let files = ctx.files.clone();
                 let swap_needed = warm.swap_needed;
                 // M2-r2: the pre-reload waitUntil bound — same cap the
                 // do-switch drain applies to the OLD generation.
@@ -7453,14 +7498,12 @@ impl Actor {
                 let task = tokio::spawn(async move {
                     let result = swap_finalize(
                         warm,
-                        live_config,
-                        final_config,
+                        files,
                         early_slots,
                         ready_timeout,
                         probe_timeout,
                         kill_grace,
                         wu_grace,
-                        isolation,
                         tenant,
                     )
                     .await;
@@ -10068,24 +10111,22 @@ async fn launch_one(
     })
 }
 
-/// MIG-13: finish a prewarmed generation — rewrite the watched live
-/// config to the final bytes, wait for the `of-switch` marker
-/// listen event (the reload's applied signal), then re-probe every
-/// endpoint before handing the generation to install. Fail-closed:
+/// MIG-13: finish a prewarmed generation — install the precompiled
+/// final config, trigger the watched reload, wait for the `of-switch`
+/// marker listen event (the reload's applied signal), then re-probe
+/// every endpoint before handing the generation to install. Fail-closed:
 /// a reload that never applies (crash, control EOF, deadline) is a
 /// launch failure — the gate releases held requests into
 /// `NoServing`, the retry path respawns, and the warm process dies
 /// on its own kill guard.
 async fn swap_finalize(
     warm: WarmGen,
-    live_config: PathBuf,
-    final_config: PathBuf,
+    files: crate::prewarm::PrewarmFiles,
     early_slots: Vec<Arc<EndpointSlot>>,
     ready_timeout: Duration,
     probe_timeout: Duration,
     kill_grace: Duration,
     wu_grace: Duration,
-    isolation: Option<crate::spec::TenantIsolation>,
     tenant: String,
 ) -> Result<PendingGen, SpawnFailure> {
     use tokio::io::AsyncReadExt;
@@ -10177,7 +10218,7 @@ async fn swap_finalize(
             );
         }
     }
-    let final_text = match std::fs::read_to_string(&final_config) {
+    let final_text = match std::fs::read_to_string(&files.final_text) {
         Ok(t) => t,
         Err(e) => {
             // L1-r2: EVERY swap early-return terminates the warm
@@ -10194,7 +10235,7 @@ async fn swap_finalize(
     // socket the final config declares while the twin's socket FILES
     // still exist → EADDRINUSE → kj fatal → the marker never comes
     // (e2e24). Clear exactly the declared paths inside this
-    // generation's own sock dir BEFORE the watched write; a refusal
+    // generation's own sock dir BEFORE activation; a refusal
     // fails the swap closed — never unlink anything unproven.
     let sock_dir = gen.spec.work_dir.join("sock");
     if let Err(e) = clear_declared_sockets(&final_text, &sock_dir) {
@@ -10204,18 +10245,12 @@ async fn swap_finalize(
             detail: Some(format!("{e}")),
         });
     }
-    // H1-r2: the secret-bearing live config lands via the shared
-    // atomic writer — tmp-in-same-dir + rename (0600, dir fsync), the
-    // same materialization the assembled configs get — then re-chown
-    // to the tenant uid so the isolated child can re-read it.
-    if let Err(e) =
-        of_securefs::atomic_write(&live_config, final_text.as_bytes(), 0o600).and_then(|()| {
-            crate::assemble::chown_isolated(&live_config, isolation).map_err(|e2| match e2 {
-                crate::assemble::AssembleError::Io(io) => io,
-                other => std::io::Error::new(std::io::ErrorKind::Other, format!("{other}")),
-            })
-        })
-    {
+    // The final config was compiled while the old generation still
+    // served. Activating it is only an atomic rename plus the tiny
+    // trigger rewrite — the reload still re-initializes workers, but
+    // the exec'd image no longer spends the serialized switch parsing
+    // a large text config or re-reading every embedded module file.
+    if let Err(e) = crate::prewarm::activate_compiled_config(&files) {
         let _ = terminate_child(&mut gen.child.inner, gen.pid, kill_grace).await;
         return Err(SpawnFailure {
             reason: "swap-io",
@@ -10327,7 +10362,7 @@ async fn swap_finalize(
 }
 
 /// MIG-13-r5: unlink every unix socket path the final config will
-/// re-bind at reload — BEFORE the watched live-config rewrite.
+/// re-bind at reload — BEFORE the compiled config is activated.
 ///
 /// `workerd serve --watch` reloads by `execve()` of the same
 /// binary+argv (workerd.c++ `CliMain::reloadFromConfigChange`,
@@ -18606,7 +18641,7 @@ mod tests {
             task: None,
             warm,
             cold_workers: Default::default(),
-            live_config: dir.join("config.live.capnp"),
+            files: crate::prewarm::PrewarmFiles::new(dir),
             work_dir: dir.to_path_buf(),
             child_pid: Arc::new(AtomicU32::new(0)),
             started_at: Instant::now(),
@@ -18644,7 +18679,7 @@ mod tests {
         }
     }
 
-    /// H1: `start_prewarm` materializes the watched live config via
+    /// H1: `start_prewarm` materializes the twin compiler input via
     /// the shared atomic writer — 0600 (the twin can carry
     /// secret-bearing text), tmp-in-dir + rename — strips the marker,
     /// and repoints every disk path at owned scratch dirs (chowned to
@@ -18668,10 +18703,7 @@ mod tests {
         std::fs::write(&config_path, text).unwrap();
         let mut spec = test_spec(&dir);
         spec.config_path = config_path;
-        spec.isolation = Some(crate::spec::TenantIsolation {
-            uid: 4242,
-            gid: 4242,
-        });
+        spec.binary = crate::prewarm::recording_compile_workerd(&dir);
         spec.do_storage = Some(crate::spec::DoStorageSpec {
             tenant_dir: dir.join("do"),
             worker_classes: Default::default(),
@@ -18700,9 +18732,7 @@ mod tests {
             "prewarm judges cold workers before the old generation drains"
         );
         assert!(ctx.task.is_some(), "spawn task dispatched");
-        if let Some(t) = ctx.task {
-            t.abort();
-        }
+        drop(ctx.task);
         let live = dir.join("config.live.capnp");
         let meta = std::fs::metadata(&live).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -18714,6 +18744,21 @@ mod tests {
         assert!(twin.contains(&scratch.join("disk-0").to_string_lossy().to_string()));
         assert!(!twin.contains("/real/do"), "no live path leaked: {twin}");
         assert!(!std::path::Path::new("/real/do").exists());
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), actor.ev_rx.recv())
+            .await
+            .expect("prewarm launch verdict timed out")
+            .expect("event channel open");
+        assert!(matches!(ev, Ev::PrewarmDone { .. }), "prewarm verdict");
+        let argv = std::fs::read_to_string(dir.join("serve-argv")).unwrap();
+        let files = crate::prewarm::PrewarmFiles::new(&dir);
+        let serve = format!("serve\n{}", files.live_binary.display());
+        assert!(argv.contains(&serve), "{argv}");
+        assert!(argv.contains("--watch"), "{argv}");
+        assert!(argv.contains("--binary"), "{argv}");
+        assert!(argv.contains(&files.env_file_arg()), "{argv}");
+        assert!(files.live_binary.metadata().unwrap().len() > 0);
+        assert!(files.final_binary.metadata().unwrap().len() > 0);
     }
 
     /// H0: a DO spec whose render carries no `of-switch` marker
@@ -18925,16 +18970,13 @@ mod tests {
     }
 
     /// M2+H1+L1: the swap drains pending waitUntil work only up to
-    /// the do-switch bound (counting the cut), rewrites the live
-    /// config via the atomic writer (0600), waits the marker, and
+    /// the do-switch bound (counting the cut), activates the compiled
+    /// final artifact (0600), waits the marker, and
     /// re-probes before handing back a LIVE process.
     #[tokio::test]
     async fn swap_finalize_drains_then_swaps() {
         let dir = tmpdir("swap-final");
-        let live_config = dir.join("config.live.capnp");
-        std::fs::write(&live_config, "TWIN").unwrap();
-        let final_config = dir.join("config.capnp");
-        std::fs::write(&final_config, "FINAL").unwrap();
+        let files = crate::prewarm::compiled_swap_files_for_test(&dir, "FINAL");
         // Probe endpoint that always reports pending work — the drain
         // must bound at wu_grace and count the truncation. TCP stub:
         // the sandbox forbids unix binds and the probe path is
@@ -18955,22 +18997,23 @@ mod tests {
         });
         let gen = swap_finalize(
             warm,
-            live_config.clone(),
-            final_config,
+            files.clone(),
             vec![],
             Duration::from_secs(5),
             Duration::from_millis(80),
             Duration::from_millis(120),
             Duration::from_millis(150),
-            None,
             "t".into(),
         )
         .await
         .expect("swap completes");
-        assert_eq!(std::fs::read_to_string(&live_config).unwrap(), "FINAL");
+        assert_eq!(
+            std::fs::read_to_string(&files.live_binary).unwrap(),
+            "FINAL"
+        );
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(
-            std::fs::metadata(&live_config)
+            std::fs::metadata(&files.live_binary)
                 .unwrap()
                 .permissions()
                 .mode()
@@ -18994,14 +19037,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let res = swap_finalize(
             warm,
-            dir.join("live.capnp"),
-            dir.join("config.capnp"),
+            crate::prewarm::PrewarmFiles::new(&dir),
             vec![],
             Duration::from_secs(1),
             Duration::from_millis(60),
             Duration::from_millis(100),
             Duration::from_millis(50),
-            None,
             "t".into(),
         )
         .await;
@@ -19483,8 +19524,7 @@ mod tests {
     #[tokio::test]
     async fn abort_pending_kills_in_flight_swap_and_retires_dir() {
         let dir = tmpdir("abort-swap");
-        std::fs::write(dir.join("config.live.capnp"), "TWIN").unwrap();
-        std::fs::write(dir.join("config.capnp"), "FINAL").unwrap();
+        let files = crate::prewarm::compiled_swap_files_for_test(&dir, "FINAL");
         let mut actor = test_actor(SupervisorDeps::default());
         actor.runtime.test_set_state(TenantState::Ready);
         // Hold the marker peer open — the swap task parks on the
@@ -19494,18 +19534,16 @@ mod tests {
         let mut warm = fake_warm_gen(&dir, true).await;
         warm.gen.control = b;
         let warm_pid = warm.gen.pid;
-        let task_dir = dir.clone();
+        let task_files = files.clone();
         let task = tokio::spawn(async move {
             let _ = swap_finalize(
                 warm,
-                task_dir.join("config.live.capnp"),
-                task_dir.join("config.capnp"),
+                task_files,
                 vec![],
                 Duration::from_secs(60),
                 Duration::from_millis(50),
                 Duration::from_secs(5),
                 Duration::from_millis(50),
-                None,
                 "t".into(),
             )
             .await;
@@ -19903,7 +19941,7 @@ mod tests {
     /// pre-clear closed (remove_stale_socket's type check) — and a
     /// PARTIAL pass leaves already-cleared paths unlinked while the
     /// offending entry survives; the caller aborts the swap before
-    /// the watched write.
+    /// activation.
     #[test]
     fn swap_preclear_non_socket_fails_closed_partial() {
         let dir = tmpdir("preclear-nonsock");
@@ -19984,18 +20022,12 @@ mod tests {
         let dir = tmpdir("swap-child-exit");
         let sock_dir = dir.join("sock");
         std::fs::create_dir_all(&sock_dir).unwrap();
-        let live_config = dir.join("config.live.capnp");
-        std::fs::write(&live_config, "TWIN").unwrap();
-        let final_config = dir.join("config.capnp");
-        std::fs::write(
-            &final_config,
-            format!(
-                "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n    (name = \"of-switch\", address = \"unix:{}\", http = (), service = \"of-wu-probe\"),\n  ],\n",
-                sock_dir.join("w0.sock").display(),
-                sock_dir.join("of-sw.sock").display()
-            ),
-        )
-        .unwrap();
+        let final_text = format!(
+            "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n    (name = \"of-switch\", address = \"unix:{}\", http = (), service = \"of-wu-probe\"),\n  ],\n",
+            sock_dir.join("w0.sock").display(),
+            sock_dir.join("of-sw.sock").display()
+        );
+        let files = crate::prewarm::compiled_swap_files_for_test(&dir, &final_text);
         // A short-lived child stands in for the execve'd image that
         // fatals on reload — it exits ~200 ms into the marker wait.
         let (keep, b) = tokio::net::UnixStream::pair().unwrap();
@@ -20025,14 +20057,12 @@ mod tests {
         let t0 = Instant::now();
         let res = swap_finalize(
             warm,
-            live_config.clone(),
-            final_config,
+            files.clone(),
             vec![],
             Duration::from_secs(60),
             Duration::from_millis(50),
             Duration::from_millis(200),
             Duration::ZERO,
-            None,
             "t".into(),
         )
         .await;
@@ -20043,19 +20073,25 @@ mod tests {
             "must not drain ready_timeout on a dead child: {:?}",
             t0.elapsed()
         );
-        // The watched write DID land — the failure is the reload's
-        // child death, not the pre-clear or the write.
+        // The compiled final artifact DID land — the failure is the
+        // reload's child death, not the pre-clear or the activation.
         assert!(
-            std::fs::read_to_string(&live_config)
+            std::fs::read_to_string(&files.live_binary)
                 .unwrap()
                 .contains("of-switch"),
-            "final bytes were written before the marker wait"
+            "final artifact was installed before the marker wait"
+        );
+        assert!(
+            std::fs::read_to_string(&files.reload_trigger)
+                .unwrap()
+                .contains("generation 1"),
+            "reload trigger fired before the marker wait"
         );
         drop(keep);
     }
 
-    /// r5: a pre-clear refusal aborts the swap BEFORE the watched
-    /// live config is rewritten — the twin bytes survive and the warm
+    /// r5: a pre-clear refusal aborts the swap BEFORE the compiled
+    /// final is activated — the twin bytes survive and the warm
     /// child is terminated (never a reload against an unclearable
     /// bind).
     #[tokio::test]
@@ -20067,38 +20103,30 @@ mod tests {
         // pre-clear refuses rather than unlink it.
         let planted = sock_dir.join("w0.sock");
         std::fs::write(&planted, b"not a socket").unwrap();
-        let live_config = dir.join("config.live.capnp");
-        std::fs::write(&live_config, "TWIN").unwrap();
-        let final_config = dir.join("config.capnp");
-        std::fs::write(
-            &final_config,
-            format!(
-                "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n  ],\n",
-                planted.display()
-            ),
-        )
-        .unwrap();
+        let final_text = format!(
+            "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n  ],\n",
+            planted.display()
+        );
+        let files = crate::prewarm::compiled_swap_files_for_test(&dir, &final_text);
         let warm = fake_warm_gen(&dir, true).await;
         let warm_pid = warm.gen.pid;
         let res = swap_finalize(
             warm,
-            live_config.clone(),
-            final_config,
+            files.clone(),
             vec![],
             Duration::from_secs(5),
             Duration::from_millis(50),
             Duration::from_millis(200),
             Duration::ZERO,
-            None,
             "t".into(),
         )
         .await;
         let err = res.err().expect("unclearable bind must fail the swap");
         assert_eq!(err.reason, "swap-preclear", "{err:?}");
         assert_eq!(
-            std::fs::read_to_string(&live_config).unwrap(),
+            std::fs::read_to_string(&files.live_binary).unwrap(),
             "TWIN",
-            "watched config never rewritten on a refused pre-clear"
+            "compiled config never activated on a refused pre-clear"
         );
         assert!(planted.exists(), "planted file survives");
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -20117,16 +20145,12 @@ mod tests {
         let dir = tmpdir("swapkill-early");
         let sock_dir = dir.join("sock");
         std::fs::create_dir_all(&sock_dir).unwrap();
-        std::fs::write(dir.join("config.live.capnp"), "TWIN").unwrap();
-        std::fs::write(
-            dir.join("config.capnp"),
-            format!(
-                "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n    (name = \"of-switch\", address = \"unix:{}\", http = (), service = \"of-wu-probe\"),\n  ],\n",
-                sock_dir.join("w0.sock").display(),
-                sock_dir.join("of-sw.sock").display()
-            ),
-        )
-        .unwrap();
+        let final_text = format!(
+            "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n    (name = \"of-switch\", address = \"unix:{}\", http = (), service = \"of-wu-probe\"),\n  ],\n",
+            sock_dir.join("w0.sock").display(),
+            sock_dir.join("of-sw.sock").display()
+        );
+        let _files = crate::prewarm::compiled_swap_files_for_test(&dir, &final_text);
         let mut actor = test_actor(SupervisorDeps::default());
         actor.tenant_id = "t-swapkill".into();
         actor.runtime.test_set_state(TenantState::Ready);

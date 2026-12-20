@@ -87,6 +87,7 @@ pub mod metrics;
 pub mod monitor;
 pub mod network_ingress;
 pub mod placement_self_check;
+pub mod prewarm;
 pub mod queue_dispatch;
 pub mod ready;
 pub mod render_inputs;
