@@ -313,6 +313,77 @@ fn valid_deny_name(name: &str) -> bool {
         })
 }
 
+/// Parse one IPv4 part with the WHATWG URL number grammar: decimal by
+/// default, hexadecimal after `0x`/`0X`, octal after a leading `0`.
+/// Values are capped at `2^32`; every use below only needs to tell
+/// in-range values from out-of-range ones.
+fn whatwg_ipv4_number(part: &str) -> Option<u64> {
+    if part.is_empty() {
+        return None;
+    }
+    const TOO_LARGE: u64 = u32::MAX as u64 + 1;
+    let bytes = part.as_bytes();
+    let (radix, digits) =
+        if bytes.len() >= 2 && bytes[0] == b'0' && bytes[1].eq_ignore_ascii_case(&b'x') {
+            (16, &bytes[2..])
+        } else if bytes.len() >= 2 && bytes[0] == b'0' {
+            (8, &bytes[1..])
+        } else {
+            (10, bytes)
+        };
+    if digits.is_empty() {
+        return Some(0);
+    }
+    let mut value = 0u64;
+    for byte in digits.iter().copied() {
+        let digit = match byte {
+            b'0'..=b'9' => u64::from(byte - b'0'),
+            b'a'..=b'f' => u64::from(byte - b'a') + 10,
+            b'A'..=b'F' => u64::from(byte - b'A') + 10,
+            _ => return None,
+        };
+        if digit >= radix {
+            return None;
+        }
+        value = (value * radix + digit).min(TOO_LARGE);
+    }
+    Some(value)
+}
+
+/// WHATWG URL IPv4 parser. Unlike [`std::net::Ipv4Addr`]'s strict
+/// dotted-quad parser, this accepts the integer, hexadecimal, octal and
+/// short forms a URL host can carry, and rejects forms the URL parser
+/// would reject. Keeping this mirror here matters because the egress
+/// worker canonicalizes policy hosts through `new URL()` before its own
+/// authoritative checks.
+fn parse_whatwg_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    let mut parts: Vec<&str> = host.split('.').collect();
+    if parts.len() > 1 && parts.last() == Some(&"") {
+        parts.pop();
+    }
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut numbers = Vec::with_capacity(parts.len());
+    for part in parts {
+        numbers.push(whatwg_ipv4_number(part)?);
+    }
+    if numbers[..numbers.len() - 1].iter().any(|n| *n > 255) {
+        return None;
+    }
+    // The final part fills every remaining octet, so its range depends
+    // on the number of parts: 256^(5 - part-count).
+    let last_limit = 1u64 << (8 * (5 - numbers.len()));
+    if numbers[numbers.len() - 1] >= last_limit {
+        return None;
+    }
+    let mut addr = numbers[numbers.len() - 1];
+    for (counter, n) in numbers[..numbers.len() - 1].iter().enumerate() {
+        addr += n << (8 * (3 - counter));
+    }
+    Some(std::net::Ipv4Addr::from(addr as u32))
+}
+
 /// MIG-14: is `host` an IP literal an internal exception may never
 /// target? Internal exceptions exist to reach private/CGNAT/ULA space
 /// (in-cluster gateways) — but this-net, loopback, link-local,
@@ -333,8 +404,12 @@ fn never_internal_lit(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(text);
-    let Ok(addr) = bare.parse::<IpAddr>() else {
-        return false;
+    let addr = match bare.parse::<IpAddr>() {
+        Ok(addr) => addr,
+        Err(_) => match parse_whatwg_ipv4(bare) {
+            Some(v4) => IpAddr::V4(v4),
+            None => return false,
+        },
     };
     match addr {
         IpAddr::V4(a) => v4_bad(&a),
@@ -522,6 +597,87 @@ mod tests {
             "64:ff9b::8.8.8.8",
         ] {
             assert_eq!(code(ip), None, "{ip}");
+        }
+    }
+
+    #[test]
+    fn whatwg_ipv4_parser_accepts_legacy_numeric_spellings() {
+        for (text, want) in [
+            ("2130706433", [127, 0, 0, 1]),
+            ("0x7f000001", [127, 0, 0, 1]),
+            ("0X7F000001", [127, 0, 0, 1]),
+            ("0177.0.0.1", [127, 0, 0, 1]),
+            ("127.1", [127, 0, 0, 1]),
+            ("127.0.1", [127, 0, 0, 1]),
+            ("0x7f.1", [127, 0, 0, 1]),
+            ("0xa9.0xfe.0.1", [169, 254, 0, 1]),
+            ("167772161", [10, 0, 0, 1]),
+            ("0", [0, 0, 0, 0]),
+            ("0x", [0, 0, 0, 0]),
+            ("001.2.3.4", [1, 2, 3, 4]),
+        ] {
+            assert_eq!(
+                parse_whatwg_ipv4(text),
+                Some(std::net::Ipv4Addr::from(want)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn whatwg_ipv4_parser_rejects_out_of_range_and_nonnumeric_hosts() {
+        for text in [
+            "example.com",
+            "1x",
+            "09",
+            "0xg",
+            "1.2.3.4.5",
+            "4294967296",
+            "0xa9fe.0.1",
+            "1.2.3.256",
+            "999999999999999999999999999999999999999999",
+        ] {
+            assert_eq!(parse_whatwg_ipv4(text), None, "{text}");
+        }
+    }
+
+    #[test]
+    fn never_internal_lit_classifies_legacy_numeric_ipv4_spellings() {
+        for host in [
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1",
+            "0x7f.1",
+            "2130706433.",
+            "2851995649", // 169.254.0.1 as one integer
+            "0",          // 0.0.0.0
+        ] {
+            assert!(never_internal_lit(host), "{host}");
+        }
+        // Public and private/reserved addresses keep their existing
+        // meaning: private space is the internal exception's purpose.
+        for host in [
+            "134744072", // 8.8.8.8 as one integer
+            "167772161", // 10.0.0.1 as one integer
+            "example.com",
+        ] {
+            assert!(!never_internal_lit(host), "{host}");
+        }
+    }
+
+    #[test]
+    fn internal_tcp_allow_rejects_legacy_spellings_of_never_internal_ipv4() {
+        for host in ["2130706433", "0x7f000001", "0177.0.0.1"] {
+            let policy = EgressPolicy {
+                internal_tcp_allow: vec![EgressAllowEntry {
+                    host: host.into(),
+                    port: 5432,
+                }],
+                ..Default::default()
+            };
+            assert!(policy.validate().is_err(), "{host}");
+            assert!(policy.to_policy_json().is_err(), "{host}");
         }
     }
 
