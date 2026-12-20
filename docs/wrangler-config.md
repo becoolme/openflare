@@ -74,12 +74,13 @@ above. A lower-precedence file next to it is not read or evaluated.
   tests and local examples. `of` does not embed `@cloudflare/config`
   itself, so a project missing that dependency fails with
   `OF_CONFIG_LOADER_FAILED`.
-- `of` binaries embed the exact `scripts/load-cloudflare-config.mjs` they
-  were built from and materialize it to a private, content-addressed cache
-  file at run time. A fresh single-file install and `of upgrade` therefore
-  need neither a source checkout nor a separately installed companion
-  script, and an upgrade cannot reuse an older loader by accident.
-  `OF_CF_CONFIG_LOADER` remains as an explicit development override.
+- For the default Node evaluation mode, `of` binaries embed the exact
+  `scripts/load-cloudflare-config.mjs` they were built from and materialize
+  it to a private, content-addressed cache file at run time. A fresh
+  single-file install and `of upgrade` therefore need neither a source
+  checkout nor a separately installed companion script, and an upgrade
+  cannot reuse an older loader by accident. `OF_CF_CONFIG_LOADER` remains
+  as an explicit development override.
 
 ### `--env` is the eval `mode`
 
@@ -512,10 +513,10 @@ whitelist is `CARRIED` in `wrangler_config_to_worker_toml`
 
 ## Changelog
 
-- 2026-12-19: the `cloudflare.config.ts` / `.js` helper is embedded in
-  `of`, content-addressed by exact bytes, and resolves `@cloudflare/config`
-  upward from the project config. Fresh installs and upgrades no longer
-  depend on a checkout or companion script.
+- 2026-12-19: the default Node helper for `cloudflare.config.ts` / `.js`
+  is embedded in `of`, content-addressed by exact bytes, and resolves
+  `@cloudflare/config` upward from the project config. Fresh installs and
+  upgrades no longer depend on a checkout or companion script in that mode.
 - 2026-12-17: split migration classification into CLI build effects,
   normalized runtime settings, accepted-but-unapplied hints, and
   unsupported fields. Documented that `[build] command` can execute

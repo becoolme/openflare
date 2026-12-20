@@ -153,7 +153,7 @@ async function main() {
   } catch (error) {
     emitError(
       "OF_CONFIG_LOADER_FAILED",
-      `@cloudflare/config is not resolvable from ${absolute} -- install it in the project (${error?.code ?? error?.message ?? "import failed"})`,
+      `@cloudflare/config is not resolvable from ${absolute} -- install it in the project or one of its parent directories (${error?.code ?? error?.message ?? "import failed"})`,
     );
     process.exit(3);
   }
