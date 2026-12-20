@@ -114,10 +114,10 @@ try {
 
 // ── helpers ────────────────────────────────────────────────────────────
 
-function run(script, args, { env = {}, timeoutMs = 60_000 } = {}) {
+function run(script, args, { env = {}, timeoutMs = 60_000, nodeArgs = [] } = {}) {
   return new Promise((ok) => {
     const started = process.hrtime.bigint();
-    const child = spawn(process.execPath, [script, ...args], {
+    const child = spawn(process.execPath, [...nodeArgs, script, ...args], {
       cwd: REPO,
       stdio: ["ignore", "pipe", "pipe"],
       env: (() => {
@@ -179,7 +179,10 @@ function runWorker(configPath, extra = [], options = {}) {
 }
 
 function runNode(configPath, extra = [], options = {}) {
-  return run(NODE_HELPER, [configPath, ...extra], options);
+  return run(NODE_HELPER, [configPath, ...extra], {
+    ...options,
+    nodeArgs: ["--experimental-import-meta-resolve"],
+  });
 }
 
 function parseStdout(result) {
