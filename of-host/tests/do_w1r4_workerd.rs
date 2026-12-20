@@ -411,6 +411,48 @@ fn deps(store: Arc<dyn ObjectStore>, plc: Arc<ManifestDoPlacement>, tmp: &Path) 
     d
 }
 
+/// Copies the last applied generation dir into a fresh one, as the real
+/// assembler renders every launch after a tenant's first into its own
+/// dir. A prewarm needs one: it never reuses a dir it was given.
+#[derive(Default)]
+struct CopyAssembler(std::sync::Mutex<Option<(of_host::spec::TenantLaunchSpec, u32)>>);
+
+impl of_host::supervisor::TenantAssembler for CopyAssembler {
+    fn assemble(
+        &self,
+        _tenant: &TenantDesired,
+        _revision: u64,
+        _generation: u64,
+    ) -> Result<of_host::spec::TenantLaunchSpec, of_host::assemble::AssembleError> {
+        let mut last = self.0.lock().unwrap();
+        let (spec, n) = last.as_mut().expect("a spec was applied");
+        *n += 1;
+        let mut fresh = spec.clone();
+        let name = spec.work_dir.file_name().unwrap().to_str().unwrap();
+        fresh.work_dir = spec.work_dir.with_file_name(format!("{name}-a{n}"));
+        copy_dir(&spec.work_dir, &fresh.work_dir);
+        fresh.config_path = fresh.work_dir.join("config.capnp");
+        Ok(fresh)
+    }
+
+    fn params_fingerprint(&self) -> Result<String, of_host::assemble::AssembleError> {
+        Ok("copy".to_string())
+    }
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    mkdir700(to);
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dst = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir(&entry.path(), &dst);
+        } else {
+            std::fs::copy(entry.path(), &dst).unwrap();
+        }
+    }
+}
+
 fn holder(tag: &str, store: Arc<dyn ObjectStore>) -> Arc<ManifestDoPlacement> {
     Arc::new(ManifestDoPlacement::new(
         store,
@@ -1141,6 +1183,34 @@ fn scans_skipped() -> u64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires OF_WORKERD_BIN"]
 async fn repeated_switches_under_writes_keep_databases_sound() {
+    switch_soak(false).await;
+}
+
+/// The same under `doStandbySwitch` (#1311): every round must hand the
+/// storage to a process that was already running.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires an OF_WORKERD_BIN with --do-standby"]
+async fn repeated_standby_switches_under_writes_keep_databases_sound() {
+    switch_soak(true).await;
+}
+
+/// Standby activations so far in this process: how many, and the seconds
+/// they took together.
+fn activations() -> (u64, f64) {
+    let text = of_host::metrics::registry().render();
+    let get = |suffix: &str| {
+        text.lines()
+            .find(|l| {
+                l.starts_with(&format!("of_host_do_switch_stage_seconds_{suffix}{{"))
+                    && l.contains("stage=\"swap\"")
+            })
+            .and_then(|l| l.rsplit(' ').next())
+            .map_or(0.0, |v| v.parse::<f64>().unwrap())
+    };
+    (get("count") as u64, get("sum"))
+}
+
+async fn switch_soak(standby: bool) {
     // Raise for a longer soak.
     let rounds: u64 = std::env::var("OF_SWITCH_SOAK_ROUNDS")
         .map_or(6, |v| v.parse().expect("OF_SWITCH_SOAK_ROUNDS"));
@@ -1150,11 +1220,19 @@ async fn repeated_switches_under_writes_keep_databases_sound() {
     let store: Arc<dyn ObjectStore> = Arc::new(MemoryStore::new());
     let r1 = render_wf_spec(&fx, 1, WF_MODULE_WRITER, "2026-09-08");
     let plc = holder("soak", store.clone());
+    let assembler = Arc::new(CopyAssembler::default());
+    let mut soak_deps = deps(store.clone(), plc.clone(), &fx.dir.path().join("snap-tmp"));
+    if standby {
+        soak_deps.assembler = Some(assembler.clone());
+    }
     let h = of_host::supervisor::spawn_supervisor(
         TenantRuntime::new("t1"),
         r1.spec,
-        deps(store.clone(), plc.clone(), &fx.dir.path().join("snap-tmp")),
-        test_params(),
+        soak_deps,
+        of_host::supervisor::SupervisorParams {
+            do_standby: standby,
+            ..test_params()
+        },
     );
     let rt = h.runtime();
     wait_state(&rt, TenantState::Ready, Duration::from_secs(20)).await;
@@ -1190,12 +1268,21 @@ async fn repeated_switches_under_writes_keep_databases_sound() {
         .expect("snapshot")
     };
     let skipped_before = scans_skipped();
+    let activated_before = activations();
 
     for round in 1..=rounds {
         snapshot(round);
         // Write past the snapshot, then switch mid-write.
         tokio::time::sleep(Duration::from_millis(700)).await;
-        let next = render_wf_spec(&fx, round + 1, WF_MODULE_WRITER, "2026-09-08").spec;
+        let mut next = render_wf_spec(&fx, round + 1, WF_MODULE_WRITER, "2026-09-08").spec;
+        if standby {
+            // What a prewarm re-assembles from.
+            next.relaunch = Some(of_host::spec::RelaunchCtx {
+                tenant: tenant("t1", vec![]),
+                revision: round + 1,
+            });
+            *assembler.0.lock().unwrap() = Some((next.clone(), 0));
+        }
         let digest = next.config_digest.clone();
         h.send(SupervisorCmd::Apply(Box::new(next))).await;
         let t0 = std::time::Instant::now();
@@ -1227,6 +1314,15 @@ async fn repeated_switches_under_writes_keep_databases_sound() {
     let skips = scans_skipped() - skipped_before;
     eprintln!("{skips} of {rounds} switches skipped the scan");
     assert!(skips > 0, "no switch took the path under test");
+    if standby {
+        let (count, seconds) = activations();
+        let count = count - activated_before.0;
+        eprintln!(
+            "{count} activations, {:.3} s on average",
+            (seconds - activated_before.1) / count.max(1) as f64
+        );
+        assert_eq!(count, rounds, "a round did not use the standby process");
+    }
 
     let t0 = std::time::Instant::now();
     for id in &ids {
