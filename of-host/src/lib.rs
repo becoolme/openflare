@@ -63,6 +63,7 @@ pub mod do_alarm;
 pub mod do_migration;
 pub mod do_placement;
 pub mod do_placement_store;
+pub mod do_pre_deploy;
 pub mod do_purge;
 pub mod do_snapshot;
 mod do_snapshot_check;

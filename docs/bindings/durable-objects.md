@@ -230,10 +230,113 @@ Sizing guidance:
 - Set `switchHoldMs = 0` only if clients retry `503` themselves and you prefer
   fast failure over latency.
 
+## Pre-deploy snapshots and rollback
+
+Before a deploy that changes the version of a worker with Durable Object
+classes opens the serialized switch, `of-host` snapshots each class the new
+version keeps while the old generation is still serving. The snapshot runs
+outside the switch hold, so held requests do not wait longer for it. A restart
+with an unchanged worker version takes no pre-deploy snapshot.
+
+- **Damage check.** The snapshot passes the same pre-commit database check as
+  periodic snapshots (quick check + integrity check) before it is committed.
+- **Pins and retention.** Pre-deploy snapshots are pinned on the class's
+  placement record so normal post-commit cleanup keeps them, and are recorded
+  with the version that was being replaced. Pins survive host restarts and
+  lease changes. Defaults: the last 3 deploys per class, each for 24 hours.
+  Bounded pins, expired pins, and the usual two-snapshot rotation are cleaned
+  up by later commits; a class purge removes the whole class prefix, pins
+  included.
+- **Rapid deploys.** If a verified snapshot of the class was committed within
+  the reuse window (default 60 seconds), that snapshot is pinned again
+  instead of copying the class a second time.
+- **Time limit and strict mode.** The step has a time limit (default 60
+  seconds). By default, a failure or timeout logs a warning, bumps
+  `of_host_do_pre_deploy_snapshots_total{outcome="failed"|"timeout"}`, and
+  continues the deploy. With `preDeployStrict = true` the deploy is stopped
+  and the old generation keeps serving (with the usual bounded retry).
+  `of_host_do_pre_deploy_snapshot_seconds` measures the added deploy time per
+  class.
+- **Cost.** Each pre-deploy snapshot is a full copy of the class's SQLite files
+  in the object store while its pin is active, in addition to the two newest
+  snapshots. With the defaults, up to 3 extra copies per class for 24 hours;
+  size disk scratch space and object storage for that (for example, a 1 GB
+  class can hold up to about 3 GB of pinned pre-deploy copies plus its normal
+  snapshot retention). The staging copy on local disk is removed after every
+  attempt.
+- **Limits.** The old generation keeps writing between the snapshot and the
+  switch, so those writes are in the live database but not in the pre-deploy
+  snapshot. Restoring a pre-deploy snapshot also discards every write made
+  after the deploy. Rolling a worker back to an older version does not restore
+  data automatically; use the explicit restore operation below.
+
+### Restoring a pre-deploy snapshot
+
+The host exposes two authenticated operations on the loopback control listener
+(same trust model as `/v1/do/migrate`):
+
+`POST /v1/do/pre-deploy-snapshots` lists a class's active pinned pre-deploy
+snapshots:
+
+```json
+{
+  "tenantId": "team",
+  "workerId": "team:worker",
+  "uniqueKey": "<64-hex class uniqueKey>"
+}
+```
+
+Each returned snapshot includes `epoch`, `seq`, `manifest`, `files`, `bytes`,
+`snapshotAtMs`, `pinnedAtMs`, `expiresAtMs`, `replacedVersion`, `version`, and
+`writesLostMs` (how much write time would be lost right now).
+
+`POST /v1/do/pre-deploy-restore` restores one chosen snapshot:
+
+```json
+{
+  "tenantId": "team",
+  "workerId": "team:worker",
+  "uniqueKey": "<64-hex class uniqueKey>",
+  "epoch": 1,
+  "seq": 1234567890,
+  "confirm": true
+}
+```
+
+Without `confirm: true` the call returns `400` with `confirmationRequired` and
+the `writesLostMs` estimate instead of changing anything. With confirmation it
+fences the class's placement lease, stops the writer (the whole tenant process
+stops, as with migrate freeze), replaces the class directory with the chosen
+snapshot under the fence, and keeps the replaced directory as a rotated
+`.replaced-bak.<epoch>-<ms>` backup generation (same backup rotation as other
+restores). The restored directory contains only the snapshot files; the old
+directory's `-wal`/`-shm` sidecars stay in the backup and the restored baseline
+is detached from the replaced data's uploaded WAL chain, so that chain is never
+replayed into the restored state. The restore then releases the fence and
+re-acquires the next placement epoch so the class can relaunch from the
+restored files. The response reports `writesLostMs`, `fencedEpoch`,
+`resumedEpoch`, `backupKept`, and the restored manifest.
+
+Settings live in `[doSnapshots]` of `of-host.toml`:
+
+| Key | Default | Range | Meaning |
+| --- | --- | --- | --- |
+| `preDeployTimeoutMs` | `60000` | `1`-`600000` | Time limit for the pre-deploy snapshot step in ms. |
+| `preDeployStrict` | `false` | boolean | Stop the deploy and keep the old generation serving on failure/timeout instead of continuing. |
+| `preDeployKeep` | `3` | `1`-`32` | Number of pre-deploy deploys pinned per class. |
+| `preDeployRetentionMs` | `86400000` (24h) | `1000`-`2592000000` | Pin lifetime per pre-deploy snapshot. |
+| `preDeployReuseMs` | `60000` | `0`-`3600000` | Reuse a committed snapshot younger than this instead of copying; `0` disables reuse. |
+
+The pre-deploy snapshots are per class, and the step's timeout covers the
+whole step across the classes of one deploy; classes not reached are reported
+as timed out. CLI and console support for listing and restoring are out of
+scope for this host change.
+
 ## Snapshot, WAL and writer lineage
 
-Only the two newest snapshots of a class are kept, so the host checks each
-copy before it commits it. A damaged database is never committed: the earlier
+Normally only the two newest snapshots of a class are kept (plus active
+pre-deploy pins, see above), so the host checks each copy before it commits
+it. A damaged database is never committed: the earlier
 snapshots stay, the host logs `do snapshot NOT committed: the local database
 is damaged` and counts `of_host_do_snapshot_damaged_total`. The class keeps
 serving, but its backup stops advancing until the database is repaired or
@@ -373,6 +476,14 @@ commits live on that disk alone.
 
 ## Changelog
 
+- 2026-12-20: Added pre-deploy Durable Object snapshots pinned for rollback
+  (last 3 deploys, 24 hours each, rapid-deploy reuse window, time limit,
+  optional strict mode) and authenticated host admin list/restore operations
+  with explicit write-loss confirmation, fenced stop, backup generation and
+  WAL-chain detachment. New config: `[doSnapshots] preDeployTimeoutMs`,
+  `preDeployStrict`, `preDeployKeep`, `preDeployRetentionMs`,
+  `preDeployReuseMs`. No behavior change for deploys without DO classes or
+  unchanged-version restarts.
 - 2026-12-19: A held request now waits for the whole serialized DO switch
   (up to the new `ingress.switchHoldMaxMs`, default 30000) instead of
   timing out at `switchHoldMs` while placement or swap stages finish; each

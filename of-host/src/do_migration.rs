@@ -351,7 +351,7 @@ impl Migrator {
     /// Never masks the original migration error: rollback failures
     /// are logged (the reservation expiry remains the backstop) and
     /// the caller still receives the original failure.
-    fn rollback_after_failed_migration(
+    pub(crate) fn rollback_after_failed_migration(
         &self,
         scope: &PlacementScope,
         epoch: u64,
@@ -681,6 +681,14 @@ pub mod admin {
             .route("/v1/do/snapshot", post(snapshot_now))
             .route("/v1/do/failover-fence", post(failover_fence))
             .route("/v1/do/accept-baseline", post(accept_baseline))
+            .route(
+                "/v1/do/pre-deploy-snapshots",
+                post(crate::do_pre_deploy::admin_list_pre_deploy),
+            )
+            .route(
+                "/v1/do/pre-deploy-restore",
+                post(crate::do_pre_deploy::admin_restore_pre_deploy),
+            )
             .with_state(state)
     }
 

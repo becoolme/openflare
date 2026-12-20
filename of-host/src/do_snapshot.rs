@@ -29,7 +29,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 mod local_check;
+mod pre_deploy;
 use local_check::{sha256_hex, sqlite_health, SqliteHealth};
+pub use pre_deploy::{restore_snapshot_forced, upload_snapshot_pre_deploy};
 
 #[derive(Debug)]
 pub enum DoSnapOp {

@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 mod memory;
+mod pre_deploy;
 
 /// Tunables for the supervisor actor.
 #[derive(Clone, Debug)]
@@ -1895,6 +1896,11 @@ enum Ev {
         seq: u64,
         result: Result<PendingGen, SpawnFailure>,
     },
+    /// Issue #1307: pre-deploy snapshots finished off-actor.
+    PreDeploySnapDone {
+        seq: u64,
+        results: Vec<crate::do_pre_deploy::PreDeployClassResult>,
+    },
     /// Scale-to-zero: the pre-commit aggregate waitUntil probe of the
     /// serving generation landed off-actor. `seq` binds it to the
     /// current `HibAttempt` — a stale result is dropped. #464:
@@ -2072,6 +2078,17 @@ pub struct DoSnapCtx {
     /// delay doubles per attempt, capped at `departing_retry_cap_ms`.
     pub departing_retry_base_ms: u64,
     pub departing_retry_cap_ms: u64,
+    /// Issue #1307: time limit for the pre-deploy snapshot step (ms).
+    pub pre_deploy_timeout_ms: u64,
+    /// Issue #1307: stop the deploy and keep the old generation serving
+    /// when a pre-deploy snapshot fails or times out.
+    pub pre_deploy_strict: bool,
+    /// Issue #1307: per-class pre-deploy snapshot pins kept.
+    pub pre_deploy_keep: usize,
+    /// Issue #1307: lifetime of each pre-deploy pin (ms).
+    pub pre_deploy_retention_ms: u64,
+    /// Issue #1307: reuse a committed snapshot younger than this (ms).
+    pub pre_deploy_reuse_ms: u64,
     /// WAL1: continuous WAL replication — `None` (feature off or no
     /// object store) leaves the snapshot-only path byte-identical.
     pub wal: Option<Arc<crate::do_wal::DoWalReplicator>>,
@@ -2165,6 +2182,9 @@ pub fn spawn_supervisor(
         do_switch_exit_at: None,
         preflight_ok_digest: None,
         preflight: None,
+        pre_deploy: None,
+        pre_deploy_seq: 0,
+        pre_deploy_done: None,
         prewarm: None,
         prewarm_ttl: params.prewarm_ttl,
         prewarm_burned: false,
@@ -2400,6 +2420,10 @@ struct Actor {
     /// the actor still services cmds/evs; `abort_pending` flips
     /// `ctx.cancel` → the check group-kills and reaps the child.
     preflight: Option<PreflightCtx>,
+    /// Issue #1307: pre-deploy snapshot step before the serialized switch.
+    pre_deploy: Option<pre_deploy::PreDeployCtx>,
+    pre_deploy_seq: u64,
+    pre_deploy_done: Option<pre_deploy::PreDeployDoneKey>,
     /// MIG-13: the serialized-switch prewarm — a spawned-but-
     /// uninstalled generation warming on scratch DO dirs while the
     /// old generation still serves (see `start_prewarm`).
@@ -2629,6 +2653,7 @@ impl Drop for Actor {
         if let Some(ctx) = &self.preflight {
             ctx.cancel.store(true, Ordering::SeqCst);
         }
+        self.cancel_pre_deploy();
         if let Some(p) = &self.pending {
             p.task.abort();
         }
@@ -3323,6 +3348,7 @@ impl Actor {
             tracing::warn!(tenant = %self.tenant_id, "ignoring apply while draining/stopped");
             return;
         }
+        self.cancel_stale_pre_deploy(&spec.config_digest);
         // A new generation must be re-scanned before DO sleep is allowed.
         self.runtime.clear_alarm_gate();
         let digest = spec.config_digest.clone();
@@ -3462,6 +3488,7 @@ impl Actor {
                 elapsed_ms,
             } => self.on_preflight_done(seq, result, elapsed_ms),
             Ev::PrewarmDone { seq, result } => self.on_prewarm_done(seq, result),
+            Ev::PreDeploySnapDone { seq, results } => self.on_pre_deploy_snap_done(seq, results),
             Ev::HibProbeResult {
                 gen,
                 seq,
@@ -4672,6 +4699,7 @@ impl Actor {
             self.retry_at = Some(now);
         }
         self.service_do_leases(now);
+        self.service_pre_deploy();
         self.service_do_snapshots();
         self.service_do_wal();
         self.service_departing_snapshots();
@@ -6088,6 +6116,9 @@ impl Actor {
                 consider(t);
             }
         }
+        if let Some(t) = self.pre_deploy_wake() {
+            consider(t);
+        }
         if let Some(t) = self.retry_at {
             consider(t);
         }
@@ -6215,6 +6246,7 @@ impl Actor {
         if let Some(ctx) = self.preflight.take() {
             ctx.cancel.store(true, Ordering::SeqCst);
         }
+        self.cancel_pre_deploy();
         if let Some(pending) = self.pending.take() {
             pending.task.abort();
             // #409: `abort()` only SCHEDULES cancellation — the
@@ -6827,6 +6859,17 @@ impl Actor {
     /// install — during it, routing is empty (requests see the same
     /// not-ready surface as a crashed tenant).
     fn launch_after_preflight(
+        &mut self,
+        desired: Box<TenantLaunchSpec>,
+        full_desired: &TenantLaunchSpec,
+    ) {
+        if self.pre_deploy_gate(&desired, full_desired) {
+            return;
+        }
+        self.launch_after_predeploy(desired, full_desired);
+    }
+
+    fn launch_after_predeploy(
         &mut self,
         mut desired: Box<TenantLaunchSpec>,
         full_desired: &TenantLaunchSpec,
@@ -7989,6 +8032,9 @@ impl Actor {
         let Some(snap) = self.deps.do_snap.clone() else {
             return;
         };
+        if self.pre_deploy.is_some() {
+            return;
+        }
         self.warn_stuck_do_snap_flight();
         let now_ms = wall_now_ms();
         let Some(active) = &mut self.active else {
@@ -8283,6 +8329,7 @@ impl Actor {
             return;
         };
         self.finish_do_snap(&snap, &flight.class_key, result, flight.started_at);
+        self.service_pre_deploy();
     }
 
     /// Snapshot-age gauge (min across classes → worst-case
@@ -11844,6 +11891,8 @@ mod tests {
     mod clean_exit_carry;
     mod cold_start;
     mod damaged_snapshot;
+    mod launch_admission_401;
+    mod pre_deploy;
     mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
     use of_objstore::ObjectStore as _;
@@ -12380,6 +12429,9 @@ mod tests {
             preflight_timeout: params.preflight_timeout,
             preflight_ok_digest: None,
             preflight: None,
+            pre_deploy: None,
+            pre_deploy_seq: 0,
+            pre_deploy_done: None,
             prewarm: None,
             prewarm_ttl: params.prewarm_ttl,
             prewarm_burned: false,
@@ -12432,165 +12484,6 @@ mod tests {
                 .map(crate::hibernate::AutoState::new),
             sleep_until: None,
         }
-    }
-
-    /// Issue #401: the crash/initial launch path is bounded
-    /// host-wide — with a cap of 1, the first tenant's attempt holds
-    /// the only slot, the second tenant queues without spawning, and
-    /// releasing the first attempt (launch failure) admits it. The
-    /// abort path frees the slot the same way.
-    #[tokio::test]
-    async fn launch_admission_caps_concurrent_launches_host_wide() {
-        use crate::hibernate::LaunchCoordinator;
-        let coord = LaunchCoordinator::new(1, usize::MAX);
-        let mk = |tag: &str| {
-            let mut actor = test_actor(SupervisorDeps::default());
-            actor.tenant_id = tag.to_string();
-            actor.launch_coordinator = Some(coord.clone());
-            // Non-capnp config path: no preflight gate, the spawn is
-            // dispatched synchronously into `pending`.
-            let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
-            actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
-            actor
-        };
-        let mut a = mk("adm-a");
-        let mut b = mk("adm-b");
-
-        a.start_pending_launch(false);
-        assert!(a.launch_permit.is_some(), "first launch admitted");
-        assert!(a.pending.is_some(), "first launch spawned its attempt");
-        assert_eq!(coord.active(), 1);
-
-        b.start_pending_launch(false);
-        assert!(b.launch_permit.is_none(), "second launch not admitted");
-        assert!(b.launch_waiting, "second launch queued behind the cap");
-        assert!(b.pending.is_none(), "queued launch must not spawn");
-        assert_eq!(coord.queued(), 1);
-
-        // The first attempt resolves as failed: slot frees, the
-        // queued tenant is admitted on its next drive.
-        a.on_launch_failed(SpawnFailure {
-            reason: "test",
-            detail: None,
-        });
-        assert!(a.launch_permit.is_none(), "failure releases the slot");
-        assert_eq!(coord.active(), 0);
-        b.start_pending_launch(false);
-        assert!(!b.launch_waiting, "queued launch admitted after release");
-        assert!(b.launch_permit.is_some());
-        assert!(b.pending.is_some(), "admitted launch spawned its attempt");
-        assert_eq!(coord.active(), 1);
-
-        // Abort releases the same slot.
-        b.abort_pending();
-        assert!(b.launch_permit.is_none(), "abort releases the slot");
-        assert_eq!(coord.active(), 0);
-    }
-
-    /// Issue #401: a queued launch must not re-drive once the
-    /// tenant's state has moved on — a crash arming a backoff retry
-    /// or an opened circuit owns the next launch, and an asleep
-    /// tenant abandons its queue slot instead of polling forever.
-    #[tokio::test]
-    async fn queued_launch_redrive_respects_state_and_retry() {
-        use crate::hibernate::LaunchCoordinator;
-        let coord = LaunchCoordinator::new(1, usize::MAX);
-        // Saturate the cap so admission genuinely queues.
-        let _holder = coord.request("other", &Arc::new(Notify::new()));
-        let mut actor = test_actor(SupervisorDeps::default());
-        actor.launch_coordinator = Some(coord.clone());
-        let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
-        actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
-        actor.start_pending_launch(false);
-        assert!(actor.launch_waiting, "queued behind the cap");
-        assert_eq!(coord.queued(), 1);
-
-        // Backoff retry armed (crash while queued): no early launch.
-        actor.state = TenantState::Crashed;
-        actor.retry_at = Some(Instant::now() + Duration::from_secs(30));
-        actor.drive_queued_launch();
-        assert!(actor.pending.is_none(), "retry countdown must be honored");
-        assert!(actor.launch_waiting, "still queued for the retry driver");
-
-        // Circuit open: slot retained for the cooldown-end driver,
-        // still no launch.
-        actor.state = TenantState::CircuitOpen;
-        actor.retry_at = None;
-        actor.cooldown_until = Some(Instant::now() + Duration::from_secs(30));
-        actor.drive_queued_launch();
-        assert!(
-            actor.pending.is_none(),
-            "circuit-open tenant must not launch"
-        );
-        assert!(actor.launch_waiting, "slot retained across the cooldown");
-
-        // Asleep: abandon the slot (the wake driver re-admits later).
-        actor.state = TenantState::Hibernated;
-        actor.drive_queued_launch();
-        assert!(!actor.launch_waiting, "asleep tenant leaves the queue");
-        assert_eq!(coord.queued(), 0);
-        assert!(actor.pending.is_none());
-    }
-
-    /// Issue #401: a wake launch already admitted by the wake
-    /// coordinator is exempt from the launch coordinator (counted
-    /// there, never double-queued).
-    #[tokio::test]
-    async fn wake_permitted_launch_skips_launch_admission() {
-        use crate::hibernate::{LaunchCoordinator, WakeCoordinator};
-        let coord = LaunchCoordinator::new(1, usize::MAX);
-        let wakes = WakeCoordinator::new(1, 4);
-        let mut actor = test_actor(SupervisorDeps::default());
-        actor.launch_coordinator = Some(coord.clone());
-        // Saturate the launch cap with a foreign permit.
-        let foreign = coord.request("other", &Arc::new(Notify::new()));
-        assert!(matches!(
-            foreign,
-            crate::hibernate::LaunchAdmission::Granted(_)
-        ));
-        let wake_permit = match wakes.request("t", &actor.runtime.wake.notify) {
-            crate::hibernate::WakeAdmission::Granted(p) => p,
-            other => panic!(
-                "wake must be granted: {}",
-                match other {
-                    crate::hibernate::WakeAdmission::Queued => "queued",
-                    crate::hibernate::WakeAdmission::Rejected => "rejected",
-                    crate::hibernate::WakeAdmission::Granted(_) => "granted",
-                }
-            ),
-        };
-        actor.wake_run = Some(WakeRun {
-            flight: 1,
-            source: crate::hibernate::WakeSourceKind::Http,
-            started: Instant::now(),
-            deadline: Instant::now() + Duration::from_secs(30),
-            attempt: 1,
-            permit: Some(wake_permit),
-        });
-        assert!(actor.admit_launch(), "wake-admitted launch proceeds");
-        assert!(actor.launch_permit.is_none(), "no second permit taken");
-        assert_eq!(coord.active(), 1, "only the foreign permit counts");
-    }
-
-    /// Issue #401: the jitter draw bound is the CURRENT backoff
-    /// ceiling (full jitter), not a fixed 1 s window.
-    #[test]
-    fn next_backoff_delay_draws_against_the_current_ceiling() {
-        let seen: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen2 = seen.clone();
-        let deps = SupervisorDeps {
-            jitter: Arc::new(move |max| {
-                seen2.lock().unwrap().push(max);
-                max / 2
-            }),
-            ..Default::default()
-        };
-        let mut actor = test_actor(deps);
-        actor.backoff = RestartBackoff::new(Duration::from_millis(100), Duration::from_secs(30));
-        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(50));
-        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(100));
-        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(200));
-        assert_eq!(*seen.lock().unwrap(), vec![100, 200, 400]);
     }
 
     async fn fake_live_gen(dir: &Path, lease_expiry_ms: u64) -> LiveGen {
@@ -14993,6 +14886,11 @@ mod tests {
                 xfer_quarantine_ms: 3_600_000,
                 departing_retry_base_ms: 1_000,
                 departing_retry_cap_ms: 60_000,
+                pre_deploy_timeout_ms: 60_000,
+                pre_deploy_strict: false,
+                pre_deploy_keep: 3,
+                pre_deploy_retention_ms: 24 * 3600 * 1000,
+                pre_deploy_reuse_ms: 60_000,
                 wal: Some(wal.clone()),
             })),
             ..Default::default()
@@ -15349,6 +15247,11 @@ mod tests {
             xfer_quarantine_ms: 3_600_000,
             departing_retry_base_ms: 10,
             departing_retry_cap_ms: 100,
+            pre_deploy_timeout_ms: 60_000,
+            pre_deploy_strict: false,
+            pre_deploy_keep: 3,
+            pre_deploy_retention_ms: 24 * 3600 * 1000,
+            pre_deploy_reuse_ms: 60_000,
             wal,
         }));
         deps

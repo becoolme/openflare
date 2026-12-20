@@ -449,6 +449,24 @@ fn declare_all(r: &Registry) {
          (earlier snapshots are kept).",
     );
     r.declare_counter(
+        "of_host_do_pre_deploy_snapshots_total",
+        "Pre-deploy DO snapshot attempts by outcome (ok, reused, failed, timeout).",
+    );
+    r.declare_histogram(
+        "of_host_do_pre_deploy_snapshot_seconds",
+        "Added deploy time spent snapshotting or reusing a class before the switch.",
+        DURATION_BUCKETS,
+    );
+    r.declare_counter(
+        "of_host_do_pre_deploy_restores_total",
+        "Admin pre-deploy snapshot restores by outcome (ok, precondition, failed).",
+    );
+    r.declare_histogram(
+        "of_host_do_pre_deploy_restore_seconds",
+        "Admin pre-deploy snapshot restore operation wall time.",
+        DURATION_BUCKETS,
+    );
+    r.declare_counter(
         "of_host_do_snapshot_check_unfinished_total",
         "DO snapshots committed although integrity_check ran out of time \
          (the page structure was checked).",

@@ -763,6 +763,29 @@ pub struct DoSnapshotsConfig {
     pub departing_retry_base_ms: u64,
     #[serde(default = "default_departing_retry_cap_ms")]
     pub departing_retry_cap_ms: u64,
+    /// Issue #1307: wall-clock limit for the pre-deploy snapshot step
+    /// (ms). On expiry the deploy continues unless `preDeployStrict`
+    /// is set. Default 60000; clamped to [1, 600000].
+    #[serde(default = "default_pre_deploy_timeout_ms")]
+    pub pre_deploy_timeout_ms: u64,
+    /// Issue #1307: abort the deploy and keep the old generation
+    /// serving when a pre-deploy snapshot fails or times out.
+    /// Default false (warn and continue).
+    #[serde(default)]
+    pub pre_deploy_strict: bool,
+    /// Issue #1307: number of pre-deploy snapshot deploys kept per
+    /// class. Default 3; clamped to [1, 32].
+    #[serde(default = "default_pre_deploy_keep")]
+    pub pre_deploy_keep: u32,
+    /// Issue #1307: lifetime of each pre-deploy snapshot pin (ms).
+    /// Default 24h; clamped to [1000, 30d].
+    #[serde(default = "default_pre_deploy_retention_ms")]
+    pub pre_deploy_retention_ms: u64,
+    /// Issue #1307: reuse a committed snapshot younger than this
+    /// instead of copying again (ms). Default 60000; 0 disables;
+    /// clamped to [0, 3600000].
+    #[serde(default = "default_pre_deploy_reuse_ms")]
+    pub pre_deploy_reuse_ms: u64,
 }
 
 fn default_do_snap_interval_ms() -> u64 {
@@ -781,6 +804,18 @@ fn default_departing_retry_base_ms() -> u64 {
     2_000
 }
 fn default_departing_retry_cap_ms() -> u64 {
+    60_000
+}
+fn default_pre_deploy_timeout_ms() -> u64 {
+    60_000
+}
+fn default_pre_deploy_keep() -> u32 {
+    3
+}
+fn default_pre_deploy_retention_ms() -> u64 {
+    24 * 3600 * 1000
+}
+fn default_pre_deploy_reuse_ms() -> u64 {
     60_000
 }
 
@@ -804,6 +839,22 @@ impl DoSnapshotsConfig {
     pub fn departing_retry_cap_ms(&self) -> u64 {
         self.departing_retry_cap_ms
             .clamp(self.departing_retry_base_ms(), 600_000)
+    }
+    pub fn pre_deploy_timeout_ms(&self) -> u64 {
+        self.pre_deploy_timeout_ms.clamp(1, 600_000)
+    }
+    pub fn pre_deploy_strict(&self) -> bool {
+        self.pre_deploy_strict
+    }
+    pub fn pre_deploy_keep(&self) -> usize {
+        self.pre_deploy_keep.clamp(1, 32) as usize
+    }
+    pub fn pre_deploy_retention_ms(&self) -> u64 {
+        self.pre_deploy_retention_ms
+            .clamp(1_000, 30 * 24 * 3600 * 1000)
+    }
+    pub fn pre_deploy_reuse_ms(&self) -> u64 {
+        self.pre_deploy_reuse_ms.min(3_600_000)
     }
 }
 
