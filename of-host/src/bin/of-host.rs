@@ -520,6 +520,11 @@ async fn run_async(
                         xfer_quarantine_ms: 7 * 24 * 3600 * 1000,
                         departing_retry_base_ms: 2_000,
                         departing_retry_cap_ms: 60_000,
+                        pre_deploy_timeout_ms: 60_000,
+                        pre_deploy_strict: false,
+                        pre_deploy_keep: 3,
+                        pre_deploy_retention_ms: 24 * 3600 * 1000,
+                        pre_deploy_reuse_ms: 60_000,
                     });
             // WAL1: [doWal] — resolve clamps; out-of-range values
             // fall back to defaults with a warning (fail closed).
@@ -568,6 +573,11 @@ async fn run_async(
                 xfer_quarantine_ms: snap_cfg.xfer_quarantine_ms(),
                 departing_retry_base_ms: snap_cfg.departing_retry_base_ms(),
                 departing_retry_cap_ms: snap_cfg.departing_retry_cap_ms(),
+                pre_deploy_timeout_ms: snap_cfg.pre_deploy_timeout_ms(),
+                pre_deploy_strict: snap_cfg.pre_deploy_strict(),
+                pre_deploy_keep: snap_cfg.pre_deploy_keep(),
+                pre_deploy_retention_ms: snap_cfg.pre_deploy_retention_ms(),
+                pre_deploy_reuse_ms: snap_cfg.pre_deploy_reuse_ms(),
             });
             // P3c-2-r1: stage timeout is DERIVED from the lease
             // params (the fenced writer's worst-case stop-write

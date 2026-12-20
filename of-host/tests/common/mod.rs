@@ -593,3 +593,29 @@ pub async fn start_ingress_with_limits(
         task,
     }
 }
+
+/// Default `DoSnapCtx` used by the DO snapshot/supervisor test harnesses.
+pub fn do_snap_ctx(
+    store: std::sync::Arc<dyn of_objstore::ObjectStore>,
+    placement: std::sync::Arc<of_host::do_placement_store::ManifestDoPlacement>,
+    tmp_root: &std::path::Path,
+    wal: Option<std::sync::Arc<of_host::do_wal::DoWalReplicator>>,
+) -> of_host::supervisor::DoSnapCtx {
+    of_host::supervisor::DoSnapCtx {
+        store,
+        placement,
+        tmp_root: tmp_root.to_path_buf(),
+        interval_ms: 3_600_000,
+        jitter_ms: 0,
+        departing_max_ms: 60_000,
+        xfer_quarantine_ms: 7 * 24 * 3600 * 1000,
+        departing_retry_base_ms: 50,
+        departing_retry_cap_ms: 500,
+        pre_deploy_timeout_ms: 60_000,
+        pre_deploy_strict: false,
+        pre_deploy_keep: 3,
+        pre_deploy_retention_ms: 24 * 3600 * 1000,
+        pre_deploy_reuse_ms: 60_000,
+        wal,
+    }
+}

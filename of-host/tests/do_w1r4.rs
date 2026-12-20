@@ -65,6 +65,11 @@ fn deps_with(
         xfer_quarantine_ms: 7 * 24 * 3600 * 1000,
         departing_retry_base_ms: 50,
         departing_retry_cap_ms: 500,
+        pre_deploy_timeout_ms: 60_000,
+        pre_deploy_strict: false,
+        pre_deploy_keep: 3,
+        pre_deploy_retention_ms: 24 * 3600 * 1000,
+        pre_deploy_reuse_ms: 60_000,
         wal: None,
     }));
     deps.placement = plc;

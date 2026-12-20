@@ -5,10 +5,11 @@
 use super::*;
 
 /// The twin config a generation warms on without `--do-standby`:
-/// every `disk` service at scratch, the `of-switch` marker stripped.
+/// every `disk` service at scratch, the `of-switch` marker stripped,
+/// written as the text twin beside its initial reload trigger.
 pub(super) fn write_prewarm_twin(
     attempt: &TenantLaunchSpec,
-    live_config: &Path,
+    files: &crate::prewarm::PrewarmFiles,
 ) -> Result<(), String> {
     let text =
         std::fs::read_to_string(&attempt.config_path).map_err(|e| format!("config read: {e}"))?;
@@ -36,10 +37,12 @@ pub(super) fn write_prewarm_twin(
             }
         }
     }
-    of_securefs::atomic_write(live_config, variant.as_bytes(), 0o600)
+    of_securefs::atomic_write(&files.live_text, variant.as_bytes(), 0o600)
         .map_err(|e| format!("live config write: {e}"))?;
-    crate::assemble::chown_isolated(live_config, attempt.isolation)
+    crate::assemble::chown_isolated(&files.live_text, attempt.isolation)
         .map_err(|e| format!("live config chown: {e}"))?;
+    crate::prewarm::write_initial_trigger(files)
+        .map_err(|e| format!("reload trigger write: {e}"))?;
     Ok(())
 }
 

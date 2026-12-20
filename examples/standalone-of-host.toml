@@ -75,6 +75,13 @@ root = "__OF_ROOT__/objstore/do"
 [doSnapshots]
 intervalMs = 300000
 jitterMs = 30000
+# Issue #1307: pre-deploy snapshots (taken while the old generation still
+# serves, before the serialized switch) and their rollback pins.
+# preDeployTimeoutMs = 60000
+# preDeployStrict = false
+# preDeployKeep = 3
+# preDeployRetentionMs = 86400000
+# preDeployReuseMs = 60000
 
 [supervisor]
 readyTimeoutMs = 10000

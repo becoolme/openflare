@@ -68,8 +68,9 @@ fn copy_for(code: &str) -> Copy {
             cause: "The local development server could not verify that the request started locally.",
             next: "Open the development address directly, or use a loopback origin for local requests.",
         },
-        "worker_unavailable" | "tenant_unavailable" | "tenant_wake_timeout"
-        | "tenant_wake_failed" | "wake_capacity" | "tenant_circuit_open" => Copy {
+        "host_starting" | "worker_unavailable" | "tenant_unavailable"
+        | "tenant_wake_timeout" | "tenant_wake_failed" | "wake_capacity"
+        | "tenant_circuit_open" => Copy {
             title: "The site is starting up.",
             cause: "No instance was ready to answer this request. This usually clears within seconds.",
             next: "Reload in a moment.",
@@ -228,6 +229,7 @@ mod tests {
             "unknown_host",
             "bad_host",
             "dev_browser_forbidden",
+            "host_starting",
             "worker_unavailable",
             "tenant_unavailable",
             "tenant_wake_timeout",

@@ -13,6 +13,7 @@
     "cron": true,
     "d1": true,
     "d1CellOps": true,
+    "doPreDeployRestore": true,
     "email": true,
     "flagship": true,
     "images": true,
@@ -39,7 +40,8 @@
     "workerLoader": true,
     "workflows": true,
     "workflowsCrossWorker": true,
-    "workflowsOps": true
+    "workflowsOps": true,
+    "workflowsQueueAdmission": true
   },
   "envelopeDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
   "fenceRevision": 5,

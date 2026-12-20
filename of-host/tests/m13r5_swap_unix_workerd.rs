@@ -13,8 +13,8 @@
 //! concept, so the tcpify suite stayed green while production
 //! `EADDRINUSE`d. The supervisor's swap therefore calls
 //! `of_host::supervisor::clear_declared_sockets` — unlink exactly
-//! the declared in-`sock/` paths — BEFORE the watched live-config
-//! rewrite. This file proves both halves on real workerd + real
+//! the declared in-`sock/` paths — BEFORE the compiled final config
+//! is activated. This file proves both halves on real workerd + real
 //! unix binds:
 //!
 //! - `watch_reload_unix_bind_failure_is_fatal_without_preclear`: the r4
@@ -354,7 +354,7 @@ fn unix_spec(
     bin: &str,
     gen_dir: &Path,
     sock_dir: &Path,
-    live_config: &Path,
+    config_path: &Path,
     tenant_dir: &Path,
 ) -> of_host::spec::TenantLaunchSpec {
     let mut worker_classes = BTreeMap::new();
@@ -362,7 +362,7 @@ fn unix_spec(
     of_host::spec::TenantLaunchSpec {
         tenant_id: "t1".into(),
         binary: PathBuf::from(bin),
-        config_path: live_config.to_path_buf(),
+        config_path: config_path.to_path_buf(),
         config_digest: "m13r5".into(),
         work_dir: gen_dir.to_path_buf(),
         external_addrs: vec![],
@@ -386,7 +386,7 @@ fn unix_spec(
         limits: of_host::spec::ResourceLimits::default(),
         heartbeat_endpoint: None,
         waituntil_endpoint: Some(WorkerEndpoint::Unix(sock_dir.join("of-wu.sock"))),
-        extra_args: vec!["--experimental".into(), "--watch".into()],
+        extra_args: vec!["--experimental".into()],
         relaunch: None,
         do_storage: Some(of_host::spec::DoStorageSpec {
             tenant_dir: tenant_dir.to_path_buf(),
@@ -405,7 +405,7 @@ struct TwinBoot {
     gen_dir: PathBuf,
     sock_dir: PathBuf,
     tenant_dir: PathBuf,
-    live_config: PathBuf,
+    files: of_host::prewarm::PrewarmFiles,
     final_text: String,
     pid: u32,
     child: tokio::process::Child,
@@ -428,9 +428,24 @@ async fn boot_twin(bin: &str, tag: &str) -> TwinBoot {
     let (twin_text, marker_stripped) =
         of_config::check::prewarm_variant(&final_text, &scratch).expect("twin renders");
     assert!(marker_stripped, "twin must not carry of-switch");
-    let live_config = gen_dir.join("config.live.capnp");
-    of_securefs::atomic_write(&live_config, twin_text.as_bytes(), 0o600).unwrap();
-    let spec = unix_spec(bin, &gen_dir, &sock_dir, &live_config, &tenant_dir);
+    let files = of_host::prewarm::PrewarmFiles::new(&gen_dir);
+    std::fs::write(&files.live_text, twin_text.as_bytes()).unwrap();
+    std::fs::write(&files.final_text, final_text.as_bytes()).unwrap();
+    of_host::prewarm::write_initial_trigger(&files).unwrap();
+    of_host::prewarm::compile_configs(
+        Path::new(bin),
+        &files,
+        true,
+        None,
+        &BTreeMap::new(),
+        of_config::isolation::ProcessRlimits::INHERITED,
+    )
+    .await
+    .expect("twin and final configs compile");
+    let mut spec = unix_spec(bin, &gen_dir, &sock_dir, &files.final_text, &tenant_dir);
+    spec.config_path = files.live_binary.clone();
+    spec.extra_args
+        .extend(["--watch".into(), "--binary".into(), files.env_file_arg()]);
     let launched = ProcessWorkerdLauncher::default()
         .launch(&spec)
         .await
@@ -441,7 +456,7 @@ async fn boot_twin(bin: &str, tag: &str) -> TwinBoot {
         gen_dir,
         sock_dir,
         tenant_dir,
-        live_config,
+        files,
         final_text,
         pid: launched.pid,
         child: launched.child,
@@ -450,7 +465,7 @@ async fn boot_twin(bin: &str, tag: &str) -> TwinBoot {
     }
 }
 
-/// NEGATIVE CONTROL — the r4 write form alone reproduces e2e24: the
+/// NEGATIVE CONTROL — activation without the pre-clear reproduces e2e24: the
 /// execve'd image re-binds every declared unix socket, hits the stale
 /// files the twin bound, and cannot serve the new config. With the
 /// fork's "socket bind failure is fatal again, even under `--watch`"
@@ -478,9 +493,9 @@ async fn watch_reload_unix_bind_failure_is_fatal_without_preclear() {
         "twin worker sockets never listened"
     );
 
-    // The bug: rewrite the watched config while every declared unix
-    // socket file still exists — the execve'd image rebinds them all.
-    of_securefs::atomic_write(&boot.live_config, boot.final_text.as_bytes(), 0o600).unwrap();
+    // The bug: activate the compiled final config while every declared
+    // unix socket file still exists — the execve'd image rebinds them all.
+    of_host::prewarm::activate_compiled_config(&boot.files).unwrap();
 
     // The reload must NOT land: the exec'd image's bind(2) fails on the
     // stale pathnames, so no new listen event can arrive for them and
@@ -538,8 +553,8 @@ async fn watch_reload_unix_bind_failure_is_fatal_without_preclear() {
 }
 
 /// THE FIX — the exact production call (`swap_finalize`'s
-/// `clear_declared_sockets`) frees every declared bind BEFORE the
-/// watched write: the execve'd image binds clean, the marker lands on
+/// `clear_declared_sockets`) frees every declared bind BEFORE
+/// activation: the execve'd image binds clean, the marker lands on
 /// the same pid, and BOTH worker surfaces serve on real unix sockets.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires OF_WORKERD_BIN + real unix binds"]
@@ -583,10 +598,10 @@ async fn watch_reload_unix_succeeds_after_preclear() {
     assert_eq!(status, 200, "early-flip worker must serve pre-swap: {body}");
     assert!(body.contains("ok-qc"), "{body}");
 
-    // THE FIX — exactly what swap_finalize now runs before the write.
+    // THE FIX — exactly what swap_finalize now runs before activation.
     of_host::supervisor::clear_declared_sockets(&boot.final_text, &sock_dir)
         .expect("pre-clear frees every declared bind");
-    of_securefs::atomic_write(&boot.live_config, boot.final_text.as_bytes(), 0o600).unwrap();
+    of_host::prewarm::activate_compiled_config(&boot.files).unwrap();
 
     assert!(
         await_marker(

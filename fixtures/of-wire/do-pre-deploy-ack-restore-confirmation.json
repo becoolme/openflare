@@ -1,0 +1,11 @@
+{
+  "result": {
+    "confirmationRequired": true,
+    "replacedVersion": "v-old",
+    "snapshotAtMs": 1234567000,
+    "version": "v-new",
+    "writesLostMs": 1234
+  },
+  "seq": 12,
+  "status": "DONE"
+}

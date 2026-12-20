@@ -29,6 +29,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::task::JoinHandle;
 
 mod memory;
+mod pre_deploy;
 mod standby;
 
 /// Tunables for the supervisor actor.
@@ -1359,7 +1360,7 @@ pub struct SpawnFailure {
     /// `launch`, `timeout`, `exited`, `control`, `unexpected_socket`,
     /// `endpoint_mismatch`, `io`, `swap-io`, `swap-preclear`,
     /// `swap-child-exit`, `warm-exited`, `assemble`, `spawn`,
-    /// `ready-timeout`, `config-load`, `unexpected_port`.
+    /// `prewarm-compile`, `ready-timeout`, `config-load`, `unexpected_port`.
     pub reason: &'static str,
     /// T25/L16: bounded sanitized tail of the child's stderr (already
     /// secret-redacted at capture — safe for logs + status surface).
@@ -1482,9 +1483,9 @@ struct PrewarmCtx {
     /// The warm process runs the final config under `--do-standby`
     /// and takes the storage over on activation, without a reload.
     standby: bool,
-    /// `<work_dir>/config.live.capnp` — the watched live file (never
-    /// written in standby).
-    live_config: PathBuf,
+    /// Compiled-config file set for this prewarm episode (unused in
+    /// standby).
+    files: crate::prewarm::PrewarmFiles,
     /// The attempt's own work dir — `dir_referenced` covers it.
     work_dir: PathBuf,
     /// #409: pid sink for the in-flight spawn task (see
@@ -1504,8 +1505,8 @@ struct PrewarmCtx {
 struct WarmGen {
     /// Spawned process (spec/pid/child/control/endpoints).
     gen: PendingGen,
-    /// `true` = the final config differs (real DO dirs) — the live
-    /// file must be rewritten post-exit and the `--watch` reload
+    /// `true` = the final config differs (real DO dirs) — the compiled
+    /// final artifact is activated post-exit and the `--watch` reload
     /// reopens real storage in-process. `false` = the new spec has no
     /// DO storage; the warm process is already final.
     swap_needed: bool,
@@ -1909,6 +1910,11 @@ enum Ev {
         seq: u64,
         result: Result<PendingGen, SpawnFailure>,
     },
+    /// Issue #1307: pre-deploy snapshots finished off-actor.
+    PreDeploySnapDone {
+        seq: u64,
+        results: Vec<crate::do_pre_deploy::PreDeployClassResult>,
+    },
     /// Scale-to-zero: the pre-commit aggregate waitUntil probe of the
     /// serving generation landed off-actor. `seq` binds it to the
     /// current `HibAttempt` — a stale result is dropped. #464:
@@ -2086,6 +2092,17 @@ pub struct DoSnapCtx {
     /// delay doubles per attempt, capped at `departing_retry_cap_ms`.
     pub departing_retry_base_ms: u64,
     pub departing_retry_cap_ms: u64,
+    /// Issue #1307: time limit for the pre-deploy snapshot step (ms).
+    pub pre_deploy_timeout_ms: u64,
+    /// Issue #1307: stop the deploy and keep the old generation serving
+    /// when a pre-deploy snapshot fails or times out.
+    pub pre_deploy_strict: bool,
+    /// Issue #1307: per-class pre-deploy snapshot pins kept.
+    pub pre_deploy_keep: usize,
+    /// Issue #1307: lifetime of each pre-deploy pin (ms).
+    pub pre_deploy_retention_ms: u64,
+    /// Issue #1307: reuse a committed snapshot younger than this (ms).
+    pub pre_deploy_reuse_ms: u64,
     /// WAL1: continuous WAL replication — `None` (feature off or no
     /// object store) leaves the snapshot-only path byte-identical.
     pub wal: Option<Arc<crate::do_wal::DoWalReplicator>>,
@@ -2179,6 +2196,9 @@ pub fn spawn_supervisor(
         do_switch_exit_at: None,
         preflight_ok_digest: None,
         preflight: None,
+        pre_deploy: None,
+        pre_deploy_seq: 0,
+        pre_deploy_done: None,
         prewarm: None,
         prewarm_ttl: params.prewarm_ttl,
         do_standby: params.do_standby,
@@ -2415,6 +2435,10 @@ struct Actor {
     /// the actor still services cmds/evs; `abort_pending` flips
     /// `ctx.cancel` → the check group-kills and reaps the child.
     preflight: Option<PreflightCtx>,
+    /// Issue #1307: pre-deploy snapshot step before the serialized switch.
+    pre_deploy: Option<pre_deploy::PreDeployCtx>,
+    pre_deploy_seq: u64,
+    pre_deploy_done: Option<pre_deploy::PreDeployDoneKey>,
     /// MIG-13: the serialized-switch prewarm — a spawned-but-
     /// uninstalled generation warming on scratch DO dirs while the
     /// old generation still serves (see `start_prewarm`).
@@ -2646,6 +2670,7 @@ impl Drop for Actor {
         if let Some(ctx) = &self.preflight {
             ctx.cancel.store(true, Ordering::SeqCst);
         }
+        self.cancel_pre_deploy();
         if let Some(p) = &self.pending {
             p.task.abort();
         }
@@ -3340,6 +3365,7 @@ impl Actor {
             tracing::warn!(tenant = %self.tenant_id, "ignoring apply while draining/stopped");
             return;
         }
+        self.cancel_stale_pre_deploy(&spec.config_digest);
         // A new generation must be re-scanned before DO sleep is allowed.
         self.runtime.clear_alarm_gate();
         let digest = spec.config_digest.clone();
@@ -3479,6 +3505,7 @@ impl Actor {
                 elapsed_ms,
             } => self.on_preflight_done(seq, result, elapsed_ms),
             Ev::PrewarmDone { seq, result } => self.on_prewarm_done(seq, result),
+            Ev::PreDeploySnapDone { seq, results } => self.on_pre_deploy_snap_done(seq, results),
             Ev::HibProbeResult {
                 gen,
                 seq,
@@ -3578,11 +3605,11 @@ impl Actor {
                 return Err("prewarm admission refused".into());
             }
         }
+        let files = crate::prewarm::PrewarmFiles::new(&attempt.work_dir);
         let cold_workers = crate::cold_start::workers_without_warm_generation(
             self.active.as_ref().map(|g| &g.spec.worker_endpoints),
             &attempt.worker_endpoints,
         );
-        let live_config = attempt.work_dir.join("config.live.capnp");
         let mut spec = attempt.clone();
         // In standby workerd itself leaves the DO storage alone until
         // it is activated, so the process runs the final config as is.
@@ -3590,9 +3617,10 @@ impl Actor {
         if standby {
             spec.extra_args.push("--do-standby".to_string());
         } else {
-            standby::write_prewarm_twin(attempt, &live_config)?;
-            spec.config_path = live_config.clone();
-            spec.extra_args.push("--watch".to_string());
+            standby::write_prewarm_twin(attempt, &files)?;
+            spec.config_path = files.live_binary.clone();
+            spec.extra_args
+                .extend(["--watch".into(), "--binary".into(), files.env_file_arg()]);
         }
         self.seq += 1;
         let seq = self.seq;
@@ -3603,20 +3631,35 @@ impl Actor {
         let probe_timeout = self.probe_timeout;
         let kill_grace = self.kill_grace;
         let work_dir = spec.work_dir.clone();
+        let compile_files = files.clone();
         let child_pid = Arc::new(AtomicU32::new(0));
         let task_pid = child_pid.clone();
         let task = tokio::spawn(async move {
-            let result = launch_one(
-                seq,
-                Box::new(spec),
-                launcher,
-                probe,
-                ready_timeout,
-                probe_timeout,
-                kill_grace,
-                task_pid,
-            )
-            .await;
+            // A standby process starts on the final text config.
+            let compiled = if standby {
+                Ok(())
+            } else {
+                crate::prewarm::compile_for_launch(&spec, &compile_files).await
+            };
+            let result = match compiled {
+                Ok(()) => {
+                    launch_one(
+                        seq,
+                        Box::new(spec),
+                        launcher,
+                        probe,
+                        ready_timeout,
+                        probe_timeout,
+                        kill_grace,
+                        task_pid,
+                    )
+                    .await
+                }
+                Err(error) => Err(SpawnFailure {
+                    reason: "prewarm-compile",
+                    detail: Some(error),
+                }),
+            };
             let _ = ev_tx.send(Ev::PrewarmDone { seq, result }).await;
         });
         self.prewarm = Some(PrewarmCtx {
@@ -3627,7 +3670,7 @@ impl Actor {
             warm: None,
             cold_workers,
             standby,
-            live_config,
+            files,
             work_dir,
             child_pid,
             started_at: Instant::now(),
@@ -3721,6 +3764,17 @@ impl Actor {
                 // end-to-end instead of re-warming every attempt — and
                 // its spent gen dir is retired deterministically.
                 self.prewarm_burned = true;
+                if failure.reason == "prewarm-compile" {
+                    // Compilation is only optimization prep; the serialized
+                    // launch never uses those artifacts, so do not charge a
+                    // switch failure and backoff first. The fallback REUSES
+                    // this dir — scrub only the compile-only additions.
+                    crate::prewarm::scrub_compile_only_episode(&ctx.work_dir);
+                    let attempt = ctx.attempt.clone();
+                    let desired = ctx.desired.clone();
+                    self.launch_after_preflight(attempt, &desired);
+                    return;
+                }
                 self.retire_prewarm_dir(&ctx.work_dir);
                 // M1-r2: ONE failure path — the classic switch-failure
                 // handler owns attribution, the worker-exclusion step,
@@ -4131,9 +4185,8 @@ impl Actor {
             let _ = std::fs::remove_dir_all(dir);
             return;
         }
-        let _ = std::fs::remove_dir_all(dir.join("prewarm-disks"));
+        crate::prewarm::scrub_compile_only_episode(dir);
         let _ = std::fs::remove_dir_all(dir.join("preflight-disks"));
-        let _ = std::fs::remove_file(dir.join("config.live.capnp"));
         let _ = std::fs::remove_file(dir.join("config.preflight.capnp"));
         if let Ok(entries) = std::fs::read_dir(dir.join("sock")) {
             for e in entries.flatten() {
@@ -4358,6 +4411,8 @@ impl Actor {
             }
             let gen = self.active.take().expect("checked above");
             gen.watcher.abort();
+            // The crash retry owns the relaunch from here.
+            self.cancel_pre_deploy();
             // #431: the exit watcher reports `Ev::Exited` only after
             // `wait()` reaped the crashed child, so the writer is
             // provably dead by now. Fence its DO leases here — leaving
@@ -4669,6 +4724,7 @@ impl Actor {
             self.retry_at = Some(now);
         }
         self.service_do_leases(now);
+        self.service_pre_deploy();
         self.service_do_snapshots();
         self.service_do_wal();
         self.service_departing_snapshots();
@@ -6085,6 +6141,9 @@ impl Actor {
                 consider(t);
             }
         }
+        if let Some(t) = self.pre_deploy_wake() {
+            consider(t);
+        }
         if let Some(t) = self.retry_at {
             consider(t);
         }
@@ -6212,6 +6271,7 @@ impl Actor {
         if let Some(ctx) = self.preflight.take() {
             ctx.cancel.store(true, Ordering::SeqCst);
         }
+        self.cancel_pre_deploy();
         if let Some(pending) = self.pending.take() {
             pending.task.abort();
             // #409: `abort()` only SCHEDULES cancellation — the
@@ -6825,6 +6885,17 @@ impl Actor {
     /// not-ready surface as a crashed tenant).
     fn launch_after_preflight(
         &mut self,
+        desired: Box<TenantLaunchSpec>,
+        full_desired: &TenantLaunchSpec,
+    ) {
+        if self.pre_deploy_gate(&desired, full_desired) {
+            return;
+        }
+        self.launch_after_predeploy(desired, full_desired);
+    }
+
+    fn launch_after_predeploy(
+        &mut self,
         mut desired: Box<TenantLaunchSpec>,
         full_desired: &TenantLaunchSpec,
     ) {
@@ -7387,7 +7458,6 @@ impl Actor {
             self.attempted_once = true;
             if let Some(warm) = ctx.warm {
                 let work_dir = warm.gen.spec.work_dir.clone();
-                let isolation = warm.gen.spec.isolation;
                 let desired_digest = self
                     .desired_spec
                     .as_ref()
@@ -7400,8 +7470,7 @@ impl Actor {
                 let probe_timeout = self.probe_timeout;
                 let kill_grace = self.kill_grace;
                 let tenant = self.tenant_id.clone();
-                let live_config = ctx.live_config.clone();
-                let final_config = ctx.attempt.config_path.clone();
+                let files = ctx.files.clone();
                 // A standby process keeps its listeners, so the workers
                 // it already serves are not interrupted.
                 let reloads = warm.swap_needed && !warm.standby;
@@ -7452,14 +7521,12 @@ impl Actor {
                 let task = tokio::spawn(async move {
                     let result = swap_finalize(
                         warm,
-                        live_config,
-                        final_config,
+                        files,
                         early_slots,
                         ready_timeout,
                         probe_timeout,
                         kill_grace,
                         wu_grace,
-                        isolation,
                         tenant,
                     )
                     .await;
@@ -7988,6 +8055,9 @@ impl Actor {
         let Some(snap) = self.deps.do_snap.clone() else {
             return;
         };
+        if self.pre_deploy.is_some() {
+            return;
+        }
         self.warn_stuck_do_snap_flight();
         let now_ms = wall_now_ms();
         let Some(active) = &mut self.active else {
@@ -8282,6 +8352,7 @@ impl Actor {
             return;
         };
         self.finish_do_snap(&snap, &flight.class_key, result, flight.started_at);
+        self.service_pre_deploy();
     }
 
     /// Snapshot-age gauge (min across classes → worst-case
@@ -8920,6 +8991,7 @@ impl Actor {
             "do lease lost inside kill margin; stopping writer before expiry"
         );
         if let Some(gen) = self.active.take() {
+            self.cancel_pre_deploy();
             // Aborting the exit watcher drops the GroupChild — its
             // kill-on-drop guard SIGKILLs the process group.
             gen.watcher.abort();
@@ -9334,6 +9406,7 @@ impl Actor {
             && self.wake_run.is_none()
             && self.pending.is_none()
             && self.preflight.is_none()
+            && self.pre_deploy.is_none()
             && self.prewarm.is_none()
             && self.draining.is_empty()
             && self.retry_at.is_none()
@@ -10067,24 +10140,22 @@ async fn launch_one(
     })
 }
 
-/// MIG-13: finish a prewarmed generation — rewrite the watched live
-/// config to the final bytes, wait for the `of-switch` marker
-/// listen event (the reload's applied signal), then re-probe every
-/// endpoint before handing the generation to install. Fail-closed:
+/// MIG-13: finish a prewarmed generation — install the precompiled
+/// final config, trigger the watched reload, wait for the `of-switch`
+/// marker listen event (the reload's applied signal), then re-probe
+/// every endpoint before handing the generation to install. Fail-closed:
 /// a reload that never applies (crash, control EOF, deadline) is a
 /// launch failure — the gate releases held requests into
 /// `NoServing`, the retry path respawns, and the warm process dies
 /// on its own kill guard.
 async fn swap_finalize(
     warm: WarmGen,
-    live_config: PathBuf,
-    final_config: PathBuf,
+    files: crate::prewarm::PrewarmFiles,
     early_slots: Vec<Arc<EndpointSlot>>,
     ready_timeout: Duration,
     probe_timeout: Duration,
     kill_grace: Duration,
     wu_grace: Duration,
-    isolation: Option<crate::spec::TenantIsolation>,
     tenant: String,
 ) -> Result<PendingGen, SpawnFailure> {
     use tokio::io::AsyncReadExt;
@@ -10180,7 +10251,7 @@ async fn swap_finalize(
             );
         }
     }
-    let final_text = match std::fs::read_to_string(&final_config) {
+    let final_text = match std::fs::read_to_string(&files.final_text) {
         Ok(t) => t,
         Err(e) => {
             // L1-r2: EVERY swap early-return terminates the warm
@@ -10197,7 +10268,7 @@ async fn swap_finalize(
     // socket the final config declares while the twin's socket FILES
     // still exist → EADDRINUSE → kj fatal → the marker never comes
     // (e2e24). Clear exactly the declared paths inside this
-    // generation's own sock dir BEFORE the watched write; a refusal
+    // generation's own sock dir BEFORE activation; a refusal
     // fails the swap closed — never unlink anything unproven.
     let sock_dir = gen.spec.work_dir.join("sock");
     if let Err(e) = clear_declared_sockets(&final_text, &sock_dir) {
@@ -10207,18 +10278,10 @@ async fn swap_finalize(
             detail: Some(format!("{e}")),
         });
     }
-    // H1-r2: the secret-bearing live config lands via the shared
-    // atomic writer — tmp-in-same-dir + rename (0600, dir fsync), the
-    // same materialization the assembled configs get — then re-chown
-    // to the tenant uid so the isolated child can re-read it.
-    if let Err(e) =
-        of_securefs::atomic_write(&live_config, final_text.as_bytes(), 0o600).and_then(|()| {
-            crate::assemble::chown_isolated(&live_config, isolation).map_err(|e2| match e2 {
-                crate::assemble::AssembleError::Io(io) => io,
-                other => std::io::Error::new(std::io::ErrorKind::Other, format!("{other}")),
-            })
-        })
-    {
+    // The final config was compiled while the old generation served;
+    // activation is only an atomic rename plus the tiny trigger rewrite,
+    // so the exec'd image skips the large text parse and module reads.
+    if let Err(e) = crate::prewarm::activate_compiled_config(&files) {
         let _ = terminate_child(&mut gen.child.inner, gen.pid, kill_grace).await;
         return Err(SpawnFailure {
             reason: "swap-io",
@@ -10330,7 +10393,7 @@ async fn swap_finalize(
 }
 
 /// MIG-13-r5: unlink every unix socket path the final config will
-/// re-bind at reload — BEFORE the watched live-config rewrite.
+/// re-bind at reload — BEFORE the compiled config is activated.
 ///
 /// `workerd serve --watch` reloads by `execve()` of the same
 /// binary+argv (workerd.c++ `CliMain::reloadFromConfigChange`,
@@ -11847,6 +11910,8 @@ mod tests {
     mod clean_exit_carry;
     mod cold_start;
     mod damaged_snapshot;
+    mod launch_admission_401;
+    mod pre_deploy;
     mod standby;
     mod switch_hold_1268;
     use crate::do_placement::{DoPlacement, PlacementEpoch, PlacementError};
@@ -12384,6 +12449,9 @@ mod tests {
             preflight_timeout: params.preflight_timeout,
             preflight_ok_digest: None,
             preflight: None,
+            pre_deploy: None,
+            pre_deploy_seq: 0,
+            pre_deploy_done: None,
             prewarm: None,
             prewarm_ttl: params.prewarm_ttl,
             do_standby: params.do_standby,
@@ -12437,165 +12505,6 @@ mod tests {
                 .map(crate::hibernate::AutoState::new),
             sleep_until: None,
         }
-    }
-
-    /// Issue #401: the crash/initial launch path is bounded
-    /// host-wide — with a cap of 1, the first tenant's attempt holds
-    /// the only slot, the second tenant queues without spawning, and
-    /// releasing the first attempt (launch failure) admits it. The
-    /// abort path frees the slot the same way.
-    #[tokio::test]
-    async fn launch_admission_caps_concurrent_launches_host_wide() {
-        use crate::hibernate::LaunchCoordinator;
-        let coord = LaunchCoordinator::new(1, usize::MAX);
-        let mk = |tag: &str| {
-            let mut actor = test_actor(SupervisorDeps::default());
-            actor.tenant_id = tag.to_string();
-            actor.launch_coordinator = Some(coord.clone());
-            // Non-capnp config path: no preflight gate, the spawn is
-            // dispatched synchronously into `pending`.
-            let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
-            actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
-            actor
-        };
-        let mut a = mk("adm-a");
-        let mut b = mk("adm-b");
-
-        a.start_pending_launch(false);
-        assert!(a.launch_permit.is_some(), "first launch admitted");
-        assert!(a.pending.is_some(), "first launch spawned its attempt");
-        assert_eq!(coord.active(), 1);
-
-        b.start_pending_launch(false);
-        assert!(b.launch_permit.is_none(), "second launch not admitted");
-        assert!(b.launch_waiting, "second launch queued behind the cap");
-        assert!(b.pending.is_none(), "queued launch must not spawn");
-        assert_eq!(coord.queued(), 1);
-
-        // The first attempt resolves as failed: slot frees, the
-        // queued tenant is admitted on its next drive.
-        a.on_launch_failed(SpawnFailure {
-            reason: "test",
-            detail: None,
-        });
-        assert!(a.launch_permit.is_none(), "failure releases the slot");
-        assert_eq!(coord.active(), 0);
-        b.start_pending_launch(false);
-        assert!(!b.launch_waiting, "queued launch admitted after release");
-        assert!(b.launch_permit.is_some());
-        assert!(b.pending.is_some(), "admitted launch spawned its attempt");
-        assert_eq!(coord.active(), 1);
-
-        // Abort releases the same slot.
-        b.abort_pending();
-        assert!(b.launch_permit.is_none(), "abort releases the slot");
-        assert_eq!(coord.active(), 0);
-    }
-
-    /// Issue #401: a queued launch must not re-drive once the
-    /// tenant's state has moved on — a crash arming a backoff retry
-    /// or an opened circuit owns the next launch, and an asleep
-    /// tenant abandons its queue slot instead of polling forever.
-    #[tokio::test]
-    async fn queued_launch_redrive_respects_state_and_retry() {
-        use crate::hibernate::LaunchCoordinator;
-        let coord = LaunchCoordinator::new(1, usize::MAX);
-        // Saturate the cap so admission genuinely queues.
-        let _holder = coord.request("other", &Arc::new(Notify::new()));
-        let mut actor = test_actor(SupervisorDeps::default());
-        actor.launch_coordinator = Some(coord.clone());
-        let work_dir = actor.desired_spec.as_ref().unwrap().work_dir.clone();
-        actor.desired_spec.as_mut().unwrap().config_path = work_dir.join("config.txt");
-        actor.start_pending_launch(false);
-        assert!(actor.launch_waiting, "queued behind the cap");
-        assert_eq!(coord.queued(), 1);
-
-        // Backoff retry armed (crash while queued): no early launch.
-        actor.state = TenantState::Crashed;
-        actor.retry_at = Some(Instant::now() + Duration::from_secs(30));
-        actor.drive_queued_launch();
-        assert!(actor.pending.is_none(), "retry countdown must be honored");
-        assert!(actor.launch_waiting, "still queued for the retry driver");
-
-        // Circuit open: slot retained for the cooldown-end driver,
-        // still no launch.
-        actor.state = TenantState::CircuitOpen;
-        actor.retry_at = None;
-        actor.cooldown_until = Some(Instant::now() + Duration::from_secs(30));
-        actor.drive_queued_launch();
-        assert!(
-            actor.pending.is_none(),
-            "circuit-open tenant must not launch"
-        );
-        assert!(actor.launch_waiting, "slot retained across the cooldown");
-
-        // Asleep: abandon the slot (the wake driver re-admits later).
-        actor.state = TenantState::Hibernated;
-        actor.drive_queued_launch();
-        assert!(!actor.launch_waiting, "asleep tenant leaves the queue");
-        assert_eq!(coord.queued(), 0);
-        assert!(actor.pending.is_none());
-    }
-
-    /// Issue #401: a wake launch already admitted by the wake
-    /// coordinator is exempt from the launch coordinator (counted
-    /// there, never double-queued).
-    #[tokio::test]
-    async fn wake_permitted_launch_skips_launch_admission() {
-        use crate::hibernate::{LaunchCoordinator, WakeCoordinator};
-        let coord = LaunchCoordinator::new(1, usize::MAX);
-        let wakes = WakeCoordinator::new(1, 4);
-        let mut actor = test_actor(SupervisorDeps::default());
-        actor.launch_coordinator = Some(coord.clone());
-        // Saturate the launch cap with a foreign permit.
-        let foreign = coord.request("other", &Arc::new(Notify::new()));
-        assert!(matches!(
-            foreign,
-            crate::hibernate::LaunchAdmission::Granted(_)
-        ));
-        let wake_permit = match wakes.request("t", &actor.runtime.wake.notify) {
-            crate::hibernate::WakeAdmission::Granted(p) => p,
-            other => panic!(
-                "wake must be granted: {}",
-                match other {
-                    crate::hibernate::WakeAdmission::Queued => "queued",
-                    crate::hibernate::WakeAdmission::Rejected => "rejected",
-                    crate::hibernate::WakeAdmission::Granted(_) => "granted",
-                }
-            ),
-        };
-        actor.wake_run = Some(WakeRun {
-            flight: 1,
-            source: crate::hibernate::WakeSourceKind::Http,
-            started: Instant::now(),
-            deadline: Instant::now() + Duration::from_secs(30),
-            attempt: 1,
-            permit: Some(wake_permit),
-        });
-        assert!(actor.admit_launch(), "wake-admitted launch proceeds");
-        assert!(actor.launch_permit.is_none(), "no second permit taken");
-        assert_eq!(coord.active(), 1, "only the foreign permit counts");
-    }
-
-    /// Issue #401: the jitter draw bound is the CURRENT backoff
-    /// ceiling (full jitter), not a fixed 1 s window.
-    #[test]
-    fn next_backoff_delay_draws_against_the_current_ceiling() {
-        let seen: Arc<std::sync::Mutex<Vec<u64>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen2 = seen.clone();
-        let deps = SupervisorDeps {
-            jitter: Arc::new(move |max| {
-                seen2.lock().unwrap().push(max);
-                max / 2
-            }),
-            ..Default::default()
-        };
-        let mut actor = test_actor(deps);
-        actor.backoff = RestartBackoff::new(Duration::from_millis(100), Duration::from_secs(30));
-        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(50));
-        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(100));
-        assert_eq!(actor.next_backoff_delay(), Duration::from_millis(200));
-        assert_eq!(*seen.lock().unwrap(), vec![100, 200, 400]);
     }
 
     async fn fake_live_gen(dir: &Path, lease_expiry_ms: u64) -> LiveGen {
@@ -14998,6 +14907,11 @@ mod tests {
                 xfer_quarantine_ms: 3_600_000,
                 departing_retry_base_ms: 1_000,
                 departing_retry_cap_ms: 60_000,
+                pre_deploy_timeout_ms: 60_000,
+                pre_deploy_strict: false,
+                pre_deploy_keep: 3,
+                pre_deploy_retention_ms: 24 * 3600 * 1000,
+                pre_deploy_reuse_ms: 60_000,
                 wal: Some(wal.clone()),
             })),
             ..Default::default()
@@ -15354,6 +15268,11 @@ mod tests {
             xfer_quarantine_ms: 3_600_000,
             departing_retry_base_ms: 10,
             departing_retry_cap_ms: 100,
+            pre_deploy_timeout_ms: 60_000,
+            pre_deploy_strict: false,
+            pre_deploy_keep: 3,
+            pre_deploy_retention_ms: 24 * 3600 * 1000,
+            pre_deploy_reuse_ms: 60_000,
             wal,
         }));
         deps
@@ -18612,7 +18531,7 @@ mod tests {
             warm,
             cold_workers: Default::default(),
             standby: false,
-            live_config: dir.join("config.live.capnp"),
+            files: crate::prewarm::PrewarmFiles::new(dir),
             work_dir: dir.to_path_buf(),
             child_pid: Arc::new(AtomicU32::new(0)),
             started_at: Instant::now(),
@@ -18651,7 +18570,7 @@ mod tests {
         }
     }
 
-    /// H1: `start_prewarm` materializes the watched live config via
+    /// H1: `start_prewarm` materializes the twin compiler input via
     /// the shared atomic writer — 0600 (the twin can carry
     /// secret-bearing text), tmp-in-dir + rename — strips the marker,
     /// and repoints every disk path at owned scratch dirs (chowned to
@@ -18675,10 +18594,7 @@ mod tests {
         std::fs::write(&config_path, text).unwrap();
         let mut spec = test_spec(&dir);
         spec.config_path = config_path;
-        spec.isolation = Some(crate::spec::TenantIsolation {
-            uid: 4242,
-            gid: 4242,
-        });
+        spec.binary = crate::prewarm::recording_compile_workerd(&dir);
         spec.do_storage = Some(crate::spec::DoStorageSpec {
             tenant_dir: dir.join("do"),
             worker_classes: Default::default(),
@@ -18707,9 +18623,7 @@ mod tests {
             "prewarm judges cold workers before the old generation drains"
         );
         assert!(ctx.task.is_some(), "spawn task dispatched");
-        if let Some(t) = ctx.task {
-            t.abort();
-        }
+        drop(ctx.task);
         let live = dir.join("config.live.capnp");
         let meta = std::fs::metadata(&live).unwrap();
         use std::os::unix::fs::PermissionsExt;
@@ -18721,6 +18635,21 @@ mod tests {
         assert!(twin.contains(&scratch.join("disk-0").to_string_lossy().to_string()));
         assert!(!twin.contains("/real/do"), "no live path leaked: {twin}");
         assert!(!std::path::Path::new("/real/do").exists());
+
+        let ev = tokio::time::timeout(Duration::from_secs(5), actor.ev_rx.recv())
+            .await
+            .expect("prewarm launch verdict timed out")
+            .expect("event channel open");
+        assert!(matches!(ev, Ev::PrewarmDone { .. }), "prewarm verdict");
+        let argv = std::fs::read_to_string(dir.join("serve-argv")).unwrap();
+        let files = crate::prewarm::PrewarmFiles::new(&dir);
+        let serve = format!("serve\n{}", files.live_binary.display());
+        assert!(argv.contains(&serve), "{argv}");
+        assert!(argv.contains("--watch"), "{argv}");
+        assert!(argv.contains("--binary"), "{argv}");
+        assert!(argv.contains(&files.env_file_arg()), "{argv}");
+        assert!(files.live_binary.metadata().unwrap().len() > 0);
+        assert!(files.final_binary.metadata().unwrap().len() > 0);
     }
 
     /// H0: a DO spec whose render carries no `of-switch` marker
@@ -18774,6 +18703,32 @@ mod tests {
         assert!(actor.runtime.last_error().is_some());
         assert!(actor.retry_at.is_some(), "bounded retry armed");
         assert_eq!(actor.runtime.stats.launch_fails.load(Ordering::Relaxed), 1);
+    }
+
+    /// Compiler failure falls back without a switch failure, and the
+    /// fallback's own generation dir survives the episode scrub.
+    #[tokio::test]
+    async fn prewarm_compile_failure_falls_back_serialized() {
+        let dir = tmpdir("prewarm-compile-fallback");
+        std::fs::write(dir.join("config.capnp"), "final").unwrap();
+        std::fs::write(dir.join("config.live.capnp"), "twin").unwrap();
+        let mut actor = test_actor(SupervisorDeps::default());
+        actor.prewarm = Some(prewarm_ctx(&dir, 8, None));
+        actor.on_ev(Ev::PrewarmDone {
+            seq: 8,
+            result: Err(SpawnFailure {
+                reason: "prewarm-compile",
+                detail: None,
+            }),
+        });
+        assert!(actor.prewarm_burned);
+        assert!(actor.pending.is_some(), "serialized fallback launched");
+        assert!(actor.runtime.stats.launch_fails.load(Ordering::Relaxed) == 0);
+        assert!(dir.join("config.capnp").exists(), "fallback dir survives");
+        assert!(!dir.join("config.live.capnp").exists(), "episode scrubbed");
+        if let Some(p) = actor.pending.take() {
+            p.task.abort();
+        }
     }
 
     /// M3: a prewarm SPAWN in flight is a launch attempt — a stray
@@ -18932,16 +18887,13 @@ mod tests {
     }
 
     /// M2+H1+L1: the swap drains pending waitUntil work only up to
-    /// the do-switch bound (counting the cut), rewrites the live
-    /// config via the atomic writer (0600), waits the marker, and
+    /// the do-switch bound (counting the cut), activates the compiled
+    /// final artifact (0600), waits the marker, and
     /// re-probes before handing back a LIVE process.
     #[tokio::test]
     async fn swap_finalize_drains_then_swaps() {
         let dir = tmpdir("swap-final");
-        let live_config = dir.join("config.live.capnp");
-        std::fs::write(&live_config, "TWIN").unwrap();
-        let final_config = dir.join("config.capnp");
-        std::fs::write(&final_config, "FINAL").unwrap();
+        let files = crate::prewarm::compiled_swap_files_for_test(&dir, "FINAL");
         // Probe endpoint that always reports pending work — the drain
         // must bound at wu_grace and count the truncation. TCP stub:
         // the sandbox forbids unix binds and the probe path is
@@ -18962,28 +18914,24 @@ mod tests {
         });
         let gen = swap_finalize(
             warm,
-            live_config.clone(),
-            final_config,
+            files.clone(),
             vec![],
             Duration::from_secs(5),
             Duration::from_millis(80),
             Duration::from_millis(120),
             Duration::from_millis(150),
-            None,
             "t".into(),
         )
         .await
         .expect("swap completes");
-        assert_eq!(std::fs::read_to_string(&live_config).unwrap(), "FINAL");
+        let live = std::fs::read_to_string(&files.live_binary).unwrap();
+        assert_eq!(live, "FINAL");
         use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&live_config)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
+        let mode = std::fs::metadata(&files.live_binary)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
         let mut gen = gen;
         let _ = terminate_child(&mut gen.child.inner, gen.pid, Duration::from_millis(100)).await;
     }
@@ -19001,14 +18949,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let res = swap_finalize(
             warm,
-            dir.join("live.capnp"),
-            dir.join("config.capnp"),
+            crate::prewarm::PrewarmFiles::new(&dir),
             vec![],
             Duration::from_secs(1),
             Duration::from_millis(60),
             Duration::from_millis(100),
             Duration::from_millis(50),
-            None,
             "t".into(),
         )
         .await;
@@ -19490,8 +19436,7 @@ mod tests {
     #[tokio::test]
     async fn abort_pending_kills_in_flight_swap_and_retires_dir() {
         let dir = tmpdir("abort-swap");
-        std::fs::write(dir.join("config.live.capnp"), "TWIN").unwrap();
-        std::fs::write(dir.join("config.capnp"), "FINAL").unwrap();
+        let files = crate::prewarm::compiled_swap_files_for_test(&dir, "FINAL");
         let mut actor = test_actor(SupervisorDeps::default());
         actor.runtime.test_set_state(TenantState::Ready);
         // Hold the marker peer open — the swap task parks on the
@@ -19501,18 +19446,16 @@ mod tests {
         let mut warm = fake_warm_gen(&dir, true).await;
         warm.gen.control = b;
         let warm_pid = warm.gen.pid;
-        let task_dir = dir.clone();
+        let task_files = files.clone();
         let task = tokio::spawn(async move {
             let _ = swap_finalize(
                 warm,
-                task_dir.join("config.live.capnp"),
-                task_dir.join("config.capnp"),
+                task_files,
                 vec![],
                 Duration::from_secs(60),
                 Duration::from_millis(50),
                 Duration::from_secs(5),
                 Duration::from_millis(50),
-                None,
                 "t".into(),
             )
             .await;
@@ -19910,7 +19853,7 @@ mod tests {
     /// pre-clear closed (remove_stale_socket's type check) — and a
     /// PARTIAL pass leaves already-cleared paths unlinked while the
     /// offending entry survives; the caller aborts the swap before
-    /// the watched write.
+    /// activation.
     #[test]
     fn swap_preclear_non_socket_fails_closed_partial() {
         let dir = tmpdir("preclear-nonsock");
@@ -19991,18 +19934,12 @@ mod tests {
         let dir = tmpdir("swap-child-exit");
         let sock_dir = dir.join("sock");
         std::fs::create_dir_all(&sock_dir).unwrap();
-        let live_config = dir.join("config.live.capnp");
-        std::fs::write(&live_config, "TWIN").unwrap();
-        let final_config = dir.join("config.capnp");
-        std::fs::write(
-            &final_config,
-            format!(
-                "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n    (name = \"of-switch\", address = \"unix:{}\", http = (), service = \"of-wu-probe\"),\n  ],\n",
-                sock_dir.join("w0.sock").display(),
-                sock_dir.join("of-sw.sock").display()
-            ),
-        )
-        .unwrap();
+        let final_text = format!(
+            "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n    (name = \"of-switch\", address = \"unix:{}\", http = (), service = \"of-wu-probe\"),\n  ],\n",
+            sock_dir.join("w0.sock").display(),
+            sock_dir.join("of-sw.sock").display()
+        );
+        let files = crate::prewarm::compiled_swap_files_for_test(&dir, &final_text);
         // A short-lived child stands in for the execve'd image that
         // fatals on reload — it exits ~200 ms into the marker wait.
         let (keep, b) = tokio::net::UnixStream::pair().unwrap();
@@ -20033,14 +19970,12 @@ mod tests {
         let t0 = Instant::now();
         let res = swap_finalize(
             warm,
-            live_config.clone(),
-            final_config,
+            files.clone(),
             vec![],
             Duration::from_secs(60),
             Duration::from_millis(50),
             Duration::from_millis(200),
             Duration::ZERO,
-            None,
             "t".into(),
         )
         .await;
@@ -20051,19 +19986,25 @@ mod tests {
             "must not drain ready_timeout on a dead child: {:?}",
             t0.elapsed()
         );
-        // The watched write DID land — the failure is the reload's
-        // child death, not the pre-clear or the write.
+        // The compiled final artifact DID land — the failure is the
+        // reload's child death, not the pre-clear or the activation.
         assert!(
-            std::fs::read_to_string(&live_config)
+            std::fs::read_to_string(&files.live_binary)
                 .unwrap()
                 .contains("of-switch"),
-            "final bytes were written before the marker wait"
+            "final artifact was installed before the marker wait"
+        );
+        assert!(
+            std::fs::read_to_string(&files.reload_trigger)
+                .unwrap()
+                .contains("generation 1"),
+            "reload trigger fired before the marker wait"
         );
         drop(keep);
     }
 
-    /// r5: a pre-clear refusal aborts the swap BEFORE the watched
-    /// live config is rewritten — the twin bytes survive and the warm
+    /// r5: a pre-clear refusal aborts the swap BEFORE the compiled
+    /// final is activated — the twin bytes survive and the warm
     /// child is terminated (never a reload against an unclearable
     /// bind).
     #[tokio::test]
@@ -20075,38 +20016,30 @@ mod tests {
         // pre-clear refuses rather than unlink it.
         let planted = sock_dir.join("w0.sock");
         std::fs::write(&planted, b"not a socket").unwrap();
-        let live_config = dir.join("config.live.capnp");
-        std::fs::write(&live_config, "TWIN").unwrap();
-        let final_config = dir.join("config.capnp");
-        std::fs::write(
-            &final_config,
-            format!(
-                "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n  ],\n",
-                planted.display()
-            ),
-        )
-        .unwrap();
+        let final_text = format!(
+            "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n  ],\n",
+            planted.display()
+        );
+        let files = crate::prewarm::compiled_swap_files_for_test(&dir, &final_text);
         let warm = fake_warm_gen(&dir, true).await;
         let warm_pid = warm.gen.pid;
         let res = swap_finalize(
             warm,
-            live_config.clone(),
-            final_config,
+            files.clone(),
             vec![],
             Duration::from_secs(5),
             Duration::from_millis(50),
             Duration::from_millis(200),
             Duration::ZERO,
-            None,
             "t".into(),
         )
         .await;
         let err = res.err().expect("unclearable bind must fail the swap");
         assert_eq!(err.reason, "swap-preclear", "{err:?}");
         assert_eq!(
-            std::fs::read_to_string(&live_config).unwrap(),
+            std::fs::read_to_string(&files.live_binary).unwrap(),
             "TWIN",
-            "watched config never rewritten on a refused pre-clear"
+            "compiled config never activated on a refused pre-clear"
         );
         assert!(planted.exists(), "planted file survives");
         let deadline = Instant::now() + Duration::from_secs(3);
@@ -20125,16 +20058,12 @@ mod tests {
         let dir = tmpdir("swapkill-early");
         let sock_dir = dir.join("sock");
         std::fs::create_dir_all(&sock_dir).unwrap();
-        std::fs::write(dir.join("config.live.capnp"), "TWIN").unwrap();
-        std::fs::write(
-            dir.join("config.capnp"),
-            format!(
-                "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n    (name = \"of-switch\", address = \"unix:{}\", http = (), service = \"of-wu-probe\"),\n  ],\n",
-                sock_dir.join("w0.sock").display(),
-                sock_dir.join("of-sw.sock").display()
-            ),
-        )
-        .unwrap();
+        let final_text = format!(
+            "  sockets = [\n    (name = \"w0\", address = \"unix:{}\", http = (), service = \"w0\"),\n    (name = \"of-switch\", address = \"unix:{}\", http = (), service = \"of-wu-probe\"),\n  ],\n",
+            sock_dir.join("w0.sock").display(),
+            sock_dir.join("of-sw.sock").display()
+        );
+        let _files = crate::prewarm::compiled_swap_files_for_test(&dir, &final_text);
         let mut actor = test_actor(SupervisorDeps::default());
         actor.tenant_id = "t-swapkill".into();
         actor.runtime.test_set_state(TenantState::Ready);

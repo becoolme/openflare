@@ -140,6 +140,15 @@ pub struct AckCapabilities {
     /// closed); same-worker decls remain under `workflows`.
     #[serde(default)]
     pub workflows_cross_worker: bool,
+    /// Queued Workflow admission (`admissionMode` + `queueDepthLimit`)
+    /// is understood by the desired-state parser AND applied by the
+    /// Workflow backend this cell runs. A pre-queue-admission cell
+    /// rejects the unknown declaration fields through
+    /// `deny_unknown_fields`, so the control plane only publishes queued
+    /// admission onto cells that claim it. Omitted while false (rolling
+    /// upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub workflows_queue_admission: bool,
     /// RV-R70: STORAGE_PURGE executor wired (`[storage_purge]` backend
     /// built successfully) — the control plane only dispatches
     /// KV/R2 purge ops onto cells that claim it. Absent ⇒ the purge
@@ -433,6 +442,13 @@ pub struct AckCapabilities {
     /// fail closed). Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub version_traffic_splits: bool,
+    /// `DO_PRE_DEPLOY_SNAPSHOT_LIST`/`DO_PRE_DEPLOY_RESTORE` cell-ops
+    /// relay wired (`[[pods]]` loopback bases): the control plane only
+    /// dispatches pre-deploy snapshot operations onto cells that claim
+    /// it. Absent ⇒ the ops are never queued for this cell (fail
+    /// closed). Omitted while false (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub do_pre_deploy_restore: bool,
 }
 
 /// `standaloneContainersPublicTcp` capability body.

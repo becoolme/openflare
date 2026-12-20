@@ -319,6 +319,7 @@ impl Harness {
             Some(&self.exec),
             None,
             None,
+            None,
             seen,
             executed,
             None,

@@ -19,14 +19,12 @@ async fn finalize_standby(
 ) -> Result<PendingGen, SpawnFailure> {
     swap_finalize(
         warm,
-        dir.join("config.live.capnp"),
-        dir.join("config.capnp"),
+        crate::prewarm::PrewarmFiles::new(dir),
         vec![],
         timeout,
         Duration::from_millis(60),
         Duration::from_millis(100),
         Duration::from_millis(50),
-        None,
         "t".into(),
     )
     .await
@@ -71,7 +69,8 @@ async fn standby_activates_over_the_control_channel() {
     );
     assert_eq!(gen.pid, pid, "same process");
     assert_eq!(peer.await.unwrap().0, "{\"event\":\"activate\"}\n");
-    assert!(!dir.join("config.live.capnp").exists());
+    let files = crate::prewarm::PrewarmFiles::new(&dir);
+    assert!(!files.live_binary.exists() && !files.reload_trigger.exists());
     assert!(gen.child.inner.try_wait().unwrap().is_none(), "still runs");
     let _ = terminate_child(&mut gen.child.inner, gen.pid, Duration::from_millis(100)).await;
 }
@@ -192,6 +191,7 @@ async fn start_prewarm_picks_standby_only_for_do_storage() {
         std::fs::write(&config_path, text).unwrap();
         let mut spec = test_spec(&dir);
         spec.config_path = config_path.clone();
+        spec.binary = crate::prewarm::recording_compile_workerd(&dir);
         spec.do_storage = has_do.then(|| crate::spec::DoStorageSpec {
             tenant_dir: dir.join("do"),
             worker_classes: Default::default(),
@@ -208,14 +208,18 @@ async fn start_prewarm_picks_standby_only_for_do_storage() {
         ctx.task.take().unwrap().await.unwrap();
         assert_eq!(ctx.standby, standby);
         let (config, args) = launcher.0.lock().unwrap().pop().expect("launched");
-        let live = dir.join("config.live.capnp");
+        let files = crate::prewarm::PrewarmFiles::new(&dir);
         if standby {
             assert_eq!(config, config_path);
             assert!(args.contains(&"--do-standby".to_string()), "{args:?}");
             assert!(!args.contains(&"--watch".to_string()), "{args:?}");
-            assert!(!live.exists() && !dir.join("prewarm-disks").exists());
+            // Nothing is compiled or twinned for a standby process.
+            for f in [&files.live_text, &files.live_binary, &files.final_binary] {
+                assert!(!f.exists(), "{}", f.display());
+            }
+            assert!(!dir.join("prewarm-disks").exists());
         } else {
-            assert_eq!(config, live);
+            assert_eq!(config, files.live_binary);
             assert!(args.contains(&"--watch".to_string()), "{args:?}");
             assert!(!args.contains(&"--do-standby".to_string()), "{args:?}");
         }

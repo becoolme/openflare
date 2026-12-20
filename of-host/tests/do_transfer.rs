@@ -24,7 +24,7 @@ mod common;
 use common::*;
 use of_host::do_placement_store::ManifestDoPlacement;
 use of_host::state::TenantState;
-use of_host::supervisor::{DoSnapCtx, SupervisorCmd, SupervisorDeps, TenantRuntime};
+use of_host::supervisor::{SupervisorCmd, SupervisorDeps, TenantRuntime};
 use of_objstore::{MemoryStore, ObjectStore};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -51,18 +51,7 @@ fn deps_with(
     tmp_root: &Path,
 ) -> SupervisorDeps {
     let mut deps = SupervisorDeps::default();
-    deps.do_snap = Some(Arc::new(DoSnapCtx {
-        store,
-        placement: plc.clone(),
-        tmp_root: tmp_root.to_path_buf(),
-        interval_ms: 3_600_000,
-        jitter_ms: 0,
-        departing_max_ms: 60_000,
-        xfer_quarantine_ms: 7 * 24 * 3600 * 1000,
-        departing_retry_base_ms: 50,
-        departing_retry_cap_ms: 500,
-        wal: None,
-    }));
+    deps.do_snap = Some(Arc::new(do_snap_ctx(store, plc.clone(), tmp_root, None)));
     deps.placement = plc;
     deps
 }
@@ -2434,18 +2423,12 @@ fn deps_with_wal(
         tmp_root.to_path_buf(),
         Arc::new(|| 1_000_000u64),
     ));
-    deps.do_snap = Some(Arc::new(DoSnapCtx {
+    deps.do_snap = Some(Arc::new(do_snap_ctx(
         store,
-        placement: plc.clone(),
-        tmp_root: tmp_root.to_path_buf(),
-        interval_ms: 3_600_000,
-        jitter_ms: 0,
-        departing_max_ms: 60_000,
-        xfer_quarantine_ms: 7 * 24 * 3600 * 1000,
-        departing_retry_base_ms: 50,
-        departing_retry_cap_ms: 500,
-        wal: Some(wal),
-    }));
+        plc.clone(),
+        tmp_root,
+        Some(wal),
+    )));
     deps.placement = plc;
     deps
 }

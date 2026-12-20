@@ -627,6 +627,17 @@ pub fn build_controller(
     })
 }
 
+/// Whether this cell is configured with a Workflow backend that can apply
+/// queued admission. The parser and vendored engine support are properties
+/// of this controller/host generation; the backend itself exists only where
+/// at least one of-host pod is configured. A control-plane-only cell has no
+/// place to create or run an instance, so it must not claim the bit. Like
+/// the other capability bits this describes static backend support, not a
+/// live pod-health verdict.
+pub fn workflow_backend_present(pods: &[crate::file_channel::FilePodSpec]) -> bool {
+    !pods.is_empty()
+}
+
 /// T21: cron construction — durable claim log + delivery invoker.
 ///
 /// Returns `(log, invoker, lease, lease_ttl, cron_capable)`:
@@ -876,7 +887,18 @@ pub fn build_objstore_sections(
 
 #[cfg(test)]
 mod tests {
-    use super::{default_holder_from, SHARED_CRON_HOLDER};
+    use super::{default_holder_from, workflow_backend_present, SHARED_CRON_HOLDER};
+
+    #[test]
+    fn workflows_queue_admission_requires_a_runtime_pod_backend() {
+        assert!(!workflow_backend_present(&[]));
+        let pods = [crate::file_channel::FilePodSpec {
+            id: "pod-0".to_string(),
+            dir: "/pod".to_string(),
+            readyz: "http://127.0.0.1:9091".to_string(),
+        }];
+        assert!(workflow_backend_present(&pods));
+    }
 
     #[test]
     fn default_holder_prefers_pod_name_then_hostname() {
