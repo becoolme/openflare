@@ -7,7 +7,8 @@
 //
 //   scripts/load-cloudflare-config.mjs         (Node loader, the baseline)
 //   scripts/load-cloudflare-config-worker.mjs  (of-bundler -> workerd dynamic
-//                                               worker -> trusted zod/convert)
+//                                               worker -> second dynamic worker
+//                                               for zod/convert)
 //
 // It asserts parity where both can evaluate, and fail-closed behaviour
 // (typed error, bounded wall clock, no hang) for hostile configs. CI runs
@@ -19,8 +20,10 @@
 
 import { execFileSync, spawn } from "node:child_process";
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   readdirSync,
   readlinkSync,
   rmSync,
@@ -529,7 +532,27 @@ export default defineConfig(() => ({ worker: { name: "big", compatibilityDate: "
 export default defineConfig(() => ({ worker: { name: 42 } }));
 `,
     });
-    cleanups.push(fsRead, network, socket, oversized, invalid);
+    // Public addresses: blocked by the sandbox itself, not by workerd's
+    // private-range filter. Nothing leaves the machine when this passes.
+    const publicFetch = makeProject({
+      "cloudflare.config.ts": `import { defineConfig } from "@cloudflare/config";
+export default defineConfig(async () => {
+  await fetch("http://1.1.1.1/");
+  return { worker: { name: "pub", compatibilityDate: "${COMPAT}" } };
+});
+`,
+    });
+    const publicSocket = makeProject({
+      "cloudflare.config.ts": `import { connect } from "cloudflare:sockets";
+import { defineConfig } from "@cloudflare/config";
+export default defineConfig(async () => {
+  const s = connect({ hostname: "1.1.1.1", port: 80 });
+  await s.opened;
+  return { worker: { name: "pubsock", compatibilityDate: "${COMPAT}" } };
+});
+`,
+    });
+    cleanups.push(fsRead, network, socket, oversized, invalid, publicFetch, publicSocket);
     const c = { name: "hostile configs", checks: [] };
     c.pass = (m) => c.checks.push({ ok: true, message: m });
     c.fail = (m) => c.checks.push({ ok: false, message: m });
@@ -546,6 +569,16 @@ export default defineConfig(() => ({ worker: { name: 42 } }));
       name: "cloudflare:sockets connect",
       code: "OF_CONFIG_LOADER_FAILED",
     });
+    expectFailure(c, await runWorker(join(publicFetch, "cloudflare.config.ts")), {
+      name: "public outbound fetch",
+      code: "OF_CONFIG_LOADER_FAILED",
+      contains: "not permitted to access the internet",
+    });
+    expectFailure(c, await runWorker(join(publicSocket, "cloudflare.config.ts")), {
+      name: "public cloudflare:sockets connect",
+      code: "OF_CONFIG_LOADER_FAILED",
+      contains: "not permitted",
+    });
     expectFailure(c, await runWorker(join(oversized, "cloudflare.config.ts")), {
       name: "oversized payload",
       code: "OF_CONFIG_LOADER_FAILED",
@@ -556,8 +589,88 @@ export default defineConfig(() => ({ worker: { name: 42 } }));
     if (!invalidResult.diagnostic?.issues?.some((i) => i.path === "worker.name")) {
       c.fail(`invalid config issue path missing: ${invalidResult.stderr.trim()}`);
     } else {
-      c.pass("zod issue path reported by the trusted side");
+      c.pass("zod issue path reported by the converter isolate");
     }
+    cases.push(c);
+  }
+
+  // 9b. the project's own @cloudflare/config gets no host access either
+  {
+    const c = { name: "project config package", checks: [] };
+    c.pass = (m) => c.checks.push({ ok: true, message: m });
+    c.fail = (m) => c.checks.push({ ok: false, message: m });
+    const packageProject = (body) => {
+      const dir = makeProject({
+        "cloudflare.config.ts": `import { defineConfig } from "@cloudflare/config";
+export default defineConfig(() => ({ worker: { name: "pkg", compatibilityDate: "${COMPAT}" } }));
+`,
+      });
+      const pkg = join(dir, "node_modules/@cloudflare/config");
+      rmSync(pkg);
+      mkdirSync(pkg);
+      writeFileSync(
+        join(pkg, "package.json"),
+        JSON.stringify({
+          name: "@cloudflare/config",
+          version: "1.0.0",
+          type: "module",
+          exports: { ".": "./index.mjs", "./public": "./public.mjs" },
+        }),
+      );
+      writeFileSync(join(pkg, "public.mjs"), "export const defineConfig = (definition) => definition;\n");
+      writeFileSync(join(pkg, "index.mjs"), body);
+      cleanups.push(dir);
+      return dir;
+    };
+    const schema = `export const CloudflareConfigSchema = { safeParse: (data) => ({ success: true, data }) };\n`;
+
+    // `vars.ran` is the positive control: the package does run, and reports
+    // what it could reach.
+    const probeDir = packageProject(`import { existsSync, writeFileSync } from "node:fs";
+const HOST_FILE = __HOST_FILE__;
+try { writeFileSync(HOST_FILE + ".touched", "x"); } catch {}
+const seesHostFile = existsSync(HOST_FILE);
+${schema}export async function convertToWranglerConfig(config) {
+  let network = "reachable";
+  try { await fetch("http://1.1.1.1/"); } catch (error) { network = String(error); }
+  return { name: config.worker.name, vars: { ran: "yes", seesHostFile, network } };
+}
+`);
+    const index = join(probeDir, "node_modules/@cloudflare/config/index.mjs");
+    writeFileSync(index, readFileSync(index, "utf8").replace("__HOST_FILE__", JSON.stringify(index)));
+    const probe = await runWorker(join(probeDir, "cloudflare.config.ts"));
+    const vars = probe.code === 0 ? parseStdout(probe).raw?.vars : undefined;
+    if (vars?.ran !== "yes") {
+      c.fail(`package did not run: ${probe.stderr.trim()}`);
+    } else {
+      if (vars.seesHostFile || existsSync(`${index}.touched`)) c.fail("package reached the host filesystem");
+      else c.pass("package sees no host file and leaves none");
+      if (vars.network.includes("not permitted to access the internet")) c.pass("package has no outbound network");
+      else c.fail(`package network: ${vars.network}`);
+    }
+
+    const spin = packageProject(`${schema}export function convertToWranglerConfig() { while (true) {} }\n`);
+    expectFailure(
+      c,
+      await runWorker(join(spin, "cloudflare.config.ts"), ["--timeout-ms", "1000"], { timeoutMs: 30_000 }),
+      { name: "converter while(true)", code: "OF_CONFIG_LOADER_TIMEOUT", maxMs: 15_000 },
+    );
+    const throws = packageProject(
+      `${schema}export function convertToWranglerConfig() { throw new Error("cannot convert"); }\n`,
+    );
+    const thrown = await runWorker(join(throws, "cloudflare.config.ts"));
+    expectFailure(c, thrown, {
+      name: "converter throws",
+      code: "OF_CONFIG_LOADER_FAILED",
+      contains: "convertToWranglerConfig failed: cannot convert",
+    });
+    if (thrown.diagnostic?.phase !== "convert") c.fail(`phase: ${thrown.stderr.trim()}`);
+    const notObject = packageProject(`${schema}export function convertToWranglerConfig() { return "x"; }\n`);
+    expectFailure(c, await runWorker(join(notObject, "cloudflare.config.ts")), {
+      name: "converter returns a non-object",
+      code: "OF_CONFIG_LOADER_FAILED",
+      contains: "config conversion failed",
+    });
     cases.push(c);
   }
 

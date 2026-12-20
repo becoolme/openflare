@@ -5,8 +5,9 @@ accept `--config-sandbox=worker` for both `cloudflare.config.*` and
 `wrangler.config.ts` / `.js`; the default remains `node`, so existing
 projects and scripts keep their current behaviour. The sandbox runs the
 config bundle in a workerd dynamic worker — no host filesystem, no
-outbound network — and keeps validation and `convertToWranglerConfig` on
-the trusted side. When Node mode evaluates an executable config, `of`
+outbound network — and runs the project's own validation and
+`convertToWranglerConfig` in a second dynamic worker with the same
+restrictions. When Node mode evaluates an executable config, `of`
 prints a stderr warning naming the file and warning that project code can
 access files and the network under the invoking user; never run
 `of check` on untrusted pull requests in Node mode.
@@ -14,7 +15,7 @@ access files and the network under the invoking user; never run
 Code:
 
 - `scripts/load-cloudflare-config-worker.mjs` — production driver source
-  (bundle → dynamic worker → JSON → trusted zod/convert for
+  (bundle → dynamic worker → JSON → zod/convert in a second worker for
   `cloudflare.config.*`, or raw wrangler object for `wrangler.config.*`),
   embedded in `of` and materialized with its two shims as one
   content-addressed tree;
@@ -64,9 +65,12 @@ evaluation step without changing the resulting `RawConfig`.
         │                                  │
         │                                  └─ 512 KiB payload cap
         ▼
- JSON {config, issues} ── 3. trusted side ──> CloudflareConfigSchema (zod)
-                                             -> convertToWranglerConfig()
-                                             -> RawConfig
+ JSON {config, issues} ── 3. second dynamic worker (separate isolate)
+        │                     project's @cloudflare/config, bundled in step 1
+        │                     CloudflareConfigSchema (zod)
+        │                     -> convertToWranglerConfig()
+        ▼
+ JSON {raw} or {issues} ── 4. driver checks shape and size ──> RawConfig
 ```
 
 `scripts/load-cloudflare-config-worker.mjs` prints the same
@@ -144,12 +148,13 @@ Isolation results (reproduced by `verify.mjs`):
 - `readFileSync("/etc/passwd")` fails with workerd's virtual-FS
   `no such file or directory`; no host bytes reach the config;
 - `fetch("http://169.254.169.254/…")` and a raw
-  `cloudflare:sockets` `connect()` to the same address both fail: a
-  dynamic worker's `globalOutbound` defaults to the null client channel,
-  so the sandbox is not an SSRF pivot. The JS-visible fetch error is an
-  opaque `internal error; reference = …`; sockets report
-  `cannot connect to the specified address`. Callers see a generic
-  evaluation failure either way;
+  `cloudflare:sockets` `connect()` fail, for private and public
+  addresses: both dynamic workers are loaded with an explicit
+  `globalOutbound: null`. The JS-visible fetch error says the worker is
+  not permitted to access the internet;
+- the project's `@cloudflare/config` runs under the same rules in its own
+  isolate, so it cannot touch the host and the config cannot tamper with
+  the validator;
 - the dynamic worker gets no bindings, secrets or inherited env beyond
   the explicit `process.env` map described below.
 
@@ -190,8 +195,8 @@ Cloudflare's loader resolves *any* definition — top-level, `worker`,
 cross the JSON boundary, so the worker wrapper mirrors that resolver
 (`normalizeWorkerEntrypoint`, `normalizeWorkerEnv`,
 `normalizeContainerReferences`, `resolveAndParseConfig`) and sends the
-resolved value plus any custom container issues. The trusted side then
-runs the real `CloudflareConfigSchema` and merges the reported issues.
+resolved value plus any custom container issues. The second worker reports
+those issues, or runs the real `CloudflareConfigSchema` when there are none.
 
 Covered by tests:
 
@@ -263,20 +268,20 @@ identical.
 2. **`process`.** Only `env` (allowlisted), `cwd()` and `platform` exist.
    `process.argv`, `process.exit`, timers beyond workerd's globals and
    Node built-ins that need privileges are absent.
-3. **Package version.** The sandbox bundles `@cloudflare/config` from
-   the `of` install (repo pin `1.0.0-rc.3`) and converts with the same
-   copy. The Node path uses the project's installed package and requires
-   it to be resolvable from the config file. Target the version pinned by
-   `of` when using the sandbox.
+3. **Package version.** Both paths use the project's installed
+   `@cloudflare/config` and require it to be resolvable from the config
+   file. In worker mode the package must also run in workerd with
+   `nodejs_compat`; one that needs other host access fails with
+   `phase: "convert"`.
 4. **Files and module URLs.** There is no host filesystem. Configs that
    read a JSON/TOML file next to themselves (or `import.meta.url`/resolve
    paths against a real file) fail or see nothing; importing a JSON module
    through the bundler still works.
 5. **`cwd`.** `process.cwd()` is the canonicalized project directory;
    the dynamic worker's real FS is empty.
-6. **Validation placement.** The worker returns raw JSON; zod runs in
-   the trusted driver. `convertToWranglerConfig` never sees untrusted
-   code, only validated data.
+6. **Validation placement.** The config worker returns raw JSON; zod and
+   `convertToWranglerConfig` run in a second dynamic worker. The host
+   driver executes no project code and only accepts bounded JSON back.
 7. **One-shot evaluation.** `workerLoader.get("cf-config", …)` is called
    once per helper process; no module cache is reused across deploys.
 8. **Environment.** Same allowlist as the Node child; no
@@ -309,8 +314,9 @@ cargo test --manifest-path of-bundler/Cargo.toml
 | dependencies | imported project helper is reported by both paths |
 | dynamic import | a `import()` chunk is shipped, evaluated, and its source reported |
 | host FS | `readFileSync` fails with `OF_CONFIG_LOADER_FAILED` |
-| network | `fetch` and `cloudflare:sockets` connects fail with `OF_CONFIG_LOADER_FAILED` |
-| oversized payload | 600 KiB result is refused before the trusted side buffers it |
+| network | `fetch` and `cloudflare:sockets` connects to private and public addresses fail with `OF_CONFIG_LOADER_FAILED` |
+| project config package | a replaced `@cloudflare/config` runs, but sees no host file, writes none and has no network; a hang, a throw and a non-object result fail closed |
+| oversized payload | 600 KiB result is refused before the converter sees it |
 | invalid config | `OF_CONFIG_INVALID`, issue path `worker.name` |
 | `while (true)` | `OF_CONFIG_LOADER_TIMEOUT` within a bounded wall clock, no hang |
 | missing workerd | fail closed with an actionable message |
@@ -337,12 +343,10 @@ job instead of turning the suite into silent skips.
   run against real projects; `worker` is opt-in per command.
 - **workerd must be installed wherever deploys run.** It is the same
   pinned binary `of serve` uses, but the sandbox does not download it.
-- **Trusted-side package execution.** The host-side validation/conversion
-  step imports the worker project's `@cloudflare/config` with the invoking
-  user's privileges. Worker mode isolates the config module itself; it is
-  not a supply-chain sandbox for a malicious or compromised copy of that
-  package.
-- **Package version drift.** Evaluation-time definitions and trusted-side
+- **The result is still project-controlled.** The sandbox protects the
+  machine that evaluates the config. It does not judge the resulting
+  config, which a project or its packages can shape freely.
+- **Package version drift.** Evaluation-time definitions and
   validation both resolve `@cloudflare/config` from the worker project,
   but the dynamic-worker's definition resolver is mirrored inside the
   driver. A project that pins a version with different nested-definition
@@ -377,8 +381,9 @@ job instead of turning the suite into silent skips.
 
 - 2026-12-19: the sandbox driver and both shims are embedded in `of` and
   materialized together, making worker mode available to single-file
-  installs. `@cloudflare/config` validation/conversion now resolves the
-  package from the worker project instead of the driver's location.
+  installs. `@cloudflare/config` validation/conversion now uses the
+  worker project's package and runs in a second dynamic worker. Both
+  workers are loaded with an explicit `globalOutbound: null`.
 - 2026-12-16: the sandbox driver evaluates `wrangler.config.ts` / `.js`
   (`--format wrangler`) as well as `cloudflare.config.*`; Node mode emits
   a stderr warning naming the file before executable config evaluation.

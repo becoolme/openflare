@@ -185,8 +185,8 @@ const CF_CONFIG_LOADER_TIMEOUT_ENV: &str = "OF_CF_CONFIG_LOADER_TIMEOUT_MS";
 const CF_CONFIG_LOADER_TIMEOUT_MS: u64 = 60_000;
 const CF_CONFIG_LOADER_TIMEOUT_RANGE_MS: std::ops::RangeInclusive<u64> = 100..=600_000;
 /// Node helper for the `--config-sandbox=worker` path: bundles the config,
-/// evaluates it in a workerd dynamic worker, validates and converts on the
-/// trusted side. The driver and its shims are embedded in
+/// evaluates it in a workerd dynamic worker, validates and converts in a
+/// second one. The driver and its shims are embedded in
 /// `cf_sandbox_loader_embed`; the override remains for development.
 const CF_CONFIG_SANDBOX_LOADER_ENV: &str = "OF_CF_CONFIG_SANDBOX_LOADER";
 /// Wall-clock deadline for ONE dynamic-worker evaluation (bounded; default
@@ -431,7 +431,7 @@ pub enum MetaSource {
 /// `Node` is the historical default: Cloudflare's own loader runs in a
 /// restricted (but unsandboxed) Node child process. `Worker` runs the same
 /// loader contract inside a workerd dynamic worker (no host filesystem, no
-/// outbound network) and keeps validation/conversion on the trusted side.
+/// outbound network) and validates/converts in a second one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum ConfigSandbox {
     /// `scripts/load-cloudflare-config.mjs` (default; unchanged behaviour).
