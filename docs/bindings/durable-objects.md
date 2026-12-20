@@ -158,12 +158,13 @@ of pinning the old one until their session ends. Each force-closed socket
 increments `of_host_ws_force_closed_total`. Ordinary in-flight requests
 still drain normally up to the cap.
 
-**Checking the local data.** The new generation never launches on a class
-directory that has not been checked. The full check reads every database from
-end to end, so its cost grows with the stored data. `of-host` skips that scan
+**Checking the local data.** When a class has a committed snapshot, its local
+directory is checked against that snapshot before the new generation launches.
+The full check reads the databases listed in the snapshot from end to end, so
+its cost grows with the stored data. `of-host` skips that scan
 only when the previous generation held the same placement lease, was the last
 writer of the directory, stopped on request with exit status 0 (not
-force-killed), and left no unfinished replay. Each database then gets a quick
+force-killed), and left no unfinished replay. Each listed database then gets a quick
 check: the file exists, its header is valid, and its length covers every page
 the header counts. A database that fails the quick check sends the directory
 through the full check. The full check also still runs after a crash, a forced
