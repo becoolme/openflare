@@ -2,6 +2,89 @@
   "schemaVersion": 1,
   "definitions": [
     {
+      "file": "runtime-ack-do-pre-deploy-restore-capability.v1.json",
+      "schemaVersion": 1,
+      "id": "runtime.ack.doPreDeployRestore",
+      "version": 1,
+      "owner": "durable-objects",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_name",
+      "cases": [
+        {
+          "id": "true",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "doPreDeployRestore": true
+          },
+          "accept": true,
+          "value": true,
+          "emits": true
+        },
+        {
+          "id": "false",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "doPreDeployRestore": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "absent",
+          "input": {
+            "cron": false,
+            "assets": false
+          },
+          "accept": true,
+          "value": false,
+          "emits": false
+        },
+        {
+          "id": "null",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "doPreDeployRestore": null
+          },
+          "accept": false
+        },
+        {
+          "id": "string",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "doPreDeployRestore": "true"
+          },
+          "accept": false
+        },
+        {
+          "id": "number",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "doPreDeployRestore": 1
+          },
+          "accept": false
+        },
+        {
+          "id": "array",
+          "input": {
+            "cron": false,
+            "assets": false,
+            "doPreDeployRestore": []
+          },
+          "accept": false
+        }
+      ]
+    },
+    {
       "file": "runtime-ack-mtls-certificates-capability.v1.json",
       "schemaVersion": 1,
       "id": "runtime.ack.mtlsCertificates",
@@ -5331,6 +5414,144 @@
       "status": "supported"
     },
     {
+      "id": "runtime.ack.doPreDeployRestore.absent",
+      "input": {
+        "cron": false,
+        "assets": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "durable-objects",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.doPreDeployRestore.array",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doPreDeployRestore": []
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "durable-objects",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.doPreDeployRestore.false",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doPreDeployRestore": false
+      },
+      "accept": true,
+      "value": false,
+      "emits": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "durable-objects",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.doPreDeployRestore.null",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doPreDeployRestore": null
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "durable-objects",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.doPreDeployRestore.number",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doPreDeployRestore": 1
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "durable-objects",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.doPreDeployRestore.string",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doPreDeployRestore": "true"
+      },
+      "accept": false,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "durable-objects",
+      "status": "supported"
+    },
+    {
+      "id": "runtime.ack.doPreDeployRestore.true",
+      "input": {
+        "cron": false,
+        "assets": false,
+        "doPreDeployRestore": true
+      },
+      "accept": true,
+      "value": true,
+      "emits": true,
+      "kind": "serde-wire-input",
+      "layer": "rust-unit",
+      "adapter": "ack-capabilities-serde",
+      "evidenceTest": "cell-controller/tests/wire_fixtures.rs#do_pre_deploy_restore_capability_is_optional_and_has_the_control_plane_wire_name",
+      "basis": {
+        "kind": "pinned-protocol",
+        "ref": "cell-controller/src/ack.rs#AckCapabilities"
+      },
+      "owner": "durable-objects",
+      "status": "supported"
+    },
+    {
       "id": "runtime.ack.mtlsCertificates.absent",
       "input": {
         "cron": false,
@@ -7218,5 +7439,5 @@
       "status": "supported"
     }
   ],
-  "planDigest": "4e5e0888804d6e72bc658dc9bd401ba7a4cb55109cecf2251696e7af2f61e4c1"
+  "planDigest": "424af7be69b45c968f910a4b0f493c52a44b1a9d33f0de74f5760cb8f1d63088"
 }

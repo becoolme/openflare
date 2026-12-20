@@ -319,6 +319,51 @@ re-acquires the next placement epoch so the class can relaunch from the
 restored files. The response reports `writesLostMs`, `fencedEpoch`,
 `resumedEpoch`, `backupKept`, and the restored manifest.
 
+### Control-plane relay through cell-controller
+
+The loopback host operations above are not reachable from the control plane,
+so the cell relays them through the generic cell-ops channel — the same
+control-plane-authenticated pull/ack channel as workflow, cron and
+pod-exclusion ops. Two op kinds exist:
+
+- `DO_PRE_DEPLOY_SNAPSHOT_LIST` with payload `{"uniqueKey": "<64-hex>"}` —
+  the `DONE` result carries `snapshots` in the same shape the host returns
+  (including `writesLostMsAtMs`, the host clock the estimate was measured at).
+- `DO_PRE_DEPLOY_RESTORE` with payload
+  `{"uniqueKey": "<64-hex>", "epoch": 1, "seq": 1234567890, "confirm": true}` —
+  `confirm` defaults to `false`. An unconfirmed op changes nothing: the `DONE`
+  result carries `confirmationRequired: true` and the `writesLostMs` estimate,
+  so the caller can re-issue the same op with `confirm: true` once the
+  estimate is accepted. A confirmed op's `DONE` result carries the restored
+  manifest, `writesLostMs`, `fencedEpoch`, `resumedEpoch` and `backupKept`.
+
+The cell resolves the tenant and the pod itself: the op's `workerId` and
+`uniqueKey` must match a class declaration of the cell's installed signed
+`compute.desired` (a class whose placement moved is served through its new
+worker declaration), the tenant id comes from that document — never from op
+payload — and the pod is the same exclusion-aware rendezvous assignment used
+for workflow/cron delivery. `resourceKey` carries the unique key so ops for
+one class keep their ordering group. The host then applies the same placement
+lease fencing as a direct call. A confirmed restore is journaled before its
+ack and never re-driven: once the request may have reached the host, a relay
+transport failure is a terminal `FAILED` even when the host outcome is
+unknowable, because re-restoring the same snapshot could discard writes made
+after a first restore the ack never reported. The two provably-unconsumed
+cases keep the op `PENDING` for retry instead: typed pre-fence host answers
+(placement held or reserved elsewhere, pod still converging) and
+connect-phase failures (the host never received the request, for example
+while the pod restarts).
+
+Cells report the `doPreDeployRestore` capability bit in the desired ACK when
+the relay is wired (valid `[[pods]]` loopback bases, so the relay executor
+initialised; a missing or invalid pod map leaves the bit off); the control plane only
+dispatches these kinds onto cells that claim it. The confirmed-restore relay
+timeout is 90 seconds, which covers the host drive bounded by the placement
+stage timeout of default configurations (30s lease + 2×5s margin = 40s) with
+headroom; hosts configured with a much larger placement lease can outrun it,
+in which case the op fails terminally while the host-side restore still
+completes or rolls back on its own.
+
 Settings live in `[doSnapshots]` of `of-host.toml`:
 
 | Key | Default | Range | Meaning |
@@ -478,6 +523,13 @@ commits live on that disk alone.
 
 ## Changelog
 
+- 2026-12-20: Added the cell-controller relay for pre-deploy snapshot
+  list/restore (`DO_PRE_DEPLOY_SNAPSHOT_LIST`/`DO_PRE_DEPLOY_RESTORE`
+  cell-op kinds, desired-resolved identity, exclusion-aware rendezvous pod
+  pick, journaled at-most-once confirmed restore) and the
+  `doPreDeployRestore` desired-ACK capability bit. Control-plane API/CLI
+  dispatch is tracked separately; no behavior change for cells without
+  `[[pods]]`.
 - 2026-12-20: Added pre-deploy Durable Object snapshots pinned for rollback
   (last 3 deploys, 24 hours each, rapid-deploy reuse window, time limit,
   optional strict mode) and authenticated host admin list/restore operations

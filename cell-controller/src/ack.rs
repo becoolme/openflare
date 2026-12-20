@@ -442,6 +442,13 @@ pub struct AckCapabilities {
     /// fail closed). Omitted while false (rolling upgrade).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub version_traffic_splits: bool,
+    /// `DO_PRE_DEPLOY_SNAPSHOT_LIST`/`DO_PRE_DEPLOY_RESTORE` cell-ops
+    /// relay wired (`[[pods]]` loopback bases): the control plane only
+    /// dispatches pre-deploy snapshot operations onto cells that claim
+    /// it. Absent ⇒ the ops are never queued for this cell (fail
+    /// closed). Omitted while false (rolling upgrade).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub do_pre_deploy_restore: bool,
 }
 
 /// `standaloneContainersPublicTcp` capability body.
