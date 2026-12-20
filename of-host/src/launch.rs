@@ -235,6 +235,23 @@ impl ProcessWorkerdLauncher {
     }
 }
 
+/// Whether `workerd serve` knows `--do-standby`, by its help text. An
+/// older binary would refuse to start with the flag.
+pub async fn supports_do_standby(binary: &std::path::Path) -> bool {
+    let help = tokio::process::Command::new(binary)
+        .args(["serve", "--help"])
+        .env_clear()
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    match tokio::time::timeout(std::time::Duration::from_secs(10), help).await {
+        Ok(Ok(out)) => [out.stdout, out.stderr]
+            .iter()
+            .any(|text| String::from_utf8_lossy(text).contains("--do-standby")),
+        _ => false,
+    }
+}
+
 /// `--external-addr=<service>=<addr>` argv fragments in the production
 /// order/format. Shared by [`ProcessWorkerdLauncher::argv`] and tests
 /// that spawn workerd outside the launcher (smoke paths drive the same

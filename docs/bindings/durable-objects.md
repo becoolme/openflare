@@ -193,6 +193,7 @@ switchHoldMaxBytes = 33554432 # per-tenant cap on held request bodies (declared 
 
 [supervisor]
 doSwitchWaitUntilGraceMs = 2000 # waitUntil drain on the switch path; must be < switchHoldMs
+doStandbySwitch = false         # activate a waiting process instead of reloading it
 ```
 
 | Key | Default | Range | Meaning |
@@ -202,6 +203,8 @@ doSwitchWaitUntilGraceMs = 2000 # waitUntil drain on the switch path; must be < 
 | `ingress.switchHoldMaxReqs` | `256` | `1`-`1000000` | Held requests per tenant. Beyond it, new arrivals get an immediate `503` (`reason="capacity"`). |
 | `ingress.switchHoldMaxBytes` | `33554432` (32 MiB) | `1`-`17179869184` | Sum of the declared body sizes (`Content-Length`) of held requests per tenant. Beyond it, an immediate `503` (`reason="capacity"`). |
 | `supervisor.doSwitchWaitUntilGraceMs` | `2000` | `0`-`30000` | How long a draining old generation may keep running pending `ctx.waitUntil` work on the switch path. Must be strictly less than `switchHoldMs` (when holding is on), or the host refuses to start. |
+
+| `supervisor.doStandbySwitch` | `false` | `true`/`false` | Start the new generation with `workerd serve --do-standby`: it runs its final config but opens no Durable Object storage. Once the old process has exited and the storage leases are held, the host activates it over the control channel, and it opens the storage and schedules the stored alarms without a reload. Needs a workerd with that flag; the host logs a warning and keeps the reload otherwise. |
 
 The same request and byte caps also bound requests held while a hibernated
 tenant wakes.

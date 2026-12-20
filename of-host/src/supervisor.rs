@@ -109,6 +109,11 @@ pub struct SupervisorParams {
     /// the switch gate is open (the armed warm generation is
     /// load-bearing there; the drain/swap bounds own the episode).
     pub prewarm_ttl: Duration,
+    /// Warm a DO generation in standby (`workerd serve --do-standby`)
+    /// on its final config and activate it once the old generation is
+    /// gone, instead of reloading a twin config. Needs a workerd that
+    /// knows the flag (checked by the binary). Default `false`.
+    pub do_standby: bool,
     /// MIG-17: bounded per-class DO placement pipeline (acquire →
     /// handoff → restore → claim → record fan-out + per-op/total
     /// budgets). See [`crate::do_switch_pipeline::PipeCfg`].
@@ -180,6 +185,7 @@ impl Default for SupervisorParams {
             max_switch_failures: 5,
             preflight_timeout: Duration::from_secs(15),
             prewarm_ttl: Duration::from_secs(20),
+            do_standby: false,
             do_pipeline: crate::do_switch_pipeline::PipeCfg::default(),
             scale_to_zero: None,
             launch_coordinator: None,
@@ -1472,7 +1478,11 @@ struct PrewarmCtx {
     /// Workers the warm generation launched without a warm generation,
     /// judged before the old generation started draining.
     cold_workers: BTreeSet<String>,
-    /// `<work_dir>/config.live.capnp` — the watched live file.
+    /// The warm process runs the final config under `--do-standby`
+    /// and takes the storage over on activation, without a reload.
+    standby: bool,
+    /// `<work_dir>/config.live.capnp` — the watched live file (never
+    /// written in standby).
     live_config: PathBuf,
     /// The attempt's own work dir — `dir_referenced` covers it.
     work_dir: PathBuf,
@@ -1498,6 +1508,9 @@ struct WarmGen {
     /// reopens real storage in-process. `false` = the new spec has no
     /// DO storage; the warm process is already final.
     swap_needed: bool,
+    /// With `swap_needed`: activate the process over its control
+    /// channel instead of rewriting the live file.
+    standby: bool,
     /// Early-flip routes for workers that cannot reach DO storage
     /// through the binding graph — they serve from the warm
     /// generation during the drain window instead of holding.
@@ -2167,6 +2180,7 @@ pub fn spawn_supervisor(
         preflight: None,
         prewarm: None,
         prewarm_ttl: params.prewarm_ttl,
+        do_standby: params.do_standby,
         prewarm_burned: false,
         spent_dir: None,
         burst_gen: None,
@@ -2407,6 +2421,8 @@ struct Actor {
     /// MIG-13-r2/L2: warm-generation lifetime cap, from
     /// `SupervisorParams::prewarm_ttl`.
     prewarm_ttl: Duration,
+    /// `SupervisorParams::do_standby`.
+    do_standby: bool,
     /// MIG-13-r2/L2: prewarm already ran (or expired) for the CURRENT
     /// desired — further attempts for the same desired take the
     /// serialized path instead of parking a second warm process.
@@ -3561,44 +3577,22 @@ impl Actor {
                 return Err("prewarm admission refused".into());
             }
         }
-        let text = std::fs::read_to_string(&attempt.config_path)
-            .map_err(|e| format!("config read: {e}"))?;
-        let scratch = attempt.work_dir.join("prewarm-disks");
-        let (variant, marker) = of_config::check::prewarm_variant(&text, &scratch)
-            .map_err(|e| format!("prewarm variant: {e}"))?;
-        if attempt.do_storage.is_some() && !marker {
-            // A render without the waitUntil probe socket carries no
-            // marker (MIG-13-r2) — the swap can never prove reload
-            // completion, so the serialized path owns the switch.
-            return Err("config lacks the of-switch marker".into());
-        }
-        // H1: the warm process runs as the tenant uid under isolation
-        // — the scratch disk dirs and the live config must be
-        // reachable by it (same ownership/mode logic as an assembled
-        // generation dir), and the secret-bearing config lands 0600
-        // via the shared atomic writer, tmp-in-dir + rename.
-        crate::assemble::chown_gen_dir(&scratch, attempt.isolation)
-            .map_err(|e| format!("prewarm scratch: {e}"))?;
-        if let Ok(entries) = std::fs::read_dir(&scratch) {
-            for e in entries.flatten() {
-                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    crate::assemble::chown_gen_dir(&e.path(), attempt.isolation)
-                        .map_err(|e| format!("prewarm scratch: {e}"))?;
-                }
-            }
-        }
-        let live_config = attempt.work_dir.join("config.live.capnp");
         let cold_workers = crate::cold_start::workers_without_warm_generation(
             self.active.as_ref().map(|g| &g.spec.worker_endpoints),
             &attempt.worker_endpoints,
         );
-        of_securefs::atomic_write(&live_config, variant.as_bytes(), 0o600)
-            .map_err(|e| format!("live config write: {e}"))?;
-        crate::assemble::chown_isolated(&live_config, attempt.isolation)
-            .map_err(|e| format!("live config chown: {e}"))?;
+        let live_config = attempt.work_dir.join("config.live.capnp");
         let mut spec = attempt.clone();
-        spec.config_path = live_config.clone();
-        spec.extra_args.push("--watch".to_string());
+        // In standby workerd itself leaves the DO storage alone until
+        // it is activated, so the process runs the final config as is.
+        let standby = self.do_standby && attempt.do_storage.is_some();
+        if standby {
+            spec.extra_args.push("--do-standby".to_string());
+        } else {
+            Self::write_prewarm_twin(attempt, &live_config)?;
+            spec.config_path = live_config.clone();
+            spec.extra_args.push("--watch".to_string());
+        }
         self.seq += 1;
         let seq = self.seq;
         let ev_tx = self.ev_tx.clone();
@@ -3631,12 +3625,49 @@ impl Actor {
             task: Some(task),
             warm: None,
             cold_workers,
+            standby,
             live_config,
             work_dir,
             child_pid,
             started_at: Instant::now(),
             expires_at: Instant::now() + self.prewarm_ttl,
         });
+        Ok(())
+    }
+
+    /// The twin config a generation warms on without `--do-standby`:
+    /// every `disk` service at scratch, the `of-switch` marker stripped.
+    fn write_prewarm_twin(attempt: &TenantLaunchSpec, live_config: &Path) -> Result<(), String> {
+        let text = std::fs::read_to_string(&attempt.config_path)
+            .map_err(|e| format!("config read: {e}"))?;
+        let scratch = attempt.work_dir.join("prewarm-disks");
+        let (variant, marker) = of_config::check::prewarm_variant(&text, &scratch)
+            .map_err(|e| format!("prewarm variant: {e}"))?;
+        if attempt.do_storage.is_some() && !marker {
+            // A render without the waitUntil probe socket carries no
+            // marker (MIG-13-r2) — the swap can never prove reload
+            // completion, so the serialized path owns the switch.
+            return Err("config lacks the of-switch marker".into());
+        }
+        // H1: the warm process runs as the tenant uid under isolation
+        // — the scratch disk dirs and the live config must be
+        // reachable by it (same ownership/mode logic as an assembled
+        // generation dir), and the secret-bearing config lands 0600
+        // via the shared atomic writer, tmp-in-dir + rename.
+        crate::assemble::chown_gen_dir(&scratch, attempt.isolation)
+            .map_err(|e| format!("prewarm scratch: {e}"))?;
+        if let Ok(entries) = std::fs::read_dir(&scratch) {
+            for e in entries.flatten() {
+                if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    crate::assemble::chown_gen_dir(&e.path(), attempt.isolation)
+                        .map_err(|e| format!("prewarm scratch: {e}"))?;
+                }
+            }
+        }
+        of_securefs::atomic_write(live_config, variant.as_bytes(), 0o600)
+            .map_err(|e| format!("live config write: {e}"))?;
+        crate::assemble::chown_isolated(live_config, attempt.isolation)
+            .map_err(|e| format!("live config chown: {e}"))?;
         Ok(())
     }
 
@@ -3700,6 +3731,7 @@ impl Actor {
                 let desired = ctx.desired.clone();
                 ctx.warm = Some(WarmGen {
                     swap_needed,
+                    standby: ctx.standby,
                     gen,
                     early,
                     warmed_at: Instant::now(),
@@ -10068,6 +10100,47 @@ async fn launch_one(
     })
 }
 
+/// Tell a `--do-standby` process that its Durable Object storage is
+/// free, and wait until it opened it. The caller has the old
+/// generation's confirmed exit and this attempt's leases, as for a
+/// launch on the real storage.
+///
+/// An error leaves the process in an unknown state — it may hold the
+/// storage open already — so the caller must end it before anything
+/// else is launched.
+async fn activate_standby(gen: &mut PendingGen, timeout: Duration) -> Result<(), &'static str> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    const ACTIVATED: &[u8] = b"{\"event\":\"activated\"}";
+    // The listen events of sockets readiness did not wait for may
+    // still be in front of the answer.
+    const MAX_REPLY: usize = 256 * 1024;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let talk = async {
+        gen.control
+            .write_all(b"{\"event\":\"activate\"}\n")
+            .await
+            .map_err(|_| "activate-control")?;
+        let mut reply = Vec::new();
+        let mut buf = [0u8; 4096];
+        while reply.len() <= MAX_REPLY {
+            match gen.control.read(&mut buf).await {
+                Ok(0) | Err(_) => return Err("activate-control"),
+                Ok(n) => reply.extend_from_slice(&buf[..n]),
+            }
+            // Whole lines only: the last piece may still grow.
+            let mut lines = reply.split(|b| *b == b'\n');
+            lines.next_back();
+            if lines.any(|line| line == ACTIVATED) {
+                return Ok(());
+            }
+        }
+        Err("activate-control")
+    };
+    tokio::time::timeout_at(deadline, talk)
+        .await
+        .unwrap_or(Err("activate-timeout"))
+}
+
 /// MIG-13: finish a prewarmed generation — rewrite the watched live
 /// config to the final bytes, wait for the `of-switch` marker
 /// listen event (the reload's applied signal), then re-probe every
@@ -10092,6 +10165,7 @@ async fn swap_finalize(
     let WarmGen {
         mut gen,
         swap_needed,
+        standby,
         ..
     } = warm;
     if !swap_needed {
@@ -10115,6 +10189,40 @@ async fn swap_finalize(
         return Ok(gen);
     }
     let t_swap = Instant::now();
+    if standby {
+        // Nothing is torn down: early-flipped requests and their
+        // waitUntil work run on through the activation.
+        if let Err(reason) = activate_standby(&mut gen, ready_timeout).await {
+            let _ = terminate_child(&mut gen.child.inner, gen.pid, kill_grace).await;
+            tracing::warn!(
+                tenant = %tenant,
+                pid = gen.pid,
+                reason,
+                "standby generation was not activated"
+            );
+            return Err(SpawnFailure {
+                reason,
+                detail: None,
+            });
+        }
+        crate::metrics::registry().observe(
+            "of_host_do_switch_stage_seconds",
+            &[("tenant", &tenant), ("stage", "swap")],
+            t_swap.elapsed().as_secs_f64(),
+        );
+        for map in [
+            &gen.endpoints,
+            &gen.qconsumer_endpoints,
+            &gen.wfops_endpoints,
+            &gen.cron_endpoints,
+        ] {
+            if let Err(e) = crate::ready::probe_all(map, probe_timeout).await {
+                let _ = terminate_child(&mut gen.child.inner, gen.pid, kill_grace).await;
+                return Err(SpawnFailure::ready(&e));
+            }
+        }
+        return Ok(gen);
+    }
     // Bounded settle for early-flipped in-flight requests — the
     // reload tears workerd service instances down, so a request that
     // started on the warm generation would be aborted. Already off
@@ -12382,6 +12490,7 @@ mod tests {
             preflight: None,
             prewarm: None,
             prewarm_ttl: params.prewarm_ttl,
+            do_standby: params.do_standby,
             prewarm_burned: false,
             spent_dir: None,
             burst_gen: None,
@@ -18606,6 +18715,7 @@ mod tests {
             task: None,
             warm,
             cold_workers: Default::default(),
+            standby: false,
             live_config: dir.join("config.live.capnp"),
             work_dir: dir.to_path_buf(),
             child_pid: Arc::new(AtomicU32::new(0)),
@@ -18627,6 +18737,7 @@ mod tests {
         let pid = child.id().expect("fresh spawn has pid");
         WarmGen {
             swap_needed,
+            standby: false,
             gen: PendingGen {
                 spec: Box::new(test_spec(dir)),
                 pid,
@@ -19006,6 +19117,175 @@ mod tests {
         )
         .await;
         assert!(res.is_err(), "dead warm process must not install");
+    }
+
+    // ---- standby switch (`supervisor.doStandbySwitch`) ----
+
+    /// A parked standby generation and the far end of its control
+    /// channel.
+    async fn fake_standby_gen(dir: &Path) -> (WarmGen, tokio::net::UnixStream) {
+        let mut warm = fake_warm_gen(dir, true).await;
+        let (far, near) = tokio::net::UnixStream::pair().unwrap();
+        warm.standby = true;
+        warm.gen.control = near;
+        (warm, far)
+    }
+
+    async fn finalize_standby(
+        warm: WarmGen,
+        dir: &Path,
+        timeout: Duration,
+    ) -> Result<PendingGen, SpawnFailure> {
+        swap_finalize(
+            warm,
+            dir.join("config.live.capnp"),
+            dir.join("config.capnp"),
+            vec![],
+            timeout,
+            Duration::from_millis(60),
+            Duration::from_millis(100),
+            Duration::from_millis(50),
+            None,
+            "t".into(),
+        )
+        .await
+    }
+
+    fn assert_reaped(pid: u32) {
+        // SAFETY: signal 0 only checks whether the pid exists.
+        let alive = unsafe { libc::kill(pid as i32, 0) } == 0;
+        assert!(!alive, "process {pid} must be gone");
+    }
+
+    /// The process is told once, on its control channel, and installed
+    /// only after its answer; no config file is written.
+    #[tokio::test]
+    async fn standby_activates_over_the_control_channel() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let dir = tmpdir("standby-ok");
+        let (warm, far) = fake_standby_gen(&dir).await;
+        let pid = warm.gen.pid;
+        let answered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = answered.clone();
+        let peer = tokio::spawn(async move {
+            let mut far = tokio::io::BufReader::new(far);
+            let mut line = String::new();
+            far.read_line(&mut line).await.unwrap();
+            // A late listen event, then the answer in two pieces.
+            far.write_all(b"{\"event\":\"listen\",\"socket\":\"of-switch\",\"port\":0}\n")
+                .await
+                .unwrap();
+            far.write_all(b"{\"event\":\"activ").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            flag.store(true, Ordering::SeqCst);
+            far.write_all(b"ated\"}\n").await.unwrap();
+            (line, far)
+        });
+        let mut gen = finalize_standby(warm, &dir, Duration::from_secs(5))
+            .await
+            .expect("activated");
+        assert!(
+            answered.load(Ordering::SeqCst),
+            "installed before the answer"
+        );
+        assert_eq!(gen.pid, pid, "same process");
+        assert_eq!(peer.await.unwrap().0, "{\"event\":\"activate\"}\n");
+        assert!(!dir.join("config.live.capnp").exists());
+        assert!(gen.child.inner.try_wait().unwrap().is_none(), "still runs");
+        let _ = terminate_child(&mut gen.child.inner, gen.pid, Duration::from_millis(100)).await;
+    }
+
+    /// No answer, or a closed channel: the process may hold the storage
+    /// already, so it is dead before the failure is reported and a
+    /// retry can launch.
+    #[tokio::test]
+    async fn standby_that_does_not_answer_is_killed() {
+        let dir = tmpdir("standby-silent");
+        let (warm, _far) = fake_standby_gen(&dir).await;
+        let pid = warm.gen.pid;
+        let err = finalize_standby(warm, &dir, Duration::from_millis(150))
+            .await
+            .err()
+            .expect("no answer");
+        assert_eq!(err.reason, "activate-timeout");
+        assert_reaped(pid);
+
+        let (warm, far) = fake_standby_gen(&dir).await;
+        let pid = warm.gen.pid;
+        drop(far);
+        let err = finalize_standby(warm, &dir, Duration::from_secs(60))
+            .await
+            .err()
+            .expect("channel closed");
+        assert_eq!(err.reason, "activate-control");
+        assert_reaped(pid);
+    }
+
+    /// Records what it is asked to launch, and launches nothing.
+    #[derive(Default)]
+    struct RecordingLauncher(std::sync::Mutex<Vec<(PathBuf, Vec<String>)>>);
+
+    #[async_trait::async_trait]
+    impl WorkerdLauncher for RecordingLauncher {
+        async fn launch(
+            &self,
+            spec: &TenantLaunchSpec,
+        ) -> Result<crate::launch::LaunchedWorkerd, crate::launch::LaunchError> {
+            self.0
+                .lock()
+                .unwrap()
+                .push((spec.config_path.clone(), spec.extra_args.clone()));
+            Err(crate::launch::LaunchError::Spec("recorded"))
+        }
+    }
+
+    /// Standby launches the final config itself; without the option, or
+    /// without DO storage, the twin under `--watch` is unchanged.
+    #[tokio::test]
+    async fn start_prewarm_picks_standby_only_for_do_storage() {
+        for (on, has_do, standby) in [
+            (true, true, true),
+            (true, false, false),
+            (false, true, false),
+        ] {
+            let dir = tmpdir(&format!("standby-launch-{on}-{has_do}"));
+            let config_path = dir.join("config.capnp");
+            let text = concat!(
+                "  sockets = [\n",
+                "    (name = \"of-switch\", address = \"unix:/x/of-sw.sock\", http = (), service = \"p\"),\n",
+                "  ],\n",
+            );
+            std::fs::write(&config_path, text).unwrap();
+            let mut spec = test_spec(&dir);
+            spec.config_path = config_path.clone();
+            spec.do_storage = has_do.then(|| crate::spec::DoStorageSpec {
+                tenant_dir: dir.join("do"),
+                worker_classes: Default::default(),
+                transfer_sources: Default::default(),
+            });
+            let launcher = Arc::new(RecordingLauncher::default());
+            let mut actor = test_actor(SupervisorDeps {
+                launcher: launcher.clone(),
+                ..SupervisorDeps::default()
+            });
+            actor.do_standby = on;
+            actor.start_prewarm(&spec, &spec).expect("prewarm starts");
+            let mut ctx = actor.prewarm.take().expect("ctx parked");
+            ctx.task.take().unwrap().await.unwrap();
+            assert_eq!(ctx.standby, standby);
+            let (config, args) = launcher.0.lock().unwrap().pop().expect("launched");
+            let live = dir.join("config.live.capnp");
+            if standby {
+                assert_eq!(config, config_path);
+                assert!(args.contains(&"--do-standby".to_string()), "{args:?}");
+                assert!(!args.contains(&"--watch".to_string()), "{args:?}");
+                assert!(!live.exists() && !dir.join("prewarm-disks").exists());
+            } else {
+                assert_eq!(config, live);
+                assert!(args.contains(&"--watch".to_string()), "{args:?}");
+                assert!(!args.contains(&"--do-standby".to_string()), "{args:?}");
+            }
+        }
     }
 
     // ---- MIG-13-r3: abandon-path hardening ----
@@ -20007,6 +20287,7 @@ mod tests {
         let pid = child.id().expect("pid");
         let warm = WarmGen {
             swap_needed: true,
+            standby: false,
             gen: PendingGen {
                 spec: Box::new(test_spec(&dir)),
                 pid,
