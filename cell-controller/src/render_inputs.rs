@@ -168,6 +168,7 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TENANTS: usize = 1024;
 const MAX_REF_LEN: usize = 256;
 const MAX_VALUE_LEN: usize = 64 * 1024;
+const MAX_MTLS_KEY_LEN: usize = 32 * 1024;
 const MAX_FINGERPRINT_LEN: usize = 128;
 /// Mirrors the control-plane per-team certificate cap — the payload
 /// must never carry more than a team's full inventory.
@@ -212,7 +213,7 @@ impl RenderInputsPayload {
                 {
                     return Err("mtls certificate pem outside bounds".into());
                 }
-                if cert.private_key_pem.len() > MAX_VALUE_LEN
+                if cert.private_key_pem.len() > MAX_MTLS_KEY_LEN
                     || !cert.private_key_pem.contains("PRIVATE KEY-----")
                 {
                     return Err("mtls private key pem outside bounds".into());
@@ -1120,6 +1121,52 @@ mod tests {
             r#"{"fingerprint":"fp","tenants":{"t1":{"vars":{},"secrets":{},"mtls":{"aaaaaaaaaaaaaaaaaaaaaaaaaa":{"revision":3,"certificatePem":"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n","privateKeyPem":"-----BEGIN PRIVATE KEY-----\nMC4CAQ\n-----END PRIVATE KEY-----\n"}}}}}"#,
         )
         .unwrap()
+    }
+
+    fn pem_with_len(begin: &str, end: &str, len: usize) -> String {
+        let suffix = format!("\n{end}\n");
+        let mut pem = format!("{begin}\n");
+        pem.push_str(&"A".repeat(len - pem.len() - suffix.len()));
+        pem.push_str(&suffix);
+        pem
+    }
+
+    fn mtls_cert_mut(payload: &mut RenderInputsPayload) -> &mut MtlsCredential {
+        payload
+            .tenants
+            .get_mut("t1")
+            .unwrap()
+            .mtls
+            .get_mut("aaaaaaaaaaaaaaaaaaaaaaaaaa")
+            .unwrap()
+    }
+
+    #[test]
+    fn mtls_validation_enforces_private_key_limit() {
+        let certificate_pem = pem_with_len(
+            "-----BEGIN CERTIFICATE-----",
+            "-----END CERTIFICATE-----",
+            64 * 1024,
+        );
+        assert_eq!(certificate_pem.len(), 64 * 1024);
+
+        let mut payload = mtls_payload();
+        mtls_cert_mut(&mut payload).certificate_pem = certificate_pem;
+        mtls_cert_mut(&mut payload).private_key_pem = pem_with_len(
+            "-----BEGIN PRIVATE KEY-----",
+            "-----END PRIVATE KEY-----",
+            32 * 1024,
+        );
+        assert!(payload.validate().is_ok());
+
+        for len in [32 * 1024 + 1, 33 * 1024] {
+            mtls_cert_mut(&mut payload).private_key_pem = pem_with_len(
+                "-----BEGIN PRIVATE KEY-----",
+                "-----END PRIVATE KEY-----",
+                len,
+            );
+            assert!(payload.validate().is_err(), "key length {len} must fail");
+        }
     }
 
     #[test]
