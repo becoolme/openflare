@@ -58,13 +58,25 @@ function denied(code, detail) {
         }
     });
 }
+function connectionTokens(headers) {
+    const tokens = new Set();
+    headers.forEach((value, key)=>{
+        if (key.toLowerCase() !== "connection") return;
+        for (const part of value.split(",")){
+            const token = part.trim().toLowerCase();
+            if (token.length > 0) tokens.add(token);
+        }
+    });
+    return tokens;
+}
 function upstreamHeaders(headers) {
+    const nominated = connectionTokens(headers);
     const out = new Headers();
     let count = 0;
     let bytes = 0;
     headers.forEach((value, key)=>{
         const lower = key.toLowerCase();
-        if (HOP_BY_HOP.has(lower)) return;
+        if (HOP_BY_HOP.has(lower) || nominated.has(lower)) return;
         if (INTERNAL_PREFIXES.some((p)=>lower.startsWith(p))) return;
         count += 1;
         bytes += key.length + value.length;
@@ -76,10 +88,11 @@ function upstreamHeaders(headers) {
     return out;
 }
 function downstreamHeaders(headers) {
+    const nominated = connectionTokens(headers);
     const out = new Headers();
     headers.forEach((value, key)=>{
         const lower = key.toLowerCase();
-        if (HOP_BY_HOP.has(lower)) return;
+        if (HOP_BY_HOP.has(lower) || nominated.has(lower)) return;
         if (INTERNAL_PREFIXES.some((p)=>lower.startsWith(p))) return;
         out.append(key, value);
     });

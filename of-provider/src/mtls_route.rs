@@ -50,6 +50,24 @@ fn header_blocked(lower: &str) -> bool {
         || lower.starts_with("x-open-compute-")
 }
 
+/// Header names nominated by all `Connection` values, lowercased and
+/// trimmed (RFC 9110 §7.6.1).
+fn connection_nominated(headers: &axum::http::HeaderMap) -> std::collections::HashSet<String> {
+    let mut nominated = std::collections::HashSet::new();
+    for value in headers.get_all(header::CONNECTION) {
+        // Lossy decoding keeps valid tokens when another token in the
+        // same value carries non-UTF-8 obs-text bytes.
+        let value = String::from_utf8_lossy(value.as_bytes());
+        for part in value.split(',') {
+            let token = part.trim().to_ascii_lowercase();
+            if !token.is_empty() {
+                nominated.insert(token);
+            }
+        }
+    }
+    nominated
+}
+
 pub(crate) async fn dispatch(
     svc: Arc<TenantService>,
     request: AxumRequest<Body>,
@@ -170,11 +188,12 @@ pub(crate) async fn dispatch(
     // Tenant headers: re-filter at the trust boundary — internal
     // namespaces and hop-by-hop/framing never leave the provider, and
     // the block stays inside the relay byte budget.
+    let nominated = connection_nominated(request.headers());
     let mut relay_headers: Vec<(String, String)> = Vec::new();
     let mut header_bytes = 0usize;
     for (name, value) in request.headers() {
         let lower = name.as_str().to_ascii_lowercase();
-        if header_blocked(&lower) {
+        if header_blocked(&lower) || nominated.contains(&lower) {
             continue;
         }
         let Ok(value) = value.to_str() else {
@@ -258,12 +277,16 @@ pub(crate) async fn dispatch(
         .await
     {
         Ok(upstream) => {
+            let response_nominated = connection_nominated(&upstream.headers);
             let mut builder = Response::builder().status(upstream.status);
             for (name, value) in upstream.headers.iter() {
                 let lower = name.as_str().to_ascii_lowercase();
                 // The upstream must never smuggle internal namespaces or
                 // hop-by-hop bytes back at the tenant; content-length is
                 // kept — the body passes through untransformed.
+                if response_nominated.contains(&lower) {
+                    continue;
+                }
                 if header_blocked(&lower) && lower != "content-length" {
                     continue;
                 }
@@ -289,5 +312,35 @@ pub(crate) async fn dispatch(
                 err.result_unknown(),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::connection_nominated;
+    use axum::http::{header, HeaderMap, HeaderValue};
+
+    #[test]
+    fn connection_nominated_parses_all_values() {
+        let mut headers = HeaderMap::new();
+        headers.append(
+            header::CONNECTION,
+            HeaderValue::from_static("x-custom-hop, X-Second-Hop"),
+        );
+        headers.append(header::CONNECTION, HeaderValue::from_static("x-third-hop"));
+        headers.append(
+            header::CONNECTION,
+            HeaderValue::from_bytes(b"x-fourth-hop, \xff").unwrap(),
+        );
+        let nominated = connection_nominated(&headers);
+        for name in [
+            "x-custom-hop",
+            "x-second-hop",
+            "x-third-hop",
+            "x-fourth-hop",
+        ] {
+            assert!(nominated.contains(name), "{name}");
+        }
+        assert!(!nominated.contains(""));
     }
 }
