@@ -91,3 +91,36 @@ fn geoip_lookup_treats_canonicalized_dual_stack_peer_as_trusted() {
         Some(ip("10.0.0.1"))
     );
 }
+
+#[test]
+fn scrubbed_headers_trust_dual_stack_proxy_for_scheme_and_chain() {
+    let target = crate::route::WorkerRoute {
+        tenant_id: "t".into(),
+        worker_id: "w".into(),
+        version_id: "v-test".into(),
+        ..Default::default()
+    };
+    let mut inbound = xff("203.0.113.7, 10.0.0.2");
+    inbound.insert(
+        axum::http::HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static("https"),
+    );
+    let peer: std::net::SocketAddr = "[::ffff:10.0.0.1]:443".parse().unwrap();
+    let trusted = vec![cidr("10.0.0.0/8")];
+    let out = scrubbed_headers(
+        &inbound,
+        "app.example.com",
+        Some(&target),
+        peer,
+        &ForwardedProto::TrustedHeader {
+            trusted: trusted.clone(),
+        },
+        &ClientIpPolicy::TrustedXff { trusted },
+        None,
+        axum::http::Version::HTTP_11,
+        false,
+    );
+    assert_eq!(out.get("x-forwarded-proto").unwrap(), "https");
+    assert_eq!(out.get("x-forwarded-for").unwrap(), "203.0.113.7, 10.0.0.2");
+    assert_eq!(out.get("cf-connecting-ip").unwrap(), "203.0.113.7");
+}
