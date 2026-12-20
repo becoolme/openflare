@@ -34,8 +34,9 @@ the same slot miniflare uses (`index.js` `#assembleConfig`).
   `WorkflowBinding` (the service entrypoint the wrapped binding calls);
   it remains the byte-pinned upstream+W1/W2 reference.
 - `binding.of.worker.js` is the OF engine fork (same exports) emitted
-  as `workflows.mjs`; it adds terminal-instance retention cleanup and
-  opt-in queued admission.
+  as `workflows.mjs`; it adds terminal-instance retention cleanup,
+  opt-in queued admission, and bounded queue re-entry for waking
+  instances.
 - `wrapped-binding.worker.js` exports `makeBinding` (the upstream
   `WrappedBinding` factory; produces the `env.WF`-shaped API).
 - `wrapped-binding.of.worker.js` is the emitted OF wrapper fork. It confirms
@@ -82,8 +83,8 @@ persisted beside each new instance's metadata, so changing the deployment
 value does not rewrite the admission semantics of instances already created.
 `create()` then persists instance metadata before user code starts, leaves
 over-capacity instances in `queued` status, and promotes them in FIFO order
-when a slot is released. `WORKFLOW_QUEUE_DEPTH_LIMIT` bounds newly created
-queued instances (default 10,000); overload fails with `workflow.queue_full`.
+when a slot is released. `WORKFLOW_QUEUE_DEPTH_LIMIT` bounds queued rows
+(default 10,000); overload fails with `workflow.queue_full`.
 Promotions are durable handoffs: the coordinator marks the row active and
 retry-wakes the engine through its own alarm until the engine acknowledges that user code
 started, so a workerd restart does not lose the wakeup. Rows whose engine
@@ -92,10 +93,13 @@ metadata never appears are abandoned after a bounded retry window.
 In queued mode the engine releases its active slot when a durable wait is
 pending outside step execution (`step.sleep`, a retry delay, or
 `step.waitForEvent`). After the wait resolves, user code is still gated by
-the coordinator: it reacquires immediately when capacity is free or re-enters
-the FIFO scheduler. Such re-entries are never rejected, but their queued rows
-count when later creates are checked against the queue-depth bound. Engine
-init/replay makes the same atomic reacquire check before invoking
+the coordinator: it reacquires immediately when capacity is free, otherwise
+enters the FIFO scheduler only if another queued row fits under the depth
+bound. A waking instance that finds the bound full stays in `waiting` and
+retries through its admission wait loop until room opens, so it is never
+rejected and waking waves cannot grow queued rows past the bound while new
+creates keep sharing the same bounded queue. Engine init/replay makes the
+same atomic reacquire check before invoking
 `USER_WORKFLOW.run`, covering actor eviction, event delivery, alarms and
 process restarts. Terminal status, explicit delete, termination and retention
 cleanup remove both active slots and queued entries. A terminal transition

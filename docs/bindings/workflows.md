@@ -102,11 +102,11 @@ never reported as success.
   (`admissionMode` in `of.toml` and plane declarations), `create()` instead
   persists the instance in `queued` status and the coordinator starts it in
   FIFO order when a slot is released. `queue_depth_limit` / `queueDepthLimit`
-  bounds newly created queued instances (default 10,000, max 100,000); a
-  create beyond that bound fails with `workflow.queue_full`. Instances already
-  admitted that are returning from a wait are never rejected at that bound,
-  but once they re-enter the FIFO scheduler they occupy queued rows and are
-  counted when deciding whether a later new create fits.
+  bounds queued rows (default 10,000, max 100,000); a create beyond that
+  bound fails with `workflow.queue_full`. Instances already admitted that are
+  returning from a wait are never rejected at that bound; if no queued row
+  fits they stay in the waiting state and retry until room opens, so a wake
+  wave cannot exceed the bound or permanently block later creates.
 - **Wait-time slot release in queued-admission mode.** When a running
   instance reaches a durable wait outside step execution - `step.sleep`, a
   step retry delay, or `step.waitForEvent` - it releases its active slot so a

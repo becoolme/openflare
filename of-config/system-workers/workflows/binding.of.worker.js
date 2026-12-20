@@ -3807,19 +3807,21 @@ var Coordinator = class extends DurableObject {
         return { state: "active", promote: !1 };
       if (row.state === "queued")
         return { state: "queued", promote: !1 };
-      let now = Date.now();
-      if (this.#countStateSync("active") < this.limit && this.#countStateSync("queued") === 0)
+      let now = Date.now(), activeCount = this.#countStateSync("active"), queuedCount = this.#countStateSync("queued");
+      if (activeCount < this.limit && queuedCount === 0)
         return this.ctx.storage.sql.exec(
           "UPDATE _of_wf_instances SET state='active', wake_pending=0, updated_at=? WHERE id=?",
           now,
           id
         ), this.#setActiveMirrorSync(id, !0, now), { state: "active", promote: !1 };
+      if (queuedCount >= this.queueDepthLimit)
+        return { state: "waiting", promote: activeCount < this.limit };
       return this.ctx.storage.sql.exec(
         "UPDATE _of_wf_instances SET state='queued', queue_seq=?, wake_pending=0, updated_at=? WHERE id=?",
         this.#nextQueueSeqSync(),
         now,
         id
-      ), this.#setActiveMirrorSync(id, !1, now), { state: "queued", promote: this.#countStateSync("active") < this.limit };
+      ), this.#setActiveMirrorSync(id, !1, now), { state: "queued", promote: activeCount < this.limit };
     });
     if (outcome.promote) {
       await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
