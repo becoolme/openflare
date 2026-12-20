@@ -167,6 +167,36 @@ async fn mtls_fetch_validates_metadata_and_fails_closed_without_backend() {
     let _ = shutdown.send(());
 }
 
+fn mtls_fetch_request(
+    path: &str,
+    headers: &[(String, String)],
+    framing: &[(&str, &str)],
+) -> axum::http::Request<axum::body::Body> {
+    let mut builder = axum::http::Request::builder().method("POST").uri(path);
+    for (name, value) in framing {
+        builder = builder.header(*name, *value);
+    }
+    for (name, value) in headers {
+        builder = builder.header(name, value);
+    }
+    builder
+        .header("x-of-mtls-url", "https://api.example.com/")
+        .header("x-of-mtls-method", "GET")
+        .body(axum::body::Body::empty())
+        .expect("request builds")
+}
+
+async fn response_json(response: axum::response::Response) -> serde_json::Value {
+    use http_body_util::BodyExt;
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .expect("body collects")
+        .to_bytes();
+    serde_json::from_slice(&body).expect("json body")
+}
+
 /// RFC 9112 section 6.1: a request carrying both Content-Length and
 /// Transfer-Encoding is ambiguous and must be rejected with 400 before
 /// any upstream fetch.
@@ -192,30 +222,38 @@ async fn mtls_fetch_rejects_conflicting_framing_headers() {
     // by dropping Content-Length, so drive the route directly with both
     // headers still present to cover alternate transports and future
     // parser changes.
-    let mut builder = axum::http::Request::builder()
-        .method("POST")
-        .uri(&path)
-        .header("content-length", "0")
-        .header("transfer-encoding", "chunked");
-    for (name, value) in &headers {
-        builder = builder.header(name, value);
+    for (label, framing) in [
+        (
+            "zero content-length",
+            vec![("content-length", "0"), ("transfer-encoding", "chunked")],
+        ),
+        (
+            "sized content-length",
+            vec![("content-length", "5"), ("transfer-encoding", "chunked")],
+        ),
+        (
+            "non-chunked transfer-encoding",
+            vec![("content-length", "5"), ("transfer-encoding", "gzip")],
+        ),
+    ] {
+        let request = mtls_fetch_request(&path, &headers, &framing);
+        let response =
+            tower::ServiceExt::oneshot(of_provider::server::tenant_router(svc.clone()), request)
+                .await
+                .expect("router is infallible");
+        assert_eq!(response.status(), 400, "{label}");
+        let err = response_json(response).await;
+        assert_eq!(err["error"]["code"], "BINDING_PROTOCOL_ERROR", "{label}");
     }
-    builder = builder.header("x-of-mtls-url", "https://api.example.com/");
-    builder = builder.header("x-of-mtls-method", "GET");
-    let request = builder
-        .body(axum::body::Body::empty())
-        .expect("request builds");
-    let response = tower::ServiceExt::oneshot(of_provider::server::tenant_router(svc), request)
-        .await
-        .expect("router is infallible");
-    assert_eq!(response.status(), 400);
-    use http_body_util::BodyExt;
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .expect("body collects")
-        .to_bytes();
-    let err: serde_json::Value = serde_json::from_slice(&body).unwrap();
-    assert_eq!(err["error"]["code"], "BINDING_PROTOCOL_ERROR");
+
+    // A chunked-only request is not rejected by the framing guard: it
+    // reaches the empty credential store and fails closed as unavailable.
+    let request = mtls_fetch_request(&path, &headers, &[("transfer-encoding", "chunked")]);
+    let response =
+        tower::ServiceExt::oneshot(of_provider::server::tenant_router(svc.clone()), request)
+            .await
+            .expect("router is infallible");
+    assert_eq!(response.status(), 503);
+    let err = response_json(response).await;
+    assert_eq!(err["error"]["code"], "MTLS_CERTIFICATE_UNAVAILABLE");
 }
