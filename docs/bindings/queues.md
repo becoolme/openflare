@@ -178,8 +178,8 @@ milliseconds. Standalone operators can read it with
 `of queue-metrics --root <dir> --queue-name <name> --json`. Control-plane
 queue settings currently expose `deliveryDelaySeconds` only; that value does
 not extend retention. Control-plane retention mutation/stats and migration
-validation remain a separate rollout and must fail closed on cells that do
-not advertise `queueMessageRetention`.
+validation are gated on the cell advertising `queueMessageRetention` and must
+fail closed otherwise.
 
 For that gated rollout, the cell-op kind is `QUEUE_CONFIG`. Its payload
 carries `tenantId`, `queueId` and integer `messageRetentionPeriodSeconds`;
