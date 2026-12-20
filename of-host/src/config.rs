@@ -1339,14 +1339,15 @@ pub struct SupervisorConfig {
     pub wait_until_grace_ms: u64,
     /// MIG-12-r2: tighter waitUntil bound for generations draining on
     /// the serialized-DO-switch path — that wait sits INSIDE the
-    /// switch-hold window (held requests time out at
-    /// `ingress.switchHoldMs`), so it gets its own smaller cap
-    /// (default 2 s). `0` disables the wait for do_switch
-    /// generations only — an idle old generation SIGTERMs in the
-    /// same turn and the hold closes as fast as the process dies.
-    /// Must stay strictly below `ingress.switchHoldMs` (cross-field
-    /// check in `HostConfig::validate`) or the hold deadline was
-    /// never going to be met anyway.
+    /// switch-hold drain budget (`ingress.switchHoldMs`, which caps
+    /// the old generation's drain at `switchHoldMs - grace`), so it
+    /// gets its own smaller cap (default 2 s). `0` disables the wait
+    /// for do_switch generations only — an idle old generation
+    /// SIGTERMs in the same turn and the hold closes as fast as the
+    /// process dies. Must stay strictly below
+    /// `ingress.switchHoldMs` (cross-field check in
+    /// `HostConfig::validate`) or the drain cap was never going to be
+    /// met anyway.
     #[serde(default = "default_do_switch_wait_until_grace_ms")]
     pub do_switch_wait_until_grace_ms: u64,
     /// Resource sampling interval.
@@ -1576,6 +1577,10 @@ impl SupervisorConfig {
             // `bin/of-host.rs` overwrites it from the actual ingress
             // config (and clears it when holding is disabled).
             switch_hold_budget: Some(Duration::from_secs(10)),
+            // #1268: default mirrors the default `ingress.switchHoldMaxMs`;
+            // `bin/of-host.rs` overwrites it from the actual ingress
+            // config (and clears it when holding is disabled).
+            switch_hold_hard_budget: Some(Duration::from_secs(30)),
             monitor_interval: Duration::from_millis(self.monitor_interval_ms),
             max_switch_failures: self.max_switch_failures,
             preflight_timeout: Duration::from_millis(self.preflight_timeout_ms),
@@ -1953,10 +1958,20 @@ pub struct IngressConfig {
     /// closed immediately.
     #[serde(default = "default_max_connections")]
     pub max_connections: usize,
-    /// W4-r2: per-request budget while a serialized DO switch holds
-    /// the tenant's routes (0 disables holding → immediate 503).
+    /// W4-r2: switch-hold drain budget while a serialized DO switch
+    /// holds the tenant's routes (0 disables holding → immediate 503).
+    /// Caps the old generation's drain at `switchHoldMs -
+    /// doSwitchWaitUntilGraceMs`.
     #[serde(default = "default_switch_hold_ms")]
     pub switch_hold_ms: u64,
+    /// #1268: hard ceiling (ms) on how long one request may be held
+    /// through a serialized DO switch. The hold waits for the switch
+    /// to finish (including post-drain placement/swap/reload) up to
+    /// this ceiling measured from switch start; on expiry ingress
+    /// returns 503 `worker_unavailable` with reject reason `timeout`.
+    /// Must be >= `switchHoldMs` when holding is enabled.
+    #[serde(default = "default_switch_hold_max_ms")]
+    pub switch_hold_max_ms: u64,
     /// W4-r2: per-tenant bound on simultaneously held requests.
     #[serde(default = "default_switch_hold_reqs")]
     pub switch_hold_max_reqs: usize,
@@ -2381,6 +2396,9 @@ fn default_max_connections() -> usize {
 fn default_switch_hold_ms() -> u64 {
     10_000
 }
+fn default_switch_hold_max_ms() -> u64 {
+    30_000
+}
 fn default_switch_hold_reqs() -> usize {
     256
 }
@@ -2422,6 +2440,18 @@ impl IngressConfig {
             err
         );
         ensure_range!(self.switch_hold_ms, "ingress.switchHoldMs", 0, 300_000, err);
+        ensure_range!(
+            self.switch_hold_max_ms,
+            "ingress.switchHoldMaxMs",
+            1,
+            600_000,
+            err
+        );
+        if self.switch_hold_ms > 0 && self.switch_hold_max_ms < self.switch_hold_ms {
+            return Err(ConfigError::Invalid(
+                "ingress.switchHoldMaxMs must be >= ingress.switchHoldMs",
+            ));
+        }
         ensure_range!(
             self.switch_hold_max_reqs,
             "ingress.switchHoldMaxReqs",
@@ -2541,6 +2571,7 @@ impl Default for IngressConfig {
             header_read_timeout_ms: default_header_read_timeout_ms(),
             max_connections: default_max_connections(),
             switch_hold_ms: default_switch_hold_ms(),
+            switch_hold_max_ms: default_switch_hold_max_ms(),
             switch_hold_max_reqs: default_switch_hold_reqs(),
             switch_hold_max_bytes: default_switch_hold_bytes(),
             forwarded_proto: ForwardedProtoMode::default(),
@@ -4182,6 +4213,28 @@ mod tests {
                 "switchHoldMs",
                 IngressConfig {
                     switch_hold_ms: 300_001,
+                    ..Default::default()
+                },
+            ),
+            (
+                "switchHoldMaxMs",
+                IngressConfig {
+                    switch_hold_max_ms: 0,
+                    ..Default::default()
+                },
+            ),
+            (
+                "switchHoldMaxMs",
+                IngressConfig {
+                    switch_hold_max_ms: 600_001,
+                    ..Default::default()
+                },
+            ),
+            (
+                "switchHoldMaxMs",
+                IngressConfig {
+                    switch_hold_ms: 10_000,
+                    switch_hold_max_ms: 9_999,
                     ..Default::default()
                 },
             ),

@@ -641,6 +641,15 @@ async fn run_async(
     } else {
         None
     };
+    // #1268: separate hard ceiling for the request hold; the gate
+    // carries it so a switch that finishes its drain inside the cap
+    // but crosses `switchHoldMs` in later stages still serves held
+    // requests (up to `switchHoldMaxMs`), instead of 503ing them.
+    sup_params.switch_hold_hard_budget = if config.ingress.switch_hold_ms > 0 {
+        Some(Duration::from_millis(config.ingress.switch_hold_max_ms))
+    } else {
+        None
+    };
     let mut host = SupervisorHost::new(registry.clone(), deps, sup_params);
     // [geoip] (default on): open the MMDB if one is already on disk;
     // the sync task below fills/refreshes it. A missing or unreadable

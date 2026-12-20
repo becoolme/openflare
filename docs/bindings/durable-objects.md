@@ -111,30 +111,62 @@ the same SQLite files at once, so `of-host` performs a **serialized switch**:
 the old generation drains, its placement leases and snapshots are handed over,
 the class directories are checked and restored if needed, and the new
 generation launches. Requests that arrive during that window are **held** at
-ingress and released to the new generation once it is ready. A held request
-that cannot be served returns `503` with `x-of-error: worker_unavailable` and
-`Retry-After: 1`, and increments
-`of_host_switch_hold_rejects_total{reason="timeout"|"capacity"}`.
+ingress (and by the cron, queue and workflow dispatch entry points) and
+released to the new generation once it is ready.
 
-The drain inside that window is bounded by the hold itself. On the
-switch path the old generation's drain deadline is capped at
+A held request that cannot be served returns `503` with
+`x-of-error: worker_unavailable` and `Retry-After: 1`, and increments
+`of_host_switch_hold_rejects_total{reason="timeout"|"capacity"}`. The
+`worker_unavailable` platform log event (`of logs`) includes that reject
+reason (`timeout` or `capacity`) in its message.
+
+**What the hold covers.** The hold covers the whole serialized switch while
+the request hold gate is open: the old generation's drain, the per-class
+placement handoff/restore/claim pipeline, and the new generation's
+launch/swap/reload until routes are installed. While a switch is in
+progress, a held request waits for the switch to finish up to
+`ingress.switchHoldMaxMs` measured from switch start, not only
+`ingress.switchHoldMs`; this keeps a switch that finishes a stage late
+from rejecting requests that arrived early in the window.
+
+**What the hold does not cover.** It does not hold requests when
+`switchHoldMs = 0` (holding disabled: immediate `503` with reason
+`timeout`) or after the gate closes on an abandoned/failed switch (held
+requests are released into the typed not-ready `503` immediately). It does
+not queue request bodies beyond the declared-byte cap below, does not
+replay a request that was already in flight on the old generation (those
+drain up to the cap below, then are force-killed with their generation),
+and does not apply to blue/green non-DO redeploys. When the switch exceeds
+`switchHoldMaxMs`, waiters time out with reason `timeout`; `switchHoldMaxMs`
+is a ceiling on the wait, not a bound that aborts the switch.
+
+The old generation's drain inside that window is bounded. On the switch path
+its drain deadline is capped at
 `ingress.switchHoldMs - supervisor.doSwitchWaitUntilGraceMs` (and at
-`supervisor.drainTimeoutMs`): a generation still busy when the cap
-passes is force-killed, leaving the grace-sized remainder for the
-new generation to launch before held requests time out. Upgraded
+`supervisor.drainTimeoutMs`): a generation still busy when the cap passes
+is force-killed, leaving the new generation's launch inside the hold. Upgraded
 (WebSocket) sessions never count toward that wait at all — the slot
-force-closes them as soon as the switch begins, with WebSocket
-close code `1001` ("going away"), so clients reconnect to the new
-generation instead of pinning the old one until their session ends.
-Each force-closed socket increments
-`of_host_ws_force_closed_total`. Ordinary in-flight requests still
-drain normally up to the cap.
+force-closes them as soon as the switch begins, with WebSocket close code
+`1001` ("going away"), so clients reconnect to the new generation instead
+of pinning the old one until their session ends. Each force-closed socket
+increments `of_host_ws_force_closed_total`. Ordinary in-flight requests
+still drain normally up to the cap.
+
+Each serialized switch closes with one structured host log line,
+`"serialized DO switch summary"`, reporting `total_ms` (gate open to
+install/abandon), per-stage `drain_ms`, `waituntil_ms`,
+`sigterm_to_exit_ms`, `placement_ms`, `swap_ms`, `exit_to_ready_ms`, and
+the window's `held_requests`, `rejected_timeout` and `rejected_capacity`
+counts. The per-stage histograms
+`of_host_do_switch_stage_seconds{stage=...}` and
+`of_host_do_switch_wait_seconds` remain available for alerting.
 
 The hold is configured in the `[ingress]` section of `of-host.toml`:
 
 ```toml
 [ingress]
-switchHoldMs = 10000          # per-request wait budget during a switch
+switchHoldMs = 10000          # drain budget / old-generation switch-hold budget
+switchHoldMaxMs = 30000       # hard ceiling on one held request from switch start
 switchHoldMaxReqs = 256       # per-tenant cap on simultaneously held requests
 switchHoldMaxBytes = 33554432 # per-tenant cap on held request bodies (declared bytes)
 
@@ -144,7 +176,8 @@ doSwitchWaitUntilGraceMs = 2000 # waitUntil drain on the switch path; must be < 
 
 | Key | Default | Range | Meaning |
 | --- | --- | --- | --- |
-| `ingress.switchHoldMs` | `10000` | `0`-`300000` | How long one request may wait for the switch to finish. `0` disables holding: every request that arrives mid-switch gets an immediate `503` (`reason="timeout"`). |
+| `ingress.switchHoldMs` | `10000` | `0`-`300000` | Base serialized-switch budget. Caps the old generation's drain at `switchHoldMs - doSwitchWaitUntilGraceMs`. `0` disables holding: every request that arrives mid-switch gets an immediate `503` (`reason="timeout"`). |
+| `ingress.switchHoldMaxMs` | `30000` | `1`-`600000` | Hard ceiling on how long one request may be held while the switch gate is open, measured from switch start. Must be >= `switchHoldMs` when holding is on. |
 | `ingress.switchHoldMaxReqs` | `256` | `1`-`1000000` | Held requests per tenant. Beyond it, new arrivals get an immediate `503` (`reason="capacity"`). |
 | `ingress.switchHoldMaxBytes` | `33554432` (32 MiB) | `1`-`17179869184` | Sum of the declared body sizes (`Content-Length`) of held requests per tenant. Beyond it, an immediate `503` (`reason="capacity"`). |
 | `supervisor.doSwitchWaitUntilGraceMs` | `2000` | `0`-`30000` | How long a draining old generation may keep running pending `ctx.waitUntil` work on the switch path. Must be strictly less than `switchHoldMs` (when holding is on), or the host refuses to start. |
@@ -154,21 +187,22 @@ tenant wakes.
 
 Sizing guidance:
 
-- `switchHoldMs` must cover the old generation's drain plus the new
-  generation's cold start. A switch typically takes a few seconds, so the
-  default leaves margin. Raise it if `reason="timeout"` rejects appear during
-  deploys and clients tolerate the extra latency. Keep it below your upstream
-  proxy and client timeouts, or the client gives up before the host answers.
+- `switchHoldMs` controls the old generation's drain cap. Keep
+  `switchHoldMaxMs` larger than the realistic whole switch (drain, placement
+  pipeline, swap/reload and readiness); a switch is typically a few seconds
+  and the default gives 30 s of headroom. Raise `switchHoldMaxMs` if
+  `reason="timeout"` rejects appear during deploys and clients tolerate the
+  extra latency. Keep it below your upstream proxy and client timeouts, or
+  the client gives up before the host answers.
 - In-flight requests on the old generation drain for up to
   `supervisor.drainTimeoutMs` (default `30000`) on ordinary drains.
   On the serialized-switch path the wait is capped at
   `switchHoldMs - doSwitchWaitUntilGraceMs` instead, so deploys
-  cannot stretch the hold window into a `503` storm: a request
+  cannot stretch the drain into a `503` storm: a request
   still running at the cap is force-killed with its generation.
   Upgraded (WebSocket) sessions are excluded from the wait
   entirely — they are closed with `1001` at switch start (see
-  above) — so raise `switchHoldMs` for the remaining
-  request/launch work, not for open sockets.
+  above).
 - Raise `switchHoldMaxReqs` / `switchHoldMaxBytes` if `reason="capacity"`
   rejects appear under deploy-time bursts. Held requests stay in host memory,
   so the byte cap is the memory bound.
@@ -301,6 +335,12 @@ commits live on that disk alone.
 
 ## Changelog
 
+- 2026-12-19: A held request now waits for the whole serialized DO switch
+  (up to the new `ingress.switchHoldMaxMs`, default 30000) instead of
+  timing out at `switchHoldMs` while placement or swap stages finish; each
+  switch logs one structured summary with total gap, per-stage times and
+  held/rejected counts, and the `worker_unavailable` platform event names
+  the reject reason. Behavior change on DO redeploys only.
 - 2026-12-11: Pinned writer lineage X->Y->X where Y never commits a
   snapshot: a fresh-disk takeover serves only X's snapshot (I1 vetoes
   WAL replay when snapshot epoch != `writer_epoch`, dropping Y's
