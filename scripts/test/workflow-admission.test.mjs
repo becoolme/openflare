@@ -185,6 +185,65 @@ test('workflow admission reacquire does not jump ahead of queued creates', async
   assert.deepEqual(h.wakes, ['b'])
 })
 
+test('workflow admission bounds waking waiters and keeps creates admitted', async () => {
+  const h = makeCoordinator()
+  await h.ready()
+  const c = h.coordinator
+  const waiters = Array.from({ length: 10 }, (_, index) => `w${index}`)
+
+  // Fill the waiting state one slot at a time so create-time queue depth is
+  // never involved: each instance becomes active, then yields its slot.
+  for (const id of waiters) {
+    assert.equal((await c.acquire(id)).admission, 'active')
+    await c.releaseForWait(id)
+    assert.equal(await c.state(id), 'waiting')
+    assert.equal((await c.acquire(id)).duplicate, true)
+  }
+
+  const results = await Promise.all(waiters.map(id => c.reacquire(id)))
+  assert.equal(results.filter(state => state === 'active').length, 1)
+  assert.equal(results.filter(state => state === 'queued').length, 2)
+  assert.equal(results.filter(state => state === 'waiting').length, 7)
+
+  const count = state => h.db.prepare(
+    'SELECT COUNT(*) AS n FROM _of_wf_instances WHERE state=?'
+  ).get(state).n
+  assert.equal(count('active'), 1)
+  assert.equal(count('queued'), 2)
+  assert.equal(count('waiting'), 7)
+
+  // Another wake retry cannot grow the queued rows past the configured bound.
+  assert.equal(await c.reacquire('w3'), 'waiting')
+  assert.equal(count('queued'), 2)
+
+  // Releasing the active slot promotes one queued row, which opens one queue
+  // slot: a fresh create is accepted instead of being permanently rejected
+  // by the wake wave.
+  await c.release('w0')
+  assert.equal(count('queued'), 1)
+  assert.equal((await c.acquire('fresh')).admission, 'queued')
+  assert.equal(count('queued'), 2)
+  assert.equal((await c.acquire('overfull')).admission, 'full')
+
+  // Deferred waiters resume entering the queue once depth is available.
+  await c.release('w1')
+  assert.equal(count('queued'), 1)
+  assert.equal(await c.reacquire('w3'), 'queued')
+  assert.equal(await c.state('w3'), 'queued')
+  assert.equal(count('queued'), 2)
+
+  // Draining the slot reaches the fresh create queued behind the older row,
+  // and then the deferred waiter it already requeued.
+  await c.release('w2')
+  assert.equal(await c.state('fresh'), 'active')
+  assert.equal(count('queued'), 1)
+  assert.equal(count('active'), 1)
+  await c.release('fresh')
+  assert.equal(await c.state('w3'), 'active')
+  assert.equal(count('queued'), 0)
+  assert.equal(count('active'), 1)
+})
+
 test('workflow admission creates do not jump ahead of queued instances', async () => {
   const h = makeCoordinator()
   await h.ready()

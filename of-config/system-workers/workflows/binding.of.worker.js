@@ -3447,7 +3447,7 @@ var WorkflowSubscriptionTarget = class extends RpcTarget3 {
 };
 
 // ../workflows-shared/src/engine.ts
-var ENGINE_STATUS_KEY = "ENGINE_STATUS", WORKFLOW_OUTPUT_KEY = "WORKFLOW_OUTPUT", EVENT_MAP_PREFIX2 = "EVENT_MAP", DEFAULT_STEP_LIMIT = 1e4, PAUSE_DATETIME2 = "PAUSE_DATETIME", RESTART_PENDING_KEY = "RESTART_PENDING", OF_RETENTION_AT = "OF_RETENTION_AT", OF_RETENTION_POLICY = "OF_RETENTION_POLICY", OF_CONCURRENCY_RELEASE_PENDING = "OF_CONCURRENCY_RELEASE_PENDING", OF_ADMISSION_MODE_KEY = "OF_ADMISSION_MODE", OF_DEFAULT_RETENTION_MS = 6048e5, OF_MAX_RETENTION_MS = 2592e6, OF_DEFAULT_QUEUE_DEPTH_LIMIT = 1e4, OF_WAKE_RETRY_MS = 1e3, OF_WAKE_ABANDON_MS = 6e4;
+var ENGINE_STATUS_KEY = "ENGINE_STATUS", WORKFLOW_OUTPUT_KEY = "WORKFLOW_OUTPUT", EVENT_MAP_PREFIX2 = "EVENT_MAP", DEFAULT_STEP_LIMIT = 1e4, PAUSE_DATETIME2 = "PAUSE_DATETIME", RESTART_PENDING_KEY = "RESTART_PENDING", OF_RETENTION_AT = "OF_RETENTION_AT", OF_RETENTION_POLICY = "OF_RETENTION_POLICY", OF_CONCURRENCY_RELEASE_PENDING = "OF_CONCURRENCY_RELEASE_PENDING", OF_ADMISSION_MODE_KEY = "OF_ADMISSION_MODE", OF_DEFAULT_RETENTION_MS = 6048e5, OF_MAX_RETENTION_MS = 2592e6, OF_DEFAULT_QUEUE_DEPTH_LIMIT = 1e4, OF_WAKE_RETRY_MS = 1e3, OF_WAKE_ABANDON_MS = 6e4, OF_DEFERRED_ADMISSION_ALARM_MS = 3e4;
 function ofConcurrencyLimit(value) {
   let n = Number(value);
   return Number.isSafeInteger(n) && n > 0 ? n : 4500;
@@ -3807,19 +3807,21 @@ var Coordinator = class extends DurableObject {
         return { state: "active", promote: !1 };
       if (row.state === "queued")
         return { state: "queued", promote: !1 };
-      let now = Date.now();
-      if (this.#countStateSync("active") < this.limit && this.#countStateSync("queued") === 0)
+      let now = Date.now(), activeCount = this.#countStateSync("active"), queuedCount = this.#countStateSync("queued");
+      if (activeCount < this.limit && queuedCount === 0)
         return this.ctx.storage.sql.exec(
           "UPDATE _of_wf_instances SET state='active', wake_pending=0, updated_at=? WHERE id=?",
           now,
           id
         ), this.#setActiveMirrorSync(id, !0, now), { state: "active", promote: !1 };
+      if (queuedCount >= this.queueDepthLimit)
+        return { state: "waiting", promote: activeCount < this.limit };
       return this.ctx.storage.sql.exec(
         "UPDATE _of_wf_instances SET state='queued', queue_seq=?, wake_pending=0, updated_at=? WHERE id=?",
         this.#nextQueueSeqSync(),
         now,
         id
-      ), this.#setActiveMirrorSync(id, !1, now), { state: "queued", promote: this.#countStateSync("active") < this.limit };
+      ), this.#setActiveMirrorSync(id, !1, now), { state: "queued", promote: activeCount < this.limit };
     });
     if (outcome.promote) {
       await this.ctx.storage.setAlarm(Date.now() + OF_WAKE_RETRY_MS);
@@ -4198,6 +4200,7 @@ var Engine = class extends DurableObject {
   ofAdmissionVersion = 0;
   ofAdmissionWaiters = /* @__PURE__ */ new Set();
   ofAdmissionMode;
+  ofAdmissionDeferred = !1;
   async ofLoadAdmissionMode() {
     if (this.ofAdmissionMode !== void 0)
       return;
@@ -4249,6 +4252,13 @@ var Engine = class extends DurableObject {
       this.ofAdmissionWaiters.add(finish), timer = setTimeout(finish, 5e3);
     });
   }
+  // A deferred instance stays `waiting` in the coordinator, which only wakes
+  // queued rows. Its durable wait may already be consumed, so without an
+  // engine alarm a process restart would leave it with nothing to resume it.
+  async ofArmDeferredAdmission() {
+    let at = Date.now() + OF_DEFERRED_ADMISSION_ALARM_MS, current = await this.ctx.storage.getAlarm();
+    (current === null || current > at) && await this.ctx.storage.setAlarm(at);
+  }
   async ofWaitForConcurrencyAdmission(instanceId) {
     if (!this.ofUsesQueuedAdmission() || instanceId === void 0)
       return;
@@ -4260,10 +4270,13 @@ var Engine = class extends DurableObject {
       } catch (error) {
         console.error("of: workflow concurrency reacquire failed", error);
       }
+      this.ofAdmissionDeferred = state === "waiting" || state === void 0;
       if (state === "active")
         return;
       if (state === "missing")
         throw new Error(ABORT_REASONS.USER_TERMINATE);
+      if (this.ofAdmissionDeferred)
+        await this.ofArmDeferredAdmission();
       if (this.ofAdmissionVersion !== version)
         continue;
       await this.ofWaitForAdmissionSignal(version);
@@ -4889,6 +4902,9 @@ ${i}`] = events[i];
     // exactly what a past deadline means. No-op when the queue is
     // not initialized yet (pre-init fresh actor).
     this.priorityQueue?.popPastEntries(), await this.priorityQueue?.handleNextAlarm();
+    // The head re-arm above may have cleared the deferred-admission alarm.
+    if (this.ofAdmissionDeferred)
+      await this.ofArmDeferredAdmission();
     typeof retentionAt == "number" && await this.ctx.storage.setAlarm(retentionAt);
   }
   /**
