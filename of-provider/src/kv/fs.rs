@@ -273,6 +273,9 @@ impl FsKvProvider {
         let gate = self.ns_gate(dir);
         let mut state = gate.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.purging {
+            drop(state);
+            drop(gate);
+            drop_ns_gate_if_idle(&self.ns_gates, dir);
             return Err(ProviderError::KvBusy);
         }
         state.active_writers = state.active_writers.saturating_add(1);
