@@ -11,17 +11,19 @@ test('workspace package versions stay aligned', () => {
   assert.ok(membersBlock, 'workspace member inventory missing')
   const members = [...membersBlock.matchAll(/"([^"]+)"/g)].map(([, dir]) => dir)
   assert.ok(members.length > 0)
-  const versions = members.map((dir) => {
+  const versions = new Map(members.map((dir) => {
     const manifest = read(`${dir}/Cargo.toml`)
     const version = manifest.match(/^version\s*=\s*"([^"]+)"/m)?.[1]
     assert.ok(version, `package version missing: ${dir}`)
-    return version
-  })
+    return [dir, version]
+  }))
   assert.equal(
-    new Set(versions).size,
+    new Set(versions.values()).size,
     1,
-    `workspace package versions diverge: ${members.map((dir, i) => `${dir}=${versions[i]}`).join(', ')}`
+    `workspace package versions diverge: ${[...versions].map(([dir, version]) => `${dir}=${version}`).join(', ')}`
   )
+  const locked = read('Cargo.lock').match(/^name = "of-sql"\nversion = "([^"]+)"/m)?.[1]
+  assert.equal(locked, versions.get('of-sql'), 'Cargo.lock disagrees with the of-sql manifest version')
 })
 
 test('audited production mutex acquisitions recover from poisoning', () => {
