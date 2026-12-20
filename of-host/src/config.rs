@@ -1577,9 +1577,9 @@ impl SupervisorConfig {
             // `bin/of-host.rs` overwrites it from the actual ingress
             // config (and clears it when holding is disabled).
             switch_hold_budget: Some(Duration::from_secs(10)),
-            // #1268: default mirrors the default `ingress.switchHoldMaxMs`;
-            // `bin/of-host.rs` overwrites it from the actual ingress
-            // config (and clears it when holding is disabled).
+            // #1268: default mirrors `ingress.switchHoldMaxMs`; the
+            // binary wires the actual ingress config and clears it
+            // when holding is disabled.
             switch_hold_hard_budget: Some(Duration::from_secs(30)),
             monitor_interval: Duration::from_millis(self.monitor_interval_ms),
             max_switch_failures: self.max_switch_failures,
@@ -1964,12 +1964,9 @@ pub struct IngressConfig {
     /// doSwitchWaitUntilGraceMs`.
     #[serde(default = "default_switch_hold_ms")]
     pub switch_hold_ms: u64,
-    /// #1268: hard ceiling (ms) on how long one request may be held
-    /// through a serialized DO switch. The hold waits for the switch
-    /// to finish (including post-drain placement/swap/reload) up to
-    /// this ceiling measured from switch start; on expiry ingress
-    /// returns 503 `worker_unavailable` with reject reason `timeout`.
-    /// Must be >= `switchHoldMs` when holding is enabled.
+    /// #1268: hard ceiling (ms) on one request held through a serialized
+    /// DO switch, measured from switch start (covers post-drain
+    /// placement/swap/reload); must be >= `switchHoldMs` when enabled.
     #[serde(default = "default_switch_hold_max_ms")]
     pub switch_hold_max_ms: u64,
     /// W4-r2: per-tenant bound on simultaneously held requests.
@@ -3788,6 +3785,7 @@ fn is_https_or_loopback_http(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    mod switch_hold_max;
     use super::*;
 
     #[test]
@@ -4213,28 +4211,6 @@ mod tests {
                 "switchHoldMs",
                 IngressConfig {
                     switch_hold_ms: 300_001,
-                    ..Default::default()
-                },
-            ),
-            (
-                "switchHoldMaxMs",
-                IngressConfig {
-                    switch_hold_max_ms: 0,
-                    ..Default::default()
-                },
-            ),
-            (
-                "switchHoldMaxMs",
-                IngressConfig {
-                    switch_hold_max_ms: 600_001,
-                    ..Default::default()
-                },
-            ),
-            (
-                "switchHoldMaxMs",
-                IngressConfig {
-                    switch_hold_ms: 10_000,
-                    switch_hold_max_ms: 9_999,
                     ..Default::default()
                 },
             ),

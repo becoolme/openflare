@@ -93,6 +93,7 @@ pub mod spec;
 pub mod state;
 pub mod status;
 pub mod supervisor;
+pub mod switch_hold;
 pub mod system_seed;
 pub mod traffic;
 pub mod traffic_admin;

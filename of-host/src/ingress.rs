@@ -4103,36 +4103,6 @@ mod platform_code_tests {
             assert_eq!(e.platform_code(), None);
         }
     }
-
-    /// #1268: switch-hold rejections keep the
-    /// `worker_unavailable` wire code/status, and the platform log
-    /// message names the reject reason (`timeout` / `capacity`).
-    #[test]
-    fn switch_hold_reject_reason_is_in_the_platform_message() {
-        for (reason, label) in [
-            (
-                crate::supervisor::SwitchHoldReject::Timeout,
-                "reason=timeout",
-            ),
-            (
-                crate::supervisor::SwitchHoldReject::Capacity,
-                "reason=capacity",
-            ),
-        ] {
-            let e = IngressError::WorkerUnavailableHold(reason);
-            assert_eq!(e.to_string(), "worker_unavailable");
-            assert_eq!(e.status_and_detail().0, StatusCode::SERVICE_UNAVAILABLE);
-            assert_eq!(e.platform_code(), Some(C::WorkerUnavailable));
-            assert_eq!(e.metric_reason(), Some("worker_unavailable"));
-            let message = e.platform_message();
-            assert!(message.contains("worker_unavailable"), "{message}");
-            assert!(message.contains(label), "{message}");
-        }
-        assert_eq!(
-            IngressError::WorkerUnavailable.platform_message(),
-            "request failed: worker_unavailable"
-        );
-    }
 }
 
 #[cfg(test)]
